@@ -1,11 +1,10 @@
 //! Types for custom instructions
-use derive_more::{Constructor, From};
 use iroha_data_model::{
     isi::{CustomInstruction, InstructionBox},
     prelude::{Json, *},
 };
 use iroha_schema::IntoSchema;
-use std::{collections::BTreeMap, format, string::String, vec::Vec};
+use std::{collections::BTreeMap, string::String, vec::Vec};
 macro_rules! impl_custom_instruction {
     ($box:ty, $($instruction:ty)|+) => {
         impl From<$box> for CustomInstruction {
@@ -43,10 +42,13 @@ pub mod multisig {
         JsonDeserialize as DeriveJsonDeserialize, JsonSerialize as DeriveJsonSerialize,
     };
     use core::num::{NonZeroU16, NonZeroU64};
-    use iroha_crypto::{HashOf, KeyPair};
+    use iroha_crypto::HashOf;
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy, MultisigPolicyError};
     use iroha_model_base::domain::DomainId;
     use norito::json::{self, JsonDeserialize, JsonSerialize};
     use std::{borrow::ToOwned, collections::BTreeSet};
+    #[cfg(test)]
+    mod constructor_tests;
     mod occurrence;
     pub use occurrence::{MultisigProposalId, MultisigProposalNonce};
     /// Multisig-related instructions
@@ -60,7 +62,6 @@ pub mod multisig {
         Decode,
         Encode,
         IntoSchema,
-        From,
         norito::NoritoSchema,
     )]
     #[norito_schema(name = "iroha_executor_data_model::isi::multisig::MultisigInstructionBox")]
@@ -75,6 +76,36 @@ pub mod multisig {
         Cancel(MultisigCancel),
         /// Atomically invalidate every outstanding proposal owned by a multisig account
         InvalidateOutstanding(MultisigInvalidateOutstanding),
+    }
+    impl From<MultisigRegister> for MultisigInstructionBox {
+        #[inline]
+        fn from(value: MultisigRegister) -> Self {
+            Self::Register(value)
+        }
+    }
+    impl From<MultisigPropose> for MultisigInstructionBox {
+        #[inline]
+        fn from(value: MultisigPropose) -> Self {
+            Self::Propose(value)
+        }
+    }
+    impl From<MultisigApprove> for MultisigInstructionBox {
+        #[inline]
+        fn from(value: MultisigApprove) -> Self {
+            Self::Approve(value)
+        }
+    }
+    impl From<MultisigCancel> for MultisigInstructionBox {
+        #[inline]
+        fn from(value: MultisigCancel) -> Self {
+            Self::Cancel(value)
+        }
+    }
+    impl From<MultisigInvalidateOutstanding> for MultisigInstructionBox {
+        #[inline]
+        fn from(value: MultisigInvalidateOutstanding) -> Self {
+            Self::InvalidateOutstanding(value)
+        }
     }
     impl JsonSerialize for MultisigInstructionBox {
         fn json_serialize(&self, out: &mut String) {
@@ -224,11 +255,11 @@ pub mod multisig {
     )]
     #[norito_schema(name = "iroha_executor_data_model::isi::multisig::MultisigRegister")]
     pub struct MultisigRegister {
-        /// Account backing the multisig controller.
+        /// Identity to register: the one [`MultisigSpec::account_id`] derives from `spec`.
         ///
-        /// The supplied id anchors the registration step, but the account is rekeyed to the
-        /// canonical multisig controller derived from the spec after registration, so the key is
-        /// never used for signing.
+        /// A root that has not activated `iroha.multisig.derived_registration.v1` also accepts
+        /// another unregistered identity, registers it and rekeys it to the derived one. Under
+        /// the addition any other identity is refused.
         pub account: AccountId,
         /// Optional home domain used for registration authorization, linking, and RBAC namespacing.
         pub home_domain: Option<DomainId>,
@@ -271,19 +302,16 @@ pub mod multisig {
         ) -> Self {
             Self::new(account, home_domain, spec)
         }
-        /// Construct a multisig registration using a freshly generated domainless account id.
-        /// The generated key is not meant for direct signing; it only anchors the registration
-        /// step before the account is rekeyed to the canonical controller derived from the spec.
+        /// Construct the registration of the identity `spec` derives.
         ///
         /// # Errors
         ///
-        /// Returns an error if fresh account key generation fails.
+        /// Returns an error if the specification derives no multisig identity.
         pub fn from_spec(
             home_domain: impl Into<Option<DomainId>>,
             spec: MultisigSpec,
-        ) -> Result<Self, iroha_crypto::Error> {
-            let key_pair = KeyPair::try_random()?;
-            let account = AccountId::new(key_pair.public_key().clone());
+        ) -> Result<Self, MultisigSpecAccountError> {
+            let account = spec.account_id()?;
             Ok(Self::new(account, home_domain, spec))
         }
     }
@@ -350,7 +378,6 @@ pub mod multisig {
         Decode,
         Encode,
         IntoSchema,
-        Constructor,
         DeriveJsonSerialize,
         DeriveJsonDeserialize,
         norito::NoritoSchema,
@@ -369,6 +396,23 @@ pub mod multisig {
         #[norito(required)]
         pub transaction_ttl_ms: Option<NonZeroU64>,
     }
+    impl MultisigPropose {
+        /// Construct a proposal with its original occurrence nonce, contents, and TTL choice.
+        #[inline]
+        pub const fn new(
+            account: AccountId,
+            proposal_nonce: MultisigProposalNonce,
+            instructions: Vec<InstructionBox>,
+            transaction_ttl_ms: Option<NonZeroU64>,
+        ) -> Self {
+            Self {
+                account,
+                proposal_nonce,
+                instructions,
+                transaction_ttl_ms,
+            }
+        }
+    }
     /// Approve a certain multisig transaction
     #[derive(
         Debug,
@@ -380,7 +424,6 @@ pub mod multisig {
         Decode,
         Encode,
         IntoSchema,
-        Constructor,
         DeriveJsonSerialize,
         DeriveJsonDeserialize,
         norito::NoritoSchema,
@@ -395,6 +438,21 @@ pub mod multisig {
         /// Proposal to approve
         pub instructions_hash: HashOf<Vec<InstructionBox>>,
     }
+    impl MultisigApprove {
+        /// Construct an approval for one exact proposal occurrence and instruction hash.
+        #[inline]
+        pub const fn new(
+            account: AccountId,
+            proposal_id: MultisigProposalId,
+            instructions_hash: HashOf<Vec<InstructionBox>>,
+        ) -> Self {
+            Self {
+                account,
+                proposal_id,
+                instructions_hash,
+            }
+        }
+    }
     /// Cancel a certain multisig transaction before it reaches quorum
     #[derive(
         Debug,
@@ -406,7 +464,6 @@ pub mod multisig {
         Decode,
         Encode,
         IntoSchema,
-        Constructor,
         DeriveJsonSerialize,
         DeriveJsonDeserialize,
         norito::NoritoSchema,
@@ -420,6 +477,21 @@ pub mod multisig {
         pub proposal_id: MultisigProposalId,
         /// Proposal to cancel
         pub instructions_hash: HashOf<Vec<InstructionBox>>,
+    }
+    impl MultisigCancel {
+        /// Construct a cancellation for one exact proposal occurrence and instruction hash.
+        #[inline]
+        pub const fn new(
+            account: AccountId,
+            proposal_id: MultisigProposalId,
+            instructions_hash: HashOf<Vec<InstructionBox>>,
+        ) -> Self {
+            Self {
+                account,
+                proposal_id,
+                instructions_hash,
+            }
+        }
     }
     /// Atomically invalidate every outstanding proposal owned by a multisig account.
     ///
@@ -436,7 +508,6 @@ pub mod multisig {
         Decode,
         Encode,
         IntoSchema,
-        Constructor,
         DeriveJsonSerialize,
         DeriveJsonDeserialize,
         norito::NoritoSchema,
@@ -447,6 +518,13 @@ pub mod multisig {
     pub struct MultisigInvalidateOutstanding {
         /// Multisig account whose outstanding proposals must be invalidated.
         pub account: AccountId,
+    }
+    impl MultisigInvalidateOutstanding {
+        /// Construct an invalidation for the supplied multisig account.
+        #[inline]
+        pub const fn new(account: AccountId) -> Self {
+            Self { account }
+        }
     }
     impl_custom_instruction!(
         MultisigInstructionBox,
@@ -585,7 +663,6 @@ pub mod multisig {
         Decode,
         Encode,
         IntoSchema,
-        Constructor,
         norito::NoritoSchema,
     )]
     #[norito_schema(
@@ -605,6 +682,27 @@ pub mod multisig {
         /// Time in milliseconds at which the proposal became terminal.
         pub terminal_at_ms: u64,
     }
+    impl MultisigProposalTerminalState {
+        /// Construct the terminal proposal record from its captured fields.
+        #[inline]
+        pub const fn new(
+            multisig_account_id: AccountId,
+            proposal_id: MultisigProposalId,
+            instructions_hash: HashOf<Vec<InstructionBox>>,
+            proposal: MultisigProposalValue,
+            status: MultisigProposalTerminalStatus,
+            terminal_at_ms: u64,
+        ) -> Self {
+            Self {
+                multisig_account_id,
+                proposal_id,
+                instructions_hash,
+                proposal,
+                status,
+                terminal_at_ms,
+            }
+        }
+    }
     /// Immutable transaction-bound evidence that a multisig proposal became terminal.
     ///
     /// This evidence binds the terminal proposal to the exact transaction entrypoint and
@@ -619,7 +717,6 @@ pub mod multisig {
         Decode,
         Encode,
         IntoSchema,
-        Constructor,
         norito::NoritoSchema,
     )]
     #[norito_schema(
@@ -638,6 +735,23 @@ pub mod multisig {
         pub terminal_block_height: u64,
         /// Hash of the block entrypoint that made the proposal terminal.
         pub terminal_entrypoint_hash: [u8; 32],
+    }
+    impl MultisigProposalTerminalExecutionStateV1 {
+        /// Construct terminal execution evidence from its captured fields.
+        #[inline]
+        pub const fn new(
+            terminal: MultisigProposalTerminalState,
+            entrypoint_account_id: AccountId,
+            terminal_block_height: u64,
+            terminal_entrypoint_hash: [u8; 32],
+        ) -> Self {
+            Self {
+                terminal,
+                entrypoint_account_id,
+                terminal_block_height,
+                terminal_entrypoint_hash,
+            }
+        }
     }
     /// Whether one successful multisig approval entrypoint executed its proposal.
     #[derive(
@@ -673,7 +787,6 @@ pub mod multisig {
         Decode,
         Encode,
         IntoSchema,
-        Constructor,
         norito::NoritoSchema,
     )]
     #[norito_schema(name = "iroha_executor_data_model::isi::multisig::MultisigApprovalOutcomeV1")]
@@ -693,6 +806,29 @@ pub mod multisig {
         /// Hash of the block entrypoint containing the signed approval.
         pub entrypoint_hash: [u8; 32],
     }
+    impl MultisigApprovalOutcomeV1 {
+        /// Construct an approval outcome from its captured entrypoint fields.
+        #[inline]
+        pub const fn new(
+            entrypoint_account_id: AccountId,
+            resolved_multisig_account_id: AccountId,
+            proposal_id: MultisigProposalId,
+            instructions_hash: HashOf<Vec<InstructionBox>>,
+            status: MultisigApprovalOutcomeStatusV1,
+            block_height: u64,
+            entrypoint_hash: [u8; 32],
+        ) -> Self {
+            Self {
+                entrypoint_account_id,
+                resolved_multisig_account_id,
+                proposal_id,
+                instructions_hash,
+                status,
+                block_height,
+                entrypoint_hash,
+            }
+        }
+    }
     /// Metadata value for a multisig account specification
     #[derive(
         Debug,
@@ -704,7 +840,6 @@ pub mod multisig {
         Decode,
         Encode,
         IntoSchema,
-        Constructor,
         norito::JsonDeserialize,
         norito::NoritoSchema,
     )]
@@ -717,6 +852,138 @@ pub mod multisig {
         /// Multisig transaction time-to-live in milliseconds based on block timestamps. Defaults to [`DEFAULT_MULTISIG_TTL_MS`]
         pub transaction_ttl_ms: NonZeroU64,
     }
+    impl MultisigSpec {
+        /// Construct a specification with the supplied weights, quorum, and TTL.
+        #[inline]
+        pub const fn new(
+            signatories: BTreeMap<AccountId, Weight>,
+            quorum: NonZeroU16,
+            transaction_ttl_ms: NonZeroU64,
+        ) -> Self {
+            Self {
+                signatories,
+                quorum,
+                transaction_ttl_ms,
+            }
+        }
+        /// The specification of the multisig account `policy` controls, with the
+        /// transaction TTL `transaction_ttl_ms` (`specs/account_id_commitment.md`
+        /// section 7.3).
+        ///
+        /// TODO(account-id cutover): the specification is `{ policy,
+        /// transaction_ttl_ms }`, this stores `policy` as it is and cannot fail,
+        /// and callers drop the `?`, as for [`Self::account_id`]. Until then each
+        /// member becomes the signatory `AccountId::new(key)` with its weight,
+        /// which the signatory map holds only up to `u8::MAX`.
+        ///
+        /// # Errors
+        ///
+        /// [`MultisigSpecPolicyError::WeightAboveSpecLimit`] for a member whose
+        /// weight exceeds `u8::MAX`.
+        ///
+        /// # Panics
+        ///
+        /// For a policy wiped by `MultisigPolicy::zeroize_for_confidential_discard`,
+        /// whose threshold is zero; a validated policy never has one.
+        pub fn from_policy(
+            policy: MultisigPolicy,
+            transaction_ttl_ms: NonZeroU64,
+        ) -> Result<Self, MultisigSpecPolicyError> {
+            let mut signatories = BTreeMap::new();
+            for member in policy.members() {
+                let weight = Weight::try_from(member.weight())
+                    .map_err(|_| MultisigSpecPolicyError::WeightAboveSpecLimit(member.weight()))?;
+                signatories.insert(AccountId::new(member.public_key().clone()), weight);
+            }
+            let quorum = NonZeroU16::new(policy.threshold())
+                .expect("a validated multisig policy has a non-zero threshold");
+            Ok(Self::new(signatories, quorum, transaction_ttl_ms))
+        }
+        /// The multisig policy this specification describes: one member per
+        /// signatory, with its key and weight, and the quorum as threshold. The
+        /// transaction TTL is not part of it.
+        ///
+        /// TODO(account-id cutover): returns the stored `&MultisigPolicy` and
+        /// cannot fail, and callers drop the `?`, as for [`Self::account_id`].
+        /// Until then the policy is built from the keys embedded in the
+        /// signatory IDs.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if a signatory is not controlled by a single key, or if the members
+        /// and the quorum do not form a multisig policy.
+        pub fn policy(&self) -> Result<MultisigPolicy, MultisigSpecAccountError> {
+            let mut members = Vec::with_capacity(self.signatories.len());
+            for (account, weight) in &self.signatories {
+                let signatory = account.try_signatory().ok_or_else(|| {
+                    MultisigSpecAccountError::Signatory(Box::new(account.clone()))
+                })?;
+                members.push(MultisigMember::new(signatory.clone(), u16::from(*weight))?);
+            }
+            Ok(MultisigPolicy::new(self.quorum.get(), members)?)
+        }
+        /// The canonical identity of the multisig account this specification describes.
+        ///
+        /// The identity commits to the signatories, their weights and the quorum; the transaction
+        /// TTL is not part of it. It is `AccountId::new_multisig` of [`Self::policy`].
+        ///
+        /// TODO(account-id cutover): cannot fail (`specs/account_id_commitment.md`
+        /// section 7.3).
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if a signatory is not controlled by a single key, or if the members
+        /// and the quorum do not form a multisig policy.
+        pub fn account_id(&self) -> Result<AccountId, MultisigSpecAccountError> {
+            self.policy().map(AccountId::new_multisig)
+        }
+    }
+    /// Why a multisig policy has no [`MultisigSpec`] until the account-ID cutover.
+    ///
+    /// TODO(account-id cutover): deleted with the signatory map, when
+    /// [`MultisigSpec::from_policy`] stores any policy.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MultisigSpecPolicyError {
+        /// This member weight exceeds `u8::MAX`, the largest signatory weight.
+        WeightAboveSpecLimit(u16),
+    }
+    impl core::fmt::Display for MultisigSpecPolicyError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::WeightAboveSpecLimit(weight) => write!(
+                    f,
+                    "multisig member weight {weight} exceeds the signatory weight limit {}",
+                    u8::MAX
+                ),
+            }
+        }
+    }
+    impl core::error::Error for MultisigSpecPolicyError {}
+    /// Why a specification derives no multisig identity.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MultisigSpecAccountError {
+        /// This signatory is not controlled by a single key.
+        Signatory(Box<AccountId>),
+        /// The members and the quorum do not form a multisig policy.
+        Policy(MultisigPolicyError),
+    }
+    impl From<MultisigPolicyError> for MultisigSpecAccountError {
+        fn from(error: MultisigPolicyError) -> Self {
+            Self::Policy(error)
+        }
+    }
+    impl core::fmt::Display for MultisigSpecAccountError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Signatory(account) => write!(
+                    f,
+                    "multisig signatory `{account}` must be a single-key account"
+                ),
+                Self::Policy(error) => error.fmt(f),
+            }
+        }
+    }
+    impl core::error::Error for MultisigSpecAccountError {}
     /// Metadata value for a multisig transaction proposal.
     ///
     /// Construct with named fields to keep the original occurrence identity, TTL choice,
@@ -1339,23 +1606,51 @@ pub mod multisig {
             );
         }
         #[test]
-        fn multisig_register_from_spec_randomizes_controller() {
-            let domain: DomainId =
-                DomainId::try_new("non-derived", "universal").expect("valid domain");
+        fn multisig_register_from_spec_names_the_derived_identity() {
+            let domain: DomainId = DomainId::try_new("derived", "universal").expect("valid domain");
             let spec = sample_spec();
-            let first = MultisigRegister::from_spec(Some(domain.clone()), spec.clone())
-                .expect("checked multisig controller account generation");
-            let second = MultisigRegister::from_spec(Some(domain.clone()), spec.clone())
-                .expect("checked multisig controller account generation");
-            assert_eq!(
-                first.home_domain.as_ref(),
-                Some(&domain),
-                "generated controller must carry the explicit home domain"
+            let register = MultisigRegister::from_spec(Some(domain.clone()), spec.clone())
+                .expect("the sample specification derives an identity");
+            assert_eq!(register.home_domain.as_ref(), Some(&domain));
+            assert_eq!(register.account, spec.account_id().expect("identity"));
+            let policy = spec
+                .policy()
+                .expect("the sample specification forms a policy");
+            assert_eq!(register.account, AccountId::new_multisig(policy.clone()));
+            assert_eq!(policy.threshold(), spec.quorum.get());
+            assert_eq!(policy.members().len(), spec.signatories.len());
+            // The TTL is not part of the identity; a signatory weight is.
+            let mut slower = spec.clone();
+            slower.transaction_ttl_ms = NonZeroU64::new(1).expect("nonzero TTL");
+            assert_eq!(slower.account_id(), spec.account_id());
+            let mut heavier = spec.clone();
+            *heavier.signatories.values_mut().next().expect("signatory") += 1;
+            assert_ne!(heavier.account_id(), spec.account_id());
+        }
+        #[test]
+        fn multisig_spec_without_a_policy_derives_no_identity() {
+            let spec = sample_spec();
+            let nested = MultisigSpec::new(
+                BTreeMap::from([(spec.account_id().expect("identity"), 1)]),
+                NonZeroU16::new(1).expect("nonzero quorum"),
+                spec.transaction_ttl_ms,
             );
-            assert_ne!(
-                first.account, second.account,
-                "from_spec should randomize the controller id for each call"
+            assert!(matches!(
+                nested.account_id(),
+                Err(MultisigSpecAccountError::Signatory(_))
+            ));
+            let unreachable = MultisigSpec::new(
+                spec.signatories.clone(),
+                NonZeroU16::MAX,
+                spec.transaction_ttl_ms,
             );
+            assert!(matches!(
+                unreachable.account_id(),
+                Err(MultisigSpecAccountError::Policy(
+                    MultisigPolicyError::ThresholdExceedsTotal { .. }
+                ))
+            ));
+            assert!(MultisigRegister::from_spec(None, unreachable).is_err());
         }
         #[test]
         fn multisig_register_json_defaults_home_domain_to_none() {

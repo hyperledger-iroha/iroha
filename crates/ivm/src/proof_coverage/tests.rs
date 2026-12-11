@@ -4,6 +4,7 @@
 //! directions. The proof-code checks are token drift guards over reviewed
 //! claims; they are not behavioural proof-coverage verification.
 
+use crate::error::{VmDeferral, VmErrorRef, VmTrap};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::traps::VM_ERROR_COUNT;
@@ -101,103 +102,106 @@ fn vm_error_samples() -> Vec<VMError> {
     .into_local_refusal()
     .unwrap();
     vec![
-        VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable),
-        VMError::AllocationDeferred(refusal),
-        VMError::DecodeDeferred(decoded.clone()),
-        VMError::AllocatorDeferred(
+        VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ExecutionDeferral::AllocationUnavailable,
+        )),
+        VMError::Deferred(VmDeferral::AllocationDeferred(refusal)),
+        VMError::Deferred(VmDeferral::DecodeDeferred(decoded.clone())),
+        VMError::Deferred(VmDeferral::AllocatorDeferred(
             iroha_allocation::AllocatorRefusal::try_from(
                 iroha_allocation::ChargedBufferError::Allocator { requested_bytes: 1 },
             )
             .unwrap(),
-        ),
-        VMError::VerificationDeferred(crate::error::VerificationRefusal::from_decode_refusal(
-            decoded,
         )),
-        VMError::Metered {
-            gas: 1,
-            source: Box::new(VMError::OutOfGas),
-        },
-        VMError::OutOfGas,
-        VMError::OutOfMemory,
-        VMError::MemoryAccessViolation {
+        VMError::Deferred(VmDeferral::VerificationDeferred(
+            crate::error::VerificationRefusal::from_decode_refusal(decoded),
+        )),
+        VMError::metered(1, VMError::Trap(VmTrap::OutOfGas)),
+        VMError::Trap(VmTrap::OutOfGas),
+        VMError::Trap(VmTrap::OutOfMemory),
+        VMError::Trap(VmTrap::MemoryAccessViolation {
             addr: 0,
             perm: Perm::READ,
-        },
-        VMError::MisalignedAccess { addr: 1 },
-        VMError::MemoryOutOfBounds,
-        VMError::DecodeError,
-        VMError::InvalidOpcode(0),
-        VMError::UnknownSyscall(0),
-        VMError::HostUnavailable,
-        VMError::NotImplemented { syscall: 0 },
-        VMError::SyscallGasQuoteExceeded {
+        }),
+        VMError::Trap(VmTrap::MisalignedAccess { addr: 1 }),
+        VMError::Trap(VmTrap::MemoryOutOfBounds),
+        VMError::Trap(VmTrap::DecodeError),
+        VMError::Trap(VmTrap::InvalidOpcode(0)),
+        VMError::Trap(VmTrap::UnknownSyscall(0)),
+        VMError::Deferred(VmDeferral::HostUnavailable),
+        VMError::Trap(VmTrap::NotImplemented { syscall: 0 }),
+        VMError::Deferred(VmDeferral::SyscallGasQuoteExceeded {
             quoted: 1,
             actual: 2,
-        },
-        VMError::SyscallMeteringModeMismatch { syscall: 0 },
-        VMError::GasCostOverflow,
-        VMError::SyscallOutOfGas {
+        }),
+        VMError::Deferred(VmDeferral::SyscallMeteringModeMismatch { syscall: 0 }),
+        VMError::Trap(VmTrap::GasCostOverflow),
+        VMError::Trap(VmTrap::SyscallOutOfGas {
             syscall: 0,
             phase: 0,
-        },
-        VMError::NumericFault(NumericFaultV1::DivisionByZero),
-        VMError::PointerAbiFault(PointerAbiFaultV1::WrongType),
-        VMError::AssertionFailed,
-        VMError::ContractAbort {
+        }),
+        VMError::Trap(VmTrap::NumericFault(NumericFaultV1::DivisionByZero)),
+        VMError::Trap(VmTrap::RegisterIntegerOverflow),
+        VMError::Trap(VmTrap::PointerAbiFault(PointerAbiFaultV1::WrongType)),
+        VMError::Trap(VmTrap::AssertionFailed),
+        VMError::Trap(VmTrap::ContractAbort {
             contract: "c".into(),
             name: "n".into(),
             error_type: "e".into(),
             schema_hash: [0; 32],
             code: 1,
             message: None,
-        },
-        VMError::ExceededMaxCycles,
-        VMError::InvalidMetadata,
-        VMError::UnsupportedProgramVersion { major: 9, minor: 9 },
-        VMError::UnsupportedProgramFeatureBits { bits: 0x80 },
-        VMError::UnsupportedProgramAbiVersion { version: 9 },
-        VMError::ProgramVectorLengthTooLarge {
-            vector_length: 255,
-            max_allowed: 1,
-        },
-        VMError::ArtifactAbiHashMismatch {
+        }),
+        VMError::Trap(VmTrap::ExceededMaxCycles),
+        VMError::Trap(VmTrap::InvalidMetadata),
+        VMError::Trap(VmTrap::UnsupportedProgramVersion { major: 9, minor: 9 }),
+        VMError::Trap(VmTrap::UnsupportedProgramFeatureBits { bits: 0x80 }),
+        VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { version: 9 }),
+        VMError::Trap(VmTrap::MissingMaxCycles),
+        VMError::Trap(VmTrap::MaxCyclesWithoutZk { max_cycles: 1 }),
+        VMError::Trap(VmTrap::ProgramVectorLengthTooLarge {
+            vector_length: 65,
+            max_allowed: 64,
+        }),
+        VMError::Trap(VmTrap::ArtifactAbiHashMismatch {
             expected: [0; 32],
             actual: [1; 32],
-        },
-        VMError::GenericSyscallNotAllowed { syscall: 0 },
-        VMError::InvalidVectorLength { vector_length: 0 },
-        VMError::MissingHalt,
-        VMError::VectorExtensionDisabled,
-        VMError::ZkExtensionDisabled,
-        VMError::NullifierAlreadyUsed,
-        VMError::PermissionDenied,
-        VMError::ReentrantCall,
-        VMError::CallDepthExceeded,
-        VMError::PrivacyViolation,
-        VMError::RegisterOutOfBounds,
-        VMError::NoritoInvalid,
-        VMError::AbiTypeNotAllowed { abi: 1, type_id: 0 },
-        VMError::HostOutputBudgetExceeded {
+        }),
+        VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: 0 }),
+        VMError::Trap(VmTrap::InvalidVectorLength { vector_length: 0 }),
+        VMError::Trap(VmTrap::MissingHalt),
+        VMError::Trap(VmTrap::VectorExtensionDisabled),
+        VMError::Trap(VmTrap::ZkExtensionDisabled),
+        VMError::Trap(VmTrap::NullifierAlreadyUsed),
+        VMError::Trap(VmTrap::PermissionDenied),
+        VMError::Trap(VmTrap::ReentrantCall),
+        VMError::Trap(VmTrap::CallDepthExceeded),
+        VMError::Trap(VmTrap::ControlFlowViolation),
+        VMError::Trap(VmTrap::PrivacyViolation),
+        VMError::Trap(VmTrap::RegisterOutOfBounds),
+        VMError::Trap(VmTrap::NoritoInvalid),
+        VMError::Trap(VmTrap::AbiTypeNotAllowed { abi: 1, type_id: 0 }),
+        VMError::Trap(VmTrap::HostOutputBudgetExceeded {
             resource: HostOutputResource::Items,
             attempted: 2,
             limit: 1,
-        },
-        VMError::AmxBudgetExceeded {
+        }),
+        VMError::Trap(VmTrap::AmxBudgetExceeded {
             dataspace: iroha_model_base::topology::DataSpaceId::UNIVERSAL,
             stage: iroha_data_model::errors::AmxStage::Commit,
             elapsed_ms: 2,
             budget_ms: 1,
-        },
+        }),
     ]
 }
 
 #[test]
-fn opcode_inventory_names_exactly_the_ninety_admitted_opcodes() {
+fn opcode_inventory_names_exactly_the_admitted_opcodes() {
     let admitted: Vec<u8> = (0..=u8::MAX)
         .filter(|opcode| wide::is_valid_opcode(*opcode))
         .collect();
-    assert_eq!(admitted.len(), 90, "the admitted opcode count changed");
-    assert_eq!(OPCODE_COUNT, 90);
+    assert_eq!(admitted.len(), 58, "the admitted opcode count changed");
+    assert_eq!(OPCODE_COUNT, 58);
     assert_eq!(
         OPCODES.iter().map(|entry| entry.opcode).collect::<Vec<_>>(),
         admitted,
@@ -214,7 +218,7 @@ fn opcode_inventory_names_exactly_the_ninety_admitted_opcodes() {
             wide::is_valid_opcode(opcode).then_some(opcode)
         );
     }
-    assert_eq!(summary().opcodes, 90);
+    assert_eq!(summary().opcodes, 58);
 }
 
 /// Compare the opcode constants declared by `source` with the inventory.
@@ -246,51 +250,30 @@ fn check_opcode_constants(source: &str) -> Result<(), String> {
                 .collect::<Vec<_>>()
         )
     })?;
-    let reserved_source: BTreeSet<(String, u8)> = constants
-        .iter()
-        .filter(|(module, _, _)| module == "iso20022")
-        .map(|(_, name, value)| (name.clone(), *value))
-        .collect();
-    let reserved: BTreeSet<(String, u8)> = RESERVED_OPCODES
-        .iter()
-        .map(|entry| (entry.name.to_owned(), entry.opcode))
-        .collect();
-    ensure(reserved_source == reserved, || {
-        "reserved ISO 20022 opcodes differ".to_owned()
-    })?;
-    ensure(
-        constants.len() == OPCODES.len() + RESERVED_OPCODES.len(),
-        || "an opcode constant lives outside the admitted and reserved modules".to_owned(),
-    )
+    ensure(constants.len() == OPCODES.len(), || {
+        "an opcode constant lives outside the admitted opcode modules".to_owned()
+    })
 }
 
 #[test]
 fn opcode_names_and_values_match_the_abi_constant_source() {
     passes(check_opcode_constants(&scan::read(ABI_INSTRUCTION)));
-    for entry in RESERVED_OPCODES {
-        assert!(!wide::is_valid_opcode(entry.opcode));
-        assert!(opcode_entry(entry.opcode).is_none());
-    }
 }
 
 /// Every function or method name the terminal block of `run_with_host_ref`
 /// calls. A result returned without `?` needs no trap token and no
 /// propagated helper, so the whole call surface is pinned: a new call there
 /// requires a review of the `terminal` phase.
-const TERMINAL_CALLS: [&str; 33] = [
+const TERMINAL_CALLS: [&str; 28] = [
     "abort_host_register_log_isolation",
-    "and_then",
     "as_deref_mut",
     "as_ref",
     "call_result_word_count",
     "capture_trap_at",
-    "checked_sub",
     "clear",
     "clone",
     "commit_memory_after_run_if_needed",
-    "complete",
     "diagnostic_step_state",
-    "ensure_healthy",
     "err",
     "expect",
     "finish_run",
@@ -306,7 +289,6 @@ const TERMINAL_CALLS: [&str; 33] = [
     "prepare_trace_padding",
     "publish_trace_cycles",
     "records",
-    "reserve",
     "resume_unwind",
     "saturating_sub",
     "take",
@@ -520,7 +502,9 @@ fn run_phases_match_the_interpreter_and_root_call_sources() {
         }
         let code = scan::read_code(phase.path);
         assert!(
-            code.contains(&format!("fn {}(", phase.function)),
+            scan::functions(&code)
+                .iter()
+                .any(|(name, _)| name == phase.function),
             "{}: {} no longer defines {}",
             phase.id,
             phase.path,
@@ -540,7 +524,7 @@ fn run_phases_match_the_interpreter_and_root_call_sources() {
     assert!(terminal.obligations.contains(&Obligation::Padding));
     assert_eq!(
         terminal.result_sources,
-        ["contract_abort_error", "ensure_healthy", "into_vm_error"]
+        ["contract_abort_error", "into_vm_error"]
     );
     // Every variant root-call initialization names has that origin recorded.
     for trap in root.direct_traps {
@@ -640,28 +624,9 @@ fn opcode_traps_and_obligation_profiles_are_consistent() {
                 entry.name
             );
         }
-        assert_eq!(
-            has(Obligation::Vector),
-            traps("VectorExtensionDisabled"),
-            "{}: vector obligation must follow the vector-extension gate",
-            entry.name
-        );
-        assert_eq!(
-            entry.effect == StepEffect::ZkFieldOrAssertion,
-            traps("ZkExtensionDisabled"),
-            "{}: ZK effect must follow the ZK-extension gate",
-            entry.name
-        );
-        assert_eq!(
-            has(Obligation::Precompile),
-            entry.effect == StepEffect::CryptographicPrimitive,
-            "{}",
-            entry.name
-        );
-        assert_eq!(
-            has(Obligation::Parallel),
-            entry.effect == StepEffect::ParallelMarker,
-            "{}",
+        assert!(
+            !has(Obligation::Precompile),
+            "{}: cryptographic primitives are syscalls, never opcodes",
             entry.name
         );
         assert_eq!(
@@ -674,7 +639,7 @@ fn opcode_traps_and_obligation_profiles_are_consistent() {
             has(Obligation::Calls),
             matches!(
                 entry.pc,
-                PcTransition::DirectRelative16WithOptionalLink
+                PcTransition::DirectRelative19WithOptionalLink
                     | PcTransition::DirectRelative24AndLink
                     | PcTransition::IndirectMaskedOrProtectedReturn
             ),
@@ -694,17 +659,14 @@ fn opcode_traps_and_obligation_profiles_are_consistent() {
             entry.name
         );
     }
-    // Only opcodes that touch no register, vector register or guest memory
-    // stay outside private masking.
+    // Only opcodes that touch no register or guest memory stay outside
+    // private masking.
     let unmasked: BTreeSet<_> = OPCODES
         .iter()
         .filter(|entry| !entry.obligations.contains(&Obligation::PrivateMasking))
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(
-        unmasked,
-        BTreeSet::from(["HALT", "JMP", "PARBEGIN", "PAREND", "SETVL"])
-    );
+    assert_eq!(unmasked, BTreeSet::from(["HALT", "JMP"]));
     let call_helpers: BTreeSet<_> = OPCODES
         .iter()
         .filter(|entry| {
@@ -717,20 +679,14 @@ fn opcode_traps_and_obligation_profiles_are_consistent() {
         .collect();
     assert_eq!(call_helpers, BTreeSet::from(["JAL", "JALR", "JALS"]));
     assert_eq!(
-        opcode_entry(wide::control::JR).map(|entry| entry.pc),
-        Some(PcTransition::IndirectRegisterOrStrictTrap)
-    );
-    assert_eq!(
         opcode_entry(wide::control::HALT).map(|entry| entry.pc),
         Some(PcTransition::HaltOrStrictReturnTrap)
     );
-    for strict in [wide::control::JR, wide::control::HALT] {
-        assert!(
-            opcode_entry(strict)
-                .is_some_and(|entry| entry.direct_traps.contains(&"AssertionFailed")),
-            "forbidden protected forms trap"
-        );
-    }
+    assert!(
+        opcode_entry(wide::control::HALT)
+            .is_some_and(|entry| entry.direct_traps.contains(&"ControlFlowViolation")),
+        "HALT traps inside a protected contract call"
+    );
 }
 
 #[test]
@@ -1237,11 +1193,24 @@ fn trap_kinds_match_the_enum_source() {
 #[test]
 fn vm_errors_match_the_enum_source_and_trap_classification() {
     let inventory = vm_error_names();
+    let source = scan::read(ABI_ERROR);
     passes(check_enum_variants(
-        &scan::read(ABI_ERROR),
+        &source,
         "pub enum VMError",
-        &inventory,
+        &["Trap", "Deferred"],
     ));
+    for family in [VmErrorFamily::Trap, VmErrorFamily::Deferred] {
+        let entries: Vec<_> = VM_ERRORS
+            .iter()
+            .filter(|entry| entry.family == family)
+            .map(|entry| entry.variant)
+            .collect();
+        passes(check_enum_variants(
+            &source,
+            &format!("pub enum {}", family.name()),
+            &entries,
+        ));
+    }
     let samples = vm_error_samples();
     assert_eq!(
         samples
@@ -1257,7 +1226,8 @@ fn vm_errors_match_the_enum_source_and_trap_classification() {
             Some(kind) => assert_eq!(classified, kind, "{}", entry.variant),
             None => {
                 assert_eq!(entry.variant, "Metered");
-                assert_eq!(classified, IVM::classify_trap(sample.as_unmetered()));
+                assert!(matches!(sample.unmetered_trap(), Some(VmTrap::OutOfGas)));
+                assert_eq!(classified, VmTrapKind::OutOfGas);
             }
         }
     }
@@ -1295,14 +1265,28 @@ fn every_vm_error_projects_only_completed_deterministic_faults() {
         "UnsupportedProgramVersion",
         "UnsupportedProgramFeatureBits",
         "UnsupportedProgramAbiVersion",
+        "MissingMaxCycles",
+        "MaxCyclesWithoutZk",
         "ProgramVectorLengthTooLarge",
         "ArtifactAbiHashMismatch",
         "GenericSyscallNotAllowed",
     ];
+    // Faults only the C10 engine raises: the unkeyed accessor applies the projection of the
+    // interface profile, the baseline, whose wire enum has no tag for them; C10 has no wire
+    // family of its own yet (phase 5), so its projection has none either.
+    let c10_only = ["ControlFlowViolation", "RegisterIntegerOverflow"];
     let samples = vm_error_samples();
     assert_eq!(samples.len(), VM_ERROR_COUNT);
     for error in samples {
         let name = vm_error_variant_name(&error);
+        if c10_only.contains(&name) {
+            assert!(error.fault_kind().is_none(), "{name}");
+            assert!(
+                ivm_abi::IvmEngine::C10.fault_kind(&error).is_none(),
+                "{name}"
+            );
+            continue;
+        }
         assert_eq!(
             error.fault_kind().is_some(),
             !excluded.contains(&name),
@@ -1315,24 +1299,21 @@ fn every_vm_error_projects_only_completed_deterministic_faults() {
             );
         }
         let kind = error.fault_kind();
-        let wrapped = VMError::Metered {
-            gas: 17,
-            source: Box::new(error),
-        };
+        let wrapped = VMError::metered(17, error);
         assert_eq!(wrapped.fault_kind(), kind, "metering must preserve {name}");
     }
     use iroha_data_model::executor::fault::IvmFaultKindV1;
     for tag in 1..=13 {
         let code = NumericFaultV1::from_tag(tag).unwrap();
         assert_eq!(
-            VMError::NumericFault(code).fault_kind(),
+            VMError::Trap(VmTrap::NumericFault(code)).fault_kind(),
             Some(IvmFaultKindV1::Numeric(code))
         );
     }
     for tag in 1..=11 {
         let code = PointerAbiFaultV1::from_tag(tag).unwrap();
         assert_eq!(
-            VMError::PointerAbiFault(code).fault_kind(),
+            VMError::Trap(VmTrap::PointerAbiFault(code)).fault_kind(),
             Some(IvmFaultKindV1::PointerAbi(code))
         );
     }
@@ -1364,7 +1345,7 @@ fn producer_scope_files() -> Vec<String> {
 /// file never names the error type, which no construction can avoid.
 fn producer_code(file: &str) -> String {
     let text = scan::read(file);
-    if text.contains("VMError") {
+    if text.contains("VMError") || text.contains("VmTrap") || text.contains("VmDeferral") {
         scan::strip_line_comments(&scan::non_test_source(&text))
     } else {
         String::new()
@@ -1399,6 +1380,73 @@ fn check_vm_error_producers(files: &[String], read: &dyn Fn(&str) -> String) -> 
             recorded.keys().collect::<Vec<_>>()
         )
     })
+}
+
+#[test]
+fn carrier_origins_keep_post_run_verdicts_and_local_refusals_out_of_execution_traps() {
+    let origins = |path, variant| {
+        VM_ERROR_PRODUCERS
+            .iter()
+            .find(|file| file.path == path)
+            .expect("carrier error path has an explicit owner")
+            .groups
+            .iter()
+            .filter(|group| group.variants.contains(&variant))
+            .map(|group| group.origin)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        origins(
+            "crates/iroha_core/src/runtime/generic_carriers/execution.rs",
+            "PermissionDenied",
+        ),
+        vec![TrapOrigin::OutsideInvocation],
+    );
+    assert_eq!(
+        origins(
+            "crates/iroha_core/src/state/generic_carrier_storage.rs",
+            "PermissionDenied",
+        ),
+        vec![TrapOrigin::OutsideInvocation],
+    );
+    assert_eq!(
+        origins("crates/ivm/src/ivm/program_load.rs", "UnknownSyscall"),
+        vec![TrapOrigin::PrepareRejection],
+    );
+    assert_eq!(
+        origins("crates/ivm_abi/src/pointer_abi.rs", "AllocatorDeferred"),
+        vec![TrapOrigin::LocalDeferral],
+    );
+    for path in [
+        "crates/iroha_core/src/smartcontracts/ivm/host/generic_carrier.rs",
+        "crates/ivm/src/host/stateless_memory.rs",
+    ] {
+        for variant in ["AllocationDeferred", "AllocatorDeferred"] {
+            assert_eq!(origins(path, variant), vec![TrapOrigin::LocalDeferral]);
+        }
+    }
+    for variant in ["NoritoInvalid", "PermissionDenied"] {
+        assert_eq!(
+            origins(
+                "crates/iroha_core/src/smartcontracts/ivm/host/generic_carrier.rs",
+                variant,
+            ),
+            vec![
+                TrapOrigin::PrepareRejection,
+                TrapOrigin::SyscallTrap,
+                TrapOrigin::OutsideInvocation,
+            ],
+        );
+    }
+    for path in [
+        "crates/ivm/src/host/stateless_memory.rs",
+        "crates/ivm/src/ivm.rs",
+    ] {
+        assert_eq!(
+            origins(path, "PermissionDenied"),
+            vec![TrapOrigin::HostInvariant]
+        );
+    }
 }
 
 #[test]
@@ -1447,9 +1495,11 @@ fn vm_error_producers_match_every_constructing_source_file() {
         .filter(|sample| sample.execution_deferral().is_some())
         .map(|sample| {
             let origin = match sample.as_unmetered() {
-                VMError::HostUnavailable
-                | VMError::SyscallGasQuoteExceeded { .. }
-                | VMError::SyscallMeteringModeMismatch { .. } => TrapOrigin::HostInvariant,
+                VmErrorRef::Deferred(VmDeferral::HostUnavailable)
+                | VmErrorRef::Deferred(VmDeferral::SyscallGasQuoteExceeded { .. })
+                | VmErrorRef::Deferred(VmDeferral::SyscallMeteringModeMismatch { .. }) => {
+                    TrapOrigin::HostInvariant
+                }
                 _ => TrapOrigin::LocalDeferral,
             };
             (vm_error_variant_name(sample), origin)
@@ -1566,6 +1616,8 @@ fn trap_origins_distinguish_rejections_traps_invariants_and_deferrals() {
         VmTrapKind::UnsupportedProgramVersion,
         VmTrapKind::UnsupportedProgramFeatureBits,
         VmTrapKind::UnsupportedProgramAbiVersion,
+        VmTrapKind::MissingMaxCycles,
+        VmTrapKind::MaxCyclesWithoutZk,
         VmTrapKind::ProgramVectorLengthTooLarge,
         VmTrapKind::ArtifactAbiHashMismatch,
     ] {
@@ -1576,11 +1628,14 @@ fn trap_origins_distinguish_rejections_traps_invariants_and_deferrals() {
             "a rejected artifact has no trace"
         );
     }
-    for interpreter_only in [VmTrapKind::MissingHalt, VmTrapKind::InvalidVectorLength] {
-        assert_eq!(kind(interpreter_only).origins(), [InterpreterTrap]);
-    }
+    assert_eq!(kind(VmTrapKind::MissingHalt).origins(), [InterpreterTrap]);
+    // Checked register division and signed overflow raise numeric faults from
+    // the interpreter; the numeric syscalls raise them in trap mode.
+    assert_eq!(
+        kind(VmTrapKind::NumericFault).origins(),
+        [InterpreterTrap, SyscallTrap]
+    );
     for syscall_only in [
-        VmTrapKind::NumericFault,
         VmTrapKind::PointerAbiFault,
         VmTrapKind::ContractAbort,
         VmTrapKind::HostOutputBudgetExceeded,
@@ -1644,16 +1699,16 @@ fn trap_origins_distinguish_rejections_traps_invariants_and_deferrals() {
             );
         }
     }
-    // A shared cycle allowance exhausted by an earlier run is refused at
-    // entry; the executor relabels a failed migration run outside any
-    // invocation.
+    // A C10 run reaches its trace bound only in ZK mode, inside the loop; a baseline run also
+    // refuses at entry when an earlier run exhausted its shared cycle allowance. The executor
+    // relabels a failed migration run outside any invocation.
     assert_eq!(
         kind(VmTrapKind::ExceededMaxCycles).origins(),
         [InitializationTrap, InterpreterTrap, OutsideInvocation]
     );
     assert_eq!(
         kind(VmTrapKind::AssertionFailed).origins(),
-        [InitializationTrap, InterpreterTrap, OutsideInvocation]
+        [InterpreterTrap, OutsideInvocation]
     );
     assert_eq!(
         kind(VmTrapKind::InvalidOpcode).origins(),
@@ -1735,7 +1790,7 @@ fn numeric_and_pointer_faults_match_their_tag_decoders_and_enum_sources() {
             "contiguous stable tags"
         );
         assert_eq!(
-            IVM::classify_trap(&VMError::NumericFault(entry.fault)),
+            IVM::classify_trap(&VMError::Trap(VmTrap::NumericFault(entry.fault))),
             VmTrapKind::NumericFault
         );
     }
@@ -1763,7 +1818,7 @@ fn numeric_and_pointer_faults_match_their_tag_decoders_and_enum_sources() {
             "contiguous stable tags"
         );
         assert_eq!(
-            IVM::classify_trap(&VMError::PointerAbiFault(entry.fault)),
+            IVM::classify_trap(&VMError::Trap(VmTrap::PointerAbiFault(entry.fault))),
             VmTrapKind::PointerAbiFault
         );
     }
@@ -1828,8 +1883,7 @@ fn check_component_tokens(
         traps.extend(scan::tokens_after(&text, "VmTrapKind::"));
         ensure(
             scan::tokens_after(&text, "SYSCALL_").is_empty()
-                && !text.contains("wide::system::SCALL")
-                && !text.contains("wide::system::SYSTEM"),
+                && !text.contains("wide::system::SCALL"),
             || format!("{source} now references a syscall; record its relation and coverage"),
         )?;
     }
@@ -1884,19 +1938,19 @@ fn mutated_sources_fail_every_completeness_check() {
             "pub const MEAN: u8 = 0x2A;\n",
             "        pub const BRAND_NEW: u8 = 0x2B;\n",
         )),
-        "91 admitted opcode constants",
+        "59 admitted opcode constants",
     );
     rejects(
         check_opcode_constants(&remove_once(&instruction, "pub const MEAN: u8 = 0x2A;\n")),
-        "89 admitted opcode constants",
+        "57 admitted opcode constants",
     );
     rejects(
         check_opcode_constants(&insert_after(
             &instruction,
-            "pub const VALIDATE_FORMAT: u8 = 0x9F;\n",
-            "        pub const BRAND_NEW: u8 = 0x8F;\n",
+            "pub const SCALL: u8 = 0x60;\n    }\n",
+            "    pub mod extension {\n        pub const BRAND_NEW: u8 = 0x8F;\n    }\n",
         )),
-        "reserved ISO 20022 opcodes differ",
+        "an opcode constant lives outside the admitted opcode modules",
     );
 
     // Interpreter: a new dispatch arm, a new direct trap and a new fallible
@@ -1915,7 +1969,7 @@ fn mutated_sources_fail_every_completeness_check() {
         check_interpreter_dispatch(&insert_after(
             &interpreter,
             add_arm,
-            "                        return Err(VMError::OutOfMemory);\n",
+            "                        return Err(VMError::Trap(VmTrap::OutOfMemory));\n",
         )),
         "direct traps of ADD changed",
     );
@@ -1931,7 +1985,7 @@ fn mutated_sources_fail_every_completeness_check() {
         check_interpreter_dispatch(&insert_after(
             &interpreter,
             "// Fetch-Decode-Execute loop\n",
-            "                return Err(VMError::DecodeError);\n",
+            "                return Err(VMError::Trap(VmTrap::DecodeError));\n",
         )),
         "direct traps of run phase `step_preamble` changed",
     );
@@ -1960,7 +2014,7 @@ fn mutated_sources_fail_every_completeness_check() {
         check_interpreter_dispatch(&insert_after(
             &interpreter,
             entry_anchor,
-            "        if self.cycles > 0 { return Err(VMError::DecodeError); }\n",
+            "        if self.cycles > 0 { return Err(VMError::Trap(VmTrap::DecodeError)); }\n",
         )),
         "direct traps of run phase `invocation_entry` changed",
     );
@@ -1969,7 +2023,7 @@ fn mutated_sources_fail_every_completeness_check() {
         check_interpreter_dispatch(&insert_after(
             &interpreter,
             terminal_anchor,
-            "            if self.cycles == 0 { return Err(VMError::DecodeError); }\n",
+            "            if self.cycles == 0 { return Err(VMError::Trap(VmTrap::DecodeError)); }\n",
         )),
         "direct traps of run phase `terminal` changed",
     );
@@ -2012,7 +2066,7 @@ fn mutated_sources_fail_every_completeness_check() {
         check_root_call_initialization(&insert_after(
             &call_runtime,
             root_anchor,
-            "        if self.pc > 9 { return Err(VMError::OutOfMemory); }\n",
+            "        if self.pc > 9 { return Err(VMError::Trap(VmTrap::OutOfMemory)); }\n",
         )),
         "direct traps of run phase `root_call_initialization` changed",
     );
@@ -2077,13 +2131,15 @@ fn mutated_sources_fail_every_completeness_check() {
     };
     rejects(
         with(CALL_RUNTIME, &|code| {
-            format!("{code}\nfn brand_new() -> VMError {{ VMError::OutOfMemory }}\n")
+            format!("{code}\nfn brand_new() -> VMError {{ VMError::Trap(VmTrap::OutOfMemory) }}\n")
         }),
         "crates/ivm/src/call_runtime.rs constructs VMError::OutOfMemory without a reviewed origin",
     );
     rejects(
         with("crates/ivm/src/gas.rs", &|code| {
-            format!("{code}\nfn brand_new() -> crate::VMError {{ crate::VMError::OutOfGas }}\n")
+            format!(
+                "{code}\nfn brand_new() -> crate::VMError {{ crate::VMError::Trap(crate::error::VmTrap::OutOfGas) }}\n"
+            )
         }),
         "crates/ivm/src/gas.rs constructs VMError::OutOfGas without a reviewed origin",
     );
@@ -2095,13 +2151,13 @@ fn mutated_sources_fail_every_completeness_check() {
     );
     rejects(
         with("crates/ivm/src/contract_return_stack.rs", &|code| {
-            code.replace("VMError::AssertionFailed", "other_error()")
+            code.replace("VmTrap::CallDepthExceeded", "other_error()")
         }),
-        "crates/ivm/src/contract_return_stack.rs no longer constructs VMError::AssertionFailed",
+        "crates/ivm/src/contract_return_stack.rs no longer constructs VMError::CallDepthExceeded",
     );
     passes(with("crates/ivm/src/gas.rs", &|code| {
         format!(
-            "{code}\nfn is_out_of_gas(error: &crate::VMError) -> bool {{\n    matches!(error, crate::VMError::OutOfGas)\n}}\n"
+            "{code}\nfn is_out_of_gas(error: &crate::VMError) -> bool {{\n    matches!(error, crate::VMError::Trap(crate::error::VmTrap::OutOfGas))\n}}\n"
         )
     }));
 
@@ -2135,9 +2191,13 @@ fn mutated_sources_fail_every_completeness_check() {
         ),
         (
             &error_source,
-            "pub enum VMError",
-            vm_error_names(),
-            "pub enum VMError {\n",
+            "pub enum VmDeferral",
+            VM_ERRORS
+                .iter()
+                .filter(|e| e.family == VmErrorFamily::Deferred)
+                .map(|e| e.variant)
+                .collect(),
+            "pub enum VmDeferral {\n",
             "    HostUnavailable,\n",
         ),
         (
@@ -2186,8 +2246,8 @@ fn mutated_sources_fail_every_completeness_check() {
         })
     };
     rejects(
-        mutate(&|text| format!("{text}\nconst NEW: u8 = wide::crypto::SHA256BLOCK;\n")),
-        "SHA256BLOCK",
+        mutate(&|text| format!("{text}\nconst NEW: u8 = wide::memory::LDLIT;\n")),
+        "LDLIT",
     );
     rejects(
         mutate(&|text| text.replace("wide::arithmetic::GCD", "wide::arithmetic::ADD")),
@@ -2294,7 +2354,6 @@ fn component_claims_are_admitted_bounded_and_unregistered() {
         Some("rd = r0 only; linked calls are excluded")
     );
     assert!(restricted("private_dispatch", wide::control::JALR).is_some());
-    assert!(restricted("private_memory", wide::memory::LOAD128).is_some());
 }
 
 #[test]
@@ -2410,10 +2469,6 @@ fn open_semantics_are_unique_and_still_evidenced() {
     // Node-local limits that change an outcome are open, not silently bound.
     for (id, needle) in [
         (
-            "shared_cycle_allowance_node_local",
-            "pipeline.quarantine_tx_max_cycles",
-        ),
-        (
             "host_output_limits_node_local",
             "pipeline.overlay_max_instructions",
         ),
@@ -2453,9 +2508,9 @@ fn open_semantics_are_unique_and_still_evidenced() {
 #[test]
 fn coverage_is_derived_from_components_and_never_complete() {
     let counts = summary();
-    assert_eq!(counts.opcodes_uncovered + counts.opcodes_component_only, 90);
-    assert_eq!(counts.opcodes_component_only, 58);
-    assert_eq!(counts.opcodes_uncovered, 32);
+    assert_eq!(counts.opcodes_uncovered + counts.opcodes_component_only, 58);
+    assert_eq!(counts.opcodes_component_only, 55);
+    assert_eq!(counts.opcodes_uncovered, 3);
     assert_eq!(counts.components, COMPONENTS.len());
     for entry in OPCODES.iter() {
         let covered = components_for_opcode(entry.opcode).next().is_some();
@@ -2470,39 +2525,20 @@ fn coverage_is_derived_from_components_and_never_complete() {
             entry.name
         );
     }
-    assert_eq!(
-        opcode_coverage(wide::iso20022::MSG_CREATE),
-        CoverageStatus::Uncovered
-    );
+    // An unassigned opcode byte has no inventory entry and therefore no coverage.
+    assert_eq!(opcode_coverage(0x90), CoverageStatus::Uncovered);
     let uncovered: BTreeSet<_> = OPCODES
         .iter()
         .filter(|entry| opcode_coverage(entry.opcode) == CoverageStatus::Uncovered)
         .map(|entry| entry.name)
         .collect();
-    for name in [
-        "SCALL",
-        "SYSTEM",
-        "LDLIT",
-        "JR",
-        "HALT",
-        "SETVL",
-        "VADD32",
-        "PARBEGIN",
-        "PAREND",
-        "SHA256BLOCK",
-        "POSEIDON2",
-        "ED25519VERIFY",
-        "ASSERT",
-        "FADD",
-    ] {
-        assert!(uncovered.contains(name), "{name} has no proof component");
-    }
+    assert_eq!(
+        uncovered,
+        BTreeSet::from(["HALT", "LDLIT", "SCALL"]),
+        "opcodes without any proof component"
+    );
     for entry in OPCODES.iter() {
-        let uncovered_family = matches!(
-            entry.family,
-            OpcodeFamily::Vector | OpcodeFamily::Parallel | OpcodeFamily::Crypto | OpcodeFamily::Zk
-        ) || entry.effect == StepEffect::HostCall;
-        if uncovered_family {
+        if entry.effect == StepEffect::HostCall {
             assert_eq!(
                 opcode_coverage(entry.opcode),
                 CoverageStatus::Uncovered,
@@ -2512,10 +2548,8 @@ fn coverage_is_derived_from_components_and_never_complete() {
         }
     }
     for entry in TRAP_KINDS.iter() {
-        let expected = if matches!(
-            entry.kind,
-            VmTrapKind::OutOfGas | VmTrapKind::AssertionFailed
-        ) {
+        // The step AIR component proves checked-division numeric faults and gas exhaustion.
+        let expected = if matches!(entry.kind, VmTrapKind::OutOfGas | VmTrapKind::NumericFault) {
             CoverageStatus::ComponentOnly
         } else {
             CoverageStatus::Uncovered
@@ -2594,8 +2628,6 @@ fn obligation_classes_cover_the_acceptance_terms_and_are_all_used() {
         "faults",
         "gas",
         "padding",
-        "vector",
-        "parallel",
         "precompile",
         "continuation",
         "proof_composition",
@@ -2687,8 +2719,7 @@ fn rendered_inventory_matches_the_tracked_artifact() {
     for file in VM_ERROR_PRODUCERS {
         assert!(rendered.contains(file.path), "{} is rendered", file.path);
     }
-    assert_eq!(rows("opcodes"), 90);
-    assert_eq!(rows("reserved_opcodes"), RESERVED_OPCODES.len());
+    assert_eq!(rows("opcodes"), 58);
     assert_eq!(rows("syscalls"), syscalls::abi_syscall_list().len());
     assert_eq!(rows("host_private_syscalls"), HOST_PRIVATE_SYSCALLS.len());
     assert_eq!(rows("syscall_relations"), SyscallRelation::COUNT);
@@ -2727,7 +2758,7 @@ fn rendered_inventory_matches_the_tracked_artifact() {
     }
     assert_eq!(
         statuses,
-        90 + 4 * SYSCALLS.len()
+        58 + 4 * SYSCALLS.len()
             + TRAP_KINDS.len()
             + NUMERIC_FAULTS.len()
             + POINTER_ABI_FAULTS.len()

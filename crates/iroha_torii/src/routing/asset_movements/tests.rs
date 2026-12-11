@@ -15,6 +15,7 @@ use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     account::Account,
     asset::{AssetBalancePolicy, AssetBalanceScope, AssetDefinition, AssetId},
+    block::execution_output::TransactionResultRef,
     domain::Domain,
     isi::{
         Burn, Mint, Register, Transfer, TransferAssetBatch, TransferAssetBatchEntry,
@@ -661,7 +662,7 @@ fn loads_come_from_the_issuance_that_names_their_transaction() {
     let transaction = BorrowedNetworkTransaction {
         entrypoint: &entrypoint,
         entrypoint_hash: entrypoint.hash(),
-        result: &result,
+        result: TransactionResultRef::Baseline(&result),
     };
     // The issuance names another transaction: a later reuse of the request id moved nothing.
     let earlier = ledger.issuance(&payer, 103_225, None, ([0x77; 32], 7));
@@ -699,7 +700,7 @@ fn loads_come_from_the_issuance_that_names_their_transaction() {
     let rejected = BorrowedNetworkTransaction {
         entrypoint: &entrypoint,
         entrypoint_hash: entrypoint.hash(),
-        result: &failed,
+        result: TransactionResultRef::Baseline(&failed),
     };
     let app = crate::tests_runtime_handlers::mk_app_state_for_tests();
     let view = app.state.view();
@@ -865,6 +866,182 @@ fn unloads_and_fees_pay_once_from_the_transaction_their_record_names() {
 }
 
 #[test]
+fn suffix_finalize_pays_once_and_begin_and_append_move_nothing() {
+    use iroha_core::kagemusha_wallet_v1::suffix::SuffixCharge;
+    use iroha_data_model::kagemusha::kagemusha_wallet_suffix_unload_v1::{
+        KagemushaWalletSuffixDigestRoleV1, kagemusha_wallet_suffix_digest_v1,
+        kagemusha_wallet_suffix_payout_source_v1,
+    };
+    let mut ledger = LedgerFixture::new();
+    let holder = account(0x63);
+    let beneficiary = account(0x64);
+    let authority = [0x77; 32];
+    let unload = kagemusha_wallet_suffix_digest_v1(KagemushaWalletSuffixDigestRoleV1::Unload, &[1]);
+    let paying = [0x83; 32];
+    let payout = KagemushaWalletPayoutRecordV1 {
+        key: KagemushaWalletPayoutKeyV1::Unload([0x54; 32]),
+        source: kagemusha_wallet_suffix_payout_source_v1(&authority, &unload),
+        amount: 2_000,
+        transaction: paying,
+    };
+    ledger.insert(payout.key.ledger_key(ledger.scheme), &payout);
+    ledger.insert(
+        final_key(ledger.scheme, authority),
+        &SuffixFinal {
+            version: 1,
+            wallet: WALLET,
+            asset: ledger.asset,
+            ordinal: 3,
+            unload,
+            payout,
+            account: holder.clone(),
+            account_payout: 1_950,
+            charge: Some(SuffixCharge {
+                beneficiary: beneficiary.clone(),
+                amount: 50,
+            }),
+        },
+    );
+    let stage = |action| KagemushaWalletLedgerV1::new(ledger.scheme, action);
+    let finalize = stage(KagemushaWalletLedgerActionV1::SuffixUnloadFinalize {
+        wallet: WALLET,
+        authority,
+        account: holder.clone(),
+        ordinal: 3,
+        unload: vec![1],
+    });
+    let mut out = Vec::new();
+    let mut credited = BTreeSet::new();
+    offline_instruction_movements(
+        &finalize,
+        (paying, 9),
+        &ledger.rows,
+        &mut credited,
+        &mut out,
+    )
+    .unwrap();
+    // The same Finalize twice in one transaction is paid once.
+    offline_instruction_movements(
+        &finalize,
+        (paying, 9),
+        &ledger.rows,
+        &mut credited,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        offline_rows(&out),
+        [
+            (
+                Kind::OfflineUnload,
+                Some(ledger.reserve.to_string()),
+                Some(holder.to_string()),
+                "19.5".to_owned()
+            ),
+            (
+                Kind::OfflineCharge,
+                Some(ledger.reserve.to_string()),
+                Some(beneficiary.to_string()),
+                "0.5".to_owned()
+            ),
+        ]
+    );
+    // An exact retry in a later transaction finds the original payout and moves nothing.
+    let mut retry = Vec::new();
+    offline_instruction_movements(
+        &finalize,
+        ([0x84; 32], 10),
+        &ledger.rows,
+        &mut BTreeSet::new(),
+        &mut retry,
+    )
+    .unwrap();
+    assert!(retry.is_empty());
+    // Begin and Append move nothing, even in the paying transaction.
+    for action in [
+        KagemushaWalletLedgerActionV1::SuffixUnloadBegin {
+            wallet: WALLET,
+            authority,
+            account: holder.clone(),
+            ordinal: 0,
+            header: vec![1],
+            anchor: vec![2],
+        },
+        KagemushaWalletLedgerActionV1::SuffixUnloadAppend {
+            wallet: WALLET,
+            authority,
+            account: holder.clone(),
+            ordinal: 1,
+            chunk: vec![3],
+        },
+    ] {
+        let mut rows = Vec::new();
+        offline_instruction_movements(
+            &stage(action),
+            (paying, 9),
+            &ledger.rows,
+            &mut BTreeSet::new(),
+            &mut rows,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+    }
+    // A different frame or ordinal cannot borrow a retained payout's movement.
+    for (ordinal, unload) in [(2, vec![1]), (3, vec![2])] {
+        assert!(
+            offline_instruction_movements(
+                &stage(KagemushaWalletLedgerActionV1::SuffixUnloadFinalize {
+                    wallet: WALLET,
+                    authority,
+                    account: holder.clone(),
+                    ordinal,
+                    unload,
+                }),
+                (paying, 9),
+                &ledger.rows,
+                &mut BTreeSet::new(),
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+    }
+    // A Finalize with no Final row paid nothing; one naming another account than its row is
+    // an inconsistent block.
+    let mut rows = Vec::new();
+    offline_instruction_movements(
+        &stage(KagemushaWalletLedgerActionV1::SuffixUnloadFinalize {
+            wallet: WALLET,
+            authority: [0x79; 32],
+            account: holder.clone(),
+            ordinal: 3,
+            unload: vec![1],
+        }),
+        (paying, 9),
+        &ledger.rows,
+        &mut BTreeSet::new(),
+        &mut rows,
+    )
+    .unwrap();
+    assert!(rows.is_empty());
+    assert!(
+        offline_instruction_movements(
+            &stage(KagemushaWalletLedgerActionV1::SuffixUnloadFinalize {
+                wallet: WALLET,
+                authority,
+                account: beneficiary.clone(),
+                ordinal: 3,
+                unload: vec![1],
+            }),
+            (paying, 9),
+            &ledger.rows,
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn offline_rows_render_the_contract_json() {
     let mut ledger = LedgerFixture::new();
     let payer = account(0x41);
@@ -1012,6 +1189,515 @@ fn offline_rows_render_the_contract_json() {
     }
 }
 
+/// The Spartan native Unload claim original (`zk_spartan` `native_unload.rs`), written here with
+/// its public terms only. The ledger verifies the proof fields before it writes a payout record
+/// and the index reads only the terms, so empty placeholders stand in for the proofs.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha.research.kagemusha_spartan.native.UnloadClaim.v1")]
+#[derive(norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize)]
+struct SpartanUnloadClaim {
+    version: u16,
+    parameter_id: [u8; 32],
+    credential: Vec<u8>,
+    issuer_certificate: Vec<u8>,
+    profile: Vec<u8>,
+    pair: Vec<u8>,
+    statement: Vec<u8>,
+    receipt: Vec<u8>,
+    destinations: iroha_core_zk::kagemusha_spartan_native::native::UnloadDestinations,
+}
+
+/// One canonical Pallas base field word of a Spartan statement holding `value`.
+fn statement_word(value: u128) -> [u8; 32] {
+    let mut word = [0; 32];
+    word[..16].copy_from_slice(&value.to_le_bytes());
+    word
+}
+
+/// The nullifier word of Spartan fixture `seed`; its zero top byte keeps it a canonical element.
+fn spartan_nullifier(seed: u8) -> [u8; 32] {
+    let mut nullifier = [seed; 32];
+    nullifier[31] = 0;
+    nullifier
+}
+
+impl LedgerFixture {
+    /// A Spartan Unload of `face` atomic units under nullifier `seed`, paying `holder` and, when
+    /// quoted, the online charge to its beneficiary, with the statement words the ledger reads.
+    fn spartan_unload(
+        &self,
+        seed: u8,
+        holder: &AccountId,
+        face: u128,
+        charge: Option<(&AccountId, u128)>,
+    ) -> UnloadKagemushaSpartanV1 {
+        let mut statement = [[0_u8; 32]; 26];
+        statement[16] = statement_word(6);
+        statement[17] = spartan_nullifier(seed);
+        statement[19] = statement_word(face);
+        statement[20] = statement_word(charge.map_or(0, |(_, online_charge)| online_charge));
+        let charge = charge.map_or(
+            KagemushaWalletUnloadChargeV1::None,
+            |(beneficiary, online_charge)| {
+                let mut signature = [0_u8; 64];
+                signature[31] = 1;
+                signature[63] = 1;
+                KagemushaWalletUnloadChargeV1::Quoted {
+                    quote: KagemushaWalletChargeQuoteV1 {
+                        body: KagemushaWalletChargeQuoteBodyV1 {
+                            version: 1,
+                            scheme_id: self.scheme,
+                            asset_digest: self.asset,
+                            wallet_id: WALLET,
+                            kind: KagemushaWalletChargeKindV1::Unload,
+                            ordinal: 0,
+                            net_amount: face,
+                            online_charge,
+                            beneficiary_account_digest: kagemusha_wallet_account_digest_v1(
+                                beneficiary,
+                            )
+                            .unwrap(),
+                            issued_at_ms: 1,
+                            signer_certificate: [0x01; 32],
+                        },
+                        signature: KagemushaDeviceSignatureV1::from_raw_bytes(&signature).unwrap(),
+                    },
+                    beneficiary: beneficiary.clone(),
+                }
+            },
+        );
+        let claim = SpartanUnloadClaim {
+            version: 1,
+            parameter_id: [0x5a; 32],
+            credential: vec![0; 596],
+            issuer_certificate: Vec::new(),
+            profile: Vec::new(),
+            pair: Vec::new(),
+            statement: statement.concat(),
+            receipt: Vec::new(),
+            destinations: iroha_core_zk::kagemusha_spartan_native::native::UnloadDestinations {
+                account: holder.clone(),
+                charge,
+                quote_certificate: Vec::new(),
+            },
+        };
+        UnloadKagemushaSpartanV1 {
+            scheme: self.scheme,
+            asset: self.asset,
+            manifest_digest: [0x5b; 32],
+            claim: norito::encode_canonical_with_layout(&claim, norito::core::WireLayout::Fixed)
+                .unwrap(),
+        }
+    }
+
+    /// The payout record `settle_unload` writes when `unload` pays in `transaction`: keyed by its
+    /// nullifier `seed`, for its `face` amount, with the claim digest as source.
+    fn pay_spartan(
+        &mut self,
+        unload: &UnloadKagemushaSpartanV1,
+        (seed, face): (u8, u128),
+        transaction: [u8; 32],
+    ) {
+        let (source, ..) = NativeEngine::unload_payout_terms(&unload.claim).unwrap();
+        let record = KagemushaWalletPayoutRecordV1 {
+            key: KagemushaWalletPayoutKeyV1::Unload(spartan_nullifier(seed)),
+            source,
+            amount: face,
+            transaction,
+        };
+        self.insert(record.key.ledger_key(self.scheme), &record);
+    }
+
+    /// `instructions` signed by the account of `seed`, as one External entrypoint decoded from
+    /// its versioned wire original, as a node reads it back from a committed block.
+    fn signed(&self, seed: u8, instructions: Vec<InstructionBox>) -> TransactionEntrypoint {
+        use iroha_version::codec::{DecodeVersioned as _, EncodeVersioned as _};
+        let signed = TransactionBuilder::new(
+            self.network,
+            account(seed),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions(instructions)
+        .sign(key(seed).private_key());
+        let decoded = iroha_data_model::transaction::SignedTransaction::decode_all_versioned(
+            &signed.encode_versioned(),
+        )
+        .expect("the instruction registry decodes the signed original");
+        assert_eq!(decoded.hash_as_entrypoint(), signed.hash_as_entrypoint());
+        TransactionEntrypoint::External(decoded)
+    }
+
+    /// The signer and movements of `entrypoint` committed at `height` with `result`.
+    fn project(
+        &self,
+        entrypoint: &TransactionEntrypoint,
+        result: &TransactionResult,
+        height: u64,
+    ) -> Result<Option<(String, Vec<Movement>)>, crate::Error> {
+        let app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let view = app.state.view();
+        let transaction = BorrowedNetworkTransaction {
+            entrypoint,
+            entrypoint_hash: entrypoint.hash(),
+            result: TransactionResultRef::Baseline(result),
+        };
+        project_transaction(
+            &transaction,
+            height,
+            view.world(),
+            &self.rows,
+            &self.network,
+            &mut MultisigHistoryBudget::new(64, 1 << 20),
+        )
+    }
+}
+
+fn entrypoint_bytes(entrypoint: &TransactionEntrypoint) -> [u8; 32] {
+    *entrypoint.hash().as_ref()
+}
+
+#[test]
+fn a_spartan_unload_projects_the_rows_of_an_original_family_unload() {
+    let mut ledger = LedgerFixture::new();
+    let holder = account(0x61);
+    let beneficiary = account(0x62);
+    let succeeded = TransactionResult::new(Ok(Vec::new()));
+    let unload = ledger.spartan_unload(0x51, &holder, 2_000, Some((&beneficiary, 50)));
+    // The claim's own terms: its nullifier keys the payout, its face amount is the total and its
+    // quote splits that total between the account and the charge beneficiary.
+    let claim = PayoutClaim::spartan_unload(&unload).unwrap();
+    assert_eq!(
+        claim.key,
+        KagemushaWalletPayoutKeyV1::Unload(spartan_nullifier(0x51))
+    );
+    assert_eq!(
+        (claim.scheme, claim.asset, claim.amount),
+        (ledger.scheme, ledger.asset, 2_000)
+    );
+    assert_eq!(
+        claim.payees,
+        [
+            (holder.clone(), 1_950, Kind::OfflineUnload),
+            (beneficiary.clone(), 50, Kind::OfflineCharge),
+        ]
+    );
+    let entrypoint = ledger.signed(0x61, vec![unload.clone().into()]);
+    let paying = entrypoint_bytes(&entrypoint);
+    assert!(
+        ledger
+            .project(&entrypoint, &succeeded, 12)
+            .unwrap()
+            .is_none(),
+        "no payout record: nothing was paid"
+    );
+    ledger.pay_spartan(&unload, (0x51, 2_000), paying);
+    let (authority, movements) = ledger
+        .project(&entrypoint, &succeeded, 12)
+        .unwrap()
+        .expect("a paid Spartan Unload moves value");
+    assert_eq!(authority, holder.to_string(), "the authority is the signer");
+    // An original-family Unload with the same payout record projects exactly these movements.
+    let mut original = ledger.unload(
+        0x51,
+        (holder.clone(), 1_950),
+        Some((beneficiary.clone(), 50)),
+    );
+    original.key = claim.key;
+    original.source = claim.source;
+    let mut original_movements = Vec::new();
+    original
+        .movements(
+            paying,
+            &ledger.rows,
+            &mut BTreeSet::new(),
+            &mut original_movements,
+        )
+        .unwrap();
+    assert_eq!(movements, original_movements);
+    assert_eq!(
+        offline_rows(&movements),
+        [
+            (
+                Kind::OfflineUnload,
+                Some(ledger.reserve.to_string()),
+                Some(holder.to_string()),
+                "19.5".to_owned()
+            ),
+            (
+                Kind::OfflineCharge,
+                Some(ledger.reserve.to_string()),
+                Some(beneficiary.to_string()),
+                "0.5".to_owned()
+            ),
+        ]
+    );
+    // The rows a reader gets: one OFFLINE_UNLOAD to the holder, then its charge.
+    let definition = ledger.definition.to_string();
+    let mut folded = folded_transaction(0, None, movements);
+    folded.tx_hash = hex::encode(paying);
+    folded.authority = authority;
+    let mut index = AssetMovementIndex::new(MAX_ROWS);
+    index.append(block(12, vec![folded]));
+    let rows = walk(
+        &index,
+        &definition,
+        &ListQuery::new(),
+        &DataspaceReadVisibility::all_for_tests(),
+    );
+    let (reserve, holder_text, beneficiary_text) = (
+        ledger.reserve.to_string(),
+        holder.to_string(),
+        beneficiary.to_string(),
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|row| (
+                row["kind"].as_str().unwrap(),
+                row["from_account_id"].as_str().unwrap(),
+                row["to_account_id"].as_str().unwrap(),
+                row["amount"].as_str().unwrap(),
+                row["movement_index"].as_u64().unwrap(),
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "OFFLINE_CHARGE",
+                reserve.as_str(),
+                beneficiary_text.as_str(),
+                "0.5",
+                1
+            ),
+            (
+                "OFFLINE_UNLOAD",
+                reserve.as_str(),
+                holder_text.as_str(),
+                "19.5",
+                0
+            ),
+        ]
+    );
+    for row in &rows {
+        assert_eq!(row["tx_hash"].as_str(), Some(hex::encode(paying).as_str()));
+        assert_eq!(
+            row["id"].as_str().unwrap(),
+            format!(
+                "{}:{}",
+                hex::encode(paying),
+                row["movement_index"].as_u64().unwrap()
+            )
+        );
+        assert_eq!(row["authority"].as_str(), Some(holder_text.as_str()));
+        assert_eq!(
+            row["asset_definition_id"].as_str(),
+            Some(definition.as_str())
+        );
+        assert_eq!(row["result_ok"].as_bool(), Some(true));
+    }
+    println!(
+        "Spartan Unload OFFLINE_UNLOAD row: {}",
+        norito::json::to_json(&Value::Object(rows[1].clone())).unwrap()
+    );
+
+    // Without a quote the account receives the whole face amount; a whole-charge Unload pays only
+    // its charge.
+    for (seed, face, charge, expected) in [
+        (
+            0x52,
+            800,
+            None,
+            vec![(
+                Kind::OfflineUnload,
+                Some(ledger.reserve.to_string()),
+                Some(holder.to_string()),
+                "8".to_owned(),
+            )],
+        ),
+        (
+            0x53,
+            7,
+            Some((&beneficiary, 7)),
+            vec![(
+                Kind::OfflineCharge,
+                Some(ledger.reserve.to_string()),
+                Some(beneficiary.to_string()),
+                "0.07".to_owned(),
+            )],
+        ),
+    ] {
+        let unload = ledger.spartan_unload(seed, &holder, face, charge);
+        let entrypoint = ledger.signed(0x61, vec![unload.clone().into()]);
+        ledger.pay_spartan(&unload, (seed, face), entrypoint_bytes(&entrypoint));
+        let (_, movements) = ledger
+            .project(&entrypoint, &succeeded, 13)
+            .unwrap()
+            .unwrap();
+        assert_eq!(offline_rows(&movements), expected, "Unload {seed:#x}");
+    }
+}
+
+#[test]
+fn a_spartan_unload_pays_once_however_its_claim_or_block_is_replayed() {
+    let mut ledger = LedgerFixture::new();
+    let holder = account(0x61);
+    let beneficiary = account(0x62);
+    let succeeded = TransactionResult::new(Ok(Vec::new()));
+    let unload = ledger.spartan_unload(0x54, &holder, 2_000, Some((&beneficiary, 50)));
+    // The same claim twice in the paying transaction, then an exact retry in a later one.
+    let paying = ledger.signed(0x61, vec![unload.clone().into(), unload.clone().into()]);
+    let retry = ledger.signed(0x63, vec![unload.clone().into()]);
+    assert_ne!(entrypoint_bytes(&paying), entrypoint_bytes(&retry));
+    ledger.pay_spartan(&unload, (0x54, 2_000), entrypoint_bytes(&paying));
+    let (_, paid) = ledger.project(&paying, &succeeded, 12).unwrap().unwrap();
+    assert_eq!(
+        offline_rows(&paid),
+        [
+            (
+                Kind::OfflineUnload,
+                Some(ledger.reserve.to_string()),
+                Some(holder.to_string()),
+                "19.5".to_owned()
+            ),
+            (
+                Kind::OfflineCharge,
+                Some(ledger.reserve.to_string()),
+                Some(beneficiary.to_string()),
+                "0.5".to_owned()
+            ),
+        ],
+        "a claim repeated in one transaction is paid once"
+    );
+    assert!(
+        ledger.project(&retry, &succeeded, 13).unwrap().is_none(),
+        "the retry finds the original payout and moved nothing"
+    );
+    // Folding the same committed blocks again, as after a restart or a replaced chain, reproduces
+    // the same rows instead of adding to them.
+    let fold = || {
+        let mut index = AssetMovementIndex::new(MAX_ROWS);
+        for (height, entrypoint) in [(12, &paying), (13, &retry)] {
+            let transactions = ledger
+                .project(entrypoint, &succeeded, height)
+                .unwrap()
+                .map(|(authority, movements)| {
+                    let mut folded = folded_transaction(0, None, movements);
+                    folded.tx_hash = hex::encode(entrypoint_bytes(entrypoint));
+                    folded.authority = authority;
+                    folded
+                })
+                .into_iter()
+                .collect();
+            index.append(block(usize::try_from(height).unwrap(), transactions));
+        }
+        walk(
+            &index,
+            &ledger.definition.to_string(),
+            &ListQuery::new(),
+            &DataspaceReadVisibility::all_for_tests(),
+        )
+    };
+    let rows = fold();
+    assert_eq!(fold(), rows);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["kind"].as_str() == Some("OFFLINE_UNLOAD"))
+            .count(),
+        1
+    );
+    assert!(rows.iter().all(
+        |row| row["tx_hash"].as_str() == Some(hex::encode(entrypoint_bytes(&paying)).as_str())
+    ));
+}
+
+#[test]
+fn failed_spartan_unloads_and_inconsistent_claims_move_nothing() {
+    let mut ledger = LedgerFixture::new();
+    let holder = account(0x61);
+    let unload = ledger.spartan_unload(0x55, &holder, 2_000, None);
+    let entrypoint = ledger.signed(0x61, vec![unload.clone().into()]);
+    // Even a payout record naming the transaction cannot give a failed transaction a row.
+    ledger.pay_spartan(&unload, (0x55, 2_000), entrypoint_bytes(&entrypoint));
+    let failed = TransactionResult::new(Err(
+        iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+            iroha_data_model::ValidationFail::NotPermitted("fixture".to_owned()),
+        ),
+    ));
+    assert!(ledger.project(&entrypoint, &failed, 12).unwrap().is_none());
+    // In a successful transaction, a claim that is not a canonical Spartan Unload, or a record for
+    // other terms, is an inconsistent block rather than a silently missing row.
+    let mut trailing = unload.clone();
+    trailing.claim.push(0);
+    assert!(PayoutClaim::spartan_unload(&trailing).is_err());
+    let mut other_kind = unload.clone();
+    other_kind.claim = {
+        let mut changed = ledger.spartan_unload(0x55, &holder, 2_000, None);
+        let mut claim: SpartanUnloadClaim =
+            norito::decode_canonical_with_layout(&changed.claim, norito::core::WireLayout::Fixed)
+                .unwrap();
+        claim.statement[16 * 32] = 5;
+        changed.claim =
+            norito::encode_canonical_with_layout(&claim, norito::core::WireLayout::Fixed).unwrap();
+        changed.claim
+    };
+    assert!(PayoutClaim::spartan_unload(&other_kind).is_err());
+    let altered = ledger.spartan_unload(0x56, &holder, 2_000, None);
+    let altered_entrypoint = ledger.signed(0x61, vec![altered.clone().into()]);
+    ledger.pay_spartan(
+        &altered,
+        (0x56, 1_999),
+        entrypoint_bytes(&altered_entrypoint),
+    );
+    assert!(
+        ledger
+            .project(
+                &altered_entrypoint,
+                &TransactionResult::new(Ok(Vec::new())),
+                12
+            )
+            .is_err()
+    );
+}
+
+/// A genuine charged Spartan Unload claim and its signed review, as the Spartan native suite
+/// writes them under `KAGEMUSHA_SPARTAN_TEST_OUTPUT`: the terms the index reads are the reviewed
+/// ones (`append_review`: asset, nullifier, ordinal, face, charge, net, quote digest, account
+/// digest, beneficiary digest, ...).
+#[test]
+#[ignore = "reads the genuine claim directory named by KAGEMUSHA_SPARTAN_UNLOAD_CLAIM_DIR"]
+fn a_genuine_spartan_unload_claim_reads_its_reviewed_terms() {
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("KAGEMUSHA_SPARTAN_UNLOAD_CLAIM_DIR")
+            .expect("KAGEMUSHA_SPARTAN_UNLOAD_CLAIM_DIR names a genuine claim directory"),
+    );
+    let claim = std::fs::read(directory.join("signed-unload-claim.norito")).unwrap();
+    let review = std::fs::read(directory.join("charged-unload-review.bin")).unwrap();
+    let (digest, nullifier, amount, destinations) =
+        NativeEngine::unload_payout_terms(&claim).unwrap();
+    let online_charge = destinations
+        .charge
+        .quote()
+        .map_or(0, |quote| quote.body.online_charge);
+    let account_payout = kagemusha_wallet_unload_account_payout_v1(amount, online_charge).unwrap();
+    assert_eq!(&review[163..195], &nullifier);
+    assert_eq!(&review[211..227], &amount.to_le_bytes());
+    assert_eq!(&review[227..243], &online_charge.to_le_bytes());
+    assert_eq!(&review[243..259], &account_payout.to_le_bytes());
+    assert_eq!(
+        &review[291..323],
+        &kagemusha_wallet_account_digest_v1(&destinations.account).unwrap()
+    );
+    assert_eq!(
+        &review[323..355],
+        &kagemusha_wallet_account_digest_v1(destinations.charge.beneficiary().unwrap()).unwrap()
+    );
+    println!(
+        "genuine Spartan Unload claim {} bytes: digest {}, nullifier {}, face {amount}, account {account_payout}, charge {online_charge}",
+        claim.len(),
+        hex::encode(digest),
+        hex::encode(nullifier)
+    );
+}
+
 /// A real certified chain with ordinary, failed, batch and multisig-executed movements.
 struct ChainFixture {
     chain: CertifiedTestChain,
@@ -1074,7 +1760,9 @@ impl ChainFixture {
             .view()
             .world()
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| {
+                account.id().class() == iroha_data_model::account::AccountClass::Multisig
+            })
             .expect("native registered multisig account")
             .id()
             .clone();

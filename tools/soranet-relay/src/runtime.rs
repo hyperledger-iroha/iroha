@@ -101,9 +101,9 @@ use iroha_data_model::soranet::{
     vpn::{
         VPN_CELL_LEN, VPN_DEFAULT_TUNNEL_MTU_BYTES, VPN_RELAY_MLDSA65_PUBLIC_KEY_BYTES_V1,
         VPN_USAGE_VOUCHER_CONTROL_MAGIC, VpnCellClassV1, VpnCellV1, VpnFlowLabelV1,
-        VpnHelperTicketError, VpnHelperTicketV1, VpnSignedSessionReceiptV1, VpnTariffV1,
-        VpnUsageVoucherEnvelopeV1, VpnUsageVoucherV1, derive_vpn_session_address_plan_v1,
-        vpn_tariff_meter_hash_v1,
+        VpnHelperTicketError, VpnHelperTicketV1, VpnPaddedCellV1, VpnSignedSessionReceiptV1,
+        VpnTariffV1, VpnUsageVoucherEnvelopeV1, VpnUsageVoucherV1,
+        derive_vpn_session_address_plan_v1, vpn_tariff_meter_hash_v1,
     },
 };
 use iroha_model_base::metadata::Metadata;
@@ -1473,9 +1473,26 @@ impl VpnVoucherAuthorization {
         Ok(())
     }
 }
+const VPN_PACKET_PREFIX_LEN: usize = size_of::<u16>();
+
+/// A validated packet, including the length prefix used on both sides of the relay.
+#[derive(Debug)]
+struct VpnPacketFrame<'a> {
+    wire: &'a [u8],
+}
+
+impl VpnPacketFrame<'_> {
+    fn payload_len(&self) -> u64 {
+        u64::try_from(self.wire.len() - VPN_PACKET_PREFIX_LEN)
+            .expect("first-release VPN packets are bounded by u16")
+    }
+}
+
 #[derive(Debug, Default)]
 struct VpnPacketStreamDecoder {
     buffer: Vec<u8>,
+    // The next read can reclaim this prefix after the borrowed packet slices expire.
+    consumed: usize,
     expected_len: Option<usize>,
 }
 impl VpnPacketStreamDecoder {
@@ -1483,7 +1500,7 @@ impl VpnPacketStreamDecoder {
         &mut self,
         payload: &[u8],
         max_packet_len: usize,
-    ) -> Result<Vec<Vec<u8>>, VpnBackendBridgeError> {
+    ) -> Result<Vec<VpnPacketFrame<'_>>, VpnBackendBridgeError> {
         if payload.is_empty() {
             return Err(VpnBackendBridgeError::UsageVoucher(
                 "vpn data cells must carry packet-stream progress".to_owned(),
@@ -1502,47 +1519,43 @@ impl VpnPacketStreamDecoder {
         &mut self,
         framed: &[u8],
         max_packet_len: usize,
-    ) -> Result<Vec<Vec<u8>>, VpnBackendBridgeError> {
+    ) -> Result<Vec<VpnPacketFrame<'_>>, VpnBackendBridgeError> {
+        if self.consumed == self.buffer.len() {
+            self.buffer.clear();
+        } else if self.consumed != 0 {
+            self.buffer.drain(..self.consumed);
+        }
+        self.consumed = 0;
         self.buffer.extend_from_slice(framed);
         let mut packets = Vec::new();
         loop {
-            if self.expected_len.is_none() {
-                if self.buffer.len() < 2 {
+            let remaining = &self.buffer[self.consumed..];
+            let packet_len = if let Some(len) = self.expected_len {
+                len
+            } else {
+                let Some(prefix) = remaining.first_chunk::<VPN_PACKET_PREFIX_LEN>() else {
                     break;
-                }
-                let packet_len = usize::from(u16::from_be_bytes([self.buffer[0], self.buffer[1]]));
-                self.buffer.drain(..2);
+                };
+                let packet_len = usize::from(u16::from_be_bytes(*prefix));
                 if packet_len == 0 || packet_len > max_packet_len {
-                    self.buffer.clear();
+                    self.consumed = self.buffer.len();
                     return Err(VpnBackendBridgeError::BackendControl(format!(
                         "vpn packet-stream frame length {packet_len} is outside 1..={max_packet_len}"
                     )));
                 }
+                packet_len
+            };
+            // Retain the original prefix even when the body spans several reads.
+            let Some(wire) = remaining.get(..VPN_PACKET_PREFIX_LEN + packet_len) else {
                 self.expected_len = Some(packet_len);
-            }
-            let packet_len = self
-                .expected_len
-                .expect("packet length is established before payload decoding");
-            if self.buffer.len() < packet_len {
                 break;
-            }
-            packets.push(self.buffer.drain(..packet_len).collect());
+            };
+            packets.push(VpnPacketFrame { wire });
+            self.consumed += wire.len();
             self.expected_len = None;
         }
         Ok(packets)
     }
-}
-fn encode_vpn_packet_stream_frame(packet: &[u8]) -> Result<Vec<u8>, VpnBackendBridgeError> {
-    let packet_len = u16::try_from(packet.len()).map_err(|_| {
-        VpnBackendBridgeError::BackendControl(format!(
-            "vpn packet length {} exceeds the first-release framing limit",
-            packet.len()
-        ))
-    })?;
-    let mut framed = Vec::with_capacity(2 + packet.len());
-    framed.extend_from_slice(&packet_len.to_be_bytes());
-    framed.extend_from_slice(packet);
-    Ok(framed)
 }
 fn decode_usage_voucher_control(
     payload: &[u8],
@@ -1592,15 +1605,21 @@ async fn accept_initial_usage_voucher<R: AsyncRead + Unpin>(
     expected_circuit_id: [u8; 16],
     expected_flow_label: VpnFlowLabelV1,
 ) -> Result<VpnUsageVoucherEnvelopeV1, VpnBackendBridgeError> {
+    let mut frame = VpnPaddedCellV1::zeroed();
     let cell = adapter
-        .read_bound_ingress_frame(vpn_reader, expected_circuit_id, expected_flow_label)
+        .read_bound_ingress_into(
+            vpn_reader,
+            &mut frame,
+            expected_circuit_id,
+            expected_flow_label,
+        )
         .await?;
     if cell.header.class != VpnCellClassV1::Control {
         return Err(VpnBackendBridgeError::UsageVoucher(
             "the first VPN tunnel cell must be a prepaid usage voucher".to_owned(),
         ));
     }
-    let envelope = decode_required_usage_voucher_control(&cell.payload)?;
+    let envelope = decode_required_usage_voucher_control(cell.payload)?;
     Ok(envelope)
 }
 #[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
@@ -5731,21 +5750,19 @@ impl RelayRuntime {
                 if read == 0 {
                     break Ok(());
                 }
-                for packet in packet_decoder.ingest(&buffer[..read], mtu)? {
+                for frame in packet_decoder.ingest(&buffer[..read], mtu)? {
                     upstream_settlement_store
                         .ensure_healthy()
                         .map_err(VpnBackendBridgeError::UsageVoucher)?;
-                    let packet_len = u64::try_from(packet.len())
-                        .expect("first-release VPN packets are bounded by u16");
+                    let packet_len = frame.payload_len();
                     let active_deadline = upstream_authorization
                         .lock()
                         .await
                         .authorize_egress_packet(packet_len)?;
-                    let framed = encode_vpn_packet_stream_frame(&packet)?;
                     vpn_session.ensure_forwarding_available()?;
                     tokio::time::timeout_at(
                         active_deadline,
-                        bridge.send_buffer(vpn_writer, &framed),
+                        bridge.send_buffer(vpn_writer, frame.wire),
                     )
                     .await
                     .map_err(|_| {
@@ -5772,9 +5789,11 @@ impl RelayRuntime {
                 let active_deadline = downstream_authorization.lock().await.active_deadline()?;
                 let deadline = voucher_deadline.min(active_deadline);
                 let progress = tokio::time::timeout_at(deadline, async {
+                    let mut padded = VpnPaddedCellV1::zeroed();
                     match adapter
-                        .read_bound_ingress_frame(
+                        .read_bound_ingress_into(
                             vpn_reader,
+                            &mut padded,
                             expected_circuit_id,
                             expected_flow_label,
                         )
@@ -5788,23 +5807,21 @@ impl RelayRuntime {
                                 .authorize_ingress_wire_cell()?;
                             match cell.header.class {
                             VpnCellClassV1::Data => {
-                                for packet in packet_decoder
-                                    .ingest_client_data_cell(&cell.payload, mtu)?
-                                {
+                                let packets = packet_decoder.ingest_client_data_cell(cell.payload, mtu)?;
+                                drop(padded);
+                                for frame in packets {
                                     downstream_settlement_store
                                         .ensure_healthy()
                                         .map_err(VpnBackendBridgeError::UsageVoucher)?;
-                                    let packet_len = u64::try_from(packet.len())
-                                        .expect("first-release VPN packets are bounded by u16");
+                                    let packet_len = frame.payload_len();
                                     let active_deadline = downstream_authorization
                                         .lock()
                                         .await
                                         .authorize_ingress_packet(packet_len)?;
-                                    let framed = encode_vpn_packet_stream_frame(&packet)?;
                                     vpn_session.ensure_forwarding_available()?;
                                     tokio::time::timeout_at(
                                         active_deadline,
-                                        backend_writer.write_all(&framed),
+                                        backend_writer.write_all(frame.wire),
                                     )
                                     .await
                                     .map_err(|_| {
@@ -5819,7 +5836,8 @@ impl RelayRuntime {
                             }
                             VpnCellClassV1::Control => {
                                 let envelope =
-                                    decode_required_usage_voucher_control(&cell.payload)?;
+                                    decode_required_usage_voucher_control(cell.payload)?;
+                                drop(padded);
                                 let mut authorization = downstream_authorization.lock().await;
                                 let mut candidate = authorization.clone();
                                 let envelope = candidate.accept_envelope(&envelope)?;
@@ -7525,7 +7543,7 @@ impl RelayRuntime {
         key: PrivateKeyDer<'static>,
     ) -> Result<rustls::ServerConfig, RelayError> {
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| RelayError::Tls(error.to_string()))?

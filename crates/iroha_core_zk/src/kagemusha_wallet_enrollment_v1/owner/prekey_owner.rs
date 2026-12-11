@@ -51,6 +51,17 @@ impl EnrollmentConfigV1 {
             self.enrollment_certificate
                 .verify_role(&self.scheme, KagemushaWalletSignerRoleV1::Enrollment),
         )?;
+        let previous = &self.previous_enrollment_releases;
+        if !previous.is_empty()
+            && (self.release.len() != 32
+                || previous.len() > 8
+                || previous.windows(2).any(|pair| pair[0] >= pair[1])
+                || previous
+                    .iter()
+                    .any(|hash| *hash == [0; 32] || hash.as_slice() == self.release.as_slice()))
+        {
+            return Err(Error::Original("pre-key previous releases"));
+        }
         self.scopes().map(|_| ())
     }
     fn scopes(&self) -> Result<[[u8; 32]; 4], Error> {
@@ -318,6 +329,12 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                 {
                     return Err(Error::Original("pre-key initial dispatch"));
                 }
+                // A retained Client of another scheme is that scheme's request. It is refused
+                // here, before any publication, so its original is never republished by an
+                // owner of this scheme.
+                if original.scheme.scheme_id() != self.config.scheme.scheme_id() {
+                    return Err(Error::Original("pre-key request changed originals"));
+                }
                 original.client_nonce
             }
             None => nonce()?,
@@ -326,14 +343,30 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             self.config
                 .dispatch(id, account, asset, client_nonce, nonce()?, None)?;
         let proposed = dispatch.encode().map_err(Error::Original)?;
-        let retained = match self
-            .provider
-            .prekey_retain(&id, PreKeyRecordV1::Client, &proposed)?
-        {
-            PreKeyPublicationV1::Published => proposed,
-            PreKeyPublicationV1::Existing(bytes) => bytes,
-        };
+        let (retained, was_retained) =
+            match self
+                .provider
+                .prekey_retain(&id, PreKeyRecordV1::Client, &proposed)?
+            {
+                PreKeyPublicationV1::Published => (proposed, false),
+                PreKeyPublicationV1::Existing(bytes) => {
+                    let was_retained = existing.as_ref() == Some(&bytes);
+                    (bytes, was_retained)
+                }
+            };
         let initial = PreKeyDispatchV1::decode(&retained).map_err(Error::Original)?;
+        // Only the immutable Client read back from this provider may retain an earlier
+        // release. The normal stable-selection check below still covers every field.
+        if was_retained && initial.release_digest != dispatch.release_digest {
+            for hash in &self.config.previous_enrollment_releases {
+                if scope(KagemushaEnrollmentPermitScopeRoleV1::Release, hash)?
+                    == initial.release_digest
+                {
+                    dispatch.release_digest = initial.release_digest;
+                    break;
+                }
+            }
+        }
         if initial.purpose != KagemushaEnrollmentPermitPurposeV1::Fresh
             || initial.previous_permit.is_some()
             || initial.request_id != id
@@ -589,7 +622,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
     /// Authenticate the durable enrollment phase of a selected slot against its pre-key
     /// originals. A selected slot without its phase is lost custody, never `PreIntent`.
     #[allow(clippy::too_many_arguments)]
-    fn require_enrollment_phase(
+    pub(super) fn require_enrollment_phase(
         &self,
         request_id: &[u8; 32],
         slot: &SlotSelection,
@@ -824,9 +857,12 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             )?;
             (slot, false)
         } else {
-            // A resumed permit with neither Slot nor Phase is ambiguous in the
-            // presence of orphan custody. Keep the strict scan before selecting any
-            // new binding; a lost original E1 must not mint a replacement key.
+            // A resumed permit with neither Slot nor Phase scans every slot before any new
+            // binding is selected: a slot that still has a directory, an intent or a
+            // binding refuses, so a lost original E1 never mints a replacement key over
+            // custody that names it. A positive key-only orphan that was generated for
+            // another issuer challenge is no custody of this E1 and is outside the scan;
+            // a key bound to this E1, or with no known binding, keeps the refusal.
             if dispatch.previous_permit.is_some()
                 && self
                     .provider

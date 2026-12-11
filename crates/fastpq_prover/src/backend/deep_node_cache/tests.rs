@@ -93,18 +93,79 @@ fn fixed_cache_envelope_charges_every_node_coverage_and_opening_buffer() {
         assert_eq!(plan.nodes, plan.leaves - 1);
         assert_eq!(
             plan.payload_bytes,
-            plan.nodes * 32 + plan.nodes.div_ceil(64) * 8
+            plan.retained_nodes * 32 + plan.nodes.div_ceil(64) * 8
         );
         assert!(
             opening_payload_bytes(oracle).unwrap() >= 3 * QUERY_COUNT * oracle.shape().unwrap().3
         );
         sum += plan.payload_bytes;
     }
-    // SHA3-256 internal nodes plus ceil(nodes / 64) coverage words.
-    assert_eq!(sum, 557_015_408);
+    // Retained SHA3-256 digests plus coverage for every original coordinate.
+    assert_eq!(sum, 372_066_160);
+    assert_eq!(
+        expected_leaves.map(|n| rebuilt_sibling_bound(n, QUERY_COUNT)),
+        [624, 624, 470, 316, 196, 85, 21]
+    );
     assert!(NodeCachePlan::new(Oracle::Terminal).is_err());
     assert!(NodeCachePlan::with_shape(Oracle::Fri(4), 3).is_err());
     assert!(NodeCachePlan::with_shape(Oracle::Row, LDE_ROWS * 2).is_err());
+}
+
+#[test]
+fn retained_levels_pack_exactly_and_count_skipped_writes() {
+    for depth in 0..=23 {
+        let leaves = 1 << depth;
+        let plan = NodeCachePlan::with_shape(Oracle::Row, leaves).unwrap();
+        let mut end = 0;
+        for level in 1..=depth.max(1) {
+            if level % 2 == 1 || level == depth {
+                assert_eq!(plan.retained_start(level), Some(end));
+                end += (leaves >> level).max(1);
+            } else {
+                assert_eq!(plan.retained_start(level), None);
+            }
+        }
+        assert_eq!(end, plan.retained_nodes);
+    }
+    let binding = Context::new(b"unretained coverage").unwrap();
+    let root = Digest::from_bytes([1; 32]);
+    for leaves in [1, 8, 16] {
+        let plan = NodeCachePlan::with_shape(Oracle::Row, leaves).unwrap();
+        for omit in [false, true] {
+            let mut pending = plan.start(&binding).unwrap();
+            for level in 1..=usize::max(1, leaves.ilog2() as usize) {
+                for index in 0..(leaves >> level).max(1) {
+                    if !(omit && index == 0 && (level == 2 || leaves == 1)) {
+                        pending.record(level, index, root).unwrap();
+                    }
+                }
+            }
+            assert_eq!(pending.finish(root).is_ok(), !omit);
+        }
+    }
+}
+
+#[test]
+fn reconstructed_siblings_stay_within_the_hash_budget_for_every_small_query_set() {
+    const LEAVES: usize = 16;
+    for mask in 1..1u32 << LEAVES {
+        let mut positions = mask;
+        let mut rebuilt = 0;
+        for level in 0..LEAVES.ilog2() {
+            let mut parents = 0;
+            for index in 0..LEAVES >> (level + 1) {
+                let pair = (positions >> (index * 2)) & 3;
+                if level >= 2 && level % 2 == 0 && matches!(pair, 1 | 2) {
+                    rebuilt += 1;
+                }
+                if pair != 0 {
+                    parents |= 1 << index;
+                }
+            }
+            positions = parents;
+        }
+        assert!(rebuilt <= rebuilt_sibling_bound(LEAVES, mask.count_ones() as usize));
+    }
 }
 
 #[test]
@@ -113,7 +174,7 @@ fn rejected_writes_poison_even_a_complete_cache_and_partial_owners_erase() {
     let binding = Context::new(b"poisoned internal node owner").unwrap();
     let levels = tree(&binding);
     let root = levels.last().unwrap()[0];
-    for rejected in [(0, 0), (1, 64), (8, 0), (1, 0)] {
+    for rejected in [(0, 0), (1, 64), (8, 0), (1, 0), (2, 0)] {
         let mut pending = NodeCachePlan::new(Oracle::Fri(4))
             .unwrap()
             .start(&binding)
@@ -141,7 +202,7 @@ fn rejected_writes_poison_even_a_complete_cache_and_partial_owners_erase() {
         panic!("public injected cache failure");
     }));
     assert!(unwound.is_err());
-    ERASURES.with(|v| assert_eq!(v.get(), (6 * 127, 0)));
+    ERASURES.with(|v| assert_eq!(v.get(), (7 * 85, 0)));
 }
 
 #[test]
@@ -225,7 +286,6 @@ fn altered_regeneration_cache_nodes_and_partial_callbacks_cannot_publish() {
             })
             .is_err()
     );
-    let mut corrupted = completed(&binding, &levels);
     let plan = MultiproofPlan::new(
         128,
         &query,
@@ -237,19 +297,29 @@ fn altered_regeneration_cache_nodes_and_partial_callbacks_cannot_publish() {
         },
     )
     .unwrap();
-    let sibling = plan
-        .sibling_positions()
-        .iter()
-        .find(|p| p.level > 0)
-        .unwrap();
-    corrupted.nodes.0[corrupted.plan.slot(sibling.level, sibling.index).unwrap()] = [0; 32];
-    assert!(
-        corrupted
-            .bind(&binding, Oracle::Fri(4), root)
-            .unwrap()
-            .open(&query, DigestExecutionV1::Cpu, fill)
-            .is_err()
-    );
+    for level in [1, 2] {
+        let sibling = plan
+            .sibling_positions()
+            .iter()
+            .find(|p| p.level == level)
+            .unwrap();
+        let mut corrupted = completed(&binding, &levels);
+        // Damage a directly disclosed sibling or one child used to rebuild it.
+        let index = if level == 1 {
+            sibling.index
+        } else {
+            2 * sibling.index
+        };
+        let slot = corrupted.plan.retained_start(1).unwrap() + index;
+        corrupted.nodes.0[slot] = [0; 32];
+        assert!(
+            corrupted
+                .bind(&binding, Oracle::Fri(4), root)
+                .unwrap()
+                .open(&query, DigestExecutionV1::Cpu, fill)
+                .is_err()
+        );
+    }
     PAYLOAD_ERASURES.with(|v| v.set((0, 0)));
     for unwind in [false, true] {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -310,20 +380,18 @@ fn striped_cache_capture_matches_every_materialized_internal_coordinate() {
         };
         for stripe in 0..stripes {
             for start in (0..128 / stripes).step_by(3) {
-                let indices = (start..(start + 3).min(128 / stripes))
-                    .map(|row| stripe + row * stripes)
-                    .collect::<Vec<_>>();
-                let mut values = SecretPolynomial::zeroed(indices.len()).unwrap();
-                for (&i, v) in indices.iter().zip(values.iter_mut()) {
-                    *v = levels[0][i].into_bytes();
+                let length = (128 / stripes - start).min(3);
+                let mut values = SecretPolynomial::zeroed(length).unwrap();
+                for (offset, v) in values.iter_mut().enumerate() {
+                    *v = levels[0][stripe + (start + offset) * stripes].into_bytes();
                 }
                 stream
-                    .push_batch(
-                        &indices,
+                    .push_run(
                         &mut values,
-                        |level, indices, left, right| {
-                            for ((&index, &l), r) in indices.iter().zip(left).zip(right) {
-                                *r = hash(level, index, digest(l), digest(*r))?.into_bytes();
+                        |level, first, step, left, right| {
+                            for (offset, (&l, r)) in left.iter().zip(right).enumerate() {
+                                *r = hash(level, first + offset * step, digest(l), digest(*r))?
+                                    .into_bytes();
                             }
                             Ok(())
                         },
@@ -334,18 +402,17 @@ fn striped_cache_capture_matches_every_materialized_internal_coordinate() {
         }
         let result = stream.finish(hash).unwrap();
         assert_eq!(result.root, root);
-        let cache = result.cache.unwrap();
+        let cache = result
+            .cache
+            .unwrap()
+            .bind(&binding, Oracle::Fri(4), root)
+            .unwrap();
         for (level, nodes) in levels.iter().enumerate().skip(1) {
             for (index, &expected) in nodes.iter().enumerate() {
-                assert_eq!(
-                    cache.nodes.0[cache.plan.slot(level, index).unwrap()],
-                    expected.into_bytes()
-                );
+                assert_eq!(cache.internal_sibling(level, index).unwrap(), expected);
             }
         }
         let opened = cache
-            .bind(&binding, Oracle::Fri(4), root)
-            .unwrap()
             .open(&[0, 1, 63, 64, 127], DigestExecutionV1::Cpu, fill)
             .unwrap();
         assert_eq!(opened.root, root);

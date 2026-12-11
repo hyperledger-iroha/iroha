@@ -1,6 +1,7 @@
 //! Operational read refusals survive TLV, crypto, numeric and loader consumers.
 
 use super::*;
+use crate::error::{VmDeferral, VmTrap};
 use iroha_allocation::{AllocationBudget, AllocationRefusal};
 
 fn funded() -> (IVM, AllocationBudget) {
@@ -20,7 +21,7 @@ fn exhaust_at_read(vm: &IVM, budget: &AllocationBudget, header_succeeds: bool) {
 
 fn assert_operational<T>(result: Result<T, VMError>) {
     match result {
-        Err(VMError::AllocationDeferred(_)) => {}
+        Err(VMError::Deferred(VmDeferral::AllocationDeferred(_))) => {}
         Err(error) => panic!("expected the original allocation refusal, received {error:?}"),
         Ok(_) => panic!("resource exhaustion must defer before publishing a result"),
     }
@@ -56,11 +57,11 @@ fn assert_read_capacity_refusal<T>(
     rows: usize,
     original: &AllocationBudget,
 ) {
-    let Err(VMError::AllocationDeferred(AllocationRefusal::Capacity {
+    let Err(VMError::Deferred(VmDeferral::AllocationDeferred(AllocationRefusal::Capacity {
         requested_bytes,
         release,
         ..
-    })) = result
+    }))) = result
     else {
         panic!("expected original read-row capacity refusal");
     };
@@ -95,7 +96,7 @@ fn public_and_input_only_tlv_decoders_preserve_header_and_envelope_refusals() {
             // An invalid address retains its deterministic decoder fault.
             assert!(matches!(
                 vm.validate_tlv(u64::MAX).err().unwrap(),
-                VMError::NoritoInvalid
+                VMError::Trap(VmTrap::NoritoInvalid)
             ));
             budget.set_limit_bytes(occupied + 8 * std::mem::size_of::<crate::AccessRange>());
             assert!(
@@ -124,7 +125,7 @@ fn private_tlv_snapshot_preserves_header_and_complete_envelope_refusals() {
         assert_eq!(vm.snapshot_private_tlv(address, tlv.len()).unwrap(), tlv);
         assert!(matches!(
             vm.validate_tlv(address).err().unwrap(),
-            VMError::PrivacyViolation
+            VMError::Trap(VmTrap::PrivacyViolation)
         ));
     }
 }
@@ -162,66 +163,10 @@ fn staged_numeric_envelope_reads_keep_operational_errors_and_fault_semantics() {
         );
         vm.set_register(10, u64::MAX);
         assert!(
-            matches!(vm.execute_staged_syscall(&mut host, crate::syscalls::SYSCALL_INT_ADD, &prepared_log), Err(VMError::PointerAbiFault(__actual_error_field)) if __actual_error_field == (
+            matches!(vm.execute_staged_syscall(&mut host, crate::syscalls::SYSCALL_INT_ADD, &prepared_log), Err(VMError::Trap(VmTrap::PointerAbiFault(__actual_error_field))) if __actual_error_field == (
                 crate::numeric::PointerAbiFaultV1::InvalidAddress
             ))
         );
-    }
-}
-
-#[test]
-fn signature_opcodes_never_publish_false_on_preflight_or_validation_read_refusal() {
-    let row_bytes = std::mem::size_of::<crate::AccessRange>();
-    for opcode in [
-        instruction::wide::crypto::ED25519VERIFY,
-        instruction::wide::crypto::ECDSAVERIFY,
-        instruction::wide::crypto::DILITHIUMVERIFY,
-    ] {
-        for prior_reads in [0, 3] {
-            let (mut vm, budget) = funded();
-            let tlv = empty_blob_tlv();
-            vm.memory.preload_input(0, &tlv).unwrap();
-            let instruction = crate::encoding::wide::encode_rr(opcode, 12, 10, 11);
-            let program = [instruction, crate::encoding::wide::encode_halt()]
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect::<Vec<_>>();
-            vm.load_code(&program).unwrap();
-            for register in [10, 11, 12] {
-                vm.set_register(register, Memory::INPUT_START);
-            }
-            // Keep the preceding invocation owner alive so run's mandatory
-            // replacement shell cannot refund credit intended for read rows.
-            let previous_log = vm.proof_register_log_handle().unwrap();
-            let shell = zk::SharedRegLog::allocation_layout().size();
-            let base = budget.reserved_bytes();
-            for _ in 0..prior_reads {
-                vm.memory.load_u8(Memory::OUTPUT_START).unwrap();
-            }
-            budget.set_limit_bytes(base + shell + 4 * row_bytes);
-            assert_read_capacity_refusal(vm.run(), 8, &budget);
-            assert_eq!(
-                vm.register(12),
-                Memory::INPUT_START,
-                "no verification decision published"
-            );
-            assert_eq!(vm.pc, 0);
-            assert_eq!(budget.reserved_bytes(), base + shell + 4 * row_bytes);
-            drop(previous_log);
-            assert_eq!(budget.reserved_bytes(), base + 4 * row_bytes);
-            // A separate adequately funded attempt retains the existing false
-            // result for malformed public signature/key payloads.
-            let mut ordinary = quiet_vm(1_000_000);
-            ordinary.memory.preload_input(0, &tlv).unwrap();
-            ordinary.load_code(&program).unwrap();
-            for register in [10, 11, 12] {
-                ordinary.set_register(register, Memory::INPUT_START);
-            }
-            ordinary.run().unwrap();
-            assert_eq!(ordinary.register(12), 0);
-            drop(vm);
-            assert_eq!(budget.reserved_bytes(), 0);
-        }
     }
 }
 
@@ -280,7 +225,7 @@ fn input_cursor_refusal_does_not_publish_a_partial_prefix_or_overwrite_preloaded
 
 #[test]
 fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry() {
-    let compiled = kotodama_lang::compiler::Compiler::new()
+    let compiled = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source("seiyaku ReadLoader { view fn main() authorize(anyone) { () } }")
         .unwrap();
     let contract = crate::prepare_contract(Arc::<[u8]>::from(compiled)).unwrap();
@@ -296,6 +241,7 @@ fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry(
         };
         let program_owners = cold_program_owner_bytes(load);
         let (mut vm, budget) = funded();
+        vm.memory.ensure_merkle_storage().unwrap();
         let tlv = empty_blob_tlv();
         vm.memory.preload_input(0, &tlv).unwrap();
         let generation = vm.memory.template_generation();
@@ -335,7 +281,7 @@ fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry(
         assert_eq!(vm.strict_return_integrity, control.strict_return_integrity);
         assert_eq!(vm.input_bump_next, control.input_bump_next);
         assert_eq!(vm.memory.template_generation(), generation + 1);
-        assert_eq!(vm.memory.current_root(), control.memory.current_root());
+        assert_eq!(vm.memory.root().unwrap(), control.memory.root().unwrap());
         let next = vm.alloc_input_tlv(&tlv).unwrap();
         assert_eq!(
             next,
@@ -350,13 +296,16 @@ fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry(
         vm.run().unwrap();
         control.run().unwrap();
         assert_eq!(vm.remaining_gas(), control.remaining_gas());
-        assert_eq!(vm.memory.current_root(), control.memory.current_root());
+        assert_eq!(vm.memory.root().unwrap(), control.memory.root().unwrap());
         match (
             vm.call_result_word_count(),
             control.call_result_word_count(),
         ) {
             (Ok(actual), Ok(expected)) => assert_eq!(actual, expected),
-            (Err(VMError::AssertionFailed), Err(VMError::AssertionFailed)) => {
+            (
+                Err(VMError::Trap(VmTrap::ControlFlowViolation)),
+                Err(VMError::Trap(VmTrap::ControlFlowViolation)),
+            ) => {
                 assert!(
                     !prepared,
                     "completed contract must publish its root result table"
@@ -377,7 +326,7 @@ fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry(
 
 #[test]
 fn failed_cold_prepared_load_drops_its_original_pool_before_fresh_owner_retry() {
-    let compiled = kotodama_lang::compiler::Compiler::new()
+    let compiled = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source("seiyaku ColdReadLoader { view fn main() authorize(anyone) { () } }")
         .unwrap();
     let contract = crate::prepare_contract(Arc::<[u8]>::from(compiled)).unwrap();
@@ -393,9 +342,10 @@ fn failed_cold_prepared_load_drops_its_original_pool_before_fresh_owner_retry() 
         Ok(vm)
     };
     budget.set_limit_bytes(construction + program_owners);
-    let Err(VMError::AllocationDeferred(AllocationRefusal::Capacity {
-        requested_bytes, ..
-    })) = load_cold()
+    let Err(VMError::Deferred(VmDeferral::AllocationDeferred(AllocationRefusal::Capacity {
+        requested_bytes,
+        ..
+    }))) = load_cold()
     else {
         panic!("cold load must reach its first cursor read before refusal");
     };
@@ -419,46 +369,4 @@ fn failed_cold_prepared_load_drops_its_original_pool_before_fresh_owner_retry() 
     );
     drop(vm);
     assert_eq!(budget.reserved_bytes(), 0);
-}
-
-#[test]
-fn batch_signature_opcode_keeps_both_output_registers_on_read_refusal() {
-    let row = std::mem::size_of::<crate::AccessRange>();
-    for prior_reads in [1, 3] {
-        let (mut vm, budget) = funded();
-        let tlv = empty_blob_tlv();
-        vm.memory.preload_input(0, &tlv).unwrap();
-        let instruction = crate::encoding::wide::encode_rr(
-            instruction::wide::crypto::ED25519BATCHVERIFY,
-            12,
-            10,
-            11,
-        );
-        let program = [instruction, crate::encoding::wide::encode_halt()]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect::<Vec<_>>();
-        vm.load_code(&program).unwrap();
-        vm.set_register(10, Memory::INPUT_START);
-        vm.set_register(11, 91);
-        vm.set_register(12, 92);
-        for _ in 0..prior_reads {
-            vm.memory.load_u8(Memory::OUTPUT_START).unwrap();
-        }
-        let occupied = budget.reserved_bytes();
-        budget.set_limit_bytes(occupied);
-        assert_operational(vm.run());
-        assert_eq!(vm.register(11), 91);
-        assert_eq!(vm.register(12), 92);
-        assert_eq!(vm.pc, 0);
-        assert_eq!(budget.reserved_bytes(), occupied);
-        // Reinitializing an attempt with sufficient credit keeps the existing
-        // malformed-public-request result and failure-index convention.
-        budget.set_limit_bytes(occupied + 12 * row);
-        vm.load_code(&program).unwrap();
-        vm.set_gas_limit(1_000_000);
-        vm.run().unwrap();
-        assert_eq!(vm.register(11), 0);
-        assert_eq!(vm.register(12), 0);
-    }
 }

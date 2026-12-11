@@ -35,6 +35,8 @@ pub enum MlKemSuite {
     MlKem1024,
 }
 impl MlKemSuite {
+    /// Default parameter set for SoraNet peer and streaming key exchange.
+    pub const DEFAULT: Self = Self::MlKem768;
     /// All supported parameter sets ordered by ascending security level.
     pub const ALL: [Self; 3] = [Self::MlKem512, Self::MlKem768, Self::MlKem1024];
     /// Identifier used inside `SoraNet` capability TLVs for this parameter set.

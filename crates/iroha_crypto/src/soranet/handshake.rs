@@ -87,7 +87,7 @@ const HANDSHAKE_FIXTURE_MAX_BYTES_V1: usize = 1024 * 1024;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const HANDSHAKE_FIXTURE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const HANDSHAKE_FIXTURE_O_NOFOLLOW_FLAG: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+const HANDSHAKE_FIXTURE_O_NOFOLLOW_FLAG: i32 = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
 #[cfg(any(
     target_os = "freebsd",
     target_os = "netbsd",
@@ -1344,7 +1344,7 @@ pub fn format_capabilities(caps: &[CapabilityTlv]) -> impl fmt::Display + '_ {
     Formatter(caps)
 }
 /// Helper structure for serialising capability summaries to JSON fixtures.
-#[derive(Debug, JsonSerialize)]
+#[derive(Debug)]
 /// JSON-friendly summary of capability TLVs.
 pub struct CapabilitySummary<'a> {
     /// Capability entries to encode.
@@ -3823,7 +3823,7 @@ impl RuntimeParams<'_> {
             descriptor_commit: &DEFAULT_DESCRIPTOR_COMMIT,
             client_capabilities: &DEFAULT_CLIENT_CAPABILITIES,
             relay_capabilities: &DEFAULT_RELAY_CAPABILITIES,
-            kem_id: 1,
+            kem_id: MlKemSuite::DEFAULT.kem_id(),
             sig_id: 1,
             transport_alpn: SORANET_QUIC_ALPN,
             tls_server_name: DEFAULT_TLS_SERVER_NAME,

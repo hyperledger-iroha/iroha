@@ -32,7 +32,8 @@ class CustodyTests(unittest.TestCase):
         changed['sources'][custody.GENERATED_DATA] = before['sha256']
         with self.assertRaisesRegex(ValueError, 'dependency inventory'):
             custody.validate_manifest(changed)
-        for name in ('crates/iroha_plonk/build_support/source_identity.rs',
+        for name in ('crates/iroha_plonk/src/contract.rs',
+                     'crates/iroha_plonk/build_support/source_identity.rs',
                      'crates/iroha_plonk/src/keys/keygen/builtin.rs'):
             def changed_owner(path, selected=custody.ROOT/name):
                 raw = read_bytes(path)

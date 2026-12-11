@@ -74,6 +74,28 @@ inputs = [
 check = "python3 scripts/sdk_operation_inventory.py"
 
 [[generated]]
+name = "makoto-crate-inventory"
+kind = "file"
+outputs = ["specs/makoto_crate_inventory.tsv"]
+generator = "python3 scripts/makoto_crate_inventory.py --write"
+generator_sources = ["scripts/makoto_crate_inventory.py"]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "**/Cargo.toml",
+  "**/Cargo.lock",
+  "**/build.rs",
+  "**/src/lib.rs",
+  "**/src/main.rs",
+  "**/src/bin/**/*.rs",
+  "**/examples/**/*.rs",
+  "**/benches/**/*.rs",
+  "**/tests/**/*.rs",
+  "specs/makoto_crate_coverage.json",
+]
+check = "python3 scripts/makoto_crate_inventory.py --check"
+
+[[generated]]
 name = "musubi-v1-signed-fixtures"
 kind = "file"
 outputs = [
@@ -414,8 +436,8 @@ check = "cargo run --locked -p ivm --example entrypoint_argument_record_v1_fixtu
 name = "ivm-repository-fixtures"
 kind = "file"
 outputs = [
-  "crates/ivm/tests/fixtures/predecoder/mixed/artifacts/artifact_v1_1_mode00_vlen0_cycles0_abi1.to",
-  "crates/ivm/tests/fixtures/predecoder/mixed/artifacts/artifact_v1_1_mode03_vlen8_cycles1000_abi1.to",
+  "crates/ivm/tests/fixtures/predecoder/mixed/artifacts/artifact_v1_1_mode00_cycles0_abi1.to",
+  "crates/ivm/tests/fixtures/predecoder/mixed/artifacts/artifact_v1_1_mode01_cycles1000_abi1.to",
   "crates/ivm/tests/fixtures/predecoder/mixed/code.bin",
   "crates/ivm/tests/fixtures/predecoder/mixed/decoded.json",
   "crates/ivm/tests/fixtures/predecoder/mixed/index.json",
@@ -672,6 +694,7 @@ outputs = [
   "fixtures/norito_rpc/set_parameter_next_mode.norito",
   "fixtures/norito_rpc/settlement_dvp_atomic.norito",
   "fixtures/norito_rpc/settlement_pvp_net.norito",
+  "fixtures/norito_rpc/transaction_fixtures.dense.json",
   "fixtures/norito_rpc/transaction_fixtures.manifest.json",
   "fixtures/norito_rpc/transaction_payloads.json",
   "fixtures/norito_rpc/transfer_asset.norito",
@@ -996,3 +1019,17 @@ check = "cargo test --locked -p iroha_data_model --test bilateral_settlement_sdk
 # Complete Kagami profile bundles are operator-generated release artifacts and are intentionally
 # untracked. Checked-in `.template.json` files are non-signable source references, not generated
 # outputs; production generation requires an externally provisioned public-authority directory.
+
+# The BOI repository owns the Taira tenant registry: its generator renders this
+# bridge selection file from ops/config/tenants.json, and both the header and
+# BOI_REGISTRY_SHA256 pin that input's SHA-256.
+[[generated]]
+name = "boi-taira-tenant-registry"
+kind = "file"
+outputs = ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/boi_registry.rs"]
+external = true
+provenance = "BOI repository tools/tenant-registry/generate.mjs from ops/config/tenants.json (make registry, architecture.md 2.4)"
+generator = "node \"${BOI_POC_ENV:?set the BOI repository checkout}/tools/tenant-registry/generate.mjs\" --iroha \"$PWD\""
+generator_sources = []
+inputs = []
+check = "node \"${BOI_POC_ENV:?set the BOI repository checkout}/tools/tenant-registry/generate.mjs\" --check --iroha \"$PWD\""

@@ -13,18 +13,20 @@ mod state_operands;
 
 use super::{
     ACCOUNT_WILDCARD_KEY, AUTHORITY_ACCOUNT_KEY, AccessHintDiagnostics, AccessSets,
-    COLLECTION_ITERATION_CAP, Compiler, CompilerMode, CompilerOptions, DEFAULT_MAX_CYCLES,
-    DOMAIN_WILDCARD_KEY, DataKind, DeferredTransfer, GLOBAL_WILDCARD_KEY,
+    COLLECTION_ITERATION_CAP, Compiler, CompilerMode, CompilerOptions, DEFAULT_ZK_TRACE_CYCLES,
+    DOMAIN_WILDCARD_KEY, DataKey, DeferredTransfer, GLOBAL_WILDCARD_KEY,
     HINT_SKIP_CONTRACT_CALL_TARGET, HINT_SKIP_DYNAMIC_INSTRUCTION_BRIDGE,
     HINT_SKIP_DYNAMIC_STATE_PATH, HINT_SKIP_LITERAL_TRIGGER_SPEC_DECODE, HINT_SKIP_OPAQUE_ISI,
-    IrAccessClass, LiteralFixups, NFT_COARSE_KEY, STATE_WILDCARD_KEY, TRAMPOLINE_ISLAND_BYTES,
-    TransferKind, WIDE_IMM_MAX, classify_ir_access, collect_dynamic_access_hints,
-    decoded_control_target, emit_addi, emit_get_private_input_arguments, emit_load64,
-    emit_parallel_register_moves, emit_private_numeric_valcom_arguments, emit_store64, encode_addi,
-    encode_jal, encode_nop, patch_indexed_literal_load, patch_literal_load, pointer_type_for_kind,
-    push_word, record_isi_access, relax_control_transfers_with_trampolines, reserve_word,
-    stack_slot_offset_bytes,
+    IMM14_MAX, IMM14_MIN, IrAccessClass, Isa, LiteralPool, NFT_COARSE_KEY, OFFSET24_MAX,
+    STATE_WILDCARD_KEY, TRAMPOLINE_ISLAND_BYTES, TransferKind, classify_ir_access,
+    collect_dynamic_access_hints, decoded_control_target, emit_addi,
+    emit_get_private_input_arguments, emit_literal_load, emit_load64, emit_parallel_register_moves,
+    emit_private_numeric_valcom_arguments, emit_store64, encode_addi, encode_jal, encode_nop,
+    pointer_type_for_kind, push_word, record_isi_access, relax_control_transfers_with_trampolines,
+    reserve_word, stack_slot_offset_bytes,
 };
+use crate::instruction::wide::{JAL_OFFSET_MAX, JAL_OFFSET_MIN};
+use crate::{IvmEngine, IvmProfileId, SyscallPolicy};
 use crate::{
     ast::BinaryOp,
     ir,
@@ -39,14 +41,14 @@ use crate::{
 use indexmap::IndexSet;
 use iroha_data_model::asset::{AssetBalanceScope, id::AssetDefinitionId};
 use iroha_model_base::domain::DomainId;
-use ivm_abi::syscalls;
+use ivm_abi::{metadata::LiteralKindV1, syscalls};
 use kotodama_surface::builtins::BuiltinAccess;
 use std::collections::{HashMap, HashSet};
 
 fn test_mode_compiler() -> Compiler {
     Compiler::new_with_options(CompilerOptions {
         mode: CompilerMode::Test,
-        ..CompilerOptions::default()
+        ..CompilerOptions::c10()
     })
 }
 fn canonical_norito_hex<T: norito::NoritoSerialize>(value: &T) -> String {
@@ -62,7 +64,7 @@ fn alternate_norito_hex<T: norito::NoritoSerialize>(value: &T) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 fn compile_with_injected_ir(instructions: Vec<ir::Instr>) -> Result<Vec<u8>, String> {
-    let options = CompilerOptions::default();
+    let options = CompilerOptions::c10();
     let session = crate::session::CompilerSession::new(options.clone());
     let source_name = "axt_literal_validation.ko";
     let parsed = session
@@ -691,15 +693,15 @@ fn shared_host_requests_drive_canonical_roots_and_tally_access_hints() {
     }
 }
 #[test]
-fn default_max_cycles_matches_pipeline_bound() {
-    let opts = CompilerOptions::default();
-    assert_eq!(opts.max_cycles, DEFAULT_MAX_CYCLES);
-    assert!(opts.max_cycles > 0);
+fn default_zk_trace_bound_matches_pipeline_bound() {
+    let opts = CompilerOptions::c10();
+    assert_eq!(opts.zk_trace_cycles, DEFAULT_ZK_TRACE_CYCLES);
+    assert_eq!(DEFAULT_ZK_TRACE_CYCLES.get(), 1_000_000);
 }
 #[test]
 fn expression_and_named_call_sugar_emit_identical_executable_bytecode() {
     fn executable_code(source: &str) -> Vec<u8> {
-        let artifact = Compiler::new()
+        let artifact = Compiler::new_c10()
             .compile_source(source)
             .expect("compile V1 source");
         let metadata = ProgramMetadata::parse(&artifact).expect("parse V1 artifact");
@@ -758,7 +760,7 @@ fn source_metadata_changes_sidecars_but_not_lowered_ir_or_artifact_bytes() {
         sourced_ir, stripped_ir,
         "source metadata must not enter lowered semantic IR"
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let sourced_output = compiler
         .compile_typed_program_with_manifest_and_report_diagnostics(sourced, None)
         .expect("compile source-backed HIR");
@@ -789,41 +791,38 @@ fn source_metadata_changes_sidecars_but_not_lowered_ir_or_artifact_bytes() {
 }
 #[test]
 fn compiler_api_rejects_bare_fragments_and_implicit_main() {
-    let error = Compiler::new()
+    let error = Compiler::new_c10()
         .compile_source("fn main() {}")
         .expect_err("deployable source requires a named source unit");
     assert!(error.contains("exactly one"), "unexpected error: {error}");
 }
 #[test]
-fn selected_max_cycles_is_embedded_in_artifact() {
-    let opts = CompilerOptions {
-        max_cycles: 42,
-        ..CompilerOptions::default()
-    };
-    let compiler = Compiler::new_with_options(opts);
+fn selected_zk_trace_bound_is_embedded_only_in_zk_artifacts() {
     let src = include_str!("fixtures/v1/c002.ko");
-    let code = compiler.compile_source(src).expect("compile");
-    let parsed = ProgramMetadata::parse(&code).expect("parse meta");
-    assert_eq!(parsed.metadata.max_cycles, 42);
-}
-#[test]
-fn zero_max_cycles_is_rejected_before_artifact_generation() {
-    let compiler = Compiler::new_with_options(CompilerOptions {
-        max_cycles: 0,
-        ..CompilerOptions::default()
-    });
-    let error = compiler
-        .compile_source("seiyaku InvalidBudget { hajimari() {} }")
-        .expect_err("zero cycle ceiling must fail closed");
-    assert!(error.contains("K4001"), "unexpected error: {error}");
-    assert!(
-        error.contains("max_cycles ceiling must be greater than zero"),
-        "unexpected error: {error}"
-    );
+    let zk_trace_cycles = std::num::NonZeroU64::new(42).unwrap();
+    for force_zk in [false, true] {
+        let compiler = Compiler::new_with_options(CompilerOptions {
+            force_zk,
+            zk_trace_cycles,
+            ..CompilerOptions::c10()
+        });
+        let code = compiler.compile_source(src).expect("compile");
+        let parsed = ProgramMetadata::parse(&code).expect("parse meta");
+        if force_zk {
+            assert_eq!(parsed.metadata.mode, crate::metadata::mode::ZK);
+            assert_eq!(parsed.metadata.max_cycles, 42);
+        } else {
+            assert_eq!(parsed.metadata.mode, 0);
+            assert_eq!(
+                parsed.metadata.max_cycles, 0,
+                "gas is the only budget of a non-ZK artifact"
+            );
+        }
+    }
 }
 #[test]
 fn loop_phi_lowering_is_deterministic() {
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let src = include_str!("fixtures/v1/c003.ko");
     let first = compiler.compile_source(src).expect("first compile");
     for _ in 0..8 {
@@ -834,7 +833,7 @@ fn loop_phi_lowering_is_deterministic() {
 #[test]
 fn emit_addi_zero_uses_addi_copy() {
     let mut code = Vec::new();
-    emit_addi(&mut code, 5, 7, 0);
+    emit_addi(Isa::C10, &mut code, 5, 7, 0);
     assert_eq!(code.len(), 4);
     let word = u32::from_le_bytes(code[..4].try_into().unwrap());
     assert_eq!(
@@ -845,7 +844,7 @@ fn emit_addi_zero_uses_addi_copy() {
 #[test]
 fn emit_addi_combines_a_small_immediate_with_the_initial_copy() {
     let mut code = Vec::new();
-    emit_addi(&mut code, 5, 7, 42);
+    emit_addi(Isa::C10, &mut code, 5, 7, 42);
     assert_eq!(code.len(), 4);
     let word = u32::from_le_bytes(code.try_into().expect("one addi word"));
     assert_eq!(
@@ -856,21 +855,12 @@ fn emit_addi_combines_a_small_immediate_with_the_initial_copy() {
 #[test]
 fn emit_load64_uses_bounded_indexed_offset() {
     let mut code = Vec::new();
-    let fixups = LiteralFixups::default();
-    let offset = WIDE_IMM_MAX as i64 + 1;
-    emit_load64(&mut code, &fixups, 5, 6, offset, None).expect("emit load64");
-    let recorded = fixups.into_inner();
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].0, 0);
-    assert_eq!(recorded[0].1, super::LITERAL_SHIFT_REG);
-    assert_eq!((recorded[0].2).0, DataKind::I64);
-    patch_indexed_literal_load(
-        &mut code,
-        recorded[0].0,
-        recorded[0].1,
-        0,
-        ivm_abi::metadata::LiteralKindV1::I64,
-    );
+    let literals = LiteralPool::new(Isa::C10);
+    let offset = i64::from(IMM14_MAX) + 1;
+    emit_load64(Isa::C10, &mut code, &literals, 5, 6, offset, None).expect("emit load64");
+    let keys = literals.finish([]).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0], DataKey::I64(offset));
     let words = code
         .as_chunks::<4>()
         .0
@@ -879,8 +869,12 @@ fn emit_load64_uses_bounded_indexed_offset() {
         .collect::<Vec<_>>();
     assert_eq!(words.len(), 3);
     assert_eq!(
-        instruction::wide::opcode(words[0]),
-        instruction::wide::memory::LDI64
+        words[0],
+        encoding::wide::encode_literal(
+            instruction::wide::memory::LDI64,
+            super::LITERAL_SHIFT_REG,
+            0
+        )
     );
     assert_eq!(
         instruction::wide::opcode(words[1]),
@@ -894,18 +888,12 @@ fn emit_load64_uses_bounded_indexed_offset() {
 #[test]
 fn emit_store64_uses_bounded_indexed_offset() {
     let mut code = Vec::new();
-    let fixups = LiteralFixups::default();
-    let offset = WIDE_IMM_MAX as i64 + 1;
-    emit_store64(&mut code, &fixups, 6, 5, offset, 7).expect("emit store64");
-    let recorded = fixups.into_inner();
-    assert_eq!(recorded.len(), 1);
-    patch_indexed_literal_load(
-        &mut code,
-        recorded[0].0,
-        recorded[0].1,
-        0,
-        ivm_abi::metadata::LiteralKindV1::I64,
-    );
+    let literals = LiteralPool::new(Isa::C10);
+    let offset = i64::from(IMM14_MAX) + 1;
+    emit_store64(Isa::C10, &mut code, &literals, 6, 5, offset, 7).expect("emit store64");
+    let keys = literals.finish([]).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0], DataKey::I64(offset));
     let words = code
         .as_chunks::<4>()
         .0
@@ -914,8 +902,12 @@ fn emit_store64_uses_bounded_indexed_offset() {
         .collect::<Vec<_>>();
     assert_eq!(words.len(), 3);
     assert_eq!(
-        instruction::wide::opcode(words[0]),
-        instruction::wide::memory::LDI64
+        words[0],
+        encoding::wide::encode_literal(
+            instruction::wide::memory::LDI64,
+            super::LITERAL_SHIFT_REG,
+            0
+        )
     );
     assert_eq!(
         instruction::wide::opcode(words[1]),
@@ -944,35 +936,145 @@ fn stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes() {
     }
     assert!(crate::call_abi::checked_align_stack_frame_size(usize::MAX).is_err());
 }
+fn literal_word(isa: Isa, opcode: u8, register: u8, index: u16) -> [u8; 4] {
+    match isa {
+        Isa::Baseline => ivm_abi::baseline::encoding::wide::encode_literal(opcode, register, index),
+        Isa::C10 => encoding::wide::encode_literal(opcode, register, index),
+    }
+    .to_le_bytes()
+}
+/// Check a load in each named function against the complete wire bytes at its literal ordinal.
+fn assert_compiled_literal_loads(source: &str, expected: &[(&str, LiteralKindV1, Vec<u8>)]) {
+    for profile in [IvmProfileId::BASELINE_ABI_V1, IvmProfileId::C10_ABI_V1] {
+        let output = Compiler::new_with_options(CompilerOptions {
+            engine: profile.engine(),
+            ..CompilerOptions::c10()
+        })
+        .compile_source_output(source, None)
+        .expect("compile literal source");
+        let bytes = &output.artifact;
+        let parsed =
+            ProgramMetadata::parse_for_profile(bytes, profile).expect("parse literal artifact");
+        let section = parsed.literal_section.expect("literal table");
+        let entries = (0..section.count)
+            .map(|ordinal| {
+                let at = section.entries_start + ordinal * 8;
+                let word = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let (kind, offset) = ivm_abi::metadata::decode_literal_descriptor(word).unwrap();
+                (kind, section.start + usize::try_from(offset).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let code = &bytes[parsed.code_offset..];
+        for (name, expected_kind, wire_bytes) in expected {
+            let function = output
+                .report
+                .source_map
+                .iter()
+                .find(|function| function.function_name == *name)
+                .expect("source function in the report");
+            let function_code = &code[function.pc_start as usize..function.pc_end as usize];
+            let opcode = match expected_kind {
+                LiteralKindV1::I64 => instruction::wide::memory::LDI64,
+                LiteralKindV1::PointerTlv => instruction::wide::memory::LDLIT,
+            };
+            assert!(
+                function_code
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|bytes_in_word| {
+                        let word = u32::from_le_bytes(*bytes_in_word);
+                        if instruction::wide::opcode(word) != opcode {
+                            return false;
+                        }
+                        let ordinal = instruction::wide::literal_index(word);
+                        let (kind, start) = entries[ordinal];
+                        let end = entries
+                            .get(ordinal + 1)
+                            .map_or(section.data_end, |entry| entry.1);
+                        kind == *expected_kind && &bytes[start..end] == wire_bytes.as_slice()
+                    }),
+                "{profile:?} function {name} must load the exact typed literal bytes"
+            );
+        }
+    }
+}
 #[test]
-fn indexed_literal_fixup_is_one_word() {
-    let mut code = Vec::new();
-    let start = reserve_word(&mut code);
-    patch_literal_load(&mut code, start, 5, u16::MAX);
-    assert_eq!(code.len(), 4);
-    let word = u32::from_le_bytes(code[start..start + 4].try_into().unwrap());
-    let (op, rd, index) = encoding::wide::decode_literal(word);
-    assert_eq!(op, instruction::wide::memory::LDLIT);
-    assert_eq!(rd, 5);
-    assert_eq!(index, u16::MAX);
+fn scalar_literals_load_exact_signed_bytes_on_both_engines() {
+    // Epochs use the full u64 host word. Their high bit becomes the sign bit of the i64 literal.
+    let source = r#"seiyaku Epochs {
+        view fn minimum() authorize(anyone) -> Option<bytes> { crypto::vrf::epoch_seed(epoch: 9223372036854775808) }
+        view fn maximum() authorize(anyone) -> Option<bytes> { crypto::vrf::epoch_seed(epoch: 9223372036854775807) }
+        view fn below() authorize(anyone) -> Option<bytes> { crypto::vrf::epoch_seed(epoch: 18446744073709543423) }
+        view fn above() authorize(anyone) -> Option<bytes> { crypto::vrf::epoch_seed(epoch: 8192) }
+    }"#;
+    let cases = [
+        ("minimum", i64::MIN),
+        ("maximum", i64::MAX),
+        ("below", -8193),
+        ("above", 8192),
+    ]
+    .map(|(name, value)| (name, LiteralKindV1::I64, value.to_le_bytes().to_vec()));
+    assert_compiled_literal_loads(source, &cases);
+}
+#[test]
+fn indexed_literal_loads_follow_first_use_before_constructor_only_keys() {
+    use instruction::wide::memory::{LDI64, LDLIT};
+
+    for isa in [Isa::Baseline, Isa::C10] {
+        let literals = LiteralPool::new(isa);
+        let scalar = DataKey::I64(5);
+        let pointer = DataKey::Pointer(ir::DataRefKind::Int, "5".into());
+        let text = DataKey::Utf8("0x6162".into());
+        let blob = DataKey::Pointer(ir::DataRefKind::Blob, "0x6162".into());
+        let mut code = Vec::new();
+        emit_literal_load(&mut code, &literals, 5, pointer.clone());
+        emit_literal_load(&mut code, &literals, 6, scalar.clone());
+        emit_literal_load(&mut code, &literals, 7, pointer.clone());
+        emit_literal_load(&mut code, &literals, 8, text.clone());
+
+        let expected = [
+            literal_word(isa, LDLIT, 5, 0),
+            literal_word(isa, LDI64, 6, 1),
+            literal_word(isa, LDLIT, 7, 0),
+            literal_word(isa, LDLIT, 8, 2),
+        ];
+        assert_eq!(code.as_slice(), expected.as_flattened());
+        let keys = literals
+            .finish([scalar.clone(), blob.clone(), blob.clone()])
+            .unwrap();
+        assert_eq!(
+            keys.into_iter().collect::<Vec<_>>(),
+            [pointer, scalar, text, blob]
+        );
+    }
+}
+/// Byte offset of the first word beyond the direct signed 19-bit `JAL` range.
+fn first_word_beyond_jal() -> usize {
+    usize::try_from(JAL_OFFSET_MAX + 1).unwrap() * 4
 }
 #[test]
 fn far_jump_fixup_uses_one_word_signed24_transfer() {
     let mut code = Vec::new();
     let start = super::reserve_word(&mut code);
-    super::patch_jump_transfer(&mut code, start, 200_000).expect("patch far jump");
+    super::patch_jump_transfer(Isa::C10, &mut code, start, first_word_beyond_jal() - 4)
+        .expect("patch farthest direct jump");
+    let word = u32::from_le_bytes(code.as_slice().try_into().unwrap());
+    assert_eq!(word, encode_jal(0, JAL_OFFSET_MAX * 4).unwrap());
+    super::patch_jump_transfer(Isa::C10, &mut code, start, first_word_beyond_jal())
+        .expect("patch far jump");
     assert_eq!(code.len(), 4);
     let word = u32::from_le_bytes(code.try_into().unwrap());
     assert_eq!(
         instruction::wide::opcode(word),
         instruction::wide::control::JMP
     );
-    assert_eq!(instruction::wide::imm24(word), 50_000);
+    assert_eq!(instruction::wide::imm24(word), JAL_OFFSET_MAX + 1);
 }
 #[test]
 fn trampoline_jump_is_always_non_linking_and_range_checked() {
     let mut code = vec![0_u8; 4];
-    super::patch_trampoline_jump(&mut code, 0, 4).expect("patch near trampoline hop");
+    super::patch_trampoline_jump(Isa::C10, &mut code, 0, 4).expect("patch near trampoline hop");
     let word = u32::from_le_bytes(code.try_into().unwrap());
     assert_eq!(
         instruction::wide::opcode(word),
@@ -981,8 +1083,8 @@ fn trampoline_jump_is_always_non_linking_and_range_checked() {
     );
     assert_eq!(instruction::wide::imm24(word), 1);
     let mut code = vec![0_u8; 4];
-    let first_out_of_range = 0x80_0000usize * 4;
-    let error = super::patch_trampoline_jump(&mut code, 0, first_out_of_range)
+    let first_out_of_range = usize::try_from(OFFSET24_MAX + 1).unwrap() * 4;
+    let error = super::patch_trampoline_jump(Isa::C10, &mut code, 0, first_out_of_range)
         .expect_err("trampoline hops beyond signed24 must fail closed");
     assert!(error.contains("signed 24-bit word range"), "{error}");
 }
@@ -990,7 +1092,7 @@ fn trampoline_jump_is_always_non_linking_and_range_checked() {
 fn near_call_fixup_is_one_word_jal() {
     let mut code = Vec::new();
     let start = super::reserve_word(&mut code);
-    super::patch_call_transfer(&mut code, start, start + 16).expect("patch near call");
+    super::patch_call_transfer(Isa::C10, &mut code, start, start + 16).expect("patch near call");
     assert_eq!(code.len(), 4);
     let call_word = u32::from_le_bytes(code[start..start + 4].try_into().unwrap());
     assert_eq!(
@@ -1002,23 +1104,35 @@ fn near_call_fixup_is_one_word_jal() {
 fn far_call_fixup_uses_one_word_signed24_transfer() {
     let mut code = Vec::new();
     let start = super::reserve_word(&mut code);
-    super::patch_call_transfer(&mut code, start, 200_000).expect("patch far call");
+    super::patch_call_transfer(Isa::C10, &mut code, start, first_word_beyond_jal() - 4)
+        .expect("patch farthest direct call");
+    let word = u32::from_le_bytes(code.as_slice().try_into().unwrap());
+    assert_eq!(word, encode_jal(1, JAL_OFFSET_MAX * 4).unwrap());
+    super::patch_call_transfer(Isa::C10, &mut code, start, first_word_beyond_jal())
+        .expect("patch far call");
     assert_eq!(code.len(), 4);
     let word = u32::from_le_bytes(code.try_into().unwrap());
     assert_eq!(
         instruction::wide::opcode(word),
         instruction::wide::control::JALS
     );
-    assert_eq!(instruction::wide::imm24(word), 50_000);
+    assert_eq!(instruction::wide::imm24(word), JAL_OFFSET_MAX + 1);
 }
 #[test]
 fn transfer_beyond_signed24_is_deferred_instead_of_rejected() {
     let mut code = Vec::new();
     let at = reserve_word(&mut code);
-    let target = (0x80_0000usize + 1) * 4;
+    let target = usize::try_from(OFFSET24_MAX + 2).unwrap() * 4;
     let mut deferred = Vec::new();
-    super::patch_or_defer_transfer(&mut code, at, target, TransferKind::Call, &mut deferred)
-        .expect("far call must be deferred");
+    super::patch_or_defer_transfer(
+        Isa::C10,
+        &mut code,
+        at,
+        target,
+        TransferKind::Call,
+        &mut deferred,
+    )
+    .expect("far call must be deferred");
     assert_eq!(deferred.len(), 1);
     assert_eq!(deferred[0].at, at);
     assert_eq!(deferred[0].target, target);
@@ -1036,7 +1150,8 @@ fn ordinary_control_relaxation_is_byte_identical() {
     push_word(&mut code, encoding::wide::encode_halt());
     let expected = code.clone();
     let (relaxed, offsets) =
-        relax_control_transfers_with_trampolines(code, &[], 32).expect("relax near code");
+        relax_control_transfers_with_trampolines(Isa::C10, code, &[], vec![], 32)
+            .expect("relax near code");
     assert_eq!(relaxed, expected);
     assert!(offsets.islands.is_empty());
     assert_eq!(offsets.entry(8), 8);
@@ -1051,18 +1166,26 @@ fn trampoline_relaxation_rejects_duplicate_or_out_of_image_fixups() {
         kind: TransferKind::Jump,
     };
     assert!(
-        relax_control_transfers_with_trampolines(code.clone(), &[duplicate, duplicate], 32,)
-            .expect_err("duplicate fixup sources must fail")
-            .contains("duplicate")
+        relax_control_transfers_with_trampolines(
+            Isa::C10,
+            code.clone(),
+            &[duplicate, duplicate],
+            vec![],
+            32,
+        )
+        .expect_err("duplicate fixup sources must fail")
+        .contains("duplicate")
     );
     assert!(
         relax_control_transfers_with_trampolines(
+            Isa::C10,
             code,
             &[DeferredTransfer {
                 at: 0,
                 target: 4,
                 kind: TransferKind::Jump,
             }],
+            vec![],
             32,
         )
         .expect_err("out-of-image target must fail")
@@ -1084,7 +1207,8 @@ fn deferred_far_jump_uses_sparse_direct_trampoline_chain() {
         kind: TransferKind::Jump,
     }];
     let (relaxed, offsets) =
-        relax_control_transfers_with_trampolines(code, &deferred, 32).expect("relax deferred jump");
+        relax_control_transfers_with_trampolines(Isa::C10, code, &deferred, vec![], 32)
+            .expect("relax deferred jump");
     assert!(offsets.islands.len() >= 3);
     assert_eq!(
         relaxed.len(),
@@ -1099,7 +1223,7 @@ fn deferred_far_jump_uses_sparse_direct_trampoline_chain() {
             instruction::wide::control::JAL | instruction::wide::control::JMP
         ));
         let offset_words = match instruction::wide::opcode(word) {
-            instruction::wide::control::JAL => i64::from(instruction::wide::imm16(word)),
+            instruction::wide::control::JAL => i64::from(instruction::wide::jal_offset(word)),
             instruction::wide::control::JMP => i64::from(instruction::wide::imm24(word)),
             _ => unreachable!(),
         };
@@ -1112,10 +1236,7 @@ fn deferred_far_jump_uses_sparse_direct_trampoline_chain() {
         instruction::wide::control::HALT
     );
     assert!(relaxed.as_chunks::<4>().0.iter().all(|word| {
-        !matches!(
-            instruction::wide::opcode(u32::from_le_bytes(*word)),
-            instruction::wide::control::JR | instruction::wide::control::JALR
-        )
+        instruction::wide::opcode(u32::from_le_bytes(*word)) != instruction::wide::control::JALR
     }));
 }
 #[test]
@@ -1133,7 +1254,8 @@ fn deferred_far_call_links_once_and_trampolines_without_relinking() {
         kind: TransferKind::Call,
     }];
     let (relaxed, offsets) =
-        relax_control_transfers_with_trampolines(code, &deferred, 24).expect("relax deferred call");
+        relax_control_transfers_with_trampolines(Isa::C10, code, &deferred, vec![], 24)
+            .expect("relax deferred call");
     let source = offsets.instruction(source);
     let source_word =
         u32::from_le_bytes(relaxed[source..source + 4].try_into().expect("source word"));
@@ -1156,8 +1278,44 @@ fn deferred_far_call_links_once_and_trampolines_without_relinking() {
 }
 #[test]
 fn indexed_literal_count_accepts_full_u16_domain() {
-    assert!(super::validate_literal_count(usize::from(u16::MAX) + 1).is_ok());
-    assert!(super::validate_literal_count(usize::from(u16::MAX) + 2).is_err());
+    let max_index = u16::MAX;
+    for (isa, overflow) in [(Isa::C10, false), (Isa::Baseline, true)] {
+        let literals = LiteralPool::new(isa);
+        let mut code = Vec::new();
+        for index in 0..max_index {
+            emit_literal_load(&mut code, &literals, 6, DataKey::I64(i64::from(index)));
+        }
+        let final_key = DataKey::Pointer(ir::DataRefKind::Int, max_index.to_string());
+        let start = code.len();
+        emit_literal_load(&mut code, &literals, 5, final_key.clone());
+        assert_eq!(
+            &code[start..],
+            literal_word(isa, instruction::wide::memory::LDLIT, 5, max_index).as_slice()
+        );
+        if overflow {
+            let extra = DataKey::Utf8("extra".into());
+            emit_literal_load(&mut code, &literals, 5, extra.clone());
+            assert_eq!(&code[start..start + 4], &code[start + 4..]);
+            assert_eq!(
+                literals
+                    .finish([extra, DataKey::Utf8("unused".into())])
+                    .unwrap_err(),
+                "too many unique literals: 65538; indexed literal loads support at most 65536"
+            );
+        } else {
+            let keys = literals.finish([final_key.clone()]).unwrap();
+            assert_eq!(keys.len(), usize::from(max_index) + 1);
+            assert_eq!(keys[usize::from(max_index)], final_key);
+        }
+    }
+    let constructor_keys = (0..=usize::from(max_index) + 1)
+        .map(|index| DataKey::Pointer(ir::DataRefKind::Int, index.to_string()));
+    assert_eq!(
+        LiteralPool::new(Isa::C10)
+            .finish(constructor_keys)
+            .unwrap_err(),
+        "too many unique literals: 65537; indexed literal loads support at most 65536"
+    );
 }
 #[test]
 fn literal_and_call_heavy_minimal_program_has_no_stub_padding() {
@@ -1178,6 +1336,17 @@ fn literal_and_call_heavy_minimal_program_has_no_stub_padding() {
         report.artifact_hash,
         crate::metadata::contract_code_hash(&bytes)
     );
+    let literals = parsed.literal_section.expect("Name literal section");
+    let descriptor = u64::from_le_bytes(
+        bytes[literals.entries_start..literals.entries_start + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let (_, relative) = crate::metadata::decode_literal_descriptor(descriptor).unwrap();
+    assert_eq!(literals.start + relative as usize, literals.data_start);
+    assert_eq!((parsed.code_offset - parsed.header_len) % 4, 0);
+    let padding = &bytes[literals.data_end..parsed.code_offset];
+    assert!(padding.len() < 4 && padding.iter().all(|&byte| byte == 0));
     let code = &bytes[parsed.code_offset..];
     let words = code
         .as_chunks::<4>()
@@ -1217,9 +1386,8 @@ fn parameterized_entrypoint_uses_the_host_prepared_argument_table() {
     let record_decodes = words
         .iter()
         .filter(|word| {
-            instruction::wide::opcode(**word) == instruction::wide::system::SYSTEM
-                && encoding::wide::decode_syscallx(**word)
-                    == syscalls::SYSCALL_DECODE_ARGUMENT_RECORD
+            instruction::wide::opcode(**word) == instruction::wide::system::SCALL
+                && encoding::wide::decode_scall(**word) == syscalls::SYSCALL_DECODE_ARGUMENT_RECORD
         })
         .count();
     assert_eq!(
@@ -1238,8 +1406,8 @@ fn parameterized_entrypoint_uses_the_host_prepared_argument_table() {
         syscalls::SYSCALL_JSON_GET_ASSET_DEFINITION_ID,
     ];
     assert!(words.iter().all(|word| {
-        instruction::wide::opcode(*word) != instruction::wide::system::SYSTEM
-            || !typed_getters.contains(&encoding::wide::decode_syscallx(*word))
+        instruction::wide::opcode(*word) != instruction::wide::system::SCALL
+            || !typed_getters.contains(&encoding::wide::decode_scall(*word))
     }));
 }
 #[test]
@@ -1255,8 +1423,8 @@ fn sum_type_join_fallbacks_do_not_become_false_constant_facts() {
         .iter()
         .map(|chunk| u32::from_le_bytes(*chunk))
         .filter(|word| {
-            instruction::wide::opcode(*word) == instruction::wide::system::SYSTEM
-                && encoding::wide::decode_syscallx(*word) == syscalls::SYSCALL_INT_ADD
+            instruction::wide::opcode(*word) == instruction::wide::system::SCALL
+                && encoding::wide::decode_scall(*word) == syscalls::SYSCALL_INT_ADD
         })
         .count();
     assert_eq!(
@@ -1298,7 +1466,7 @@ fn computation_samples_publish_only_public_views() {
         ),
     ];
     for (name, source) in sources {
-        let (_, manifest) = Compiler::new()
+        let (_, manifest) = Compiler::new_c10()
             .compile_source_with_manifest(source)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         assert!(manifest.permissions.is_empty(), "{name}: no mutation roles");
@@ -1355,9 +1523,8 @@ fn mint_trigger_takes_amount_from_one_typed_argument_record() {
     let record_decodes = words
         .iter()
         .filter(|word| {
-            instruction::wide::opcode(**word) == instruction::wide::system::SYSTEM
-                && encoding::wide::decode_syscallx(**word)
-                    == syscalls::SYSCALL_DECODE_ARGUMENT_RECORD
+            instruction::wide::opcode(**word) == instruction::wide::system::SCALL
+                && encoding::wide::decode_scall(**word) == syscalls::SYSCALL_DECODE_ARGUMENT_RECORD
         })
         .count();
     assert_eq!(
@@ -1365,8 +1532,8 @@ fn mint_trigger_takes_amount_from_one_typed_argument_record() {
         "trigger records are prepared before guest execution"
     );
     assert!(words.iter().all(|word| {
-        instruction::wide::opcode(*word) != instruction::wide::system::SYSTEM
-            || encoding::wide::decode_syscallx(*word) != syscalls::SYSCALL_JSON_GET_QUANTITY
+        instruction::wide::opcode(*word) != instruction::wide::system::SCALL
+            || encoding::wide::decode_scall(*word) != syscalls::SYSCALL_JSON_GET_QUANTITY
     }));
 }
 fn call_graph_function(name: &str, instructions: Vec<ir::Instr>) -> ir::Function {
@@ -1391,7 +1558,7 @@ fn direct_call(callee: &str) -> ir::Instr {
 }
 #[test]
 fn bool_state_map_keys_do_not_emit_public_int_codec_syscalls() {
-    let artifact = Compiler::new()
+    let artifact = Compiler::new_c10()
         .compile_source(
             r#"seiyaku Test { permission Entry;
   state StateMap<bool, int> Foo;
@@ -1404,8 +1571,8 @@ fn bool_state_map_keys_do_not_emit_public_int_codec_syscalls() {
         .expect("compile Bool-key StateMap fixture");
     let metadata = ProgramMetadata::parse(&artifact).expect("V1 metadata");
     let retired_bool_codec_words = [
-        encoding::wide::encode_sys(instruction::wide::system::SCALL, 0x53_u8),
-        encoding::wide::encode_sys(instruction::wide::system::SCALL, 0x55_u8),
+        encoding::wide::encode_scall(0x53),
+        encoding::wide::encode_scall(0x55),
     ];
     let executable = &artifact[metadata.code_offset..];
     assert!(executable.as_chunks::<4>().0.iter().all(|chunk| {
@@ -1447,19 +1614,39 @@ fn access_hints_propagate_transitively_through_helper_calls() {
 fn access_hint_fixed_point_handles_recursive_ir_cycles() {
     let program = ir::Program {
         functions: vec![
-            call_graph_function("left", vec![direct_call("right")]),
-            call_graph_function("right", vec![direct_call("left")]),
+            call_graph_function(
+                "left",
+                vec![
+                    direct_call("right"),
+                    direct_call("middle"),
+                    direct_call("left"),
+                ],
+            ),
+            call_graph_function("right", vec![direct_call("leaf"), direct_call("left")]),
+            call_graph_function("middle", vec![direct_call("tail"), direct_call("leaf")]),
+            call_graph_function("leaf", vec![direct_call("left")]),
+            call_graph_function("tail", vec![direct_call("middle")]),
         ],
     };
-    let mut access_sets = vec![super::AccessSets::default(); 2];
+    let mut access_sets = vec![super::AccessSets::default(); program.functions.len()];
     access_sets[0].reads.insert("state:left".to_owned());
     access_sets[1].writes.insert("state:right".to_owned());
-    let mut hint_skips = vec![IndexSet::new(); 2];
+    let mut hint_skips = vec![IndexSet::new(); program.functions.len()];
+    for (skips, function) in hint_skips.iter_mut().zip(&program.functions) {
+        skips.insert(function.name.clone());
+        skips.insert("shared".to_owned());
+    }
     super::propagate_transitive_access_hints(&program, &mut access_sets, &mut hint_skips);
     for access in &access_sets {
         assert!(access.reads.contains("state:left"));
         assert!(access.writes.contains("state:right"));
     }
+    // The direct callees precede their leaves. Both branches reach the same
+    // leaf, and every function contributes the shared reason.
+    assert_eq!(
+        hint_skips[0].iter().map(String::as_str).collect::<Vec<_>>(),
+        ["left", "shared", "right", "middle", "leaf", "tail"],
+    );
 }
 #[test]
 fn unresolved_and_indirect_calls_are_conservative() {
@@ -1576,7 +1763,7 @@ seiyaku CompilerFixture { permission FixtureAccess;
   }
 }
 "#;
-    let (_artifact, manifest) = Compiler::new()
+    let (_artifact, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(source)
         .expect("compile mixed dynamic/literal ledger helper calls");
     let hints = manifest
@@ -1614,7 +1801,7 @@ seiyaku CompilerFixture { permission FixtureAccess;
   }
 }
 "#;
-    let (_artifact, manifest) = Compiler::new()
+    let (_artifact, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(source)
         .expect("compile mixed dynamic/authority account helper calls");
     let hints = manifest
@@ -1639,17 +1826,26 @@ seiyaku CompilerFixture { permission FixtureAccess;
 }
 #[test]
 fn encode_addi_rejects_out_of_range_immediate() {
-    let imm = (WIDE_IMM_MAX + 1) as i16;
-    assert!(super::encode_addi(1, 1, imm).is_err());
+    for imm in [IMM14_MIN, IMM14_MAX] {
+        let word = super::encode_addi(1, 2, imm).expect("signed 14-bit immediate");
+        assert_eq!(
+            encoding::wide::decode_ri(word),
+            (instruction::wide::arithmetic::ADDI, 1, 2, imm)
+        );
+    }
+    for imm in [IMM14_MIN - 1, IMM14_MAX + 1] {
+        assert!(super::encode_addi(1, 1, imm).is_err());
+    }
 }
 #[test]
 fn parallel_abi_moves_preserve_cycles_and_are_deterministic() {
     let moves = vec![(10, 11), (11, 12), (12, 10), (13, 14)];
     let mut code = Vec::new();
-    emit_parallel_register_moves(&mut code, moves.clone(), 27)
+    emit_parallel_register_moves(Isa::C10, &mut code, moves.clone(), 27)
         .expect("emit parallel ABI move cycle");
     let mut second = Vec::new();
-    emit_parallel_register_moves(&mut second, moves, 27).expect("repeat parallel ABI move cycle");
+    emit_parallel_register_moves(Isa::C10, &mut second, moves, 27)
+        .expect("repeat parallel ABI move cycle");
     assert_eq!(code, second);
     let mut registers = [0u64; 32];
     registers[10] = 10;
@@ -1672,7 +1868,7 @@ fn parallel_abi_moves_preserve_cycles_and_are_deterministic() {
 #[test]
 fn private_numeric_valcom_staging_preserves_cross_aliased_operands() {
     let mut code = Vec::new();
-    emit_private_numeric_valcom_arguments(&mut code, 11, 10, 29)
+    emit_private_numeric_valcom_arguments(Isa::C10, &mut code, 11, 10, 29)
         .expect("stage cross-aliased private commitment operands");
     let mut registers = [0u64; 32];
     registers[10] = 101;
@@ -1695,7 +1891,7 @@ fn get_private_input_staging_preserves_index_aliased_with_kind_register() {
         ivm_abi::private_input::PrivateInputKindV1::Quantity,
     ] {
         let mut code = Vec::new();
-        emit_get_private_input_arguments(&mut code, 11, kind, 29)
+        emit_get_private_input_arguments(Isa::C10, &mut code, 11, kind, 29)
             .expect("stage private-input index and kind");
         let mut registers = [0u64; 32];
         registers[11] = 37;
@@ -1713,12 +1909,14 @@ fn get_private_input_staging_preserves_index_aliased_with_kind_register() {
 #[test]
 fn private_numeric_staging_rejects_reserved_scratch_aliases_without_emitting_code() {
     let mut commitment_code = Vec::new();
-    let commitment_error = emit_private_numeric_valcom_arguments(&mut commitment_code, 29, 10, 29)
-        .expect_err("commitment source must not alias staging scratch");
+    let commitment_error =
+        emit_private_numeric_valcom_arguments(Isa::C10, &mut commitment_code, 29, 10, 29)
+            .expect_err("commitment source must not alias staging scratch");
     assert!(commitment_error.contains("reserved scratch register"));
     assert!(commitment_code.is_empty());
     let mut private_input_code = Vec::new();
     let private_input_error = emit_get_private_input_arguments(
+        Isa::C10,
         &mut private_input_code,
         29,
         ivm_abi::private_input::PrivateInputKindV1::Int,
@@ -1730,17 +1928,55 @@ fn private_numeric_staging_rejects_reserved_scratch_aliases_without_emitting_cod
 }
 #[test]
 fn encode_load64_rejects_out_of_range_offset() {
-    let imm = (WIDE_IMM_MAX + 1) as i16;
-    assert!(super::encode_load64_rv(1, 2, imm).is_err());
+    for imm in [IMM14_MIN, IMM14_MAX] {
+        let word = super::encode_load64_rv(1, 2, imm).expect("signed 14-bit displacement");
+        assert_eq!(
+            encoding::wide::decode_load(word),
+            (instruction::wide::memory::LOAD64, 1, 2, imm)
+        );
+    }
+    for imm in [IMM14_MIN - 1, IMM14_MAX + 1] {
+        assert!(super::encode_load64_rv(1, 2, imm).is_err());
+    }
 }
 #[test]
 fn encode_store64_rejects_out_of_range_offset() {
-    let imm = (WIDE_IMM_MAX + 1) as i16;
-    assert!(super::encode_store64_rv(1, 2, imm).is_err());
+    for imm in [IMM14_MIN, IMM14_MAX] {
+        let word = super::encode_store64_rv(1, 2, imm).expect("signed 14-bit displacement");
+        assert_eq!(instruction::wide::store_base(word), 1);
+        assert_eq!(instruction::wide::store_value(word), 2);
+        assert_eq!(instruction::wide::imm14(word), imm);
+    }
+    for imm in [IMM14_MIN - 1, IMM14_MAX + 1] {
+        assert!(super::encode_store64_rv(1, 2, imm).is_err());
+    }
 }
 #[test]
 fn encode_branch_rejects_unaligned_offsets() {
     assert!(super::encode_branch_rv(0x0, 1, 2, 2).is_err());
+}
+#[test]
+fn encode_branch_reaches_the_complete_signed_14_bit_word_range() {
+    for (bytes, words) in [(i16::MIN, IMM14_MIN), (i16::MAX & !3, IMM14_MAX), (8, 2)] {
+        let word = super::encode_branch_rv(0x5, 3, 4, bytes).expect("aligned branch offset");
+        assert_eq!(
+            encoding::wide::decode_branch(word),
+            (instruction::wide::control::BGE, 3, 4, words)
+        );
+    }
+}
+#[test]
+fn encode_jal_reaches_the_complete_signed_19_bit_word_range() {
+    for words in [JAL_OFFSET_MIN, JAL_OFFSET_MAX] {
+        let word = encode_jal(1, words * 4).expect("signed 19-bit JAL offset");
+        assert_eq!(
+            encoding::wide::decode_jump(word),
+            (instruction::wide::control::JAL, 1, words)
+        );
+    }
+    for words in [JAL_OFFSET_MIN - 1, JAL_OFFSET_MAX + 1] {
+        assert!(encode_jal(0, words * 4).is_err());
+    }
 }
 #[test]
 fn encode_jal_rejects_unaligned_offsets() {
@@ -1749,15 +1985,24 @@ fn encode_jal_rejects_unaligned_offsets() {
 #[test]
 fn emit_load64_requires_scratch_when_rd_equals_base() {
     let mut code = Vec::new();
-    let fixups = LiteralFixups::default();
-    let err = emit_load64(&mut code, &fixups, 5, 5, 0, None).unwrap_err();
+    let literals = LiteralPool::new(Isa::C10);
+    let err = emit_load64(Isa::C10, &mut code, &literals, 5, 5, 0, None).unwrap_err();
     assert!(err.contains("emit_load64 requires scratch"));
 }
 #[test]
 fn emit_store64_requires_distinct_scratch() {
     let mut code = Vec::new();
-    let fixups = LiteralFixups::default();
-    let err = emit_store64(&mut code, &fixups, 5, 6, 256, 5).unwrap_err();
+    let literals = LiteralPool::new(Isa::C10);
+    let err = emit_store64(
+        Isa::C10,
+        &mut code,
+        &literals,
+        5,
+        6,
+        i64::from(IMM14_MAX) + 1,
+        5,
+    )
+    .unwrap_err();
     assert!(err.contains("emit_store64 scratch"));
 }
 #[test]
@@ -1779,8 +2024,8 @@ fn unary_neg_emits_exact_int_syscall() {
     let mut found = false;
     for chunk in bytes[parsed.code_offset..].as_chunks::<4>().0 {
         let word = u32::from_le_bytes(*chunk);
-        if instruction::wide::opcode(word) == instruction::wide::system::SYSTEM
-            && encoding::wide::decode_syscallx(word) == syscalls::SYSCALL_INT_NEG
+        if instruction::wide::opcode(word) == instruction::wide::system::SCALL
+            && encoding::wide::decode_scall(word) == syscalls::SYSCALL_INT_NEG
         {
             found = true;
             break;
@@ -1850,8 +2095,8 @@ fn adaptive_int_comparisons_use_exact_numeric_syscalls() {
     ] {
         assert!(
             words.iter().any(|word| {
-                instruction::wide::opcode(*word) == instruction::wide::system::SYSTEM
-                    && encoding::wide::decode_syscallx(*word) == syscall
+                instruction::wide::opcode(*word) == instruction::wide::system::SCALL
+                    && encoding::wide::decode_scall(*word) == syscall
             }),
             "missing exact adaptive-int comparison syscall {}",
             syscalls::syscall_name(syscall).unwrap_or("UNKNOWN")
@@ -1904,7 +2149,7 @@ fn get_quantity_emits_typed_option_quantity_syscall() {
     let bytes = compiler.compile_source(src).expect("compile get_quantity");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
     let needle =
-        encoding::wide::encode_syscallx(ivm_abi::syscalls::SYSCALL_JSON_GET_QUANTITY).to_le_bytes();
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_JSON_GET_QUANTITY).to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(needle.len())
@@ -1920,11 +2165,9 @@ fn get_asset_definition_id_emits_asset_definition_syscall() {
         .compile_source(src)
         .expect("compile get_asset_definition_id");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_JSON_GET_ASSET_DEFINITION_ID as u8,
-    )
-    .to_le_bytes();
+    let needle =
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_JSON_GET_ASSET_DEFINITION_ID)
+            .to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(needle.len())
@@ -1973,11 +2216,7 @@ fn native_escrow_builtins_emit_escrow_syscalls() {
             "ESCROW_RESOLVE_DISPUTE",
         ),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("escrow syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -2015,7 +2254,7 @@ kotoage fn main() authorize(EscrowAdmin) {{
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("compile native escrow access hints");
@@ -2135,11 +2374,7 @@ kotoage fn main() authorize(FixtureAccess) {{
             "SET_ACCOUNT_QUORUM",
         ),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("account admin syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -2164,19 +2399,15 @@ fn dynamic_account_quorum_emits_checked_conversion_and_scoped_account_hints() {
         .expect("compile dynamic account quorum builtin");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
     let code = &bytes[parsed.code_offset..];
-    let set_quorum = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(ivm_abi::syscalls::SYSCALL_SET_ACCOUNT_QUORUM)
-            .expect("account quorum syscall id fits in u8"),
-    )
-    .to_le_bytes();
+    let set_quorum =
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_SET_ACCOUNT_QUORUM).to_le_bytes();
     assert!(
         code.windows(set_quorum.len())
             .any(|window| window == set_quorum),
         "expected SET_ACCOUNT_QUORUM syscall in compiled code"
     );
     let int_to_u64 =
-        encoding::wide::encode_syscallx(ivm_abi::syscalls::SYSCALL_INT_TO_U64).to_le_bytes();
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_INT_TO_U64).to_le_bytes();
     assert!(
         code.windows(int_to_u64.len())
             .any(|window| window == int_to_u64),
@@ -2250,12 +2481,8 @@ view fn read() authorize(anyone) -> quantity {{
         .expect("compile account balance query builtin");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
     let code = &bytes[parsed.code_offset..];
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(ivm_abi::syscalls::SYSCALL_GET_ACCOUNT_BALANCE)
-            .expect("account balance syscall id fits in u8"),
-    )
-    .to_le_bytes();
+    let needle =
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_GET_ACCOUNT_BALANCE).to_le_bytes();
     assert!(
         code.windows(needle.len()).any(|window| window == needle),
         "expected GET_ACCOUNT_BALANCE syscall in compiled code"
@@ -2328,11 +2555,7 @@ kotoage fn main() authorize(FixtureAccess) {{
             "SET_ACCOUNT_DETAIL",
         ),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("account-detail syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -2422,11 +2645,7 @@ kotoage fn main() authorize(FixtureAccess) {{
         (ivm_abi::syscalls::SYSCALL_MINT_ASSET, "MINT_ASSET"),
         (ivm_abi::syscalls::SYSCALL_BURN_ASSET, "BURN_ASSET"),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("asset operation syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -2559,11 +2778,7 @@ kotoage fn main() authorize(FixtureAccess) {{
         ),
         (ivm_abi::syscalls::SYSCALL_NFT_BURN_ASSET, "NFT_BURN_ASSET"),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("NFT operation syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -2707,11 +2922,7 @@ kotoage fn main() authorize(FixtureAccess) {{
         ),
         (ivm_abi::syscalls::SYSCALL_MINT_ASSET, "MINT_ASSET"),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("lifecycle syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -2801,11 +3012,7 @@ fn peer_trigger_management_builtins_emit_syscalls() {
             "SET_TRIGGER_ENABLED",
         ),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("peer/trigger syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -2877,11 +3084,7 @@ kotoage fn main() authorize(FixtureAccess) {{
             "REVOKE_PERMISSION",
         ),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("role/permission syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -2969,11 +3172,7 @@ fn public_input_builtin_emits_public_input_syscall_and_complete_access() {
             "GET_PUBLIC_INPUT",
         ),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("public-input syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -3008,36 +3207,23 @@ fn debug_info_emits_full_width_pointer_codec_and_complete_access() {
         .expect("compile debug builtins");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
     let code = &bytes[parsed.code_offset..];
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(ivm_abi::syscalls::SYSCALL_DEBUG_LOG).expect("debug syscall id fits in u8"),
-    )
-    .to_le_bytes();
+    let needle = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_DEBUG_LOG).to_le_bytes();
     assert!(
         code.windows(needle.len()).any(|window| window == needle),
         "expected DEBUG_LOG syscall in compiled code"
     );
-    let retired_print = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(ivm_abi::syscalls::SYSCALL_DEBUG_PRINT).expect("debug syscall id fits in u8"),
-    )
-    .to_le_bytes();
+    let retired_print =
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_DEBUG_PRINT).to_le_bytes();
     assert!(
         !code
             .windows(retired_print.len())
             .any(|window| window == retired_print),
         "V1 source must not expose the raw integer debug syscall"
     );
-    let publish_needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-    )
-    .to_le_bytes();
-    let pointer_codec = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_POINTER_TO_NORITO as u8,
-    )
-    .to_le_bytes();
+    let publish_needle =
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes();
+    let pointer_codec =
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_POINTER_TO_NORITO).to_le_bytes();
     let logging_codec_calls: Vec<_> = code
         .as_chunks::<4>()
         .0
@@ -3078,7 +3264,7 @@ seiyaku WideInfo { permission FixtureAccess;
   }
 }
 "#;
-    let artifact = Compiler::new()
+    let artifact = Compiler::new_c10()
         .compile_source(source)
         .expect("compile full-width Int logging");
     let metadata = ProgramMetadata::parse(&artifact).expect("V1 metadata");
@@ -3087,16 +3273,14 @@ seiyaku WideInfo { permission FixtureAccess;
         syscalls::SYSCALL_POINTER_TO_NORITO,
         syscalls::SYSCALL_DEBUG_LOG,
     ] {
-        let encoded = encoding::wide::encode_sys(instruction::wide::system::SCALL, syscall as u8)
-            .to_le_bytes();
+        let encoded = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(encoded.len()).any(|window| window == encoded),
             "expected V1 pointer/log syscall {syscall:#x}"
         );
     }
-    for retired in [0x53_u8, 0x55_u8] {
-        let encoded =
-            encoding::wide::encode_sys(instruction::wide::system::SCALL, retired).to_le_bytes();
+    for retired in [0x53_u32, 0x55_u32] {
+        let encoded = encoding::wide::encode_scall(retired).to_le_bytes();
         assert!(
             !code.windows(encoded.len()).any(|window| window == encoded),
             "retired i64 codec syscall {retired:#x} must not be emitted"
@@ -3113,7 +3297,7 @@ fn debug_surface_rejects_raw_variants_and_invalid_info_arguments() {
         let source = format!(
             "seiyaku CompilerFixture {{ permission DebugContract;  kotoage fn run() authorize(DebugContract) {{ {call}; }} }}"
         );
-        let err = Compiler::new()
+        let err = Compiler::new_c10()
             .compile_source(&source)
             .expect_err("non-canonical debug call must fail");
         assert!(
@@ -3138,11 +3322,7 @@ fn assertion_logging_builtins_emit_abort_and_log_syscalls() {
         (ivm_abi::syscalls::SYSCALL_DEBUG_LOG, "DEBUG_LOG"),
         (ivm_abi::syscalls::SYSCALL_ABORT, "ABORT"),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("assertion/logging syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -3195,7 +3375,7 @@ fn privacy_output_builtins_emit_runtime_syscalls() {
     let compiler = Compiler::new_with_options(CompilerOptions {
         force_zk: true,
         mode: CompilerMode::Test,
-        ..CompilerOptions::default()
+        ..CompilerOptions::c10()
     });
     let bytes = compiler
         .compile_source(src)
@@ -3213,11 +3393,7 @@ fn privacy_output_builtins_emit_runtime_syscalls() {
         ),
         (ivm_abi::syscalls::SYSCALL_COMMIT_OUTPUT, "COMMIT_OUTPUT"),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("privacy/output syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -3293,7 +3469,7 @@ fn raw_transfer_batch_boundaries_are_not_source_apis() {
         include_str!("fixtures/v1/c068.ko"),
         include_str!("fixtures/v1/c069.ko"),
     ] {
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(source)
             .expect_err("only typed transfer_batch is a source API");
         assert!(
@@ -3331,7 +3507,7 @@ fn transfer_batch_builtin_lowers_entries_between_boundaries() {
         "seiyaku EmptyBatch { permission Writer;  kotoage fn main() authorize(Writer) { ledger::asset::transfer_batch(transfers: []); } }",
         "seiyaku SavedBatch { permission Writer;  kotoage fn main() authorize(Writer) { let List<(AccountId, AccountId, AssetDefinitionId, quantity), 8> transfers = []; ledger::asset::transfer_batch(transfers: transfers); } }",
     ] {
-        Compiler::new()
+        Compiler::new_c10()
             .compile_source(source)
             .expect("empty and saved typed lists compile");
     }
@@ -3412,12 +3588,8 @@ fn signed_axt_spend_source_emits_the_typed_v1_staging_syscall() {
         .expect("typed signed-spend source compiles");
     let metadata = ProgramMetadata::parse(&artifact).expect("parse program metadata");
     let code = &artifact[metadata.code_offset..];
-    let encoded = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(ivm_abi::syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND)
-            .expect("B5 fits the V1 immediate"),
-    )
-    .to_le_bytes();
+    let encoded = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND)
+        .to_le_bytes();
     assert!(
         code.windows(encoded.len()).any(|window| window == encoded),
         "source producer must emit the final typed B5 syscall"
@@ -3464,11 +3636,7 @@ fn verify_proof_builtin_emits_verify_proof_syscall_and_complete_access() {
         ),
         (ivm_abi::syscalls::SYSCALL_VERIFY_PROOF, "VERIFY_PROOF"),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("verify_proof syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -3505,12 +3673,8 @@ fn execution_summary_builtin_emits_execution_summary_syscall_and_complete_access
         .expect("compile execution_summary builtin");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
     let code = &bytes[parsed.code_offset..];
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(ivm_abi::syscalls::SYSCALL_EXECUTION_SUMMARY)
-            .expect("execution_summary syscall id fits in u8"),
-    )
-    .to_le_bytes();
+    let needle =
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_EXECUTION_SUMMARY).to_le_bytes();
     assert!(
         code.windows(needle.len()).any(|window| window == needle),
         "expected EXECUTION_SUMMARY syscall in compiled code"
@@ -3623,23 +3787,14 @@ fn vrf_builtins_emit_vrf_syscalls() {
             "VRF_VERIFY_BATCH",
         ),
     ] {
-        let needle = if let Ok(imm8) = u8::try_from(syscall) {
-            encoding::wide::encode_sys(instruction::wide::system::SCALL, imm8)
-        } else {
-            encoding::wide::encode_syscallx(syscall)
-        }
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
         );
     }
-    let publish = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV)
-            .expect("INPUT_PUBLISH_TLV syscall id fits in u8"),
-    )
-    .to_le_bytes();
+    let publish =
+        encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes();
     assert_eq!(
         code.windows(publish.len())
             .filter(|window| *window == publish)
@@ -3653,13 +3808,8 @@ fn vrf_builtins_emit_vrf_syscalls() {
         .iter()
         .filter_map(|chunk| {
             let word = u32::from_le_bytes(*chunk);
-            match instruction::wide::opcode(word) {
-                instruction::wide::system::SCALL => {
-                    Some(u32::from(encoding::wide::decode_sys(word).1))
-                }
-                instruction::wide::system::SYSTEM => Some(encoding::wide::decode_syscallx(word)),
-                _ => None,
-            }
+            (instruction::wide::opcode(word) == instruction::wide::system::SCALL)
+                .then(|| encoding::wide::decode_scall(word))
         })
         .collect::<Vec<_>>();
     for operation in [
@@ -3732,11 +3882,7 @@ fn zk_verify_builtins_emit_verify_syscalls() {
             "ZK_VOTE_VERIFY_TALLY",
         ),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("ZK syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -3820,7 +3966,7 @@ kotoage fn main() authorize(FixtureAccess) {{
 "#
         )
     };
-    Compiler::new()
+    Compiler::new_c10()
         .compile_source(&source(&"a".repeat(128)))
         .expect("a 128-byte canonical governance selector must compile");
     let overlong = "a".repeat(129);
@@ -3834,7 +3980,7 @@ kotoage fn main() authorize(FixtureAccess) {{
         ("Unicode", "投票"),
         ("overlong", overlong.as_str()),
     ] {
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(&source(selector))
             .expect_err("a noncanonical governance selector must fail compilation");
         assert!(
@@ -3922,7 +4068,7 @@ seiyaku BallotAccess { permission Invoke;
     }
 }
 "#;
-    let (program, manifest) = Compiler::new()
+    let (program, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(source)
         .expect("compile a literal instruction behind an internal call");
     let entrypoints = manifest.entrypoints.expect("manifest entrypoints");
@@ -3981,13 +4127,7 @@ fn vendor_bridge_and_subscription_builtins_emit_syscalls() {
         .expect("compile vendor bridge and subscription helpers");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
     let code = &bytes[parsed.code_offset..];
-    let syscall_needle = |syscall: u32| {
-        encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("test syscall id fits in u8"),
-        )
-        .to_le_bytes()
-    };
+    let syscall_needle = |syscall: u32| encoding::wide::encode_scall(syscall).to_le_bytes();
     let execute_instruction =
         syscall_needle(ivm_abi::syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION);
     let execute_instruction_count = code
@@ -4099,11 +4239,7 @@ fn hash_builtins_emit_hash_syscalls_and_complete_access() {
         (ivm_abi::syscalls::SYSCALL_KECCAK256_HASH, "KECCAK256_HASH"),
         (ivm_abi::syscalls::SYSCALL_IROHA_HASH, "IROHA_HASH"),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("hash syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -4164,11 +4300,7 @@ fn crypto_builtins_emit_signature_and_sm4_syscalls_and_complete_access() {
         (ivm_abi::syscalls::SYSCALL_SM4_CCM_SEAL, "SM4_CCM_SEAL"),
         (ivm_abi::syscalls::SYSCALL_SM4_CCM_OPEN, "SM4_CCM_OPEN"),
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("crypto syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall in compiled code"
@@ -4296,7 +4428,7 @@ fn numeric_operators_emit_the_nominal_v1_syscall_families() {
         ivm_abi::syscalls::SYSCALL_QUANTITY_RATIO_EXACT,
         ivm_abi::syscalls::SYSCALL_QUANTITY_GE,
     ] {
-        let encoded = encoding::wide::encode_syscallx(syscall).to_le_bytes();
+        let encoded = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(encoded.len()).any(|window| window == encoded),
             "missing V1 numeric syscall {syscall:#x}"
@@ -4353,11 +4485,7 @@ fn bytes_len_emits_only_the_typed_tlv_length_path_and_complete_access() {
         ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
         ivm_abi::syscalls::SYSCALL_TLV_LEN,
     ] {
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(syscall).expect("bytes length syscall id fits in u8"),
-        )
-        .to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "missing bytes length syscall {syscall:#x}"
@@ -4419,11 +4547,8 @@ fn account_id_alias_literal_emits_resolve_account_alias_syscall() {
         .compile_source(include_str!("fixtures/v1/c101.ko"))
         .expect("compile alias shorthand");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-    )
-    .to_le_bytes();
+    let needle = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS)
+        .to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(needle.len())
@@ -4438,11 +4563,8 @@ fn account_id_domain_qualified_alias_literal_emits_resolve_account_alias_syscall
         .compile_source(include_str!("fixtures/v1/c102.ko"))
         .expect("compile domain-qualified alias shorthand");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-    )
-    .to_le_bytes();
+    let needle = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS)
+        .to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(needle.len())
@@ -4457,11 +4579,8 @@ fn resolve_account_alias_builtin_emits_syscall() {
         .compile_source(include_str!("fixtures/v1/c103.ko"))
         .expect("compile builtin alias resolution");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-    )
-    .to_le_bytes();
+    let needle = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS)
+        .to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(needle.len())
@@ -4516,12 +4635,7 @@ fn public_context_builtins_emit_syscalls() {
             "SYSVAR_ENTRYPOINT",
         ),
     ] {
-        let word = if let Ok(imm8) = u8::try_from(syscall) {
-            encoding::wide::encode_sys(instruction::wide::system::SCALL, imm8)
-        } else {
-            encoding::wide::encode_syscallx(syscall)
-        };
-        let needle = word.to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall"
@@ -4596,7 +4710,7 @@ fn native_control_and_recovery_builtins_emit_typed_syscalls() {
             "ACCOUNT_RECOVERY_FINALIZE",
         ),
     ] {
-        let needle = encoding::wide::encode_syscallx(syscall).to_le_bytes();
+        let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code.windows(needle.len()).any(|window| window == needle),
             "expected {label} syscall"
@@ -4685,12 +4799,8 @@ fn create_nfts_for_all_users_builtin_emits_syscall() {
         .expect("compile create-for-all-users operation");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
     let code = &bytes[parsed.code_offset..];
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(ivm_abi::syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS)
-            .expect("create-for-all-users syscall fits imm8"),
-    )
-    .to_le_bytes();
+    let needle = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS)
+        .to_le_bytes();
     assert!(
         code.windows(needle.len()).any(|window| window == needle),
         "expected CREATE_NFTS_FOR_ALL_USERS syscall"
@@ -4722,11 +4832,8 @@ fn resolve_account_alias_invalid_literal_emits_syscall() {
         .compile_source(include_str!("fixtures/v1/c120.ko"))
         .expect("compile malformed builtin alias resolution");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-    )
-    .to_le_bytes();
+    let needle = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS)
+        .to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(needle.len())
@@ -4741,11 +4848,8 @@ fn resolve_account_alias_domain_qualified_builtin_emits_syscall() {
         .compile_source(include_str!("fixtures/v1/c121.ko"))
         .expect("compile domain-qualified builtin alias resolution");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-    )
-    .to_le_bytes();
+    let needle = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS)
+        .to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(needle.len())
@@ -4760,11 +4864,8 @@ fn resolve_account_alias_invalid_domain_qualified_literal_emits_syscall() {
         .compile_source(include_str!("fixtures/v1/c122.ko"))
         .expect("compile malformed domain-qualified builtin alias resolution");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let needle = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-    )
-    .to_le_bytes();
+    let needle = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS)
+        .to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(needle.len())
@@ -4791,11 +4892,8 @@ view fn account() authorize(anyone) -> AccountId {{ return AccountId::parse("{ca
         ))
         .expect("compile canonical account literal");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let resolve = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-    )
-    .to_le_bytes();
+    let resolve = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS)
+        .to_le_bytes();
     assert!(
         !bytes[parsed.code_offset..]
             .windows(resolve.len())
@@ -4819,11 +4917,8 @@ fn account_id_invalid_alias_shaped_literal_compiles_for_runtime_resolution() {
         .compile_source(include_str!("fixtures/v1/c123.ko"))
         .expect("compile invalid alias-shaped literal");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let resolve = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-    )
-    .to_le_bytes();
+    let resolve = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS)
+        .to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(resolve.len())
@@ -4838,11 +4933,8 @@ fn account_id_invalid_domain_qualified_alias_shaped_literal_compiles_for_runtime
         .compile_source(include_str!("fixtures/v1/c124.ko"))
         .expect("compile invalid domain-qualified alias-shaped literal");
     let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-    let resolve = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-    )
-    .to_le_bytes();
+    let resolve = encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS)
+        .to_le_bytes();
     assert!(
         bytes[parsed.code_offset..]
             .windows(resolve.len())
@@ -4864,38 +4956,6 @@ fn account_id_invalid_non_alias_literal_fails_compile_time_encoding() {
         err.contains("merchant"),
         "expected failing literal in error, got: {err}"
     );
-}
-#[test]
-fn detect_vector_usage_includes_vector_gated_crypto_ops() {
-    let ops = [
-        instruction::wide::crypto::SHA256BLOCK,
-        instruction::wide::crypto::AESENC,
-        instruction::wide::crypto::AESDEC,
-    ];
-    for op in ops {
-        let word = encoding::wide::encode_rr(op, 0, 0, 0);
-        let code = word.to_le_bytes();
-        assert!(
-            super::detect_vector_usage(&code),
-            "expected vector usage for opcode {op:#04x}"
-        );
-    }
-}
-#[test]
-fn detect_zk_usage_includes_zk_ops() {
-    let ops = [
-        instruction::wide::zk::ASSERT,
-        instruction::wide::zk::ASSERT_EQ,
-        instruction::wide::zk::FADD,
-    ];
-    for op in ops {
-        let word = encoding::wide::encode_rr(op, 0, 0, 0);
-        let code = word.to_le_bytes();
-        assert!(
-            super::detect_zk_usage(&code),
-            "expected zk usage for opcode {op:#04x}"
-        );
-    }
 }
 #[test]
 fn require_exports_nominal_error_type_and_uses_contract_abort_syscall() {
@@ -4929,28 +4989,13 @@ fn require_exports_nominal_error_type_and_uses_contract_abort_syscall() {
     assert_eq!(payment_error.variants.len(), 1);
     assert_eq!(payment_error.variants[0].name, "Unauthorized");
     assert_eq!(payment_error.variants[0].code, 1001);
-    let mut found_abort = false;
-    let mut found_zk_assert = false;
-    for chunk in bytes[parsed.code_offset..].as_chunks::<4>().0 {
-        let word = u32::from_le_bytes(*chunk);
-        let op = instruction::wide::opcode(word);
-        if op == instruction::wide::system::SCALL {
-            let (_op, imm8) = encoding::wide::decode_sys(word);
-            if imm8 == crate::syscalls::SYSCALL_CONTRACT_ABORT as u8 {
-                found_abort = true;
-            }
-        }
-        if op == instruction::wide::zk::ASSERT || op == instruction::wide::zk::ASSERT_EQ {
-            found_zk_assert = true;
-        }
-    }
+    let abort = encoding::wide::encode_scall(crate::syscalls::SYSCALL_CONTRACT_ABORT).to_le_bytes();
     assert!(
-        found_abort,
+        bytes[parsed.code_offset..]
+            .as_chunks::<4>()
+            .0
+            .contains(&abort),
         "expected CONTRACT_ABORT syscall in compiled require"
-    );
-    assert!(
-        !found_zk_assert,
-        "require should not emit ZK ASSERT/ASSERT_EQ opcodes"
     );
 }
 #[test]
@@ -4964,25 +5009,13 @@ fn assert_compiles_without_zk_mode_and_uses_abort_syscall() {
         0,
         "assert should not enable ZK mode"
     );
-    let mut found_abort = false;
-    let mut found_zk_assert = false;
-    for chunk in bytes[parsed.code_offset..].as_chunks::<4>().0 {
-        let word = u32::from_le_bytes(*chunk);
-        let op = instruction::wide::opcode(word);
-        if op == instruction::wide::system::SCALL {
-            let (_op, imm8) = encoding::wide::decode_sys(word);
-            if imm8 == crate::syscalls::SYSCALL_ABORT as u8 {
-                found_abort = true;
-            }
-        }
-        if op == instruction::wide::zk::ASSERT || op == instruction::wide::zk::ASSERT_EQ {
-            found_zk_assert = true;
-        }
-    }
-    assert!(found_abort, "expected ABORT syscall in compiled assert");
+    let abort = encoding::wide::encode_scall(crate::syscalls::SYSCALL_ABORT).to_le_bytes();
     assert!(
-        !found_zk_assert,
-        "assert should not emit ZK ASSERT/ASSERT_EQ opcodes"
+        bytes[parsed.code_offset..]
+            .as_chunks::<4>()
+            .0
+            .contains(&abort),
+        "expected ABORT syscall in compiled assert"
     );
 }
 #[test]
@@ -4996,31 +5029,19 @@ fn assert_eq_compiles_without_zk_mode_and_uses_abort_syscall() {
         0,
         "assert_eq should not enable ZK mode"
     );
-    let mut found_abort = false;
-    let mut found_zk_assert = false;
-    for chunk in bytes[parsed.code_offset..].as_chunks::<4>().0 {
-        let word = u32::from_le_bytes(*chunk);
-        let op = instruction::wide::opcode(word);
-        if op == instruction::wide::system::SCALL {
-            let (_op, imm8) = encoding::wide::decode_sys(word);
-            if imm8 == crate::syscalls::SYSCALL_ABORT as u8 {
-                found_abort = true;
-            }
-        }
-        if op == instruction::wide::zk::ASSERT || op == instruction::wide::zk::ASSERT_EQ {
-            found_zk_assert = true;
-        }
-    }
-    assert!(found_abort, "expected ABORT syscall in compiled assert_eq");
+    let abort = encoding::wide::encode_scall(crate::syscalls::SYSCALL_ABORT).to_le_bytes();
     assert!(
-        !found_zk_assert,
-        "assert_eq should not emit ZK ASSERT/ASSERT_EQ opcodes"
+        bytes[parsed.code_offset..]
+            .as_chunks::<4>()
+            .0
+            .contains(&abort),
+        "expected ABORT syscall in compiled assert_eq"
     );
 }
 #[test]
 fn source_meta_cannot_override_build_configuration() {
     let src = include_str!("fixtures/v1/c129.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let err = compiler
         .compile_source(src)
         .expect_err("source policy must be rejected");
@@ -5035,7 +5056,7 @@ fn production_rejects_test_only_assertions() {
         let source = format!(
             "seiyaku Test {{ permission Entry;  kotoage fn main() authorize(Entry) {{ {assertion} }} }}"
         );
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(&source)
             .expect_err("production assertion must be rejected");
         assert!(
@@ -5049,26 +5070,9 @@ fn production_rejects_test_only_assertions() {
     }
 }
 #[test]
-fn vector_length_is_compiler_owned() {
-    for expression in ["runtime::set_vector_length(8)", "setvl(8)"] {
-        let src = format!(
-            r#"seiyaku Test {{ permission Entry;
-  kotoage fn main() authorize(Entry) {{ {expression}; }}
-}}"#
-        );
-        let error = Compiler::new()
-            .compile_source(&src)
-            .expect_err("source must not select vector metadata");
-        assert!(
-            error.contains("unknown function or builtin") || error.contains("compiler-internal"),
-            "unexpected vector-control error: {error}"
-        );
-    }
-}
-#[test]
 fn manifest_access_set_hints_from_state_only_contract() {
     let src = include_str!("fixtures/v1/c130.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -5081,7 +5085,7 @@ fn manifest_access_set_hints_from_state_only_contract() {
 #[test]
 fn zero_arg_public_entrypoint_retains_scalar_state_hints() {
     let src = include_str!("fixtures/v1/c131.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -5107,7 +5111,7 @@ fn zero_arg_public_entrypoint_retains_scalar_state_hints() {
 #[test]
 fn whole_program_dce_excludes_dead_private_dynamic_access_hints() {
     let src = include_str!("fixtures/v1/c132.ko");
-    let (_bytes, manifest, report) = Compiler::new()
+    let (_bytes, manifest, report) = Compiler::new_c10()
         .compile_source_with_manifest_and_report(src)
         .expect("compile reachable access hints");
     assert!(
@@ -5143,7 +5147,7 @@ seiyaku ReachableHintControlFlow {{
 }}
 "#
         );
-        let (_bytes, manifest) = Compiler::new()
+        let (_bytes, manifest) = Compiler::new_c10()
             .compile_source_with_manifest(&source)
             .expect("compile retained function with unreachable scan");
         assert!(
@@ -5168,7 +5172,7 @@ fn expression_nested_scans_retain_post_optimization_provenance() {
         ),
     ];
     for (source, expected) in cases {
-        let (_artifact, manifest) = Compiler::new()
+        let (_artifact, manifest) = Compiler::new_c10()
             .compile_source_with_manifest(source)
             .expect("compile expression-nested StateMap scan");
         let hints = manifest
@@ -5278,7 +5282,7 @@ fn optimized_ir_dynamic_provenance_must_match_the_emitted_state_schema() {
 #[test]
 fn bounded_state_map_scans_emit_exact_dynamic_read_hints() {
     let src = include_str!("fixtures/v1/c139.ko");
-    let (_bytes, manifest) = Compiler::new()
+    let (_bytes, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("compile bounded StateMap scans");
     let hints = manifest
@@ -5330,7 +5334,7 @@ seiyaku ZeroScanNoOp {{
 }}
 "#
         );
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source_with_manifest(&source)
             .expect_err("scan limits are always positive");
         assert!(error.contains("E_ITERATION_LIMIT"), "{iterator}: {error}");
@@ -5354,7 +5358,7 @@ seiyaku ExactScanProvenance {{
 }}
 "#
         );
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source_with_manifest(&source)
             .expect_err("unresolved free calls cannot provide scan provenance");
         assert!(
@@ -5366,7 +5370,7 @@ seiyaku ExactScanProvenance {{
 #[test]
 fn entrypoint_hints_distinguish_dynamic_and_literal_state_map_paths() {
     let src = include_str!("fixtures/v1/c141.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -5419,7 +5423,7 @@ fn entrypoint_hints_distinguish_dynamic_and_literal_state_map_paths() {
 #[test]
 fn manifest_build_rejects_dynamic_state_iteration_bounds() {
     let src = include_str!("fixtures/v1/c142.ko");
-    let error = Compiler::new()
+    let error = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect_err("V1 build must reject nonliteral iteration bounds");
     assert!(error.contains("E_UNBOUNDED_ITERATION"), "{error}");
@@ -5470,7 +5474,7 @@ fn manifest_compilation_rejects_raw_call_contract() {
 #[test]
 fn compile_native_json_object_with_exact_int_and_pointer_values() {
     let src = include_str!("fixtures/v1/c145.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     compiler
         .compile_source_with_manifest(src)
         .expect("compile json object builders");
@@ -5484,13 +5488,13 @@ fn native_json_accepts_returned_state_cursors() {
             json { after: batch.next }
         }
     }"#;
-    Compiler::new()
+    Compiler::new_c10()
         .compile_source(source)
         .expect("opaque cursors are native JSON values");
 }
 
 #[test]
-fn native_json_construction_emits_one_extended_build_syscall() {
+fn native_json_construction_emits_one_build_syscall() {
     let source = include_str!("fixtures/v1/c146.ko");
     let bytes = test_mode_compiler()
         .compile_source(source)
@@ -5506,8 +5510,8 @@ fn native_json_construction_emits_one_extended_build_syscall() {
         words
             .iter()
             .filter(|word| {
-                instruction::wide::opcode(**word) == instruction::wide::system::SYSTEM
-                    && encoding::wide::decode_syscallx(**word) == syscalls::SYSCALL_JSON_BUILD
+                instruction::wide::opcode(**word) == instruction::wide::system::SCALL
+                    && encoding::wide::decode_scall(**word) == syscalls::SYSCALL_JSON_BUILD
             })
             .count(),
         1,
@@ -5518,16 +5522,13 @@ fn native_json_construction_emits_one_extended_build_syscall() {
         syscalls::SYSCALL_JSON_SET_I64,
         syscalls::SYSCALL_JSON_SET_ACCOUNT_ID,
     ] {
-        assert!(words.iter().all(|word| {
-            instruction::wide::opcode(*word) != instruction::wide::system::SCALL
-                || instruction::wide::imm8(*word) as u8 as u32 != retired
-        }));
+        assert!(!words.contains(&encoding::wide::encode_scall(retired)));
     }
 }
 #[test]
 fn manifest_access_set_hints_include_register_trigger_from_json() {
     let src = include_str!("fixtures/v1/c147.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -5544,7 +5545,7 @@ fn manifest_access_set_hints_include_register_trigger_from_json() {
 #[test]
 fn manifest_access_set_hints_include_nft_set_metadata_literal() {
     let src = include_str!("fixtures/v1/c148.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -5572,7 +5573,7 @@ fn manifest_access_set_hints_include_nft_set_metadata_literal() {
 #[test]
 fn manifest_access_set_hints_include_coarse_key_for_dynamic_nft_set_metadata() {
     let src = include_str!("fixtures/v1/c149.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -5594,7 +5595,7 @@ fn manifest_access_set_hints_include_coarse_key_for_dynamic_nft_set_metadata() {
 #[test]
 fn manifest_access_set_hints_include_coarse_key_for_dynamic_nft_mint() {
     let src = include_str!("fixtures/v1/c150.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -5643,7 +5644,7 @@ kotoage fn main() authorize(AssetAdmin) {{
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("compile manifest");
@@ -5698,7 +5699,7 @@ kotoage fn main() authorize(AssetAdmin) {{
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("compile manifest");
@@ -5759,7 +5760,7 @@ kotoage fn main() authorize(AssetAdmin) {{
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&source)
         .expect("compile manifest");
@@ -5793,7 +5794,7 @@ kotoage fn main() authorize(AssetAdmin) {{
 }
 #[test]
 fn manifest_access_set_hints_include_inline_ballot_vendor_payload() {
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(include_str!("../samples/zk_vote_ballot.ko"))
         .expect("compile sample manifest");
@@ -5837,7 +5838,7 @@ fn manifest_access_set_hints_include_transfer_domain_literal() {
     let src = format!(
         "seiyaku CompilerFixture {{ permission Admin;  kotoage fn main() authorize(Admin) {{ ledger::domain::transfer(source: AccountId::parse(\"{from_literal}\"), domain: DomainId::parse(\"{domain}\"), destination: AccountId::parse(\"{to_literal}\")); }} }}"
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("compile manifest");
@@ -6150,7 +6151,7 @@ fn ephemeral_u64_nullifier_helper_is_rejected_from_source() {
     let src = include_str!("fixtures/v1/c153.ko");
     let compiler = Compiler::new_with_options(CompilerOptions {
         force_zk: true,
-        ..CompilerOptions::default()
+        ..CompilerOptions::c10()
     });
     let error = compiler
         .compile_source_with_manifest(src)
@@ -6183,7 +6184,7 @@ seiyaku Test {{ permission Admin;
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("static peer helpers should have complete access hints");
@@ -6203,7 +6204,7 @@ seiyaku Test {{ permission Admin;
 #[test]
 fn manifest_access_set_hints_include_subscription_helpers() {
     let src = include_str!("fixtures/v1/c154.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("subscription helpers should have complete access hints");
@@ -6242,7 +6243,7 @@ fn manifest_access_set_hints_make_adversarial_static_host_payloads_conservative(
         entry.access_hints_skipped,
         [HINT_SKIP_OPAQUE_ISI.to_owned()]
     );
-    let (_bytes, production_manifest) = Compiler::new()
+    let (_bytes, production_manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("production must preserve conservative incomplete metadata");
     let production_entry = production_manifest
@@ -6277,7 +6278,7 @@ seiyaku Test {{ permission Entry;
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("compile manifest");
@@ -6297,7 +6298,7 @@ seiyaku Test {{ permission Entry;
 #[test]
 fn manifest_trigger_decl_rejects_unchecked_namespaced_callback() {
     let src = include_str!("fixtures/v1/c156.ko");
-    let error = Compiler::new()
+    let error = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect_err("remote callbacks cannot bypass authenticated source signatures");
     assert!(error.contains("E_TRIGGER_TARGET_NAMESPACE"), "{error}");
@@ -6308,7 +6309,7 @@ fn execute_trigger_callback_uses_exact_public_argument_schema() {
         kotoage fn run(int amount, Name recipient) authorize(anyone) {}
         trigger wake -> run { on execute trigger wake; }
     }"#;
-    let (_, manifest) = Compiler::new()
+    let (_, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(source)
         .expect("typed execute callback");
     let entrypoints = manifest.entrypoints.unwrap();
@@ -6340,7 +6341,7 @@ fn execute_trigger_callback_uses_exact_public_argument_schema() {
 #[test]
 fn trigger_callback_dispatches_only_through_cntr_entry_pc() {
     let src = include_str!("fixtures/v1/c157.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -6374,7 +6375,7 @@ fn trigger_callback_dispatches_only_through_cntr_entry_pc() {
 #[test]
 fn source_order_and_main_name_do_not_select_raw_dispatch() {
     let src = include_str!("fixtures/v1/c158.ko");
-    let (bytes, manifest) = Compiler::new()
+    let (bytes, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("compile manifest");
     let entrypoints = manifest.entrypoints.expect("entrypoints present");
@@ -6451,7 +6452,7 @@ seiyaku Test {{ permission Entry;
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("compile manifest");
@@ -6703,7 +6704,7 @@ seiyaku Test {{ permission Entry;
             )),
         ),
     ];
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     for (src, expected_filter) in cases {
         let (_bytes, manifest) = compiler
             .compile_source_with_manifest(&src)
@@ -6724,7 +6725,7 @@ fn manifest_trigger_decl_lowers_pipeline_filter() {
         pipeline::{BlockEventFilter, BlockStatus, PipelineEventFilterBox},
     };
     let src = include_str!("fixtures/v1/c161.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -6776,7 +6777,7 @@ fn access_hint_diagnostics_report_literal_trigger_spec_decode_failures() {
 #[test]
 fn production_accepts_dynamic_state_path_access_fallback() {
     let src = include_str!("fixtures/v1/c164.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("dynamic state fallback should be deployable in production");
@@ -6798,7 +6799,7 @@ fn production_accepts_dynamic_state_path_access_fallback() {
 #[test]
 fn production_rejects_literal_trigger_spec_decode_failures_with_hint() {
     let src = include_str!("fixtures/v1/c165.ko");
-    let session = crate::session::CompilerSession::default();
+    let session = crate::session::CompilerSession::c10();
     let request = crate::session::CompileRequest {
         source: src,
         source_name: Some("invalid_trigger.ko"),
@@ -6839,7 +6840,7 @@ fn production_rejects_literal_trigger_spec_decode_failures_with_hint() {
 #[test]
 fn production_rejects_raw_call_contract_surface() {
     let src = include_str!("fixtures/v1/c166.ko");
-    let error = Compiler::new()
+    let error = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect_err("raw contract-call bridge must not reach production admission");
     assert!(
@@ -6854,7 +6855,7 @@ fn compile_contract_import(
     callee: &str,
 ) -> Result<crate::session::CompileOutput, crate::driver::BuildError> {
     use crate::linker::{SourceContractArtifact, SourceLinkRequest, SourceModuleUnit};
-    let artifact = Compiler::new()
+    let artifact = Compiler::new_c10()
         .compile_source(callee)
         .expect("compile imported interface");
     let request = SourceLinkRequest {
@@ -6871,7 +6872,7 @@ fn compile_contract_import(
         packages: Vec::new(),
     };
     crate::driver::BuildDriver::new(
-        crate::session::CompilerSession::default(),
+        crate::session::CompilerSession::c10(),
         "contract-import-test",
     )
     .compile_project(request, "app.ko")
@@ -6893,10 +6894,7 @@ fn production_contract_import_emits_typed_a9_and_exact_access_kind() {
                 .iter()
                 .any(|chunk| {
                     let word = u32::from_le_bytes(*chunk);
-                    word == encoding::wide::encode_sys(
-                        instruction::wide::system::SCALL,
-                        ivm_abi::syscalls::SYSCALL_CALL_CONTRACT as u8,
-                    )
+                    word == encoding::wide::encode_scall(ivm_abi::syscalls::SYSCALL_CALL_CONTRACT)
                 })
         );
         let entry = output
@@ -7015,7 +7013,7 @@ fn contract_references_stay_private_and_imported_type_aliases_cannot_shadow_decl
 #[test]
 fn retired_contract_invoke_is_not_a_source_api() {
     let source = include_str!("fixtures/v1/c167.ko");
-    let error = Compiler::new().compile_source(source).unwrap_err();
+    let error = Compiler::new_c10().compile_source(source).unwrap_err();
     assert!(
         error.contains("error[K2002] resolve: unknown function or builtin `contract::invoke`"),
         "{error}"
@@ -7024,7 +7022,7 @@ fn retired_contract_invoke_is_not_a_source_api() {
 #[test]
 fn production_accepts_opaque_isi_access_fallback() {
     let src = include_str!("fixtures/v1/c168.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("opaque ISI fallback should be deployable in production");
@@ -7054,7 +7052,7 @@ fn production_accepts_opaque_isi_access_fallback() {
 #[test]
 fn production_preserves_dynamic_asset_definition_transfer_coarse_hints() {
     let src = include_str!("fixtures/v1/c169.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("dynamic asset transfers should use coarse asset access hints");
@@ -7097,7 +7095,7 @@ seiyaku Test {{ permission Admin;
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("fixed asset dynamic accounts should have bounded access hints");
@@ -7156,7 +7154,7 @@ seiyaku Test {{ permission Admin;
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("literal asset helper return should feed access hints");
@@ -7181,7 +7179,7 @@ seiyaku Test {{ permission Admin;
 #[test]
 fn explicit_global_wildcards_are_rejected() {
     let src = include_str!("fixtures/v1/c170.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let err = compiler
         .compile_source_with_manifest(src)
         .expect_err("manual access hints should be rejected");
@@ -7207,7 +7205,7 @@ seiyaku Test {{ permission Admin;
 }}
 "#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let err = compiler
         .compile_source_with_manifest(&src)
         .expect_err("manual access hints should be rejected");
@@ -7216,7 +7214,7 @@ seiyaku Test {{ permission Admin;
 #[test]
 fn manifest_access_set_hints_include_literal_map_keys() {
     let src = include_str!("fixtures/v1/c171.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -7230,7 +7228,7 @@ fn manifest_access_set_hints_include_literal_map_keys() {
 #[test]
 fn manifest_access_set_hints_use_canonical_records_for_bool_map_keys() {
     let src = include_str!("fixtures/v1/c172.ko");
-    let (_bytes, manifest) = Compiler::new()
+    let (_bytes, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("compile bool map access hints");
     let hints = manifest.access_set_hints.expect("access hints");
@@ -7245,7 +7243,7 @@ fn manifest_access_set_hints_use_canonical_records_for_bool_map_keys() {
 #[test]
 fn manifest_access_set_hints_support_canonical_quantity_map_keys() {
     let src = include_str!("fixtures/v1/c173.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("quantity is a canonical-Norito durable map key");
@@ -7266,7 +7264,7 @@ fn manifest_access_set_hints_support_canonical_quantity_map_keys() {
 #[test]
 fn manifest_access_set_hints_include_literal_pointer_map_keys() {
     let src = include_str!("fixtures/v1/c174.ko");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(src)
         .expect("compile manifest");
@@ -7317,7 +7315,7 @@ fn manifest_access_set_hints_include_create_trigger() {
     let src = format!(
         r#"seiyaku Test {{ permission Admin;  kotoage fn main() authorize(Admin) {{ ledger::trigger::register(trigger_spec: Json::parse("{escaped}")); }} }}"#
     );
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_bytes, manifest) = compiler
         .compile_source_with_manifest(&src)
         .expect("compile manifest");
@@ -7350,6 +7348,27 @@ fn source_string_pointer_encoding_keeps_hex_prefix_literal() {
     let encoded = super::encode_pointer_tlv_bytes(ir::DataRefKind::Blob, "0x6162", false)
         .expect("byte carrier hex still decodes");
     assert_eq!(&encoded[7..9], b"ab");
+
+    let source = r#"seiyaku Pointers {
+        view fn integer() authorize(anyone) -> int { -129 }
+        view fn scaled() authorize(anyone) -> decimal { 1.2500 }
+        view fn amount() authorize(anyone) -> quantity { 9 }
+        view fn text() authorize(anyone) -> string { "0x6162" }
+        view fn raw() authorize(anyone) -> bytes { b"ab" }
+    }"#;
+    use ivm_abi::numeric_tlv::{encode_decimal, encode_envelope, encode_int, encode_quantity};
+    let cases = [
+        ("integer", encode_int(&(-129_i64).into()).unwrap()),
+        ("scaled", encode_decimal(&"1.25".parse().unwrap()).unwrap()),
+        ("amount", encode_quantity(&"9".parse().unwrap()).unwrap()),
+        (
+            "text",
+            encode_envelope(PointerType::Blob, b"0x6162").unwrap(),
+        ),
+        ("raw", encode_envelope(PointerType::Blob, b"ab").unwrap()),
+    ]
+    .map(|(name, bytes)| (name, LiteralKindV1::PointerTlv, bytes));
+    assert_compiled_literal_loads(source, &cases);
 }
 #[test]
 fn state_codegen_rejects_legacy_name_literal_carrier() {
@@ -7397,24 +7416,29 @@ fn entry_spills_use_stack_frame() {
 /// Every syscall word emitted in an artifact's code section, in program order.
 fn emitted_syscalls(bytes: &[u8]) -> Vec<u32> {
     let parsed = ProgramMetadata::parse(bytes).expect("parse metadata");
-    bytes[parsed.code_offset..]
-        .as_chunks::<4>()
+    code_syscalls(&bytes[parsed.code_offset..])
+}
+/// Every syscall word emitted in a C10 artifact compiled under `host_policy`, in program order.
+fn emitted_syscalls_for(bytes: &[u8], host_policy: crate::SyscallPolicy) -> Vec<u32> {
+    let profile = crate::IvmProfileId::of_engine_policy(crate::IvmEngine::C10, host_policy)
+        .expect("C10 implements every named policy");
+    let parsed = ProgramMetadata::parse_for_profile(bytes, profile).expect("parse metadata");
+    code_syscalls(&bytes[parsed.code_offset..])
+}
+/// Every syscall word in a code section, in program order.
+fn code_syscalls(code: &[u8]) -> Vec<u32> {
+    code.as_chunks::<4>()
         .0
         .iter()
         .filter_map(|word| {
             let word = u32::from_le_bytes(*word);
-            match instruction::wide::opcode(word) {
-                instruction::wide::system::SCALL => {
-                    Some(u32::from(encoding::wide::decode_sys(word).1))
-                }
-                instruction::wide::system::SYSTEM => Some(encoding::wide::decode_syscallx(word)),
-                _ => None,
-            }
+            (instruction::wide::opcode(word) == instruction::wide::system::SCALL)
+                .then(|| encoding::wide::decode_scall(word))
         })
         .collect()
 }
 #[test]
-fn json_string_and_bool_getters_emit_their_extended_syscalls() {
+fn json_string_and_bool_getters_emit_their_registry_syscalls() {
     let source = r#"
 seiyaku JsonFields {
     view fn flags() authorize(anyone) -> bool {
@@ -7426,7 +7450,7 @@ seiyaku JsonFields {
     }
 }
 "#;
-    let bytes = Compiler::new()
+    let bytes = Compiler::new_c10()
         .compile_source(source)
         .expect("compile string and bool getters");
     let emitted = emitted_syscalls(&bytes);
@@ -7605,6 +7629,38 @@ fn ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls() {
             Builtin::PresentX509,
             "let _queued = ledger::credentials::present_x509(request: evidence)",
         ),
+        (
+            Builtin::AssetLockOpen,
+            "let _custody = ledger::asset_lock::open(key: evidence, source: source, destination: destination, asset_definition: asset_definition, amount: amount, release_until_ms: quorum, cancel_not_before_ms: quorum, expires_at_ms: quorum)",
+        ),
+        (
+            Builtin::AssetLockDrawdown,
+            "ledger::asset_lock::drawdown(key: evidence, amount: amount, expected_remaining: amount)",
+        ),
+        (
+            Builtin::AssetLockCancel,
+            "ledger::asset_lock::cancel(key: evidence, expected_remaining: amount)",
+        ),
+        (
+            Builtin::AssetLockExpire,
+            "ledger::asset_lock::expire(key: evidence)",
+        ),
+        (
+            Builtin::TransferToLinkedFi,
+            "ledger::fi::transfer_linked(asset_definition: asset_definition, account: account, amount: amount, policy_revision: quorum, link_revision: request_generation)",
+        ),
+        (
+            Builtin::AssetLockDrawdownWaterfall,
+            "ledger::asset_lock::drawdown_with_waterfall(key: evidence, amount: amount, expected_remaining: amount, policy_revision: quorum, link_revision: request_generation)",
+        ),
+        (
+            Builtin::AssetLockCancelWaterfall,
+            "ledger::asset_lock::cancel_with_waterfall(key: evidence, expected_remaining: amount, policy_revision: quorum, link_revision: request_generation)",
+        ),
+        (
+            Builtin::AssetLockExpireWaterfall,
+            "ledger::asset_lock::expire_with_waterfall(key: evidence, policy_revision: quorum, link_revision: request_generation)",
+        ),
         // Non-ledger builtins whose registry set must also match codegen.
         (
             Builtin::VerifySignature,
@@ -7623,7 +7679,7 @@ fn ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls() {
         let source = format!(
             "seiyaku Probe {{ permission ProbeAccess; kotoage fn probe({PARAMS}) authorize(ProbeAccess) {{ {body} }} }}"
         );
-        let bytes = Compiler::new()
+        let bytes = Compiler::new_c10()
             .compile_source(&source)
             .unwrap_or_else(|error| panic!("`{body}` must compile: {error}"));
         emitted_syscalls(&bytes)
@@ -7635,11 +7691,15 @@ fn ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls() {
         let spec = builtin.spec();
         let emitted = compile(&format!("{call};"))
             .into_iter()
-            // Pointer publication, checked `int` narrowing and its trap are
-            // compiler-owned plumbing, not ledger operations.
+            // Pointer publication, `Blob` to `NoritoBytes` pointer normalization,
+            // the heap table that carries more arguments than registers, checked
+            // `int` narrowing and its trap are compiler-owned plumbing, not ledger
+            // operations.
             .filter(|syscall| {
                 !baseline.contains(syscall)
                     && *syscall != syscalls::SYSCALL_INPUT_PUBLISH_TLV
+                    && *syscall != syscalls::SYSCALL_NORMALIZE_NORITO_BYTES
+                    && *syscall != syscalls::SYSCALL_ALLOC
                     && *syscall != syscalls::SYSCALL_ABORT
                     && !syscalls::is_numeric_v1_syscall(*syscall)
             })
@@ -7678,6 +7738,11 @@ fn ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls() {
                     | Builtin::CreateNftsForAllUsers
                     | Builtin::SubscriptionBill
                     | Builtin::SubscriptionRecordUsage
+                    // Runtime obligation calls compile only under the runtime-lifecycle host
+                    // profile; every_builtin_codegen_matches_its_registry_operation_syscalls
+                    // checks their syscalls there.
+                    | Builtin::RegisterRuntimeObligation
+                    | Builtin::CompleteRuntimeObligation
             )
         {
             assert!(
@@ -7726,19 +7791,37 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
         DataSpaceId dataspace, DomainId domain, Json value, Name key, bytes evidence, NftId nft, \
         Option<quantity> cap, Option<string> note, bool enabled, int quorum, quantity amount, \
         string name";
-    let compile = |body: &str| {
+    let compile = |body: &str, host_policy: crate::SyscallPolicy| {
         let source = format!(
             "seiyaku Probe {{ permission ProbeAccess; error enum ProbeError {{ Rejected = 1 }} \
              kotoage fn probe({PARAMS}) authorize(ProbeAccess) {{ {body} }} }}"
         );
-        Compiler::new()
-            .compile_source(&source)
-            .map(|bytes| emitted_syscalls(&bytes))
+        Compiler::new_with_options(CompilerOptions {
+            host_policy,
+            ..CompilerOptions::c10()
+        })
+        .compile_source(&source)
+        .map(|bytes| emitted_syscalls_for(&bytes, host_policy))
     };
-    let baseline = compile("")
-        .expect("empty probe compiles")
-        .into_iter()
-        .collect::<HashSet<_>>();
+    // Runtime obligation calls compile only under the runtime-lifecycle host profile.
+    let host_policy = |builtin: Builtin| {
+        if matches!(
+            builtin,
+            Builtin::RegisterRuntimeObligation | Builtin::CompleteRuntimeObligation
+        ) {
+            crate::SyscallPolicy::AbiV1RuntimeLifecycle
+        } else {
+            CompilerOptions::c10().host_policy
+        }
+    };
+    let baseline_for = |host_policy: crate::SyscallPolicy| {
+        compile("", host_policy)
+            .expect("empty probe compiles")
+            .into_iter()
+            .collect::<HashSet<_>>()
+    };
+    let baseline = baseline_for(CompilerOptions::c10().host_policy);
+    let lifecycle_baseline = baseline_for(crate::SyscallPolicy::AbiV1RuntimeLifecycle);
     // Pointer publication, normalization and encoding, heap allocation,
     // checked `int` narrowing and its trap are compiler-owned plumbing unless
     // the builtin declares them as its operation.
@@ -7805,7 +7888,13 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
         } else {
             format!("let _probe = {call};")
         };
-        let emitted = match compile(&statement) {
+        let policy = host_policy(builtin);
+        let baseline = if policy == crate::SyscallPolicy::AbiV1RuntimeLifecycle {
+            &lifecycle_baseline
+        } else {
+            &baseline
+        };
+        let emitted = match compile(&statement, policy) {
             Ok(emitted) => emitted,
             Err(error) => {
                 failures.push(format!(
@@ -7847,7 +7936,7 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
             "seiyaku Probe {{ permission ProbeAccess; state StateMap<int, int> Balances; fn run({PARAMS}) {{ {body} }} \
              kotoage fn probe({PARAMS}) authorize(ProbeAccess) {{ run({ARGS}); }} }}"
         );
-        Compiler::new()
+        Compiler::new_c10()
             .compile_source(&source)
             .map(|bytes| emitted_syscalls(&bytes))
     };
@@ -7943,6 +8032,56 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
 }
 
 #[test]
+fn message_entries_preserve_order_and_reuse_owned_strings() {
+    use crate::ast::{MessageEntry, MessageTranslation};
+
+    let entries = vec![
+        MessageEntry {
+            msg_id: "notice".into(),
+            translations: vec![
+                MessageTranslation {
+                    lang: "ja".into(),
+                    text: "完了".into(),
+                },
+                MessageTranslation {
+                    lang: "fr".into(),
+                    text: "terminé".into(),
+                },
+            ],
+        },
+        MessageEntry {
+            msg_id: "empty".into(),
+            translations: vec![],
+        },
+    ];
+    let id = entries[0].msg_id.as_ptr();
+    let lang = entries[0].translations[0].lang.as_ptr();
+    let text = entries[0].translations[0].text.as_ptr();
+    let source = "seiyaku Notice { view fn status() authorize(anyone) -> int { 1 } }";
+    let mut typed = analyze(&crate::parser::parse(source).unwrap()).unwrap();
+    typed.message_entries = entries.clone();
+    let result = super::build_message_entries(entries);
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].msg_id, "notice");
+    assert_eq!(result[0].msg_id.as_ptr(), id);
+    assert_eq!(result[0].translations[0].lang.as_ptr(), lang);
+    assert_eq!(result[0].translations[0].text.as_ptr(), text);
+    let translations: Vec<_> = result[0]
+        .translations
+        .iter()
+        .map(|entry| (entry.lang.as_str(), entry.text.as_str()))
+        .collect();
+    assert_eq!(translations, [("ja", "完了"), ("fr", "terminé")]);
+    assert_eq!(result[1].msg_id, "empty");
+    assert!(result[1].translations.is_empty());
+    let compiled = crate::session::CompilerSession::c10()
+        .build_typed_program(typed, Some("notice.ko"))
+        .unwrap();
+    assert_eq!(compiled.contract_interface.kotoba, result);
+    assert_eq!(compiled.manifest.kotoba.as_deref(), Some(result.as_slice()));
+}
+
+#[test]
 fn declared_authorization_inventory_is_authenticated_in_artifact_and_manifest() {
     use iroha_data_model::smart_contract::manifest::{
         ContractPermissionScopeV1, EntrypointAuthorizationV1,
@@ -7957,7 +8096,7 @@ fn declared_authorization_inventory_is_authenticated_in_artifact_and_manifest() 
         view fn inspect() authorize(ChainAdmin) -> int { 1 }
         kotoage fn open() authorize(anyone) {}
     }"#;
-    let (artifact, manifest) = Compiler::new()
+    let (artifact, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(source)
         .expect("declared permissions");
     let interface = ProgramMetadata::parse(&artifact)
@@ -8019,7 +8158,7 @@ fn scoped_permission_grants_emit_canonical_name_pointer_operations() {
             ledger::誓約::revoke_permission(account: account, permission: Pay);
         }
     }"#;
-    let artifact = Compiler::new()
+    let artifact = Compiler::new_c10()
         .compile_source(source)
         .expect("instance permission grant and revoke");
     let syscalls = emitted_syscalls(&artifact);
@@ -8042,7 +8181,7 @@ fn ordinary_enums_keep_distinct_public_call_json_and_durable_state_schemas() {
         view fn json_value(Status value) authorize(anyone) -> Json { json { status: value } }
         kotoage fn store(int key, Status value) authorize(anyone) { Values[key] = value; }
     }"#;
-    let (artifact, manifest) = Compiler::new()
+    let (artifact, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(source)
         .expect("enum ABI and state");
     let interface = ProgramMetadata::parse(&artifact)
@@ -8108,7 +8247,7 @@ fn native_events_embed_exact_sorted_payload_schemas_and_enum_inventory() {
             emit Empty {};
         }
     }"#;
-    let (artifact, manifest) = Compiler::new()
+    let (artifact, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(source)
         .expect("native event compilation");
     let interface = ProgramMetadata::parse(&artifact)
@@ -8158,7 +8297,7 @@ fn vrf_epoch_seed_accepts_typed_exact_epochs_and_returns_an_option() {
             .flat_map(|block| &block.instrs)
             .any(|instruction| matches!(instruction, ir::Instr::VrfEpochSeed { .. }))
     );
-    Compiler::new()
+    Compiler::new_c10()
         .compile_source(source)
         .expect("typed VRF source compiles");
     for expression in [
@@ -8170,7 +8309,7 @@ fn vrf_epoch_seed_accepts_typed_exact_epochs_and_returns_an_option() {
             "seiyaku Seeds {{ view fn read() authorize(anyone) -> Option<bytes> {{ {expression} }} }}"
         );
         assert!(
-            Compiler::new().compile_source(&source).is_err(),
+            Compiler::new_c10().compile_source(&source).is_err(),
             "{expression}"
         );
     }
@@ -8178,7 +8317,7 @@ fn vrf_epoch_seed_accepts_typed_exact_epochs_and_returns_an_option() {
 
 #[test]
 fn public_value_utilities_compile_exact_schemas_and_reject_private_or_cursor_values() {
-    Compiler::new().compile_source(r#"seiyaku Utilities {
+    Compiler::new_c10().compile_source(r#"seiyaku Utilities {
         enum Status { Ready = 1 }
         struct Payload { Status status; List<Option<int>, 2> values; Json metadata }
         view fn encode(Payload value) authorize(anyone) -> bytes { codec::encode(value) }
@@ -8193,7 +8332,7 @@ fn public_value_utilities_compile_exact_schemas_and_reject_private_or_cursor_val
         "module Reject { fn text(bytes value) -> string { string::from(value) } }",
         "module Reject { fn text(int value) -> string { string::as_bytes(value) } }",
     ] {
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(source)
             .expect_err("utility must reject unsupported source type");
         assert!(error.contains("K2003"), "{error}");
@@ -8202,7 +8341,7 @@ fn public_value_utilities_compile_exact_schemas_and_reject_private_or_cursor_val
 
 #[test]
 fn numeric_selection_retains_exact_domains_and_rejects_implicit_mixing() {
-    Compiler::new().compile_source("seiyaku NumericSelection { view fn select(decimal a, decimal b, quantity q, quantity r) authorize(anyone) -> (decimal, decimal, decimal, quantity, quantity, quantity) { (math::min(a, b), math::max(a, b), math::abs(a), math::min(q, r), math::max(q, r), math::abs(q)) } }").expect("all exact numeric domains");
+    Compiler::new_c10().compile_source("seiyaku NumericSelection { view fn select(decimal a, decimal b, quantity q, quantity r) authorize(anyone) -> (decimal, decimal, decimal, quantity, quantity, quantity) { (math::min(a, b), math::max(a, b), math::abs(a), math::min(q, r), math::max(q, r), math::abs(q)) } }").expect("all exact numeric domains");
     for expression in [
         "math::min(1, 2.0)",
         "math::max(1.0, 2)",
@@ -8210,7 +8349,7 @@ fn numeric_selection_retains_exact_domains_and_rejects_implicit_mixing() {
         "math::mean(1.0, 2.0)",
     ] {
         let source = format!("module Rejected {{ fn bad() {{ let _value = {expression}; }} }}");
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(&source)
             .expect_err("mixed or unsupported numeric operands");
         assert!(error.contains("K2003"), "{error}");
@@ -8237,7 +8376,7 @@ fn account_filtered_asset_pages_keep_the_exact_owner_and_typed_projection() {
                 }
             ))
     );
-    Compiler::new()
+    Compiler::new_c10()
         .compile_source(source)
         .expect("typed owner filter");
     for args in [
@@ -8248,7 +8387,10 @@ fn account_filtered_asset_pages_keep_the_exact_owner_and_typed_projection() {
         let source = format!(
             "seiyaku Inventory {{ view fn assets(AccountId account) authorize(anyone) -> QueryPage<AssetView> {{ ledger::query::assets_of({args}) }} }}"
         );
-        assert!(Compiler::new().compile_source(&source).is_err(), "{args}");
+        assert!(
+            Compiler::new_c10().compile_source(&source).is_err(),
+            "{args}"
+        );
     }
 }
 
@@ -8261,7 +8403,7 @@ fn tuple_state_keys_emit_exact_cursor_and_dynamic_access_schemas() {
             balances.page(after: after, limit: 2)
         }
     }"#;
-    let (artifact, manifest) = Compiler::new()
+    let (artifact, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(source)
         .unwrap();
     let parsed = ProgramMetadata::parse(&artifact).unwrap();
@@ -8289,11 +8431,11 @@ fn tuple_state_keys_reject_unsupported_leaves_and_mismatched_cursor_layouts() {
         let source = format!(
             "seiyaku InvalidKey {{ state StateMap<{key}, int> values; view fn read() authorize(anyone) {{ () }} }}"
         );
-        let error = Compiler::new().compile_source(&source).unwrap_err();
+        let error = Compiler::new_c10().compile_source(&source).unwrap_err();
         assert!(error.contains("StateMap key type"), "{key}: {error}");
     }
     let source = "seiyaku WrongCursor { state StateMap<(int, Name), int> values; view fn page(Option<StateCursor<(Name, int)>> after) authorize(anyone) { let _ = values.page(after: after, limit: 1); } }";
-    let error = Compiler::new().compile_source(source).unwrap_err();
+    let error = Compiler::new_c10().compile_source(source).unwrap_err();
     assert!(error.contains("StateCursor"), "{error}");
 }
 
@@ -8303,7 +8445,7 @@ fn literal_scalar_and_tuple_map_keys_keep_exact_canonical_child_hints() {
         StateValueAtomV1 as Atom, StateValueKindV1 as Kind, StateValueNodeV1 as Node,
         StateValueRecordV1, StateValueSchemaV1, state_value_schema_hash_v1,
     };
-    let output = Compiler::new().compile_source_output(r#"seiyaku ConstantKeys {
+    let output = Compiler::new_c10().compile_source_output(r#"seiyaku ConstantKeys {
         state StateMap<int, int> Singles;
         state StateMap<(int, bool), int> Pairs;
         view fn known() authorize(anyone) -> bool { Singles.contains(1) && Pairs.contains((1, true)) }
@@ -8399,3 +8541,132 @@ fn literal_scalar_and_tuple_map_keys_keep_exact_canonical_child_hints() {
 
 #[path = "tests/fi_waterfall.rs"]
 mod fi_waterfall;
+
+#[test]
+fn runtime_obligation_named_host_requires_explicit_policy_and_binds_artifact_manifest() {
+    let source = "seiyaku RuntimeObligations { kotoage fn enter(bytes request) authorize(anyone) { ledger::runtime::register_obligation(request); ledger::runtime::complete_obligation(request); } }";
+    let baseline = Compiler::new_c10();
+    assert!(
+        baseline
+            .compile_source(source)
+            .unwrap_err()
+            .contains("iroha.ivm.runtime_lifecycle.v1")
+    );
+    let compiler = Compiler::new_with_options(CompilerOptions {
+        host_policy: crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+        ..CompilerOptions::c10()
+    });
+    let (artifact, manifest) = compiler.compile_source_with_manifest(source).unwrap();
+    assert!(crate::metadata::ProgramMetadata::parse(&artifact).is_err());
+    let parsed = crate::metadata::ProgramMetadata::parse_for_policy(
+        &artifact,
+        crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+    )
+    .unwrap();
+    assert_eq!(parsed.metadata.abi_version, 1);
+    let expected = crate::syscalls::compute_abi_hash(crate::SyscallPolicy::AbiV1RuntimeLifecycle);
+    assert_eq!(parsed.contract_interface.unwrap().abi_hash, expected);
+    assert_eq!(
+        manifest.abi_hash,
+        Some(iroha_crypto::Hash::prehashed(expected))
+    );
+    let test_compiler = Compiler::new_with_options(CompilerOptions {
+        host_policy: crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+        mode: CompilerMode::Test,
+        ..CompilerOptions::c10()
+    });
+    assert!(test_compiler.compile_source(source).is_err());
+    let baseline_session = crate::session::CompilerSession::new(CompilerOptions::c10());
+    let named_session = crate::session::CompilerSession::new(CompilerOptions {
+        host_policy: crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+        ..CompilerOptions::c10()
+    });
+    assert_ne!(
+        baseline_session.policy_fingerprint(),
+        named_session.policy_fingerprint()
+    );
+}
+
+#[test]
+fn target_profile_is_the_engine_profile_of_the_host_policy() {
+    let options = |engine, host_policy| CompilerOptions {
+        engine,
+        host_policy,
+        ..CompilerOptions::c10()
+    };
+    assert_eq!(CompilerOptions::c10().engine, IvmEngine::C10);
+    assert_eq!(
+        CompilerOptions::default().engine,
+        IvmEngine::Baseline,
+        "the default target is the engine of the interface policy"
+    );
+    assert_eq!(
+        CompilerOptions::default().target_profile(),
+        Ok(IvmProfileId::of_policy(SyscallPolicy::AbiV1))
+    );
+    assert_eq!(
+        options(IvmEngine::C10, SyscallPolicy::AbiV1).target_profile(),
+        Ok(IvmProfileId::C10_ABI_V1)
+    );
+    assert_eq!(
+        options(IvmEngine::C10, SyscallPolicy::AbiV1RuntimeLifecycle).target_profile(),
+        Ok(IvmProfileId::of_policy(
+            SyscallPolicy::AbiV1RuntimeLifecycle
+        ))
+    );
+    assert_eq!(
+        options(IvmEngine::Baseline, SyscallPolicy::AbiV1).target_profile(),
+        Ok(IvmProfileId::BASELINE_ABI_V1)
+    );
+    assert!(
+        options(IvmEngine::Baseline, SyscallPolicy::AbiV1RuntimeLifecycle)
+            .target_profile()
+            .is_err()
+    );
+}
+
+#[test]
+fn baseline_target_header_and_contract_interface_follow_the_anchor() {
+    let source = "seiyaku Target { view fn read() authorize(anyone) -> int { 1 } }";
+    let build = |engine, force_zk| {
+        Compiler::new_with_options(CompilerOptions {
+            engine,
+            force_zk,
+            ..CompilerOptions::c10()
+        })
+        .compile_source(source)
+        .expect("compile")
+    };
+    for force_zk in [false, true] {
+        let artifact = build(IvmEngine::Baseline, force_zk);
+        let parsed = ProgramMetadata::parse_for_profile(&artifact, IvmProfileId::BASELINE_ABI_V1)
+            .expect("baseline header and sections");
+        assert_eq!(parsed.profile, IvmProfileId::BASELINE_ABI_V1);
+        assert_eq!(parsed.vector_length, 0, "the runtime default lane count");
+        // Every baseline header carries the cycle ceiling, ZK or not.
+        assert_eq!(
+            parsed.metadata.max_cycles,
+            super::DEFAULT_BASELINE_MAX_CYCLES.get()
+        );
+        assert_eq!(
+            parsed.metadata.mode,
+            if force_zk {
+                ivm_abi::baseline::mode::ZK
+            } else {
+                0
+            }
+        );
+        let interface = parsed.contract_interface.expect("CNTR");
+        assert_eq!(interface.abi_hash, IvmProfileId::BASELINE_ABI_V1.abi_hash());
+        // The C10 header of the same build keeps its own rules.
+        let c10 = ProgramMetadata::parse(&build(IvmEngine::C10, force_zk)).expect("C10 header");
+        assert_eq!(
+            c10.metadata.max_cycles,
+            if force_zk {
+                DEFAULT_ZK_TRACE_CYCLES.get()
+            } else {
+                0
+            }
+        );
+    }
+}

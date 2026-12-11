@@ -1,6 +1,9 @@
 //! Support types for SM2/SM3/SM4 primitives.
 #[cfg(feature = "sm-ffi-openssl")]
 pub use self::openssl_sm::{OpenSslSmBackend, OpenSslSmError};
+#[cfg(feature = "sm-ccm")]
+mod ccm;
+mod gcm;
 #[cfg(feature = "sm-ffi-openssl")]
 mod openssl_dispatch;
 pub(crate) mod verification;
@@ -12,7 +15,6 @@ use crate::{
     signature::sm,
 };
 use core::{convert::TryFrom, fmt, str::FromStr};
-use derive_more::{Deref, DerefMut};
 use hex_literal::hex;
 use iroha_schema::{IntoSchema, TypeId};
 #[cfg(feature = "json")]
@@ -24,11 +26,13 @@ use sm2::{
     PublicKey as Sm2EcPublicKey, SecretKey,
     dsa::{Signature as Sm2RawSignature, SigningKey, VerifyingKey},
     elliptic_curve::sec1::ToSec1Point,
-    pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey},
+    pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use sm4::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit as Sm4BlockKeyInit};
-use sm4_gcm::{Sm4Key as Sm4AeadKey, sm4_gcm_aad_decrypt, sm4_gcm_aad_encrypt};
-use std::sync::{OnceLock, RwLock};
+use std::{
+    borrow::Cow,
+    sync::{OnceLock, RwLock},
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 const SM2_DISTID_INITIAL: &str = "1234567812345678";
 const SM2_EQUATION_A_BYTES: [u8; 32] =
@@ -58,51 +62,6 @@ fn distid_len_prefix(distid: &str) -> Result<[u8; SM2_DISTID_LEN_BYTES], ParseEr
 fn split_sm2_payload(payload: &[u8]) -> Result<(&str, &[u8]), ParseError> {
     verification::split_payload(payload).map_err(verification::KeyRejection::into_parse_error)
 }
-fn encode_pem(label: &str, der: &[u8]) -> String {
-    const PEM_WRAP: usize = 64;
-    let encoded = base64_encode(der);
-    let mut pem = String::new();
-    pem.push_str("-----BEGIN ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    for start in (0..encoded.len()).step_by(PEM_WRAP) {
-        let end = start.saturating_add(PEM_WRAP).min(encoded.len());
-        pem.push_str(&encoded[start..end]);
-        pem.push('\n');
-    }
-    pem.push_str("-----END ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    pem
-}
-const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    let (chunks, rem) = data.as_chunks::<3>();
-    for chunk in chunks {
-        let n = u32::from(chunk[0]) << 16 | u32::from(chunk[1]) << 8 | u32::from(chunk[2]);
-        out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[(n & 0x3F) as usize] as char);
-    }
-    if !rem.is_empty() {
-        let mut n = u32::from(rem[0]) << 16;
-        if rem.len() == 2 {
-            n |= u32::from(rem[1]) << 8;
-        }
-        out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
-        if rem.len() == 2 {
-            out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize] as char);
-            out.push('=');
-        } else {
-            out.push('=');
-            out.push('=');
-        }
-    }
-    out
-}
 fn distid_lock() -> &'static RwLock<String> {
     static LOCK: OnceLock<RwLock<String>> = OnceLock::new();
     LOCK.get_or_init(|| RwLock::new(SM2_DISTID_INITIAL.to_owned()))
@@ -110,7 +69,8 @@ fn distid_lock() -> &'static RwLock<String> {
 /// SM2 private key wrapper retaining the distinguishing ID (`distid`) used during signing.
 #[derive(Clone)]
 pub struct Sm2PrivateKey {
-    distid: String,
+    // None denotes the fixed standard identifier, independent of the configurable generation default.
+    custom_distid: Option<Box<str>>,
     secret: Secret<Zeroizing<[u8; 32]>>,
 }
 /// Wrapper around an SM2 verifying key (public key).
@@ -153,9 +113,6 @@ impl Sm2PublicKey {
         Self::write_default_distid(distid);
         Ok(())
     }
-    pub(crate) fn from_verifying_key(key: VerifyingKey) -> Self {
-        Self(key)
-    }
     /// Construct a public key from SEC1-encoded bytes.
     ///
     /// # Errors
@@ -164,6 +121,9 @@ impl Sm2PublicKey {
         let distid = distid.as_ref();
         let point = verification::parse_point(distid, bytes)
             .map_err(verification::KeyRejection::into_parse_error)?;
+        Self::from_point(distid, point)
+    }
+    fn from_point(distid: &str, point: Sm2EcPublicKey) -> Result<Self, ParseError> {
         VerifyingKey::new(distid, point)
             .map(Self)
             .map_err(|_| ParseError::Invalid("invalid SM2 public key".to_owned()))
@@ -173,9 +133,12 @@ impl Sm2PublicKey {
     /// # Errors
     /// Returns [`ParseError`] when the string is not valid hex or the key is malformed.
     pub fn from_hex(distid: impl AsRef<str>, bytes: impl AsRef<str>) -> Result<Self, ParseError> {
-        let raw = hex::decode(bytes.as_ref())
+        let pairs = crate::multihash::checked_hex_pairs(bytes.as_ref().as_bytes())
             .map_err(|err| ParseError::Invalid(format!("invalid hex: {err}")))?;
-        Self::from_sec1_bytes(distid, &raw)
+        let distid = distid.as_ref();
+        let point = verification::parse_hex_point(distid, pairs)
+            .map_err(verification::KeyRejection::into_parse_error)?;
+        Self::from_point(distid, point)
     }
     /// Export the public key as SEC1 bytes.
     pub fn to_sec1_bytes(&self, compressed: bool) -> Vec<u8> {
@@ -191,24 +154,21 @@ impl Sm2PublicKey {
     /// Returns [`ParseError`] when the PEM cannot be decoded or contains an invalid SM2 key.
     pub fn from_public_key_pem(distid: impl AsRef<str>, pem: &str) -> Result<Self, ParseError> {
         use sm2::pkcs8::DecodePublicKey;
-        let encoded_point = Sm2EcPublicKey::from_public_key_pem(pem)
-            .map_err(|err| {
-                ParseError::Invalid(format!("failed to decode SM2 public key PEM: {err}"))
-            })?
-            .to_sec1_point(false);
-        Self::from_sec1_bytes(distid, encoded_point.as_bytes())
+        let point = Sm2EcPublicKey::from_public_key_pem(pem).map_err(|err| {
+            ParseError::Invalid(format!("failed to decode SM2 public key PEM: {err}"))
+        })?;
+        let distid = distid.as_ref();
+        validate_distid(distid)?;
+        Self::from_point(distid, point)
     }
     /// Export the public key as a `SubjectPublicKeyInfo` DER document.
     ///
     /// # Errors
     /// Returns [`ParseError`] when the key cannot be encoded.
     pub fn to_public_key_der(&self) -> Result<Vec<u8>, ParseError> {
-        let public = Sm2EcPublicKey::from_affine(*self.0.as_affine()).map_err(|_| {
-            ParseError::Invalid("failed to project SM2 public key into affine coordinates".into())
-        })?;
-        public
+        self.0
             .to_public_key_der()
-            .map(|doc| doc.as_bytes().to_vec())
+            .map(|doc| doc.into_vec())
             .map_err(|err| {
                 ParseError::Invalid(format!("failed to encode SM2 public key to DER: {err}"))
             })
@@ -218,8 +178,9 @@ impl Sm2PublicKey {
     /// # Errors
     /// Returns [`ParseError`] when the key cannot be encoded.
     pub fn to_public_key_pem(&self) -> Result<String, ParseError> {
-        self.to_public_key_der()
-            .map(|der| encode_pem("PUBLIC KEY", &der))
+        self.0.to_public_key_pem(LineEnding::LF).map_err(|err| {
+            ParseError::Invalid(format!("failed to encode SM2 public key to PEM: {err}"))
+        })
     }
     /// Fallibly format as an algorithm-prefixed multihash string (e.g., `sm2:...`),
     /// embedding the distinguishing identifier alongside the SEC1 payload.
@@ -228,12 +189,14 @@ impl Sm2PublicKey {
     /// Returns [`ParseError`] when the public key payload cannot be encoded into
     /// the canonical SM2 multihash form.
     pub fn try_to_prefixed_string(&self) -> Result<String, ParseError> {
-        let sec1 = self.to_sec1_bytes(false);
-        let payload = encode_sm2_public_key_payload(self.distid(), &sec1)?;
-        Ok(crate::multihash::encode_public_key_prefixed(
+        let distid = self.distid();
+        let prefix = distid_len_prefix(distid)?;
+        let sec1 = self.0.to_sec1_point(false);
+        crate::multihash::encode_public_key_parts(
             Algorithm::Sm2,
-            &payload,
-        ))
+            true,
+            [&prefix, distid.as_bytes(), sec1.as_bytes()],
+        )
     }
     /// Format as an algorithm-prefixed multihash string (e.g., `sm2:...`),
     /// embedding the distinguishing identifier alongside the SEC1 payload.
@@ -252,24 +215,15 @@ impl Sm2PublicKey {
     /// Returns [`Error::BadSignature`] when verification fails.
     /// The canonical SM2 relation is independent of optional OpenSSL SM3/SM4 acceleration.
     pub fn verify(&self, message: &[u8], signature: &Sm2Signature) -> Result<(), Error> {
-        let identity_hash = verification::identity_hash(self.distid(), self.0.as_affine())
-            .map_err(|_| Error::BadSignature)?;
+        let point = self.0.as_affine();
         verification::verify(
-            self.0.as_affine(),
-            &identity_hash,
+            point,
+            || verification::identity_hash(self.distid(), point).map_err(|_| Error::BadSignature),
             message,
             &signature.as_bytes(),
         )
     }
 
-    pub(crate) fn into_compact(self) -> Result<crate::PublicKey, ParseError> {
-        let encoded = self.0.to_sec1_point(false);
-        let payload = encode_sm2_public_key_payload(self.distid(), encoded.as_bytes())?;
-        Ok(crate::PublicKey(crate::PublicKeyCompact::new(
-            Algorithm::Sm2,
-            &payload,
-        )))
-    }
     /// Borrow the inner SM2 verifying key.
     pub fn as_inner(&self) -> &VerifyingKey {
         &self.0
@@ -288,8 +242,7 @@ impl Sm2PublicKey {
 }
 impl PartialEq for Sm2PublicKey {
     fn eq(&self, other: &Self) -> bool {
-        self.distid() == other.distid()
-            && self.0.to_sec1_point(false) == other.0.to_sec1_point(false)
+        self.distid() == other.distid() && self.0.as_affine() == other.0.as_affine()
     }
 }
 impl Eq for Sm2PublicKey {}
@@ -308,6 +261,13 @@ impl Sm2PrivateKey {
     /// # Errors
     /// Returns [`ParseError`] when the slice is not exactly 32 bytes or contains an invalid scalar.
     pub fn from_bytes(distid: impl Into<String>, secret: &[u8]) -> Result<Self, ParseError> {
+        Self::parse_secret(|| Cow::Owned(distid.into()), secret)
+    }
+
+    fn parse_secret<'a>(
+        distid: impl FnOnce() -> Cow<'a, str>,
+        secret: &[u8],
+    ) -> Result<Self, ParseError> {
         if secret.len() != 32 {
             return Err(ParseError::Invalid(
                 "SM2 private key must be 32 bytes".into(),
@@ -318,16 +278,19 @@ impl Sm2PrivateKey {
                 "SM2 private key material must not be all zero".into(),
             ));
         }
-        let distid = distid.into();
+        let distid = distid();
         validate_distid(&distid)?;
         let mut buf = Zeroizing::new([0u8; 32]);
         buf.copy_from_slice(secret);
         SecretKey::from_slice(buf.as_ref())
             .map_err(|_| ParseError::Invalid("invalid SM2 private key".into()))?;
-        Ok(Self {
-            distid,
-            secret: Secret::new(buf),
-        })
+        Ok(Self::from_validated_scalar(distid, buf))
+    }
+    fn from_validated_scalar(distid: Cow<'_, str>, secret: Zeroizing<[u8; 32]>) -> Self {
+        Self {
+            custom_distid: (distid != Sm2PublicKey::DEFAULT_DISTID).then(|| Box::from(distid)),
+            secret: Secret::new(secret),
+        }
     }
     /// Parse an SM2 private key from a PKCS#8 PEM document.
     ///
@@ -361,8 +324,8 @@ impl Sm2PrivateKey {
                     "SM2 RNG returned all-zero seed material".to_owned(),
                 ));
             }
-            if let Ok(private) = Self::from_bytes(distid.clone(), secret.as_ref()) {
-                return Ok(private);
+            if SecretKey::from_slice(secret.as_ref()).is_ok() {
+                return Ok(Self::from_validated_scalar(distid.into(), secret));
             }
         }
         Err(ParseError::Invalid(
@@ -395,10 +358,9 @@ impl Sm2PrivateKey {
             let mut digest = hasher.finalize();
             let mut candidate = Zeroizing::new([0u8; 32]);
             candidate.copy_from_slice(&digest[..32]);
-            let key = Self::from_bytes(distid.clone(), candidate.as_ref());
             digest.zeroize();
-            if let Ok(key) = key {
-                return Ok(key);
+            if SecretKey::from_slice(candidate.as_ref()).is_ok() {
+                return Ok(Self::from_validated_scalar(distid.into(), candidate));
             }
             counter = counter
                 .checked_add(1)
@@ -410,6 +372,20 @@ impl Sm2PrivateKey {
             }
         }
     }
+    pub(super) fn encode_private_multihash(&self, prefixed: bool) -> Result<String, ParseError> {
+        let distid = self.distid();
+        let prefix = distid_len_prefix(distid)?;
+        crate::multihash::encode_private_key_parts(
+            Algorithm::Sm2,
+            prefixed,
+            [
+                &prefix,
+                distid.as_bytes(),
+                self.secret.expose_secret().as_ref(),
+            ],
+        )
+    }
+
     /// Return the canonical 32-byte representation of the private scalar.
     pub fn secret_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -418,7 +394,9 @@ impl Sm2PrivateKey {
     }
     /// Borrow the distinguishing identifier used for signing operations.
     pub fn distid(&self) -> &str {
-        &self.distid
+        self.custom_distid
+            .as_deref()
+            .unwrap_or(Sm2PublicKey::DEFAULT_DISTID)
     }
     /// Derive the SM2 public key corresponding to this private key.
     pub fn public_key(&self) -> Sm2PublicKey {
@@ -429,10 +407,23 @@ impl Sm2PrivateKey {
     ///
     /// # Errors
     /// Returns [`ParseError`] if the stored secret or distinguishing identifier
-    /// can no longer be rebuilt into an SM2 signing key.
+    /// can no longer be used to derive an SM2 public key.
     pub fn try_public_key(&self) -> Result<Sm2PublicKey, ParseError> {
-        Ok(Sm2PublicKey::from_verifying_key(
-            self.try_signing_key()?.verifying_key().clone(),
+        VerifyingKey::new(self.distid(), self.secret_key()?.public_key())
+            .map(Sm2PublicKey)
+            .map_err(|_| {
+                ParseError::Invalid("invalid SM2 private key or distinguishing identifier".into())
+            })
+    }
+    pub(crate) fn try_compact_public_key(&self) -> Result<crate::PublicKey, ParseError> {
+        let point = self.secret_key()?.public_key().to_sec1_point(false);
+        let distid = self.distid();
+        let prefix = distid_len_prefix(distid)?;
+        Ok(crate::PublicKey(
+            crate::PublicKeyCompact::from_payload_parts(
+                Algorithm::Sm2,
+                [&prefix, distid.as_bytes(), point.as_bytes()],
+            ),
         ))
     }
     /// Sign a message with this private key using SM2 DSA.
@@ -471,8 +462,14 @@ impl Sm2PrivateKey {
     /// # Errors
     /// Returns [`ParseError`] when encoding fails.
     pub fn to_pkcs8_pem(&self) -> Result<String, ParseError> {
-        self.to_pkcs8_der()
-            .map(|der| encode_pem("PRIVATE KEY", &der))
+        self.secret_key()?
+            .to_pkcs8_pem(LineEnding::LF)
+            .map(|mut pem| core::mem::take(&mut *pem))
+            .map_err(|err| {
+                ParseError::Invalid(format!(
+                    "failed to encode SM2 private key to PKCS#8 PEM: {err}"
+                ))
+            })
     }
     fn secret_key(&self) -> Result<SecretKey, ParseError> {
         SecretKey::from_slice(self.secret.expose_secret().as_ref())
@@ -480,7 +477,7 @@ impl Sm2PrivateKey {
     }
     fn try_signing_key(&self) -> Result<SigningKey, ParseError> {
         let secret = self.secret_key()?;
-        SigningKey::new(&self.distid, &secret).map_err(|_| {
+        SigningKey::new(self.distid(), &secret).map_err(|_| {
             ParseError::Invalid("invalid SM2 private key or distinguishing identifier".into())
         })
     }
@@ -545,19 +542,9 @@ pub fn encode_sm2_private_key_payload(distid: &str, secret: &[u8]) -> Result<Vec
 /// Returns [`ParseError`] when the payload is malformed, the key bytes are invalid,
 /// or the encoding is not canonical.
 pub fn decode_sm2_public_key_payload(payload: &[u8]) -> Result<Sm2PublicKey, ParseError> {
-    let (distid, rest) = split_sm2_payload(payload)?;
-    if rest.len() != SM2_PUBLIC_KEY_UNCOMPRESSED_LEN {
-        return Err(ParseError::Invalid(format!(
-            "SM2 public key payload must be {SM2_PUBLIC_KEY_UNCOMPRESSED_LEN} bytes"
-        )));
-    }
-    let key = Sm2PublicKey::from_sec1_bytes(distid, rest)?;
-    if key.0.to_sec1_point(false).as_bytes() != rest {
-        return Err(ParseError::Invalid(
-            "non-canonical SM2 public key encoding".into(),
-        ));
-    }
-    Ok(key)
+    let (distid, point) = verification::parse_public_payload(payload)
+        .map_err(verification::KeyRejection::into_parse_error)?;
+    Sm2PublicKey::from_point(distid, point)
 }
 /// Decode an SM2 private key payload that embeds the distinguishing identifier.
 ///
@@ -570,11 +557,11 @@ pub fn decode_sm2_private_key_payload(payload: &[u8]) -> Result<Sm2PrivateKey, P
             "SM2 private key payload must be {SM2_PRIVATE_KEY_LEN} bytes"
         )));
     }
-    Sm2PrivateKey::from_bytes(distid, rest)
+    Sm2PrivateKey::parse_secret(|| Cow::Borrowed(distid), rest)
 }
 impl PartialEq for Sm2PrivateKey {
     fn eq(&self, other: &Self) -> bool {
-        self.distid == other.distid
+        self.custom_distid == other.custom_distid
             && self.secret.expose_secret().as_ref() == other.secret.expose_secret().as_ref()
     }
 }
@@ -656,14 +643,22 @@ impl Sm2Signature {
     }
     /// Construct a signature from a hex string (canonical r∥s).
     ///
+    /// Both letter cases are accepted. Valid input is decoded into a fixed
+    /// 64-byte buffer without a heap allocation.
+    ///
     /// # Errors
     /// Returns [`ParseError`] when the string is not valid hex or the signature is malformed.
     pub fn from_hex(hex_str: impl AsRef<str>) -> Result<Self, ParseError> {
-        let bytes = hex::decode(hex_str.as_ref())
+        let pairs = crate::multihash::checked_hex_pairs(hex_str.as_ref().as_bytes())
             .map_err(|err| ParseError::Invalid(format!("invalid hex: {err}")))?;
-        let bytes: [u8; Self::LENGTH] = bytes.try_into().map_err(|_| {
-            ParseError::Invalid(format!("expected {} bytes for SM2 signature", Self::LENGTH))
-        })?;
+        if pairs.len() != Self::LENGTH {
+            return Err(ParseError::Invalid(format!(
+                "expected {} bytes for SM2 signature",
+                Self::LENGTH
+            )));
+        }
+        let mut bytes = [0; Self::LENGTH];
+        crate::multihash::decode_hex_pairs(pairs, &mut bytes);
         Self::from_bytes(&bytes)
     }
     /// Construct from an existing `sm2::Signature`.
@@ -693,28 +688,28 @@ impl Sm2Signature {
     /// Returns [`ParseError`] if the internally bounded SM2 integer lengths ever
     /// exceed DER short-form length encoding.
     pub fn try_as_der(&self) -> Result<Vec<u8>, ParseError> {
-        fn encode_integer(component: &[u8; 32]) -> Vec<u8> {
-            let mut bytes = component.to_vec();
-            while bytes.len() > 1 && bytes[0] == 0 && bytes[1] & 0x80 == 0 {
-                bytes.remove(0);
-            }
-            if bytes[0] & 0x80 != 0 {
-                bytes.insert(0, 0);
-            }
-            bytes
-        }
-        let r = encode_integer(&self.r);
-        let s = encode_integer(&self.s);
-        let len = 2 + r.len() + 2 + s.len();
+        // DER INTEGER uses the shortest signed big-endian representation.
+        // Borrow the magnitude and emit a sign byte only for a set high bit.
+        let integers = [&self.r, &self.s].map(|component| {
+            let start = component.iter().position(|&b| b != 0).unwrap_or(31);
+            let magnitude = &component[start..];
+            (magnitude, magnitude[0] & 0x80 != 0)
+        });
+        let len = integers
+            .iter()
+            .map(|(value, pad)| 2 + value.len() + usize::from(*pad))
+            .sum();
         let mut der = Vec::with_capacity(2 + len);
         der.push(0x30);
         push_der_short_len(&mut der, len, "sequence")?;
-        der.push(0x02);
-        push_der_short_len(&mut der, r.len(), "r")?;
-        der.extend_from_slice(&r);
-        der.push(0x02);
-        push_der_short_len(&mut der, s.len(), "s")?;
-        der.extend_from_slice(&s);
+        for (value, pad) in integers {
+            der.push(0x02);
+            push_der_short_len(&mut der, value.len() + usize::from(pad), "integer")?;
+            if pad {
+                der.push(0);
+            }
+            der.extend_from_slice(value);
+        }
         Ok(der)
     }
     /// Export the signature as a DER-encoded `SEQUENCE` of two INTEGERs.
@@ -1074,6 +1069,36 @@ mod sm_accel {
         #[cfg(not(all(feature = "sm-neon", target_arch = "aarch64")))]
         Unsupported,
     }
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    pub(super) fn ccm_initial_blocks(
+        key: &[u8; 16],
+        b0: &[u8; 16],
+        a0: &[u8; 16],
+    ) -> Option<[[u8; 16]; 4]> {
+        if !neon::is_enabled() {
+            return None;
+        }
+        sm4_neon::ccm_initial_blocks(key, b0, a0)
+    }
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    pub(super) fn gcm_initial_blocks(key: &[u8; 16], nonce: &[u8; 12]) -> Option<[[u8; 16]; 4]> {
+        if !neon::is_enabled() {
+            return None;
+        }
+        sm4_neon::gcm_initial_blocks(key, nonce)
+    }
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    pub(super) fn xor_ctr32_groups(
+        key: &[u8; 16],
+        prefix: &[u8; 12],
+        first: u32,
+        groups: &mut [[u8; 64]],
+    ) -> Option<u32> {
+        if !neon::is_enabled() {
+            return None;
+        }
+        sm4_neon::xor_ctr32_groups(key, prefix, first, groups)
+    }
     pub fn neon_enabled() -> bool {
         #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
         {
@@ -1220,7 +1245,17 @@ mod sm_accel {
                 super::neon::encrypt_block(&key, &block).is_none(),
                 "runtime disable must bypass NEON acceleration"
             );
+            let mut groups = [[0x5a; 64]; 1];
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &[0; 12], 2, &mut groups),
+                None
+            );
+            assert_eq!(groups, [[0x5a; 64]]);
             drop(guard);
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &[0; 12], 2, &mut groups),
+                Some(4)
+            );
             let resumed = super::neon::encrypt_block(&key, &block)
                 .expect("acceleration should resume after guard drop");
             assert_eq!(
@@ -1403,11 +1438,25 @@ mod sm_accel {
     }
 }
 /// Digest helper for SM3 hashes.
-#[derive(Clone, Copy, PartialEq, Eq, Deref, DerefMut, TypeId)]
+#[derive(Clone, Copy, PartialEq, Eq, TypeId)]
 #[repr(transparent)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::sm::Sm3Digest")]
 pub struct Sm3Digest([u8; 32]);
+impl core::ops::Deref for Sm3Digest {
+    type Target = [u8; 32];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl core::ops::DerefMut for Sm3Digest {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 impl Sm3Digest {
     /// Length of an SM3 digest in bytes.
     pub const LENGTH: usize = 32;
@@ -1491,10 +1540,10 @@ impl<'de> norito::core::DeserializePayload<'de> for Sm3Digest {
     fn try_deserialize(
         archived: &'de norito::core::Archived<Self>,
     ) -> Result<Self, norito::core::Error> {
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
         let mut offset = 0;
-        let bytes = norito::core::decode_context_byte_array::<{ Self::LENGTH }>(ptr, &mut offset)?;
-        norito::core::finish_context_fields(ptr, offset)?;
+        let bytes =
+            norito::core::decode_context_byte_array::<{ Self::LENGTH }>(archived, &mut offset)?;
+        norito::core::finish_context_fields(archived, offset)?;
         Ok(Sm3Digest(bytes))
     }
 }
@@ -1506,269 +1555,6 @@ impl<'a> norito::core::DecodeFromSlice<'a> for Sm3Digest {
         let mut buf = [0u8; Sm3Digest::LENGTH];
         buf.copy_from_slice(&bytes[..Sm3Digest::LENGTH]);
         Ok((Sm3Digest(buf), Sm3Digest::LENGTH))
-    }
-}
-#[cfg(feature = "sm-ccm")]
-mod sm4_ccm_compat {
-    use super::Error;
-    use core::convert::TryFrom;
-    use sm4::{
-        Sm4,
-        cipher::{Block, BlockCipherEncrypt, KeyInit},
-    };
-    const BLOCK_SIZE: usize = 16;
-    fn is_valid_tag_len(len: usize) -> bool {
-        (4..=16).contains(&len) && len.is_multiple_of(2)
-    }
-    fn is_valid_nonce_len(len: usize) -> bool {
-        (7..=13).contains(&len)
-    }
-    fn m_tick(tag_len: usize) -> Result<u8, Error> {
-        if !is_valid_tag_len(tag_len) {
-            return Err(Error::Other("invalid SM4-CCM tag length".into()));
-        }
-        let tag_len = u8::try_from(tag_len)
-            .map_err(|_| Error::Other("SM4-CCM tag length exceeds u8".into()))?;
-        Ok(tag_len.saturating_sub(2) / 2)
-    }
-    fn l_parameter(nonce_len: usize) -> Result<u8, Error> {
-        if !is_valid_nonce_len(nonce_len) {
-            return Err(Error::Other("invalid SM4-CCM nonce length".into()));
-        }
-        let nonce_len = u8::try_from(nonce_len)
-            .map_err(|_| Error::Other("SM4-CCM nonce length exceeds u8".into()))?;
-        Ok(15u8.saturating_sub(nonce_len))
-    }
-    fn max_payload(nonce_len: usize) -> Result<usize, Error> {
-        let l = u128::from(l_parameter(nonce_len)?);
-        let max = (1u128 << (8 * l)) - 1;
-        Ok(usize::try_from(max).unwrap_or(usize::MAX))
-    }
-    struct CbcMac<'a> {
-        cipher: &'a Sm4,
-        state: [u8; BLOCK_SIZE],
-    }
-    impl<'a> CbcMac<'a> {
-        fn new(cipher: &'a Sm4) -> Self {
-            Self {
-                cipher,
-                state: [0u8; BLOCK_SIZE],
-            }
-        }
-        fn update(&mut self, data: &[u8]) {
-            for chunk in data.chunks(BLOCK_SIZE) {
-                let mut block = [0u8; BLOCK_SIZE];
-                let len = chunk.len();
-                block[..len].copy_from_slice(chunk);
-                self.block_update(&block);
-            }
-        }
-        fn block_update(&mut self, block: &[u8; BLOCK_SIZE]) {
-            xor_full(&mut self.state, block);
-            encrypt_block_raw(self.cipher, &mut self.state);
-        }
-        fn finalize(self) -> [u8; BLOCK_SIZE] {
-            self.state
-        }
-    }
-    fn encrypt_block_raw(cipher: &Sm4, block: &mut [u8; BLOCK_SIZE]) {
-        let mut buf = Block::<Sm4>::default();
-        buf.copy_from_slice(block);
-        cipher.encrypt_block(&mut buf);
-        block.copy_from_slice(buf.as_ref());
-    }
-    fn xor_full(target: &mut [u8; BLOCK_SIZE], other: &[u8; BLOCK_SIZE]) {
-        for (dst, src) in target.iter_mut().zip(other.iter()) {
-            *dst ^= *src;
-        }
-    }
-    fn xor_partial(target: &mut [u8], stream: &[u8]) {
-        for (dst, src) in target.iter_mut().zip(stream.iter()) {
-            *dst ^= *src;
-        }
-    }
-    fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (left, right) in a.iter().zip(b.iter()) {
-            diff |= left ^ right;
-        }
-        diff == 0
-    }
-    fn fill_aad_header(len: usize) -> Result<(usize, [u8; BLOCK_SIZE]), Error> {
-        let mut header = [0u8; BLOCK_SIZE];
-        let used = if len < 0xFF00 {
-            let value = u16::try_from(len)
-                .map_err(|_| Error::Other("SM4-CCM AAD length exceeds u16".into()))?;
-            header[..2].copy_from_slice(&value.to_be_bytes());
-            2
-        } else if let Ok(value) = u32::try_from(len) {
-            header[0] = 0xFF;
-            header[1] = 0xFE;
-            header[2..6].copy_from_slice(&value.to_be_bytes());
-            6
-        } else {
-            header[0] = 0xFF;
-            header[1] = 0xFF;
-            let value = u64::try_from(len)
-                .map_err(|_| Error::Other("SM4-CCM AAD length exceeds u64".into()))?;
-            header[2..10].copy_from_slice(&value.to_be_bytes());
-            10
-        };
-        Ok((used, header))
-    }
-    fn gen_ctr_block<const NONCE_LEN: usize>(
-        block: &mut [u8; BLOCK_SIZE],
-        nonce: &[u8],
-        counter: usize,
-    ) -> Result<(), Error> {
-        let l = l_parameter(NONCE_LEN)?;
-        block[0] = l - 1;
-        let n = nonce.len();
-        block[1..=n].copy_from_slice(nonce);
-        let remaining = BLOCK_SIZE - 1 - n;
-        let ctr_bytes = counter.to_be_bytes();
-        let start = ctr_bytes.len() - remaining;
-        block[1 + n..].copy_from_slice(&ctr_bytes[start..]);
-        Ok(())
-    }
-    fn calc_mac<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        cipher: &Sm4,
-        nonce: &[u8],
-        aad: &[u8],
-        buffer: &[u8],
-    ) -> Result<[u8; BLOCK_SIZE], Error> {
-        debug_assert!(is_valid_tag_len(TAG_LEN));
-        debug_assert!(is_valid_nonce_len(NONCE_LEN));
-        if buffer.len() > max_payload(NONCE_LEN)? {
-            return Err(Error::Other(
-                "SM4-CCM payload length exceeds supported range".into(),
-            ));
-        }
-        let mut b0 = [0u8; BLOCK_SIZE];
-        let l = l_parameter(NONCE_LEN)?;
-        let flags = 64 * u8::from(!aad.is_empty()) + 8 * m_tick(TAG_LEN)? + (l - 1);
-        b0[0] = flags;
-        let n = nonce.len();
-        b0[1..=n].copy_from_slice(nonce);
-        let cb = BLOCK_SIZE - 1 - n;
-        if cb > 4 {
-            let bytes = u64::try_from(buffer.len())
-                .map_err(|_| Error::Other("SM4-CCM payload length exceeds u64".into()))?;
-            let bytes = bytes.to_be_bytes();
-            let start = bytes.len() - cb;
-            b0[1 + n..].copy_from_slice(&bytes[start..]);
-        } else {
-            let bytes = u32::try_from(buffer.len())
-                .map_err(|_| Error::Other("SM4-CCM payload length exceeds u32".into()))?;
-            let bytes = bytes.to_be_bytes();
-            let start = bytes.len() - cb;
-            b0[1 + n..].copy_from_slice(&bytes[start..]);
-        }
-        let mut mac = CbcMac::new(cipher);
-        mac.block_update(&b0);
-        if !aad.is_empty() {
-            let (prefix_len, mut header) = fill_aad_header(aad.len())?;
-            let head_copy = core::cmp::min(aad.len(), BLOCK_SIZE - prefix_len);
-            header[prefix_len..prefix_len + head_copy].copy_from_slice(&aad[..head_copy]);
-            mac.block_update(&header);
-            if head_copy < aad.len() {
-                mac.update(&aad[head_copy..]);
-            }
-        }
-        mac.update(buffer);
-        Ok(mac.finalize())
-    }
-    pub(super) fn encrypt<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        key_bytes: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        debug_assert!(is_valid_tag_len(TAG_LEN));
-        debug_assert!(is_valid_nonce_len(NONCE_LEN));
-        let cipher = Sm4::new_from_slice(key_bytes)
-            .map_err(|err| Error::Other(format!("invalid SM4 key length: {err}")))?;
-        if nonce.len() != NONCE_LEN {
-            return Err(Error::Other(
-                "SM4-CCM nonce length does not match selected variant".into(),
-            ));
-        }
-        let mut buffer = plaintext.to_vec();
-        let mut tag_block = calc_mac::<TAG_LEN, NONCE_LEN>(&cipher, nonce, aad, &buffer)?;
-        let mut ctr = [0u8; BLOCK_SIZE];
-        gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, 0)?;
-        encrypt_block_raw(&cipher, &mut ctr);
-        xor_full(&mut tag_block, &ctr);
-        let mut counter = 1usize;
-        {
-            let (chunks, rem) = buffer.as_chunks_mut::<BLOCK_SIZE>();
-            for chunk in chunks {
-                gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, counter)?;
-                encrypt_block_raw(&cipher, &mut ctr);
-                xor_partial(chunk, &ctr);
-                counter += 1;
-            }
-            if !rem.is_empty() {
-                gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, counter)?;
-                encrypt_block_raw(&cipher, &mut ctr);
-                xor_partial(rem, &ctr[..rem.len()]);
-            }
-        }
-        let tag = tag_block[..TAG_LEN].to_vec();
-        Ok((buffer, tag))
-    }
-    pub(super) fn decrypt<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        key_bytes: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        ciphertext: &[u8],
-        tag: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        debug_assert!(is_valid_tag_len(TAG_LEN));
-        debug_assert!(is_valid_nonce_len(NONCE_LEN));
-        if nonce.len() != NONCE_LEN {
-            return Err(Error::Other(
-                "SM4-CCM nonce length does not match selected variant".into(),
-            ));
-        }
-        if tag.len() != TAG_LEN {
-            return Err(Error::Other(
-                "SM4-CCM tag length does not match selected variant".into(),
-            ));
-        }
-        let cipher = Sm4::new_from_slice(key_bytes)
-            .map_err(|err| Error::Other(format!("invalid SM4 key length: {err}")))?;
-        let mut buffer = ciphertext.to_vec();
-        let mut ctr = [0u8; BLOCK_SIZE];
-        gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, 0)?;
-        encrypt_block_raw(&cipher, &mut ctr);
-        let s0 = ctr;
-        let mut counter = 1usize;
-        {
-            let (chunks, rem) = buffer.as_chunks_mut::<BLOCK_SIZE>();
-            for chunk in chunks {
-                gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, counter)?;
-                encrypt_block_raw(&cipher, &mut ctr);
-                xor_partial(chunk, &ctr);
-                counter += 1;
-            }
-            if !rem.is_empty() {
-                gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, counter)?;
-                encrypt_block_raw(&cipher, &mut ctr);
-                xor_partial(rem, &ctr[..rem.len()]);
-            }
-        }
-        let mut tag_block = calc_mac::<TAG_LEN, NONCE_LEN>(&cipher, nonce, aad, &buffer)?;
-        xor_full(&mut tag_block, &s0);
-        if constant_time_eq(&tag_block[..tag.len()], tag) {
-            Ok(buffer)
-        } else {
-            buffer.fill(0);
-            Err(Error::Other("SM4-CCM decryption failed".into()))
-        }
     }
 }
 /// Zeroizing SM4 key wrapper for block operations and authenticated encryption.
@@ -1800,27 +1586,18 @@ impl Sm4Key {
     /// Encrypt a message with SM4-GCM.
     ///
     /// Returns the ciphertext and 16-byte authentication tag.
+    /// SP 800-38D bounds the payload at 2^36 − 32 bytes and AAD at 2^61 − 1 bytes.
     ///
     /// # Errors
-    /// Returns [`Error::Other`] when the encryption routine produces an unexpected output length.
+    /// Returns [`Error::Other`] when the input exceeds the GCM length limits.
     pub fn encrypt_gcm(
         &self,
         nonce: &[u8; 12],
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<(Vec<u8>, [u8; 16]), Error> {
-        let canonical = || {
-            let sm4_key = Sm4AeadKey::from_slice(self.0.expose_secret().as_ref())
-                .map_err(|err| Error::Other(format!("invalid SM4 key length: {err}")))?;
-            let mut output = sm4_gcm_aad_encrypt(&sm4_key, nonce, aad, plaintext);
-            if output.len() < 16 {
-                return Err(Error::Other("SM4-GCM output truncated".into()));
-            }
-            let tag_vec = output.split_off(output.len() - 16);
-            let mut tag = [0u8; 16];
-            tag.copy_from_slice(&tag_vec);
-            Ok((output, tag))
-        };
+        gcm::validate_lengths(aad.len() as u64, plaintext.len() as u64)?;
+        let canonical = || Ok(gcm::encrypt(self.0.expose_secret(), nonce, aad, plaintext));
         #[cfg(feature = "sm-ffi-openssl")]
         {
             openssl_dispatch::execute(
@@ -1843,8 +1620,10 @@ impl Sm4Key {
     }
     /// Decrypt a message with SM4-GCM, returning the plaintext.
     ///
+    /// The payload and AAD limits match [`Self::encrypt_gcm`].
+    ///
     /// # Errors
-    /// Returns [`Error::Other`] when the tag validation fails.
+    /// Returns [`Error::Other`] when input exceeds the GCM length limits or authentication fails.
     pub fn decrypt_gcm(
         &self,
         nonce: &[u8; 12],
@@ -1852,136 +1631,14 @@ impl Sm4Key {
         ciphertext: &[u8],
         tag: &[u8; 16],
     ) -> Result<Vec<u8>, Error> {
-        let canonical = || {
-            let sm4_key = Sm4AeadKey::from_slice(self.0.expose_secret().as_ref())
-                .map_err(|err| Error::Other(format!("invalid SM4 key length: {err}")))?;
-            let mut combined = Vec::with_capacity(ciphertext.len() + tag.len());
-            combined.extend_from_slice(ciphertext);
-            combined.extend_from_slice(tag);
-            sm4_gcm_aad_decrypt(&sm4_key, nonce, aad, &combined)
-                .map_err(|err| Error::Other(format!("SM4-GCM decryption failed: {err}")))
-        };
+        gcm::validate_lengths(aad.len() as u64, ciphertext.len() as u64)?;
+        let canonical = || gcm::decrypt(self.0.expose_secret(), nonce, aad, ciphertext, tag);
         #[cfg(feature = "sm-ffi-openssl")]
         {
             openssl_dispatch::execute(
                 openssl_dispatch::Operation::GcmDecrypt,
                 || {
                     OpenSslSmBackend::sm4_gcm_decrypt(
-                        self.0.expose_secret().as_ref(),
-                        nonce,
-                        aad,
-                        ciphertext,
-                        tag,
-                    )
-                },
-                canonical,
-            )
-        }
-        #[cfg(not(feature = "sm-ffi-openssl"))]
-        {
-            canonical()
-        }
-    }
-    #[cfg(feature = "sm-ccm")]
-    fn encrypt_ccm_for_tag<const TAG_LEN: usize>(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        match nonce.len() {
-            7 => self.encrypt_ccm_with::<TAG_LEN, 7>(nonce, aad, plaintext),
-            8 => self.encrypt_ccm_with::<TAG_LEN, 8>(nonce, aad, plaintext),
-            9 => self.encrypt_ccm_with::<TAG_LEN, 9>(nonce, aad, plaintext),
-            10 => self.encrypt_ccm_with::<TAG_LEN, 10>(nonce, aad, plaintext),
-            11 => self.encrypt_ccm_with::<TAG_LEN, 11>(nonce, aad, plaintext),
-            12 => self.encrypt_ccm_with::<TAG_LEN, 12>(nonce, aad, plaintext),
-            13 => self.encrypt_ccm_with::<TAG_LEN, 13>(nonce, aad, plaintext),
-            _ => Err(Error::Other(
-                "SM4-CCM nonce must be between 7 and 13 bytes".into(),
-            )),
-        }
-    }
-    #[cfg(feature = "sm-ccm")]
-    fn encrypt_ccm_with<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        let canonical = || {
-            sm4_ccm_compat::encrypt::<TAG_LEN, NONCE_LEN>(
-                self.0.expose_secret().as_ref(),
-                nonce,
-                aad,
-                plaintext,
-            )
-        };
-        #[cfg(feature = "sm-ffi-openssl")]
-        {
-            openssl_dispatch::execute(
-                openssl_dispatch::Operation::CcmEncrypt,
-                || {
-                    OpenSslSmBackend::sm4_ccm_encrypt(
-                        self.0.expose_secret().as_ref(),
-                        nonce,
-                        aad,
-                        plaintext,
-                        TAG_LEN,
-                    )
-                },
-                canonical,
-            )
-        }
-        #[cfg(not(feature = "sm-ffi-openssl"))]
-        {
-            canonical()
-        }
-    }
-    #[cfg(feature = "sm-ccm")]
-    fn decrypt_ccm_for_tag<const TAG_LEN: usize>(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        ciphertext: &[u8],
-        tag: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        match nonce.len() {
-            7 => self.decrypt_ccm_with::<TAG_LEN, 7>(nonce, aad, ciphertext, tag),
-            8 => self.decrypt_ccm_with::<TAG_LEN, 8>(nonce, aad, ciphertext, tag),
-            9 => self.decrypt_ccm_with::<TAG_LEN, 9>(nonce, aad, ciphertext, tag),
-            10 => self.decrypt_ccm_with::<TAG_LEN, 10>(nonce, aad, ciphertext, tag),
-            11 => self.decrypt_ccm_with::<TAG_LEN, 11>(nonce, aad, ciphertext, tag),
-            12 => self.decrypt_ccm_with::<TAG_LEN, 12>(nonce, aad, ciphertext, tag),
-            13 => self.decrypt_ccm_with::<TAG_LEN, 13>(nonce, aad, ciphertext, tag),
-            _ => Err(Error::Other(
-                "SM4-CCM nonce must be between 7 and 13 bytes".into(),
-            )),
-        }
-    }
-    #[cfg(feature = "sm-ccm")]
-    fn decrypt_ccm_with<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        ciphertext: &[u8],
-        tag: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        let canonical = || {
-            sm4_ccm_compat::decrypt::<TAG_LEN, NONCE_LEN>(
-                self.0.expose_secret().as_ref(),
-                nonce,
-                aad,
-                ciphertext,
-                tag,
-            )
-        };
-        #[cfg(feature = "sm-ffi-openssl")]
-        {
-            openssl_dispatch::execute(
-                openssl_dispatch::Operation::CcmDecrypt,
-                || {
-                    OpenSslSmBackend::sm4_ccm_decrypt(
                         self.0.expose_secret().as_ref(),
                         nonce,
                         aad,
@@ -2012,17 +1669,27 @@ impl Sm4Key {
         plaintext: &[u8],
         tag_len: usize,
     ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        match tag_len {
-            4 => self.encrypt_ccm_for_tag::<4>(nonce, aad, plaintext),
-            6 => self.encrypt_ccm_for_tag::<6>(nonce, aad, plaintext),
-            8 => self.encrypt_ccm_for_tag::<8>(nonce, aad, plaintext),
-            10 => self.encrypt_ccm_for_tag::<10>(nonce, aad, plaintext),
-            12 => self.encrypt_ccm_for_tag::<12>(nonce, aad, plaintext),
-            14 => self.encrypt_ccm_for_tag::<14>(nonce, aad, plaintext),
-            16 => self.encrypt_ccm_for_tag::<16>(nonce, aad, plaintext),
-            _ => Err(Error::Other(
-                "SM4-CCM tag length must be one of {4,6,8,10,12,14,16} bytes".into(),
-            )),
+        let headers = ccm::Headers::new(nonce, tag_len, !aad.is_empty(), plaintext.len())?;
+        let canonical = || Ok(headers.encrypt(self.0.expose_secret(), aad, plaintext));
+        #[cfg(feature = "sm-ffi-openssl")]
+        {
+            openssl_dispatch::execute(
+                openssl_dispatch::Operation::CcmEncrypt,
+                || {
+                    OpenSslSmBackend::sm4_ccm_encrypt(
+                        self.0.expose_secret().as_ref(),
+                        nonce,
+                        aad,
+                        plaintext,
+                        tag_len,
+                    )
+                },
+                canonical,
+            )
+        }
+        #[cfg(not(feature = "sm-ffi-openssl"))]
+        {
+            canonical()
         }
     }
     /// Decrypt a message with SM4-CCM.
@@ -2037,17 +1704,27 @@ impl Sm4Key {
         ciphertext: &[u8],
         tag: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        match tag.len() {
-            4 => self.decrypt_ccm_for_tag::<4>(nonce, aad, ciphertext, tag),
-            6 => self.decrypt_ccm_for_tag::<6>(nonce, aad, ciphertext, tag),
-            8 => self.decrypt_ccm_for_tag::<8>(nonce, aad, ciphertext, tag),
-            10 => self.decrypt_ccm_for_tag::<10>(nonce, aad, ciphertext, tag),
-            12 => self.decrypt_ccm_for_tag::<12>(nonce, aad, ciphertext, tag),
-            14 => self.decrypt_ccm_for_tag::<14>(nonce, aad, ciphertext, tag),
-            16 => self.decrypt_ccm_for_tag::<16>(nonce, aad, ciphertext, tag),
-            _ => Err(Error::Other(
-                "SM4-CCM tag length must be one of {4,6,8,10,12,14,16} bytes".into(),
-            )),
+        let headers = ccm::Headers::new(nonce, tag.len(), !aad.is_empty(), ciphertext.len())?;
+        let canonical = || headers.decrypt(self.0.expose_secret(), aad, ciphertext, tag);
+        #[cfg(feature = "sm-ffi-openssl")]
+        {
+            openssl_dispatch::execute(
+                openssl_dispatch::Operation::CcmDecrypt,
+                || {
+                    OpenSslSmBackend::sm4_ccm_decrypt(
+                        self.0.expose_secret().as_ref(),
+                        nonce,
+                        aad,
+                        ciphertext,
+                        tag,
+                    )
+                },
+                canonical,
+            )
+        }
+        #[cfg(not(feature = "sm-ffi-openssl"))]
+        {
+            canonical()
         }
     }
 }
@@ -2472,6 +2149,9 @@ pub mod openssl_sm {
         /// Indicates that the linked OpenSSL build does not provide SM4-CCM.
         #[error("SM4 CCM via OpenSSL is unavailable")]
         Sm4CcmNotImplemented,
+        /// The linked EVP API cannot process these input lengths in a single call.
+        #[error("SM4 input exceeds the OpenSSL single-call length limit")]
+        UnsupportedInputLength,
         /// Indicates that the provided SM4 GCM tag has an unexpected length.
         #[error("Invalid SM4 GCM tag length: expected 16 bytes, got {0}")]
         InvalidGcmTagLength(usize),
@@ -2491,6 +2171,16 @@ pub mod openssl_sm {
     /// Preview-only facade over the optional OpenSSL-backed SM primitives.
     #[derive(Debug, Clone, Copy)]
     pub struct OpenSslSmBackend;
+    fn validate_sm4_input_lengths(aad: usize, payload: usize) -> Result<(), OpenSslSmError> {
+        // EVP_CipherUpdate takes a C int. The Rust wrapper also reserves room
+        // for a final block, which must fit a Vec on 32-bit targets.
+        let max_evp = core::ffi::c_int::MAX as usize;
+        let max_payload = max_evp.min(isize::MAX as usize - 16);
+        if aad > max_evp || payload > max_payload {
+            return Err(OpenSslSmError::UnsupportedInputLength);
+        }
+        Ok(())
+    }
     fn fetch_sm4_gcm_cipher() -> Result<Cipher, OpenSslSmError> {
         Cipher::fetch(None, "SM4-GCM", None).map_err(|_| OpenSslSmError::Sm4GcmNotImplemented)
     }
@@ -2565,6 +2255,7 @@ pub mod openssl_sm {
                 return Err(OpenSslSmError::PreviewDisabled);
             }
             validate_sm4_gcm_params(key, nonce, 16)?;
+            validate_sm4_input_lengths(aad.len(), plaintext.len())?;
             let cipher = fetch_sm4_gcm_cipher()?;
             let mut ctx = CipherCtx::new()?;
             let cipher_ref: &CipherRef = &cipher;
@@ -2598,6 +2289,7 @@ pub mod openssl_sm {
                 return Err(OpenSslSmError::PreviewDisabled);
             }
             validate_sm4_gcm_params(key, nonce, tag.len())?;
+            validate_sm4_input_lengths(aad.len(), ciphertext.len())?;
             let cipher = fetch_sm4_gcm_cipher()?;
             let mut ctx = CipherCtx::new()?;
             let cipher_ref: &CipherRef = &cipher;
@@ -2632,6 +2324,7 @@ pub mod openssl_sm {
                 return Err(OpenSslSmError::PreviewDisabled);
             }
             validate_sm4_ccm_params(key, nonce, tag_len)?;
+            validate_sm4_input_lengths(aad.len(), plaintext.len())?;
             let cipher = fetch_sm4_ccm_cipher()?;
             let mut ctx = CipherCtx::new()?;
             let cipher_ref: &CipherRef = &cipher;
@@ -2668,6 +2361,7 @@ pub mod openssl_sm {
                 return Err(OpenSslSmError::PreviewDisabled);
             }
             validate_sm4_ccm_params(key, nonce, tag.len())?;
+            validate_sm4_input_lengths(aad.len(), ciphertext.len())?;
             let cipher = fetch_sm4_ccm_cipher()?;
             let mut ctx = CipherCtx::new()?;
             let cipher_ref: &CipherRef = &cipher;
@@ -2682,6 +2376,25 @@ pub mod openssl_sm {
             let mut plaintext = Vec::with_capacity(ciphertext.len());
             ctx.cipher_update_vec(ciphertext, &mut plaintext)?;
             Ok(plaintext)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn single_call_length_boundaries() {
+            let max_evp = core::ffi::c_int::MAX as usize;
+            let max_payload = max_evp.min(isize::MAX as usize - 16);
+            assert!(validate_sm4_input_lengths(max_evp, max_payload).is_ok());
+            assert!(matches!(
+                validate_sm4_input_lengths(max_evp + 1, 0),
+                Err(OpenSslSmError::UnsupportedInputLength)
+            ));
+            assert!(matches!(
+                validate_sm4_input_lengths(0, max_payload + 1),
+                Err(OpenSslSmError::UnsupportedInputLength)
+            ));
         }
     }
 }
@@ -2925,22 +2638,33 @@ mod tests {
         assert_eq!(decoded.to_sec1_bytes(false), public.to_sec1_bytes(false));
     }
     #[test]
-    fn sm2_pem_wrapping_uses_ascii_base64_string_slices() {
-        let der = [0x42_u8; 49];
-        let pem = encode_pem("TEST OBJECT", &der);
-        let lines = pem.lines().collect::<Vec<_>>();
-        assert_eq!(lines.first().copied(), Some("-----BEGIN TEST OBJECT-----"));
-        assert_eq!(lines.last().copied(), Some("-----END TEST OBJECT-----"));
-        assert_eq!(
-            lines.get(1).map(|line| line.len()),
-            Some(64),
-            "first base64 PEM line must be wrapped at 64 characters"
-        );
-        assert_eq!(
-            lines.get(2).map(|line| line.len()),
-            Some(4),
-            "remaining base64 PEM line must preserve the tail"
-        );
+    fn sm2_pem_labels_wrapping_and_line_endings_match_der() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let private = Sm2PrivateKey::from_seed("export", b"SM2 PEM wrapping").unwrap();
+        let public = private.public_key();
+        for (label, pem, der) in [
+            (
+                "PUBLIC KEY",
+                public.to_public_key_pem().unwrap(),
+                public.to_public_key_der().unwrap(),
+            ),
+            (
+                "PRIVATE KEY",
+                private.to_pkcs8_pem().unwrap(),
+                private.to_pkcs8_der().unwrap(),
+            ),
+        ] {
+            let mut body = vec![0; der.len().div_ceil(3) * 4];
+            let written = STANDARD.encode_slice(&der, &mut body).unwrap();
+            assert_eq!(written, body.len());
+            let mut expected = format!("-----BEGIN {label}-----\n");
+            for line in body.chunks(64) {
+                expected.push_str(std::str::from_utf8(line).unwrap());
+                expected.push('\n');
+            }
+            expected.push_str(&format!("-----END {label}-----\n"));
+            assert_eq!(pem, expected);
+        }
     }
     #[test]
     fn sm2_compute_z_matches_annex_example() {
@@ -3013,7 +2737,7 @@ mod tests {
         }
     }
     #[test]
-    fn sm4_gcm_vector_matches_rfc8998() {
+    fn sm4_gcm_short_message_roundtrip() {
         let key = Sm4Key::new(hex_to_array::<16>("0123456789abcdeffedcba9876543210"));
         let nonce = hex_to_array::<12>("00001234567800000000abcd");
         let aad = hex_to_vec("feedfacedeadbeeffeedfacedeadbeefabaddad2");
@@ -3036,7 +2760,7 @@ mod tests {
         assert!(result.is_err(), "tampering must fail verification");
     }
     #[test]
-    fn sm4_ccm_vector_matches_rfc8998() {
+    fn sm4_ccm_short_nonce_vector() {
         let key = Sm4Key::new(hex_to_array::<16>("404142434445464748494a4b4c4d4e4f"));
         let nonce = hex_to_vec("10111213141516");
         let aad = hex_to_vec("000102030405060708090a0b0c0d0e0f");
@@ -3082,7 +2806,7 @@ mod tests {
     }
     #[cfg(all(feature = "sm-ffi-openssl", feature = "sm-ccm"))]
     #[test]
-    fn openssl_sm4_ccm_preview_matches_rfc8998_when_available() {
+    fn openssl_sm4_ccm_preview_matches_short_nonce_vector_when_available() {
         let _guard = OpenSslPreviewGuard::set(true);
         let key_bytes = hex_to_array::<16>("404142434445464748494a4b4c4d4e4f");
         let nonce = hex_to_vec("10111213141516");
@@ -3106,7 +2830,7 @@ mod tests {
         assert_eq!(tag, expected_tag);
         assert_eq!(
             OpenSslSmBackend::sm4_ccm_decrypt(&key_bytes, &nonce, &aad, &ciphertext, &tag)
-                .expect("OpenSSL SM4-CCM decrypts RFC8998 vector"),
+                .expect("OpenSSL SM4-CCM decrypts short-nonce vector"),
             plaintext
         );
         let mut tampered_tag = tag.clone();
@@ -3434,6 +3158,37 @@ mod tests {
         );
     }
     #[test]
+    fn sm2_signature_der_uses_minimal_integers_at_every_byte_position() {
+        let zero = Sm2Signature {
+            r: [0; 32],
+            s: [0; 32],
+        };
+        assert_eq!(zero.as_der(), [0x30, 6, 2, 1, 0, 2, 1, 0]);
+        for start in 0..32 {
+            for head in [1, 0x7f, 0x80, 0xfe] {
+                let mut component = [0; 32];
+                component[start] = head;
+                let signature = Sm2Signature {
+                    r: component,
+                    s: component,
+                };
+                let der = signature.try_as_der().unwrap();
+                let pad = usize::from(head >= 0x80);
+                let integer_len = 32 - start + pad;
+                assert_eq!(usize::from(der[1]), 4 + 2 * integer_len);
+                for integer in der[2..].chunks_exact(2 + integer_len) {
+                    assert_eq!(&integer[..2], &[2, integer_len as u8]);
+                    if pad != 0 {
+                        assert_eq!(integer[2], 0);
+                    }
+                    assert_eq!(&integer[2 + pad..], &component[start..]);
+                }
+                assert_eq!(Sm2Signature::from_der(&der).unwrap(), signature);
+            }
+        }
+    }
+
+    #[test]
     fn sm2_signature_der_handles_high_bit_components() {
         let mut rng = SysRng;
         for attempt in 0..1024usize {
@@ -3524,13 +3279,14 @@ mod sm3_digest_raw_wire_tests {
             let bytes = &aligned.0[..encoded.len()];
             let zero = norito::DecodeLimits::new(0, usize::MAX, 0, 0, 8);
             let (decoded, usage) = norito::core::with_decode_limits_measured(zero, || {
-                let _context = norito::core::PayloadCtxGuard::enter(bytes);
-                let decoded = norito::core::decode_field_canonical::<Sm3Digest>(bytes)?;
-                assert_eq!(
-                    norito::core::payload_ctx(),
-                    Some((bytes.as_ptr() as usize, bytes.len()))
-                );
-                Ok::<_, norito::Error>(decoded)
+                norito::core::with_payload_ctx(bytes, || {
+                    let decoded = norito::core::decode_field_canonical::<Sm3Digest>(bytes)?;
+                    assert_eq!(
+                        norito::core::payload_ctx(),
+                        Some((bytes.as_ptr() as usize, bytes.len()))
+                    );
+                    Ok::<_, norito::Error>(decoded)
+                })
             });
             assert_eq!(decoded.unwrap(), (value, bytes.len()));
             assert_eq!(usage.total_allocated_bytes(), 0);

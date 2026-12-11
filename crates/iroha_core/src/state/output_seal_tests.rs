@@ -166,13 +166,160 @@ fn metadata(
 }
 
 #[test]
+fn ordinary_attachment_reuse_still_rejects_a_later_signature_on_the_same_proposal() {
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block
+        .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+        .unwrap();
+    block.verified_execution_output(&source).unwrap();
+
+    let mut changed = source.clone();
+    changed.sign(iroha_test_samples::BOB_KEYPAIR.private_key(), 5);
+    assert_eq!(changed.hash(), source.hash());
+    assert_ne!(
+        changed.executed_block_wire_identity().unwrap(),
+        source.executed_block_wire_identity().unwrap()
+    );
+    assert!(
+        block
+            .verified_execution_output(&changed)
+            .map(drop)
+            .unwrap_err()
+            .contains("attachment changed")
+    );
+    block.verified_execution_output(&source).unwrap();
+}
+
+#[test]
+fn sealed_commitment_reuses_only_the_exact_uncertified_unmetered_attachment() {
+    use crate::sumeragi::commitment::{
+        CommitmentError, WorldStateTransition, execution_commitment, sealed_execution_commitment,
+    };
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_cumulative_encode_work,
+        write_canonical_payload_bounded,
+    };
+
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block
+        .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+        .unwrap();
+    let verified = block.verified_execution_output(&source).unwrap();
+    assert!(std::ptr::eq(verified.block(), &source));
+    assert_eq!(
+        verified.reusable_wire_identity(),
+        Some(source.canonical_wire_identity().unwrap())
+    );
+    let witness = iroha_data_model::block::consensus::ExecWitness {
+        reads: Vec::new(),
+        writes: Vec::new(),
+        fastpq_transcripts: Vec::new(),
+        fastpq_batches: Vec::new(),
+    };
+    let transition = WorldStateTransition {
+        parent_world_state_root: Hash::new(b"parent").into(),
+        world_state_root: Hash::new(b"post").into(),
+        event_commitment: None,
+    };
+    let expected = execution_commitment(&witness, &source, &transition).unwrap();
+    assert_eq!(
+        sealed_execution_commitment(&witness, &verified, &transition).unwrap(),
+        expected
+    );
+
+    // Enter a real bounded frame. A cumulative budget alone only accounts for
+    // work inside such a frame. Compare both charges with a fresh traversal.
+    #[derive(norito::NoritoSchema, norito::codec::Encode)]
+    #[norito_schema(name = "iroha_core::state::output_seal_tests::Meter")]
+    struct Meter(u32);
+    let run = |reuse: bool| {
+        let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 4096,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        };
+        with_cumulative_encode_work(&mut budget, || {
+            write_canonical_payload_bounded::<Meter, _, _, _>(
+                &Meter(1),
+                &mut std::io::sink(),
+                limits,
+                |_, _| {
+                    assert!(verified.reusable_wire_identity().is_none());
+                    let result = if reuse {
+                        sealed_execution_commitment(&witness, &verified, &transition)
+                    } else {
+                        execution_commitment(&witness, &source, &transition)
+                    };
+                    assert_eq!(result.unwrap(), expected);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+        (
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    let reference = run(false);
+    assert!(reference.0 < usize::MAX);
+    assert_eq!(run(true), reference);
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || {
+            assert!(verified.reusable_wire_identity().is_none());
+        },
+    );
+    let certified = source.clone().with_commit_certificate(Some(
+        iroha_data_model::block::CommitCertificate::from_untrusted_parts(
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4],
+        ),
+    ));
+    let certified = block.verified_execution_output(&certified).unwrap();
+    assert!(certified.reusable_wire_identity().is_none());
+    assert!(matches!(
+        sealed_execution_commitment(&witness, &certified, &transition),
+        Err(CommitmentError::CertifiedBlock)
+    ));
+}
+
+#[test]
+fn a_stale_proposal_commitment_cannot_supply_a_verified_output() {
+    use norito::codec::{DecodeAll, Encode};
+
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block
+        .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+        .unwrap();
+    let mut fields = AlteredProposal::decode_all(&mut source.encode().as_slice()).unwrap();
+    fields.payload.execution_context = Some(
+        iroha_data_model::block::BlockExecutionContextBundle::new(Vec::new()),
+    );
+    let stale = SignedBlock::decode_all(&mut fields.encode().as_slice()).unwrap();
+    assert!(stale.has_results());
+    assert_eq!(stale.header(), source.header());
+    assert!(stale.validate_output_merkle_cache().is_err());
+    assert!(block.verified_execution_output(&stale).is_err());
+    assert!(block.verified_execution_output(&source).is_ok());
+}
+
+#[test]
 fn actual_three_phase_seal_keeps_proposal_and_exact_wire_and_blocks_publication() {
     let (state, mut source) = seal_fixture();
     let header = source.header();
     let signatures = source.signatures().cloned().collect::<Vec<_>>();
     let (mut block, _recording) = recorded_network_block(&state, &source);
     run(&mut block, &source);
-    assert!(block.sealed_sccp_finality_header(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
     let expected_x = iroha_data_model::sumeragi_finality::SccpFinalityHeaderV1::inactive(
         *block.network_id().as_bytes(),
         header.height().get(),
@@ -192,7 +339,7 @@ fn actual_three_phase_seal_keeps_proposal_and_exact_wire_and_blocks_publication(
     block.seal_execution_outputs(&mut source, metadata).unwrap();
     assert_eq!(source.header(), header);
     assert_eq!(
-        block.sealed_sccp_finality_header(&source).unwrap(),
+        block.verified_execution_output(&source).unwrap().header(),
         expected_x
     );
     assert_eq!(source.signatures().cloned().collect::<Vec<_>>(), signatures);
@@ -205,8 +352,8 @@ fn actual_three_phase_seal_keeps_proposal_and_exact_wire_and_blocks_publication(
             .len(),
         3
     );
-    block.verify_execution_output_seal(&source).unwrap();
-    let original_x = block.sealed_sccp_finality_header(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
+    let original_x = block.verified_execution_output(&source).unwrap().header();
     assert_eq!(original_x.network_id(), *block.network_id().as_bytes());
     assert_eq!(original_x.height(), source.header().height().get());
     assert_eq!(original_x.timestamp_ms(), source.header().creation_time_ms);
@@ -228,7 +375,7 @@ fn foreign_finality_header_cannot_replace_original_output_coordinates() {
     for changed in 0..3 {
         let (state, mut source) = seal_fixture();
         let (mut block, _recording) = recorded_network_block(&state, &source);
-        assert!(block.sealed_sccp_finality_header(&source).is_err());
+        assert!(block.verified_execution_output(&source).is_err());
         run(&mut block, &source);
         let result = block.seal_execution_outputs(&mut source, |state, source, routes| {
             let mut exact = metadata(state, source, routes)?;
@@ -250,7 +397,7 @@ fn foreign_finality_header_cannot_replace_original_output_coordinates() {
         assert!(
             matches!(result, Err(ExecutionOutputSealError::Owner(reason)) if reason.contains("SCCP finality header"))
         );
-        assert!(block.sealed_sccp_finality_header(&source).is_err());
+        assert!(block.verified_execution_output(&source).is_err());
         assert!(!source.has_results());
         assert!(matches!(
             block.execution_output_plan,
@@ -329,7 +476,7 @@ fn combined_driver_owns_actual_phases_and_finalizer_once() {
         .unwrap();
     assert_eq!(calls, 1);
     assert_eq!(source.execution_outputs().len(), 3);
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     let fragments = block.committed_fragment_count();
     assert!(
         block
@@ -419,8 +566,8 @@ fn changed_signature_invalidates_exact_attachment_without_changing_proposal() {
         ))
         .unwrap();
     assert_eq!(source.hash(), proposal);
-    assert!(block.verify_execution_output_seal(&source).is_err());
-    assert!(block.sealed_sccp_finality_header(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
 }
 
 #[test]
@@ -449,7 +596,7 @@ fn state_transaction_cannot_acquire_after_output_seal() {
                 .is_none()
         );
         assert_eq!(block.committed_fragment_count(), fragments);
-        block.verify_execution_output_seal(&source).unwrap();
+        block.verified_execution_output(&source).unwrap();
         assert!(matches!(
             block.commit().unwrap_err(),
             TransactionsBlockError::ExecutionOutputCapacity
@@ -473,7 +620,7 @@ fn actual_seal_binds_finalizer_world_values_and_refuses_late_durable_changes() {
             metadata(state, source, routes)
         })
         .unwrap();
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     let wire = source.encode_wire().unwrap();
     let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         block
@@ -484,7 +631,7 @@ fn actual_seal_binds_finalizer_world_values_and_refuses_late_durable_changes() {
     assert!(refusal.is_err());
     assert_eq!(block.world.smart_contract_state.get(&key), Some(&vec![1]));
     assert_eq!(source.encode_wire().unwrap(), wire);
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     assert!(matches!(
         block.commit().unwrap_err(),
         TransactionsBlockError::ExecutionOutputCapacity
@@ -507,7 +654,7 @@ fn seal_retains_preseal_noop_and_rollback_values_and_refuses_postseal_touches() 
     }
     assert_eq!(block.world.net_state_delta().unwrap(), original);
     block.seal_execution_outputs(&mut source, metadata).unwrap();
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     for noop in [true, false] {
         let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if noop {
@@ -524,7 +671,7 @@ fn seal_retains_preseal_noop_and_rollback_values_and_refuses_postseal_touches() 
             }
         }));
         assert!(refusal.is_err());
-        block.verify_execution_output_seal(&source).unwrap();
+        block.verified_execution_output(&source).unwrap();
     }
     assert!(matches!(
         block.commit().unwrap_err(),
@@ -543,12 +690,12 @@ fn sccp_header_requires_original_completed_seal_and_rejects_later_world_changes(
             source.header().creation_time_ms,
         )
         .unwrap();
-    assert!(block.sealed_sccp_finality_header(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
     run(&mut block, &source);
-    assert!(block.sealed_sccp_finality_header(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
     block.seal_execution_outputs(&mut source, metadata).unwrap();
     assert_eq!(
-        block.sealed_sccp_finality_header(&source).unwrap(),
+        block.verified_execution_output(&source).unwrap().header(),
         expected
     );
     let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -556,7 +703,7 @@ fn sccp_header_requires_original_completed_seal_and_rejects_later_world_changes(
     }));
     assert!(refusal.is_err());
     assert_eq!(
-        block.sealed_sccp_finality_header(&source).unwrap(),
+        block.verified_execution_output(&source).unwrap().header(),
         expected
     );
 }
@@ -587,13 +734,13 @@ fn sealed_original_output_refuses_direct_mutation_before_and_after_witness_captu
         assert_eq!(block.world.net_state_delta().unwrap(), delta);
         assert_eq!(source.encode_wire().unwrap(), wire);
         assert_eq!(block.committed_fragment_count(), fragments);
-        block.verify_execution_output_seal(&source).unwrap();
+        block.verified_execution_output(&source).unwrap();
         if capture {
             let witness = block
                 .take_exec_witness()
                 .expect("original captured witness remains");
             block
-                .verify_sumeragi_execution_witness(&source, &witness)
+                .verify_captured_execution_witness(&source, &witness)
                 .unwrap();
         }
         assert!(matches!(
@@ -601,4 +748,284 @@ fn sealed_original_output_refuses_direct_mutation_before_and_after_witness_captu
             TransactionsBlockError::ExecutionOutputCapacity
         ));
     }
+}
+
+#[test]
+fn the_seal_commits_governance_start_rows_ahead_of_every_execution_row() {
+    use iroha_data_model::{
+        block::output_budget::{GovernanceStartItemCeilingV1, GovernanceStartOutputBudgetV1},
+        governance::{
+            GovernanceAnchorV1,
+            anonymous_ballot::{
+                BallotScopeV1, CastingClockEstablishedV1, GovernanceBlockStartEventV1,
+                GovernanceBlockStartOutputV1, GovernanceOutputAnchorV1, NativeSlotAdvancedV1,
+            },
+        },
+    };
+
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    let (height, timestamp_ms) = (
+        source.header().height().get(),
+        source.header().creation_time_ms,
+    );
+    // The block-start pass of a root that installs the anonymous family left a casting
+    // clock and one positioned receipt.
+    let mut partition = GovernanceStartOutputBudgetV1::new();
+    partition
+        .admit_prelude(GovernanceBlockStartOutputV1 {
+            anchor: GovernanceOutputAnchorV1::CastingClockPrelude {
+                height,
+                timestamp_ms,
+            },
+            event: GovernanceBlockStartEventV1::CastingClockEstablished(
+                CastingClockEstablishedV1 {
+                    scope: BallotScopeV1::new([0x07; 64]),
+                    casting_window_ms: 1_000,
+                    closing_ms: timestamp_ms + 1_000,
+                },
+            ),
+        })
+        .unwrap();
+    partition.close_prelude();
+    partition
+        .admit_item(
+            GovernanceStartItemCeilingV1::Receipt,
+            vec![GovernanceBlockStartOutputV1 {
+                anchor: GovernanceOutputAnchorV1::Pass(GovernanceAnchorV1 {
+                    height,
+                    position: 0,
+                    timestamp_ms,
+                }),
+                event: GovernanceBlockStartEventV1::NativeSlotAdvanced(NativeSlotAdvancedV1 {
+                    target_height: height + 3,
+                    cursor_height: height - 1,
+                    ticket_height: height,
+                }),
+            }],
+        )
+        .unwrap();
+    block.governance_start_outputs = Some(partition);
+    let leading = block.governance_start_rows().unwrap().to_vec();
+    assert_eq!(leading.len(), 2);
+
+    run(&mut block, &source);
+    let rows = retained(&block).rows.clone();
+    assert_eq!(rows.len(), 3);
+    block.seal_execution_outputs(&mut source, metadata).unwrap();
+
+    let committed = source.execution_outputs();
+    assert_eq!(
+        committed.len(),
+        leading.len() + rows.len(),
+        "the executed block commits its governance block-start rows"
+    );
+    assert_eq!(committed[..leading.len()], leading);
+    assert_eq!(committed[leading.len()..], rows);
+    // The Network join follows the leading rows, and every row has its inclusion proof.
+    assert_eq!(
+        source.network_output_at(0).map(|(index, _)| index),
+        Some(2),
+        "a Network output is located after the governance block-start rows"
+    );
+    for index in 0..u32::try_from(committed.len()).unwrap() {
+        assert!(source.output_proof(index).is_some());
+    }
+    // The seal consumed the partition, and the sealed wire holds under the carrier limits.
+    assert!(block.governance_start_rows().is_none());
+    block.verified_execution_output(&source).unwrap();
+}
+
+#[test]
+fn seal_bound_verification_requires_an_unmetered_identity_match() {
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block
+        .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+        .unwrap();
+    // The same unmetered attachment binds without the repeated complete validation and
+    // yields what the original order yields.
+    let bound = block
+        .seal_bound_execution_output(&source)
+        .expect("the sealed identity matches")
+        .unwrap();
+    assert!(std::ptr::eq(bound.block(), &source));
+    assert_eq!(
+        bound.reusable_wire_identity(),
+        Some(source.canonical_wire_identity().unwrap())
+    );
+    let original = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || {
+            assert!(block.seal_bound_execution_output(&source).is_none());
+            block.verified_execution_output(&source).unwrap().header()
+        },
+    );
+    assert_eq!(bound.header(), original);
+    assert_eq!(
+        block.verified_execution_output(&source).unwrap().header(),
+        original
+    );
+    // Bounded encode work keeps the original order and its charges.
+    with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        },
+        || {
+            assert!(block.seal_bound_execution_output(&source).is_none());
+            Ok::<_, norito::Error>(())
+        },
+    )
+    .unwrap();
+    // A later signature changes the identity: no bound result, the original error.
+    let mut changed = source.clone();
+    changed.sign(iroha_test_samples::BOB_KEYPAIR.private_key(), 5);
+    assert!(block.seal_bound_execution_output(&changed).is_none());
+    assert!(
+        block
+            .verified_execution_output(&changed)
+            .err()
+            .expect("a changed attachment is refused")
+            .contains("attachment changed")
+    );
+}
+
+#[test]
+fn witness_verification_skips_complete_validation_only_for_the_seal_bound_graph() {
+    use crate::state::output_capacity::producer::seal::COMPLETE_OUTPUT_VALIDATIONS;
+    use norito::core::{
+        BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+    };
+    fn validations<T>(check: impl FnOnce() -> T) -> (T, usize) {
+        let before = COMPLETE_OUTPUT_VALIDATIONS.with(std::cell::Cell::get);
+        let result = check();
+        (
+            result,
+            COMPLETE_OUTPUT_VALIDATIONS.with(std::cell::Cell::get) - before,
+        )
+    }
+    let limits = || norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    let (state, mut source) = seal_fixture();
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    run(&mut block, &source);
+    block.seal_execution_outputs(&mut source, metadata).unwrap();
+    block.capture_exec_witness().unwrap();
+    let mut witness = block
+        .take_exec_witness()
+        .expect("original captured witness remains");
+    let identity = source.executed_block_wire_identity().unwrap();
+
+    // The unmetered seal-bound original skips the repeated complete validation.
+    let (fast, complete) =
+        validations(|| block.verify_captured_execution_witness(&source, &witness));
+    assert_eq!((fast.unwrap(), complete), (identity, 0));
+    // A decode-limit scope or bounded encode work keeps the original order and verdict.
+    let (original, complete) = validations(|| {
+        norito::with_decode_limits_scope(limits(), || {
+            block.verify_captured_execution_witness(&source, &witness)
+        })
+    });
+    assert_eq!((original.unwrap(), complete), (identity, 1));
+    // Bounded encode work keeps the original order as well: the complete validation runs, and
+    // the ordinary streaming source, which carries no static frame identity, is refused by
+    // the bounded scope exactly as before.
+    let (bounded, complete) = validations(|| {
+        with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: usize::MAX,
+                max_depth: 256,
+            },
+            || Ok(block.verify_captured_execution_witness(&source, &witness)),
+        )
+    });
+    assert_eq!(complete, 1);
+    assert!(matches!(
+        bounded,
+        Err(BoundedEncodeWorkError::Refused(EncodeWorkRefusal::Source))
+    ));
+    // An equal copy at another address has the same certificate-free wire, so its own
+    // unmetered measurement binds to the seal and it skips the complete validation as well.
+    // Under a decode-limit scope the copy keeps the original order and verdict.
+    let copy = source.clone();
+    let (copied, complete) =
+        validations(|| block.verify_captured_execution_witness(&copy, &witness));
+    assert_eq!((copied.unwrap(), complete), (identity, 0));
+    let (copied, complete) = validations(|| {
+        norito::with_decode_limits_scope(limits(), || {
+            block.verify_captured_execution_witness(&copy, &witness)
+        })
+    });
+    assert_eq!((copied.unwrap(), complete), (identity, 1));
+    // A later signature changes the identity: complete validation, then the original error.
+    let mut changed = source.clone();
+    changed.sign(iroha_test_samples::BOB_KEYPAIR.private_key(), 5);
+    let (refused, complete) =
+        validations(|| block.verify_captured_execution_witness(&changed, &witness));
+    let refused = refused.unwrap_err();
+    assert_eq!(complete, 1);
+    assert!(refused.contains("attachment changed"));
+    let metered = norito::with_decode_limits_scope(limits(), || {
+        block.verify_captured_execution_witness(&changed, &witness)
+    });
+    assert_eq!(metered.unwrap_err(), refused);
+    // A different witness on the seal-bound graph keeps the original witness refusal. The
+    // retained owner offers the reconstructed bytes and hashes them afresh.
+    let other = iroha_data_model::block::consensus::ExecWitness::default();
+    assert_ne!(witness.wire(), &other);
+    witness.offer_reconstructed_tamper_for_test(|offered| {
+        *offered = iroha_data_model::block::consensus::ExecWitness::default();
+    });
+    assert_eq!(witness.wire(), &other);
+    let (refused, complete) =
+        validations(|| block.verify_captured_execution_witness(&source, &witness));
+    let refused = refused.unwrap_err();
+    assert_eq!(complete, 0);
+    assert!(refused.contains("differs from the actual captured witness"));
+    let metered = norito::with_decode_limits_scope(limits(), || {
+        block.verify_captured_execution_witness(&source, &witness)
+    });
+    assert_eq!(metered.unwrap_err(), refused);
+}
+
+#[test]
+fn attachment_seal_check_reuses_the_minting_attachment_only_unmetered() {
+    use crate::state::output_capacity::producer::seal::COMPLETE_OUTPUT_VALIDATIONS;
+    let validations = || COMPLETE_OUTPUT_VALIDATIONS.with(std::cell::Cell::get);
+    // Unmetered: neither the attachment check nor the later Finishing check repeats the
+    // complete output validation, and the seal still verifies the same attachment.
+    // The first block and its recorder end before the second fixture acquires its State.
+    {
+        let (state, mut source) = seal_fixture();
+        let (mut block, _recording) = recorded_network_block(&state, &source);
+        let before = validations();
+        block
+            .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+            .unwrap();
+        assert_eq!(validations() - before, 0);
+        let before = validations();
+        let verified = block.verified_execution_output(&source).unwrap();
+        assert_eq!(validations() - before, 0);
+        assert_eq!(
+            verified.reusable_wire_identity(),
+            Some(source.executed_block_wire_identity().unwrap())
+        );
+    }
+    // Under a decode-limit scope both keep the original complete validation and verdict.
+    let (state, mut metered) = seal_fixture();
+    let (mut original, _recording) = recorded_network_block(&state, &metered);
+    let limits = || norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    let before = validations();
+    norito::with_decode_limits_scope(limits(), || {
+        original
+            .execute_and_seal_ordinary_outputs(&mut metered, None, metadata)
+            .unwrap();
+        original.verified_execution_output(&metered).unwrap();
+    });
+    assert_eq!(validations() - before, 2);
 }

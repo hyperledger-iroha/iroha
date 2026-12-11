@@ -8,9 +8,10 @@
 
 use super::{
     ExecutionOutputAttemptError, ExecutionOutputPlanState, OwnedExecutionSource,
-    OwnedExecutionSources, StateBlock, StateTransaction,
+    OwnedExecutionSources, StateBlock, StateTransaction, checked_proposal_input_root,
 };
 use crate::execution_attempt::ExecutionAttemptError;
+use crate::state::StateReadOnly;
 use crate::state::callback_journal::DrainedCallbacks;
 use iroha_crypto::{Hash, HashOf, MerkleTree};
 use iroha_data_model::{
@@ -29,6 +30,11 @@ use iroha_data_model::{
 /// Neither a clone nor an output-only setter can authorize its publication.
 pub(in crate::state) struct RetainedExecutionOutputs {
     rows: Vec<ExecutionOutputV1>,
+    lifecycle_custody: Option<
+        iroha_allocation::ChargedBuffer<
+            iroha_allocation::ChargedBuffer<iroha_allocation::AllocationCharge>,
+        >,
+    >,
     row_bytes: u64,
     proposal: iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>,
     input_root: Option<Hash>,
@@ -57,6 +63,8 @@ pub(in crate::state) struct SealedExecutionOutputs {
 /// Exact durable finality over this owner's complete outputs and actual witness.
 pub(in crate::state) struct AuthorizedExecutionOutputs {
     sealed: SealedExecutionOutputs,
+    // The witness check compared this immutable graph's executed wire with the seal.
+    measured_block: iroha_data_model::block::SharedSignedBlock,
     finality_hash: Hash,
     native_execution: crate::sumeragi::executor::NativeExecutionAuthorization,
 }
@@ -78,12 +86,18 @@ struct ExecutionOutputProducer<'owner, 'state, 'source> {
     source: ExecutionSource<'source>,
     amx_legs: Option<&'owner mut crate::sumeragi::amx::NativeAmxLegPreparations>,
     budget: Option<ExecutionOutputBudget>,
+    lifecycle: bool,
     unused_time: u32,
     // Allocate the complete row vector before work. Network placeholders are
     // private fallback values, never evidence of execution. The separate bit
     // for each source must be resolved before finish can expose the collection.
     // This also preserves source order when reveals execute out of input order.
     rows: Vec<ExecutionOutputV1>,
+    lifecycle_custody: Option<
+        iroha_allocation::ChargedBuffer<
+            iroha_allocation::ChargedBuffer<iroha_allocation::AllocationCharge>,
+        >,
+    >,
     network_resolved: Vec<bool>,
     network_sources: Option<network::FrozenNetworkSources<'source>>,
     source_entries: Vec<OwnedExecutionSource>,
@@ -234,13 +248,10 @@ impl<'owner, 'state, 'source> ExecutionOutputProducer<'owner, 'state, 'source> {
         else {
             return Err("execution output plan is not available for its producer".into());
         };
-        {
-            let block = source.0;
-            block.validate_proposal_commitments()?;
-        }
+        let checked_root = checked_proposal_input_root(source.0)?;
         if source.header() != state._curr_block
             || plan.proposal != source.hash()
-            || plan.input_root != source.input_root()
+            || plan.input_root != checked_root()
             || usize::try_from(plan.network_inputs).ok() != Some(source.network_entrypoint_count())
         {
             return Err("output producer does not own this input projection".into());
@@ -255,11 +266,25 @@ impl<'owner, 'state, 'source> ExecutionOutputProducer<'owner, 'state, 'source> {
         else {
             return Err("execution output ownership changed before transfer".into());
         };
+        let lifecycle = state.lifecycle_output_enabled()?;
+        let lifecycle_custody = if lifecycle {
+            Some(
+                iroha_allocation::ChargedBuffer::new(
+                    plan.maximum_rows as usize,
+                    &state.execution_budget(),
+                )
+                .map_err(lifecycle::allocation)?,
+            )
+        } else {
+            None
+        };
         let mut producer = ExecutionOutputProducer {
             state,
             source,
             amx_legs,
             budget: Some(plan.budget),
+            lifecycle,
+            lifecycle_custody,
             unused_time: 0,
             rows: Vec::new(),
             network_resolved: Vec::new(),
@@ -417,10 +442,18 @@ impl CompletedOutputWork {
 
 #[path = "output_seal.rs"]
 mod seal;
+pub(crate) use seal::VerifiedExecutionOutput;
 pub use seal::{ExecutionOutputSealError, ExecutionOutputSealMetadata};
+
+#[path = "output_lifecycle.rs"]
+mod lifecycle;
 
 #[path = "output_internal.rs"]
 mod internal;
+
+#[cfg(test)]
+#[path = "output_time_test_support.rs"]
+mod time_test_support;
 
 #[path = "output_pipeline.rs"]
 mod pipeline;
@@ -430,6 +463,21 @@ mod time;
 
 #[path = "output_network.rs"]
 mod network;
+
+#[path = "repair_rehearsal.rs"]
+mod repair_rehearsal;
+pub use repair_rehearsal::{SorafsRepairRehearsalReport, SorafsRepairWorldChange};
+
+#[path = "taira_activation_rehearsal.rs"]
+mod taira_activation_rehearsal;
+pub use taira_activation_rehearsal::TairaActivationRehearsalReport;
+
+#[path = "taira_keyed_state_rehearsal.rs"]
+mod taira_keyed_state_rehearsal;
+pub use taira_keyed_state_rehearsal::{
+    TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
+    TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(test)]
@@ -641,9 +689,19 @@ impl ExecutionOutputProducer<'_, '_, '_> {
         if self.failed || self.network_resolved.iter().any(|resolved| !resolved) {
             return Err("output producer retains failed or unresolved Network work".into());
         }
+        if self
+            .rows
+            .iter()
+            .any(|row| row.trigger_lifecycle().is_some() != self.lifecycle)
+        {
+            return Err(
+                "execution output coverage differs from its committed services selection".into(),
+            );
+        }
+        let proposal = self.source.hash();
         validate_execution_outputs_v1(
             &self.rows,
-            self.source.hash(),
+            proposal,
             self.source.header().height().get(),
             &self.source,
         )?;
@@ -665,48 +723,28 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                 return Err("retained source records differ from completed output rows".into());
             }
             for (row, original) in self.rows.iter().zip(&self.source_entries) {
-                let call = match row {
-                    ExecutionOutputV1::Network(output)
-                    | ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 {
-                        execution: output,
-                        ..
-                    }) => {
-                        let index = usize::try_from(output.input_index)
-                            .map_err(|_| "source index exceeds host width")?;
-                        let input = self
-                            .source
-                            .network_entrypoint_at(index)
-                            .ok_or("retained Network source is absent")?;
-                        let route = self
-                            .source_routes
-                            .get(index)
-                            .ok_or("retained Network route is absent")?;
-                        if original.lane() != Some(route.lane_id)
-                            || original.dataspace() != route.dataspace_id
-                        {
-                            return Err(
-                                "retained Network record differs from its frozen route".into()
-                            );
-                        }
-                        Hash::from(input.execution_call_hash())
+                if let Some(index) = row.network_index() {
+                    let index =
+                        usize::try_from(index).map_err(|_| "source index exceeds host width")?;
+                    let route = self
+                        .source_routes
+                        .get(index)
+                        .ok_or("retained Network route is absent")?;
+                    if original.lane() != Some(route.lane_id)
+                        || original.dataspace() != route.dataspace_id
+                    {
+                        return Err("retained Network record differs from its frozen route".into());
                     }
-                    ExecutionOutputV1::Pipeline(output)
-                    | ExecutionOutputV1::PipelineWithLifecycle(PipelineExecutionOutputV2 {
-                        execution: output,
-                        ..
-                    }) => output.invocation.execution_call_hash(self.source.hash())?,
-                    ExecutionOutputV1::Time(output)
-                    | ExecutionOutputV1::TimeWithLifecycle(TimeExecutionOutputV2 {
-                        execution: output,
-                        ..
-                    }) => output.invocation.execution_call_hash(self.source.hash())?,
-                };
+                }
+                // The seal attaches block-start rows. Every producer-owned row has an
+                // authenticated Network, Pipeline or Time source in its own family.
+                let call = row.execution_call_hash(proposal, &self.source)?;
                 if original.call() != call {
                     return Err("retained output row differs from its original invocation".into());
                 }
             }
             Some(OwnedExecutionSources {
-                proposal: self.source.hash(),
+                proposal,
                 source_context: iroha_data_model::fastpq::FastpqSourceStatementContextV1 {
                     network_id: self.state.network_id,
                     height: self.state._curr_block.height().get(),
@@ -741,8 +779,9 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             .execution_output_plan = Some(ExecutionOutputPlanState::Retained(
             RetainedExecutionOutputs {
                 rows: core::mem::take(&mut self.rows),
+                lifecycle_custody: self.lifecycle_custody.take(),
                 row_bytes,
-                proposal: self.source.hash(),
+                proposal,
                 input_root: MerkleTree::root_from_typed_leaves(
                     self.source
                         .network_entrypoints()

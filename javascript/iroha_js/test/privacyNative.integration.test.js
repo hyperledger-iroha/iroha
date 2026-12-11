@@ -24,10 +24,10 @@ test("the real addon projection of Core's manifest reaches the managed parser", 
   const { current_limits: current, pending_update: pending } = manifest.consensus_policy;
   assert.equal(current.retained_root_count, 2048);
   assert.equal(pending.next_limits.retained_root_count, 1024);
-  const closing = manifest.protocols[10];
-  assert.equal(closing.protocol_id.protocol, "iroha-ivm-private-note-stark-v1");
-  assert.ok(closing.policy.pending_update);
-  assert.equal(closing.privacy_feature_mask, 7);
+  const note = manifest.protocols[10];
+  assert.equal(note.protocol_id.protocol, "iroha-ivm-private-note-stark-v1");
+  assert.ok(note.policy.pending_update);
+  assert.equal(note.privacy_feature_mask, 7);
   assert.equal(manifest.manifest_digest.length, 32);
 });
 

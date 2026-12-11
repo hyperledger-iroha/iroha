@@ -9,7 +9,7 @@ use iroha_crypto::HashOf;
 use iroha_data_model::{
     block::{BlockHeader, SignedBlock},
     query::error::QueryExecutionFail,
-    transaction::{SignedTransaction, TransactionEntrypoint, TransactionResult},
+    transaction::{SignedTransaction, TransactionEntrypoint},
 };
 
 fn invalid(message: impl std::fmt::Display) -> QueryExecutionFail {
@@ -229,25 +229,21 @@ pub fn signed_calls(
         Item = (
             HashOf<TransactionEntrypoint>,
             &SignedTransaction,
-            &TransactionResult,
+            iroha_data_model::block::execution_output::TransactionResultRef<'_>,
         ),
     >,
     QueryExecutionFail,
 > {
     block.validate_output_merkle_cache().map_err(invalid)?;
     Ok(block.execution_outputs().iter().filter_map(|output| {
-        let iroha_data_model::block::execution_output::ExecutionOutputV1::Network(output) = output
-        else {
-            return None;
-        };
-        let source = block.network_entrypoint_at(output.input_index as usize)?;
+        let source = block.network_entrypoint_at(output.network_index()? as usize)?;
         let signed = match source {
             TransactionEntrypoint::External(signed) => signed,
             TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
             TransactionEntrypoint::SealedCommitment(_)
             | TransactionEntrypoint::AnonymousBallot(_) => return None,
         };
-        Some((source.hash(), signed, &output.result))
+        Some((source.hash(), signed, output.result()))
     }))
 }
 
@@ -300,7 +296,9 @@ mod tests {
             time::{TimeEvent, TimeInterval},
             trigger_completed::TriggerCompletedOutcome,
         },
-        transaction::{FeePaymentIntent, TransactionBuilder, signed::ExecutionStep},
+        transaction::{
+            FeePaymentIntent, TransactionBuilder, TransactionResult, signed::ExecutionStep,
+        },
         trigger::DataTriggerStep,
     };
 
@@ -389,9 +387,13 @@ mod tests {
     }
 
     fn with_outputs() -> SignedBlock {
+        outputs_fixture(false)
+    }
+
+    fn outputs_fixture(lifecycle: bool) -> SignedBlock {
         let mut block = proposal();
         let trigger_id: iroha_data_model::trigger::TriggerId = "clock".parse().unwrap();
-        let outputs = vec![
+        let mut outputs = vec![
             ExecutionOutputV1::Network(NetworkExecutionOutputV1 {
                 input_index: 0,
                 result: TransactionResult::new(Ok(vec![])),
@@ -424,13 +426,85 @@ mod tests {
                 }],
             }),
         ];
+        if lifecycle {
+            use iroha_data_model::block::execution_output::*;
+            let invoke = |id, kind, height, hash| TriggerLifecycleEffectsV1::Complete {
+                effects: vec![TriggerLifecycleEffectV1 {
+                    ordinal: 0,
+                    trigger_id: id,
+                    origin: TriggerLifecycleOriginV1::Derived {
+                        callback_index: Some(0),
+                    },
+                    change: TriggerLifecycleChangeV1::Invoke {
+                        state: TriggerLifecycleStateV1 {
+                            kind,
+                            registered_at_height: height,
+                            action_hash: if kind == TriggerLifecycleStateKindV1::Time {
+                                Some(hash)
+                            } else {
+                                None
+                            },
+                            action: TriggerLifecycleActionFrameV1 {
+                                codec: TriggerLifecycleActionCodecV1::NoritoCanonicalV1,
+                                bytes: lifecycle_hash_frame(hash).unwrap().to_vec(),
+                            },
+                            retry_state: None,
+                        },
+                        callback_index: 0,
+                    },
+                }],
+            };
+            outputs = outputs
+                .into_iter()
+                .map(|output| match output {
+                    ExecutionOutputV1::Network(mut execution) => {
+                        let id: iroha_data_model::trigger::TriggerId = "called".parse().unwrap();
+                        execution.result = TransactionResult::new(Ok(vec![DataTriggerStep {
+                            id: id.clone(),
+                            instructions: ExecutionStep(
+                                iroha_primitives::const_vec::ConstVec::new_empty(),
+                            ),
+                        }]));
+                        execution.completions.push(InvocationCompletionV1 {
+                            callback_index: 0,
+                            trigger_id: id.clone(),
+                            outcome: TriggerCompletedOutcome::Success,
+                        });
+                        ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 {
+                            execution,
+                            trigger_lifecycle: invoke(
+                                id,
+                                TriggerLifecycleStateKindV1::ByCall,
+                                Some(1),
+                                Hash::new(b"called action"),
+                            ),
+                        })
+                    }
+                    ExecutionOutputV1::Time(execution) => {
+                        let trigger = &execution.invocation.trigger;
+                        let trigger_lifecycle = invoke(
+                            trigger.trigger_id.clone(),
+                            TriggerLifecycleStateKindV1::Time,
+                            Some(trigger.registered_at_height),
+                            trigger.action_hash,
+                        );
+                        ExecutionOutputV1::TimeWithLifecycle(TimeExecutionOutputV2 {
+                            execution,
+                            trigger_lifecycle,
+                        })
+                    }
+                    _ => unreachable!(),
+                })
+                .collect();
+        }
         // This fixture also runs without app_api and its application test utilities.
-        // Both successful rows declare one structural fragment; no State execution
-        // or finality is inferred from attaching this collection.
+        // Each root declares one structural fragment; the lifecycle fixture also
+        // includes one callback fragment. Attaching these synthetic rows does not
+        // establish State execution or finality.
         block
             .set_execution_outputs(
                 outputs,
-                2,
+                if lifecycle { 3 } else { 2 },
                 std::collections::BTreeMap::default(),
                 vec![],
                 iroha_data_model::nexus::AxtPolicySnapshot::default(),
@@ -461,52 +535,147 @@ mod tests {
         assert!(calls[0].2.is_ok());
     }
 
-    #[test]
-    fn completion_records_keep_internal_call_identity_without_network_index() {
-        let block = with_outputs();
+    /// Every completion row of `block`, in the collection's descending order.
+    #[cfg(feature = "app_api")]
+    fn completion_rows(block: &SignedBlock) -> Vec<((u64, u64, u64), norito::json::Map)> {
         let mut rows = vec![];
         assert!(
-            crate::visit_trigger_completion_records_for_block(&block, 2, |row| {
-                rows.push(row);
-                true
-            })
-            .unwrap()
+            crate::routing::collection_sources::trigger_completions::visit_block_rows(
+                block,
+                2,
+                None,
+                |coordinate, row| {
+                    rows.push((coordinate, row));
+                    std::ops::ControlFlow::Continue(())
+                },
+            )
+            .unwrap(),
+            "an unstopped visit examines the whole block"
         );
+        rows
+    }
+
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn completion_records_keep_internal_call_identity_without_network_index() {
+        use norito::json::Value;
+        let block = with_outputs();
+        let rows = completion_rows(&block);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].entrypoint_index, None);
-        assert_eq!(rows[0].completion.step_index, 0);
+        let (coordinate, row) = &rows[0];
         assert_eq!(
-            rows[0].completion.trigger_execution_hash,
-            block.execution_outputs()[1]
-                .execution_call_hash(block.hash(), &block)
-                .unwrap()
-                .to_string()
+            *coordinate,
+            (2, 1, 0),
+            "block, Time output, sole completion"
+        );
+        assert_eq!(row["block_height"], Value::from(2_u64));
+        assert_eq!(row["output_index"], Value::from(1_u64));
+        assert_eq!(row["completion_index"], Value::from(0_u64));
+        assert_eq!(row["entrypoint_index"], Value::Null);
+        assert_eq!(row["step_index"], Value::from(0_u64));
+        assert_eq!(row["trigger_id"], Value::from("clock"));
+        assert_eq!(row["outcome"], Value::from("Success"));
+        assert_eq!(row["message"], Value::Null);
+        assert_eq!(
+            row["trigger_execution_hash"],
+            Value::from(
+                block.execution_outputs()[1]
+                    .execution_call_hash(block.hash(), &block)
+                    .unwrap()
+                    .to_string()
+            )
         );
         assert_ne!(
-            rows[0].completion.trigger_execution_hash,
-            block.network_entrypoint_at(0).unwrap().hash().to_string()
+            row["trigger_execution_hash"],
+            Value::from(block.network_entrypoint_at(0).unwrap().hash().to_string())
         );
-        assert_eq!(rows[0].source, "execution_output");
+        assert!(
+            !row.contains_key("source"),
+            "rows come only from execution outputs; the constant marker is retired"
+        );
         let mut visits = 0;
         assert!(
-            !crate::visit_trigger_completion_records_for_block(&block, 2, |_| {
-                visits += 1;
-                false
-            })
+            !crate::routing::collection_sources::trigger_completions::visit_block_rows(
+                &block,
+                2,
+                None,
+                |_, _| {
+                    visits += 1;
+                    std::ops::ControlFlow::Break(())
+                },
+            )
             .unwrap()
         );
         assert_eq!(visits, 1);
     }
 
     #[test]
-    fn completion_queries_reject_the_removed_reconstruction_option() {
-        assert!(
-            norito::json::from_str::<crate::TriggerCompletionQuery>(
-                r#"{"include_reconstructed":true}"#,
+    fn lifecycle_history_keeps_signed_calls_completion_indices_and_fee_intents() {
+        let block = outputs_fixture(true);
+        let calls = signed_calls(&block).unwrap().collect::<Vec<_>>();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, block.network_entrypoint_at(0).unwrap().hash());
+        #[cfg(feature = "app_api")]
+        {
+            use norito::json::Value;
+            // Newest first inside the block: the Time output, then the Network input.
+            let rows = completion_rows(&block);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].0, (2, 1, 0));
+            assert_eq!(rows[1].0, (2, 0, 0));
+            assert_eq!(rows[0].1["entrypoint_index"], Value::Null);
+            assert_eq!(rows[1].1["entrypoint_index"], Value::from(0_u64));
+            assert_eq!(
+                rows[1].1["trigger_execution_hash"],
+                Value::from(calls[0].0.to_string())
+            );
+            // A cursor inside the block keeps the completions strictly after it.
+            let mut after_time_output = vec![];
+            crate::routing::collection_sources::trigger_completions::visit_block_rows(
+                &block,
+                2,
+                Some((2, 1, 0)),
+                |coordinate, _| {
+                    after_time_output.push(coordinate);
+                    std::ops::ControlFlow::Continue(())
+                },
             )
-            .is_err()
-        );
-        assert!(norito::json::from_str::<crate::TriggerCompletionQuery>("{}").is_ok());
+            .unwrap();
+            assert_eq!(after_time_output, [(2, 0, 0)]);
+            assert_eq!(
+                crate::routing::output_fee_projection(&block, &block.execution_outputs()[0])
+                    .unwrap(),
+                Some(calls[0].1.fee_payment_intent().clone())
+            );
+            assert_eq!(
+                crate::routing::output_fee_projection(&block, &block.execution_outputs()[1])
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn completion_queries_reject_retired_request_parameters() {
+        for retired in [
+            "include_reconstructed=true",
+            "id=clock",
+            "entrypoint_hash=abcd",
+            "outcome=failure",
+            "from_height=1",
+            "to_height=2",
+            "scan_limit_blocks=5",
+        ] {
+            let error = crate::list_query_from_query_string(Some(retired))
+                .expect_err("retired parameters are rejected, never ignored");
+            let crate::Error::CollectionQuery(error) = error else {
+                panic!("expected a collection query error for {retired}");
+            };
+            assert_eq!(error.code, "invalid_query", "{retired}");
+        }
+        assert!(crate::list_query_from_query_string(None).is_ok());
+        assert!(crate::list_query_from_query_string(Some("limit=5")).is_ok());
     }
 
     #[test]

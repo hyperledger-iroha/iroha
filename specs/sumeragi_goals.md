@@ -37,7 +37,7 @@ the cutover.
 | S6 | AMX two-phase commit | In progress. The global instructions and deadline step, native transfer prepare/escrow/settle instructions, signed independent-root binding and historical record-proof construction are implemented in `crates/iroha_core/src/sumeragi/amx/`. Records bind the witnessed-write root of `R`; foreign authority advances through authenticated handoffs. The daemon supervises its signed root and mandatory archive. Explicit and managed Kagami bootstrap retain the parent's original G1/H2 and stage one participant instruction in private genesis. Explicit administrative parent registration preserves the original signed request and certified execution outcome; the proof reader can detach its exact original carrier/archive job from the State view. Current-source qualification of these paths, complete outbound proof custody, durable validator relaying and monetary/network qualification remain open (TODO(S6), Appendix E, E58); lane instances alone do not establish dataspace isolation. | Begin, prepare/escrow, relay, decision by deadline, settle; authenticated persisted record proofs and sequential foreign-committee handoffs (spec §11); O-AMX simulator coverage plus real independent-dataspace commit, abort, deadline and restart. |
 | S7 | Taira reset and qualification | Open handoff gate. The deployment owner supplies authenticated operator context; this task includes fresh cutover execution and evidence. The [reset runbook](runbooks/sumeragi_taira_reset.md) defines cutover; [status.md](../status.md#deployment-state) records deployment observations. Earlier deployment evidence does not qualify a new source candidate. `scripts/sumeragi_soak.py`, `integration_tests/tests/sumeragi_lanes_soak.rs` and `.github/workflows/nightly_sumeragi_soak.yml` provide optional engineering diagnostics. | Fresh genesis and operator runbook (spec §14.5); authenticated native control authority, genesis and committee, safety-record custody, and live four-validator readiness/write/restart evidence. Deployment policy belongs to on-chain governance for Taira and production. No fixed fault-test duration or soak verdict authorizes or blocks deployment. |
 | S8 | Evidence and committee scheduling | Open; complete historical key/PoP records and prefix verifier implemented, Core qualification pending. Original-pool custody is implemented on the SCCP paths (penalty actions, forgery events, certified-prefix authority/metadata/RS16 scratch, BLS pairing scratch, snapshot evidence index); generic custody remains open: the block carrier for consensus effects, the live World evidence table, staking/asset State tables, vendored Concread trees and an admitted AccountId parser | Evidence → penalties; authenticated E+2 elections, a complete E+1 preparation interval and atomic activation/retention under the validator staking requirements below. Qualify every historical `CommitQC` against the genesis-anchored authority prefix (spec §12.7), including rotated-away and revoked keys, without a local-trust fallback. |
-| S9 | Full state root in `R` | World part implemented; the complete State root is open. E51 binds parent/post-execution World roots from an incremental LtHash16 accumulator and ordered event roots; publication incorporates deterministic tail writes and startup checks certified replay against a cold World capture. Canonical State-level fields (transaction membership, commit topologies, the canonical runtime, chain and network identity, lane manifests and compliance, node-configured policy cells) affect no certified root, and the multiset root has no inclusion, absence or range witness ([`state_table_inventory.json`](state_table_inventory.json), remaining open defects in that inventory). The keyed State commitment that closes this is specified in spec §16 and built by ZK delivery plan task G.3. Current-candidate qualification and authenticated accelerated snapshot restoration remain open. | Qualify exhaustive canonical World coverage, incremental/cold equivalence, rollback, event ordering and restart against certified results. Accelerated restoration additionally authenticates the complete restored State and retained native tip/history; a matching World root alone is insufficient. |
+| S9 | Full state root in `R` | The governed keyed profile implements complete selected-State roots, incremental publication, cold replay verification and snapshot authentication against the certified successor (spec §16; ZK delivery G.3). A decoded keyed snapshot remains a claim until node preparation rebuilds and authenticates every selected World and State-level field; successor replay restores original execution and row-proof custody. Nonempty LtHash snapshots are refused because their World root leaves transaction membership and other State-level fields unauthenticated; native certified replay remains the startup path for that profile. Current-candidate crash/publication, exhaustive table coverage, four-validator agreement and restore/replay equivalence qualification remain open, along with committed policy closure and checkpoint-floor retirement ([`state_table_inventory.json`](state_table_inventory.json)). | Qualify exhaustive canonical World coverage, incremental/cold equivalence, rollback, event ordering and restart against certified results. Accelerated restoration additionally authenticates the complete restored State and retained native tip/history; a matching World root alone is insufficient. |
 
 S2 and S3 come before S4. S5 and S6 build on S4. S7 gates the release.
 
@@ -225,11 +225,14 @@ recorded separately and remain part of their own liveness acceptance.
 original genesis execution and certified journal replay finish and the native driver
 starts. A native halt or worker failure revokes the writer gate; orderly shutdown
 retains successful recovery for the final write. Export signatures authenticate bytes,
-not execution of a decoded World. Strict startup rejects nonempty snapshot caches and
-replays the original journal. Accelerated restoration remains an S9 outcome: it needs
-authenticated complete State provenance plus the exact native tip, CommitQC and
-retained headers. The implemented World accumulator and a local export signature
-do not authenticate State-level fields outside World.
+not execution of a decoded State. Strict startup rejects nonempty LtHash snapshots and
+replays the original journal: a World accumulator and local export signature do not
+authenticate State-level fields outside World. Under the governed keyed profile, the
+decoder authenticates the exact native tip and retained certified prefix and retains
+a complete-State root claim. Node preparation rebuilds the selected schema and matches
+the successor's certified parent root before replaying later blocks. The restored height
+serves no pre-tail row proofs. Current-candidate restore/replay equivalence and crash
+qualification remain S9/H4 obligations.
 
 ### Validator staking integration requirements
 
@@ -328,7 +331,23 @@ the owner decides otherwise.
 8. **Payload availability.** Signed RS16 `PayloadManifest`/`PayloadChunk` availability
    is mandatory for the first release. The core integrates signed manifests, authenticated RS16 row acquisition and
    source-bound payload custody. Whole-node loss/withholding, committee geometry
-   and resource qualification remain required; component tests do not close them.
+   and resource qualification remain required. The Unix `sumeragi` integration target
+   covers an encrypted observer link hold and contains a real-validator loss/restart
+   test for each supported committee size. Its [last-row test](../integration_tests/tests/support/rs16_last_row.rs)
+   holds one stripe at `k − 1` in a running observer, releases a single parity row
+   and checks the same acquisition, certified result and observer-local State.
+   Qualification requires successful candidate runs. The M4 Max reference profile
+   has 16 cores and 128 GiB RAM. It measures eight sequential paid 16 KiB
+   registrations through the held-row daemon path, requiring all eight to apply,
+   p95 release-to-apply latency at most 10 s and sampled RSS at most 8 GiB per
+   daemon. The corrected release-profile daemon passed both the workload and
+   cold voter loss at all ten supported committee sizes on that host.
+   The [daemon measurements](../docs/validation/sumeragi_rs16_daemon/README.md)
+   identify the binaries, signer and recovery receipts, latency and RSS. The
+   [codec profile](../docs/validation/sumeragi_rs16_codec/README.md)
+   measures 1 MiB and 16 MiB funded reconstruction with two missing data rows
+   per stripe, at least 16 MiB/s and at most 512 MiB peak process RSS. Record
+   the build profile, host conditions, raw measurements and actual payload sizes.
 9. **AMX epoch length.** What epoch length should AMX-participating instances use (handoff
    cadence for light clients, spec §11)? Default: `epoch_length` is 3 600 heights, one hour at
    1 s blocks.

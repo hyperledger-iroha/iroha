@@ -849,11 +849,9 @@ async fn signed_snapshot_rejects_unknown_root_and_world_fields() {
 }
 #[tokio::test]
 async fn signed_native_snapshot_caches_and_tampered_accounts_require_original_replay() {
-    use crate::{
-        state::World,
-        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
-    };
-    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    // Only the keyed profile certifies the complete State; World-only snapshots are
+    // refused outright (`native_world_only_snapshot_is_refused_even_with_a_certified_successor`).
+    let mut chain = native_snapshot_chain();
     let key_pair = checked_random_snapshot_keypair();
     let mut hostile = state_factory();
     let injected_account = AccountId::new(
@@ -884,7 +882,7 @@ async fn signed_native_snapshot_caches_and_tampered_accounts_require_original_re
         .clone();
     for height in [1, 2] {
         let captured = CapturedStateSnapshot::capture(chain.state()).unwrap();
-        // The certified successor binds the World published at the snapshot height.
+        // The certified successor binds the complete State published at the snapshot height.
         chain.commit(Vec::new());
         let state = chain.state();
         let kura = chain.kura();
@@ -935,16 +933,25 @@ async fn signed_native_snapshot_caches_and_tampered_accounts_require_original_re
                     result,
                     Err(TryReadError::NativeExecutionReplayRequired)
                 )),
-                (_, true) => assert_eq!(
-                    result
-                        .expect("the original World restores against its successor")
-                        .committed_height(),
-                    height
-                ),
-                (_, false) => assert!(
-                    result.is_err(),
-                    "hostile accounts cannot restore against the certified World root"
-                ),
+                (_, true) => {
+                    let mut restored = result
+                        .expect("the original State decodes as a claim against its successor");
+                    assert_eq!(restored.committed_height(), height);
+                    authenticate_native_snapshot(state, &mut restored);
+                }
+                // A substituted table is refused by the decoder or, at the latest, when
+                // node preparation rebuilds the complete State against the certified root.
+                (_, false) => {
+                    if let Ok(mut restored) = result {
+                        restored.set_gov(state.gov.clone());
+                        restored
+                            .set_pipeline(iroha_config::parameters::actual::Pipeline::default());
+                        assert!(
+                            restored.authenticate_restored_keyed_state().is_err(),
+                            "hostile accounts cannot authenticate against the certified State root"
+                        );
+                    }
+                }
             }
             assert_eq!(kura.blocks_count(), height + 1);
             assert_eq!(kura.exact_durable_blocks_count().unwrap(), height + 1);
@@ -1091,7 +1098,9 @@ async fn snapshot_read_rejects_malformed_ed25519_signature_r_before_verification
     let tmp_root = tempdir().unwrap();
     let store_dir = tmp_root.path().join("snapshot");
     let state = state_factory();
-    let key_pair = checked_random_snapshot_keypair();
+    // The R checks are Ed25519 rules; the default signing algorithm is ML-DSA.
+    let key_pair = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .expect("snapshot Ed25519 fixture key generation should succeed");
     try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).expect("snapshot write");
     let signature_hex = std::fs::read_to_string(current_generation_artifact(
         &store_dir,
@@ -1465,5 +1474,72 @@ async fn signed_snapshot_without_the_sccp_envelope_is_rejected() {
         )
         .is_err(),
         "a snapshot must carry its SCCP envelope"
+    );
+}
+#[tokio::test]
+async fn signed_snapshot_restore_retains_dataspace_retirement_record() {
+    use iroha_data_model::nexus::{DataSpaceRetirementsV1, RetiredDataSpaceV1};
+    let tmp_root = tempdir().unwrap();
+    let store_dir = tmp_root.path().join("snapshot");
+    let state = state_factory();
+    let owner = state
+        .world
+        .accounts
+        .view()
+        .iter()
+        .next()
+        .map(|(account_id, _)| account_id.clone())
+        .expect("snapshot fixture account");
+    let record = DataSpaceRetirementsV1::default()
+        .with_retirement(RetiredDataSpaceV1 {
+            dataspace_id: iroha_data_model::sns::dataspace_id_for_alias("cbsi").unwrap(),
+            alias: "cbsi".into(),
+            owner,
+            ownership_generation: 1,
+            lanes: vec![LaneId::new(6)],
+            retirement_height: 12_700,
+        })
+        .unwrap();
+    {
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            Parameter::Custom(record.clone().into_custom_parameter().unwrap()),
+            state.world.sccp_committee_generations.allocation_budget(),
+        )
+        .expect("fund the retirement record parameter");
+        parameters.commit();
+    }
+    let snapshot_bytes = exact_snapshot_payload_bytes(&state);
+    validate_generated_snapshot_for_restart(&state, &snapshot_bytes)
+        .expect("a retirement record survives restart reconstruction");
+    let key_pair = checked_random_snapshot_keypair();
+    try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+    let restored = try_read_snapshot(
+        &state.ivm_execution_budget(),
+        &store_dir,
+        &Kura::blank_kura_for_testing(),
+        &state.lane_manifests.read().clone(),
+        &state.nexus_snapshot(),
+        LiveQueryStore::start_test,
+        BlockCount(state.view().height()),
+        TEST_CHUNK_SIZE,
+        key_pair.public_key(),
+        &state.chain_id,
+        &state.network_id,
+        &crate::state::default_zk_config(),
+        #[cfg(feature = "telemetry")]
+        StateTelemetry::new(<_>::default(), true),
+        &snapshot_read_budget_for_testing(),
+    )
+    .expect("signed restore keeps the protected retirement record");
+    assert_eq!(
+        crate::state::dataspace_retirement::retirements(restored.world.parameters.view().get())
+            .expect("restored record decodes"),
+        Some(record)
+    );
+    assert_eq!(
+        canonical_state_snapshot_bytes_for_tests(&restored),
+        canonical_state_snapshot_bytes_for_tests(&state),
     );
 }

@@ -288,7 +288,7 @@ pub fn npos_post_topology_instructions(
             instructions.push(InstructionBox::from(RegisterPublicLaneValidator {
                 lane_id,
                 validator: validator_id.clone(),
-                peer_id: PeerId::from(validator_id.expect_single_signatory().clone()),
+                peer_id: PeerId::from(key_pair.public_key().clone()),
                 stake_account: validator_id.clone(),
                 initial_stake: min_self_bond.clone(),
                 metadata: Metadata::default(),
@@ -463,10 +463,12 @@ pub fn prepare_state(
             universal_domain,
         ))));
         nexus_genesis.push(InstructionBox::from(Register::account(gas_account)));
+        // Staking and rewards move only the network XOR: global balances at scale nine.
         nexus_genesis.push(InstructionBox::from(Register::asset_definition(
-            AssetDefinition::numeric(
+            AssetDefinition::new(
                 stake_asset.clone(),
                 "Nexus Stake".to_owned(),
+                iroha_primitives::numeric::NumericSpec::fractional(9),
                 iroha_data_model::asset::AssetBalancePolicy::Global,
                 None,
             ),

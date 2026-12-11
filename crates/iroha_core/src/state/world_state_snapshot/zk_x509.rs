@@ -128,7 +128,7 @@ impl State {
         budget: &AllocationBudget,
     ) -> Result<NativeZkX509StateV1, WorldStateSnapshotError> {
         self.with_native_world_state_snapshot_cut_v1(tip, None, budget, |snapshot, world| {
-            if snapshot.schema_hash != Self::native_world_schema_hash_v1()?
+            if snapshot.schema_hash != selection_schema(world.runtime_selection.get())?
                 || crate::sumeragi::lanes::routing::read_routing_root_scope(world)
                     .map_err(WorldStateSnapshotError::RootScopeRead)?
                     != Some(tip.root_scope())
@@ -162,7 +162,12 @@ impl State {
                 height: tip.height(),
                 certified_block_id: tip.id(),
                 root_scope: tip.root_scope(),
-                world_state_root: tip.commitment().execution.world_state_root,
+                world_state_root: tip
+                    .commitment()
+                    .execution
+                    .world_state_root
+                    .as_legacy_hash()
+                    .ok_or("X.509 full snapshot requires the original World root")?,
                 schema_hash: snapshot.schema_hash,
                 ledger_timestamp_ms: tip.block_time_ms(),
             })

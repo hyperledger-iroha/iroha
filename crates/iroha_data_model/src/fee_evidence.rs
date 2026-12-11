@@ -632,6 +632,25 @@ pub struct FeeEvidenceWindowProofV1 {
     /// Every block in ascending order, including the opening balance checkpoint.
     pub blocks: Vec<FeeEvidenceFinalizedBlockV1>,
 }
+/// Authenticate one retained reference report under its provider's bound key
+/// (`specs/account_id_commitment.md` section 6.2).
+///
+/// TODO(account-id cutover): the key is the report's carried `provider_key`,
+/// and a key that does not bind the provider reports "reference provider key
+/// does not match the provider".
+fn verify_reference_observation(
+    observation: &crate::validation_fee_rewards::ValidationFeeReferenceObservation,
+) -> Result<(), String> {
+    let key = observation
+        .observation
+        .provider_key()
+        .map_err(|_| "reference provider has no single signing controller")?;
+    observation
+        .observation
+        .signature
+        .verify(key, &observation.observation.body)
+        .map_err(|e| format!("original reference report signature: {e}"))
+}
 impl FeeEvidenceWindowProofV1 {
     /// Authenticate a complete window against an independently supplied checkpoint.
     /// Trust propagates forward from the pinned opening checkpoint through each
@@ -757,17 +776,7 @@ impl FeeEvidenceWindowProofV1 {
                         return Err("native conversion attempt differs from governed limits".into());
                     }
                     for observation in &attempt.reference_observations {
-                        let key = observation
-                            .observation
-                            .body
-                            .provider_id
-                            .try_signatory()
-                            .ok_or("reference provider has no single signing controller")?;
-                        observation
-                            .observation
-                            .signature
-                            .verify(key, &observation.observation.body)
-                            .map_err(|e| format!("original reference report signature: {e}"))?;
+                        verify_reference_observation(observation)?;
                     }
                     if crate::validation_fee_rewards::reference_minimum(
                         &c.binding,
@@ -1365,6 +1374,50 @@ mod tests {
         };
         r.waived_minor = 71;
         assert!(FeeEvidenceSnapshotV1::from_records(19, &[corrupt]).is_err());
+    }
+    #[test]
+    fn reference_observation_verifies_under_the_bound_provider_key_only() {
+        let keypair =
+            iroha_crypto::KeyPair::from_seed(vec![0x5A; 32], iroha_crypto::Algorithm::Ed25519);
+        let mut observation = crate::oracle::kits::price_xor_usd()
+            .observations
+            .first()
+            .expect("reference kit observation")
+            .clone();
+        observation.body.provider_id = crate::account::AccountId::new(keypair.public_key().clone());
+        observation.signature =
+            iroha_crypto::SignatureOf::new(keypair.private_key(), &observation.body);
+        let mut reference = crate::validation_fee_rewards::ValidationFeeReferenceObservation {
+            observation,
+            admitted_height: 1,
+            admitted_at_ms: 1,
+        };
+        assert_eq!(verify_reference_observation(&reference), Ok(()));
+
+        let other =
+            iroha_crypto::KeyPair::from_seed(vec![0x5B; 32], iroha_crypto::Algorithm::Ed25519);
+        reference.observation.signature =
+            iroha_crypto::SignatureOf::new(other.private_key(), &reference.observation.body);
+        assert!(
+            verify_reference_observation(&reference)
+                .expect_err("another key's signature")
+                .starts_with("original reference report signature: ")
+        );
+
+        reference.observation.body.provider_id = crate::account::AccountId::new_multisig(
+            crate::account::MultisigPolicy::new(
+                1,
+                vec![
+                    crate::account::MultisigMember::new(keypair.public_key().clone(), 1)
+                        .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        assert_eq!(
+            verify_reference_observation(&reference),
+            Err("reference provider has no single signing controller".to_owned())
+        );
     }
     #[test]
     fn native_fee_snapshot_rejects_duplicate_order_and_height_and_binds_empty() {

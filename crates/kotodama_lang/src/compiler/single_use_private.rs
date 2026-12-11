@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 pub(super) fn compile(source: &str, retain_calls: bool) -> CompileOutput {
     crate::session::run_with_compiler_stack(|| {
         let build = || {
-            CompilerSession::new(CompilerOptions::default())
+            CompilerSession::new(CompilerOptions::c10())
                 .build(CompileRequest {
                     source,
                     source_name: Some("single_use_private.ko"),
@@ -252,7 +252,7 @@ fn typed_private_candidates_exclude_attributes_secrets_and_state_or_aggregate_ha
             5 => function.param_types[0].ty = Type::Secret(Box::new(Type::Int)),
             6 => function.param_types[0].is_state = true,
             7 => function.ret_ty = Some(Type::Option(Box::new(Type::Int))),
-            8 => function.param_types[0].ty = Type::Tuple(vec![Type::Int, Type::Int]),
+            8 => function.param_types[0].ty = Type::Tuple(vec![Type::Int, Type::Int].into()),
             9 => {
                 function.param_types[0].ty =
                     Type::StateMap(Box::new(Type::Int), Box::new(Type::Int))

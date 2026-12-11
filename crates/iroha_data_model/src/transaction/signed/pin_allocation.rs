@@ -20,7 +20,7 @@ use super::{
     TransactionDomain, TransactionEntrypoint, TransactionPayload, TransactionSignature,
 };
 use crate::{
-    account::AccountId,
+    account::{AccountId, AuthorityWitness},
     isi::{
         Instruction as _, InstructionBox,
         musubi::{AdvanceMusubiPinOutboxV1, CheckMusubiPinOutboxV1},
@@ -32,6 +32,7 @@ use crate::{
 
 const MAX_FEES: usize = 16;
 const MAX_FRAME: usize = 128 * 1024;
+const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 
 /// Local physical or canonical-resource refusal while copying a closed native pin graph.
 #[derive(Debug, thiserror::Error)]
@@ -57,8 +58,9 @@ use PinTransactionAllocationErrorV1 as Error;
 /// Move-only exact canonical External input and every original nested allocation charge.
 ///
 /// The private constructor copies only the three native pin/outbox instructions, a direct
-/// Ed25519 authority, bounded authority-paid Nexus limits, and an otherwise empty native
-/// envelope. This is allocation custody, never permission, signature validation or finality.
+/// Ed25519 authority with its single-key witness, bounded authority-paid Nexus limits, and an
+/// otherwise empty native envelope. This is allocation custody, never permission, signature
+/// validation or finality.
 pub struct AllocatedPinTransactionV1(RetainedPayload<TransactionEntrypoint>);
 impl fmt::Debug for AllocatedPinTransactionV1 {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -103,6 +105,12 @@ impl AllocatedPinTransactionV1 {
             gas_limit: None,
         });
         let signature = ledger.signature(&signed.signature.0)?;
+        let mut witness_key = ledger.buffer::<u8>(source.witness_key.len())?;
+        witness_key
+            .append(source.witness_key)
+            .expect("exact selected capacity");
+        let authority_witness =
+            AuthorityWitness::single(Algorithm::Ed25519, ledger.take(witness_key));
         let exact = TransactionEntrypoint::External(SignedTransaction {
             signature: TransactionSignature(SignatureOf::from_signature(signature)),
             payload: TransactionPayload {
@@ -117,6 +125,7 @@ impl AllocatedPinTransactionV1 {
                 attachments: None,
             },
             multisig_signatures: None,
+            authority_witness,
             entrypoint_hash: super::EntrypointHashMemo::default(),
         });
         let (charges, complete) = ledger.finish();
@@ -168,6 +177,8 @@ struct Source<'a> {
     signed: &'a SignedTransaction,
     action: Action<'a>,
     fees: &'a AuthorityFeePayment,
+    /// Key bytes of the Ed25519 single-key witness.
+    witness_key: &'a [u8],
 }
 impl<'a> Source<'a> {
     fn new(signed: &'a SignedTransaction) -> Result<Self, Error> {
@@ -183,6 +194,18 @@ impl<'a> Source<'a> {
             return Err(Error::Profile);
         }
         direct_key(&p.authority)?;
+        // Allocation custody, not admission: the witness is copied as carried,
+        // and admission checks its binding.
+        let AuthorityWitness::Single {
+            algorithm: Algorithm::Ed25519,
+            key: witness_key,
+        } = &signed.authority_witness
+        else {
+            return Err(Error::Profile);
+        };
+        if witness_key.len() != ED25519_PUBLIC_KEY_BYTES {
+            return Err(Error::Profile);
+        }
         let FeePaymentIntent::Authority(fees) = &p.fee_payment else {
             return Err(Error::Profile);
         };
@@ -208,6 +231,7 @@ impl<'a> Source<'a> {
             signed,
             action: Action::select(&instructions[0])?,
             fees,
+            witness_key,
         })
     }
     fn demand(&self) -> Result<Demand, Error> {
@@ -223,11 +247,15 @@ impl<'a> Source<'a> {
             d.add(fee.max_amount.admission_clone_layout()?)?;
         }
         d.add(self.signed.signature.0.retained_allocation_layout())?;
+        d.add(Layout::array::<u8>(self.witness_key.len()).map_err(|_| Error::Profile)?)?;
         let ledger = Layout::array::<AllocationCharge>(d.count).map_err(|_| Error::Profile)?;
         d.bytes = d.bytes.checked_add(ledger.size()).ok_or(Error::Profile)?;
         Ok(d)
     }
 }
+/// TODO(account-id cutover): an ID owns no key allocation; the profile check
+/// becomes `single_key_algorithm() == Ok(Ed25519)` and an account charges
+/// nothing beyond its fixed size.
 fn direct_key(account: &AccountId) -> Result<&iroha_crypto::PublicKey, Error> {
     let key = account.try_signatory().ok_or(Error::Profile)?;
     if key.try_algorithm().map_err(|_| Error::Profile)? != Algorithm::Ed25519 {

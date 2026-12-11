@@ -12,7 +12,9 @@
 //!
 //! Each field is borrowed and streamed directly into the hasher. Canonical framing uses a
 //! count/checksum pass followed by a checked write pass, without retaining the complete archive,
-//! a public projection or an archive-sized encoded buffer. Serializer scratch is not claimed to be zero:
+//! a public projection or an archive-sized encoded buffer. Outside a codec meter each field's
+//! frame is instead encoded once into one reused buffer bounded by the largest field, and
+//! written whole; the bytes are the same. Serializer scratch is not claimed to be zero:
 //! account controllers use count-first canonical field/sequence writers, hashes and asset IDs
 //! write fixed bytes, and `Quantity` serialization clones its bounded numeric mantissa and emits
 //! bounded two's-complement scratch. None of these operations inspect or clone private paths.
@@ -106,36 +108,75 @@ fn write_public_transcript_entries<'a>(
     writer: &mut dyn Write,
 ) -> io::Result<(u64, u64)> {
     writer.write_all(PUBLIC_TRANSCRIPT_SEAL_DOMAIN)?;
-    write_canonical_field(writer, &add_count(0, entries.len())?)?;
+    let mut fields = FieldFrames::new(writer);
+    fields.write(&add_count(0, entries.len())?)?;
     let mut transcript_count = 0;
     let mut delta_count = 0;
     for (key, bundle) in entries {
-        write_canonical_field(writer, key)?;
+        fields.write(key)?;
         let bundle_count = add_count(0, bundle.len())?;
         transcript_count = add_count(transcript_count, bundle.len())?;
-        write_canonical_field(writer, &bundle_count)?;
+        fields.write(&bundle_count)?;
         for transcript in bundle {
-            write_canonical_field(writer, &transcript.batch_hash)?;
-            write_canonical_field(writer, &transcript.authority_digest)?;
-            write_canonical_field(writer, &transcript.poseidon_preimage_digest)?;
+            fields.write(&transcript.batch_hash)?;
+            fields.write(&transcript.authority_digest)?;
+            fields.write(&transcript.poseidon_preimage_digest)?;
             let deltas = add_count(0, transcript.deltas.len())?;
             delta_count = add_count(delta_count, transcript.deltas.len())?;
-            write_canonical_field(writer, &deltas)?;
+            fields.write(&deltas)?;
             for delta in &transcript.deltas {
-                write_canonical_field(writer, &delta.from_account)?;
-                write_canonical_field(writer, &delta.to_account)?;
-                write_canonical_field(writer, &delta.asset_definition)?;
-                write_canonical_field(writer, &delta.amount)?;
-                write_canonical_field(writer, &delta.from_balance_before)?;
-                write_canonical_field(writer, &delta.from_balance_after)?;
-                write_canonical_field(writer, &delta.to_balance_before)?;
-                write_canonical_field(writer, &delta.to_balance_after)?;
+                fields.write(&delta.from_account)?;
+                fields.write(&delta.to_account)?;
+                fields.write(&delta.asset_definition)?;
+                fields.write(&delta.amount)?;
+                fields.write(&delta.from_balance_before)?;
+                fields.write(&delta.from_balance_after)?;
+                fields.write(&delta.to_balance_before)?;
+                fields.write(&delta.to_balance_after)?;
             }
         }
     }
-    write_canonical_field(writer, &transcript_count)?;
-    write_canonical_field(writer, &delta_count)?;
+    fields.write(&transcript_count)?;
+    fields.write(&delta_count)?;
     Ok((transcript_count, delta_count))
+}
+
+/// The seal's field writer and the one frame buffer its fields reuse.
+///
+/// Without a codec meter (decode limits or bounded encode work) a field's canonical frame is
+/// encoded in one buffered pass and written whole. Those are the bytes the two-pass stream
+/// emits for a serializer that writes the same bytes on every pass, as every public field of
+/// a transcript does. A metered caller, and a field whose buffered encoding is refused, takes
+/// the stream itself, so the original error and its order are unchanged.
+struct FieldFrames<'writer> {
+    writer: &'writer mut dyn Write,
+    frame: Vec<u8>,
+    buffered: bool,
+}
+
+impl<'writer> FieldFrames<'writer> {
+    fn new(writer: &'writer mut dyn Write) -> Self {
+        Self {
+            writer,
+            frame: Vec::new(),
+            buffered: !norito::core::decode_limits_active()
+                && !norito::core::encode_work_accounting_active(),
+        }
+    }
+
+    fn write<T: NoritoSerialize>(&mut self, value: &T) -> io::Result<()> {
+        if self.buffered {
+            let encoded = {
+                let _canonical =
+                    norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+                norito::core::to_bytes_in(value, &mut self.frame)
+            };
+            if encoded.is_ok() {
+                return self.writer.write_all(&self.frame);
+            }
+        }
+        write_canonical_field(self.writer, value)
+    }
 }
 
 /// Preserve count overflow as a fallible producer error before publishing a seal.

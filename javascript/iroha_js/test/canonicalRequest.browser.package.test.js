@@ -175,7 +175,7 @@ test("packed canonical-request subpath executes securely and has strict DOM type
       verifyEd25519(
         message,
         Buffer.from(headers["X-Iroha-Signature"], "base64"),
-        publicKeyFromPrivate(privateKey),
+        publicKeyFromPrivate(privateKey, { algorithm: "ed25519" }),
       ),
       true,
       "packed browser Ed25519 signature must verify over the exact canonical message",

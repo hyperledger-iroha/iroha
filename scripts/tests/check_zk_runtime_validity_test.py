@@ -200,7 +200,7 @@ def test_the_pipeline_limits_are_recorded_as_committed(tree_scan) -> None:
 
 def test_an_open_f4_entry_without_a_reason_fails(tree_scan) -> None:
     def strip(census):
-        entry(census, "cfg.nexus.bounds").pop("open_reason")
+        entry(census, "cfg.nexus.policy").pop("open_reason")
     assert_fails(tree_scan, edited(strip), "states why it is not changed now")
 
 
@@ -247,16 +247,40 @@ def test_a_new_catalog_field_in_the_resource_contract_fails(tree_scan) -> None:
 
 def test_feature_classification_is_complete_and_counted(tree_scan) -> None:
     def drop(census):
-        census["features"]["iroha_core"].pop("zk-stark")
-    assert_fails(tree_scan, edited(drop), "feature iroha_core/zk-stark: not classified")
+        census["features"]["iroha_core"].pop("zk-preverify")
+    assert_fails(tree_scan, edited(drop), "feature iroha_core/zk-preverify: not classified")
 
     def bump(census):
-        census["features"]["iroha_core"]["zk-stark"]["cfg_sites"] += 1
-    assert_fails(tree_scan, edited(bump), "conditional-compilation site(s)")
+        census["features"]["iroha_core"]["zk-preverify"]["cfg_sites"] += 1
+    assert any(
+        problem.startswith("feature iroha_core/zk-preverify: ")
+        and "conditional-compilation site(s)" in problem
+        for problem in problems(tree_scan, edited(bump))
+    )
 
     def invent(census):
-        census["features"]["iroha_core"]["zk-invented"] = {"class": "validity_gate", "entry": "feature.zk_stark", "cfg_sites": 0}
-    assert_fails(tree_scan, edited(invent), "classified but neither declared nor used")
+        census["features"]["iroha_core"]["zk-invented"] = {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 0}
+    assert_fails(tree_scan, edited(invent), "feature iroha_core/zk-invented: classified but neither declared nor used")
+
+    # A retired feature cannot stay classified: native STARK/FRI verification
+    # is compiled into every build, so no manifest declares `zk-stark`,
+    # `proofs-stark` or `proofs-full` and no production source names them.
+    declared = tree_scan.crate_features()
+    for crate in ("iroha_core", "iroha_core_zk", "iroha_core_privacy", "iroha_torii", "irohad"):
+        for retired in ("zk-stark", "proofs-stark", "proofs-full"):
+            assert retired not in declared[crate], (crate, retired)
+            assert not any(
+                feature == retired for (_path, feature) in tree_scan.feature_rows
+            ), retired
+
+            def keep(census, crate=crate, retired=retired):
+                census["features"][crate][retired] = {
+                    "class": "validity_gate", "entry": "feature.zk_stark", "cfg_sites": 0,
+                }
+            assert_fails(
+                tree_scan, edited(keep),
+                f"feature {crate}/{retired}: classified but neither declared nor used",
+            )
 
 
 def test_the_detector_table_cannot_be_narrowed_in_the_census(tree_scan) -> None:
@@ -300,7 +324,7 @@ def test_scan_finds_each_kind_of_gate_in_production_code(tmp_path: Path) -> None
             let from_env = std::env::var("IROHA_ZK_OVERRIDE").is_ok();
             let build = option_env!("IROHA_GIT_COMMIT_HASH");
             let started = std::time::Instant::now();
-            #[cfg(feature = "zk-stark")]
+            #[cfg(feature = "zk-preverify")]
             let stark = cfg.stark.enabled;
             let ready = privacy_readiness_certificate(chain);
             let active = PrivacyLifecycle::Active == privacy_protocol_activation(chain);
@@ -325,7 +349,7 @@ def test_scan_finds_each_kind_of_gate_in_production_code(tmp_path: Path) -> None
     assert found[(path, "chain_condition", "production")] == 1
     assert found[(path, "time_budget", "timeout")] == 1
     assert found[(path, "unavailable", "unavailable")] == 1
-    assert Scan(tmp_path).feature_rows[(path, "zk-stark")] == 1
+    assert Scan(tmp_path).feature_rows[(path, "zk-preverify")] == 1
 
 
 def test_scan_tracks_pipa_r_switches_and_family_identifiers(tmp_path: Path) -> None:
@@ -1216,28 +1240,61 @@ def test_unavailable_family_filter_keeps_actual_identifier_membership(tmp_path: 
     names = Counter(name for name in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", code)
                     if CHECKER["FAMILY_PATH"].search(name)
                     and tree_scan.token_of(detector, name) == "unavailable")
-    assert names == {"anonymous_ballot_unavailable": 5, "AnonymousBallotUnavailable": 5}
-    assert tree_scan.rows[(outer, "unavailable", "unavailable")] == sum(names.values())
+    # The implemented ballot entrypoint left the real tx.rs no family identifier, so the
+    # file has no row although it still transports the generic crypto refusal.
+    assert names == {}
+    assert (outer, "unavailable", "unavailable") not in tree_scan.rows
+    assert re.search(r"\bCryptoImplementationUnavailable\b", code)
 
 
-def test_anonymous_adapter_remains_unsupported_and_mixed_service_row_is_explicit() -> None:
-    """An honest execution deferral does not implement authenticated ballot execution."""
+def test_anonymous_entrypoint_is_implemented_and_its_unavailable_boundary_stays_removed(tree_scan) -> None:
+    """Executing the entrypoint removes the refusal; it does not qualify the ballot."""
     ballot = entry(CENSUS, "voting.anonymous_entrypoint_unavailable")
-    assert (ballot["status"], ballot["owner"]) == ("unsupported", "P.8")
-    tx = (ROOT / ballot["path"]).read_text()
-    assert ("pub(crate) fn anonymous_ballot_unavailable() -> ExecutionDeferred {\n"
-            "    ivm::error::ExecutionDeferral::VerifierInitializationUnavailable.into()\n}") in tx
-    assert ("TransactionEntrypoint::AnonymousBallot(_) => {\n"
-            "            Err(AcceptTransactionFail::AnonymousBallotUnavailable)") in tx
-    assert "two AnonymousBallotUnavailable identifiers" in ballot["note"]
-    assert "two bootle_lantern_issuance_unavailable_response_v1 service helpers" in ballot["note"]
-    mixed = ["crates/iroha_torii/src/lib.rs", "unavailable", "unavailable", 4]
-    assert mixed in ballot["sites"]
-    assert mixed not in entry(CENSUS, "torii.unavailable")["sites"]
-    code, strings = CHECKER["mask_rust"]((ROOT / mixed[0]).read_text())
+    assert (ballot["status"], ballot["owner"]) == ("done", "P.8")
+    assert not ballot.get("sites")
+    removed = {(item["path"], item["contains"]) for item in ballot["removed"]}
+    assert {("crates/iroha_core/src/tx.rs", "anonymous_ballot_unavailable"),
+            ("crates/iroha_core/src/tx.rs", "AnonymousBallotUnavailable"),
+            ("crates/iroha_torii/src/lib.rs", "AnonymousBallotUnavailable")} <= removed
+    for path, needle in removed:
+        assert needle not in (ROOT / path).read_text(), (path, needle)
+    assert ballot["symbol"] in (ROOT / ballot["path"]).read_text()
+    for test in ballot["tests"]:
+        assert f"fn {test['name']}(" in (ROOT / test["path"]).read_text(), test
+    # Mutation: the removed variant back in tx.rs is reported, whatever else the entry says.
+    census = copy.deepcopy(CENSUS)
+    entry(census, ballot["id"])["removed"].append(
+        {"path": "crates/iroha_core/src/tx.rs", "contains": "AcceptTransactionFail"})
+    assert_fails(tree_scan, census, "removed construct 'AcceptTransactionFail' is back")
+    # A verdict on the block comes from committed State and the carried bytes; every other
+    # refusal is this node's own inability to decide and defers.
+    core = (ROOT / ballot["path"]).read_text()
+    assert ("    pub(crate) const fn is_local(&self) -> bool {\n"
+            "        !matches!(self, Self::BlockInvalid(_))\n") in core
+    assert ("    pub(crate) const fn is_local(&self) -> bool {\n"
+            "        matches!(self, Self::Unavailable(_))\n") in core
+    local = entry(CENSUS, "voting.anonymous_ballot_local_refusal")
+    assert (local["status"], local["owner"]) == ("local_resource", "P.8")
+    assert {tuple(site[:3]) for site in local["sites"]} == {
+        (ballot["path"], "unavailable", "unavailable"),
+        ("crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unavailable"),
+    }
+    queue = entry(CENSUS, "voting.anonymous_ballot_queue_admission")
+    assert (queue["status"], queue["owner"]) == ("not_a_gate", None)
+    assert {tuple(site[:3]) for site in queue["sites"]} == {
+        (queue["path"], "time_budget", "deadline"),
+        (queue["path"], "unavailable", "unsupported"),
+    }
+    # The Torii row is the two Bootle-Lantern service helpers alone again.
+    service = ["crates/iroha_torii/src/lib.rs", "unavailable", "unavailable", 2]
+    assert service in entry(CENSUS, "torii.unavailable")["sites"]
+    code, strings = CHECKER["mask_rust"]((ROOT / service[0]).read_text())
     code, _, _ = CHECKER["blank_test_items"](code, strings)
-    assert len(re.findall(r"\bAnonymousBallotUnavailable\b", code)) == 2
+    assert not re.findall(r"\bAnonymousBallotUnavailable\b", code)
     assert len(re.findall(r"\bbootle_lantern_issuance_unavailable_response_v1\b", code)) == 2
+    # Execution is not production qualification: that gate stays open with its owner.
+    gate = entry(CENSUS, "voting.anonymous_ballot_qualification")
+    assert (gate["status"], gate["owner"]) == ("open", "P.8")
 
 
 def test_canonical_ballot_decode_refusal_is_distinct_from_missing_execution() -> None:
@@ -1246,7 +1303,10 @@ def test_canonical_ballot_decode_refusal_is_distinct_from_missing_execution() ->
     assert (decoding["status"], decoding["owner"]) == ("local_resource", "P.8")
     assert {tuple(site) for site in decoding["sites"]} == {
         (f"crates/iroha_data_model/src/governance/anonymous_ballot/{name}.rs",
-         "unavailable", "unavailable", 2) for name in ("ballot", "context", "framing")
+         "unavailable", "unavailable", count)
+        for name, count in (
+            ("ballot", 2), ("context", 4), ("framing", 3), ("governance_certificate/checked", 3),
+        )
     }
     source = (ROOT / decoding["path"]).read_text()
     assert "norito::decode_canonical_for_admission(bytes, limits).map_err(|error|" in source
@@ -1254,7 +1314,7 @@ def test_canonical_ballot_decode_refusal_is_distinct_from_missing_execution() ->
             "            Ok(refusal) => AnonymousBallotCodecErrorV1::DecodeUnavailable(refusal),\n"
             "            Err(error) => AnonymousBallotCodecErrorV1::codec(error.error()),") in source
     assert "return Err(AnonymousBallotCodecErrorV1::TooLarge {" in source
-    assert entry(CENSUS, "voting.anonymous_entrypoint_unavailable")["status"] == "unsupported"
+    assert entry(CENSUS, "voting.anonymous_ballot_local_refusal")["status"] == "local_resource"
 
 
 def test_missing_crypto_implementation_remains_open_compiled_family_work() -> None:
@@ -1273,14 +1333,19 @@ def test_missing_crypto_implementation_remains_open_compiled_family_work() -> No
     privacy = entry(CENSUS, "privacy.unavailable")
     assert privacy["status"] == "unsupported"
     assert "UnsupportedOperation" in privacy["note"]
-    assert "TransactionSignatureError::UnsupportedImplementation" in privacy["note"]
-    assert ["crates/iroha_core/src/smartcontracts/isi/privacy.rs",
-            "unavailable", "unsupported", 2] in privacy["sites"]
-    for path in ("privacy.rs", "sccp/recipients.rs"):
-        source = (ROOT / "crates/iroha_core/src/smartcontracts/isi" / path).read_text()
-        assert "UnsupportedImplementation(original)" in source
-        assert "ExecutionAttemptError::Deferred(" in source
-        assert "CryptoImplementationUnavailable(original)" in source
+    pgc_path = "crates/iroha_core/src/smartcontracts/isi/privacy.rs"
+    assert [pgc_path, "unavailable", "unsupported", 1] in privacy["sites"]
+    assert all(site[0] != pgc_path for site in crypto["sites"])
+    pgc = (ROOT / pgc_path).read_text()
+    assert "let Some(deferral) = crate::tx::signature_deferral(signature)" in pgc
+    assert "attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(deferral.into()))" in pgc
+    tx = (ROOT / "crates/iroha_core/src/tx.rs").read_text()
+    assert ("TransactionSignatureError::UnsupportedImplementation(original) => {\n"
+            "            Some(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(*original))") in tx
+    sccp = (ROOT / "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs").read_text()
+    assert "AccountAddressError::UnsupportedImplementation(original)" in sccp
+    assert "ExecutionAttemptError::Deferred(" in sccp
+    assert "CryptoImplementationUnavailable(original)" in sccp
 
 
 def test_crypto_policy_migration_does_not_close_qualification_or_retain_old_catalog() -> None:
@@ -1318,3 +1383,82 @@ def test_crypto_policy_migration_does_not_close_qualification_or_retain_old_cata
             "                    return Err(crate::Error::HandshakeCryptoMismatch);") in peer
     assert any(test["name"] == "sm_syscalls_ignore_local_crypto_preferences"
                for test in local["tests"])
+
+
+def test_native_lifecycle_evidence_does_not_hide_deployment_bootstrap_authority() -> None:
+    """Proofs of committed selection and a compiled deployment waiver have separate owners."""
+    evidence = entry(CENSUS, "runtime.lifecycle_selection_evidence")
+    assert (evidence["status"], evidence["owner"]) == ("not_a_gate", None)
+    assert {site[0] for site in evidence["sites"]} == {
+        "crates/iroha_core/src/query/native_receipts.rs",
+        "crates/iroha_core/src/query/native_receipts/lifecycle.rs",
+        "crates/iroha_core/src/runtime/lifecycle_preflight.rs",
+        "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs",
+        "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_upgrade.rs",
+        "crates/iroha_data_model/src/sumeragi_finality/lifecycle_runtime.rs",
+    }
+    bootstrap = entry(CENSUS, "privacy.taira_bootstrap_authority")
+    assert (bootstrap["status"], bootstrap["owner"]) == ("open", "F.4")
+    assert bootstrap["sites"] == [[
+        "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "activation", "activation", 1,
+    ]]
+    source = (ROOT / bootstrap["path"]).read_text()
+    assert ("if !crate::runtime::taira_activation::certified_pool_bootstrap(\n"
+            "            state_transaction,\n"
+            "            &self.bootstrap,\n"
+            "        ) {\n"
+            "            ensure_privacy_governance(authority, state_transaction)?;") in source
+    boundary = (ROOT / "crates/iroha_core/src/runtime/taira_activation.rs").read_text()
+    assert "plan.authorization_digest != AUTHORIZATION_DIGEST" in boundary
+    assert "chain_id.to_string() == TAIRA_CHAIN && network.as_bytes() == &TAIRA_NETWORK" in boundary
+    assert "selection == plan.change_set.successor" in boundary
+
+
+def test_bootstrap_authority_cannot_be_closed_or_lose_its_source_anchor(tree_scan) -> None:
+    """Recounting a named activation site does not qualify its authorization exception."""
+    done = edited(lambda census: entry(census, "privacy.taira_bootstrap_authority").update(
+        status="done"))
+    assert_fails(tree_scan, done,
+                 "entry privacy.taira_bootstrap_authority: a done entry names a test or a removed construct")
+    stale = edited(lambda census: entry(census, "privacy.taira_bootstrap_authority")["anchors"][0].update(
+        contains="plan.authorization_digest != RETIRED_AUTHORIZATION_DIGEST"))
+    assert_fails(tree_scan, stale, "RETIRED_AUTHORIZATION_DIGEST")
+
+
+def test_parliament_purpose_validation_keeps_production_qualification_open() -> None:
+    """Track release qualification, scoped bootstrap authority and the selected result owner."""
+    purpose_path = "crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs"
+    admission_path = "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs"
+    enactment_path = "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs"
+    gate = entry(CENSUS, "voting.anonymous_ballot_qualification")
+    assert (gate["status"], gate["owner"]) == ("open", "P.8")
+    assert [purpose_path, "qualification", "qualification", 21] in gate["sites"]
+    unavailable = entry(CENSUS, "voting.anonymous_ballot_purpose_unavailable")
+    assert (unavailable["kind"], unavailable["status"], unavailable["owner"]) == (
+        "activation_lifecycle", "open", "P.8",
+    )
+    assert [purpose_path, "unavailable", "unavailable", 2] in unavailable["sites"]
+    lifecycle = entry(CENSUS, "voting.anonymous_ballot_lifecycle_policy")
+    assert lifecycle["status"] == "not_a_gate"
+    for path in (purpose_path, admission_path, enactment_path):
+        assert [path, "chain_condition", "production", 1] in lifecycle["sites"]
+    assert [purpose_path, "unavailable", "unsupported", 2] in lifecycle["sites"]
+    purpose = (ROOT / purpose_path).read_text()
+    assert ("pub const fn is_production(&self) -> bool {\n"
+            "        matches!(self, Self::Qualified(_) | Self::NetworkBootstrap(_))") in purpose
+    assert "self.require_production_with(PARLIAMENT_BALLOT_QUALIFICATION_V1)" in purpose
+    assert "Self::Qualified(digest) if qualification == Some(*digest) => Ok(())" in purpose
+    assert "Self::NetworkBootstrap(bootstrap) if bootstrap.is_recognized() => Ok(())" in purpose
+    assert "(Self::NetworkBootstrap(_), ProposalKind::RuntimeUpgrade(_))" in purpose
+    assert "Err(ParliamentBallotPurposeErrorV1::RuntimeUpgradeOnly)" in purpose
+    assert "_ => Err(ParliamentBallotPurposeErrorV1::Unavailable)" in purpose
+    admission = " ".join((ROOT / admission_path).read_text().split())
+    assert ("if purpose.is_production() { "
+            "crate::runtime::catalog::parliament_runtime_enactment::require_production_support( "
+            "state.world.runtime_selection.get(),") in admission
+    enactment = (ROOT / enactment_path).read_text()
+    assert "attempt.purpose().is_production() && !attempt.is_terminal()" in enactment
+    assert "if pending { require_production_support(selection)?;" in " ".join(enactment.split())
+    core = (ROOT / "crates/iroha_core/src/governance/parliament_anonymous.rs").read_text()
+    assert "GovernanceAttemptStatusV1::Certified => !self.purpose.is_production()" in core
+    assert "certificate.require_production()?;" in core

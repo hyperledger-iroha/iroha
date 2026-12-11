@@ -419,6 +419,110 @@ partition. Whitespace, case variants, leading zeroes, aliases, and unknown JSON
 fields fail before proving. Authenticated inspection returns
 `public_balance_scope` in that same canonical spelling.
 
+### Ironwood merchant actions
+
+Ironwood is a separate selected profile; the Exact12/Generic11 inventories and
+existing Orchard APIs retain their original identities. Both payer and merchant
+must use this worker build and independently bind the selected Ironwood profile.
+`derive_ironwood_address(owner_only_key_path)` exports an `IronwoodRecipientV1`
+(address and compiled profile digest). The merchant spending key stays in a native
+32-byte owner-only file; share only the exported recipient with the payer.
+
+`ironwood_deposit_public_action_v1(...)` creates an explicit recipient output and
+sets `public_debit_decimal` to exactly the payment amount. Its required
+`expected_profile_digest` comes from the payer's independently selected profile;
+a different digest in the merchant export refuses before import. Use protocol
+`ironwood-halo2-actions-v1`, schema `ironwood_note_action_v1`, and the existing
+`import_ironwood_deposit_seed(payer_seed_bytearray, binding, canonical_public_action,
+ttl_millis=..., chain_discriminant=selected_prefix)`
+then execute public-intent flow with `orchard_contract_calls.before` and `.after`
+for the ordered registry calls. The owner bundle's witness is
+`{"changes":[],"spends":[]}` for a public-funded deposit. Preparation randomizes
+V3 actions, binds the complete ordered batch, then authorizes once.
+The seed passes over the authenticated private stdin pipe without a durable plaintext
+file. The caller must erase its `bytearray` in `finally`; the transport frame and
+Rust receive/witness buffers are erased on every exit. Command 14 remains the
+owner-file import for callers who already own an appropriate credential file.
+The explicit address prefix is required and retained for this lease; using the
+worker default (753) would reject a payer selected under prefix 369. Advanced
+native bundles may provide V3 spends and separately derived payer change. The
+public action's `changes` array must approve each change's `recipient_hex`,
+`value_decimal`, and `memo_hex`; native witness derivation must match all three.
+Their net public debit must still equal the independently approved public value.
+The zero-spend helper sets public `changes` to empty; the caller supplies the empty
+witness shown above through native command 15; Python supplies no generic witness encoding. The owner supplies change amounts explicitly; this API does
+not perform coin selection.
+
+The signed result exposes `ironwood_direct_instruction_index` and
+`ironwood_output_action_indices`. The latter maps requested outputs to randomized
+bundle action indices in order: public payment outputs, then approved change
+outputs, excluding dummy outputs. For the single-output deposit helper, element
+zero is the merchant's action index. These values accompany the signed transaction
+hash when constructing the merchant's expected receipt; the merchant still verifies
+the committed proof independently. Old signed-result tag3 is unchanged; Ironwood
+uses appended tag7 to carry this mapping.
+
+`export_ironwood_viewing_key(spending_path, new_viewing_path, internal_scope=False)`
+creates a native owner-only incoming-viewing credential without returning its bytes
+to Python. Creation is exclusive: an existing path is never overwritten. Transfer
+this restricted credential through owner-controlled custody to a merchant verifier,
+which calls `scan_ironwood_receipts_with_viewing_key(viewing_path, canonical_request)`
+without possessing a spending key. The credential's scope must match `internal_scope`
+in the request. It can detect incoming notes but cannot authorize spending or derive
+spentness. The old spending-key scan remains available. IPC commands12/13 are
+appended; existing commands1–11 keep their encodings. Encoded key custody buffers are
+zeroized and borrowed by the scanner. Upstream Orchard parsed viewing-key and
+cryptographic temporaries lack a safe `Zeroize` API; this does not promise erasure of
+every compiler/library temporary.
+
+Fetch public `GET /v1/bridge/finality/{height}` or
+`GET /v1/bridge/finality/interval/{from}/{to}` **anonymously**, with
+`Accept: application/x-norito`. Use broad bounded height ranges rather than only the
+paying block. Signed Ironwood discovery aliases were removed: these same frames
+were public, and signing linked a merchant account to its scan heights.
+The single-height response is one canonical `SumeragiFinalityProof` frame: hex-encode
+its bytes directly into `proofs_hex`, in consecutive order beginning at the checkpoint
+height. This avoids splitting the interval's canonical `Vec<SumeragiFinalityProof>`
+frame in Python. Intervals contain at most 64 heights; the scanner's complete page
+must fit its 16 MiB proof bound and IPC frame bound. These endpoints return complete
+blocks, never notes filtered by a caller's recipient or key.
+
+Both receipt-scan modes authenticate the
+complete finality page before reading successful original direct submissions in
+signed Instructions/Batch transactions. It does not discover notes from indirect
+contract, trigger or nested-proposal execution. The merchant
+must independently select and persist the initial trusted checkpoint and the
+network, chain, profile, asset and pool pins. These authority inputs must never be
+supplied by the payer or accepted from the same untrusted server providing the
+proof frames. Expected recipient, amount and memo come from the merchant's own
+invoice. Finality verification authenticates progress from that owner-selected
+checkpoint; it cannot establish the trustworthiness of a caller-supplied checkpoint.
+Its closed canonical JSON request contains `network_id_hex`, `chain_id`, `checkpoint_hex`,
+`proofs_hex` (canonical Norito proof frames), `asset_definition_id`, `pool_id_hex`,
+`compiled_profile_digest_hex`, `internal_scope`, and `expected_receipt`. The latter
+is null for discovery, or an exact object with `transaction_hash_hex` (entrypoint
+hash), `direct_instruction_index`, `action_index`, `recipient_hex`,
+`amount_decimal`, and `memo_hex` (512 bytes). A receipt requires decryption and
+recomputed commitment equality at that exact original action in a successfully
+executed transaction. Rejected transactions never produce receipts. The result
+contains canonical JSON receipts plus the authenticated successor checkpoint.
+The first proof reauthenticates the supplied checkpoint and is excluded from scanning;
+only its strict extension produces receipts. To verify a note in that boundary block,
+start from an independently trusted earlier checkpoint.
+
+Every receipt exposes `receipt_identity` with `transaction_hash_hex` and `action_index`.
+Adjacent pages do not repeat their shared boundary; replaying an earlier page returns
+stable identities. Before crediting an invoice, the caller must atomically persist
+that identity with the credit and checkpoint in its independently pinned network,
+chain, pool and profile namespace, and refuse an already consumed identity. This
+stateless worker does not maintain a consumed-receipt database. Use a unique memo for
+each invoice, check all 512 memo bytes, and bind one receipt identity to at most one
+invoice. Discovery with `expected_receipt: null` alone is not payment acceptance.
+Persist the returned checkpoint only after requested receipt checks and durable
+application bookkeeping succeed. Note openings, spending keys and authentication
+paths never cross the Python boundary. Automatic note/witness storage is separate
+from this authenticated page API.
+
 ### Exact12 typed fixture bundles
 
 `PrivacyExact12FixtureCodecV1` is the native-independent strict codec for
@@ -1049,15 +1153,15 @@ if status_snapshot.status.lane_governance_sealed_total:
 params = client.get_sumeragi_params_typed()
 print(params.block_cadence_ms, params.max_clock_drift_ms, params.chain_height)
 
-# Manage triggers
-trigger_payload = {
-    "id": "notify-admins",
-    "action": {"Mint": {"asset_id": "<base58-asset-definition-id>#<i105-account-id>", "value": 1}},
-    "authority": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
-    "filter": {"ByTime": {"schedule_ms": 60_000}},
-}
-client.register_trigger(trigger_payload)
-client.delete_trigger("notify-admins")
+# Read the trigger completion history (operator route), newest first. The
+# route is a history collection: `filter`, `select`, `limit` and `cursor`, with
+# `trigger_id`, `outcome`, `from_height` and `to_height` as filter shorthands.
+page = client.list_trigger_completions(trigger_id="notify-admins", outcome="Failure", limit=50)
+for completion in page:
+    print(completion.block_height, completion.step_index, completion.message)
+# Follow every `next_cursor`; a page may be short or empty and still continue.
+for completion in client.iter_trigger_completions(filter=F.block_height >= 1_200):
+    print(completion.trigger_id, completion.outcome)
 
 # Submit authenticated SoraFS PoR lifecycle evidence. Challenge issuance is
 # owned by the coordinator scheduler; the client exposes no manual ingress.
@@ -1765,7 +1869,7 @@ python -m iroha_python.examples.connect_flow \
   --base-url http://127.0.0.1:8080 \
   --network-id '<exact-checksummed-network-id>' \
   --sid '<derived-base64url-sid>' \
-  --app-public-key '<32-byte-x25519-public-key-hex>' \
+  --app-public-key '<1184-byte-ml-kem-768-encapsulation-key-hex>' \
   --nonce '<16-byte-nonce-hex>' \
   --app-name "Demo App" \
   --app-url https://demo.example \
@@ -1877,7 +1981,8 @@ ciphertext_frame = ConnectFrame(
 from iroha_python import (
     generate_connect_keypair,
     connect_public_key_from_private,
-    derive_connect_direction_keys,
+    encapsulate_connect_keys,
+    decapsulate_connect_keys,
     build_connect_approve_preimage,
     ConnectPermissions,
     ConnectSignInProof,
@@ -1886,19 +1991,18 @@ from iroha_python import (
 pair = generate_connect_keypair()
 assert connect_public_key_from_private(pair.private_key) == pair.public_key
 
-app_key, wallet_key = derive_connect_direction_keys(
-    local_private_key=b"\x11" * 32,
-    peer_public_key=b"\x22" * 32,
-    sid=b"\x33" * 32,
+wallet_ct, app_key, wallet_key = encapsulate_connect_keys(
+    preview.app_key_pair.public_key, preview.sid_bytes
 )
-assert len(app_key) == len(wallet_key) == 32
+# On the app, verify the wallet approval before using its ciphertext.
+assert decapsulate_connect_keys(preview.app_key_pair.private_key, wallet_ct, preview.sid_bytes) == (app_key, wallet_key)
 
 preimage = build_connect_approve_preimage(
     network_id=preview.network_id,
     sid=preview.sid_bytes,
     app_public_key=preview.app_key_pair.public_key,
     nonce=preview.nonce,
-    wallet_public_key=b"\xCC" * 32,
+    wallet_ciphertext=wallet_ct,
     account_id="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
     permissions=ConnectPermissions(methods=["SIGN_REQUEST_TX"], events=[]),
     proof=ConnectSignInProof(
@@ -1956,7 +2060,7 @@ assert isinstance(restored, ConnectEnvelope)
 assert restored.payload.payload == b"hash"
 ```
 
-For repeated messaging, use `ConnectSessionKeys.derive(...)` and `ConnectSession` to manage per-direction keys, sequence counters, and anti-replay checks while calling the sealing helpers. `ConnectSession.snapshot_state()` returns a `ConnectSessionState` snapshot (including the monotonic counters and last-seen values) that can be serialised via `to_dict()` and restored with `ConnectSession.from_state(...)`. Persist the snapshot after every successful decrypt so wallets can resume after crashes without reusing sequence numbers, satisfying the PY6-P1 anti-replay requirement.
+For repeated messaging, use `ConnectSessionKeys.decapsulate(...)` and `ConnectSession` to manage per-direction keys, sequence counters, and anti-replay checks while calling the sealing helpers. `ConnectSession.snapshot_state()` returns a `ConnectSessionState` snapshot (including the monotonic counters and last-seen values) that can be serialised via `to_dict()` and restored with `ConnectSession.from_state(...)`. Persist the snapshot after every successful decrypt so wallets can resume after crashes without reusing sequence numbers, satisfying the PY6-P1 anti-replay requirement.
 
 Use `ToriiClient.get_pipeline_recovery_typed` to inspect pipeline recovery
 sidecars with structured DAG and transaction summaries before streaming
@@ -2105,7 +2209,9 @@ attestation = client.attest_runtime_upgrade_typed(snapshot.items[0].id_hex)
 ```
 
 Both proposal drafts return the `ProposeRuntimeUpgradeProposal` instruction for
-local signing and submission. There is no activation call: at the start of its
+local signing and submission; a proposal with endorsements returns the release
+addition's `ProposeEndorsedRuntimeUpgradeProposal` instead, which a root executes
+once a change set activates it. There is no activation call: at the start of its
 effective height a scheduled change set activates when every committee member
 has attested support for it, its frozen notice has elapsed and it still applies
 to the committed selection; otherwise it lapses. The node, not its operator,
@@ -2374,18 +2480,24 @@ envelope, status = client.build_and_submit_transaction(
 )
 assert status["status"]["kind"] == "Applied"  # rejection or expiry raises
 
-# 3) Inspect the registered trigger via REST.
-details = client.get_trigger(trigger_id)
-print(details["status"])
+# 3) Read the trigger's committed completions, newest first. Operator route:
+#    `operator_client` is a ToriiClient built with the node operator's
+#    `operator_signing_context` (see "Runtime upgrades and ABI helpers").
+for completion in operator_client.iter_trigger_completions(trigger_id=trigger_id):
+    print(completion.block_height, completion.outcome, completion.message)
 
 # 4) Watch pipeline outcomes with the event-stream filter grammar.
 for event in client.stream_events(filter=F.tx_status.in_("Approved", "Rejected")):
     print("Transaction outcome:", event.hash, event.status, event.rejection_code)
     break  # demonstration
 
-# 5) Unregister the trigger when no longer needed.
-client.delete_trigger(trigger_id)
+# 5) Unregister the trigger when no longer needed: submit this instruction in
+#    another transaction, as in step 2.
+unregister = Instruction.unregister_trigger(trigger_id)
 ```
+
+Triggers are registered and removed only through transactions; Torii has no
+`/v1/triggers` registry routes.
 
 ## Pipeline monitoring & SSE playbook
 
@@ -2500,8 +2612,12 @@ with NoritoRpcClient(config) as rpc:
 
 Callers may supply non-authentication headers and query parameters, but every
 route must be an origin-relative path. Pass bearer and API tokens explicitly
-on `NoritoRpcConfig`; they are redacted from its representation. The pytest
-suite (`tests/norito_rpc_test.py`) provides additional usage examples.
+on `NoritoRpcConfig`; they are redacted from its representation. A non-success
+status raises `NoritoRpcError` with `status`; when its bounded error body is
+Torii's canonical error envelope, `code`, `error_message` and `details` carry the
+envelope's code, exact message and decoded details, such as a queue rejection's
+`reject_code` or a 429/503 `retry_after_seconds` (otherwise `None`). The pytest suite
+(`tests/norito_rpc_test.py`) provides additional usage examples.
 
 ### Norito RPC smoke tests
 
@@ -2518,6 +2634,34 @@ requires `pytest` and exits non-zero on any regression so Norito RPC helpers
 stay aligned with Torii.
 
 ## Norito fixtures
+
+Python's Norito codec supports the current layout (header minor `0`, flags `0x00`
+or `0x02`) and the dense layout (minor `1`, flags `0x00`). Framed readers select
+the layout from the header, reject unknown minors, and never inspect payload
+bytes to guess a layout. Dense frames have no alignment padding.
+
+The native typed transaction paths expose explicit `layout="current"` (compact
+lengths) and `layout="dense"` choices. `TransactionBuilder` provides
+`encode_payload_with_layout`, `payload_hash_with_layout`, and `sign_with_layout`;
+the last returns bare signed bytes. The functions
+`decode_transaction_payload_with_layout` / `encode_transaction_payload_with_layout`
+and `decode_signed_transaction_with_layout` / `encode_signed_transaction_with_layout`
+round-trip the existing Rust models through their Norito JSON representation.
+They require `chain_discriminant` for account presentation, and accept
+`framed=True` for complete canonical frames; framed decoding also requires the
+advertised header to match the explicit expected layout. Bare bytes always
+require a layout. `transaction_payload_hash_with_layout` computes the typed
+signing prehash, and `sign_transaction_payload_with_layout` reconstructs and signs
+the same typed payload with that layout's hash. These APIs are exported from
+`iroha_python.crypto` and the package root and require the matching native extension.
+
+Dense codec output is not a current versioned submission envelope. No network
+selects dense yet; ordinary `sign` and submission retain their current wire.
+Codec decoding alone does not authenticate a signed transaction. Shared dense
+transaction conformance tests load
+`fixtures/norito_rpc/transaction_fixtures.dense.json` directly, alongside the
+current manifest, and check typed round-trips, signing hashes and deterministic
+re-signing with the fixture key.
 
 The Rust xtask is the sole owner of the shared Norito RPC fixtures in
 `fixtures/norito_rpc`. Python does not own or copy shared `.norito` payload blobs;
@@ -2819,14 +2963,13 @@ no environment variables need to be exported.
   `RuntimeUpgradesSnapshot`, and typed wrappers around `propose_runtime_upgrade` and
   `cancel_runtime_upgrade`) to inspect the committed selection, the change-set
   lifecycle and the drafted Parliament proposals without hand-decoding JSON payloads.
-- Provide trigger helpers for registering time/pre-commit actions, executing triggers, and
-  minting/burning/unregistering repetitions so automation flows avoid manual Norito. Typed trigger
-  listings (`TriggerRecord`, `TriggerListPage`) and mutation responses
-  (`TriggerMutationResponse` via `register_trigger_typed`/`delete_trigger_typed`) surface structured results and
-  governance drafts for `/v1/triggers`, `/v1/triggers/query`, and the lifecycle endpoints.
-- Add Torii trigger lifecycle wrappers (`register_trigger`, `register_trigger_typed`,
-  `delete_trigger`, `delete_trigger_typed`, `get_trigger`, `list_triggers`)
-  so automation flows can manage schedules directly from Python while validating governance payloads when desired.
+- Provide trigger instruction helpers for registering time/pre-commit actions, executing
+  triggers, and minting/burning/unregistering repetitions so automation flows avoid manual
+  Norito. Triggers change only through transactions.
+- Read the operator-signed trigger completion history (`GET /v1/triggers/completed`) with
+  `list_trigger_completions` and `iter_trigger_completions`: the shared collection controls
+  (`filter`, `select`, `limit`, `cursor`), the `trigger_id`/`outcome`/`from_height`/`to_height`
+  filter shorthands, and typed `TriggerCompletionRecord` rows in `Page` envelopes.
 - Read every Torii collection (domains, accounts, asset definitions, NFTs, RWA lots,
   account assets, asset holders, account transactions, repo agreements) through one
   `Collection` surface (`list`, `iter`, `pages`, `rows`, `iter_rows`, `count`) built on the
@@ -2948,3 +3091,69 @@ other eleven protocols retain their existing projection. Old inline X509 Submit
 archives are rejected. These byte checks do not implement authenticated holder
 preparation, signing, transport or proof verification. Shared fixture bytes must be
 regenerated by the current Rust model after the schema changes are composed.
+
+
+### Certified State row proofs
+
+Pass the same sorted, distinct selectors to Torii and to the independent verifier.
+Each table key uses its registered bare Norito encoding. A singleton cell has an
+empty key. Construct the reusable schema from the configured selection and its
+installed storage definitions and pin its expected digest independently.
+
+```python
+from iroha_python import StateProofSchemaV1, verify_state_rows_v1
+
+schema = StateProofSchemaV1(schema_bundle, expected_schema_hash_hex)
+rows = [{"table": "world.assets", "key_hex": asset_key_bytes.hex()}]
+wire = client.get_state_rows_proof(height, rows, canonical_auth=reader)
+(value,) = verify_state_rows_v1(
+    wire, rows, schema=schema, checkpoint_hex=trusted_checkpoint,
+    proof_frames_hex=certified_frames, network_id_hex=expected_network, height=height,
+)
+```
+
+The result contains original value bytes in selector order and `None` for
+authenticated absence. A present empty value is `b""`.
+
+### Ironwood payment context
+
+For a block whose governed selection certifies the keyed State commitment,
+`ToriiClient.get_ironwood_pool_context` requests the exact pool state and root
+head from `POST /v1/ledger/state-proof/{height}`. It verifies them against the
+independently pinned finality page and a checked `IronwoodStateSchemaV1`, derives the
+provenance and Global payer/reserve keys, and verifies the second batch against
+the same block. Pass the previous verified context as `previous=` to fetch all
+five predicted rows in one signed read. A changed anchor or reserve causes a
+supplementary read of only the missing keys at the same height. Retain
+`original_responses`, the finality page and the returned `pool_rows` and
+`balance_rows` frames. For a predicted read these two frames hold the exact
+verified rows and witnesses grouped for payment recovery. Reopen them with
+`verify_ironwood_state_rows_v1` and use `verify_ironwood_payment_effect_from_rows_v1`
+to authenticate a subsequent committed payment. If the height is unavailable,
+restart payment preparation from a fresh independently verified height.
+Prepare `IronwoodStateSchemaV1(schema_bundle, expected_schema_hash_hex)` once
+per selected schema. The bundle is the canonical Norito frame for
+`(RootSelectionV1, Vec<DefinitionDescriptorV1>)`, containing the installed
+storage definitions. The constructor checks the independent schema digest,
+recomputes the descriptor IDs, and checks the four table shapes and their key
+and value codecs. The account signing the reads must have authority for every
+selected row.
+
+`inspect_signed_privacy_ironwood_note_action_v1(wire, NetworkId,
+chain_discriminant=...)` authenticates the original signature/intent, compiled
+profile and three-entry batch, exposing the canonical payload and public statement.
+It is an original-custody helper, not proof of finality, pool admission or recipient
+payment. Merchant acceptance requires the finality-certified decrypted note.
+
+`verify_ironwood_payment_effect_from_rows_v1` joins the retained row proofs at C to the exact
+successful payment H using consecutive certified frames C..H and the original
+signed transaction. It binds the profile, pool, Global asset, payer, anchor/epoch,
+expiry C+32 and directional value balance. Its debit/credit quantities describe the
+exact native transaction effect, not whole-block balance differences. No live-tip
+or historical H−1/H World cut is needed after payment; retain the originals for
+restart. Registry integrations must also inspect the exact ordered three-item
+batch and its committed events, and authenticate the merchant receipt.
+
+`ironwood_pool_bootstrap_instruction_json_v1` emits the typed instruction vector as
+Norito JSON for a selected new Global pool, asset, reserve and chain prefix. It does
+not sign, grant permission, submit, activate or provision anything.

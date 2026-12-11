@@ -1,3 +1,4 @@
+import { explorerAccountQrPath, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { requireNetworkPrefix } from "./networkPrefix.js";
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
@@ -5,8 +6,10 @@ import {
   ToriiHttpError,
   ToriiStreamGapError,
   isIdempotentSubmissionRejection,
+  toriiErrorEnvelopeFields,
   toriiHttpErrorFromResponseText,
 } from "./toriiErrors.js";
+import { decodeTypedToriiErrorEnvelope } from "./toriiErrorEnvelope.js";
 import { createToriiCollections } from "./query/collections.js";
 import { decodeAssetMovementRow } from "./query/assetMovements.js";
 import { decodePageText, stringifyRequestJson } from "./query/page.js";
@@ -27,6 +30,9 @@ import {
   explorerTransactionProofHash,
 } from "./explorerTransactionProof.js";
 import { readAccountCapabilitiesResponseV1 } from "./accountCapabilities.js";
+import {
+  SCCP_CAPABILITIES_MAX_BYTES, normalizeSccpCapabilitiesV1,
+} from "./sccpRead.js";
 import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
 import { inspectToriiAccountIdentityViaNativeTransport, requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import {
@@ -290,6 +296,7 @@ function headersContainCredentials(headers) {
     "x-iroha-signature",
     "x-iroha-timestamp-ms",
     "x-iroha-nonce",
+    "x-iroha-public-key",
     "x-iroha-witness",
   ].some((name) => headerNames.includes(name));
 }
@@ -662,6 +669,19 @@ function normalizeQuantityRecord(value, context, fields, { optional = false } = 
   return normalized;
 }
 
+function normalizeExplorerAsset(payload, context) {
+  const record = requirePlainObject(payload, context);
+  if (Object.keys(record).length !== 4) {
+    rejectType(`${context} has missing or unsupported fields`);
+  }
+  for (const name of ["id", "definition_id", "account_id"]) {
+    if (requireNonEmptyString(record[name], `${context}.${name}`) !== record[name]) {
+      rejectType(`${context}.${name} must be an exact string`);
+    }
+  }
+  return { ...record, value: requireCanonicalQuantity(record.value, `${context}.value`) };
+}
+
 function normalizeExplorerAssetDefinitionRecord(value, context) {
   if (!isPlainObject(value)) {
     rejectType(`${context}${TEXT_MUST_BE_AN}object`);
@@ -1030,6 +1050,16 @@ async function responseText(response) {
   return "";
 }
 
+// A Norito error body is binary, so its exact bytes are kept for envelope
+// classification; an unreadable body is empty, as `responseText` treats it.
+async function responseBytes(response) {
+  if (typeof response?.arrayBuffer !== FIELD_FUNCTION) return null;
+  return response.arrayBuffer().then(
+    (buffer) => new Uint8Array(buffer),
+    () => new Uint8Array(0),
+  );
+}
+
 function requestSignal(options, timeoutMs) {
   const callerSignal = options.signal;
   if (!(timeoutMs > 0) || typeof AbortController !== FIELD_FUNCTION) {
@@ -1113,12 +1143,21 @@ async function fetchToriiResponse(
 }
 
 async function toriiHttpErrorFromResponse(response, status, expected, bodyOptions) {
+  const statusText = typeof response?.statusText === "string" && response.statusText ? response.statusText : null;
+  const contentType = response?.headers?.get?.(FIELD_CONTENT_TYPE) ?? null;
+  const rejectCodeHeader = response?.headers?.get?.("x-iroha-reject-code") ?? null;
+  // A route negotiating Norito receives Torii's canonical error envelope as
+  // binary, so it classifies the exact body bytes first; any other body keeps
+  // the text handling below under the route's existing size bound.
+  const decodeErrorEnvelope = bodyOptions?.decodeErrorEnvelope;
+  let bytes = null;
   let bodyText;
   if (bodyOptions?.maximumBodyBytes === undefined) {
-    bodyText = await responseText(response);
+    bytes = decodeErrorEnvelope === undefined ? null : await responseBytes(response);
+    if (bytes === null) bodyText = await responseText(response);
   } else {
     try {
-      bodyText = await readBoundedResponseText(
+      bytes = await readBoundedResponseBytes(
         response,
         bodyOptions.maximumBodyBytes,
         bodyOptions.context,
@@ -1133,13 +1172,35 @@ async function toriiHttpErrorFromResponse(response, status, expected, bodyOption
       throw error;
     }
   }
+  if (bytes !== null) {
+    const decoded = decodeErrorEnvelope === undefined ? null : decodeErrorEnvelope(contentType, bytes);
+    if (decoded !== null) {
+      // The envelope supplies its exact message and details; the reject-code
+      // header keeps its usual precedence as `code`.
+      return new ToriiHttpError({
+        status,
+        statusText,
+        expected,
+        ...toriiErrorEnvelopeFields(decoded, bytes, rejectCodeHeader),
+      });
+    }
+    if (bodyOptions?.maximumBodyBytes === undefined) {
+      bodyText = new TextDecoder().decode(bytes);
+    } else {
+      try {
+        bodyText = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch (error) {
+        rejectType(`${bodyOptions.context} must be valid UTF-8`, { cause: error });
+      }
+    }
+  }
   return toriiHttpErrorFromResponseText({
     status,
-    statusText: typeof response?.statusText === "string" && response.statusText ? response.statusText : null,
+    statusText,
     expected,
     bodyText,
-    contentType: response?.headers?.get?.(FIELD_CONTENT_TYPE) ?? null,
-    rejectCodeHeader: response?.headers?.get?.("x-iroha-reject-code") ?? null,
+    contentType,
+    rejectCodeHeader,
   });
 }
 
@@ -1726,7 +1787,7 @@ export class ToriiBrowserClient {
       this.#queryCollection(path, query, requestOptions),
       {
         explorerAssetDefinitions: (row) => normalizeExplorerAssetDefinitionRecord(row, "explorer asset definition row"),
-        explorerAssets: (row) => normalizeQuantityRecord(row, "explorer asset row", ["value"]),
+        explorerAssets: (row) => normalizeExplorerAsset(row, "explorer asset row"),
         explorerRwas: (row) => normalizeQuantityRecord(row, "explorer rwa row", ["quantity", "held_quantity"]),
         assetMovement: (row) => decodeAssetMovementRow(row, "asset movement row"),
       },
@@ -1916,7 +1977,7 @@ export class ToriiBrowserClient {
       omitCredentials: true,
       oneShot: true,
       signal: signalFrom(opts),
-      maximumBodyBytes: 8192,
+      maximumBodyBytes: 64 * 1024,
       responseObserver: (response) => {
         if (!isExactJsonMediaType(response.headers.get("content-type"))) {
           rejectType("native account inspection response must use application/json");
@@ -2113,6 +2174,8 @@ export class ToriiBrowserClient {
       },
       DEFAULT_SUCCESS_STATUSES,
       cleanup,
+      // Torii answers this Norito negotiation with a binary error envelope.
+      { decodeErrorEnvelope: decodeTypedToriiErrorEnvelope },
     );
     try {
       const contentType = response.headers?.get?.(FIELD_CONTENT_TYPE) ?? "";
@@ -2186,6 +2249,9 @@ export class ToriiBrowserClient {
       signal: signalFrom(opts),
       successStatuses: TRANSACTION_ADMISSION_SUCCESS_STATUSES,
       responseObserver: (response) => {
+        if (response.url && response.url !== this.#baseUrl + "/v1/pipeline/transactions") {
+          rejectType("transaction receipt URL differs from the configured pipeline endpoint");
+        }
         requireMatchingReceiptHashHeader(
           response,
           "x-iroha-entrypoint-hash",
@@ -2198,6 +2264,31 @@ export class ToriiBrowserClient {
         );
       },
     });
+  }
+
+  /** Public SCCP metadata uses a transport without inherited account/API credentials. */
+  async #sccpPublicJson(path, maximumBodyBytes, signal, params) {
+    const publicClient = new ToriiBrowserClient(this.#baseUrl, {
+      networkId: this.#networkId, fetchImpl: this.#fetchImpl, timeoutMs: this.#timeoutMs,
+    });
+    return publicClient._json("GET", path, {
+      signal, params, maximumBodyBytes, omitCredentials: true, oneShot: true,
+      successStatuses: [200],
+      responseObserver: (response) => {
+        if (!isExactJsonMediaType(response.headers.get("content-type"))) {
+          rejectType("SCCP response must use application/json");
+        }
+      },
+      jsonParser: (text) => parseStrictLosslessIntegerJson(text, "SCCP response"),
+    });
+  }
+
+  /** Read native SCCP capability metadata; this does not authenticate the advertised identity. */
+  async getSccpCapabilitiesV1(options = {}) {
+    const opts = signalOnlyOptions(options, "getSccpCapabilitiesV1 options");
+    return normalizeSccpCapabilitiesV1(await this.#sccpPublicJson(
+      "/v1/sccp/capabilities", SCCP_CAPABILITIES_MAX_BYTES, signalFrom(opts),
+    ));
   }
 
   /**
@@ -2514,6 +2605,15 @@ export class ToriiBrowserClient {
   }
 
 
+  /** Fetch the share-ready QR for an exact account ID, admitted by Torii. */
+  getExplorerAccountQr(accountId, options = {}) {
+    const opts = signalOnlyOptions(options, "getExplorerAccountQr options");
+    return this._json("GET", explorerAccountQrPath(accountId), {
+      dataspaceVisible: true,
+      signal: signalFrom(opts),
+    }).then((payload) => normalizeExplorerAccountQr(payload, accountId, this.#networkPrefix));
+  }
+
   getExplorerDomain(domainId, options = {}) {
     const opts = requireObject(options, "getExplorerDomain options");
     return this._json("GET", `${TEXT_V1_EXPLORER}domains/${encodeURIComponent(requireNonEmptyString(domainId, "domainId"))}`, {
@@ -2524,12 +2624,12 @@ export class ToriiBrowserClient {
 
 
   getExplorerAsset(assetId, options = {}) {
-    const opts = requireObject(options, "getExplorerAsset options");
+    const opts = signalOnlyOptions(options, "getExplorerAsset options");
     return this._json("GET", `${TEXT_V1_EXPLORER}assets/${encodeURIComponent(requireNonEmptyString(assetId, "assetId"))}`, {
       dataspaceVisible: true,
       signal: signalFrom(opts),
     }).then((payload) =>
-      normalizeQuantityRecord(payload, "explorer asset response", [FIELD_QUANTITY]),
+      normalizeExplorerAsset(payload, "explorer asset response"),
     );
   }
 

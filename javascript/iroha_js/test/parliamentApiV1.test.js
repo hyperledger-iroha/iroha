@@ -211,6 +211,26 @@ test("initial sortition declarations expose an intent without caller payload fie
   );
 });
 
+test("automatic outcome declarations keep Core's event-kind indices", () => {
+  const packageRoot = fileURLToPath(new URL("..", import.meta.url));
+  const result = spawnSync(
+    process.execPath,
+    [
+      "./node_modules/typescript/bin/tsc",
+      "--noEmit", "--strict", "--skipLibCheck",
+      "--module", "NodeNext", "--moduleResolution", "NodeNext",
+      "--target", "ES2022", "--types", "node",
+      "./test/fixtures/typescript/parliamentAutomaticOutcomes.types.ts",
+    ],
+    { cwd: packageRoot, encoding: "utf8" },
+  );
+  assert.equal(
+    result.status,
+    0,
+    [result.stdout, result.stderr].filter(Boolean).join("\n"),
+  );
+});
+
 test("request builders expose only canonical V1 fields and reject removed aliases", () => {
   const proposal = parliamentProposalFixtures()[0];
   assert.deepEqual(
@@ -541,7 +561,14 @@ test("attempt drafts reject malformed nested fields and open proposal shapes", (
   zeroKeyOwner.payload.action.value.owner = RUST_INVALID_ZERO_KEY_ACCOUNT;
   assert.throws(
     () => buildParliamentAttemptDraftRequestV1(zeroKeyOwner, 0),
-    { name: "AccountAddressError", code: "ERR_INVALID_PUBLIC_KEY" },
+    (error) => {
+      assert.equal(error.name, "ValidationError");
+      assert.equal(error.code, "ERR_INVALID_ACCOUNT_ID");
+      assert.equal(error.path, "proposal.payload.action.value.owner");
+      assert.ok(error.cause instanceof AccountAddressError);
+      assert.equal(error.cause.code, AccountAddressErrorCode.INVALID_PUBLIC_KEY);
+      return true;
+    },
   );
 });
 
@@ -989,7 +1016,7 @@ function fixtureAccountId(label) {
   for (let attempt = 0; attempt < 1024; attempt += 1) {
     const publicKey = sha256(new TextEncoder().encode(`parliament:${label}:${attempt}`));
     try {
-      return AccountAddress.fromAccount({ publicKey }).toI105(0x2f1);
+      return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(0x2f1);
     } catch (error) {
       if (
         !(error instanceof AccountAddressError) ||

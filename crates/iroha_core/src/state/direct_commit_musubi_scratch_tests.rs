@@ -424,7 +424,7 @@ fn check_direct_refusal(replacement: bool) {
 }
 
 fn original_funded_generations(state: &State) -> Vec<(usize, usize)> {
-    fn pair<V: mv::Value>(
+    fn pair<V: mv::CellValue>(
         cell: &mv::cell::Cell<V, iroha_allocation::AllocationCharge>,
     ) -> [(usize, usize); 2] {
         let [current, undo] =
@@ -838,8 +838,8 @@ fn retained_state_da_capacity_refusal_keeps_original_bundle_and_all_writers_free
         0,
         BlobDigest::new([3; 32]),
         ManifestDigest::new([4; 32]),
-        DaProofScheme::MerkleSha256,
-        iroha_crypto::Hash::prehashed([5; 32]),
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([5; 32]),
         None,
         RetentionClass::default(),
         StorageTicketId::new([6; 32]),

@@ -80,8 +80,8 @@ final class ConnectKeyStoreTests: XCTestCase {
 
         let (pair, attestation) = try store.generateOrLoad(label: "ephemeral")
         XCTAssertEqual(attestation.publicKeyDigest.count, 32)
-        XCTAssertEqual(pair.publicKey.count, 32)
-        XCTAssertEqual(pair.privateKey.count, 32)
+        XCTAssertEqual(pair.publicKey.count, 1184)
+        XCTAssertEqual(pair.privateKey.count, 2400)
     }
 
     func testTamperDetectionRejectsModifiedRecord() throws {

@@ -152,6 +152,61 @@ public final class KagemushaWalletInstalledRuntimeV1: KagemushaWalletCleanupReso
     fenced = true; closed = true
     return enrollment
   }
+  /// Authenticate the future experimental program set before its separate account admission.
+  public func installSpartan(programBundle: Data, signedManifest: Data, signature: Data) throws -> KagemushaSpartanRuntimeV1 {
+    condition.lock(); defer { condition.unlock() }
+    guard !fenced, admission.canTransferToEnrollment else { throw closeFailure ?? KagemushaWalletErrorV1.closed }
+    let selected = try runtime.installSpartan(programBundle: programBundle, signedManifest: signedManifest, signature: signature)
+    fenced = true; closed = true
+    return selected
+  }
+  /// Open the signed program owner Native preinstalled from its carrier. No program, manifest
+  /// or signature bytes are supplied: Native answers only from the originals it authenticated
+  /// at installation. An owner without them refuses and stays retained for its ordinary open.
+  /// Worker-only. Success transfers this same installed lease once.
+  public func openInstalledSpartan() throws -> KagemushaSpartanRuntimeV1 {
+    condition.lock(); defer { condition.unlock() }
+    guard !fenced, admission.canTransferToEnrollment else { throw closeFailure ?? KagemushaWalletErrorV1.closed }
+    let selected = try runtime.openInstalledSpartan()
+    fenced = true; closed = true
+    return selected
+  }
+  /// Open only a signed, preinstalled Spartan owner with its exact enrollment result and the existing account.
+  public func openEnrolledSpartanResult(resultOriginal: Data, accountOriginal: Data,
+    signExistingAccount: @escaping @Sendable (Data) async throws -> Data,
+    requireCurrent: @escaping @Sendable () throws -> Void) async throws -> KagemushaSpartanWalletV1 {
+    guard (1...KagemushaWalletEnrollmentV1.RESULT_MAX_BYTES).contains(resultOriginal.count),
+          (1...4096).contains(accountOriginal.count) else { throw KagemushaWalletErrorV1.invalidInput }
+    @Sendable func current() throws { try Task.checkCancellation(); try requireCurrent() }
+    try current()
+    let selected = try await walletAdmissionWorkerV1 {
+      try requireCurrent(); try Self.requireNoUnreleasedAdmissions(); return try self.openInstalledSpartan()
+    }
+    var wallet: KagemushaSpartanWalletV1?
+    do {
+      try current()
+      let challenge = try await walletAdmissionWorkerV1 {
+        try requireCurrent()
+        return try selected.beginAccount(resultOriginal: resultOriginal, accountOriginal: accountOriginal)
+      }
+      try current()
+      let signature = try await signExistingAccount(challenge)
+      try current()
+      let admitted = try await walletAdmissionWorkerV1 {
+        try requireCurrent(); return try selected.authorizeAccount(signature: signature)
+      }
+      wallet = admitted
+      try current()
+      return admitted
+    } catch {
+      let primary = error, admitted = wallet
+      throw await walletAdmissionWorkerResultV1 {
+        if let admitted { return Self.cleanup(primary, resource: admitted) { try admitted.close() } }
+        return Self.cleanup(primary, resource: selected) { try selected.close() }
+      }
+    }
+  }
+
   /// Retry ordinary refusal with the same original frames, Native Pending and exact signature.
   /// Explicit Task cancellation retires custody; successful admission transfers it once.
   public func open(originals: KagemushaWalletOpenOriginalsV1,

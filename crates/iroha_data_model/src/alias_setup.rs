@@ -1913,6 +1913,11 @@ mod tests {
         signature: Signature,
     }
     impl FixtureAccountOnboardingPlanReceiptV1 {
+        // TODO(account-id cutover): the receipt carries
+        // `authority_public_key` after `signature`, bound to `body.authority`
+        // with `AccountId::new(key) == authority` before the signature check
+        // (`specs/account_id_commitment.md` section 6.2), and the shared
+        // vector gains it.
         fn verify(&self) -> bool {
             self.plan_hash == self.body.canonical_hash()
                 && self

@@ -497,6 +497,10 @@ fn generated_spec_documents_collection_pages_and_queries() {
         &response_rows! {
         "/v1/accounts", "get", "200", "#/components/schemas/AccountPage";
         "/v1/accounts/query", "post", "200", "#/components/schemas/AccountPage";
+        "/v1/roles", "get", "200", "#/components/schemas/RolePage";
+        "/v1/roles/query", "post", "200", "#/components/schemas/RolePage";
+        "/v1/accounts/{account_id}/roles", "get", "200", "#/components/schemas/AccountRolePage";
+        "/v1/accounts/{account_id}/roles/query", "post", "200", "#/components/schemas/AccountRolePage";
         "/v1/domains", "get", "200", "#/components/schemas/DomainPage";
         "/v1/domains/query", "post", "200", "#/components/schemas/DomainPage";
         "/v1/accounts/{account_id}/assets", "get", "200", "#/components/schemas/AccountAssetPage";
@@ -523,14 +527,14 @@ fn generated_spec_documents_collection_pages_and_queries() {
     },
     );
     let schemas = component_schemas(&document);
-    for page in contract_words("AccountPage AccountAssetPage AssetDefinitionPage AssetHolderPage DomainPage NftPage RepoAgreementPage RwaPage TransactionPage AccountHistoryPage ContractActivityPage ContractEventPage") {
+    for page in contract_words("AccountPage AccountAssetPage AssetDefinitionPage AssetHolderPage DomainPage NftPage RepoAgreementPage RwaPage TransactionPage AccountHistoryPage ContractActivityPage ContractEventPage RolePage AccountRolePage") {
         let schema = contract_schema(schemas, page);
         let required = schema_fields(schema, "required", page);
         string_members! { required; Present => &["items", "next_cursor"]; };
         let properties = contract_object(schema.get("properties"), page);
         member_contracts! { properties; Absent => &["has_more", "count_mode", "offset"]; }
     }
-    for path in contract_words("/v1/accounts/query /v1/domains/query /v1/repo/agreements/query") {
+    for path in contract_words("/v1/accounts/query /v1/domains/query /v1/repo/agreements/query /v1/roles/query /v1/accounts/{account_id}/roles/query") {
         text_contracts! { operation_request_schema_ref(openapi_operation(&document, path, "post"), path) => "#/components/schemas/CollectionQuery"; }
     }
     text_contracts! { operation_request_schema_ref(openapi_operation(&document, "/v1/transactions/query", "post"), "/v1/transactions/query") => "#/components/schemas/HistoryQuery"; }
@@ -653,6 +657,10 @@ fn scoped_artifact_openapi_binds_network_full_dataspace_and_content() {
             "ContractArtifactManifestResponse",
             &["network_id", "artifact_id", "manifest"][..],
         ),
+        (
+            "RegisteredManifestC10V1",
+            &["network_id", "artifact_id", "host_profile", "manifest"][..],
+        ),
     ] {
         let schema = contract_schema(schemas, name);
         assert_eq!(
@@ -671,6 +679,14 @@ fn scoped_artifact_openapi_binds_network_full_dataspace_and_content() {
             required.iter().copied().collect::<BTreeSet<_>>()
         );
     }
+    let manifest = openapi_operation(
+        &document, "/v1/contracts/artifacts/{dataspace_id}/{code_hash}", "get"
+    );
+    let media = &manifest["responses"]["200"]["content"];
+    assert_eq!(
+        media[iroha_data_model::ivm_c10::manifest::REGISTERED_MANIFEST_MEDIA_TYPE]["schema"]["$ref"].as_str(),
+        Some("#/components/schemas/RegisteredManifestC10V1")
+    );
     let identity = contract_schema(schemas, "ContractArtifactId");
     let properties = identity.get("properties").unwrap().as_object().unwrap();
     assert_eq!(

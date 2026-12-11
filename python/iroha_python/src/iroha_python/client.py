@@ -37,6 +37,7 @@ from typing import (
     TypedDict,
     Union,
     cast,
+    overload,
 )
 from urllib.parse import quote, urlencode, urlparse, urlunparse
 
@@ -134,6 +135,7 @@ from iroha_torii_client.collection import (
     Domain,
     HistoryCollection,
 )
+from iroha_torii_client.errors import error_for_response
 from iroha_torii_client.governance_proposals import (
     GovernanceCanonicalObject,
     GovernanceContractLifecycleAction,
@@ -174,8 +176,13 @@ from iroha_torii_client.governance_proposals import (
 )
 from iroha_torii_client.list_query import (
     F,
+    Field,
     Filter,
+    FilterError,
     FilterLike,
+    ListQuery,
+    ListQueryError,
+    Page,
     filter_text,
 )
 from iroha_torii_client.native_sumeragi import (
@@ -190,10 +197,12 @@ from iroha_torii_client.native_sumeragi import (
     SumeragiStatus,
 )
 
+from ._validation import _validate_state_row_selectors
 from ._privacy_backends import (
     _require_production_verify_backend_label,
     _verifier_backend_registry_tag_v1,
 )
+from ._torii_error_envelope import decode_typed_error_envelope_v1
 from .address import (
     I105_DISCRIMINANT_MAX,
     AccountAddress,
@@ -301,7 +310,8 @@ from .torii_client_streaming_query import create_torii_client_streaming_query_mi
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .connect import _ConnectControlBase as ConnectControlBase  # noqa: F401
-    from .crypto import (  # noqa: F401
+    from .crypto import (
+        IronwoodStateSchemaV1,  # noqa: F401
         Instruction,
         NetworkId,
         PrivacyExact12CapabilityManifestV1,
@@ -3066,6 +3076,7 @@ _SORAFS_REPUTATION_CANONICAL_AUTH_HEADERS = frozenset(
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
+        "x-iroha-public-key",
         "x-iroha-witness",
     }
 )
@@ -3156,9 +3167,15 @@ def _sorafs_reputation_request_auth(
             ),
         )
 
+    # A witness request is multisig: it names no signing key.
     proof_fields = [
         name
-        for name in ("x-iroha-signature", "x-iroha-timestamp-ms", "x-iroha-nonce")
+        for name in (
+            "x-iroha-signature",
+            "x-iroha-timestamp-ms",
+            "x-iroha-nonce",
+            "x-iroha-public-key",
+        )
         if name in entries
     ]
     if proof_fields:
@@ -8505,7 +8522,37 @@ class PipelineRecoverySidecar:
         return cls(format=format_label, height=height, dag=dag, txs=txs)
 
 
-def _normalize_ivm_fault(value: Any) -> Mapping[str, Any]:
+# `IvmFaultKindV1` unit categories in codec-index order; `Numeric` (10) and
+# `PointerAbi` (11) carry the exact subtype codes below.
+_IVM_UNIT_FAULT_KINDS = frozenset((
+    "OutOfGas", "MemoryLimitExceeded", "MemoryAccessViolation", "MisalignedAccess", "MemoryOutOfBounds",
+    "DecodeError", "InvalidOpcode", "UnknownSyscall", "UnsupportedSyscall", "GasCostOverflow",
+    "AssertionFailed", "ExceededMaxCycles", "InvalidMetadata", "InvalidVectorLength", "MissingHalt",
+    "VectorExtensionDisabled", "ZkExtensionDisabled", "NullifierAlreadyUsed", "PermissionDenied",
+    "PrivacyViolation", "RegisterOutOfBounds", "NoritoInvalid", "AbiTypeNotAllowed",
+    "HostOutputItemsExceeded", "HostOutputBytesExceeded", "AmxBudgetExceeded", "ReentrantCall",
+    "CallDepthExceeded",
+))
+# `NumericFaultV1` codes in ABI tag order (1..=13).
+_IVM_NUMERIC_FAULT_CODES = frozenset((
+    "MantissaOverflow", "ScaleOverflow", "DivisionByZero", "RepeatingDecimal", "ExactDivisionScaleOverflow",
+    "InvalidScale", "InexactConversion", "NegativeQuantity", "QuantityUnderflow", "InvalidRoundingMode",
+    "InvalidFailureMode", "ReservedRegisterNonZero", "NegativeSquareRoot",
+))
+# `PointerAbiFaultV1` codes in ABI tag order (1..=11).
+_IVM_POINTER_ABI_FAULT_CODES = frozenset((
+    "InvalidAddress", "UnknownType", "TypeNotAllowed", "WrongType", "InvalidEnvelopeVersion", "OversizedLength",
+    "TruncatedEnvelope", "PayloadHashMismatch", "MalformedFrame", "SchemaMismatch", "NonCanonical",
+))
+
+
+_IVM_C10_UNIT_FAULT_KINDS = (_IVM_UNIT_FAULT_KINDS - {
+    "InvalidVectorLength", "VectorExtensionDisabled", "ZkExtensionDisabled",
+}) | {"ControlFlowViolation"}
+_IVM_C10_NUMERIC_FAULT_CODES = _IVM_NUMERIC_FAULT_CODES | {"RegisterIntegerOverflow"}
+
+
+def _normalize_ivm_fault(value: Any, *, c10: bool = False) -> Mapping[str, Any]:
     def record(item: Any, fields: set[str], context: str) -> Mapping[str, Any]:
         if not isinstance(item, Mapping) or set(item) != fields:
             raise ValueError(f"{context} must contain exactly {', '.join(sorted(fields))}")
@@ -8516,7 +8563,7 @@ def _normalize_ivm_fault(value: Any) -> Mapping[str, Any]:
             raise ValueError(f"{context} must be u{bits}")
         return item
 
-    def unit(item: Any, allowed: set[str], context: str) -> Mapping[str, Any]:
+    def unit(item: Any, allowed: set[str] | frozenset[str], context: str) -> Mapping[str, Any]:
         tag = record(item, {"kind", "value"}, context)
         if not isinstance(tag["kind"], str) or tag["kind"] not in allowed or tag["value"] is not None:
             raise ValueError(f"{context} must be a known unit fault tag")
@@ -8525,11 +8572,11 @@ def _normalize_ivm_fault(value: Any) -> Mapping[str, Any]:
     fault = record(value, {"kind", "site"}, "IVM fault")
     kind = record(fault["kind"], {"kind", "value"}, "IVM fault.kind")
     if kind["kind"] == "Numeric":
-        kind = {"kind": "Numeric", "value": unit(kind["value"], {'ScaleOverflow', 'ExactDivisionScaleOverflow', 'QuantityUnderflow', 'NegativeSquareRoot', 'InvalidRoundingMode', 'InvalidFailureMode', 'NegativeQuantity', 'ReservedRegisterNonZero', 'RepeatingDecimal', 'InexactConversion', 'InvalidScale', 'DivisionByZero', 'MantissaOverflow'}, "IVM numeric fault")}
+        kind = {"kind": "Numeric", "value": unit(kind["value"], _IVM_C10_NUMERIC_FAULT_CODES if c10 else _IVM_NUMERIC_FAULT_CODES, "IVM numeric fault")}
     elif kind["kind"] == "PointerAbi":
-        kind = {"kind": "PointerAbi", "value": unit(kind["value"], {'OversizedLength', 'TruncatedEnvelope', 'WrongType', 'InvalidAddress', 'NonCanonical', 'TypeNotAllowed', 'MalformedFrame', 'PayloadHashMismatch', 'SchemaMismatch', 'UnknownType', 'InvalidEnvelopeVersion'}, "IVM pointer fault")}
+        kind = {"kind": "PointerAbi", "value": unit(kind["value"], _IVM_POINTER_ABI_FAULT_CODES, "IVM pointer fault")}
     else:
-        kind = unit(kind, {'VectorExtensionDisabled', 'InvalidVectorLength', 'ReentrantCall', 'AssertionFailed', 'MemoryLimitExceeded', 'AmxBudgetExceeded', 'OutOfGas', 'MissingHalt', 'GasCostOverflow', 'MemoryOutOfBounds', 'PrivacyViolation', 'DecodeError', 'InvalidOpcode', 'CallDepthExceeded', 'UnsupportedSyscall', 'ExceededMaxCycles', 'InvalidMetadata', 'NoritoInvalid', 'UnknownSyscall', 'PermissionDenied', 'ZkExtensionDisabled', 'HostOutputItemsExceeded', 'MemoryAccessViolation', 'AbiTypeNotAllowed', 'NullifierAlreadyUsed', 'MisalignedAccess', 'RegisterOutOfBounds', 'HostOutputBytesExceeded'}, "IVM fault.kind")
+        kind = unit(kind, _IVM_C10_UNIT_FAULT_KINDS if c10 else _IVM_UNIT_FAULT_KINDS, "IVM fault.kind")
     site = record(fault["site"], {"code_hash", "selector", "position"}, "IVM fault.site")
     code_hash = _normalize_32_byte_hex(site["code_hash"], "IVM fault.site.code_hash")
     selector = record(site["selector"], {"kind", "value"}, "IVM fault.site.selector")
@@ -8751,7 +8798,15 @@ class VerifiedCommittedTransaction:
                 rejection_message_value,
                 "verified transaction rejection message",
             )
-        ivm_fault = None if payload["ivm_fault"] is None else _normalize_ivm_fault(payload["ivm_fault"])
+        committed = payload.get("committed_transaction")
+        if not isinstance(committed, Mapping):
+            raise TypeError("verified committed transaction record must be an object")
+        ivm_fault = None
+        if payload["ivm_fault"] is not None:
+            output = committed.get("output")
+            if not isinstance(output, Mapping) or output.get("kind") not in ("network", "network_with_lifecycle", "c10"):
+                raise ValueError("verified transaction IVM fault requires its certified Network output family")
+            ivm_fault = _normalize_ivm_fault(payload["ivm_fault"], c10=output["kind"] == "c10")
         if (rejection_code == "IvmFault") != (ivm_fault is not None):
             raise ValueError("verified transaction IvmFault rejection requires its typed fault detail")
         if ivm_fault is not None and (result_ok or payload["contract_rejection"] is not None):
@@ -8913,9 +8968,6 @@ class VerifiedCommittedTransaction:
                     "rejection_message": outcome_message,
                 }
             )
-        committed = payload.get("committed_transaction")
-        if not isinstance(committed, Mapping):
-            raise TypeError("verified committed transaction record must be an object")
         return cls(
             proof_kind="selective-v1",
             transaction_hash=transaction_hash,
@@ -9316,257 +9368,141 @@ class SpaceDirectoryManifestRecord:
         )
 
 
-@dataclass(frozen=True)
-class TriggerRecord:
-    """Trigger definition returned by trigger listing/query endpoints."""
-
-    id: str
-    action: Dict[str, Any]
-    metadata: Dict[str, Any]
-    raw: Dict[str, Any]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerRecord":
-        if not isinstance(payload, Mapping):
-            raise TypeError("trigger record must be an object")
-        trigger_id = payload.get("id")
-        if not isinstance(trigger_id, str):
-            raise TypeError("trigger record missing string `id` field")
-        action_payload = payload.get("action", {})
-        if not isinstance(action_payload, Mapping):
-            raise TypeError("trigger record `action` must be an object")
-        metadata_payload = payload.get("metadata", {})
-        if metadata_payload is None:
-            metadata: Dict[str, Any] = {}
-        elif isinstance(metadata_payload, Mapping):
-            metadata = dict(metadata_payload)
-        else:
-            raise TypeError("trigger record `metadata` must be an object when present")
-        return cls(
-            id=trigger_id,
-            action=dict(action_payload),
-            metadata=metadata,
-            raw=dict(payload),
-        )
-
-
-@dataclass(frozen=True)
-class TriggerListPage:
-    """Paginated trigger listing."""
-
-    items: List[TriggerRecord]
-    total: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerListPage":
-        if not isinstance(payload, Mapping):
-            raise TypeError("trigger list payload must be an object")
-        items_payload = payload.get("items", [])
-        if items_payload is None:
-            items_payload = []
-        if not isinstance(items_payload, list):
-            raise TypeError("trigger list `items` must be a list")
-        try:
-            total = int(payload.get("total", len(items_payload)))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("trigger list `total` must be numeric") from exc
-        items = [TriggerRecord.from_payload(entry) for entry in items_payload]
-        return cls(items=items, total=total)
-
-
-@dataclass(frozen=True)
-class TriggerMutationResponse:
-    """Governance draft emitted when triggers are registered or deleted."""
-
-    ok: bool
-    tx_instructions: List[RuntimeInstruction]
-    trigger_id: Optional[str]
-    proposal_id: Optional[str]
-    accepted: Optional[bool]
-    message: Optional[str]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerMutationResponse":
-        if not isinstance(payload, Mapping):
-            raise TypeError("trigger mutation response must be an object")
-        ok_value = payload.get("ok")
-        if not isinstance(ok_value, bool):
-            raise TypeError("trigger mutation response missing boolean `ok` field")
-        trigger_id_field = payload.get("trigger_id")
-        if trigger_id_field is None:
-            trigger_id: Optional[str] = None
-        else:
-            trigger_id = _require_non_empty_string(
-                trigger_id_field, "trigger mutation response `trigger_id`"
-            )
-        proposal_field = payload.get("proposal_id")
-        if proposal_field is None:
-            proposal_id: Optional[str] = None
-        else:
-            proposal_id = _require_non_empty_string(
-                proposal_field, "trigger mutation response `proposal_id`"
-            )
-        instructions_payload = payload.get("tx_instructions")
-        if instructions_payload is None:
-            instructions_payload = []
-        if not isinstance(instructions_payload, list):
-            raise TypeError("trigger mutation response `tx_instructions` must be a list")
-        instructions = [RuntimeInstruction.from_payload(entry) for entry in instructions_payload]
-        accepted_field = payload.get("accepted")
-        accepted = None
-        if accepted_field is not None:
-            if not isinstance(accepted_field, bool):
-                raise TypeError("trigger mutation response `accepted` must be boolean when present")
-            accepted = accepted_field
-        message_field = payload.get("message")
-        if message_field is None:
-            message_field = payload.get("error")
-        if message_field is None:
-            message_field = payload.get("reason")
-        message = None
-        if message_field is not None:
-            message = str(message_field).strip()
-            if not message:
-                message = None
-        return cls(
-            ok=ok_value,
-            tx_instructions=instructions,
-            trigger_id=trigger_id,
-            proposal_id=proposal_id,
-            accepted=accepted,
-            message=message,
-        )
-
-
-@dataclass(frozen=True)
-class TriggerCompletionSummary:
-    """One trigger execution step attached to a transaction receipt or history row."""
-
-    trigger_id: str
-    trigger_execution_hash: str
-    step_index: int
-    outcome: str
-    message: Optional[str]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerCompletionSummary":
-        if not isinstance(payload, Mapping):
-            raise TypeError("trigger completion summary must be an object")
-        trigger_id = _require_non_empty_string(
-            payload.get("trigger_id"),
-            "trigger completion `trigger_id`",
-        )
-        execution_hash = _require_non_empty_string(
-            payload.get("trigger_execution_hash"),
-            "trigger completion `trigger_execution_hash`",
-        )
-        step_index = payload.get("step_index")
-        if (
-            isinstance(step_index, bool)
-            or not isinstance(step_index, int)
-            or not 0 <= step_index <= 0xFFFFFFFF
-        ):
-            raise TypeError("trigger completion `step_index` must be a u32")
-        outcome = payload.get("outcome")
-        if outcome not in {"Success", "Failure"}:
-            raise TypeError("trigger completion `outcome` must be Success or Failure")
-        message = payload.get("message")
-        if message is not None and not isinstance(message, str):
-            raise TypeError("trigger completion `message` must be a string when present")
-        return cls(
-            trigger_id=trigger_id,
-            trigger_execution_hash=execution_hash,
-            step_index=step_index,
-            outcome=outcome,
-            message=message,
-        )
+_TRIGGER_COMPLETION_OUTCOMES = ("Success", "Failure")
 
 
 @dataclass(frozen=True)
 class TriggerCompletionRecord:
-    """Persisted or reconstructed trigger completion evidence."""
+    """One row of the trigger completion history (``GET /v1/triggers/completed``).
+
+    A row is one completion record of a committed Network, Pipeline or Time
+    execution output. ``block_height``, ``output_index`` (the output's position
+    in its block) and ``completion_index`` (the completion's position in that
+    output) locate it; the history is read newest first by those coordinates.
+    ``entrypoint_index`` is the Network input's position in the block and
+    ``None`` for Pipeline and Time outputs. ``trigger_execution_hash`` is the
+    output's execution call hash, ``step_index`` the callback's invocation
+    ordinal within that root call, ``outcome`` is ``Success`` or ``Failure``
+    and ``message`` the failure reason (``None`` for ``Success``). ``raw``
+    keeps the row exactly as Torii sent it, including fields this SDK does not
+    know.
+    """
 
     block_height: int
+    output_index: int
+    completion_index: int
+    trigger_id: str
+    trigger_execution_hash: str
     entrypoint_index: Optional[int]
-    completion: TriggerCompletionSummary
-    source: str
+    step_index: int
+    outcome: str
+    message: Optional[str]
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerCompletionRecord":
+        """Decode one complete row; a projected (``select``) row stays a JSON object."""
+
         if not isinstance(payload, Mapping):
-            raise TypeError("trigger completion record must be an object")
-        block_height = payload.get("block_height")
-        if (
-            isinstance(block_height, bool)
-            or not isinstance(block_height, int)
-            or not 0 <= block_height <= 0xFFFFFFFFFFFFFFFF
-        ):
-            raise TypeError("trigger completion record `block_height` must be a u64")
-        entrypoint_index = payload.get("entrypoint_index")
-        if entrypoint_index is not None and (
-            isinstance(entrypoint_index, bool)
-            or not isinstance(entrypoint_index, int)
-            or not 0 <= entrypoint_index <= 0xFFFFFFFFFFFFFFFF
-        ):
-            raise TypeError(
-                "trigger completion record `entrypoint_index` must be a u64 when present"
-            )
-        completion = TriggerCompletionSummary.from_payload(
-            payload.get("completion")  # type: ignore[arg-type]
+            raise TypeError("trigger completion row must be an object")
+        context = "trigger completion row"
+        missing = sorted(
+            {
+                "block_height",
+                "output_index",
+                "completion_index",
+                "trigger_id",
+                "trigger_execution_hash",
+                "entrypoint_index",
+                "step_index",
+                "outcome",
+                "message",
+            }
+            - set(payload)
         )
-        source = _require_non_empty_string(
-            payload.get("source"),
-            "trigger completion record `source`",
-        )
-        if source != "execution_output":
-            raise TypeError("trigger completion record `source` must be execution_output")
+        if missing:
+            raise TypeError(f"{context} is missing required `{missing[0]}` field")
+        entrypoint_index = payload["entrypoint_index"]
+        outcome = payload["outcome"]
+        if outcome not in _TRIGGER_COMPLETION_OUTCOMES:
+            raise ValueError(f"{context} `outcome` must be Success or Failure")
+        message = payload["message"]
+        if message is not None and not isinstance(message, str):
+            raise TypeError(f"{context} `message` must be a string or null")
         return cls(
-            block_height=block_height,
-            entrypoint_index=entrypoint_index,
-            completion=completion,
-            source=source,
-        )
-
-
-@dataclass(frozen=True)
-class TriggerCompletionList:
-    """Typed response from `/v1/triggers/completed`."""
-
-    latest_height: int
-    from_height: int
-    to_height: int
-    scanned_blocks: int
-    limit: int
-    completions: Tuple[TriggerCompletionRecord, ...]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerCompletionList":
-        if not isinstance(payload, Mapping):
-            raise TypeError("trigger completion list must be an object")
-
-        def uint(name: str) -> int:
-            value = payload.get(name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, int)
-                or not 0 <= value <= 0xFFFFFFFFFFFFFFFF
-            ):
-                raise TypeError(f"trigger completion list `{name}` must be a u64")
-            return value
-
-        raw_completions = payload.get("completions")
-        if not isinstance(raw_completions, list):
-            raise TypeError("trigger completion list `completions` must be a list")
-        return cls(
-            latest_height=uint("latest_height"),
-            from_height=uint("from_height"),
-            to_height=uint("to_height"),
-            scanned_blocks=uint("scanned_blocks"),
-            limit=uint("limit"),
-            completions=tuple(
-                TriggerCompletionRecord.from_payload(item) for item in raw_completions
+            block_height=_require_u64(payload["block_height"], f"{context} `block_height`"),
+            output_index=_require_u64(payload["output_index"], f"{context} `output_index`"),
+            completion_index=_require_u64(
+                payload["completion_index"], f"{context} `completion_index`"
             ),
+            trigger_id=_require_exact_non_empty_string(
+                payload["trigger_id"], f"{context} `trigger_id`"
+            ),
+            trigger_execution_hash=_require_exact_non_empty_string(
+                payload["trigger_execution_hash"], f"{context} `trigger_execution_hash`"
+            ),
+            entrypoint_index=(
+                None
+                if entrypoint_index is None
+                else _require_u64(entrypoint_index, f"{context} `entrypoint_index`")
+            ),
+            step_index=_require_u64(payload["step_index"], f"{context} `step_index`"),
+            outcome=outcome,
+            message=message,
+            raw=dict(payload),
         )
+
+
+def _trigger_completions_filter(
+    filter: Optional[FilterLike],
+    *,
+    trigger_id: Optional[str],
+    outcome: Optional[str],
+    from_height: Optional[int],
+    to_height: Optional[int],
+) -> Optional[FilterLike]:
+    """Join the trigger completion shorthands to ``filter`` as conjuncts.
+
+    ``trigger_id``, ``outcome``, ``from_height`` and ``to_height`` select
+    ``trigger_id = …``, ``outcome = …``, ``block_height >= …`` and
+    ``block_height <= …``; without any of them ``filter`` is returned unchanged.
+    """
+
+    conjuncts: List[Filter] = []
+    if trigger_id is not None:
+        conjuncts.append(
+            F.trigger_id
+            == _require_exact_non_empty_string(trigger_id, "trigger completions trigger_id")
+        )
+    if outcome is not None:
+        if outcome not in _TRIGGER_COMPLETION_OUTCOMES:
+            raise ValueError("trigger completions outcome must be Success or Failure")
+        conjuncts.append(F.outcome == outcome)
+    for name, height, bound in (
+        ("from_height", from_height, F.block_height.gte),
+        ("to_height", to_height, F.block_height.lte),
+    ):
+        if height is not None:
+            conjuncts.append(bound(_require_u64(height, f"trigger completions {name}")))
+    if not conjuncts:
+        return filter
+    try:
+        return Filter.all(conjuncts if filter is None else [filter, *conjuncts])
+    except FilterError as error:
+        raise ListQueryError("filter", str(error)) from None
+
+
+class _TriggerCompletionsCollection(HistoryCollection[TriggerCompletionRecord]):
+    """The trigger completion history, read through an operator-signed ``GET``.
+
+    The route has no ``POST …/query`` form; every other rule is the shared
+    :class:`~iroha_torii_client.collection.HistoryCollection` contract.
+    """
+
+    __slots__ = ()
+
+    def _send(self, query: ListQuery) -> Any:
+        return cast("ToriiClient", self._transport)._get_trigger_completions(query)
 
 
 _MAX_NATIVE_AMX_GROUP_SOURCES = 4096
@@ -11493,8 +11429,7 @@ __all__ = [
     "SumeragiParameters",
     "SumeragiParamsSnapshot",
     "SumeragiEvidenceCount",
-    "TriggerRecord",
-    "TriggerListPage",
+    "TriggerCompletionRecord",
     "PipelineDagSnapshot",
     "PipelineTxSnapshot",
     "PipelineRecoverySidecar",
@@ -11771,7 +11706,11 @@ _ToriiClientRuntimeAuthMixin: type[Any] = create_torii_client_runtime_auth_mixin
 def _fetch_authenticated_privacy_capabilities_archive_v1(
     client: "ToriiClient", canonical_auth: ToriiCanonicalRequestAuth
 ) -> bytes:
-    """Fixed transport entry used by native admission; never accepts archived bytes."""
+    """Fixed transport entry used by native admission; never accepts archived bytes.
+
+    A non-200 carrying Torii's canonical error envelope raises the typed
+    ``ToriiError`` with the envelope's code and message.
+    """
     if type(client) is not ToriiClient:
         raise TypeError("Exact12 admission requires the configured SDK ToriiClient")
     context = "Exact12 privacy capability manifest"
@@ -11802,6 +11741,26 @@ def _fetch_authenticated_privacy_capabilities_archive_v1(
         if response.headers.get("Content-Encoding") not in (None, "identity"):
             raise ValueError("Exact12 capability response Content-Encoding must be identity")
         if response.status_code != 200:
+            # Torii answers this Norito negotiation with a binary error envelope:
+            # its bounded bytes type the failure; any other body keeps this error.
+            try:
+                error_body: Optional[bytes] = _read_bounded_response_body(
+                    response, 256 * 1024, f"{context} error"
+                )
+            except (TypeError, ValueError, requests.RequestException):
+                error_body = None
+            envelope = (
+                None
+                if error_body is None
+                else decode_typed_error_envelope_v1(
+                    response.headers.get("Content-Type"), error_body
+                )
+            )
+            if envelope is not None:
+                raise error_for_response(
+                    response, expected=(200,), context=context, body=error_body,
+                    envelope=envelope,
+                )
             raise ValueError("Exact12 capability response status must be 200")
         body = _read_bounded_response_body(response, 256 * 1024, context)
         declared_length = response.headers.get("Content-Length")
@@ -11810,6 +11769,17 @@ def _fetch_authenticated_privacy_capabilities_archive_v1(
         return body
     finally:
         response.close()
+
+
+@dataclass(frozen=True)
+class IronwoodPoolContext:
+    """Certified payment inputs and the exact generic Torii responses retained for recovery."""
+
+    pool_rows: bytes
+    balance_rows: bytes
+    verified: dict[str, Any]
+    original_responses: tuple[bytes, ...]
+    _read_plan: Any = field(repr=False, compare=False)
 
 
 class _AccountCollections(AccountsCollection):
@@ -11826,9 +11796,39 @@ class _AccountCollections(AccountsCollection):
 
 
 class _StakingPreparationHTTPError(requests.HTTPError):
-    """Failed preparation response retaining its bounded original body."""
+    """Failed preparation response retaining its bounded original body.
+
+    A body that is Torii's canonical error envelope (Norito or JSON) also
+    exposes its code, message and decoded details: a plan that committed state
+    refuses is HTTP 409 with code ``staking_preparation_refused`` and the exact
+    reason execution would reject with, and a throttled or unavailable Torii
+    names its retry delay in ``details["retry_after_seconds"]``. Any other body
+    leaves all three ``None``. The reject code is the ``x-iroha-reject-code``
+    header whenever Torii sends one, and otherwise ``details["reject_code"]``.
+    """
 
     staking_preparation_body: bytes
+    staking_preparation_code: Optional[str]
+    staking_preparation_message: Optional[str]
+    staking_preparation_details: Optional[Dict[str, Any]]
+    staking_preparation_reject_code: Optional[str]
+
+    @classmethod
+    def from_response(cls, response: requests.Response, body: bytes) -> _StakingPreparationHTTPError:
+        """Classify one bounded non-200 body without reading the stream again."""
+
+        envelope = decode_typed_error_envelope_v1(response.headers.get("Content-Type"), body)
+        code, message, details = (None, None, None) if envelope is None else envelope
+        detail = "" if envelope is None else f": {code}: {message}"
+        error = cls(f"staking preparation HTTP {response.status_code}{detail}", response=response)
+        error.staking_preparation_body = body
+        error.staking_preparation_code = code
+        error.staking_preparation_message = message
+        error.staking_preparation_details = details
+        header_reject_code = (response.headers.get("x-iroha-reject-code") or "").strip() or None
+        detail_reject_code = None if details is None else details.get("reject_code")
+        error.staking_preparation_reject_code = header_reject_code or detail_reject_code
+        return error
 
 
 class ToriiClient(
@@ -12187,6 +12187,8 @@ class ToriiClient(
         """Submit a Norito-encoded transaction payload to `/v1/pipeline/transactions`.
 
         Raises :class:`DataModelMismatchError` when the node data model version mismatches.
+        A failure carrying Torii's canonical error envelope raises a ``ToriiError``
+        whose ``code`` and ``message`` are the envelope's.
         """
 
         self._ensure_data_model_validation()
@@ -12199,7 +12201,11 @@ class ToriiClient(
                 "Accept": "application/x-norito, application/json",
             },
         )
-        self._expect_status(response, {200, 201, 202, 204})
+        self._expect_status(
+            response,
+            {200, 201, 202, 204},
+            decode_error_envelope=decode_typed_error_envelope_v1,
+        )
         receipt = type(self)._maybe_transaction_receipt(response)
         if receipt is not None:
             return receipt
@@ -12305,7 +12311,11 @@ class ToriiClient(
             allow_retry=False,
             allow_redirects=False,
         )
-        self._expect_status(transaction_response, {200})
+        self._expect_status(
+            transaction_response,
+            {200},
+            decode_error_envelope=decode_typed_error_envelope_v1,
+        )
         transaction_response_bytes = self._native_query_response_bytes(
             transaction_response,
             "committed transaction query",
@@ -12894,6 +12904,81 @@ class ToriiClient(
         """
 
         return self._get_dataspace_visible_response(path, params=params)
+
+    def get_state_rows_proof(
+        self, height: int, rows: list[dict[str, str]], *, canonical_auth: ToriiCanonicalRequestAuth,
+    ) -> bytes:
+        """Fetch a signed, bounded generic State lookup batch as an unverified Norito frame."""
+        if type(height) is not int or not 2 <= height <= 2**64 - 1:
+            raise ValueError("height must be a certified non-genesis height")
+        _validate_state_row_selectors(rows)
+        data = self._encode_json_body({"rows": rows})
+        if len(data) > 64 * 1024:
+            raise ValueError("State row proof request exceeds 64 KiB")
+        response = self._account_request(
+            "POST", f"/v1/ledger/state-proof/{height}", canonical_auth=canonical_auth, data=data,
+            headers={"Accept": "application/x-norito", "Accept-Encoding": "identity",
+                     "Cache-Control": "no-store"},
+            stream=True, context="State row proof",
+        )
+        expect_status_without_body(response, (200,), "State row proof")
+        return read_bounded_identity_response(
+            response, 32 * 1024 * 1024, "State row proof", expected_content_type="application/x-norito",
+        )
+
+    def get_ironwood_pool_context(
+        self, height: int, *, canonical_auth: ToriiCanonicalRequestAuth,
+        checkpoint_hex: str, proof_frames_hex: list[str], network_id_hex: str,
+        chain_discriminant: int, pool_id_hex: str, asset_definition_id: str,
+        payer_account_id: str, expected_profile_digest_hex: str, expected_schema: "IronwoodStateSchemaV1",
+        previous: Optional[IronwoodPoolContext] = None,
+    ) -> IronwoodPoolContext:
+        """Verify the pool and balance rows at a fixed certified height.
+
+        If the selected cut becomes unavailable between requests, start preparation again
+        with fresh finality. A previous verified context supplies speculative selectors.
+        Changed dependencies are fetched and authenticated at the same height.
+        """
+        from . import crypto
+
+        page = crypto._ironwood_finality_page(checkpoint_hex, proof_frames_hex, network_id_hex, height)
+        pins = dict(
+            verified=page,
+            network_id_hex=network_id_hex, chain_discriminant=chain_discriminant,
+            pool_id_hex=pool_id_hex, asset_definition_id=asset_definition_id,
+            payer_account_id=payer_account_id, expected_schema=expected_schema,
+        )
+        def fetch(rows: list[dict[str, str]]) -> bytes:
+            return self.get_state_rows_proof(height, rows, canonical_auth=canonical_auth)
+
+        if previous is None:
+            pool_rows = fetch(crypto._ironwood_pool_selectors(pool_id_hex))
+            details, plan = crypto._ironwood_balance_selectors(pool_rows, **pins)
+            balance_rows = fetch(details)
+            originals = (pool_rows, balance_rows)
+        else:
+            plan = previous._read_plan
+            predicted = json.loads(plan.request(network_id_hex, chain_discriminant, pool_id_hex,
+                asset_definition_id, payer_account_id, expected_schema))["rows"]
+            primary = fetch(predicted)
+            next_plan, missing, pool_rows, balance_rows = crypto._ironwood_warm_rows(
+                plan, primary, None, **pins,
+            )
+            originals = (primary,)
+            if balance_rows is None:
+                supplement = fetch(missing)
+                next_plan, _, pool_rows, balance_rows = crypto._ironwood_warm_rows(
+                    plan, primary, supplement, **pins,
+                )
+                originals += (supplement,)
+                if balance_rows is None:
+                    raise ValueError("supplementary State proof misses a required row")
+            plan = next_plan
+        verified = json.loads(page.verify_rows(pool_rows, balance_rows, chain_discriminant, pool_id_hex,
+            asset_definition_id, payer_account_id, expected_profile_digest_hex, expected_schema))
+        if verified["height"] != height:
+            raise ValueError("Ironwood proofs differ from the requested height")
+        return IronwoodPoolContext(pool_rows, balance_rows, verified, originals, plan)
 
     def get_explorer_metrics(self) -> Optional[Any]:
         """Fetch `/v1/explorer/metrics`. Returns `None` when telemetry is gated."""
@@ -13696,6 +13781,7 @@ class ToriiClient(
             body=b"",
             timestamp_ms=signer_auth.timestamp_ms,
             nonce=signer_auth.nonce,
+            public_key=signer_auth.public_key,
         )
         for name, value in signed_headers.items():
             _set_exact_header(final_headers, name, value)
@@ -14059,6 +14145,7 @@ class ToriiClient(
             body=body,
             timestamp_ms=signer_auth.timestamp_ms,
             nonce=signer_auth.nonce,
+            public_key=signer_auth.public_key,
         )
         for name, value in signed_headers.items():
             _set_exact_header(final_headers, name, value)
@@ -14458,7 +14545,12 @@ class ToriiClient(
         cursor: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> bytes:
-        """Return Norito-encoded `PorChallengeStatusV1` records for the given filters."""
+        """Return Norito-encoded `PorChallengeStatusV1` records for the given filters.
+
+        A failure carrying Torii's canonical error envelope raises a ``ToriiError``
+        whose ``code`` and ``message`` are the envelope's; the export and weekly
+        report reads below behave the same way.
+        """
 
         params = _build_sorafs_por_status_params(
             manifest_hex, provider_hex, epoch, status, limit, max_bytes, cursor
@@ -14470,7 +14562,9 @@ class ToriiClient(
             headers={"Accept": "application/x-norito"},
             timeout=timeout,
         )
-        self._expect_status(response, (200,))
+        self._expect_status(
+            response, (200,), decode_error_envelope=decode_typed_error_envelope_v1
+        )
         return response.content
 
     def export_sorafs_por_status(
@@ -14495,7 +14589,9 @@ class ToriiClient(
             headers={"Accept": "application/x-norito"},
             timeout=timeout,
         )
-        self._expect_status(response, (200,))
+        self._expect_status(
+            response, (200,), decode_error_envelope=decode_typed_error_envelope_v1
+        )
         return response.content
 
     def get_sorafs_por_weekly_report(
@@ -14513,7 +14609,9 @@ class ToriiClient(
             headers={"Accept": "application/x-norito"},
             timeout=timeout,
         )
-        self._expect_status(response, (200,))
+        self._expect_status(
+            response, (200,), decode_error_envelope=decode_typed_error_envelope_v1
+        )
         return response.content
 
     def get_sorafs_por_ingestion_status(
@@ -15754,6 +15852,13 @@ class ToriiClient(
         after completion or failure. A private Requests worker owns blocking
         I/O under the original absolute deadline on POSIX. Unsupported custom
         Sessions/adapters are rejected before dispatch; there is no fallback.
+
+        A non-200 raises ``requests.HTTPError`` retaining the bounded body as
+        ``staking_preparation_body``. A plan that committed state refuses is
+        HTTP 409 whose ``staking_preparation_code`` and
+        ``staking_preparation_reject_code`` are ``staking_preparation_refused``
+        and whose ``staking_preparation_message`` is the exact reason execution
+        would reject with; any canonical Torii error envelope is decoded so.
         """
         started_ns = time.monotonic_ns()
         from .requests_deadline import _remaining, check_preparation_inputs
@@ -15786,9 +15891,7 @@ class ToriiClient(
             if length is not None and int(length) != len(raw):
                 raise ValueError("staking preparation response length mismatch")
             if response.status_code != 200:
-                error = _StakingPreparationHTTPError(f"staking preparation HTTP {response.status_code}", response=response)
-                error.staking_preparation_body = raw
-                raise error
+                raise _StakingPreparationHTTPError.from_response(response, raw)
             prepared = decode_staking_preparation_frame_v1(StakingPreparationV1, raw)
             validated = validate_staking_preparation_v1(prepared, request, network, xor_asset_definition_id)
             _remaining(deadline_ns)
@@ -18177,6 +18280,7 @@ class ToriiClient(
                 body=current_state_body,
                 timestamp_ms=exact_canonical_auth.timestamp_ms,
                 nonce=exact_canonical_auth.nonce,
+                public_key=exact_canonical_auth.public_key,
             ),
         }
 
@@ -19985,185 +20089,168 @@ class ToriiClient(
         return (event.data for event in iterator)
 
     # ------------------------------------------------------------------
-    # Triggers API
+    # Trigger completion history
     # ------------------------------------------------------------------
+    def _get_trigger_completions(self, query: ListQuery) -> Any:
+        """Send one operator-signed ``GET /v1/triggers/completed`` and decode its page JSON."""
+
+        context = "trigger completions query"
+        target = "/v1/triggers/completed"
+        pairs = query.to_query_pairs()
+        if pairs:
+            target = f"{target}?{urlencode(pairs)}"
+        response = self._operator_get(
+            target,
+            headers={"Accept": "application/json"},
+            stream=True,
+            context=context,
+        )
+        return self._decode_collection_response(response, context)
+
+    def _trigger_completions(self) -> _TriggerCompletionsCollection:
+        return _TriggerCompletionsCollection(
+            self,
+            "/v1/triggers/completed",
+            TriggerCompletionRecord.from_payload,
+            "trigger completions",
+            "trigger_completions",
+        )
+
+    @overload
     def list_trigger_completions(
         self,
         *,
+        filter: Optional[FilterLike] = None,
+        select: None = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
         trigger_id: Optional[str] = None,
-        entrypoint_hash: Optional[str] = None,
         outcome: Optional[str] = None,
         from_height: Optional[int] = None,
         to_height: Optional[int] = None,
-        limit: Optional[int] = None,
-        scan_limit_blocks: Optional[int] = None,
-    ) -> TriggerCompletionList:
-        """Read typed, step-indexed trigger completion evidence."""
+    ) -> Page[TriggerCompletionRecord]: ...
 
-        params: Dict[str, Any] = {}
-        trigger_id_value = _normalize_optional_string(
-            trigger_id,
-            "list_trigger_completions.trigger_id",
-        )
-        if trigger_id_value is not None:
-            params["id"] = trigger_id_value
-        entrypoint_hash_value = _normalize_optional_string(
-            entrypoint_hash,
-            "list_trigger_completions.entrypoint_hash",
-        )
-        if entrypoint_hash_value is not None:
-            params["entrypoint_hash"] = entrypoint_hash_value
-        if outcome is not None:
-            if not isinstance(outcome, str):
-                raise TypeError("list_trigger_completions.outcome must be a string")
-            outcome_value = outcome.strip().lower()
-            if outcome_value not in {"all", "success", "failure"}:
-                raise ValueError(
-                    "list_trigger_completions.outcome must be all, success, or failure"
-                )
-            params["outcome"] = outcome_value
-        for name, value, allow_zero in (
-            ("from_height", from_height, True),
-            ("to_height", to_height, True),
-            ("limit", limit, False),
-            ("scan_limit_blocks", scan_limit_blocks, False),
-        ):
-            if isinstance(value, bool):
-                raise TypeError(f"list_trigger_completions.{name} must be an integer")
-            normalized = _coerce_int(
-                value,
-                f"list_trigger_completions.{name}",
-                allow_zero=allow_zero,
-            )
-            if normalized is not None:
-                if normalized > 0xFFFFFFFFFFFFFFFF:
-                    raise ValueError(f"list_trigger_completions.{name} must fit in a u64")
-                params[name] = normalized
-
-        payload = self.request_json(
-            "GET",
-            "/v1/triggers/completed",
-            params=params or None,
-            expected_status=(200,),
-        )
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("trigger completion endpoint returned malformed payload")
-        return TriggerCompletionList.from_payload(payload)
-
-    def list_triggers(
+    @overload
+    def list_trigger_completions(
         self,
         *,
-        namespace: Optional[str] = None,
-        authority: Optional[str] = None,
+        filter: Optional[FilterLike] = None,
+        select: Sequence[Union[str, Field]],
         limit: Optional[int] = None,
-        offset: Optional[int] = None,
-    ) -> Optional[Any]:
-        """GET `/v1/triggers` with optional filtering."""
+        cursor: Optional[str] = None,
+        trigger_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        from_height: Optional[int] = None,
+        to_height: Optional[int] = None,
+    ) -> Page[Dict[str, Any]]: ...
 
-        params: Dict[str, Any] = {}
-        namespace_value = _normalize_optional_string(namespace, "list_triggers.namespace")
-        if namespace_value is not None:
-            params["namespace"] = namespace_value
-        authority_value = _normalize_optional_string(authority, "list_triggers.authority")
-        if authority_value is not None:
-            params["authority"] = authority_value
-        limit_value = _coerce_int(limit, "list_triggers.limit") if limit is not None else None
-        if limit_value is not None:
-            params["limit"] = limit_value
-        offset_value = (
-            _coerce_int(offset, "list_triggers.offset", allow_zero=True)
-            if offset is not None
-            else None
-        )
-        if offset_value is not None:
-            params["offset"] = offset_value
-        return self.request_json(
-            "GET",
-            "/v1/triggers",
-            params=params or None,
-            expected_status=(200,),
-        )
-
-    def list_triggers_typed(
+    def list_trigger_completions(
         self,
         *,
-        namespace: Optional[str] = None,
-        authority: Optional[str] = None,
+        filter: Optional[FilterLike] = None,
+        select: Optional[Sequence[Union[str, Field]]] = None,
         limit: Optional[int] = None,
-        offset: Optional[int] = None,
-    ) -> TriggerListPage:
-        """Typed wrapper for :meth:`list_triggers`."""
+        cursor: Optional[str] = None,
+        trigger_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        from_height: Optional[int] = None,
+        to_height: Optional[int] = None,
+    ) -> Union[Page[TriggerCompletionRecord], Page[Dict[str, Any]]]:
+        """One page of the trigger completion history (``GET /v1/triggers/completed``).
 
-        payload = self.list_triggers(
-            namespace=namespace,
-            authority=authority,
-            limit=limit,
-            offset=offset,
+        Operator route: the request is signed with the client's
+        ``operator_signing_context`` and sent once. The route is a history
+        collection of the Torii collection contract: it takes ``filter``,
+        ``select``, ``limit`` and ``cursor``, returns rows newest first by
+        ``block_height``, ``output_index`` and ``completion_index``, and has no
+        ``sort``, total or aggregate. A page has a bounded scan budget, so it may
+        hold fewer than ``limit`` rows, or none, and still carry a
+        ``next_cursor``: pass it back as ``cursor`` with the same filter, or use
+        :meth:`iter_trigger_completions`.
+
+        ``trigger_id``, ``outcome`` (``"Success"`` or ``"Failure"``),
+        ``from_height`` and ``to_height`` are shorthands joined to ``filter`` as
+        the conjuncts ``trigger_id = …``, ``outcome = …``, ``block_height >= …``
+        and ``block_height <= …``; height bounds also bound the blocks a page
+        examines. Rows are :class:`TriggerCompletionRecord`; with ``select`` they
+        are JSON objects holding exactly the selected fields. Invalid controls
+        raise :class:`~iroha_torii_client.list_query.ListQueryError` before any
+        request, and Torii's rejections raise ``ToriiQueryError``.
+        """
+
+        collection = self._trigger_completions()
+        merged = _trigger_completions_filter(
+            filter,
+            trigger_id=trigger_id,
+            outcome=outcome,
+            from_height=from_height,
+            to_height=to_height,
         )
-        if payload is None:
-            return TriggerListPage(items=[], total=0)
-        return TriggerListPage.from_payload(payload)
+        if select is None:
+            return collection.list(filter=merged, limit=limit, cursor=cursor)
+        return collection.rows(filter=merged, select=select, limit=limit, cursor=cursor)
 
-    def get_trigger(self, trigger_id: str) -> Optional[Any]:
-        """GET `/v1/triggers/{trigger_id}` and return the stored trigger or `None` when missing."""
+    @overload
+    def iter_trigger_completions(
+        self,
+        *,
+        filter: Optional[FilterLike] = None,
+        select: None = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        trigger_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        from_height: Optional[int] = None,
+        to_height: Optional[int] = None,
+    ) -> Iterator[TriggerCompletionRecord]: ...
 
-        normalized_id = _require_non_empty_string(trigger_id, "trigger_id")
-        return self.request_json(
-            "GET",
-            f"/v1/triggers/{normalized_id}",
-            expected_status=(200, 404),
+    @overload
+    def iter_trigger_completions(
+        self,
+        *,
+        filter: Optional[FilterLike] = None,
+        select: Sequence[Union[str, Field]],
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        trigger_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        from_height: Optional[int] = None,
+        to_height: Optional[int] = None,
+    ) -> Iterator[Dict[str, Any]]: ...
+
+    def iter_trigger_completions(
+        self,
+        *,
+        filter: Optional[FilterLike] = None,
+        select: Optional[Sequence[Union[str, Field]]] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        trigger_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        from_height: Optional[int] = None,
+        to_height: Optional[int] = None,
+    ) -> Union[Iterator[TriggerCompletionRecord], Iterator[Dict[str, Any]]]:
+        """Lazily yield every matching trigger completion, newest first.
+
+        Takes the controls of :meth:`list_trigger_completions` (``limit`` is the
+        page size, ``cursor`` resumes an earlier read) and follows every
+        ``next_cursor`` until it is null, through short and empty pages. Each
+        page is a separately signed request; breaking out of the loop stops
+        issuing them.
+        """
+
+        collection = self._trigger_completions()
+        merged = _trigger_completions_filter(
+            filter,
+            trigger_id=trigger_id,
+            outcome=outcome,
+            from_height=from_height,
+            to_height=to_height,
         )
+        if select is None:
+            return collection.iter(filter=merged, limit=limit, cursor=cursor)
+        return collection.iter_rows(filter=merged, select=select, limit=limit, cursor=cursor)
 
-    def get_trigger_typed(self, trigger_id: str) -> Optional[TriggerRecord]:
-        """Typed wrapper for :meth:`get_trigger`."""
-
-        payload = self.get_trigger(trigger_id)
-        if payload is None:
-            return None
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("trigger endpoint returned non-object payload")
-        return TriggerRecord.from_payload(payload)
-
-    def register_trigger(self, trigger: Mapping[str, Any]) -> Optional[Any]:
-        """POST `/v1/triggers` with a trigger registration payload."""
-
-        if not isinstance(trigger, Mapping):
-            raise TypeError("trigger must be a mapping")
-        return self.request_json(
-            "POST",
-            "/v1/triggers",
-            json_body=dict(trigger),
-            expected_status=(200, 201, 202),
-        )
-
-    def register_trigger_typed(
-        self, trigger: Mapping[str, Any]
-    ) -> Optional[TriggerMutationResponse]:
-        """Typed wrapper for :meth:`register_trigger`."""
-
-        payload = self.register_trigger(trigger)
-        if payload is None:
-            return None
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("trigger registration returned malformed payload")
-        return TriggerMutationResponse.from_payload(payload)
-
-    def delete_trigger(self, trigger_id: str) -> Optional[Any]:
-        """DELETE `/v1/triggers/{trigger_id}`."""
-
-        response = self._request("DELETE", f"/v1/triggers/{trigger_id}")
-        self._expect_status(response, {200, 202, 204, 404})
-        return self._maybe_json(response)
-
-    def delete_trigger_typed(self, trigger_id: str) -> Optional[TriggerMutationResponse]:
-        """Typed wrapper for :meth:`delete_trigger`."""
-
-        payload = self.delete_trigger(trigger_id)
-        if payload is None:
-            return None
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("trigger deletion returned malformed payload")
-        return TriggerMutationResponse.from_payload(payload)
 
 def create_torii_client(
     base_url: str,

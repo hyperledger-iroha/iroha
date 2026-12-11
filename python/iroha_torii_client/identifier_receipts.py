@@ -10,6 +10,13 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from ._account_id import (
+    AccountIdLayoutError,
+    AccountKey,
+    encode_account_id_norito,
+    read_account_controller,
+)
+
 
 def _require_exact_non_empty_string(value: Any, context: str) -> str:
     if not isinstance(value, str):
@@ -22,23 +29,11 @@ def _require_exact_non_empty_string(value: Any, context: str) -> str:
     return value
 
 
-_IDENTIFIER_COMPACT_ALGORITHM_TAGS = {
-    0x01: 0,  # Ed25519
-    0x04: 1,  # secp256k1
-    0x03: 2,  # BLS normal
-    0x05: 3,  # BLS small
-    0x02: 4,  # ML-DSA
-    0x0A: 5,  # GOST R 34.10-2012 256 A
-    0x0B: 6,  # GOST R 34.10-2012 256 B
-    0x0C: 7,  # GOST R 34.10-2012 256 C
-    0x0D: 8,  # GOST R 34.10-2012 512 A
-    0x0E: 9,  # GOST R 34.10-2012 512 B
-    0x0F: 10,  # SM2
-}
-
 _IDENTIFIER_PUBLIC_KEY_MULTICODEC = {
     0xED: "ed25519",
     0xEE: "ml-dsa",
+    0x1212: "ml-dsa-87",
+    0x300011: "aigis-sig2-sm3",
     0xEA: "bls_normal",
     0xE7: "secp256k1",
     0xEB: "bls_small",
@@ -390,28 +385,15 @@ def _identifier_account_id_payload(
     if "@" in literal:
         raise ValueError("payload.account_id must be a canonical I105 account id")
     canonical = decode_i105(literal)
-    if len(canonical) < 4:
-        raise ValueError("payload.account_id contains an invalid account address payload")
-    controller_tag = canonical[1]
-    if controller_tag != 0:
-        raise ValueError(
-            "payload.account_id multisig controllers are not supported by this verifier"
-        )
-    curve_id = canonical[2]
-    key_len = canonical[3]
-    public_key = canonical[4:]
-    if len(public_key) != key_len:
-        raise ValueError("payload.account_id contains an invalid single-key controller")
     try:
-        compact_tag = _IDENTIFIER_COMPACT_ALGORITHM_TAGS[curve_id]
-    except KeyError as exc:
-        raise ValueError(
-            f"payload.account_id uses unsupported public-key curve {curve_id}"
-        ) from exc
-    public_key_payload = _identifier_byte_vec(bytes((compact_tag,)) + public_key)
-    return _identifier_u32(0, "payload.account_id.controller") + _identifier_sized_field(
-        public_key_payload
-    )
+        if not isinstance(read_account_controller(canonical), AccountKey):
+            raise ValueError(
+                "payload.account_id multisig controllers are not supported by this verifier"
+            )
+        return encode_account_id_norito(canonical)
+    except AccountIdLayoutError as error:
+        verb = "uses" if str(error).startswith("unsupported") else "contains an"
+        raise ValueError(f"payload.account_id {verb} {error}") from error
 
 
 def _identifier_normalize_attestation(attestation: Any) -> Dict[str, Any]:

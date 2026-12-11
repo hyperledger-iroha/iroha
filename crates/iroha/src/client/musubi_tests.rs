@@ -30,7 +30,7 @@ fn transaction_boundary_exact_release_json_fits_the_musubi_query_cap() {
             .parse()
             .expect("maximal fixture name")
     }
-    fn near_limit_account() -> (AccountId, KeyPair) {
+    fn near_limit_account() -> (AccountId, MultisigPolicy, KeyPair) {
         let members = (0_u16..256)
             .map(|index| {
                 let mut seed = [0xC7; 32];
@@ -42,10 +42,9 @@ fn transaction_boundary_exact_release_json_fits_the_musubi_query_cap() {
             })
             .collect::<Vec<_>>();
         for count in (1..=members.len()).rev() {
-            let account = AccountId::new_multisig(
-                MultisigPolicy::new(1, members[..count].to_vec())
-                    .expect("near-limit account policy"),
-            );
+            let policy = MultisigPolicy::new(1, members[..count].to_vec())
+                .expect("near-limit account policy");
+            let account = AccountId::new_multisig(policy.clone());
             let encoded =
                 norito::to_bytes(&account).expect("near-limit account canonical encoding");
             if encoded.len() <= MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 {
@@ -59,7 +58,7 @@ fn transaction_boundary_exact_release_json_fits_the_musubi_query_cap() {
                 signer_seed[..2].copy_from_slice(&0_u16.to_le_bytes());
                 let signer = KeyPair::try_from_seed(signer_seed.to_vec(), Algorithm::Ed25519)
                     .expect("near-limit account signer");
-                return (account, signer);
+                return (account, policy, signer);
             }
         }
         panic!("at least one multisig member must fit the Musubi account bound");
@@ -202,7 +201,7 @@ fn transaction_boundary_exact_release_json_fits_the_musubi_query_cap() {
     let network_id = test_network_id();
     let namespace = MusubiNamespaceV1::new(&format!("{root_domain_text}.n"))
         .expect("maximal domain-qualified namespace");
-    let (publisher, publisher_signer) = near_limit_account();
+    let (publisher, publisher_policy, publisher_signer) = near_limit_account();
     let transaction_frame_len = |dependency_count: usize| {
         let publication = publication_for(dependency_count);
         publication
@@ -217,7 +216,8 @@ fn transaction_boundary_exact_release_json_fits_the_musubi_query_cap() {
         )
         .with_instructions([instruction]);
         builder.set_creation_time(Duration::from_millis(1));
-        let signed = builder.sign_multisig([publisher_signer.private_key()]);
+        let signed =
+            builder.sign_multisig_with_policy(&publisher_policy, [publisher_signer.private_key()]);
         norito::encode_canonical(&signed)
             .expect("canonical signed publication transaction frame")
             .len()

@@ -27,7 +27,7 @@ from iroha_python.crypto import Ed25519KeyPair, NetworkId
 NETWORK_ID = NetworkId.from_bytes(bytes([0xA5]) * 32)
 ACCOUNT_PUBLIC_KEY = Ed25519KeyPair.from_private_key(bytes([0x31]) * 32).public_key
 ACCOUNT_ID = AccountAddress.from_account(
-    public_key=ACCOUNT_PUBLIC_KEY,
+    algorithm="ed25519", public_key=ACCOUNT_PUBLIC_KEY,
 ).to_i105(0x02F1)
 ACCOUNT_HEADER = AccountAddress.parse_encoded(
     ACCOUNT_ID, expected_discriminant=0x02F1

@@ -24,12 +24,14 @@ COLUMNAR = "crates/norito/src/columnar.rs"
 DERIVE = "crates/norito_derive/src/lib.rs"
 ATTRS = "crates/norito_derive/src/attribute_helpers.rs"
 JSON_WRITER = "crates/norito_derive/src/json_write_bounded.rs"
+JSON_BOUNDED = "crates/norito/src/json/bounded.rs"
+JSON_PARSER = "crates/norito/src/lib.rs"
 IDENTITY = "crates/norito/src/schema/identity.rs"
 IDENTITY_DERIVE = "crates/norito_derive/src/schema_identity.rs"
 CODEGEN = "crates/norito_derive/src/tests/deserialize_codegen.rs"
 COUNT_TESTS = "crates/norito/src/core/counting_tests.rs"
 ENCODER_TESTS = "crates/norito/src/core/encoder_tests.rs"
-OWNERS = (CORE, ENCODER, FRAMES, COLUMNAR, DERIVE, ATTRS, JSON_WRITER, IDENTITY, IDENTITY_DERIVE)
+OWNERS = (CORE, ENCODER, FRAMES, COLUMNAR, DERIVE, ATTRS, JSON_WRITER, JSON_BOUNDED, JSON_PARSER, IDENTITY, IDENTITY_DERIVE)
 SOURCE_FILES = (*OWNERS, CODEGEN, COUNT_TESTS, ENCODER_TESTS)
 RAW_STRING_START = re.compile(r'(?:b?r)(#*)"')
 
@@ -245,12 +247,21 @@ def has_literal_syntax(source: str, attribute: str) -> bool:
     return any(re.sub(r"\s+", "", masked[match.start():match.end()]) == expected for match in re.finditer(pattern, source))
 
 
+def selects_complete_layout(item: Function) -> bool:
+    """The size-selection owner yields either complete encoded layout as the chosen value.
+
+    Callers that fall back to AoS when NCB is not representable pass an `aos::...`
+    expression, and an early NCB return passes only the NCB arm; neither compares sizes.
+    """
+    return "(ADAPTIVE_TAG_NCB,ncb)" in item.code and "(ADAPTIVE_TAG_AOS,aos)" in item.code
+
+
 def validate_columnar(sources: dict[str, str]) -> None:
     code = _mask_non_code(production(sources[COLUMNAR]))
     for name, expected in COLUMNAR_WIRE_VALUES.items():
         match = re.search(rf"\bconst\s+{name}\s*:\s*u8\s*=\s*(0x[0-9A-Fa-f]+|[0-9]+)(?:u8)?\s*;", code)
         require(match is not None and int(match.group(1), 0) == expected, f"columnar.wire_value:{name}")
-    selection = role(sources, COLUMNAR, lambda item: "ADAPTIVE_TAG_NCB,ncb" in item.code and "ADAPTIVE_TAG_AOS,aos" in item.code, "columnar.selection_owner")
+    selection = role(sources, COLUMNAR, selects_complete_layout, "columnar.selection_owner")
     require("ifncb_len<aos_len{(ADAPTIVE_TAG_NCB,ncb)}else{(ADAPTIVE_TAG_AOS,aos)}" in selection.code, "columnar.aos_wins_equal_length")
     require(has_literal_syntax(selection.raw_body, '#[cfg(feature="adaptive-telemetry")]') and has_literal_syntax(selection.raw_body, '#[cfg(feature="adaptive-telemetry-log")]'), "columnar.telemetry_feature_isolation")
     utf8 = role(sources, COLUMNAR, lambda item: "simdutf8::basic::from_utf8" in item.code, "columnar.utf8_owner")
@@ -262,12 +273,68 @@ def validate_columnar(sources: dict[str, str]) -> None:
 def encoding_roles(sources: dict[str, str]) -> dict[str, Function]:
     """Find the current scoped encoder operations without pinning private names."""
     predicates = {
-        "count_destination": lambda item: "->Result<bool,Error>" in item.signature and "EncoderSink::Counting" in item.code,
+        "count_destination": lambda item: "length:usize)->Result<bool,Error>" in item.signature and "EncoderSink::Counting" in item.code,
         "count_kind": lambda item: "->bool" in item.signature and "EncoderSink::Counting" in item.code,
         "count_constructor": lambda item: "LengthCountingWriter" in item.signature and "->Self" in item.signature,
         "exact_scope": lambda item: "FnOnce(&mutSelf)->Result<(),Error>" in item.signature,
+        # Single-pass framing: a child serialized once into the destination, prefix patched after.
+        # It takes the prefix rule; a staged child of a measured field takes its measured length.
+        "framed_child": lambda item: "value:&dynsuper::SerializePayload" in item.signature and "prefix:super::LengthPrefix" in item.signature and "->Result<bool,Error>" in item.signature,
+        "in_place_destination": lambda item: "->Option<&mutVec<u8>>" in item.signature,
     }
     return {name: role(sources, ENCODER, predicate, f"encoding.{name}_owner") for name, predicate in predicates.items()}
+
+
+def validate_replayed_measurement(measure: Function, recording: re.Match | None) -> None:
+    """A field measurement replays a recorded child length only while the table holds one.
+
+    Destinations that do not stream an immutable source, and encoders without a table,
+    measure the child themselves; otherwise the counting pass measures and records.
+    """
+    fallback = re.escape("returnsuper::encoded_payload_len(value);")
+    streams = r"EncoderSink::(?:Writer|Scratch)\(_\)"
+    require(
+        recording is not None
+        and re.match(rf"if!matches!\(self\.sink,(?:{streams}\|)*{streams}\)\{{{fallback}\}}letSome\(lengths\)=self\.lengths\.as_deref_mut\(\)else\{{{fallback}\}};", measure.code) is not None
+        and f"letlength=super::{recording.group(1)}(value,Some(lengths))?;" in measure.code
+        and measure.code.endswith("Ok(length)"),
+        "encoding.measure_child_actual_fallback",
+    )
+    replay = re.search(r"iflengths\.next<lengths\.used\{letlength=lengths\.entries\[lengths\.next\];lengths\.next\+=1;returnOk\(length\);\}", measure.code)
+    require(replay is not None and measure.code.count("lengths.entries[") == 1 and measure.code.count("returnOk(") == 1, "encoding.measure_child_replays_recorded_only")
+
+
+def validate_staged_child(staged: Function) -> None:
+    """A staged field fills exactly its measured length before it reaches the destination."""
+    require(staged.code.startswith("ifself.field_buffer.is_none()||super::encode_work::thread_accounting_active()||super::decode_limits_active(){returnOk(false);}"), "encoding.staged_child_declines_untrusted")
+    require(
+        "take_if(|bytes|measured<=bytes.len())" in staged.code
+        and "bytes:&mutscratch[..measured]" in staged.code
+        and staged.code.count("value.serialize(") == 1
+        and "self.rejected_write|=child.rejected_write||used==usize::MAX;" in staged.code
+        and "letresult=ifself.rejected_write{Err(Error::LengthMismatch)}" in staged.code
+        and "ifused!=measured{returnErr(Error::LengthMismatch);}" in staged.code
+        and staged.code.count("self.write_all(") == 1
+        and "self.write_all(&scratch[..measured])" in staged.code,
+        "encoding.staged_child_exact_fill",
+    )
+
+
+def validate_immutable_payload(sources: dict[str, str]) -> None:
+    """Length tables and field buffers exist only for an unbounded stream of an immutable source."""
+    entries = [item for item in functions(production(sources[ENCODER])) if "ChildLengths{" in item.code]
+    require(len(entries) <= 1, "encoding.immutable_payload_owner")
+    if not entries:
+        return
+    entry = entries[0]
+    require(
+        entry.code.startswith("ifself.limit.is_some()||self.rejected_write||self.lengths.is_some()||super::encode_work::thread_accounting_active()||super::decode_limits_active(){returnvalue.serialize(self);}")
+        and "letEncoderSink::Writer(destination)=&mutself.sinkelse{returnvalue.serialize(self);};" in entry.code,
+        "encoding.immutable_payload_declines_bounds",
+    )
+    # One emission, after which every recorded length must have been consumed.
+    emission = re.search(r"letresult=value\.serialize\(&mut(\w+)\);self\.rejected_write=\1\.rejected_write;result\?;ifself\.rejected_write\|\|lengths\.next!=lengths\.used\{returnErr\(Error::LengthMismatch\);\}Ok\(\(\)\)$", entry.code)
+    require(emission is not None and entry.code.count("value.serialize(") == 3, "encoding.immutable_payload_consumes_every_length")
 
 
 def validate_encoding(sources: dict[str, str]) -> None:
@@ -277,14 +344,50 @@ def validate_encoding(sources: dict[str, str]) -> None:
     require(kind.code == "matches!(self.sink,EncoderSink::Counting(_))" and re.match(rf"super::encode_work::\w+\(0\)\?;if!self\.{kind.name}\(\)\{{returnOk\(false\);\}}", skip.code) is not None, "encoding.count_destination_isolation")
     factory_call = re.fullmatch(r"Self::(\w+)\(EncoderSink::Counting\(counter\)\)", constructor.code)
     require(factory_call is not None, "encoding.count_constructor_destination")
+    # A single-pass child declines every destination whose bytes it cannot place and patch:
+    # rejected or work-accounted writes, enclosing bounds, and streams.
+    child = owners["framed_child"]
+    require(child.code.startswith("ifself.rejected_write||super::encode_work::thread_accounting_active(){returnOk(false);}"), "encoding.framed_child_declines_untrusted")
+    # Further disjuncts of the bounded decline can only add declines.
+    require(re.search(r"ifself\.limit\.is_some\(\)(?:\|\|[^{}]*)?\{returnOk\(false\);\}", child.code) is not None, "encoding.framed_child_declines_bounds")
+    require("EncoderSink::Writer(_)|EncoderSink::Compare(_)=>returnOk(false)" in child.code, "encoding.framed_child_declines_streams")
+    require(child.code.count("value.serialize(self)?;") == 1, "encoding.framed_child_single_emission")
+    after_child = child.code.split("value.serialize(self)?;", 1)[1]
+    require(after_child.startswith("ifself.rejected_write{returnErr(Error::LengthMismatch);}"), "encoding.framed_child_rejects_overrun")
+    patch_call = re.search(r"EncoderSink::Buffer\(buffer\)=>(\w+)\(buffer,prefix_at,reserved,compact\)\?", child.code)
+    require(patch_call is not None and f"{patch_call.group(1)}(&mutsink.buf,prefix_at,reserved,compact)?" in child.code, "encoding.framed_child_patches_written_length")
+    patch = operation(sources, ENCODER, patch_call.group(1))
+    require(".filter(|body_at|*body_at<=buffer.len())" in patch.code and "letlength=buffer.len()-body_at;" in patch.code, "encoding.prefix_patch_uses_written_length")
+    require("letlength=counter.len.checked_sub(prefix_at)" in child.code and "counter.add(prefix_len)?;" in child.code, "encoding.framed_child_counts_counted_length")
+    in_place = owners["in_place_destination"]
+    declined_sinks = set()
+    for arm in re.findall(r"((?:EncoderSink::\w+\(_\)\|)*EncoderSink::\w+\(_\))=>None", in_place.code):
+        declined_sinks.update(re.findall(r"EncoderSink::(\w+)\(_\)", arm))
+    require(in_place.code.startswith("ifself.limit.is_some()||self.rejected_write||super::encode_work::thread_accounting_active(){returnNone;}") and {"Writer", "Counting", "Compare"} <= declined_sinks, "encoding.in_place_declines_untrusted")
+    # The public measurement either counts itself or delegates, without a length table, to
+    # the counting pass that can also record child lengths.
     counter = operation(sources, CORE, "encoded_payload_len")
-    require(f"Encoder::{constructor.name}(" in counter.code and "value.serialize(&mutencoder)?" in counter.code and ".finish()?" in counter.code and "validate_header_flags(flags)?" in counter.code, "encoding.actual_measurement")
+    delegate = re.fullmatch(r"(\w+)\(value,None\)", counter.code)
+    measurement = operation(sources, CORE, delegate.group(1)) if delegate else counter
+    require(f"Encoder::{constructor.name}(" in measurement.code and "value.serialize(&mutencoder)?" in measurement.code and ".finish()?" in measurement.code and "validate_layout_code(flags)?" in measurement.code, "encoding.actual_measurement")
     owned = role(sources, CORE, lambda item: f".{skip.name}(" in item.code, "encoding.measured_emission_owner")
     require(re.fullmatch(rf"ifwriter\.{skip.name}\(measured_len\)\?\{{Ok\(\(\)\)\}}else\{{writer\.{owners['exact_scope'].name}\(measured_len,\|writer\|\{{let\w+=encode_work::\w+::enter\(\)\?;value\.serialize\(writer\)\}}\)\}}", owned.code) is not None, "encoding.measured_emission_uses_scope")
     preceding = owned.source[max(0, owned.start - 20):owned.start]
     require(not re.search(r"\bpub(?:\([^)]*\))?\s*$", preceding), "encoding.measured_emission_private")
+    # Fields frame through one owner: the single-pass child, else a measurement whose length
+    # prefix is written first and whose bytes are emitted through an exact-fill stage or the
+    # measured scope.
+    framed = role(sources, CORE, lambda item: f".{child.name}(" in item.code, "encoding.framed_payload_owner")
+    measured = re.search(rf"ifwriter\.{child.name}\(value,prefix\)\?\{{returnOk\(\(\)\);\}}letmeasured_len=(?:encoded_payload_len\(value\)|writer\.(\w+)\(value\))\?;", framed.code)
+    tail = re.fullmatch(rf"letlength=u64::try_from\(measured_len\)\.map_err\(\|_\|Error::LengthMismatch\)\?;matchprefix\{{([^{{}}]*)\}}(?:ifwriter\.(\w+)\(value,measured_len\)\?\{{returnOk\(\(\)\);\}})?{re.escape(owned.name)}\(value,writer,measured_len\)", framed.code[measured.end():]) if measured else None
+    require(framed.code.startswith("validate_layout_code(") and tail is not None and "value" not in tail.group(1), "encoding.framed_payload_measured_fallback")
+    if measured.group(1):
+        validate_replayed_measurement(operation(sources, ENCODER, measured.group(1)), delegate)
+    if tail.group(2):
+        validate_staged_child(operation(sources, ENCODER, tail.group(2)))
+    validate_immutable_payload(sources)
     field = operation(sources, CORE, "write_len_prefixed")
-    require("encoded_payload_len(value)?" in field.code and f"{owned.name}(value,writer," in field.code, "encoding.field_uses_owned_measurement")
+    require(f"{framed.name}(writer,value,LengthPrefix::Layout(effective_layout_flags())" in field.code, "encoding.field_uses_owned_measurement")
     exact = operation(sources, CORE, "serialize_to_writer_exact")
     binding = re.search(r"letmut(\w+)=ExactLengthWriter::new\(writer,(\w+)\);", exact.code)
     checked = False
@@ -293,7 +396,12 @@ def validate_encoding(sources: dict[str, str]) -> None:
         checked = f"letresult=serialize_to_writer(value,&mut{writer_name});" in exact.code and bool(re.search(rf"if{writer_name}\.\w+\(\)\{{returnErr\(Error::LengthMismatch\);\}}", exact.code)) and bool(re.search(rf"{writer_name}\.\w+\(\)=={expected_name}", exact.code))
     require(checked and "result?;" in exact.code and f".{skip.name}(" not in exact.code, "encoding.public_exact_checks_output")
     frame = operation(sources, FRAMES, "write_frame_with_prefix")
-    require("encoded_frame_len(value)?" in frame.code and "prefix(writer,frame_len)?" in frame.code and f".{skip.name}(frame_len)?" in frame.code and ".ok_or(Error::NonCanonicalEncoding)" in frame.code, "encoding.frame_owned_measurement")
+    require("encoded_frame_len(value)?" in frame.code and "prefix(writer,frame_len)?" in frame.code and f".{skip.name}(frame_len)?" in frame.code and ".ok_or_else(||Error::NonCanonicalEncoding)" in frame.code, "encoding.frame_owned_measurement")
+    # An in-place frame takes its length and checksum from the bytes it actually wrote.
+    appended = role(sources, FRAMES, lambda item: "rotate_right(" in item.code and "Header::new(" in item.code, "encoding.frame_in_place_owner")
+    require(f"ifwriter.{in_place.name}().is_some(){{return{appended.name}(value,writer,flags,prefix);}}" in frame.code, "encoding.frame_in_place_only_for_buffers")
+    require(appended.code.count("value.serialize(writer)?;") == 1 and "letpayload=buffer.get(start..)" in appended.code and "letpayload_len=payload.len();" in appended.code and "letchecksum=crc64(payload);" in appended.code and "u64::try_from(payload_len)" in appended.code and ",checksum,);" in appended.code, "encoding.frame_in_place_actual_bytes")
+    require(f"letbuffer=writer.{in_place.name}().ok_or_else(||Error::NonCanonicalEncoding)?;" in appended.code, "encoding.frame_in_place_rechecks_destination")
     emission = role(sources, FRAMES, lambda item: "ExactLengthWriter::new(" in item.code and "FramedPayloadWriter" in item.code, "encoding.frame_emission_owner")
     for error in ("LengthMismatch", "ChecksumMismatch", "NonCanonicalEncoding"):
         require(f"returnErr(Error::{error});" in emission.code, f"encoding.frame_rejects:{error}")
@@ -315,7 +423,12 @@ def validate_codegen(sources: dict[str, str]) -> None:
 
     json_roots = reachable(sources, ("derive_fast_json", "derive_json_deserialize"))
     parses = [child for item in json_roots for child in functions(item.raw_body) if child.name == "parse"]
-    require(bool(parses) and all(item.code.startswith("w.ensure_document_depth()?;") for item in parses), "codegen.json_document_depth")
+    typed_read = operation(sources, JSON_PARSER, "deserialize_value")
+    require(typed_read.code.startswith("self.ensure_document_depth()?;"), "codegen.json_document_depth")
+    require(bool(parses) and all(
+        item.code.startswith("w.ensure_document_depth()?;") or item.code == "w.deserialize_value()"
+        for item in parses
+    ), "codegen.json_document_depth")
     strict_blocks = []
     for item in json_roots:
         masked = _mask_non_code(item.raw_body)
@@ -323,12 +436,45 @@ def validate_codegen(sources: dict[str, str]) -> None:
             end = closing_brace(masked, match.end() - 1)
             strict_blocks.append(compact(item.raw_body[match.end():end]))
     require(bool(strict_blocks) and all("norito::json::Error::unknown_field(" in block for block in strict_blocks), "codegen.strict_json_rejection")
-    require(any("norito::json::Error::missing_field(" in item.code for item in json_roots), "codegen.structured_missing_fields")
+    indexed = operation(sources, JSON_PARSER, "visit_indexed_object_fields")
+    require(
+        any("letdeny_unknown_fields=container_attrs.deny_unknown_fields;" in item.code
+            and ".visit_indexed_object_fields(#names,&[#(#entries),*],#deny_unknown_fields," in item.code
+            for item in json_roots)
+        and "Err(_)ifdeny_unknown_fields=>returnErr(Error::unknown_field(key))" in indexed.code,
+        "codegen.strict_indexed_fields",
+    )
+    envelope = operation(sources, JSON_PARSER, "parse_tagged_fields")
+    require(
+        any(".parse_tagged_fields(#tag_lit,#content_lit,#deny_unknown_fields)?" in item.code for item in json_roots)
+        and "ifdeny_unknown_fields{returnErr(Error::unknown_field(" in envelope.code,
+        "codegen.strict_enum_envelope",
+    )
+    required = operation(sources, JSON_PARSER, "required_field")
+    require(
+        any("norito::json::required_field(" in item.code for item in json_roots)
+        and "slot.ok_or_else(||Error::missing_field(key))" in required.code,
+        "codegen.structured_missing_fields",
+    )
     bounded = reachable(sources, ("derive_fast_json_write",))
     writers = [child for item in bounded for child in functions(item.raw_body) if child.name == "write_json_to"]
     require(bool(writers) and all("JsonWriteSink" in item.signature and "BoundedJsonError" in item.signature for item in writers), "codegen.bounded_json_sink")
     helper = role(sources, JSON_WRITER, lambda item: "JsonWriteSink::unbounded_output(" in item.code, "codegen.json_helper_owner")
-    require("BoundedJsonError::Unsupported" in helper.code and "JsonSerialize::json_serialize_to(" in helper.code, "codegen.bounded_json_helper_rejection")
+    require("BoundedJsonError::Unsupported" in helper.code, "codegen.bounded_json_helper_rejection")
+    field = operation(sources, JSON_BOUNDED, "write_json_field_value")
+    named = operation(sources, JSON_BOUNDED, "write_json_named_field")
+    named_writer = operation(sources, JSON_WRITER, "named_field_writer")
+    derive_writer = operation(sources, DERIVE, "derive_fast_json_write")
+    require(
+        "write_json_field_value(#value,#out)" in helper.code
+        and "attrs.named_field_writer(&key,quote!(&self.#fname))" in derive_writer.code
+        and "attrs.named_field_writer(&key,quote!(#binding))" in derive_writer.code
+        and "write_json_named_field(out,&mut__norito_first,#key,#value)" in named_writer.code
+        and "write_json_field_prefix(output,first,key)?;write_json_field_value(value,output)" in named.code
+        and "output.unbounded_output()" in field.code
+        and "value.json_serialize_to(output)" in field.code,
+        "codegen.bounded_json_field_dispatch",
+    )
 
 
 def validate_identity(sources: dict[str, str]) -> None:

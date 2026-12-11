@@ -2,7 +2,6 @@ import { Buffer } from "buffer";
 import {
   BASE58_ALPHABET_TEXT,
   HEX_ENCODING,
-  JS_TYPE_NUMBER,
   JS_TYPE_STRING,
 } from "./commonLiterals.js";
 import { blake3 } from "@noble/hashes/blake3.js";
@@ -47,6 +46,11 @@ function assertString(value, name) {
 }
 
 export function canonicalizeMultihashHex(value, name) {
+  return canonicalPublicKeyMultihashHex(value, name).toUpperCase();
+}
+
+/** Format a public key with lowercase varints and uppercase key bytes, as on the Rust wire. */
+export function canonicalPublicKeyMultihashHex(value, name) {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length % 2 !== 0) {
     fail(
@@ -117,8 +121,8 @@ export function canonicalizeMultihashHex(value, name) {
     );
   }
 
-  const fnHex = bytes.subarray(0, fnEnd + 1).toString(HEX_ENCODING).toUpperCase();
-  const lenHex = bytes.subarray(fnEnd + 1, lenEnd + 1).toString(HEX_ENCODING).toUpperCase();
+  const fnHex = bytes.subarray(0, fnEnd + 1).toString(HEX_ENCODING);
+  const lenHex = bytes.subarray(fnEnd + 1, lenEnd + 1).toString(HEX_ENCODING);
   const payloadHex = payload.toString(HEX_ENCODING).toUpperCase();
 
   return `${fnHex}${lenHex}${payloadHex}`;
@@ -226,27 +230,6 @@ function normalizeAccountNumberIdentifier(raw, name) {
   return normalized;
 }
 
-function looksLikeCanonicalI105Literal(raw) {
-  if (typeof raw !== JS_TYPE_STRING) {
-    return false;
-  }
-  if (/\s/.test(raw) || raw.includes("@") || raw.includes("#") || raw.includes("$")) {
-    return false;
-  }
-  if (raw.length < 32 || raw.length > 160) {
-    return false;
-  }
-  const sentinelMatch = /^(?:sora|test|dev)/u.exec(raw);
-  if (!sentinelMatch) {
-    return false;
-  }
-  const payload = raw.slice(sentinelMatch[0].length);
-  if (!payload) {
-    return false;
-  }
-  return /^[1-9A-HJ-NP-Za-km-z\p{Script=Katakana}ｰﾞﾟ]+$/u.test(payload);
-}
-
 export function normalizeAccountId(value, name) {
   const raw = assertString(value, name).trim();
   if (raw.length === 0) {
@@ -274,15 +257,9 @@ export function normalizeAccountId(value, name) {
 
   try {
     const { address, chainDiscriminant } = AccountAddress.parseEncoded(raw);
-    if (typeof chainDiscriminant === JS_TYPE_NUMBER) {
-      return address.toI105(chainDiscriminant);
-    }
-    return looksLikeCanonicalI105Literal(raw) ? raw : address.toI105();
+    return address.toI105(chainDiscriminant);
   } catch (error) {
     if (error instanceof AccountAddressError) {
-      if (looksLikeCanonicalI105Literal(raw)) {
-        return raw;
-      }
       fail(
         ValidationErrorCode.INVALID_ACCOUNT_ID,
         `${name}${TEXT_MUST_BE_A_CANONICAL_I105_ACCOUNT_ID}`,
@@ -321,9 +298,6 @@ export function ensureCanonicalAccountId(value, name) {
     parsed = AccountAddress.parseEncoded(raw);
   } catch (error) {
     if (error instanceof AccountAddressError) {
-      if (looksLikeCanonicalI105Literal(raw)) {
-        return raw;
-      }
       throw createValidationError(
         ValidationErrorCode.INVALID_ACCOUNT_ID,
         `${name}${TEXT_MUST_BE_A_CANONICAL_I105_ACCOUNT_ID}`,

@@ -20,7 +20,7 @@ use iroha_data_model::query::{
 };
 use iroha_data_model::{
     parameter::{CustomParameter, Parameter, SmartContractParameter},
-    privacy::PrivacyProtocolIdV1,
+    privacy::PrivacyRuntimeProtocolIdV1,
     proof::{ProofAttachment, VerifyingKeyBox, VerifyingKeyId},
     query::{QueryRequest, QueryResponse, SingularQueryBox, prelude::FindParameters},
     smart_contract::ContractArtifactId,
@@ -30,9 +30,10 @@ use iroha_executor_data_model::permission::account::{
     AccountAliasPermissionScope, CanManageAccountAlias, CanResolveAccountAlias,
 };
 use iroha_model_base::chain::ChainId;
+use iroha_primitives::nonzero;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use ivm::{IVM, encoding, instruction, syscalls as ivm_sys};
-use nonzero_ext::nonzero;
+use ivm_abi::error::{VmDeferral, VmErrorRef, VmTrap};
 use std::{collections::BTreeMap, sync::Arc};
 
 fn shared_argument_fixture_payload() -> Json {
@@ -89,17 +90,17 @@ fn remote_spend_asset_scope_respects_registered_balance_policy() {
     let global_scope =
         remote_spend_asset_scope_from_policy(AssetBalancePolicy::Global, DataSpaceId::UNIVERSAL);
     assert_eq!(global_scope, AssetBalanceScope::Global);
-    ivm::axt::validate_remote_spend_asset_scope(DataSpaceId::UNIVERSAL, global_scope)
+    ivm_abi::axt::validate_remote_spend_asset_scope(DataSpaceId::UNIVERSAL, global_scope)
         .expect("global balance is valid only in the universal dataspace");
     assert!(
-        ivm::axt::validate_remote_spend_asset_scope(private, global_scope).is_err(),
+        ivm_abi::axt::validate_remote_spend_asset_scope(private, global_scope).is_err(),
         "global balance must not be relabelled as private-dataspace state"
     );
 
     let restricted_scope =
         remote_spend_asset_scope_from_policy(AssetBalancePolicy::DataspaceRestricted, private);
     assert_eq!(restricted_scope, AssetBalanceScope::Dataspace(private));
-    ivm::axt::validate_remote_spend_asset_scope(private, restricted_scope)
+    ivm_abi::axt::validate_remote_spend_asset_scope(private, restricted_scope)
         .expect("restricted balance uses the exact signed intent dataspace");
 }
 
@@ -434,7 +435,8 @@ fn grant_test_asset_transfer(state: &State, account_id: AccountId, asset: AssetI
         .expect("commit exact source-asset permission grant");
 }
 fn sanitize_test_contract_artifact_wildcards(code: &mut [u8]) {
-    let parsed = ivm::ProgramMetadata::parse(code).expect("parse compiled test contract");
+    let parsed =
+        crate::ivm_test_support::parse_declared(code).expect("parse compiled test contract");
     let section_start = parsed.header_len;
     let section_header_end = section_start
         .checked_add(8)
@@ -482,7 +484,8 @@ fn rewrite_test_contract_interface(
     code: &mut Vec<u8>,
     customize: impl FnOnce(&mut ivm::EmbeddedContractInterfaceV1),
 ) {
-    let parsed = ivm::ProgramMetadata::parse(code).expect("parse compiled test contract");
+    let parsed =
+        crate::ivm_test_support::parse_declared(code).expect("parse compiled test contract");
     let section_start = parsed.header_len;
     let section_header_end = section_start
         .checked_add(8)
@@ -655,7 +658,7 @@ fn encoded_contract_arguments_from_json(
         .contract_code()
         .get(&artifact_id)
         .expect("installed contract code");
-    let parsed = ivm::ProgramMetadata::parse(code).expect("parse installed contract");
+    let parsed = crate::ivm_test_support::parse_declared(code).expect("parse installed contract");
     let descriptor = parsed
         .contract_interface
         .as_ref()
@@ -736,8 +739,13 @@ fn bind_nested_caller<QS: Default + QueryStateAccess>(
     let manifest = state.world().contract_manifests().get(&artifact).unwrap();
     let entries = manifest.entrypoints.as_ref().unwrap();
     let entry = entries.iter().find(|entry| entry.name == "main").or_else(|| entries.iter().find(|entry| !matches!(entry.authorization, iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::RuntimeLifecycle))).unwrap();
-    vm.load_program(state.world().contract_code().get(&artifact).unwrap())
-        .unwrap();
+    vm.load_program_for_profile(
+        state.world().contract_code().get(&artifact).unwrap(),
+        crate::ivm_test_support::declared_profile(
+            state.world().contract_code().get(&artifact).unwrap(),
+        ),
+    )
+    .unwrap();
     vm.select_entrypoint(&entry.name).unwrap();
     host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
         contract_address: caller.clone(),
@@ -847,10 +855,7 @@ fn typed_contract_request_bytes(state: &State, target: &ContractAddress, selecto
 }
 
 fn typed_dispatch_setup_gas() -> u64 {
-    use ivm::{
-        encoding::wide,
-        instruction::wide::{arithmetic, system},
-    };
+    use ivm::{encoding::wide, instruction::wide::arithmetic};
     authenticated_test_probe_setup_gas()
         + (0..6)
             .map(|index| {
@@ -858,11 +863,7 @@ fn typed_dispatch_setup_gas() -> u64 {
                     .unwrap()
             })
             .sum::<u64>()
-        + ivm::gas::cost_of(wide::encode_sys(
-            system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_CALL_CONTRACT).expect("fixture value fits u8"),
-        ))
-        .unwrap()
+        + ivm::gas::cost_of(wide::encode_scall(ivm_sys::SYSCALL_CALL_CONTRACT)).unwrap()
 }
 
 fn captured_nested_result(
@@ -962,18 +963,26 @@ fn dispatch_call_contract_syscall(
     payload: &Json,
     gas_limit: u64,
 ) -> ContractCallOutcome {
-    dispatch_call_contract_syscall_with_cycle_budget(
-        state,
-        outer_authority,
-        caller_contract,
-        nested_contract,
-        entrypoint,
-        payload,
-        (gas_limit, None),
-    )
+    install_nested_dispatch_fixture(state, outer_authority, caller_contract);
+    let view = state.view();
+    let mut host = CoreHostImpl::new(outer_authority.clone());
+    host.set_query_state(&view);
+    host.set_durable_state_snapshot_from_world(view.world());
+    let mut vm = IVM::new(gas_limit.max(1_000_000));
+    bind_nested_caller(&mut host, &mut vm, &view, outer_authority, caller_contract);
+    let registers = store_typed_contract_call(&mut vm, state, nested_contract, entrypoint, payload);
+    for (index, value) in registers.iter().enumerate() {
+        vm.set_register(18 + index, *value);
+    }
+    let target_ptr = registers[0];
+    vm.set_register(14, target_ptr);
+    vm.set_gas_limit(gas_limit);
+    let result = vm.run_with_host(&mut host);
+    let durable_state_overlay = host.drain_durable_state_overlay();
+    (result, vm, durable_state_overlay, target_ptr)
 }
 fn install_nested_dispatch_fixture(state: &State, authority: &AccountId, caller: &ContractAddress) {
-    use ivm::{encoding::wide, instruction::wide::arithmetic};
+    use ivm_abi::baseline::{encoding::wide, instruction::wide::arithmetic};
     let mut code = Vec::new();
     // The generic authenticated probe owns its root result table. Separate
     // staging registers preserve all six typed-call operands across root setup.
@@ -983,13 +992,10 @@ fn install_nested_dispatch_fixture(state: &State, authority: &AccountId, caller:
         );
     }
     code.extend_from_slice(
-        &wide::encode_sys(
-            ivm::instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_CALL_CONTRACT).expect("fixture value fits u8"),
-        )
-        .to_le_bytes(),
+        &crate::ivm_test_support::baseline_syscall(ivm_sys::SYSCALL_CALL_CONTRACT).to_le_bytes(),
     );
-    let program = build_authenticated_test_contract_program(&code, 0, false);
+    // The caller is a registered contract that the ABI V1 root runs on the baseline engine.
+    let program = build_authenticated_baseline_test_contract_program(&code, false);
     rebind_test_contract_program(state, authority, caller, program);
 }
 
@@ -999,8 +1005,8 @@ fn rebind_test_contract_program(
     caller: &ContractAddress,
     program: Vec<u8>,
 ) {
-    let verified =
-        ivm::verify_contract_artifact(&program).expect("admit exact typed dispatch fixture");
+    let verified = ivm::verify_contract_artifact_with_declared_profile(&program)
+        .expect("admit exact typed dispatch fixture");
     let view = state.view();
     if view.world().contract_instances().get(caller) == Some(&verified.code_hash) {
         return;
@@ -1034,36 +1040,6 @@ fn rebind_test_contract_program(
     activate_instance(authority, caller.clone(), revision, hash, &mut tx).unwrap();
     tx.apply();
     block.commit_world_overlay_for_testing().unwrap();
-}
-fn dispatch_call_contract_syscall_with_cycle_budget(
-    state: &State,
-    outer_authority: &AccountId,
-    caller_contract: &ContractAddress,
-    nested_contract: &ContractAddress,
-    entrypoint: &str,
-    payload: &Json,
-    (gas_limit, cycle_budget): (u64, Option<&ivm::VmCycleBudget>),
-) -> ContractCallOutcome {
-    install_nested_dispatch_fixture(state, outer_authority, caller_contract);
-    let view = state.view();
-    let mut host = CoreHostImpl::new(outer_authority.clone());
-    host.set_query_state(&view);
-    host.set_durable_state_snapshot_from_world(view.world());
-    let mut vm = IVM::new(gas_limit.max(1_000_000));
-    bind_nested_caller(&mut host, &mut vm, &view, outer_authority, caller_contract);
-    let registers = store_typed_contract_call(&mut vm, state, nested_contract, entrypoint, payload);
-    for (index, value) in registers.iter().enumerate() {
-        vm.set_register(18 + index, *value);
-    }
-    let target_ptr = registers[0];
-    vm.set_register(14, target_ptr);
-    vm.set_gas_limit(gas_limit);
-    let result = match cycle_budget {
-        Some(budget) => vm.run_with_host_and_cycle_budget(&mut host, budget),
-        None => vm.run_with_host(&mut host),
-    };
-    let durable_state_overlay = host.drain_durable_state_overlay();
-    (result, vm, durable_state_overlay, target_ptr)
 }
 fn install_typed_view_fixture(
     state: &State,
@@ -1685,7 +1661,7 @@ fn subscription_plan_metadata_rejects_negative_usage_unit_price() {
     let view = state.view();
     assert!(matches!(
         CoreHostImpl::<NoQueryState>::subscription_plan(&view, &plan_id),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
 }
 #[test]
@@ -2206,11 +2182,11 @@ fn committed_output_budget_accepts_the_exact_limit_and_refuses_one_over() {
     // The violation is sticky and surfaces to the guest as a deterministic VM error.
     assert!(!host.try_reserve_output(0, 0));
     assert!(matches!((&(host.output_budget_violation()
-                .map(HostOutputBudgetViolation::into_vm_error)), &(ivm::VMError::HostOutputBudgetExceeded {
+                .map(HostOutputBudgetViolation::into_vm_error)), &(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded {
                 resource: ivm::HostOutputResource::Items,
                 attempted: 3,
                 limit: 2,
-            })), (Some(ivm::VMError::HostOutputBudgetExceeded { resource: __actual_resource, attempted: __actual_attempted, limit: __actual_limit }), ivm::VMError::HostOutputBudgetExceeded { resource: __expected_resource, attempted: __expected_attempted, limit: __expected_limit }) if __actual_resource == __expected_resource && __actual_attempted == __expected_attempted && __actual_limit == __expected_limit));
+            }))), (Some(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded { resource: __actual_resource, attempted: __actual_attempted, limit: __actual_limit })), ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded { resource: __expected_resource, attempted: __expected_attempted, limit: __expected_limit })) if __actual_resource == __expected_resource && __actual_attempted == __expected_attempted && __actual_limit == __expected_limit));
 }
 #[test]
 fn bounded_host_stops_unique_durable_state_growth_before_insert() {
@@ -2273,9 +2249,9 @@ fn generic_execution_rejects_execute_instruction_before_operation_specific_admis
     vm.set_register(10, ptr);
     vm.set_register(11, ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT);
     assert!(
-        matches!((&(host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm)), &(ivm::VMError::GenericSyscallNotAllowed {
+        matches!((&(host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm)), &(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                 syscall: ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
-            })), (Err(ivm::VMError::GenericSyscallNotAllowed { syscall: __actual_syscall }), ivm::VMError::GenericSyscallNotAllowed { syscall: __expected_syscall }) if __actual_syscall == __expected_syscall)
+            }))), (Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: __actual_syscall })), ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: __expected_syscall })) if __actual_syscall == __expected_syscall)
     );
     assert!(host.queued.is_empty());
 }
@@ -2297,7 +2273,7 @@ fn execute_instruction_syscall_rejects_retired_blob_payload_forms() {
         vm.set_register(11, ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT);
         assert!(matches!(
             host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm),
-            Err(ivm::VMError::NoritoInvalid)
+            Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
         ));
         assert_eq!(vm.register(10), ptr);
         assert!(host.queued.is_empty());
@@ -2328,7 +2304,7 @@ fn execute_instruction_syscall_rejects_zero_unknown_and_mismatched_tags() {
         vm.set_register(11, operation_tag);
         assert!(matches!(
             host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm),
-            Err(ivm::VMError::PermissionDenied)
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ));
         assert!(
             host.queued.is_empty(),
@@ -2368,18 +2344,21 @@ fn execute_instruction_syscall_rejects_record_sccp_message_under_every_tag() {
             vm.set_register(10, ptr);
             vm.set_register(11, operation_tag);
             let expected = if contract_frame {
-                ivm::VMError::PermissionDenied
+                ivm::VMError::Trap(VmTrap::PermissionDenied)
             } else {
-                ivm::VMError::GenericSyscallNotAllowed {
+                ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                     syscall: ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
-                }
+                })
             };
             let actual = host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm);
             let equivalent = match (&actual, &expected) {
-                (Err(ivm::VMError::PermissionDenied), ivm::VMError::PermissionDenied) => true,
                 (
-                    Err(ivm::VMError::GenericSyscallNotAllowed { syscall: actual }),
-                    ivm::VMError::GenericSyscallNotAllowed { syscall: expected },
+                    Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                    ivm::VMError::Trap(VmTrap::PermissionDenied),
+                ) => true,
+                (
+                    Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: actual })),
+                    ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: expected }),
                 ) => actual == expected,
                 _ => false,
             };
@@ -2410,7 +2389,7 @@ fn execute_instruction_syscall_rejects_retired_generic_instruction_types() {
     vm.set_register(11, ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT);
     assert!(matches!(
         host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm),
-        Err(ivm::VMError::PermissionDenied)
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
     ));
     assert!(host.queued.is_empty());
 }
@@ -2504,15 +2483,20 @@ fn unaffordable_proof_instruction_preserves_queue_and_verification_latch() {
         nullifier: [0x22; 32],
     });
     let payload = norito::to_bytes(&instruction).expect("encode proof instruction");
-    let code = [ivm::encoding::wide::encode_sys(
-        ivm::instruction::wide::system::SCALL,
-        u8::try_from(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION).expect("syscall fits"),
-    )
-    .to_le_bytes()]
-    .concat();
+    let code =
+        [
+            ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION)
+                .to_le_bytes(),
+        ]
+        .concat();
     let mut vm = IVM::new(10_000);
-    vm.load_program(&build_authenticated_test_contract_program(&code, 0, true))
-        .expect("load proof instruction program");
+    vm.load_program_for_profile(
+        &build_authenticated_test_contract_program(&code, true),
+        crate::ivm_test_support::declared_profile(&build_authenticated_test_contract_program(
+            &code, true,
+        )),
+    )
+    .expect("load proof instruction program");
     let instruction_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &payload);
     vm.set_register(14, instruction_ptr);
     vm.set_register(15, ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT);
@@ -2523,7 +2507,7 @@ fn unaffordable_proof_instruction_preserves_queue_and_verification_latch() {
     let error = vm
         .run_with_host(&mut host)
         .expect_err("extreme proof gas exceeds the reserved budget");
-    assert!(matches!(error, ivm::VMError::OutOfGas));
+    assert!(matches!(error, ivm::VMError::Trap(VmTrap::OutOfGas)));
     assert_eq!(
         vm.remaining_gas(),
         0,
@@ -2562,7 +2546,7 @@ seiyaku BurnWithMemo { permission AssetTransferRole;
     let (code, _manifest) = compiler
         .compile_source_with_manifest(source)
         .expect("compile by-call contract");
-    let parsed = ivm::ProgramMetadata::parse(&code).expect("parse contract metadata");
+    let parsed = crate::ivm_test_support::parse_declared(&code).expect("parse contract metadata");
     let descriptor = parsed
         .contract_interface
         .as_ref()
@@ -2603,7 +2587,8 @@ seiyaku BurnWithMemo { permission AssetTransferRole;
         Some(prepared.clone()),
     );
     let mut vm = ivm::IVM::new(50_000_000);
-    vm.load_program(&code).expect("load contract");
+    vm.load_program_for_profile(&code, crate::ivm_test_support::declared_profile(&code))
+        .expect("load contract");
     vm.set_register(1, vm.memory.code_len());
     vm.set_program_counter(entry_pc).expect("seek entrypoint");
     prepared
@@ -2668,7 +2653,8 @@ fn execute_instruction_syscall_accepts_code_literal_ballot_instruction() {
             callables: vec![crate::ivm_test_support::unit_callable(0)],
             seiyaku_name: "CodeLiteralBallotHarness".to_owned(),
             compiler_fingerprint: "iroha-core-host-tests".to_owned(),
-            abi_hash: ivm_sys::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+            // A C10 harness program (C10 header and encoders): it binds C10's ABI V1 surface.
+            abi_hash: ivm_sys::compute_c10_abi_hash(ivm::SyscallPolicy::AbiV1),
             features_bitmap: ivm::CONTRACT_FEATURE_BIT_ZK,
             access_set_hints: None,
             kotoba: Vec::new(),
@@ -2700,7 +2686,6 @@ fn execute_instruction_syscall_accepts_code_literal_ballot_instruction() {
     let mut program = ivm::ProgramMetadata {
         max_cycles: 1_000_000,
         mode: ivm::ivm_mode::ZK,
-        vector_length: 4,
         ..Default::default()
     }
     .encode();
@@ -2734,22 +2719,22 @@ fn execute_instruction_syscall_accepts_code_literal_ballot_instruction() {
             ivm::instruction::wide::arithmetic::ADDI,
             11,
             0,
-            i8::try_from(ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT)
+            i16::try_from(ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT)
                 .expect("operation tag fits in ADDI immediate"),
         )
         .to_le_bytes(),
     );
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_sys(
-            ivm::instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION)
-                .expect("fixture value fits u8"),
-        )
-        .to_le_bytes(),
+        &ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION)
+            .to_le_bytes(),
     );
     program.extend_from_slice(&crate::ivm_test_support::unit_return());
     let mut vm = ivm::IVM::new(50_000_000);
-    vm.load_program(&program).expect("load program");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load program");
     vm.select_entrypoint("dispatch_ballot")
         .expect("select the authenticated ballot entrypoint");
     vm.run_with_host(&mut host)
@@ -2775,7 +2760,6 @@ fn execute_instruction_syscall_rejects_unindexed_literal_data_without_host_effec
     let mut program = ivm::ProgramMetadata {
         max_cycles: 1_000_000,
         mode: ivm::ivm_mode::ZK,
-        vector_length: 4,
         ..Default::default()
     }
     .encode();
@@ -2796,8 +2780,11 @@ fn execute_instruction_syscall_rejects_unindexed_literal_data_without_host_effec
     program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
     let mut vm = ivm::IVM::new(50_000_000);
     assert!(matches!(
-        vm.load_program(&program),
-        Err(ivm::VMError::InvalidMetadata)
+        vm.load_program_for_profile(
+            &program,
+            crate::ivm_test_support::declared_profile(&program)
+        ),
+        Err(ivm::VMError::Trap(VmTrap::InvalidMetadata))
     ));
     assert!(host.queued.is_empty());
 }
@@ -2807,7 +2794,10 @@ fn create_nfts_for_all_noop_syscall_charges_declared_gas() {
     let mut host = CoreHost::with_accounts(authority, Arc::new(Vec::new()));
     let mut vm = ivm::IVM::new(1_000);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &vm)
+        .prepare_syscall(
+            ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
+            vm.syscall_quote(),
+        )
         .expect("quote create nfts for all");
     let exact = host.create_nfts_for_all_gas_quote();
     let gas = host
@@ -2825,7 +2815,10 @@ fn create_nfts_for_all_syscall_charges_at_least_declared_gas() {
     let mut host = CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority]));
     let mut vm = ivm::IVM::new(1_000);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &vm)
+        .prepare_syscall(
+            ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
+            vm.syscall_quote(),
+        )
         .expect("quote create nfts for all");
     let exact = host.create_nfts_for_all_gas_quote();
     let gas = host
@@ -2856,22 +2849,21 @@ fn create_nfts_for_all_preflights_exact_gas_before_queue_mutation() {
     let mut host = CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority]));
     let mut code = Vec::new();
     code.extend_from_slice(
-        &ivm::encoding::wide::encode_sys(
-            ivm::instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS)
-                .expect("syscall id fits in u8"),
-        )
-        .to_le_bytes(),
+        &ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS)
+            .to_le_bytes(),
     );
     code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
     let mut vm = IVM::new(u64::MAX);
-    vm.load_program(&build_program(&code, 0))
-        .expect("load create-NFTs program");
+    vm.load_program_for_profile(
+        &build_program(&code),
+        crate::ivm_test_support::declared_profile(&build_program(&code)),
+    )
+    .expect("load create-NFTs program");
     vm.set_gas_limit(20);
     let error = vm
         .run_with_host(&mut host)
         .expect_err("NFT fan-out exceeds the syscall reserve");
-    assert!(matches!(error, ivm::VMError::OutOfGas));
+    assert!(matches!(error, ivm::VMError::Trap(VmTrap::OutOfGas)));
     assert_eq!(vm.remaining_gas(), 0);
     assert!(host.queued.is_empty(), "must not queue partial fan-out");
     assert_eq!(host.nft_seq, 0, "must not advance the NFT sequence");
@@ -2885,7 +2877,10 @@ fn create_nfts_for_all_quote_caps_cardinality_and_handles_sequence_exhaustion() 
     let mut host = CoreHost::with_accounts(authority.clone(), Arc::new(accounts));
     let mut vm = IVM::new(u64::MAX);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &vm)
+        .prepare_syscall(
+            ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
+            vm.syscall_quote(),
+        )
         .expect("quote capped NFT fan-out");
     let exact = host.create_nfts_for_all_gas_quote();
     let actual = host
@@ -2905,7 +2900,10 @@ fn create_nfts_for_all_quote_caps_cardinality_and_handles_sequence_exhaustion() 
     );
     exhausted.nft_seq = u64::MAX - 1;
     let quote = exhausted
-        .prepare_syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &vm)
+        .prepare_syscall(
+            ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
+            vm.syscall_quote(),
+        )
         .expect("quote final sequence value");
     let exact = exhausted.create_nfts_for_all_gas_quote();
     let actual = exhausted
@@ -2917,7 +2915,10 @@ fn create_nfts_for_all_quote_caps_cardinality_and_handles_sequence_exhaustion() 
     assert_eq!(exhausted.next_nft_sequence(), u64::MAX);
     exhausted.queued.clear();
     let quote = exhausted
-        .prepare_syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &vm)
+        .prepare_syscall(
+            ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
+            vm.syscall_quote(),
+        )
         .expect("quote exhausted sequence");
     let exact = exhausted.create_nfts_for_all_gas_quote();
     let actual = exhausted
@@ -2935,7 +2936,10 @@ fn smartcontract_depth_noop_syscall_charges_declared_gas() {
     let mut vm = ivm::IVM::new(1_000);
     vm.set_register(10, 0);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH, &vm)
+        .prepare_syscall(
+            ivm_sys::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH,
+            vm.syscall_quote(),
+        )
         .expect("quote depth syscall");
     let gas = host
         .syscall(ivm_sys::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH, &mut vm)
@@ -2951,7 +2955,10 @@ fn smartcontract_depth_update_syscall_charges_at_least_declared_gas() {
     let mut vm = ivm::IVM::new(1_000);
     vm.set_register(10, 3);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH, &vm)
+        .prepare_syscall(
+            ivm_sys::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH,
+            vm.syscall_quote(),
+        )
         .expect("quote depth syscall");
     let gas = host
         .syscall(ivm_sys::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH, &mut vm)
@@ -2968,11 +2975,11 @@ fn queued_instruction_budget_exhaustion_is_an_immediate_vm_error() {
     let mut vm = ivm::IVM::new(1_000);
     vm.set_register(10, 3);
     assert!(
-        matches!((&(host.syscall(ivm_sys::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH, &mut vm,)), &(ivm::VMError::HostOutputBudgetExceeded {
+        matches!((&(host.syscall(ivm_sys::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH, &mut vm,)), &(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded {
                 resource: ivm::HostOutputResource::Items,
                 attempted: 1,
                 limit: 0,
-            })), (Err(ivm::VMError::HostOutputBudgetExceeded { resource: __actual_resource, attempted: __actual_attempted, limit: __actual_limit }), ivm::VMError::HostOutputBudgetExceeded { resource: __expected_resource, attempted: __expected_attempted, limit: __expected_limit }) if __actual_resource == __expected_resource && __actual_attempted == __expected_attempted && __actual_limit == __expected_limit)
+            }))), (Err(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded { resource: __actual_resource, attempted: __actual_attempted, limit: __actual_limit })), ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded { resource: __expected_resource, attempted: __expected_attempted, limit: __expected_limit })) if __actual_resource == __expected_resource && __actual_attempted == __expected_attempted && __actual_limit == __expected_limit)
     );
     assert!(
         host.queued.is_empty(),
@@ -2985,8 +2992,11 @@ fn fastpq_batch_entry_syscall_returns_transfer_gas() {
     let mut host = CoreHost::new(authority.clone());
     host.restrict_output_limits(HostOutputLimits::new(1, 1024 * 1024));
     let mut vm = IVM::new(1_000);
-    vm.load_program(&ivm::ProgramMetadata::default().encode())
-        .expect("load meta");
+    vm.load_program_for_profile(
+        &ivm::ProgramMetadata::default().encode(),
+        crate::ivm_test_support::declared_profile(&ivm::ProgramMetadata::default().encode()),
+    )
+    .expect("load meta");
     host.syscall(ivm_sys::SYSCALL_TRANSFER_V1_BATCH_BEGIN, &mut vm)
         .expect("begin batch");
     let from = authority.clone();
@@ -3025,11 +3035,11 @@ fn fastpq_batch_entry_syscall_returns_transfer_gas() {
         .expect("batch entry");
     for _ in 0..10_000 {
         assert!(
-            matches!((&(host.syscall(ivm_sys::SYSCALL_TRANSFER_V1, &mut vm)), &(ivm::VMError::HostOutputBudgetExceeded {
+            matches!((&(host.syscall(ivm_sys::SYSCALL_TRANSFER_V1, &mut vm)), &(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded {
                     resource: ivm::HostOutputResource::Items,
                     attempted: 2,
                     limit: 1,
-                })), (Err(ivm::VMError::HostOutputBudgetExceeded { resource: __actual_resource, attempted: __actual_attempted, limit: __actual_limit }), ivm::VMError::HostOutputBudgetExceeded { resource: __expected_resource, attempted: __expected_attempted, limit: __expected_limit }) if __actual_resource == __expected_resource && __actual_attempted == __expected_attempted && __actual_limit == __expected_limit)
+                }))), (Err(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded { resource: __actual_resource, attempted: __actual_attempted, limit: __actual_limit })), ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded { resource: __expected_resource, attempted: __expected_attempted, limit: __expected_limit })) if __actual_resource == __expected_resource && __actual_attempted == __expected_attempted && __actual_limit == __expected_limit)
         );
     }
     let asset_id = AssetId::of(asset_def, from.clone());
@@ -3134,6 +3144,97 @@ fn transfer_asset_scoped_syscall_queues_global_source_for_global_definition() {
     assert_eq!(host.queued, vec![expected]);
 }
 #[test]
+fn scoped_transfer_uses_latest_queued_asset_definition() {
+    let authority = fixture_account("alice");
+    let destination = fixture_account("bob");
+    let domain = fixture_domain_id();
+    let id = |name: &str| {
+        AssetDefinitionId::derive_from_components(domain.clone(), name.parse().unwrap())
+    };
+    let state = scoped_transfer_state(
+        &authority,
+        &destination,
+        id("base"),
+        "base",
+        AssetBalancePolicy::Global,
+        None,
+    );
+    let view = state.view();
+    let mut host: CoreHostImpl<'_, '_, QueryStateSlot<_>> = CoreHostImpl::new(authority.clone());
+    host.set_query_state(&view);
+    let issued = id("issued");
+    let register = |policy| {
+        InstructionBox::from(Register::asset_definition(AssetDefinition::numeric(
+            issued.clone(),
+            "issued".to_owned(),
+            policy,
+            Some(domain.clone()),
+        )))
+    };
+    assert!(host.transfer_balance_policy(&issued).is_err());
+    host.queue_instruction(register(AssetBalancePolicy::Global))
+        .unwrap();
+    let mut vm = IVM::new(100_000);
+    let quantity = Quantity::from(5_u32);
+    let dataspace = DataSpaceId::new(7);
+    prepare_scoped_transfer_syscall(
+        &mut vm,
+        &authority,
+        &destination,
+        &issued,
+        &quantity,
+        dataspace,
+    );
+    vm.set_register(14, 0);
+    host.syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &mut vm)
+        .unwrap();
+    let transfer = InstructionBox::from(TransferBox::from(Transfer::asset_quantity(
+        AssetId::of(issued.clone(), authority.clone()),
+        quantity.clone(),
+        destination.clone(),
+    )));
+    assert_eq!(
+        host.queued.last().and_then(|effect| effect.instruction()),
+        Some(&transfer)
+    );
+    host.queue_instruction(InstructionBox::from(UnregisterBox::from(
+        Unregister::asset_definition(issued.clone()),
+    )))
+    .unwrap();
+    assert!(host.transfer_balance_policy(&issued).is_err());
+    host.queue_instruction(register(AssetBalancePolicy::DataspaceRestricted))
+        .unwrap();
+    assert!(matches!(
+        host.syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &mut vm),
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+    ));
+    prepare_scoped_transfer_syscall(
+        &mut vm,
+        &authority,
+        &destination,
+        &issued,
+        &quantity,
+        dataspace,
+    );
+    host.syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &mut vm)
+        .unwrap();
+    let transfer = InstructionBox::from(TransferBox::from(Transfer::asset_quantity(
+        AssetId::with_scope(
+            issued.clone(),
+            authority,
+            AssetBalanceScope::Dataspace(dataspace),
+        ),
+        quantity,
+        destination,
+    )));
+    assert_eq!(
+        host.queued.last().and_then(|effect| effect.instruction()),
+        Some(&transfer)
+    );
+    host.drain_instructions().unwrap();
+    assert!(host.transfer_balance_policy(&issued).is_err());
+}
+#[test]
 fn transfer_asset_scoped_vm_completes_below_generic_response_quote() {
     let authority = fixture_account("alice");
     let destination = fixture_account("bob");
@@ -3145,10 +3246,7 @@ fn transfer_asset_scoped_vm_completes_below_generic_response_quote() {
     let instructions = [
         encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 13, 17, 0),
         encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 14, 18, 0),
-        encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED).expect("syscall fits"),
-        ),
+        encoding::wide::encode_scall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED),
     ];
     let code: Vec<u8> = instructions
         .into_iter()
@@ -3171,8 +3269,13 @@ fn transfer_asset_scoped_vm_completes_below_generic_response_quote() {
         host.set_local_contract_debug_execution();
         host.set_query_state(&view);
         let mut vm = IVM::new(1_000);
-        vm.load_program(&build_authenticated_test_contract_program(&code, 0, false))
-            .expect("load authenticated scoped-transfer probe");
+        vm.load_program_for_profile(
+            &build_authenticated_test_contract_program(&code, false),
+            crate::ivm_test_support::declared_profile(&build_authenticated_test_contract_program(
+                &code, false,
+            )),
+        )
+        .expect("load authenticated scoped-transfer probe");
         prepare_scoped_transfer_syscall(
             &mut vm,
             &authority,
@@ -3182,7 +3285,7 @@ fn transfer_asset_scoped_vm_completes_below_generic_response_quote() {
             dataspace,
         );
         assert_eq!(
-            (host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &vm))
+            (host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, vm.syscall_quote()))
                 .expect("expected successful fixture result"),
             crate::gas::BASE_TRANSFER
         );
@@ -3228,10 +3331,7 @@ fn transfer_asset_scoped_vm_debits_exact_gas_before_queue_mutation() {
     let instructions = [
         encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 13, 17, 0),
         encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 14, 18, 0),
-        encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED).expect("syscall fits"),
-        ),
+        encoding::wide::encode_scall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED),
     ];
     let gas_before_syscall = authenticated_test_probe_setup_gas()
         + instructions
@@ -3261,8 +3361,13 @@ fn transfer_asset_scoped_vm_debits_exact_gas_before_queue_mutation() {
         host.set_local_contract_debug_execution();
         host.set_query_state(&view);
         let mut vm = IVM::new(gas_before_syscall + available);
-        vm.load_program(&build_authenticated_test_contract_program(&code, 0, false))
-            .expect("load authenticated exact-budget scoped-transfer probe");
+        vm.load_program_for_profile(
+            &build_authenticated_test_contract_program(&code, false),
+            crate::ivm_test_support::declared_profile(&build_authenticated_test_contract_program(
+                &code, false,
+            )),
+        )
+        .expect("load authenticated exact-budget scoped-transfer probe");
         prepare_scoped_transfer_syscall(
             &mut vm,
             &authority,
@@ -3280,7 +3385,7 @@ fn transfer_asset_scoped_vm_debits_exact_gas_before_queue_mutation() {
         // the syscall itself, before the native instruction is queued.
         assert!(matches!(
             vm.run_with_host(&mut host),
-            Err(ivm::VMError::OutOfGas)
+            Err(ivm::VMError::Trap(VmTrap::OutOfGas))
         ));
         if available == crate::gas::BASE_TRANSFER {
             assert_eq!(vm.remaining_gas(), 0);
@@ -3315,21 +3420,21 @@ fn transfer_asset_scoped_quote_rejects_invalid_shapes_and_active_batch() {
         DataSpaceId::new(7),
     );
     assert_eq!(
-        (host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &vm))
+        (host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, vm.syscall_quote()))
             .expect("expected successful fixture result"),
         crate::gas::BASE_TRANSFER
     );
     host.fastpq_batch_entries = Some(Vec::new());
     assert!(matches!(
-        host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &vm),
-        Err(ivm::VMError::PermissionDenied)
+        host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, vm.syscall_quote()),
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
     ));
     host.fastpq_batch_entries = None;
     let pointer = store_tlv(&mut vm, PointerType::Name, b"not-a-dataspace");
     vm.set_register(14, pointer);
     assert!(matches!(
-        host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &vm),
-        Err(ivm::VMError::NoritoInvalid)
+        host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, vm.syscall_quote()),
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     assert_eq!(vm.remaining_gas(), 1_000, "quote must not debit gas");
     assert!(host.queued.is_empty());
@@ -3364,7 +3469,7 @@ fn transfer_v1_syscall_rejects_outside_an_active_batch() {
     );
     assert!(matches!(
         host.syscall(ivm_sys::SYSCALL_TRANSFER_V1, &mut vm),
-        Err(ivm::VMError::PermissionDenied)
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
     ));
     assert!(host.queued.is_empty());
 }
@@ -3443,7 +3548,7 @@ fn transfer_asset_scoped_syscall_rejects_non_dataspace_r14() {
     let err = host
         .syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &mut vm)
         .expect_err("wrong r14 pointer type should reject before queueing");
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
     assert!(host.queued.is_empty());
 }
 #[test]
@@ -3486,7 +3591,7 @@ fn transfer_asset_scoped_syscall_without_dataspace_is_global_or_rejected() {
         );
         vm.set_register(14, 0);
         assert_eq!(
-            (host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, &vm))
+            (host.prepare_syscall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED, vm.syscall_quote()))
                 .expect("expected successful fixture result"),
             crate::gas::BASE_TRANSFER,
             "an omitted scope is a valid quote for {asset_name}"
@@ -3503,7 +3608,10 @@ fn transfer_asset_scoped_syscall_without_dataspace_is_global_or_rejected() {
                 assert_eq!(host.queued, vec![expected]);
             }
             AssetBalancePolicy::DataspaceRestricted => {
-                assert!(matches!(result, Err(ivm::VMError::NoritoInvalid)));
+                assert!(matches!(
+                    result,
+                    Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+                ));
                 assert!(host.queued.is_empty());
             }
         }
@@ -3514,8 +3622,11 @@ fn fastpq_batch_apply_syscall_returns_batch_gas() {
     let authority: AccountId = fixture_account("alice");
     let mut host = CoreHost::new(authority.clone());
     let mut vm = IVM::new(1_000);
-    vm.load_program(&ivm::ProgramMetadata::default().encode())
-        .expect("load meta");
+    vm.load_program_for_profile(
+        &ivm::ProgramMetadata::default().encode(),
+        crate::ivm_test_support::declared_profile(&ivm::ProgramMetadata::default().encode()),
+    )
+    .expect("load meta");
     let from = authority;
     let to: AccountId = fixture_account("bob");
     let asset_def: AssetDefinitionId =
@@ -3613,7 +3724,10 @@ fn fastpq_batch_apply_rejects_noncanonical_amount() {
     let mut control_host = CoreHost::new(entry.from.clone());
     let mut control_vm = IVM::new(1_000);
     control_vm
-        .load_program(&ivm::ProgramMetadata::default().encode())
+        .load_program_for_profile(
+            &ivm::ProgramMetadata::default().encode(),
+            crate::ivm_test_support::declared_profile(&ivm::ProgramMetadata::default().encode()),
+        )
         .expect("load control metadata");
     let control_ptr = store_tlv(&mut control_vm, PointerType::NoritoBytes, &control);
     control_vm.set_register(10, control_ptr);
@@ -3644,7 +3758,7 @@ fn fastpq_batch_apply_rejects_noncanonical_amount() {
     vm.set_register(10, ptr);
     assert!(matches!(
         host.syscall(ivm_sys::SYSCALL_TRANSFER_V1_BATCH_APPLY, &mut vm),
-        Err(ivm::VMError::DecodeError)
+        Err(ivm::VMError::Trap(VmTrap::DecodeError))
     ));
     assert!(host.queued.is_empty());
 }
@@ -3837,7 +3951,7 @@ fn test_digest(domain: &[u8], parts: &[&[u8]]) -> iroha_crypto::Hash {
 fn compute_envelope_hash_rejects_invalid_payload() {
     let err = CoreHost::compute_envelope_hash(b"invalid envelope")
         .expect_err("invalid envelope should fail");
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
 }
 #[test]
 fn compute_envelope_hash_accepts_norito_envelope() {
@@ -3851,7 +3965,7 @@ fn compute_envelope_hash_accepts_norito_envelope() {
 fn compute_envelope_hash_rejects_opaque_bytes_unconditionally() {
     assert!(matches!(
         CoreHost::compute_envelope_hash(b"opaque bytes"),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
 }
 #[test]
@@ -3869,8 +3983,11 @@ fn get_authority_allocates_in_input_bump() {
     let authority: AccountId = fixture_account("alice");
     let mut host = CoreHost::new(authority.clone());
     let mut vm = IVM::new(1_000_000);
-    vm.load_program(&ivm::ProgramMetadata::default().encode())
-        .expect("load meta");
+    vm.load_program_for_profile(
+        &ivm::ProgramMetadata::default().encode(),
+        crate::ivm_test_support::declared_profile(&ivm::ProgramMetadata::default().encode()),
+    )
+    .expect("load meta");
     host.syscall(ivm::syscalls::SYSCALL_GET_AUTHORITY, &mut vm)
         .expect("authority syscall");
     let authority_ptr = vm.register(10);
@@ -3885,8 +4002,11 @@ fn get_authority_spills_to_owned_heap_after_input_exhaustion() {
     let authority: AccountId = fixture_account("alice");
     let mut host = CoreHost::new(authority.clone());
     let mut vm = IVM::new(1_000_000);
-    vm.load_program(&ivm::ProgramMetadata::default().encode())
-        .expect("load metadata");
+    vm.load_program_for_profile(
+        &ivm::ProgramMetadata::default().encode(),
+        crate::ivm_test_support::declared_profile(&ivm::ProgramMetadata::default().encode()),
+    )
+    .expect("load metadata");
     vm.alloc_input_tlv(&vec![
         0;
         usize::try_from(ivm::Memory::INPUT_SIZE)
@@ -3908,8 +4028,11 @@ fn current_time_syscall_uses_block_time() {
     let mut host = CoreHost::new(authority);
     host.set_block_time_ms(1_717_171_717_000);
     let mut vm = IVM::new(1_000_000);
-    vm.load_program(&ivm::ProgramMetadata::default().encode())
-        .expect("load meta");
+    vm.load_program_for_profile(
+        &ivm::ProgramMetadata::default().encode(),
+        crate::ivm_test_support::declared_profile(&ivm::ProgramMetadata::default().encode()),
+    )
+    .expect("load meta");
     assert_eq!(
         (host.syscall(ivm::syscalls::SYSCALL_CURRENT_TIME_MS, &mut vm))
             .expect("expected successful fixture result"),
@@ -4034,7 +4157,7 @@ fn resolve_account_alias_syscall_rejects_invalid_alias_literal_without_trimming(
     let err = host
         .syscall(ivm_sys::SYSCALL_RESOLVE_ACCOUNT_ALIAS, &mut vm)
         .expect_err("invalid alias literal should fail at runtime");
-    assert!(matches!(err, ivm::VMError::DecodeError));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::DecodeError)));
 }
 #[test]
 fn resolve_account_alias_syscall_requires_authoritative_alias_binding() {
@@ -4079,7 +4202,7 @@ fn resolve_account_alias_syscall_requires_authoritative_alias_binding() {
     let err = host
         .syscall(ivm_sys::SYSCALL_RESOLVE_ACCOUNT_ALIAS, &mut vm)
         .expect_err("primary labels alone must not resolve without a binding");
-    assert!(matches!(err, ivm::VMError::DecodeError));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::DecodeError)));
 }
 #[test]
 fn resolve_account_alias_syscall_requires_dataspace_permission() {
@@ -4124,7 +4247,7 @@ fn resolve_account_alias_syscall_requires_dataspace_permission() {
     let err = host
         .syscall(ivm_sys::SYSCALL_RESOLVE_ACCOUNT_ALIAS, &mut vm)
         .expect_err("alias resolution should require dataspace permission");
-    assert!(matches!(err, ivm::VMError::PermissionDenied));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::PermissionDenied)));
 }
 #[test]
 fn resolve_account_alias_syscall_reads_current_domain_qualified_binding() {
@@ -4362,7 +4485,7 @@ fn resolve_account_alias_syscall_requires_domain_permission_for_domain_qualified
     let err = host
         .syscall(ivm_sys::SYSCALL_RESOLVE_ACCOUNT_ALIAS, &mut vm)
         .expect_err("domain-qualified alias resolution should require domain permission");
-    assert!(matches!(err, ivm::VMError::PermissionDenied));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::PermissionDenied)));
 }
 #[test]
 fn resolve_account_alias_syscall_accepts_domain_permission_without_dataspace_permission() {
@@ -4662,7 +4785,7 @@ fn generic_contract_call_rejects_stale_return_schema_binding_before_state_change
         host.syscall(ivm_sys::SYSCALL_CALL_CONTRACT, &mut vm)
             .unwrap_err()
             .as_unmetered(),
-        ivm::VMError::PermissionDenied
+        VmErrorRef::Trap(VmTrap::PermissionDenied)
     ));
     assert!(host.durable_state_overlay.is_empty());
     assert!(host.queued.is_empty());
@@ -4720,7 +4843,7 @@ fn typed_contract_call_rejects_forged_caller_scope_before_authorization() {
                 host.syscall(ivm_sys::SYSCALL_CALL_CONTRACT, &mut vm)
                     .unwrap_err()
                     .as_unmetered(),
-                ivm::VMError::PermissionDenied
+                VmErrorRef::Trap(VmTrap::PermissionDenied)
             ),
             "case {case}"
         );
@@ -4746,13 +4869,10 @@ fn typed_contract_call_rejects_private_witness_callee_before_execution() {
         "seiyaku PrivateCallee { kotoage fn main() authorize(anyone) {} }",
         1,
     );
-    let syscall = ivm::encoding::wide::encode_sys(
-        ivm::instruction::wide::system::SCALL,
-        u8::try_from(ivm_sys::SYSCALL_GET_PRIVATE_INPUT).expect("fixture value fits u8"),
-    );
-    let program = build_authenticated_test_contract_program(&syscall.to_le_bytes(), 0, true);
+    let syscall = crate::ivm_test_support::baseline_syscall(ivm_sys::SYSCALL_GET_PRIVATE_INPUT);
+    let program = build_authenticated_baseline_test_contract_program(&syscall.to_le_bytes(), true);
     assert_eq!(
-        ivm::prepare_contract(Arc::<[u8]>::from(program.clone()))
+        crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(program.clone()))
             .unwrap()
             .entrypoint_requires_private_inputs("main"),
         Some(true)
@@ -4768,7 +4888,7 @@ fn typed_contract_call_rejects_private_witness_callee_before_execution() {
     );
     assert!(matches!(
         result.unwrap_err().as_unmetered(),
-        ivm::VMError::PermissionDenied
+        VmErrorRef::Trap(VmTrap::PermissionDenied)
     ));
     assert!(effects.is_empty());
     assert!(matches!(vm.load_u64(vm.register(14)), Ok(0)));
@@ -4817,7 +4937,7 @@ fn typed_contract_call_preserves_view_restriction_before_child_effects() {
     );
     assert!(matches!(
         result.unwrap_err().as_unmetered(),
-        ivm::VMError::PermissionDenied
+        VmErrorRef::Trap(VmTrap::PermissionDenied)
     ));
     assert!(effects.is_empty());
     assert!(matches!(vm.load_u64(vm.register(14)), Ok(0)));
@@ -4875,7 +4995,7 @@ fn completed_unit_return_vm() -> IVM {
     let program = kotodama_lang::compiler::Compiler::new()
         .compile_source("seiyaku ReturnBoundary { view fn main() authorize(anyone) { () } }")
         .expect("compile root result-table fixture");
-    let metadata = ivm::ProgramMetadata::parse(&program).unwrap();
+    let metadata = crate::ivm_test_support::parse_declared(&program).unwrap();
     let entry = metadata
         .contract_interface
         .as_ref()
@@ -4886,8 +5006,11 @@ fn completed_unit_return_vm() -> IVM {
         .unwrap();
     let entry_pc = metadata.prefix_len() as u64 + entry.entry_pc;
     let mut vm = IVM::new(100_000);
-    vm.load_program(&program)
-        .expect("load root result-table fixture");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load root result-table fixture");
     vm.set_program_counter(entry_pc)
         .expect("select authenticated root entrypoint");
     vm.run().expect("complete authenticated root call");
@@ -4919,10 +5042,13 @@ fn nested_contract_return_rejects_private_pointer_memory_with_either_descriptor_
             .expect_err("private payload must not be returned");
         assert!(
             matches!(
-                (&(error.as_unmetered()), &(&ivm::VMError::PrivacyViolation)),
                 (
-                    ivm::VMError::PrivacyViolation,
-                    ivm::VMError::PrivacyViolation
+                    &(error.as_unmetered()),
+                    &(&ivm::VMError::Trap(VmTrap::PrivacyViolation))
+                ),
+                (
+                    VmErrorRef::Trap(VmTrap::PrivacyViolation),
+                    ivm::VMError::Trap(VmTrap::PrivacyViolation)
                 )
             ),
             "private payload rejection must depend on completed table memory, not register tags"
@@ -4958,8 +5084,14 @@ fn nested_contract_return_rejects_repeated_pointer_amplification() {
     let error = ivm::value_record::quote_completed_return_record(&vm, &schema, u64::MAX)
         .expect_err("repeated pointers exceed the canonical return record bound");
     assert!(matches!(
-        (&(error.as_unmetered()), &(&ivm::VMError::DecodeError)),
-        (ivm::VMError::DecodeError, ivm::VMError::DecodeError)
+        (
+            &(error.as_unmetered()),
+            &(&ivm::VMError::Trap(VmTrap::DecodeError))
+        ),
+        (
+            VmErrorRef::Trap(VmTrap::DecodeError),
+            ivm::VMError::Trap(VmTrap::DecodeError)
+        )
     ));
     assert!(error.metered_gas().is_some_and(|gas| gas > 0));
 }
@@ -4984,8 +5116,14 @@ fn nested_contract_return_rejects_unaffordable_payload_before_clone() {
     let error = ivm::value_record::quote_completed_return_record(&vm, &schema, 1024)
         .expect_err("unaffordable return is rejected before cloning");
     assert!(matches!(
-        (&(error.as_unmetered()), &(&ivm::VMError::OutOfGas)),
-        (ivm::VMError::OutOfGas, ivm::VMError::OutOfGas)
+        (
+            &(error.as_unmetered()),
+            &(&ivm::VMError::Trap(VmTrap::OutOfGas))
+        ),
+        (
+            VmErrorRef::Trap(VmTrap::OutOfGas),
+            ivm::VMError::Trap(VmTrap::OutOfGas)
+        )
     ));
     assert_eq!(error.metered_gas(), Some(1024));
 }
@@ -5115,7 +5253,8 @@ include!("host/nested_contract_state_and_rollback_tests.rs");
 include!("host/attachment_lifecycle_tests.rs");
 include!("host/x509_attachment_tests.rs");
 include!("host/nested_return_funding_tests.rs");
-include!("host/shared_vm_cycle_budget_tests.rs");
+include!("host/nested_call_gas_tests.rs");
+include!("host/nested_profile_tests.rs");
 #[test]
 fn dispatched_call_contract_spends_reserved_gas_and_returns_output() {
     let authority: AccountId = fixture_account("alice");
@@ -5217,7 +5356,7 @@ fn dispatched_call_contract_unaffordable_child_leaks_no_output_or_state() {
         &(payload),
         gas_limit,
     );
-    assert!(matches!(result, Err(ivm::VMError::OutOfGas)));
+    assert!(matches!(result, Err(ivm::VMError::Trap(VmTrap::OutOfGas))));
     assert!(
         durable_state_overlay.is_empty(),
         "failed child state must roll back"
@@ -5294,14 +5433,14 @@ seiyaku Callee { permission AssetOps;
     );
     let error = result.expect_err("nested assertion should fail the syscall");
     assert!(
-        matches!((&(error.as_unmetered()), &(&ivm::VMError::ContractAbort {
+        matches!((&(error.as_unmetered()), &(&ivm::VMError::Trap(VmTrap::ContractAbort {
                 contract: "Callee".into(),
                 error_type: expected.identity.clone(),
                 schema_hash: expected.schema_hash(),
                 name: "ForcedFailure".to_owned(),
                 code: 1,
                 message: Some("Callee rejected the operation".into()),
-            })), (ivm::VMError::ContractAbort { contract: __actual_contract, error_type: __actual_error_type, schema_hash: __actual_schema_hash, name: __actual_name, code: __actual_code, message: __actual_message }, ivm::VMError::ContractAbort { contract: __expected_contract, error_type: __expected_error_type, schema_hash: __expected_schema_hash, name: __expected_name, code: __expected_code, message: __expected_message }) if __actual_contract == __expected_contract && __actual_error_type == __expected_error_type && __actual_schema_hash == __expected_schema_hash && __actual_name == __expected_name && __actual_code == __expected_code && __actual_message == __expected_message)
+            }))), (VmErrorRef::Trap(VmTrap::ContractAbort { contract: __actual_contract, error_type: __actual_error_type, schema_hash: __actual_schema_hash, name: __actual_name, code: __actual_code, message: __actual_message }), ivm::VMError::Trap(VmTrap::ContractAbort { contract: __expected_contract, error_type: __expected_error_type, schema_hash: __expected_schema_hash, name: __expected_name, code: __expected_code, message: __expected_message })) if __actual_contract == __expected_contract && __actual_error_type == __expected_error_type && __actual_schema_hash == __expected_schema_hash && __actual_name == __expected_name && __actual_code == __expected_code && __actual_message == __expected_message)
     );
     assert_eq!(
         crate::execution_attempt::expect_completed_rejection(
@@ -5374,7 +5513,10 @@ seiyaku Callee { permission AssetOps;
         &(Json::new(())),
     );
     let err = denied.expect_err("protected nested entrypoint should require AssetOps");
-    assert!(matches!(err.as_unmetered(), ivm::VMError::PermissionDenied));
+    assert!(matches!(
+        err.as_unmetered(),
+        VmErrorRef::Trap(VmTrap::PermissionDenied)
+    ));
     grant_asset_ops_to_account(&state, &authority, &(caller_contract.subject_id()));
     let (result, vm, durable_state_overlay) = call_contract_syscall(
         &state,
@@ -5430,7 +5572,7 @@ seiyaku Lifecycle {
         let error = result.expect_err("nested calls must not invoke lifecycle hooks");
         assert!(matches!(
             error.as_unmetered(),
-            ivm::VMError::PermissionDenied
+            VmErrorRef::Trap(VmTrap::PermissionDenied)
         ));
         assert!(durable_state_overlay.is_empty());
     }
@@ -5474,7 +5616,7 @@ seiyaku AwaitingHajimari {
     let error = result.expect_err("nested calls must wait for hajimari/始まり");
     assert!(matches!(
         error.as_unmetered(),
-        ivm::VMError::PermissionDenied
+        VmErrorRef::Trap(VmTrap::PermissionDenied)
     ));
     assert!(durable_state_overlay.is_empty());
 }
@@ -5578,7 +5720,7 @@ seiyaku HeldCallee {
     let error = result.expect_err("nested calls must reject an actively held callee");
     assert!(matches!(
         error.as_unmetered(),
-        ivm::VMError::PermissionDenied
+        VmErrorRef::Trap(VmTrap::PermissionDenied)
     ));
     assert_eq!(
         ivm::argument_record_decode_count(),
@@ -5874,7 +6016,7 @@ seiyaku StoredAccountView { permission AssetOps;
     let (code, _manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(source)
         .expect("compile source with manifest");
-    let parsed = ivm::ProgramMetadata::parse(&code).expect("parse program metadata");
+    let parsed = crate::ivm_test_support::parse_declared(&code).expect("parse program metadata");
     let prefix_len = parsed.prefix_len() as u64;
     let descriptor = parsed
         .contract_interface
@@ -5900,7 +6042,8 @@ seiyaku StoredAccountView { permission AssetOps;
         entrypoint: "stored".to_owned(),
     }));
     let mut vm = IVM::new(1_000_000);
-    vm.load_program(&code).expect("load program");
+    vm.load_program_for_profile(&code, crate::ivm_test_support::declared_profile(&code))
+        .expect("load program");
     vm.set_register(1, vm.memory.code_len());
     vm.set_program_counter(entry_pc).expect("seek stored view");
     vm.run_with_host(&mut host).expect("run stored view");
@@ -6050,7 +6193,7 @@ seiyaku Callee { permission AssetOps;
     let code = kotodama_lang::compiler::Compiler::new()
         .compile_source(source)
         .unwrap();
-    let parsed = ivm::ProgramMetadata::parse(&code).unwrap();
+    let parsed = crate::ivm_test_support::parse_declared(&code).unwrap();
     let interface = parsed.contract_interface.unwrap();
     let schema = interface
         .entrypoints
@@ -6221,7 +6364,7 @@ seiyaku Callee { permission AssetOps;
         .syscall(ivm_sys::SYSCALL_CALL_CONTRACT, &mut vm)
         .expect_err("invalid UTF-8 must fail typed return validation");
     assert!(
-        matches!(err.as_unmetered(), ivm::VMError::NoritoInvalid),
+        matches!(err.as_unmetered(), VmErrorRef::Trap(VmTrap::NoritoInvalid)),
         "invalid String payload must be rejected by protected return validation: {err:?}",
     );
     assert_eq!(
@@ -6367,7 +6510,7 @@ fn call_contract_syscall_accepts_only_exact_public_authenticated_typed_tables() 
         });
         assert!(matches!(
             result.unwrap_err().as_unmetered(),
-            ivm::VMError::PermissionDenied
+            VmErrorRef::Trap(VmTrap::PermissionDenied)
         ));
     }
     for register in 10..16 {
@@ -6378,7 +6521,7 @@ fn call_contract_syscall_accepts_only_exact_public_authenticated_typed_tables() 
         assert!(
             matches!(
                 result.unwrap_err().as_unmetered(),
-                ivm::VMError::PrivacyViolation
+                VmErrorRef::Trap(VmTrap::PrivacyViolation)
             ),
             "private r{register}"
         );
@@ -6396,24 +6539,24 @@ fn core_host_rejects_raw_private_witness_transport_without_mutation() {
     vm.set_register(11, 0);
     let registers_before = vm.registers.snapshot();
     let tags_before = vm.registers.snapshot_tags();
-    let memory_root_before = vm.memory.current_root();
+    let memory_root_before = vm.memory.root().unwrap();
     assert!(
         matches!(
-            host.prepare_syscall(ivm_sys::SYSCALL_GET_PRIVATE_INPUT, &vm),
-            Err(ivm::VMError::PermissionDenied)
+            host.prepare_syscall(ivm_sys::SYSCALL_GET_PRIVATE_INPUT, vm.syscall_quote()),
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ),
         "consensus quote preparation must not expose the prover/test witness transport"
     );
     assert!(
         matches!(
             host.syscall(ivm_sys::SYSCALL_GET_PRIVATE_INPUT, &mut vm),
-            Err(ivm::VMError::PermissionDenied)
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ),
         "a direct host call must remain fail-closed if entrypoint admission is bypassed"
     );
     assert_eq!(vm.registers.snapshot(), registers_before);
     assert_eq!(vm.registers.snapshot_tags(), tags_before);
-    assert_eq!(vm.memory.current_root(), memory_root_before);
+    assert_eq!(vm.memory.root().unwrap(), memory_root_before);
     assert!(host.queued.is_empty());
     assert!(host.durable_state_overlay.is_empty());
 }
@@ -6460,7 +6603,7 @@ fn call_contract_syscall_checks_affordability_before_state_lookup_or_decode() {
     assert!(
         matches!(
             host.syscall(ivm_sys::SYSCALL_CALL_CONTRACT, &mut vm),
-            Err(ivm::VMError::OutOfGas)
+            Err(ivm::VMError::Trap(VmTrap::OutOfGas))
         ),
         "unaffordable calls must fail before the absent query state is consulted"
     );
@@ -6482,8 +6625,11 @@ fn artifact_test_signed_root(
     } else {
         panic!("artifact fixture requires a known actual signer");
     };
-    let mut program = ivm::ProgramMetadata::default().encode();
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
+        ..ivm::ProgramMetadata::default()
+    });
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     TransactionBuilder::new(
         network_id,
         authority.clone(),
@@ -7516,6 +7662,7 @@ fn host_execution_artifacts_apply_queued_uses_queued_authority_snapshot() {
     let source_call = Hash::from(source.hash_as_entrypoint());
     let mut stx = block.transaction_for_fastpq_testing(source_call);
     let artifacts = HostExecutionArtifacts {
+        carrier_queue_backing: None,
         x509_queue_backing: None,
         queued: vec![QueuedEffect {
             payload: crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(
@@ -7587,6 +7734,7 @@ fn rejected_queued_confidential_instruction_retains_host_artifact_gas() {
             .expect("completed fixture gas quote");
     assert!(confidential_gas_delta > 0);
     let artifacts = HostExecutionArtifacts {
+        carrier_queue_backing: None,
         x509_queue_backing: None,
         queued: vec![QueuedEffect {
             payload: crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(
@@ -7671,8 +7819,11 @@ fn actual_host_artifacts_require_signed_root_before_first_effect() {
         let mut program = ivm::ProgramMetadata::default().encode();
         program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
         let mut vm = IVM::new(1_000_000);
-        vm.load_program(&program)
-            .expect("load valid generic Halt program");
+        vm.load_program_for_profile(
+            &program,
+            crate::ivm_test_support::declared_profile(&program),
+        )
+        .expect("load valid generic Halt program");
         let account_ptr = store_tlv(&mut vm, PointerType::AccountId, &norito_blob(&authority));
         let key: Name = "artifact_root_required".parse().unwrap();
         let key_ptr = store_tlv(&mut vm, PointerType::Name, &norito_blob(&key));
@@ -7776,6 +7927,7 @@ seiyaku DurableOwner {
         .expect("foreign durable path");
     assert!(!authorization.owns_durable_state_path(&foreign_path));
     let artifacts = HostExecutionArtifacts {
+        carrier_queue_backing: None,
         x509_queue_backing: None,
         queued: Vec::new(),
         entrypoint_authorization: Some(authorization.clone()),
@@ -7955,7 +8107,6 @@ fn set_verifying_keys_rejects_malformed_native_material_during_rehydration() {
     );
     assert!(host.prepared_verifying_keys.is_empty());
 }
-#[cfg(feature = "zk-stark")]
 #[test]
 fn set_verifying_keys_rejects_weak_stark_parameters_during_rehydration() {
     let backend = "stark/fri/poseidon-x7-goldilocks-6x64-v1";
@@ -8185,7 +8336,9 @@ fn set_verifying_keys_rejects_malformed_circuit_ids() {
 }
 #[test]
 fn set_verifying_keys_rejects_exact12_privacy_ids_during_state_rehydration() {
-    for circuit_id in PrivacyProtocolIdV1::ALL.map(PrivacyProtocolIdV1::canonical_label) {
+    for circuit_id in
+        PrivacyRuntimeProtocolIdV1::ALL.map(PrivacyRuntimeProtocolIdV1::canonical_label)
+    {
         let mut host = CoreHost::new(fixture_account("alice"));
         let backend = "pipa-r/pasta";
         let vk_bytes = vec![1, 2, 3, 4];
@@ -8200,7 +8353,7 @@ fn set_verifying_keys_rejects_exact12_privacy_ids_during_state_rehydration() {
         );
         assert!(host.prepared_verifying_keys.is_empty());
     }
-    let exact12 = PrivacyProtocolIdV1::ZkAcePqAuthorizationV1.canonical_label();
+    let exact12 = PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1.canonical_label();
     for (case, circuit_id) in [
         ("leading-whitespace", format!(" {exact12}")),
         ("trailing-whitespace", format!("{exact12} ")),
@@ -8651,6 +8804,7 @@ fn set_verifying_keys_rejects_readiness_claim_and_unsupported_backend_labels() {
     }
 }
 include!("host/contract_state_namespace_tests.rs");
+include!("host/ironwood_proposal_tests.rs");
 include!("host/stream_token_custody_namespace_tests.rs");
 #[test]
 fn contract_address_bytes_roundtrip_through_typed_durable_state() {
@@ -8685,7 +8839,8 @@ fn contract_address_bytes_roundtrip_through_typed_durable_state() {
     let (program, _) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(source)
         .expect("compile typed bytes contract");
-    let metadata = ivm::ProgramMetadata::parse(&program).expect("parse contract metadata");
+    let metadata =
+        crate::ivm_test_support::parse_declared(&program).expect("parse contract metadata");
     let interface = metadata
         .contract_interface
         .as_ref()
@@ -8707,11 +8862,17 @@ fn contract_address_bytes_roundtrip_through_typed_durable_state() {
         entrypoint: "capture".to_owned(),
     }));
     let mut vm = IVM::new(u64::MAX);
-    vm.load_program(&program)
-        .expect("load typed bytes contract");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load typed bytes contract");
     assert_eq!(
-        (host.prepare_syscall(ivm::syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS, &vm))
-            .expect("expected successful fixture result"),
+        (host.prepare_syscall(
+            ivm::syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS,
+            vm.syscall_quote()
+        ))
+        .expect("expected successful fixture result"),
         CoreHost::sysvar_gas(contract_address.as_str().len())
     );
     vm.set_register(1, vm.memory.code_len());
@@ -8737,7 +8898,10 @@ fn contract_address_bytes_roundtrip_through_typed_durable_state() {
     }));
     let mut read_vm = IVM::new(u64::MAX);
     read_vm
-        .load_program(&program)
+        .load_program_for_profile(
+            &program,
+            crate::ivm_test_support::declared_profile(&program),
+        )
         .expect("load typed bytes contract for readback");
     read_vm.set_register(1, read_vm.memory.code_len());
     read_vm
@@ -8800,7 +8964,8 @@ fn production_typed_state_map_scans_and_writes_validate_cntr() {
     let (program, _) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(source)
         .expect("compile typed map contract");
-    let metadata = ivm::ProgramMetadata::parse(&program).expect("parse contract metadata");
+    let metadata =
+        crate::ivm_test_support::parse_declared(&program).expect("parse contract metadata");
     let entry_pc = metadata.prefix_len() as u64
         + metadata
             .contract_interface
@@ -8819,7 +8984,11 @@ fn production_typed_state_map_scans_and_writes_validate_cntr() {
         entrypoint: "write".to_owned(),
     }));
     let mut vm = IVM::new(u64::MAX);
-    vm.load_program(&program).expect("load typed map contract");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load typed map contract");
     vm.set_register(1, vm.memory.code_len());
     vm.set_program_counter(entry_pc)
         .expect("seek write entrypoint");
@@ -8853,7 +9022,7 @@ fn production_typed_state_map_scans_and_writes_validate_cntr() {
     vm.set_register(10, base_ptr);
     assert!(matches!(
         host.syscall(ivm_sys::SYSCALL_STATE_HAS, &mut vm),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     assert_eq!(host.durable_state_overlay, before_overlay);
     let bytes_record = before_overlay
@@ -8877,7 +9046,7 @@ fn production_typed_state_map_scans_and_writes_validate_cntr() {
     assert!(
         matches!(
             host.syscall(ivm_sys::SYSCALL_STATE_SET, &mut vm),
-            Err(ivm::VMError::DecodeError)
+            Err(ivm::VMError::Trap(VmTrap::DecodeError))
         ),
         "a record for bytes must not be staged under an int declaration"
     );
@@ -8886,7 +9055,7 @@ fn production_typed_state_map_scans_and_writes_validate_cntr() {
     vm.set_register(11, malformed_ptr);
     assert!(matches!(
         host.syscall(ivm_sys::SYSCALL_STATE_SET, &mut vm),
-        Err(ivm::VMError::DecodeError)
+        Err(ivm::VMError::Trap(VmTrap::DecodeError))
     ));
     assert_eq!(host.durable_state_overlay, before_overlay);
     assert_eq!(host.state_access_log.read_keys, before_reads);
@@ -8959,7 +9128,8 @@ fn contract_reads_but_cannot_mutate_consensus_conversion_offer() {
     let (code, _) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(source)
         .expect("compile validation-fee credit reader");
-    let metadata = ivm::ProgramMetadata::parse(&code).expect("parse credit-reader metadata");
+    let metadata =
+        crate::ivm_test_support::parse_declared(&code).expect("parse credit-reader metadata");
     let main_entry_pc = metadata.prefix_len() as u64
         + metadata
             .contract_interface
@@ -8975,7 +9145,9 @@ fn contract_reads_but_cannot_mutate_consensus_conversion_offer() {
     contract_host.set_contract_runtime_context(Some(context.clone()));
     let mut contract_vm = IVM::new(u64::MAX);
     contract_vm.set_host(contract_host);
-    contract_vm.load_program(&code).expect("load credit reader");
+    contract_vm
+        .load_program_for_profile(&code, crate::ivm_test_support::declared_profile(&code))
+        .expect("load credit reader");
     contract_vm.set_register(1, contract_vm.memory.code_len());
     contract_vm
         .set_program_counter(main_entry_pc)
@@ -8999,7 +9171,7 @@ fn contract_reads_but_cannot_mutate_consensus_conversion_offer() {
     let mut host = CoreHost::from_state(authority, &state).expect("canonical state snapshots");
     host.set_contract_runtime_context(Some(context));
     let mut vm = IVM::new(10_000);
-    vm.load_program(&code)
+    vm.load_program_for_profile(&code, crate::ivm_test_support::declared_profile(&code))
         .expect("load credit-reader contract metadata for mutation checks");
     let value_ptr = store_tlv(
         &mut vm,
@@ -9014,12 +9186,12 @@ fn contract_reads_but_cannot_mutate_consensus_conversion_offer() {
         vm.set_register(11, value_ptr);
         assert!(matches!(
             host.syscall(ivm_sys::SYSCALL_STATE_SET, &mut vm),
-            Err(ivm::VMError::PermissionDenied)
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ));
         vm.set_register(10, path_ptr);
         assert!(matches!(
             host.syscall(ivm_sys::SYSCALL_STATE_DEL, &mut vm),
-            Err(ivm::VMError::PermissionDenied)
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ));
     }
     assert!(host.drain_durable_state_overlay().is_empty());
@@ -9135,7 +9307,7 @@ fn exact_json_getters_accept_only_canonical_strings_through_ledger_host() {
         assert!(
             matches!(
                 host.syscall(syscall, &mut vm),
-                Err(ivm::VMError::DecodeError)
+                Err(ivm::VMError::Trap(VmTrap::DecodeError))
             ),
             "{key} must reject a JSON number token"
         );
@@ -9154,10 +9326,10 @@ fn unassigned_exact_json_getters_fail_before_ledger_host_work() {
         let queued_before = host.queued.len();
         let overlay_before = host.durable_state_overlay.len();
         assert!(
-            matches!(host.prepare_syscall(number, &vm), Err(ivm::VMError::UnknownSyscall(__actual_error_field)) if __actual_error_field == (number))
+            matches!(host.prepare_syscall(number, vm.syscall_quote()), Err(ivm::VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (number))
         );
         assert!(
-            matches!(host.syscall(number, &mut vm), Err(ivm::VMError::UnknownSyscall(__actual_error_field)) if __actual_error_field == (number))
+            matches!(host.syscall(number, &mut vm), Err(ivm::VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (number))
         );
         assert_eq!([vm.register(10), vm.register(11)], registers_before);
         assert_eq!(
@@ -9449,21 +9621,28 @@ fn state_get_preflights_gas_before_world_state_output() {
     host.set_local_contract_debug_execution();
     let mut vm = IVM::new(u64::MAX);
     let path_ptr = store_state_path_tlv(&mut vm, &path);
-    let code = [ivm::encoding::wide::encode_sys(
-        ivm::instruction::wide::system::SCALL,
-        u8::try_from(ivm_sys::SYSCALL_STATE_GET).expect("fixture value fits u8"),
+    let code =
+        [ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_STATE_GET).to_le_bytes()].concat();
+    vm.load_program_for_profile(
+        &build_authenticated_test_contract_program_with_states(
+            &code,
+            false,
+            vec![ivm::EmbeddedStateDescriptor {
+                name: path.to_string(),
+                ty: ivm::EmbeddedStateType::Bytes,
+            }],
+        ),
+        crate::ivm_test_support::declared_profile(
+            &build_authenticated_test_contract_program_with_states(
+                &code,
+                false,
+                vec![ivm::EmbeddedStateDescriptor {
+                    name: path.to_string(),
+                    ty: ivm::EmbeddedStateType::Bytes,
+                }],
+            ),
+        ),
     )
-    .to_le_bytes()]
-    .concat();
-    vm.load_program(&build_authenticated_test_contract_program_with_states(
-        &code,
-        0,
-        false,
-        vec![ivm::EmbeddedStateDescriptor {
-            name: path.to_string(),
-            ty: ivm::EmbeddedStateType::Bytes,
-        }],
-    ))
     .expect("load authenticated state query program");
     vm.set_register(14, path_ptr);
     vm.set_register(15, 0xfeed);
@@ -9471,7 +9650,7 @@ fn state_get_preflights_gas_before_world_state_output() {
     let error = vm
         .run_with_host(&mut host)
         .expect_err("world-state response cost exceeds the syscall reserve");
-    assert!(matches!(error, ivm::VMError::OutOfGas));
+    assert!(matches!(error, ivm::VMError::Trap(VmTrap::OutOfGas)));
     assert_eq!(
         vm.remaining_gas(),
         15,
@@ -10132,7 +10311,7 @@ fn vrf_epoch_seed_syscall_reads_only_the_exact_epoch() {
         vm.set_register(10, epoch);
         vm.set_register(11, 71);
         let quote = host
-            .prepare_syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, &vm)
+            .prepare_syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, vm.syscall_quote())
             .unwrap();
         let gas = host
             .syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, &mut vm)
@@ -10166,7 +10345,7 @@ fn vrf_epoch_seed_syscall_without_seed_snapshot_is_absent() {
     vm.set_register(10, 42);
     vm.set_register(11, 71);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, &vm)
+        .prepare_syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, vm.syscall_quote())
         .unwrap();
     assert_eq!(
         host.syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, &mut vm)
@@ -10221,7 +10400,7 @@ fn zk_vote_tally_syscall_reads_world_snapshot() {
     let req_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &req_bytes);
     vm.set_register(10, req_ptr);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_ZK_VOTE_GET_TALLY, &vm)
+        .prepare_syscall(ivm_sys::SYSCALL_ZK_VOTE_GET_TALLY, vm.syscall_quote())
         .expect("quote vote tally");
     let gas = host
         .syscall(ivm_sys::SYSCALL_ZK_VOTE_GET_TALLY, &mut vm)
@@ -10252,7 +10431,7 @@ fn zk_vote_tally_syscall_rejects_noncanonical_selector_without_publishing_respon
     vm.set_register(10, request_ptr);
     assert!(matches!(
         host.syscall(ivm_sys::SYSCALL_ZK_VOTE_GET_TALLY, &mut vm),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     assert_eq!(
         vm.register(10),
@@ -10271,7 +10450,7 @@ fn zk_election_snapshot_rejects_invalid_shapes_without_replacement() {
     invalid_selector.insert("invalid/election".to_owned(), (2, false, vec![0, 0]));
     assert!(matches!(
         host.set_zk_elections_snapshot(invalid_selector),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     assert!(
         host.zk_elections.contains_key("valid"),
@@ -10289,7 +10468,7 @@ fn zk_election_snapshot_rejects_invalid_shapes_without_replacement() {
         invalid.insert(id.to_string(), (options, false, tally));
         assert!(matches!(
             host.set_zk_elections_snapshot(invalid),
-            Err(ivm::VMError::NoritoInvalid)
+            Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
         ));
         assert!(
             host.zk_elections.contains_key("valid"),
@@ -10312,7 +10491,7 @@ fn zk_election_snapshot_rejects_invalid_shapes_without_replacement() {
             host.vote_get_tally_response(&ivm::zk_verify::VoteGetTallyRequest {
                 election_id: ".maximum".to_owned(),
             }),
-            Err(ivm::VMError::NoritoInvalid)
+            Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
         ),
         "noncanonical requests must fail before lookup or response construction"
     );
@@ -10330,7 +10509,7 @@ fn zk_election_snapshot_rejects_invalid_shapes_without_replacement() {
             host.vote_get_tally_response(&ivm::zk_verify::VoteGetTallyRequest {
                 election_id: id.to_string(),
             }),
-            Err(ivm::VMError::NoritoInvalid)
+            Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
         ));
         assert_eq!(
             host.zk_elections
@@ -10406,10 +10585,10 @@ fn zk_snapshot_hydration_rejects_invalid_election_selector_without_partial_repla
     let zk_cfg = crate::state::default_zk_config();
     assert!(matches!(
         host.set_zk_snapshots_from_world(&world.view(), &zk_cfg),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
-    assert_eq!(host.zk_roots, roots_before);
-    assert_eq!(host.zk_elections, elections_before);
+    assert_eq!(*host.zk_roots, roots_before);
+    assert_eq!(*host.zk_elections, elections_before);
     assert_eq!(host.prepared_verifying_keys, prepared_verifying_keys_before);
     assert_eq!(host.zk_tree_roots_history_len, roots_history_len_before);
 
@@ -10472,7 +10651,7 @@ fn zk_snapshot_hydration_enforces_v1_election_boundaries() {
                         &world.view(),
                         &crate::state::default_zk_config(),
                     ),
-                    Err(ivm::VMError::NoritoInvalid)
+                    Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
                 ));
             assert_eq!(
                 host.zk_elections.get("prior").cloned(),
@@ -10513,7 +10692,7 @@ fn zk_snapshot_hydration_enforces_v1_election_boundaries() {
         .expect("seed prior snapshot");
     assert!(matches!(
         host.set_zk_snapshots_from_world(&world.view(), &crate::state::default_zk_config(),),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     assert_eq!(
         host.zk_elections.get("prior").cloned(),
@@ -10645,7 +10824,7 @@ fn from_state_hydrates_zk_snapshots() {
     let req_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &req_bytes);
     vm.set_register(10, req_ptr);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_ZK_ROOTS_GET, &vm)
+        .prepare_syscall(ivm_sys::SYSCALL_ZK_ROOTS_GET, vm.syscall_quote())
         .expect("quote roots get");
     let gas = host
         .syscall(ivm_sys::SYSCALL_ZK_ROOTS_GET, &mut vm)
@@ -10690,13 +10869,13 @@ fn zk_roots_snapshot_uses_profile_empty_root_and_rejects_drift_atomically() {
     drifted.root_history.push([0x66; 32]);
     assert!(matches!(
         host.set_zk_roots_snapshot(&(BTreeMap::from([(asset.clone(), drifted)]))),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     let mut missing_current_root = ZkAssetState::default();
     missing_current_root.commitments.push([0x25; 32]);
     assert!(matches!(
         host.set_zk_roots_snapshot(&(BTreeMap::from([(asset.clone(), missing_current_root)]))),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     let mut drifted_checkpoint = ZkAssetState::default();
     drifted_checkpoint
@@ -10708,7 +10887,7 @@ fn zk_roots_snapshot_uses_profile_empty_root_and_rejects_drift_atomically() {
         });
     assert!(matches!(
         host.set_zk_roots_snapshot(&(BTreeMap::from([(asset.clone(), drifted_checkpoint)]))),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     let retained = host
         .roots_get_response(&ivm::zk_verify::RootsGetRequest {
@@ -10750,7 +10929,7 @@ fn zk_roots_prepare_reserves_gas_at_history_cap_and_maximal_request() {
     let request_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &request_payload);
     vm.set_register(10, request_ptr);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_ZK_ROOTS_GET, &vm)
+        .prepare_syscall(ivm_sys::SYSCALL_ZK_ROOTS_GET, vm.syscall_quote())
         .expect("quote maximal roots request");
     let actual = host
         .syscall(ivm_sys::SYSCALL_ZK_ROOTS_GET, &mut vm)
@@ -10780,8 +10959,13 @@ fn state_syscall_flushes_to_wsv() {
     let query = LiveQueryStore::start_test();
     let state = State::new_for_testing(world, kura, query);
     let authority: AccountId = fixture_account("alice");
-    let header =
-        iroha_data_model::block::BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, 0, 0);
+    let header = iroha_data_model::block::BlockHeader::new(
+        iroha_primitives::nonzero!(1_u64),
+        None,
+        None,
+        0,
+        0,
+    );
     let mut block = state.block(header);
     let mut stx = block.transaction();
     let mut host = local_contract_host(authority);
@@ -10890,7 +11074,6 @@ fn active_vk_record(
     rec.key = Some(VerifyingKeyBox::new(backend.into(), vk_bytes));
     rec
 }
-#[cfg(feature = "zk-stark")]
 fn registered_stark_batch_fixture(
     host: &mut CoreHost,
     namespace: &str,
@@ -10945,16 +11128,16 @@ fn input_publish_tlv_is_forwarded_to_default_host() {
         Arc::new(vec![owner.clone()]),
     ));
     let code = [
-        encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_INPUT_PUBLISH_TLV).expect("syscall id fits in u8"),
-        )
-        .to_le_bytes(),
+        encoding::wide::encode_scall(ivm_sys::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes(),
         encoding::wide::encode_halt().to_le_bytes(),
     ]
     .concat();
-    let program = build_program(&code, 0);
-    vm.load_program(&program).unwrap();
+    let program = build_program(&code);
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .unwrap();
     // Prepare a TLV in INPUT region and set x10 to its pointer (source)
     let payload = b"hello".to_vec();
     let mut tlv = Vec::new();
@@ -11008,7 +11191,7 @@ fn get_public_input_uses_wsv_registry_and_charges_gas() {
     let name_ptr = store_tlv(&mut vm, PointerType::Name, &norito_blob(&name));
     vm.set_register(10, name_ptr);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &vm)
+        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, vm.syscall_quote())
         .expect("quote public input");
     let gas = host
         .syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &mut vm)
@@ -11038,7 +11221,7 @@ fn get_public_input_uses_programmatic_setters() {
     let name_ptr = store_tlv(&mut vm, PointerType::Name, &norito_blob(&name));
     vm.set_register(10, name_ptr);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &vm)
+        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, vm.syscall_quote())
         .expect("quote programmatic public input");
     let gas = host
         .syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &mut vm)
@@ -11072,7 +11255,7 @@ fn get_public_input_exposes_trigger_event_args() {
     let name_ptr = store_tlv(&mut vm, PointerType::Name, &norito_blob(&name));
     vm.set_register(10, name_ptr);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &vm)
+        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, vm.syscall_quote())
         .expect("quote trigger event public input");
     let gas = host
         .syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &mut vm)
@@ -11111,7 +11294,8 @@ seiyaku PreparedBoundaryArguments {
 ",
         )
         .expect("compile bytes-parameter contract");
-    let metadata = ivm::ProgramMetadata::parse(&program).expect("parse contract metadata");
+    let metadata =
+        crate::ivm_test_support::parse_declared(&program).expect("parse contract metadata");
     let descriptor = metadata
         .contract_interface
         .as_ref()
@@ -11178,7 +11362,11 @@ seiyaku PreparedBoundaryArguments {
         Some(prepared.clone()),
     );
     let mut vm = IVM::new(u64::MAX);
-    vm.load_program(&program).expect("load compiled contract");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load compiled contract");
     vm.set_register(1, vm.memory.code_len());
     vm.set_program_counter(entrypoint_pc)
         .expect("select compiled invoke table entry");
@@ -11215,7 +11403,10 @@ seiyaku PreparedBoundaryArguments {
     );
     let mut constrained_vm = IVM::new(u64::MAX);
     constrained_vm
-        .load_program(&program)
+        .load_program_for_profile(
+            &program,
+            crate::ivm_test_support::declared_profile(&program),
+        )
         .expect("load constrained compiled contract");
     constrained_vm.set_register(1, constrained_vm.memory.code_len());
     constrained_vm
@@ -11230,7 +11421,7 @@ seiyaku PreparedBoundaryArguments {
         .expect("precharge constrained prepared arguments");
     assert!(matches!(
         constrained_vm.run_with_host(&mut constrained_host),
-        Err(VMError::OutOfMemory)
+        Err(VMError::Trap(VmTrap::OutOfMemory))
     ));
     assert_eq!(ivm::argument_record_decode_count(), 1);
     assert!(constrained_vm.call_result_word_count().is_err());
@@ -11259,14 +11450,14 @@ fn get_public_input_missing_name_is_error() {
     let name_ptr = store_tlv(&mut vm, PointerType::Name, &norito_blob(&name));
     vm.set_register(10, name_ptr);
     assert_eq!(
-        (host.prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &vm))
+        (host.prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, vm.syscall_quote()))
             .expect("expected successful fixture result"),
         vm.remaining_gas()
     );
     let err = host
         .syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &mut vm)
         .expect_err("missing name should error");
-    assert!(matches!(err, VMError::PermissionDenied));
+    assert!(matches!(err, VMError::Trap(VmTrap::PermissionDenied)));
 }
 #[test]
 fn get_public_input_preflights_exact_gas_before_guest_output() {
@@ -11280,22 +11471,21 @@ fn get_public_input_preflights_exact_gas_before_guest_output() {
     let name_ptr = store_tlv(&mut vm, PointerType::Name, &norito_blob(&name));
     let mut code = Vec::new();
     code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_GET_PUBLIC_INPUT).expect("syscall id fits in u8"),
-        )
-        .to_le_bytes(),
+        &encoding::wide::encode_scall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT).to_le_bytes(),
     );
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    vm.load_program(&build_program(&code, 0))
-        .expect("load public-input program");
+    vm.load_program_for_profile(
+        &build_program(&code),
+        crate::ivm_test_support::declared_profile(&build_program(&code)),
+    )
+    .expect("load public-input program");
     vm.set_register(10, name_ptr);
     vm.set_register(11, 0xfeed);
     vm.set_gas_limit(20);
     let error = vm
         .run_with_host(&mut host)
         .expect_err("public input response exceeds the syscall reserve");
-    assert!(matches!(error, ivm::VMError::OutOfGas));
+    assert!(matches!(error, ivm::VMError::Trap(VmTrap::OutOfGas)));
     assert_eq!(vm.remaining_gas(), 0);
     assert_eq!(vm.register(10), name_ptr, "must not allocate guest output");
     assert_eq!(vm.register(11), 0xfeed, "must not mutate output registers");
@@ -11303,3 +11493,290 @@ fn get_public_input_preflights_exact_gas_before_guest_output() {
 // Keep pointer-ABI boundary checks together so host runtime code remains auditable.
 include!("host/pointer_abi_validation_tests.rs");
 include!("host/pointer_abi_and_sm_tests.rs");
+
+fn runtime_obligation_profile_vm(gas: u64) -> IVM {
+    let compiler = kotodama_lang::compiler::Compiler::new_with_options(
+        kotodama_lang::compiler::CompilerOptions {
+            host_policy: ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
+            ..kotodama_lang::compiler::CompilerOptions::c10()
+        },
+    );
+    let bytes = compiler
+        .compile_source("seiyaku KernelProfile { kotoage fn call() authorize(anyone) {} }")
+        .unwrap();
+    let mut vm = IVM::new(gas);
+    vm.load_program_for_policy(&bytes, ivm::SyscallPolicy::AbiV1RuntimeLifecycle)
+        .unwrap();
+    vm
+}
+fn runtime_registration_request() -> InstructionBox {
+    iroha_data_model::isi::runtime_obligation::RegisterContractRuntimeObligationV1 {
+        kind: iroha_data_model::runtime::lifecycle::ObligationKindV1::Escrow,
+        terminal_effects: vec![Log::new(iroha_logger::Level::INFO, "terminal".to_owned()).into()],
+        expires_ms: 1_000,
+    }
+    .into()
+}
+#[test]
+fn runtime_obligation_host_named_tags_preserve_exact_queued_invocation_authority() {
+    let mut host = CoreHost::new(ALICE_ID.clone());
+    bind_test_contract_runtime(&mut host, 870);
+    let original = host.current_entrypoint_authorization.clone();
+    let subject = host
+        .current_contract_runtime_context
+        .as_ref()
+        .unwrap()
+        .contract_subject
+        .clone();
+    let mut vm = runtime_obligation_profile_vm(1_000_000);
+    let request = runtime_registration_request();
+    let pointer = store_tlv(
+        &mut vm,
+        PointerType::NoritoBytes,
+        &norito::to_bytes(&request).unwrap(),
+    );
+    vm.set_register(10, pointer);
+    vm.set_register(
+        11,
+        ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION,
+    );
+    host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm)
+        .unwrap();
+    assert_eq!(vm.register(10), 0);
+    assert_eq!(host.queued.len(), 1);
+    assert_eq!(host.queued[0].authority, subject);
+    assert_eq!(host.queued[0].entrypoint_authorization, original);
+    assert_eq!(host.queued[0].instruction(), Some(&request));
+    let complete: InstructionBox =
+        iroha_data_model::isi::runtime_obligation::CompleteRuntimeObligationV1 { owner: subject }
+            .into();
+    let pointer = store_tlv(
+        &mut vm,
+        PointerType::NoritoBytes,
+        &norito::to_bytes(&complete).unwrap(),
+    );
+    vm.set_register(10, pointer);
+    vm.set_register(
+        11,
+        ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION,
+    );
+    host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm)
+        .unwrap();
+    assert_eq!(host.queued.len(), 2);
+    assert_eq!(host.queued[1].entrypoint_authorization, original);
+}
+#[test]
+fn runtime_obligation_host_refuses_baseline_missing_authority_and_other_subject() {
+    for case in 0..4 {
+        let mut host = CoreHost::new(ALICE_ID.clone());
+        bind_test_contract_runtime(&mut host, 871);
+        let mut vm = if case == 0 {
+            IVM::new(1_000_000)
+        } else {
+            runtime_obligation_profile_vm(1_000_000)
+        };
+        if case == 1 {
+            host.current_entrypoint_authorization = None;
+        }
+        let (request, tag) = if case == 2 {
+            (
+                iroha_data_model::isi::runtime_obligation::CompleteRuntimeObligationV1 {
+                    owner: ALICE_ID.clone(),
+                }
+                .into(),
+                ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION,
+            )
+        } else if case == 3 {
+            (
+                InstructionBox::from(Log::new(
+                    iroha_logger::Level::INFO,
+                    "not registration".to_owned(),
+                )),
+                ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION,
+            )
+        } else {
+            (
+                runtime_registration_request(),
+                ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION,
+            )
+        };
+        let pointer = store_tlv(
+            &mut vm,
+            PointerType::NoritoBytes,
+            &norito::to_bytes(&request).unwrap(),
+        );
+        vm.set_register(10, pointer);
+        vm.set_register(11, tag);
+        assert!(matches!(
+            host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm),
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+        ));
+        assert!(host.queued.is_empty());
+        assert_eq!(vm.register(10), pointer);
+    }
+}
+#[test]
+fn runtime_obligation_host_gas_refusal_publishes_no_effect_or_return() {
+    use iroha_data_model::smart_contract::entrypoint::{
+        EntrypointArgumentRecordV1, EntrypointValueAtomV1, entrypoint_argument_schema_hash_v1,
+    };
+    let compiler = kotodama_lang::compiler::Compiler::new_with_options(
+        kotodama_lang::compiler::CompilerOptions {
+            host_policy: ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
+            ..kotodama_lang::compiler::CompilerOptions::c10()
+        },
+    );
+    let program = compiler
+        .compile_source(
+            "seiyaku GasBoundary { kotoage fn call(bytes request) authorize(anyone) { \
+             ledger::runtime::register_obligation(request); } }",
+        )
+        .expect("compile genuine named-profile bridge");
+    let metadata =
+        ivm::ProgramMetadata::parse_for_policy(&program, ivm::SyscallPolicy::AbiV1RuntimeLifecycle)
+            .unwrap();
+    let descriptor = metadata
+        .contract_interface
+        .as_ref()
+        .expect("contract interface")
+        .entrypoints
+        .iter()
+        .find(|entrypoint| entrypoint.name == "call")
+        .expect("call entrypoint");
+    let schema = descriptor
+        .argument_schema
+        .as_ref()
+        .expect("argument schema");
+    let schema_hash =
+        entrypoint_argument_schema_hash_v1(&norito::to_bytes(schema).expect("encode schema"));
+    let request = runtime_registration_request();
+    let canonical = norito::to_bytes(&EntrypointArgumentRecordV1 {
+        schema_hash,
+        atoms: vec![EntrypointValueAtomV1::Pointer(make_tlv(
+            PointerType::Blob as u16,
+            &norito::to_bytes(&request).unwrap(),
+        ))],
+    })
+    .expect("encode argument record");
+    let prepared =
+        ivm::prepare_argument_record_with_gas_limit(schema, Arc::from(canonical), u64::MAX)
+            .expect("prepare argument record");
+    // A run begins only at an admitted callable entry; the root-call protocol
+    // refuses a seek into the middle of a body. Enter through `call` and fund
+    // the dispatcher exactly up to the bridge syscall.
+    let entrypoint_pc =
+        u64::try_from(metadata.prefix_len()).expect("prefix fits u64") + descriptor.entry_pc;
+    let syscall_word =
+        encoding::wide::encode_scall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION);
+    let start = |gas: u64| {
+        let mut host = CoreHost::new(ALICE_ID.clone());
+        bind_test_contract_runtime(&mut host, 872);
+        host.set_entrypoint_argument_record(Some(prepared.clone()));
+        let mut vm = IVM::new(u64::MAX);
+        vm.load_program_for_policy(&program, ivm::SyscallPolicy::AbiV1RuntimeLifecycle)
+            .unwrap();
+        vm.set_gas_limit(gas);
+        vm.set_program_counter(entrypoint_pc)
+            .expect("admitted callable entry");
+        prepared
+            .precharge_vm(&mut vm)
+            .expect("precharge prepared arguments");
+        (host, vm)
+    };
+
+    // Calibrate the genuine path: gas consumed before the bridge SCALL, its
+    // dispatch price, and the syscall's own charge.
+    let calibration_gas = 100_000_000;
+    let (mut host, mut vm) = start(calibration_gas);
+    let budget = iroha_allocation::AllocationBudget::new(
+        4096 * std::mem::size_of::<ivm::execution_step_recorder::DiagnosticStepRecord>(),
+    );
+    let mut recorder =
+        ivm::execution_step_recorder::DiagnosticStepRecorder::try_new(4096, &budget).unwrap();
+    vm.run_with_host_diagnostic_steps(&mut host, &mut recorder)
+        .expect("funded bridge call");
+    assert_eq!(host.queued.len(), 1, "funded bridge publishes its request");
+    let step = recorder
+        .records()
+        .iter()
+        .find(|record| record.instruction == Some(syscall_word))
+        .expect("bridge SCALL step");
+    let dispatch_gas = step.opcode_gas.expect("priced SCALL");
+    let consumed_before = calibration_gas - step.before.gas_remaining;
+    let syscall_charge = step.before.gas_remaining - dispatch_gas - step.after.gas_remaining;
+    assert!(syscall_charge > 0, "bridge syscall must be metered");
+    let request_pointer = step.before.registers[10];
+    let tag = step.before.registers[11];
+    let syscall_pc = step.before.pc;
+    assert_eq!(
+        tag,
+        ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION
+    );
+    drop(recorder);
+
+    // One unit short of the complete syscall charge: the real dispatcher must
+    // refuse before any guest-visible return or queued effect.
+    let (mut host, mut vm) = start(consumed_before + dispatch_gas + syscall_charge - 1);
+    let error = vm
+        .run_with_host(&mut host)
+        .expect_err("gas cannot fund the bridge");
+    assert!(
+        matches!(error, ivm::VMError::Trap(VmTrap::OutOfGas)),
+        "{error:?}"
+    );
+    assert_eq!(vm.pc(), syscall_pc, "refused at the bridge SCALL");
+    assert_eq!(vm.register(10), request_pointer);
+    assert_eq!(vm.register(11), tag);
+    assert!(host.queued.is_empty());
+}
+
+#[test]
+fn runtime_obligation_host_output_refusal_preserves_original_pointer_and_queue() {
+    for complete in [false, true] {
+        let mut host = CoreHost::new(ALICE_ID.clone());
+        bind_test_contract_runtime(&mut host, 873);
+        host.restrict_output_limits(HostOutputLimits::new(0, u64::MAX));
+        let (request, tag) = if complete {
+            (
+                iroha_data_model::isi::runtime_obligation::CompleteRuntimeObligationV1 {
+                    owner: host
+                        .current_contract_runtime_context
+                        .as_ref()
+                        .unwrap()
+                        .contract_subject
+                        .clone(),
+                }
+                .into(),
+                ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION,
+            )
+        } else {
+            (
+                runtime_registration_request(),
+                ivm_sys::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION,
+            )
+        };
+        let mut vm = runtime_obligation_profile_vm(1_000_000);
+        let pointer = store_tlv(
+            &mut vm,
+            PointerType::NoritoBytes,
+            &norito::to_bytes(&request).unwrap(),
+        );
+        vm.set_register(10, pointer);
+        vm.set_register(11, tag);
+        assert!(matches!(
+            host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm),
+            Err(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded {
+                resource: ivm::HostOutputResource::Items,
+                attempted: 1,
+                limit: 0,
+            }))
+        ));
+        assert_eq!(
+            vm.register(10),
+            pointer,
+            "refused effect has no queue-success return"
+        );
+        assert_eq!(vm.register(11), tag);
+        assert!(host.queued.is_empty());
+    }
+}

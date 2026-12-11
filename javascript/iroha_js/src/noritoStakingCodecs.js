@@ -1,5 +1,8 @@
 import { Buffer } from "buffer";
 import { NetworkId } from "./networkId.js";
+import { AccountAddress } from "./address.js";
+import { normalizeAccountId } from "./normalizers.js";
+import { accountCurveWireTag, readAccountController } from "./accountId.js";
 
 // These are canonical bare values, not authorization proofs or signed instructions.
 const fields = (text) => text.split(" ").map((field) => field.split(":"));
@@ -58,19 +61,16 @@ function compareParts(left, right) {
 }
 /** Compose staking values using the single existing Norito primitive owner. */
 export function createNoritoStakingCodecs(h) {
+  // Rust orders accounts by controller: the key (wire tag then bytes), or the policy's
+  // version, threshold and members in order. The account-ID owner reads the controller.
   function accountOrder(account) {
-    const payload = h.encodeAccountIdValue(account, "staking account order");
-    const tag = payload.readUInt32LE();
-    const part = h.decodeStructFields(payload.subarray(4), "controller", ["value"]).value;
-    if (tag === 0) return [Buffer.of(0), h.decodeConstVecU8Value(part, "controller key")];
-    const policy = h.decodeStructFields(part, "policy", ["version", "threshold", "members"]);
-    const threshold = Buffer.alloc(2); threshold.writeUInt16BE(h.decodeU16Value(policy.threshold, "threshold"));
-    const members = h.decodeNoritoVec(policy.members, (bytes) => {
-      const member = h.decodeStructFields(bytes, "member", ["key", "weight"]);
-      const weight = Buffer.alloc(2); weight.writeUInt16BE(h.decodeU16Value(member.weight, "weight"));
-      return [h.decodeConstVecU8Value(member.key, "member key"), weight];
-    }, "members");
-    return [Buffer.of(1), policy.version, threshold, ...members.flat()];
+    const literal = normalizeAccountId(account, "staking account order");
+    const controller = readAccountController(AccountAddress.fromI105(literal).canonicalBytes());
+    const key = (curve, publicKey) => Buffer.concat([Buffer.of(accountCurveWireTag(curve)), publicKey]);
+    const u16 = (value) => { const out = Buffer.alloc(2); out.writeUInt16BE(value); return out; };
+    if (controller.kind === "single") return [Buffer.of(0), key(controller.curve, controller.publicKey)];
+    const members = controller.members.map((member) => [key(member.curve, member.publicKey), u16(member.weight)]);
+    return [Buffer.of(1), Buffer.of(controller.version), u16(controller.threshold), ...members.flat()];
   }
   function assetOrder(left, right) {
     const account = compareParts(accountOrder(left.account), accountOrder(right.account));

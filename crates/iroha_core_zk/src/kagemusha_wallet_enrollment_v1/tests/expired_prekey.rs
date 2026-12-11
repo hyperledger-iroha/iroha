@@ -1,6 +1,10 @@
 //! E1 expiry recovery controls over the provider simulator, without device admission claims.
 
 use super::*;
+use crate::kagemusha_wallet_advance_v1::{
+    enrollment_phase::{test_decode_phase_record, test_phase_record},
+    layout::kagemusha_wallet_prepare_slot_dirs_v1,
+};
 use p256::ecdsa::{Signature as P256Signature, signature::Signer as _};
 
 fn resumed(f: &Fixture, d: &DeviceV1) -> (Owner, PreKeyDispatchV1) {
@@ -267,4 +271,368 @@ fn expired_prekey_uncertain_marker_requires_durable_adoption_before_success() {
     dispatch(&f, &mut current);
     assert_eq!(current.abandonment_ledger_instruction().unwrap(), None);
     d.platform.with(|s| assert_eq!(s.generate_calls, 0));
+}
+
+fn record_name(d: &DeviceV1, role: &str) -> Option<String> {
+    d.fs.visible_names(&KagemushaWalletCustodyDirV1::root())
+        .into_iter()
+        .find(|name| name.starts_with("prekey-") && name.ends_with(&format!("-{role}.norito")))
+}
+
+fn record(d: &DeviceV1, role: &str) -> Option<Vec<u8>> {
+    d.fs.visible_file(&KagemushaWalletCustodyDirV1::root(), &record_name(d, role)?)
+}
+
+/// Both platform families: files only, and surviving keys with named anchors.
+fn families(seed: u8) -> [(Fixture, KagemushaWalletAnchorPolicyV1, u8); 2] {
+    [
+        (fixture(), KagemushaWalletAnchorPolicyV1::NotRequired, seed),
+        (
+            apple_collection_fixture(),
+            KagemushaWalletAnchorPolicyV1::Keychain,
+            seed + 1,
+        ),
+    ]
+}
+
+/// A later attempt of the same account: a new issuer challenge.
+fn next_attempt(anchor: KagemushaWalletAnchorPolicyV1) -> Fixture {
+    let mut next = if anchor == KagemushaWalletAnchorPolicyV1::Keychain {
+        apple_collection_fixture()
+    } else {
+        fixture()
+    };
+    next.challenge.issuer_nonce = [0x5a; 32];
+    next
+}
+
+/// Every device that one authorization, stopped at each storage step, leaves with its Phase
+/// and without its Slot.
+fn phase_without_slot(
+    f: &Fixture,
+    anchor: KagemushaWalletAnchorPolicyV1,
+    seed: u8,
+) -> Vec<(String, DeviceV1)> {
+    use KagemushaWalletSimFaultV1 as Fault;
+    let base = DeviceV1::new(anchor, seed);
+    let steps = {
+        let d = base.fork();
+        let mut current = owner(f, &d);
+        let message = begin(f, &mut current);
+        let from = d.fs.steps();
+        current.authorize(&sign(f, &message)).unwrap();
+        d.fs.steps() - from
+    };
+    let mut found = Vec::new();
+    for step in 0..steps {
+        for fault in [
+            Fault::CrashBefore,
+            Fault::CrashAfter,
+            Fault::Error,
+            Fault::LostWriteback,
+        ] {
+            let d = base.fork();
+            let mut current = owner(f, &d);
+            let message = begin(f, &mut current);
+            d.fs.inject(d.fs.steps() + step, fault);
+            let _ = current.authorize(&sign(f, &message));
+            d.fs.clear_faults();
+            drop(current);
+            if fault == Fault::Error {
+                d.fs.restart();
+            } else {
+                d.power_loss(KagemushaWalletSimPowerLossV1::DropUnsynced, [0xc5; 32]);
+            }
+            if record(&d, "phase").is_some() && record(&d, "slot").is_none() {
+                found.push((format!("{anchor:?} step {step} {fault:?}"), d));
+            }
+        }
+    }
+    assert!(!found.is_empty(), "{anchor:?}: the window is reached");
+    found
+}
+
+#[test]
+fn expired_prekey_releases_an_authorization_interrupted_between_phase_and_slot() {
+    for (f, anchor, seed) in families(195) {
+        for (label, d) in phase_without_slot(&f, anchor, seed) {
+            let originals = ["client", "accepted", "phase"].map(|role| record(&d, role).unwrap());
+            let phase = test_decode_phase_record(&originals[2]);
+            assert_eq!(
+                phase.phase,
+                KagemushaWalletEnrollmentPhaseV1::PreIntent,
+                "{label}"
+            );
+            // This schedule models the adapters that can prove absence (Android API 31+
+            // and Apple). Older Android's indeterminate lookup has its own crash schedule.
+            assert!(matches!(
+                d.platform
+                    .key_probe(&KagemushaWalletSlotIdV1(phase.binding.slot)),
+                KagemushaWalletProbeV1::Absent
+            ));
+            // A live permit still continues this attempt with the slot its Phase names.
+            let live = d.fork();
+            let mut current = owner(&f, &live);
+            let message = begin(&f, &mut current);
+            let progress = current.authorize(&sign(&f, &message)).unwrap();
+            assert!(
+                matches!(progress, EnrollmentProgressV1::Evidence { slot, .. }
+                    if slot == phase.binding.slot),
+                "{label}"
+            );
+            drop(current);
+
+            let mut current = owner(&f, &d);
+            let first = dispatch(&f, &mut current);
+            assert!(current.retained_request().unwrap().is_none(), "{label}");
+            assert!(matches!(current.abandon(), Err(Error::Phase)), "{label}");
+            // The issuer's statement stays the only authority for the release.
+            assert!(
+                current
+                    .abandon_expired(&signed(body(&f, &first), 80))
+                    .is_err(),
+                "{label}"
+            );
+            assert!(expired_name(&d).is_none(), "{label}");
+            let proof = signed(body(&f, &first), 79);
+            for _ in 0..2 {
+                let released = current.abandon_expired(&proof);
+                assert!(
+                    matches!(released, Ok(EnrollmentAbandonmentV1::LocalAbandoned)),
+                    "{label}: {released:?}"
+                );
+            }
+            assert_eq!(current.abandonment_ledger_instruction().unwrap(), None);
+            drop(current);
+            d.power_loss(KagemushaWalletSimPowerLossV1::DropUnsynced, [0xc6; 32]);
+
+            // Terminal across a restart: no permit, no authorization and no Slot any more.
+            let mut current = owner(&f, &d);
+            let again = dispatch(&f, &mut current);
+            assert!(current.retained_request().unwrap().is_none(), "{label}");
+            assert!(
+                current
+                    .accept_permit(&permit(&f, &again).encode_canonical().unwrap())
+                    .is_err(),
+                "{label}"
+            );
+            assert!(current.authorize(&[1; 64]).is_err(), "{label}");
+            assert_eq!(
+                current.abandon().unwrap(),
+                EnrollmentAbandonmentV1::LocalAbandoned,
+                "{label}"
+            );
+            assert!(current.test_provider().slots().unwrap().is_empty());
+            drop(current);
+            assert_eq!(record(&d, "expired"), Some(proof), "{label}");
+            assert_eq!(record(&d, "slot"), None, "{label}");
+            assert_eq!(
+                ["client", "accepted", "phase"].map(|role| record(&d, role).unwrap()),
+                originals,
+                "{label}"
+            );
+            d.platform.with(|s| assert_eq!(s.generate_calls, 0));
+
+            // A new request enrolls in its own slot beside the retained terminal originals.
+            d.fs.restart();
+            let next = next_attempt(anchor);
+            let mut current = owner(&next, &d);
+            let message = begin_with_id(&next, &mut current, [12; 32]);
+            let progress = current.authorize(&sign(&next, &message)).unwrap();
+            assert!(
+                matches!(progress, EnrollmentProgressV1::Evidence { slot, .. }
+                    if slot != phase.binding.slot),
+                "{label}"
+            );
+            d.platform.with(|s| assert_eq!(s.generate_calls, 1));
+        }
+    }
+}
+
+#[test]
+fn expired_prekey_phase_without_slot_refuses_every_other_binding_phase_or_custody() {
+    for (f, anchor, seed) in families(197) {
+        let (_, base) = phase_without_slot(&f, anchor, seed).pop().unwrap();
+        let root = KagemushaWalletCustodyDirV1::root();
+        for case in [
+            "intent selected",
+            "client",
+            "nonce",
+            "permit",
+            "challenge",
+            "dates",
+            "profile",
+            "anchor",
+            "scheme",
+            "request",
+            "malformed",
+            "directory",
+            "key",
+            "unavailable key",
+        ] {
+            let label = format!("{anchor:?} {case}");
+            let d = base.fork();
+            let name = record_name(&d, "phase").unwrap();
+            let bytes = record(&d, "phase").unwrap();
+            let mut state = test_decode_phase_record(&bytes);
+            let slot = KagemushaWalletSlotIdV1(state.binding.slot);
+            let mut replacement = None;
+            match case {
+                "intent selected" => {
+                    state.phase = KagemushaWalletEnrollmentPhaseV1::IntentSelected {
+                        intent_digest: [7; 32],
+                    };
+                }
+                "client" => state.binding.client_digest[0] ^= 1,
+                "nonce" => state.binding.client_nonce[0] ^= 1,
+                "permit" => state.binding.permit_digest[0] ^= 1,
+                "challenge" => state.binding.challenge.issuer_nonce[0] ^= 1,
+                "dates" => state.binding.dates.expires_at_ms += 1,
+                "profile" => {
+                    state.binding.profile = if anchor == KagemushaWalletAnchorPolicyV1::Keychain {
+                        KagemushaWalletKeyProfileV1::SecureElementOrTee
+                    } else {
+                        KagemushaWalletKeyProfileV1::SecureElement
+                    }
+                    .tag();
+                }
+                "anchor" => {
+                    state.binding.anchor_kind =
+                        if anchor == KagemushaWalletAnchorPolicyV1::Keychain {
+                            KagemushaWalletAnchorPolicyV1::NotRequired
+                        } else {
+                            KagemushaWalletAnchorPolicyV1::Keychain
+                        }
+                        .tag();
+                }
+                "scheme" => state.binding.challenge.scheme_id[0] ^= 1,
+                "request" => state.binding.request_id[0] ^= 1,
+                "malformed" => {
+                    let mut malformed = bytes.clone();
+                    *malformed.last_mut().unwrap() ^= 1;
+                    replacement = Some(malformed);
+                }
+                "directory" => {
+                    let mut current = owner(&f, &d);
+                    kagemusha_wallet_prepare_slot_dirs_v1(current.test_provider().store(), &slot)
+                        .unwrap();
+                    drop(current);
+                    d.fs.restart();
+                }
+                "key" => d.platform.with(|s| {
+                    s.keys.insert(slot, signing_key(170));
+                }),
+                "unavailable key" => d.platform.with(|s| s.probe_unavailable = true),
+                _ => unreachable!(),
+            }
+            if !matches!(case, "directory" | "key" | "unavailable key") {
+                d.fs.unlink(&root, &name).unwrap();
+                d.fs.place_unsynced(
+                    &root,
+                    &name,
+                    &replacement.unwrap_or_else(|| test_phase_record(&state)),
+                );
+            }
+            let mut names = d.fs.visible_names(&root);
+            names.sort();
+            let mut current = owner(&f, &d);
+            let resumed = dispatch(&f, &mut current);
+            for _ in 0..2 {
+                let refused = current.abandon_expired(&signed(body(&f, &resumed), 79));
+                assert!(
+                    if case == "intent selected" {
+                        matches!(refused, Err(Error::Phase))
+                    } else if case == "unavailable key" {
+                        matches!(
+                            refused,
+                            Err(Error::Provider(
+                                KagemushaWalletProviderErrorV1::Unavailable(_)
+                            ))
+                        )
+                    } else {
+                        matches!(
+                            refused,
+                            Err(Error::Provider(
+                                KagemushaWalletProviderErrorV1::UnavailableCustodyData { .. }
+                            ))
+                        )
+                    },
+                    "{label}: {refused:?}"
+                );
+            }
+            assert!(current.abandon().is_err(), "{label}");
+            drop(current);
+            let mut after = d.fs.visible_names(&root);
+            after.sort();
+            assert_eq!(after, names, "{label}: nothing published");
+            d.platform.with(|s| assert_eq!(s.generate_calls, 0));
+        }
+    }
+}
+
+#[test]
+fn expired_prekey_release_of_a_phase_without_slot_survives_every_interruption() {
+    use KagemushaWalletSimFaultV1 as Fault;
+    for (f, anchor, seed) in families(199) {
+        let (_, base) = phase_without_slot(&f, anchor, seed).pop().unwrap();
+        let originals = ["client", "accepted", "phase"].map(|role| record(&base, role).unwrap());
+        let steps = {
+            let d = base.fork();
+            let mut current = owner(&f, &d);
+            let resumed = dispatch(&f, &mut current);
+            let from = d.fs.steps();
+            current
+                .abandon_expired(&signed(body(&f, &resumed), 79))
+                .unwrap();
+            d.fs.steps() - from
+        };
+        for step in 0..steps {
+            for fault in [
+                Fault::CrashBefore,
+                Fault::CrashAfter,
+                Fault::Error,
+                Fault::LostWriteback,
+            ] {
+                let label = format!("{anchor:?} step {step} {fault:?}");
+                let d = base.fork();
+                let mut current = owner(&f, &d);
+                let resumed = dispatch(&f, &mut current);
+                d.fs.inject(d.fs.steps() + step, fault);
+                let _ = current.abandon_expired(&signed(body(&f, &resumed), 79));
+                d.fs.clear_faults();
+                drop(current);
+                if fault == Fault::Error {
+                    d.fs.restart();
+                } else {
+                    d.power_loss(KagemushaWalletSimPowerLossV1::DropUnsynced, [0xc5; 32]);
+                }
+                // Released, or still exactly the same attempt; never anything between.
+                let mut current = owner(&f, &d);
+                let resumed = dispatch(&f, &mut current);
+                let released = current.abandon_expired(&signed(body(&f, &resumed), 79));
+                assert!(
+                    matches!(released, Ok(EnrollmentAbandonmentV1::LocalAbandoned)),
+                    "{label}: {released:?}"
+                );
+                assert!(current.test_provider().slots().unwrap().is_empty());
+                drop(current);
+                assert_eq!(record(&d, "slot"), None, "{label}");
+                assert_eq!(
+                    ["client", "accepted", "phase"].map(|role| record(&d, role).unwrap()),
+                    originals,
+                    "{label}"
+                );
+                d.fs.restart();
+                let next = next_attempt(anchor);
+                let mut current = owner(&next, &d);
+                let message = begin_with_id(&next, &mut current, [12; 32]);
+                let progress = current.authorize(&sign(&next, &message)).unwrap();
+                assert!(
+                    matches!(progress, EnrollmentProgressV1::Evidence { .. }),
+                    "{label}"
+                );
+                d.platform.with(|s| assert_eq!(s.generate_calls, 1));
+            }
+        }
+    }
 }

@@ -18,6 +18,7 @@ internal object TransportSecurity {
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
+        "x-iroha-public-key",
         "x-iroha-witness",
         "x-iroha-onboarding-token",
         "x-iroha-operator-public-key",

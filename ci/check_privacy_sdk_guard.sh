@@ -677,10 +677,10 @@ def _check_cargo_workflow(
 ) -> WorkflowDocument:
     workflow = parse_workflow(workflow_source)
     checkout_action = (
-        "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
     )
     setup_python_action = (
-        "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065"
+        "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
     )
     setup_python_path = "${{ steps.privacy-python.outputs.python-path }}"
     install_run = "\n".join(
@@ -929,10 +929,10 @@ def _check_cargo_workflow(
         ),
     }
     native_lane_job_digests = {
-        "privacy_swift_sdk_parse": "5073945243d831fd4a3610d1126709aee243b5223f82dc6175bb4e6b4c43a216",
-        "privacy_jvm_sdk_tests": "59a82ce490a66a33b743c656414de255274b94caab02339e5448a6d86af0f1d8",
-        "privacy_csharp_sdk_tests": "c534c7a1eab9ee1217fe69929c2ab9a180f47188405cb13a68fa32d43fdaa01e",
-        "privacy_javascript_sdk_tests": "6a90f43690c01e99f1ec331f24b7c2b03d01d84cc1ba6b8cf32e9fe699c67cda",
+        "privacy_swift_sdk_parse": "b3398cffdf74a72e7f44e7f01c40ea3ebe9e0e604133c5e986677fbfb4a9023a",
+        "privacy_jvm_sdk_tests": "e1965ab9b5f852bb4e3de87a26946ceec4b48530d166f3c31f1f309fadafaa8d",
+        "privacy_csharp_sdk_tests": "3208dd59975a442234fe3cb46a83669c95b2a33cb6a71c6f001c10b2602102e8",
+        "privacy_javascript_sdk_tests": "54ab7f9bc6c370545f2548577e8308ed63680640150fa3a96cbb82e310e2522a",
     }
 
     require(
@@ -2098,14 +2098,21 @@ def check(overrides: dict[str, str] | None = None) -> None:
         "Rust data model must own the bounded canonical typed compiled-catalog validator",
         errors,
     )
+    profiles = read("crates/iroha_core_privacy/src/privacy_profiles.rs", overrides)
+    require(
+        re.search(r"protocols:\s*PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS\b", profiles)
+        is not None,
+        "Core must build the local compiled-profile catalog in canonical Exact12 order",
+        errors,
+    )
     for relative in (
         "crates/iroha_js_host/src/lib.rs",
         "python/iroha_python/iroha_python_rs/src/lib.rs",
     ):
         source = read(relative, overrides)
         require(
-            "compiled_privacy_profile_catalog_v1" in source
-            and "validate_local_privacy_compiled_profile_catalog_archive_v1" in source
+            "compiled_privacy_profile_catalog_v1()" in source
+            and "validate_local_privacy_compiled_profile_catalog_archive_v1(" in source
             and "PrivacyCompiledProfileCatalogV1" in source,
             f"{relative} must expose and exactly validate only the local compiled catalog",
             errors,
@@ -2125,8 +2132,8 @@ def check(overrides: dict[str, str] | None = None) -> None:
 
     connect_bridge = read("crates/connect_norito_bridge/src/lib.rs", overrides)
     require(
-        "compiled_privacy_profile_catalog_v1" in connect_bridge
-        and "validate_local_privacy_compiled_profile_catalog_archive_v1" in connect_bridge
+        "compiled_privacy_profile_catalog_v1()" in connect_bridge
+        and "validate_local_privacy_compiled_profile_catalog_archive_v1(" in connect_bridge
         and "PrivacyCompiledProfileCatalogV1" in connect_bridge
         and "PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1" in connect_bridge,
         "connect bridge must expose only the bounded exact local compiled-profile catalog",
@@ -2213,21 +2220,12 @@ def check(overrides: dict[str, str] | None = None) -> None:
         "python/iroha_python/iroha_python_rs/src/lib.rs",
     ):
         source = read(relative, overrides)
-        for marker in ("PrivacyCompiledProfileCatalogV1", "PrivacyProtocolIdV1::ALL"):
-            require(marker in source, f"{relative} lost local catalog marker {marker}", errors)
         for marker in (
             "struct PrivacyAlgorithmEntry",
             "struct PrivacyCapabilitiesV1",
             "PRIVACY_ALGORITHM_ENTRIES",
         ):
             require(marker not in source, f"{relative} retains legacy catalog {marker}", errors)
-
-    for marker in ("PrivacyCompiledProfileCatalogV1", "PrivacyProtocolIdV1::ALL"):
-        require(
-            marker in connect_bridge,
-            f"crates/connect_norito_bridge/src/lib.rs lost local catalog marker {marker}",
-            errors,
-        )
 
     require(
         "mod privacy_production;" not in read(
@@ -3003,7 +3001,7 @@ if mode:
             overrides[path] = read(path, {}) + "\nexport const privacyBuildProofV1 = null;\n"
         else:
             path = "crates/iroha_js_host/src/lib.rs"
-            overrides[path] = read(path, {}).replace("PrivacyProtocolIdV1::ALL", "[]")
+            overrides[path] = read(path, {}).replace("compiled_privacy_profile_catalog_v1()", "Ok(catalog)")
     try:
         if mode in EXACT12_FEATURE_NEGATIVE_CONTROLS:
             check_exact12_feature_boundary(overrides)

@@ -7,6 +7,104 @@ use crate::consensus::{
 };
 
 #[test]
+fn prepared_successors_require_order_authority_and_a_successful_final_check() {
+    let mut chain = test_fixtures::NativeFinalityFixture::start("prepared-successors");
+    let mut verifier = chain.verifier();
+    let scope = verifier.root_scope();
+    let parent_height = verifier.authenticated_height();
+    let mut proofs = Vec::new();
+    for _ in 0..2 {
+        let block = chain.block_with_submitted_work(chain.next_header());
+        proofs.push(chain.certify(block));
+    }
+    let prepare = |index: usize| proofs[index].clone().prepare(scope).unwrap();
+    let accept = || Ok::<_, FinalityReadError>(());
+    let later = std::thread::scope(|threads| {
+        let second = threads.spawn(|| prepare(1));
+        let first = prepare(0);
+        assert!(
+            prepare(1)
+                .verify_before_publish(&mut verifier, accept)
+                .is_err()
+        );
+        assert!(
+            first
+                .verify_before_publish(&mut verifier, || {
+                    Err(FinalityReadError::from(FinalityError("expired".into())))
+                })
+                .is_err()
+        );
+        second.join().unwrap()
+    });
+    assert_eq!(verifier.authenticated_height(), parent_height);
+    let mut foreign =
+        test_fixtures::NativeFinalityFixture::start_with_explicit_parameters(chain.chain_id())
+            .verifier();
+    let previous = foreign.authenticated_height();
+    assert!(
+        prepare(0)
+            .verify_before_publish(&mut foreign, accept)
+            .is_err()
+    );
+    assert_eq!(foreign.authenticated_height(), previous);
+    let mut invalid = proofs[0].clone();
+    invalid.committee[0].proof_of_possession[0] ^= 1;
+    assert!(invalid.prepare(scope).is_err());
+    let mut serial = verifier.clone();
+    for (index, candidate) in [prepare(0), later].into_iter().enumerate() {
+        let expected = serial.verify(&proofs[index]).unwrap();
+        let (proof, actual) = candidate
+            .verify_before_publish(&mut verifier, accept)
+            .unwrap();
+        assert_eq!(proof, proofs[index]);
+        assert_eq!(
+            actual.block().encode_wire().unwrap(),
+            expected.block().encode_wire().unwrap()
+        );
+        assert_eq!(
+            verifier.authenticated_height(),
+            serial.authenticated_height()
+        );
+        assert!(
+            prepare(index)
+                .verify_before_publish(&mut verifier, accept)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn successor_final_check_preserves_the_prefix_and_runs_only_for_a_valid_proof() {
+    let mut fixture = test_fixtures::NativeFinalityFixture::start("successor-final-check");
+    let mut selected = fixture.verifier();
+    let height = selected.authenticated_height();
+    let block = fixture.block_with_submitted_work(fixture.next_header());
+    let proof = fixture.certify(block);
+    let mut invalid = proof.clone();
+    invalid.committee[0].proof_of_possession[0] ^= 1;
+    let checked: Result<_, FinalityReadError> = selected.verify_before_publish(&invalid, || {
+        panic!("a malformed proof must fail before the final check")
+    });
+    assert!(checked.is_err());
+    assert_eq!(selected.authenticated_height(), height);
+
+    let error = selected
+        .verify_before_publish(&proof, || {
+            Err(FinalityReadError::from(FinalityError(
+                "deadline elapsed".into(),
+            )))
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, FinalityReadError::Invalid(FinalityError(reason)) if reason == "deadline elapsed")
+    );
+    assert_eq!(selected.authenticated_height(), height);
+    let verified = selected.verify(&proof).unwrap();
+    assert_eq!(verified.header(), proof.block_header);
+    assert_eq!(selected.authenticated_height(), Some(proof.height()));
+}
+
+#[test]
 fn genesis_restart_keeps_original_authority_and_requires_complete_proof_walk() {
     let mut fixture = test_fixtures::NativeFinalityFixture::start("pending-proof-restart");
     let mut proofs = vec![fixture.genesis_proof().clone()];

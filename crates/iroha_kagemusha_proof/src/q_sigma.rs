@@ -546,6 +546,90 @@ struct TapedProof {
     length: iroha_plonk_gadgets::Uint<Fq, 32>,
     chunks: Vec<Word<Fq>>,
 }
+
+/// The incoming slot of the folded lineage's Q step (`crate::fold_lineage`):
+/// Q0's public columns and the selected claim, which the step folds into its
+/// own claim accumulator. It forwards no claim to A, so the part columns
+/// (today's locally folded Vesta part) carry the pinned trivial k16 claim,
+/// which A's owners shape-check as they do today's part.
+pub(crate) struct FoldIncomingCells {
+    pub(crate) columns: [Vec<Word<Fq>>; 5],
+    pub(crate) selected: FoldInputCells<Eq>,
+}
+
+impl QSigmaCircuit {
+    /// Byte-tape rows of the folded profile: the incoming sigma's tape only (no
+    /// local fold witness).
+    pub(crate) fn folded_byte_rows(&self) -> Result<usize, Error> {
+        let class = self.plan.incoming.as_ref().ok_or(Error::Synthesis)?;
+        Ok(4 + class.verifier.proof_length())
+    }
+
+    /// Today's incoming slot without its local fold: the sigma tape, the soft
+    /// verification, the one-hot mode and the selected claim (the original,
+    /// its correction or the trivial claim). Runs on the caller's chips; the
+    /// byte rows precede every curve-lane row, as in [`Circuit::synthesize`].
+    pub(crate) fn fold_incoming(
+        &self,
+        chip: &mut VerifierChip<Eq>,
+        bytes: &mut BytesChip<Fq>,
+        region: &mut iroha_plonk::frontend::Region<'_, Fq>,
+    ) -> Result<FoldIncomingCells, Error> {
+        Self::check_structure(&self.plan, &self.witness)?;
+        let (Some(class), Some(incoming), None) =
+            (&self.plan.incoming, &self.witness.incoming, &self.plan.own)
+        else {
+            return Err(Error::Synthesis);
+        };
+        let tape = self.proof_tape(
+            chip,
+            bytes,
+            region,
+            &incoming.sigma.proof,
+            incoming.sigma.length,
+        )?;
+        let slot = self.slot(
+            chip,
+            tape,
+            region,
+            class,
+            &incoming.sigma,
+            VerificationMode::Soft,
+        )?;
+        let modes = incoming
+            .mode
+            .map(|value| {
+                chip.uint()
+                    .glue()
+                    .witness(region, self.value(Fq::from(u64::from(value))))
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let modes: [Word<Fq>; 3] = modes.try_into().map_err(|_| Error::Synthesis)?;
+        let mode = ModeCells::constrain(chip.uint().glue(), region, &modes)?;
+        let corrected = chip.witness_generator(region, self.value(incoming.corrected))?;
+        let selected =
+            FoldInputCells::select_incoming(chip, region, &slot.claim, &corrected, &mode)?;
+        let mut statements = vec![slot.statement];
+        statements.extend(slot.chunks);
+        let one = chip.uint().glue().constant(region, Fq::ONE)?;
+        statements.extend(core::iter::repeat_n(one, K));
+        let trivial = chip.constant_generator(region, &self.plan.trivial)?;
+        let source_k = chip.uint().glue().constant(region, Fq::from(16))?;
+        let mut verdicts = vec![slot.valid];
+        verdicts.extend(modes);
+        Ok(FoldIncomingCells {
+            columns: [
+                statements,
+                vec![trivial.x().clone(), trivial.y().clone()],
+                vec![slot.index],
+                verdicts,
+                vec![source_k],
+            ],
+            selected,
+        })
+    }
+}
 struct SlotOutput {
     statement: Word<Fq>,
     chunks: Vec<Word<Fq>>,

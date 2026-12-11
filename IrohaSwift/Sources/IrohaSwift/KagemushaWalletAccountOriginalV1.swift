@@ -7,7 +7,7 @@ public enum KagemushaWalletAccountOriginalV1 {
 
     public static func encode(_ accountID: String) throws -> Data {
         let account = try AccountAddress.fromI105(accountID)
-        let payload = try account.compactNoritoAccountControllerPayload()
+        let payload = try AccountIdCodec.encode(account)
         guard payload.count <= maximumBytes - NoritoHeader.encodedLength else {
             throw KagemushaWalletErrorV1.invalidInput
         }
@@ -22,7 +22,7 @@ public enum KagemushaWalletAccountOriginalV1 {
               frame.header.compression == .none, frame.header.flags == NoritoHeader.compactLen else {
             throw KagemushaWalletErrorV1.invalidInput
         }
-        let account = try AccountAddress.fromCanonicalCompactAccountPayload(frame.payload)
+        let account = try AccountIdCodec.decode(frame.payload)
         let literal = try account.toI105(chainDiscriminant: chainDiscriminant)
         guard try encode(literal) == original else { throw KagemushaWalletErrorV1.invalidInput }
         return literal

@@ -317,6 +317,13 @@
    "requirements": ["REQ-024", "REQ-101", "REQ-102", "REQ-103"],
    "owner_tasks": ["C.9", "C.6", "C.7"],
    "summary": "Policy, job and decryption-request instructions exist. FHE state is refused as unavailable, so no job executes."
+  },
+  {
+   "id": "ironwood",
+   "title": "Governed Ironwood Halo2 actions",
+   "requirements": ["REQ-017", "REQ-087"],
+   "owner_tasks": ["P.16"],
+   "summary": "Distinct Ironwood relation, namespace and wire grammar sharing the native pool effect owner; runtime activation and network qualification remain separate."
   }
  ],
  "relations": [
@@ -448,35 +455,33 @@
   },
   {
    "id": "race.race_v1",
-   "family": "native STARK (privacy execution fork)",
+   "family": "native STARK (iroha_execution_stark)",
    "status": "implemented",
    "guarantee": "Exact RaceV1 replay and outcome for the committed game statement. The profile is compiled and marked unqualified.",
    "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs", "symbol": "pub fn verify_execution_proof_v1("},
    "tests": [
     {
      "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
-     "test": "late_finisher_full_native_proof_verifies_and_wrong_profile_is_rejected",
-     "ignored": true
+     "test": "late_finisher_full_native_proof_verifies_and_wrong_profile_is_rejected"
     },
     {
      "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
      "test": "real_native_proof_roundtrip_and_statement_adversaries",
-     "ignored": true,
      "covers": "Proves and verifies with `verify_race_proof_v1`, the adapter-level verifier, not through the registry entry."
     },
     {
      "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
-     "test": "recomputed_successor_witness_cannot_forge_carry_transitions_or_padding",
-     "covers": "The relation's transition constraints on a recomputed witness; no proof is produced or verified."
+     "test": "checkpoint_state_is_a_proved_boundary",
+     "covers": "Proves a checkpointed race and rejects forged checkpoint and hidden-removal statements with `verify_race_proof_v1`."
     },
     {
      "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
-     "test": "execution_queries_match_full_native_race_fixed_lde",
-     "covers": "Query geometry against the full low-degree extension; no proof is produced or verified."
+     "test": "forged_node_states_cannot_be_proved",
+     "covers": "The circuit's transition identities on the node's own simulated states; forged states cannot be proved."
     }
    ],
-   "test_evidence": "not_default",
-   "test_note": "The only tests that prove and verify a RaceV1 proof are #[ignore]d. The default run covers the relation's constraints and query geometry, not a complete proof.",
+   "test_evidence": "default",
+   "test_note": "Default tests prove RaceV1 races with the bounded-integer execution STARK and verify them with `verify_race_proof_v1`; the late-finisher test also rejects a wrong profile through the registry entry.",
    "references": [
     {"inventory": "fastpq", "key": "consumers/race-v1"}
    ],
@@ -599,6 +604,42 @@
    "tests": [
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "test": "quorum_and_substitution_fail_closed"},
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "test": "prepare_barrier_rejects_incomplete_and_cross_leg_substitution"}
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["P.20"]
+  },
+  {
+   "id": "settlement.priced_committee_certificates",
+   "family": "committee quorum signatures",
+   "status": "signature_only",
+   "guarantee": "Exact-quorum certificates of the registered lane committees over the purpose-separated priced Prepare and Commit bodies, which bind the swap-statement digest and the prepared-bundle digest. The priced instruction handlers check these certificates, not the leg proofs or the swap proof.",
+   "verifier": {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_phase_certificate_v1("},
+   "tests": [
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "certificate_verification_refuses_tampering_and_other_committees"},
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "an_ordinary_certificate_never_verifies_as_a_priced_one"}
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["P.20"]
+  },
+  {
+   "id": "settlement.priced_swap_statement",
+   "family": "native STARK (privacy substrate)",
+   "status": "implemented",
+   "guarantee": "Swap proof of a priced private settlement and the digest of its public statement: the APX1 STARK of `iroha_core_privacy::privacy_engines::private_swap`, linked through `Apx1PrivateSwapProofSystemV1`. `verify_private_swap_proof_v1` is the check a committee validator runs before it signs a priced Prepare vote: the wire has exactly the statement's bound length (2,529,520 bytes for every APX1 statement, under the 8 MiB ceiling) and verifies. The priced committee check `verify_priced_prepare_leg_v1` calls it before a priced Prepare vote, after the registration gates, both leg statements, the slot-zero roles and `P` matched, and before the APZ1 proof of the member's own leg; the phase signer stages the result before it signs. No Torii route reaches that check yet, and a priced leg's APZ1 proof has no linked verifier. The global ledger never sees the proof; it recomputes only the APX1 public-input digest of the statement resolved under the pool's authenticated configuration.",
+   "verifier": {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_private_swap_proof_v1<P: PrivateSwapProofSystemV1>("},
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/private_swap/apx1_tests.rs",
+     "test": "a_genuine_apx1_wire_passes_the_committee_check_and_its_settlement_moves_the_head"
+    },
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "the_linked_apx1_adapter_refuses_a_probe_digest_and_a_probe_wire"},
+    {
+     "path": "crates/iroha_core/src/private_swap/committee_tests.rs",
+     "test": "a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_staging",
+     "reaches": [
+      {"path": "crates/iroha_core/src/private_swap/committee.rs", "symbol": "pub fn verify_priced_prepare_leg_v1<R, P, L>("}
+     ]
+    }
    ],
    "test_evidence": "default",
    "owner_tasks": ["P.20"]
@@ -763,12 +804,25 @@
    "owner_tasks": ["P.8"]
   },
   {
+   "id": "voting.parliament_credential_registration",
+   "family": "VOLE-in-the-head, experimental candidate row",
+   "status": "implemented",
+   "guarantee": "Registration of an anonymous Parliament binding seat's credential: `pi_reg` proves that one secret opens the commitment `C` and produces the authorization value `auth` for the statement of the seat's body context, network, signing account and assignment (specs/parliament_private_ballot_design.md section 3.2). Core derives the assignment from the signer's open invitation and checks seat and commitment freshness before it verifies. No profile is qualified (PARLIAMENT_BALLOT_QUALIFICATION_V1 = None); independent review of the construction is open.",
+   "verifier": {"path": "crates/iroha_parliament_ballot/src/registration.rs", "symbol": "pub fn verify_registration_v1("},
+   "tests": [
+    {"path": "crates/iroha_parliament_ballot/src/registration.rs", "test": "an_honest_registration_verifies_through_the_typed_inputs"},
+    {"path": "crates/iroha_parliament_ballot/src/registration.rs", "test": "a_registration_is_bound_to_every_statement_input"}
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["P.8"]
+  },
+  {
    "id": "wg.witness_assertion",
    "family": "none",
    "status": "absent",
-   "guarantee": "Inclusion, absence and complete-range witnesses against one keyed State commitment. Not implemented.",
+   "guarantee": "The transaction-level assertion and carried anchor validation remain absent. The governed radix profile implements portable inclusion, absence and complete-range verification. Torii serves read-only exact-key batches independently of this transaction operation.",
    "references": [
-    {"inventory": "state", "key": "open_defects/G1-D1"}
+    {"inventory": "state", "key": "roots/keyed_state_root"}
    ],
    "owner_tasks": ["G.3", "G.5"]
   },
@@ -827,6 +881,67 @@
    "game_partition": {
     "scope": "out",
     "reason": "Native independent-root game units execute directly in IVM. Imports authenticate Sumeragi-certified source blocks and write-set membership through the native AMX tracker (crates/iroha_core/src/smartcontracts/isi/game_partition.rs), not a ZK or FHE relation."
+   },
+   "anonymous_ballot": {
+    "scope": "partial",
+    "pattern": "Credential",
+    "reason": "Instructions of the anonymous Parliament family (specs/parliament_private_ballot_design.md sections 8.1 and 12.3): the credential registration verifies `pi_reg`. Attempt creation (CreateAnonymousParliamentAttemptV1) and the account-signed transitions (SubmitAnonymousParliamentTransitionV1) record facts and intents for the reducer; they verify no proof and carry no ZK or FHE relation."
+   },
+   "child_runtime": {
+    "scope": "out",
+    "reason": "Child data space administrators authorize scheduling, cancellation or policy rotation with a threshold signature certificate and replay nonce. Validators separately sign support for a scheduled change (crates/iroha_core/src/runtime/child_admin.rs). Both instructions authenticate the original signed transaction and verify no ZK or FHE proof."
+   },
+   "runtime_carrier": {
+    "scope": "out",
+    "reason": "A registered account stages immutable code for its selected data space. The handler checks the artifact scope, complete-image byte limit, complete code hash and C10 generic carrier bytecode profile before storage (crates/iroha_core/src/runtime/generic_carriers/artifact_staging.rs). Bytecode validation grants no execution binding and verifies no ZK or FHE proof."
+   },
+   "runtime_obligation": {
+    "scope": "out",
+    "reason": "Kernel registration and completion of runtime obligations, the `iroha.runtime.lifecycle.v1` addition (crates/iroha_core/src/smartcontracts/isi/runtime_obligation.rs, specs/live_runtime_upgrades.md section 7.2). An owner commits the exact instructions that complete its obligation; it verifies no proof and carries no ZK or FHE relation."
+   },
+   "ivm_c10": {
+    "scope": "out",
+    "reason": "The governed C10 host addition registers signed contract provenance and trigger descriptors. The Core handlers authenticate the selected artifact, manifest and registration authority. Registration uses native signature and identity checks."
+   },
+   "runtime_deferred": {
+    "scope": "out",
+    "reason": "Explicit current-binding consent for a new deferred trigger registration or multisig proposal, the `iroha.runtime.deferred_consent.v1` addition (crates/iroha_core/src/smartcontracts/isi/runtime_deferred.rs, crates/iroha_core/src/runtime/deferred_consent.rs). The signer opts into execution-time bindings in an ordinary signed transaction; it verifies no proof and carries no ZK or FHE relation."
+   },
+   "runtime_boundary": {
+    "scope": "out",
+    "reason": "Ratification of the adoption anchor and raising of the startup floor, the `iroha.runtime.lifecycle.v1` addition (crates/iroha_core/src/smartcontracts/isi/runtime_boundary.rs, specs/live_runtime_upgrades.md sections 7.3 and 13). Each carries every validator's signed statement; it verifies no proof and carries no ZK or FHE relation."
+   },
+   "runtime_retirement": {
+    "scope": "out",
+    "reason": "Permanent exclusion of a native definition that governance already disabled, once its live execution and completion dependencies have drained and the startup floor is above its last required height, the `iroha.runtime.retirement.v1` addition (crates/iroha_core/src/runtime/retirement/producer.rs, specs/runtime_upgrades.md \"Permanent definition retirement\"). The submitter only relays the deterministic native check; it verifies no proof and carries no ZK or FHE relation."
+   },
+   "sorafs_authority": {
+    "scope": "out",
+    "reason": "Parliament-owned SoraFS authority proposals and their Parliament attempts, the `iroha.sorafs.authority_governance.v1` addition (crates/iroha_core/src/smartcontracts/isi/world_authority_host.rs). Governance records decided by Parliament; no proof and no ZK or FHE relation."
+   },
+   "sorafs_repair": {
+    "scope": "out",
+    "reason": "The one-time owner-authorized Taira SoraFS initialization, the `iroha.sorafs.bootstrap.repair.v1` addition (crates/iroha_core/src/smartcontracts/isi/sorafs_bootstrap.rs, specs/sorafs/taira_repair_v1.md), authenticated by all four scheduled validators; no proof and no ZK or FHE relation."
+   },
+   "taira_activation": {
+    "scope": "out",
+    "reason": "The owner-authorized Taira certificate that schedules the compiled Time and Ironwood change set (crates/iroha_core/src/runtime/taira_activation.rs, specs/runtime/taira_time_ironwood_v1.md). It authenticates signatures, not a proof; the Ironwood pool it later authorizes is admitted by its own bootstrap operation."
+   },
+   "taira_keyed_state": {
+    "scope": "out",
+    "reason": "ScheduleTairaKeyedStateV1 authenticates four validator signatures over the exact kernel adoption or profile cutover change set. The certificate schedules that step and validator support attestations govern activation (crates/iroha_core/src/runtime/taira_keyed_state.rs, specs/runtime/taira_keyed_state_v1.md)."
+   },
+   "taira_read_scope": {
+    "scope": "out",
+    "reason": "ScheduleTairaReadScopeV1 verifies four validator signatures over the scoped-read permission change set. Its admission and activation use the runtime certificate and support attestations (crates/iroha_core/src/runtime/taira_read_scope.rs, specs/runtime/taira_read_scope_v1.md)."
+   },
+   "taira_parliament_bootstrap": {
+    "scope": "out",
+    "reason": "ScheduleTairaParliamentBootstrapV1 verifies four validator signatures over the one anonymous Parliament activation change set. Its admission and activation use the runtime certificate and support attestations (crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs, specs/runtime/taira_parliament_bootstrap_v1.md)."
+   },
+   "account_signing_key": {
+    "scope": "out",
+    "reason": "Off-chain signing key install, rotation and revocation (crates/iroha_core/src/smartcontracts/isi/account_signing_key.rs, specs/account_signing_keys.md). The account itself authorizes it in an ordinary controller-signed transaction; it verifies no proof and carries no ZK or FHE relation."
    },
    "governance": {
     "scope": "partial",
@@ -896,6 +1011,10 @@
     "scope": "out",
     "reason": "KAGEMUSHA offline monetary-authority wallet ledger and proof package are owned by the separate KAGEMUSHA design; A.1 only tests mixed KAGEMUSHA blocks."
    },
+   "spartan": {
+    "scope": "out",
+    "reason": "KAGEMUSHA owns the governed Spartan verifier installation, wallet activation and Unload settlement in crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs. These operations share the kagemusha_wallet family's scope."
+   },
    "register_dataspace_asset_definition": {
     "scope": "out",
     "reason": "Registers an ordinary asset definition under an explicit dataspace home after namespace-owner authority checks; carries no proof and calls no proof verifier."
@@ -923,7 +1042,8 @@
    "escrow_control": {
     "scope": "out",
     "reason": "Transparent asset locks authenticated by the exact active contract runtime and numeric debit authority; no proof relation."
-   }
+   },
+   "private_swap": {"scope": "full", "reason": "Swap pools and priced private settlement (specs/private_swap.md)."}
   },
   "tripwire": {
    "what": "Nets for instructions outside the classed families: a type whose name has a family word, and a handler that calls a proof verifier, directly or through functions of its file `helper_depth` levels deep. Each hit is an operation or an exclusion with a reason. Handlers written for a macro variable have no literal type; their files are listed under `macro_generated` with the verifier calls of the whole file. Inside the classed families the same scan requires an operation whose handler calls a verifier to record a verification.",
@@ -1090,8 +1210,7 @@
    "tests": [
     {
      "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
-     "test": "late_finisher_full_native_proof_verifies_and_wrong_profile_is_rejected",
-     "ignored": true
+     "test": "late_finisher_full_native_proof_verifies_and_wrong_profile_is_rejected"
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
@@ -1100,18 +1219,18 @@
     },
     {
      "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
-     "test": "recomputed_successor_witness_cannot_forge_carry_transitions_or_padding",
-     "covers": "The relation's transition constraints; no proof is verified."
+     "test": "forged_node_states_cannot_be_proved",
+     "covers": "The relation's transition identities; no proof is verified."
     }
    ],
-   "test_evidence": "not_default",
-   "test_note": "No default test executes the handler or calls `verify_execution_proof_v1`. The #[ignore]d test proves a race and verifies it through the registry entry the handler calls.",
+   "test_evidence": "default",
+   "test_note": "The default late-finisher test proves a race, verifies it with the adapter and rejects a wrong profile through `verify_execution_proof_v1`, the registry entry the handler calls. No default test executes the handler itself.",
    "status": {
     "presence": "registered",
     "verification": "implemented",
     "state_effects": "implemented",
     "delivery": "not_delivered",
-    "missing": "FASTPQ adapter replacing the fork (B.3); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Decision whether B.3 consolidates the iroha_execution_stark adapter onto the shared FASTPQ backend; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["B.3"],
    "native_bridges": [
@@ -2051,7 +2170,11 @@
    },
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "impl Execute for SchedulePrivacyProtocolLimitsUpdateV1"},
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "ensure_privacy_governance"}
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
+     "symbol": "schedule_privacy_protocol_limits_v1",
+     "what": "The shared implementation performs native governance authorization before any policy write."
+    }
    ],
    "kotodama": {"binding": "none"},
    "routes": [],
@@ -3133,7 +3256,7 @@
     "evidence": [
      {
       "path": "crates/kotodama_surface/src/builtins.rs",
-      "symbol": "Self::ScExecuteSubmitBallot | Self::PresentX509 => { &[s::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION] }"
+      "symbol": "Self::ScExecuteSubmitBallot | Self::RegisterRuntimeObligation | Self::CompleteRuntimeObligation | Self::PresentX509 => &[s::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION]"
      },
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
@@ -3349,6 +3472,8 @@
    "sdk": {
     "rust": [
      {"path": "crates/iroha/src/client/private_settlement.rs", "via": ["type_name"]},
+     {"path": "crates/iroha/src/client/private_settlement/operation.rs", "via": ["type_name"]},
+     {"path": "crates/iroha/src/client/private_settlement/operation/abort.rs", "via": ["type_name"]},
      {"path": "crates/iroha/src/client/private_settlement/operation/observation/finality.rs", "via": ["type_name"]},
      {"path": "crates/iroha/src/client/private_settlement/verified_abort.rs", "via": ["type_name"]}
     ],
@@ -3423,6 +3548,229 @@
    "note": "Applies the finalized receipt and its phase certificates.",
    "native_bridges": [],
    "torii": ["crates/iroha_torii/src/private_settlement.rs"]
+  },
+  {
+   "id": "private_swap::RegisterPrivateSwapPoolV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_swap::RegisterPrivateSwapPoolV1",
+    "wire_id": "iroha.private_swap.register_pool.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct RegisterPrivateSwapPoolV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPrivateSwapPoolV1"},
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs",
+     "symbol": "apply_private_swap_pool_registration_v1",
+     "what": "The pool identifier is derived from the network, the signer and the creation nonce; a configuration that names another identifier is refused."
+    }
+   ],
+   "note": "Registers one single-provider swap pool with its immutable configuration and its initial book head. Both sides must name an active native route and a governed note pool with the configured asset binding. It carries no proof.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::UpdatePrivateSwapPoolV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_swap::UpdatePrivateSwapPoolV1",
+    "wire_id": "iroha.private_swap.update_pool.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct UpdatePrivateSwapPoolV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for UpdatePrivateSwapPoolV1"},
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs",
+     "symbol": "apply_private_swap_pool_update_v1",
+     "what": "Only the recorded owner of the pool moves its book."
+    }
+   ],
+   "note": "Compare-and-set of the book head by the liquidity provider. It is refused while a priced registration holds the pool. It carries no proof.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::RegisterPricedSettlementPrepareV1",
+   "product": "atomic_settlement",
+   "role": "effect",
+   "isi": {
+    "type": "private_swap::RegisterPricedSettlementPrepareV1",
+    "wire_id": "iroha.private_swap.register_priced_prepare.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct RegisterPricedSettlementPrepareV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPricedSettlementPrepareV1"},
+   "relations": ["settlement.priced_committee_certificates", "settlement.priced_swap_statement"],
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPricedSettlementPrepareV1"},
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_prepare_registration_v1("},
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "fn plan_priced_registration_with_linked_proof_system_v1("},
+    {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_prepare_registration_v1("},
+    {
+     "path": "crates/iroha_core/src/private_swap/planner.rs",
+     "symbol": "pub fn plan_priced_prepare_registration_with_proof_system_v1<P: PrivateSwapProofSystemV1>("
+    },
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_prepare_barrier_v1("}
+   ],
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs",
+     "symbol": "apply_priced_prepare_registration_v1",
+     "what": "The signer must be the sponsor named by the barrier's ordinary material."
+    },
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "authority != &"}
+   ],
+   "tests": [
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "prepare_barrier_verification_checks_structure_and_both_certificates"},
+    {
+     "path": "crates/iroha_core/src/state/private_swap_execution/tests.rs",
+     "test": "a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head"
+    }
+   ],
+   "test_evidence": "default",
+   "note": "Registers a complete priced all-Prepare barrier: both Prepare certificates are verified under the committed lane committees, the swap-pool head is compared and held, and the eighteen resource locks are taken. The global ledger never sees the swap proof; it recomputes the APX1 public-input digest of the swap statement through the linked `Apx1PrivateSwapProofSystemV1` and refuses a barrier whose certified digest differs. A genuine APX1 proof registers through the signed carrier in `a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head`. The instruction belongs to the `iroha.private_swap.v1` addition, inactive until a governed change set activates it.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "signature_only",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "A linked APZ1 verifier of a priced leg for the priced committee check (`verify_priced_prepare_leg_v1`), the priced Commit vote and Prepare-QC repair; activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::RecordPricedSettlementCommitV1",
+   "product": "atomic_settlement",
+   "role": "effect",
+   "isi": {
+    "type": "private_swap::RecordPricedSettlementCommitV1",
+    "wire_id": "iroha.private_swap.record_priced_commit.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct RecordPricedSettlementCommitV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RecordPricedSettlementCommitV1"},
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RecordPricedSettlementCommitV1"},
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_commit_record_v1("},
+    {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_commit_record_v1("},
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_commit_certificate_v1("}
+   ],
+   "relation": "settlement.priced_committee_certificates",
+   "authority": [],
+   "authority_note": "None: any signed account that pays its own fee. The Commit certificate of the registered committee authorizes the record.",
+   "tests": [
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "commit_certificate_is_bound_to_the_registered_barrier"},
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "commit_records_are_refused_unless_they_complete_the_live_registration"}
+   ],
+   "test_evidence": "default",
+   "note": "Records the Commit certificate of one leg against the live registration. The last of the two completes the settlement in one overlay: both note deltas, the book transition, the receipt and the release of exactly the registered locks. The instruction belongs to the `iroha.private_swap.v1` addition, inactive until a governed change set activates it.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "signature_only",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "A linked APZ1 verifier of a priced leg for the priced committee check (`verify_priced_prepare_leg_v1`), the priced Commit vote and Prepare-QC repair; activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::ReleaseExpiredPricedSettlementV1",
+   "product": "atomic_settlement",
+   "role": "effect",
+   "isi": {
+    "type": "private_swap::ReleaseExpiredPricedSettlementV1",
+    "wire_id": "iroha.private_swap.release_expired.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct ReleaseExpiredPricedSettlementV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for ReleaseExpiredPricedSettlementV1"},
+   "authority": [],
+   "authority_note": "None: any signed account that pays its own fee. A height after the registration's expiry authorizes the release.",
+   "note": "Releases exactly the locks of one expired live registration and records the release. It carries no proof. The instruction belongs to the `iroha.private_swap.v1` addition, inactive until a governed change set activates it.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "A linked APZ1 verifier of a priced leg for the priced committee check (`verify_priced_prepare_leg_v1`), the priced Commit vote and Prepare-QC repair; activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
   },
   {
    "id": "kaigi::CreateKaigi",
@@ -4461,7 +4809,7 @@
     "evidence": [
      {
       "path": "crates/kotodama_surface/src/builtins.rs",
-      "symbol": "Self::ScExecuteSubmitBallot | Self::PresentX509 => { &[s::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION] }"
+      "symbol": "Self::ScExecuteSubmitBallot | Self::RegisterRuntimeObligation | Self::CompleteRuntimeObligation | Self::PresentX509 => &[s::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION]"
      },
      {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT => {"}
     ]
@@ -4663,7 +5011,7 @@
     "verification": "not_applicable",
     "state_effects": "implemented",
     "delivery": "not_delivered",
-    "missing": "Shield, transfer and unshield instructions (P.9); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Initial-executor admission (refused after genesis and in genesis; an installed executor must admit it); shield, transfer and unshield instructions (P.9); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.9"],
    "native_bridges": []
@@ -4698,7 +5046,7 @@
     "verification": "not_applicable",
     "state_effects": "implemented",
     "delivery": "not_delivered",
-    "missing": "Shield, transfer and unshield instructions (P.9); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Initial-executor admission (refused after genesis and in genesis; an installed executor must admit it); shield, transfer and unshield instructions (P.9); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.9"],
    "native_bridges": []
@@ -4733,7 +5081,7 @@
     "verification": "not_applicable",
     "state_effects": "implemented",
     "delivery": "not_delivered",
-    "missing": "Shield, transfer and unshield instructions (P.9); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Initial-executor admission (refused after genesis and in genesis; an installed executor must admit it); shield, transfer and unshield instructions (P.9); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.9"],
    "native_bridges": []
@@ -4768,7 +5116,7 @@
     "verification": "not_applicable",
     "state_effects": "implemented",
     "delivery": "not_delivered",
-    "missing": "Shield, transfer and unshield instructions (P.9); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Initial-executor admission (refused after genesis and in genesis; an installed executor must admit it); shield, transfer and unshield instructions (P.9); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.9"],
    "native_bridges": []
@@ -4926,9 +5274,85 @@
     "missing": "Credential-linked ballot and closed-corpus tally relations (P.8); a client path for timed-OVN casting: the Torii casting-context, casting-proof, partial-release and release-context routes, the CLI ballot commands and their SDK clients were removed (3be383b0e7, b88f6f5445), so no route, CLI command or SDK function in the tree builds a casting proof or requests a partial release any more; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.8"],
-   "note": "Carries Parliament private ballots (timed OVN, threshold BLS release); Core replays every pulse, roster, corpus, release and certificate. specs/parliament_private_ballot_design.md section 12.1 retires timed OVN for the anonymous ballot: its client routes are already removed, while this handler, `iroha_core_timed_ovn` and the node TLE release runtime remain. The anonymous-ballot layer (crates/iroha_parliament_ballot; PARLIAMENT_BALLOT_QUALIFICATION_V1 = None) is used by no Core, Torii or SDK code at this revision.",
+   "note": "Carries Parliament private ballots (timed OVN, threshold BLS release); Core replays every pulse, roster, corpus, release and certificate. specs/parliament_private_ballot_design.md section 12.1 retires timed OVN for the anonymous ballot: its client routes are already removed, while this handler, `iroha_core_timed_ovn` and the node TLE release runtime remain. The anonymous-ballot layer (crates/iroha_parliament_ballot; PARLIAMENT_BALLOT_QUALIFICATION_V1 = None) reaches Core only through the anonymous family's reducer and its credential registration (operation anonymous_ballot::RegisterParliamentCredentialV1), which no selection activates at this revision.",
    "native_bridges": [],
    "torii": ["crates/iroha_torii/src/gov.rs"]
+  },
+  {
+   "id": "anonymous_ballot::RegisterParliamentCredentialV1",
+   "product": "voting",
+   "role": "proof_effect",
+   "isi": {
+    "type": "crate::governance::anonymous_ballot::RegisterParliamentCredentialV1",
+    "wire_id": "iroha.governance.parliament.credential.register.v1",
+    "defined_in": {
+     "path": "crates/iroha_data_model/src/governance/anonymous_ballot/registration_input.rs",
+     "symbol": "pub struct RegisterParliamentCredentialV1"
+    }
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs", "symbol": "impl Execute for RegisterParliamentCredentialV1"},
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs", "symbol": "impl Execute for RegisterParliamentCredentialV1"},
+    {"path": "crates/iroha_core/src/governance/parliament_anonymous/credentials.rs", "symbol": "pub fn register_credential("},
+    {"path": "crates/iroha_parliament_ballot/src/board.rs", "symbol": "pub fn register("}
+   ],
+   "relation": "voting.parliament_credential_registration",
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs",
+     "symbol": "register_credential",
+     "what": "Reducer step taken as the signer: the reducer accepts it only for the signer's own open invitation, and the proof binds the signer's account."
+    }
+   ],
+   "kotodama": {"binding": "none"},
+   "routes": ["governance.anonymous_parliament.credential.draft"],
+   "routes_note": "The credential draft takes RegisterParliamentCredentialV1 directly in its NoritoJson extractor and frames that typed input. The handler body contains the conversion to InstructionBox. The type name appears in its signature.",
+   "sdk": {
+    "rust": [
+     {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs", "via": ["type_name"]},
+     {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet/draft.rs", "via": ["type_name"]},
+     {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet/voting.rs", "via": ["type_name"]}
+    ],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/governance/parliament_anonymous/world_tests.rs",
+     "test": "a_registration_records_the_acceptance_and_the_credential_together",
+     "reaches": [
+      {"path": "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs", "symbol": "impl Execute for RegisterParliamentCredentialV1"},
+      {"path": "crates/iroha_core/src/governance/parliament_anonymous/credentials.rs", "symbol": "pub fn register_credential("},
+      {"path": "crates/iroha_parliament_ballot/src/board.rs", "symbol": "pub fn register("}
+     ]
+    },
+    {
+     "path": "crates/iroha_core/src/governance/parliament_anonymous/world_tests.rs",
+     "test": "the_executor_runs_a_registration_only_as_the_sole_instruction_of_its_input",
+     "reaches": [
+      {"path": "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs", "symbol": "impl Execute for RegisterParliamentCredentialV1"},
+      {"path": "crates/iroha_core/src/governance/parliament_anonymous/credentials.rs", "symbol": "pub fn register_credential("},
+      {"path": "crates/iroha_parliament_ballot/src/board.rs", "symbol": "pub fn register("}
+     ]
+    }
+   ],
+   "test_evidence": "default",
+   "status": {
+    "presence": "registered",
+    "verification": "implemented",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Activation of the `iroha.governance.parliament.anonymous.v1` release addition, which waits for the positioned block-start pass and signerless ballots (specs/parliament_private_ballot_design.md section 12.3, slices 3 and 4); a qualified proof profile (PARLIAMENT_BALLOT_QUALIFICATION_V1 = None); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.8"],
+   "note": "Executes only as the sole instruction of a direct signed input under the network's candidate-testing selection; a certified test chain commits it through the executor, which arms the input's original, and refuses it beside another instruction. The credential record keeps `(C, auth)` and the locator of that input; the 160,148-byte proof stays in the input. Until a change set activates the addition the wire ID resolves as `definition_inactive`.",
+   "native_bridges": [],
+   "torii": ["crates/iroha_torii/src/gov/anonymous_drafts.rs"]
   },
   {
    "id": "governance::CastZkBallot",
@@ -5292,7 +5716,7 @@
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_COMMIT: u32 = 0xB2;"},
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-      "symbol": "fn handle_axt_commit(&mut self, vm: &IVM) -> Result<u64, ivm::VMError> {"
+      "symbol": "fn handle_axt_commit( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
      },
      {"path": "crates/iroha_core/src/block.rs", "symbol": "pub fn validate_axt_envelopes<'block>("}
     ]
@@ -5330,7 +5754,7 @@
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_VERIFY_DS_PROOF: u32 = 0xB3;"},
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-      "symbol": "fn handle_axt_verify_ds_proof(&mut self, vm: &mut IVM) -> Result<u64, ivm::VMError> {"
+      "symbol": "fn handle_axt_verify_ds_proof( &mut self, vm: &mut dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
      },
      {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "AxtProofAdmission::StandaloneUnanchored,"},
      {"path": "crates/iroha_core/src/block.rs", "symbol": "fastpq_prover::verify_axt_proof_envelope_with_outer_metadata("}
@@ -5377,7 +5801,7 @@
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_STAGE_ANCHORED_SPEND: u32 = 0xB5;"},
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-      "symbol": "fn handle_axt_stage_anchored_spend(&mut self, vm: &IVM) -> Result<u64, ivm::VMError> {"
+      "symbol": "fn handle_axt_stage_anchored_spend( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
      },
      {"path": "crates/iroha_core/src/block.rs", "symbol": ".find(|envelope| !envelope.spends.is_empty())"}
     ]
@@ -5584,17 +6008,169 @@
    },
    "owner_tasks": ["C.7"],
    "note": "`RecordSoracloudDecryptionRequest` records a request; no instruction carries or verifies decryption shares."
+  },
+  {
+   "id": "privacy::BootstrapPrivacyIronwoodPoolV1",
+   "product": "ironwood",
+   "role": "administrative",
+   "isi": {
+    "type": "privacy::BootstrapPrivacyIronwoodPoolV1",
+    "wire_id": "iroha.privacy.bootstrap_ironwood_pool.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/privacy.rs", "symbol": "pub struct BootstrapPrivacyIronwoodPoolV1"}
+   },
+   "handler": {
+    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
+    "symbol": "impl Execute for iroha_data_model::isi::privacy::BootstrapPrivacyIronwoodPoolV1"
+   },
+   "authority": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "ensure_privacy_governance"},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
+     "symbol": "if !crate::runtime::taira_activation::certified_pool_bootstrap(",
+     "scope": "file",
+     "what": "The privacy-governance check is skipped when the retained Taira activation certificate names exactly this pool, its change set has activated and its successor is still selected (crates/iroha_core/src/runtime/taira_activation.rs); a second bootstrap of the pool refuses as already initialized."
+    }
+   ],
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "implemented",
+    "delivery": "not_delivered",
+    "missing": "one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.16"],
+   "note": "Independent additive Ironwood wire, admitted only by its governed runtime selection. Frozen Exact12 wire definitions remain unchanged; component implementation is not qualification.",
+   "native_bridges": []
+  },
+  {
+   "id": "privacy::SchedulePrivacyIronwoodLimitsUpdateV1",
+   "product": "ironwood",
+   "role": "administrative",
+   "isi": {
+    "type": "privacy::SchedulePrivacyIronwoodLimitsUpdateV1",
+    "wire_id": "iroha.privacy.schedule_ironwood_limits_update.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/privacy.rs", "symbol": "pub struct SchedulePrivacyIronwoodLimitsUpdateV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "impl Execute for SchedulePrivacyIronwoodLimitsUpdateV1"},
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
+     "symbol": "schedule_privacy_protocol_limits_v1",
+     "what": "The shared implementation performs native governance authorization before any policy write."
+    }
+   ],
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "implemented",
+    "delivery": "not_delivered",
+    "missing": "one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.1", "P.5", "I.1"],
+   "note": "Independent additive Ironwood wire, admitted only by its governed runtime selection. Frozen Exact12 wire definitions remain unchanged; component implementation is not qualification.",
+   "native_bridges": []
+  },
+  {
+   "id": "privacy::SubmitPrivacyIronwoodProofV1",
+   "product": "ironwood",
+   "role": "proof_effect",
+   "isi": {
+    "type": "privacy::SubmitPrivacyIronwoodProofV1",
+    "wire_id": "iroha.privacy.submit_ironwood_proof.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/privacy.rs", "symbol": "pub struct SubmitPrivacyIronwoodProofV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "impl Execute for SubmitPrivacyIronwoodProofV1"},
+   "relation_ref": "exact12",
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
+     "symbol": "prepare_original",
+     "what": "PreparedPrivacySubmissionV1::prepare binds the signed transaction intent and signer context before budget preflight and admission."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
+     "symbol": "execute_after_admission",
+     "what": "Delegate to the effect executor, which requires the signer to be the wallet account a statement names and refuses the pool reserve account as signer."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs",
+     "symbol": "if authority != &statement.wallet_account {",
+     "scope": "file",
+     "what": "Inside the effect executor: the signer must be the wallet account the statement names."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
+     "symbol": "if authority == snapshot.state().reserve_account()",
+     "scope": "file",
+     "what": "Inside the effect executor: the pool reserve account is refused as signer."
+    }
+   ],
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/privacy/ironwood_execution_tests.rs",
+     "test": "ironwood_real_recipient_deposit_applies_and_rolls_back_all_effects",
+     "covers": "Dedicated governed Ironwood owner applies a native proof and rolls back state effects; network qualification remains open."
+    }
+   ],
+   "test_evidence": "none",
+   "status": {
+    "presence": "registered",
+    "verification": "implemented",
+    "state_effects": "implemented",
+    "delivery": "not_delivered",
+    "missing": "ordered intent and signed attachment carrier for ceiling-sized proofs (I.1, X.2); per-protocol one-call SDK operations; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.1", "P.5", "I.1"],
+   "note": "Independent additive Ironwood wire, admitted only by its governed runtime selection. Frozen Exact12 wire definitions remain unchanged; component implementation is not qualification.",
+   "native_bridges": [],
+   "test_note": "The cited component owner test is not independent network or cryptographic qualification."
   }
  ],
  "exact12": {
   "what": "The closed twelve-protocol list. registered means the enum variant, canonical label and dispatch arm exist. compiled_profile.state records whether the actual native construction is available or refused. Admission selects that implementation and optional bounded current policy; there are no protocol activation or all-protocol qualification records. The thirteen roles keep presence, verification, effects and delivery distinct. Each role has one original-source owner: X509 uses its dedicated signed-attachment request; other roles use the generic proof envelope and shared typed verifier. Source implementation is not cryptographic, platform, network or release qualification.",
   "count": 12,
-  "source": {"path": "crates/iroha_data_model/src/privacy.rs", "enum": "PrivacyProtocolIdV1"},
+  "source": {"path": "crates/iroha_data_model/src/privacy/exact12_wire.rs", "enum": "PrivacyProtocolIdV1"},
   "instruction": "privacy::SubmitPrivacyProofV1",
   "dispatch": {
    "path": "crates/iroha_core_privacy/src/privacy_verifier.rs",
    "function": "verify_privacy_envelope_after_compiled_profile_v1",
-   "statement_enum": "PrivacyStatementV1",
+   "statement_enum": "PrivacyRuntimeStatementV1",
    "entry": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "pub fn verify_privacy_envelope_v1("},
    "note": "One closed match on the statement enum; adding a protocol does not compile without an arm. The dispatch resolves the one role of the envelope, asks the typed registry (`roles.registry`) whether that role is verified, and seals only an effect of that role."
   },
@@ -5623,7 +6199,7 @@
     "proof_system": "StarkFriSha3_384Goldilocks",
     "engine": "NativeGoldilocksSha3_384StarkFri",
     "security_model": "PostQuantumQrom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::ZkAcePqAuthorizationV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::ZkAcePqAuthorizationV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "verify_zk_ace_privacy_v1("},
     "ledger_effect": ["ZkAceAuthorization"],
     "effect_executor": [
@@ -5668,7 +6244,7 @@
     "proof_system": "AnonymousPgcP256",
     "engine": "NativeAnonymousPgcP256",
     "security_model": "ClassicalRom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::AnonymousPgcKOutOfNV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::AnonymousPgcKOutOfNV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_anonymous_pgc_payment_v1("},
     "ledger_effect": ["AnonymousPgcPayment"],
     "effect_executor": [
@@ -5707,7 +6283,7 @@
     "proof_system": "IrohaVeRangeP256",
     "engine": "NativeVeRangeP256",
     "security_model": "ClassicalRom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::VeRangeTransparentRangeV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::VeRangeTransparentRangeV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "verify_batch_encoded(&native_statement, proof.as_bytes())"},
     "ledger_effect": ["None"],
     "effect_executor": [
@@ -5735,7 +6311,7 @@
     "proof_system": "ZkAmsMaskedRelaxedSpartanT256Ristretto255Sha3_512",
     "engine": "NativeZkAmsMaskedRelaxedSpartanT256Ristretto255",
     "security_model": "ClassicalRom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaZkAmsV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaZkAmsV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_zk_ams_v1("},
     "ledger_effect": ["ZkAmsBatchAdmission", "ZkAmsProvisionAccount"],
     "effect_executor": [
@@ -5791,7 +6367,7 @@
     "proof_system": "VegaNeutronNovaSpartanHyraxT256",
     "engine": "NativeVega",
     "security_model": "ClassicalRom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::VegaExistingCredentialZkV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::VegaExistingCredentialZkV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_vega_existing_credential_v1("},
     "ledger_effect": ["None"],
     "effect_executor": [
@@ -5802,7 +6378,7 @@
      "state": "refused",
      "gate": {
       "path": "crates/iroha_core_privacy/src/privacy_profiles.rs",
-      "symbol": "PrivacyProtocolIdV1::VegaExistingCredentialZkV1 => { Err(CompiledPrivacyProfileErrorV1::EngineUnavailable { protocol_id }) }"
+      "symbol": "PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1 => { Err(CompiledPrivacyProfileErrorV1::EngineUnavailable { protocol_id }) }"
      },
      "tests": [
       {"path": "crates/iroha_core_privacy/src/privacy_profiles_tests.rs", "test": "vega_engine_remains_unavailable_until_exact12_qualification"}
@@ -5822,7 +6398,7 @@
     "owner_tasks": ["P.14"],
     "refusal": {
      "path": "crates/iroha_core_privacy/src/privacy_profiles.rs",
-     "symbol": "PrivacyProtocolIdV1::VegaExistingCredentialZkV1 => { Err(CompiledPrivacyProfileErrorV1::EngineUnavailable { protocol_id }) }"
+     "symbol": "PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1 => { Err(CompiledPrivacyProfileErrorV1::EngineUnavailable { protocol_id }) }"
     },
     "relation_ref": "exact12/compiled_profiles"
    },
@@ -5833,7 +6409,7 @@
     "proof_system": "StarkFriSha3_384Goldilocks",
     "engine": "NativeGoldilocksSha3_384StarkFri",
     "security_model": "ClassicalRom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaZkX509StarkP256V1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_zk_x509_certificate_v1("},
     "ledger_effect": ["ZkX509Certificate"],
     "effect_executor": [
@@ -5885,7 +6461,7 @@
     "proof_system": "JindoPolynomialCommitment",
     "engine": "NativeJindo",
     "security_model": "PostQuantumQrom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaJindoPolynomialCommitmentV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaJindoPolynomialCommitmentV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_jindo_batched_evaluation_v1("},
     "ledger_effect": ["None"],
     "effect_executor": [
@@ -5920,7 +6496,7 @@
     "proof_system": "LanternLnp22ModuleLinearNorm",
     "engine": "NativeLanternLnp22",
     "security_model": "PostQuantumQrom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaBootleLanternAnoncredV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaBootleLanternAnoncredV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_bootle_lantern_presentation_v1("},
     "ledger_effect": ["None"],
     "effect_executor": [
@@ -5962,7 +6538,7 @@
     "proof_system": "Halo2IpaPasta",
     "engine": "NativeHalo2Orchard",
     "security_model": "ClassicalRom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::OrchardHalo2ActionsV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::OrchardHalo2ActionsV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_orchard_actions_v1("},
     "ledger_effect": ["OrchardActions"],
     "effect_executor": [
@@ -5997,7 +6573,7 @@
     "proof_system": "FcmpPlusPlusCurveTreeBulletproofs",
     "engine": "NativeFcmpPlusPlus",
     "security_model": "ClassicalRom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::MoneroFcmpPlusPlusV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::MoneroFcmpPlusPlusV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_fcmp_plus_plus_action_v1("},
     "ledger_effect": ["ProofManagedPool"],
     "effect_executor": [
@@ -6026,7 +6602,7 @@
     "proof_system": "StarkFriSha3_384Goldilocks",
     "engine": "NativeGoldilocksSha3_384StarkFri",
     "security_model": "PostQuantumQrom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaIvmPrivateNoteStarkV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_ivm_private_note_action_v1("},
     "ledger_effect": ["ProofManagedPool"],
     "effect_executor": [
@@ -6073,7 +6649,7 @@
     "proof_system": "StarkFriSha3_384Goldilocks",
     "engine": "NativeGoldilocksSha3_384StarkFri",
     "security_model": "PostQuantumQrom",
-    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::PqMaspStarkV1("},
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::PqMaspStarkV1("},
     "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_pq_masp_action_v1("},
     "ledger_effect": ["ProofManagedPool"],
     "effect_executor": [
@@ -6111,7 +6687,7 @@
    "what": "The thirteen roles of the twelve protocols (ZK-AMS has two actions). A role is one statement shape, one proof shape, one native verifier and one ledger-effect class. Four facts are separate: the role is a variant of the closed enum (presence); `verification` says whether the dispatch runs a native verifier for it or returns the typed refusal with `limitation`; `state_effects` says whether its effect is applied, absent because the role only verifies (`none`), or `unreachable`; `delivery` is `not_delivered` for all. `implemented` means a compiled verifier is dispatched; it is not a soundness or deployment claim.",
    "count": 13,
    "source": {"path": "crates/iroha_data_model/src/privacy/action_role.rs", "enum": "PrivacyActionRoleV1"},
-   "protocol_of": {"path": "crates/iroha_data_model/src/privacy/action_role.rs", "symbol": "pub const fn protocol_id(self) -> PrivacyProtocolIdV1 {"},
+   "protocol_of": {"path": "crates/iroha_data_model/src/privacy/action_role.rs", "symbol": "pub const fn protocol_id(self) -> PrivacyRuntimeProtocolIdV1 {"},
    "resolver": {
     "path": "crates/iroha_data_model/src/privacy/action_role.rs",
     "symbol": "pub fn action_role_v1(",
@@ -6176,7 +6752,7 @@
      "state_effects": "unreachable",
      "delivery": "not_delivered",
      "missing": "A completed qROM soundness derivation and multi-target hash accounting for the dedicated STARK (P.15); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::ZkAcePqAuthorizationV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::ZkAcePqAuthorizationV1("},
      "native_verifiers": [
       {"name": "verify_zk_ace_privacy_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/zk_ace.rs"}
      ],
@@ -6193,7 +6769,7 @@
      "state_effects": "implemented",
      "delivery": "not_delivered",
      "missing": "one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::AnonymousPgcKOutOfNV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::AnonymousPgcKOutOfNV1("},
      "native_verifiers": [
       {"name": "verify_payment_encoded", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/anonymous_pgc/"}
      ],
@@ -6213,7 +6789,7 @@
      "state_effects": "none",
      "delivery": "not_delivered",
      "missing": "ledger composition (P.11); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::VeRangeTransparentRangeV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::VeRangeTransparentRangeV1("},
      "native_verifiers": [
       {"name": "verify_batch_encoded", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/verange.rs"}
      ],
@@ -6231,7 +6807,7 @@
      "state_effects": "unreachable",
      "delivery": "not_delivered",
      "missing": "The production source replay and composite admission verifier (C.5); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaZkAmsV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaZkAmsV1("},
      "native_verifiers": [
       {"name": "verify_zk_ams_batch_admission_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs"}
      ],
@@ -6252,7 +6828,7 @@
      "state_effects": "unreachable",
      "delivery": "not_delivered",
      "missing": "The production source replay and composite admission verifier (C.5); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaZkAmsV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaZkAmsV1("},
      "native_verifiers": [
       {"name": "verify_zk_ams_provision_statement_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs"}
      ],
@@ -6273,7 +6849,7 @@
      "state_effects": "unreachable",
      "delivery": "not_delivered",
      "missing": "A complete compiled Figure 9 relation with fixed keys (P.14); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::VegaExistingCredentialZkV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::VegaExistingCredentialZkV1("},
      "native_verifiers": [
       {"name": "verify_mdl_figure9_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/vega"}
      ],
@@ -6291,7 +6867,7 @@
      "state_effects": "unreachable",
      "delivery": "not_delivered",
      "missing": "Canonical maximum-proof transport (X.2) and the complete bounded joint relation (X.3); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaZkX509StarkP256V1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1("},
      "native_verifiers": [
       {"name": "verify_zk_x509_credential_proof_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/"}
      ],
@@ -6311,7 +6887,7 @@
      "state_effects": "none",
      "delivery": "not_delivered",
      "missing": "ledger composition (P.12); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaJindoPolynomialCommitmentV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaJindoPolynomialCommitmentV1("},
      "native_verifiers": [
       {"name": "verify_batched_evaluation_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/jindo"}
      ],
@@ -6328,7 +6904,7 @@
      "state_effects": "none",
      "delivery": "not_delivered",
      "missing": "issuer lifecycle (P.13); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaBootleLanternAnoncredV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaBootleLanternAnoncredV1("},
      "native_verifiers": [
       {"name": "verify_bound_presentation_encoded_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/"}
      ],
@@ -6345,9 +6921,13 @@
      "state_effects": "implemented",
      "delivery": "not_delivered",
      "missing": "one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::OrchardHalo2ActionsV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::OrchardHalo2ActionsV1("},
      "native_verifiers": [
-      {"name": "verify_orchard_bundle_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/orchard.rs"}
+      {
+       "name": "verify_orchard_bundle_v1",
+       "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/orchard.rs",
+       "dispatch_selector": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "function": "verify_orchard_actions_v1", "protocol": "OrchardHalo2ActionsV1"}
+      }
      ],
      "executor_arm": {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "VerifiedPrivacyLedgerEffectsV1::OrchardActions(effect) => {"},
      "driver_operation": "build-orchard-action-v1",
@@ -6362,7 +6942,7 @@
      "state_effects": "implemented",
      "delivery": "not_delivered",
      "missing": "one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::MoneroFcmpPlusPlusV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::MoneroFcmpPlusPlusV1("},
      "native_verifiers": [
       {"name": "verify_fcmp_transaction_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/fcmp_plus_plus/"}
      ],
@@ -6379,7 +6959,7 @@
      "state_effects": "implemented",
      "delivery": "not_delivered",
      "missing": "a default test that calls the verifier (P.18); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IrohaIvmPrivateNoteStarkV1("},
      "native_verifiers": [
       {"name": "verify_private_note_stark_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/"}
      ],
@@ -6396,7 +6976,7 @@
      "state_effects": "implemented",
      "delivery": "not_delivered",
      "missing": "one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay",
-     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyStatementV1::PqMaspStarkV1("},
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::PqMaspStarkV1("},
      "native_verifiers": [
       {"name": "verify_pq_masp_stark_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/pq_masp/"},
       {"name": "verify_pq_masp_authorization_v1", "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/pq_masp/"}
@@ -6404,6 +6984,28 @@
      "executor_arm": {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "VerifiedPrivacyLedgerEffectsV1::ProofManagedPool(effect) => {"},
      "driver_operation": "build-pq-masp-action-v1",
      "owner_tasks": ["P.19"]
+    }
+   ],
+   "runtime_extensions": [
+    {
+     "role": "IronwoodActions",
+     "protocol": "IronwoodHalo2ActionsV1",
+     "verification": "implemented",
+     "effect_class": "OrchardActions",
+     "ledger_effect": "OrchardActions",
+     "state_effects": "implemented",
+     "delivery": "not_delivered",
+     "missing": "Governed runtime activation and end-to-end qualification; the dedicated Ironwood wire cannot be used through the frozen Exact12 instruction.",
+     "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IronwoodHalo2ActionsV1("},
+     "native_verifiers": [
+      {
+       "name": "verify_ironwood_bundle_v1",
+       "engine_scope": "crates/iroha_core_privacy/src/privacy_engines/orchard.rs",
+       "dispatch_selector": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "function": "verify_orchard_actions_v1", "protocol": "IronwoodHalo2ActionsV1"}
+      }
+     ],
+     "executor_arm": {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "VerifiedPrivacyLedgerEffectsV1::OrchardActions(effect) => {"},
+     "owner_tasks": ["P.16"]
     }
    ]
   },
@@ -6416,14 +7018,14 @@
     "limit": "Reading is textual, on code without comments, literals, `#[cfg(test)]` items and items gated by `test_gates`. A destructuring pattern of the envelope type counts as an assembly. An envelope built through a type alias or a macro is not seen."
    },
    "envelope": {
-    "type": "PrivacyProofEnvelopeV1",
+    "type": "PrivacyRuntimeProofEnvelopeV1",
     "assembler": {"path": "crates/iroha_data_model/src/privacy/action_role.rs", "symbol": "pub fn bind_v1("},
     "what": "`bind_v1` derives the protocol, proof system, engine, the five artifact identities and the statement digest from the typed statement. No other production code writes an envelope literal.",
     "field_assignments": [
      {
       "path": "crates/iroha_data_model/src/transaction/signed.rs",
-      "count": 1,
-      "why": "Transaction-intent normalization zeroes the statement digest of its private copy; the projection is hashed and never submitted."
+      "count": 2,
+      "why": "The original Exact12 and dedicated Ironwood intent projections each clear their own digest; neither projection is an admissible operation."
      },
      {
       "path": "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs",
@@ -6461,7 +7063,7 @@
     "entry": {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "impl Execute for SubmitPrivacyProofV1"},
     "single_calls": [
      {"call": "PreparedPrivacySubmissionV1::prepare", "inside": "SubmitPrivacyProofV1"},
-     {"call": "execute_after_admission", "inside": "SubmitPrivacyProofV1"},
+     {"call": "execute_after_admission", "inside_all": ["SubmitPrivacyProofV1", "SubmitPrivacyIronwoodProofV1"]},
      {"call": "action_role_v1", "inside": "execute_after_admission"},
      {"call": "verify_privacy_envelope_v1", "inside": "execute_after_admission"},
      {"call": "into_ledger", "inside": "execute_after_admission"}
@@ -6706,9 +7308,9 @@
     },
     {
      "id": "feature_conditional_engine_refusal",
-     "what": "`PrivacyVerificationErrorV1::EngineUnavailable`, a variant that existed only in builds without the `zk-stark` feature and refused ZK-ACE there.",
+     "what": "`PrivacyVerificationErrorV1::EngineUnavailable`, a variant that existed only in builds without the then-optional `zk-stark` Cargo feature and refused ZK-ACE there.",
      "replaced_by": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "UnsupportedOperation(Box<PrivacyUnsupportedOperationV1>),"},
-     "equivalence": "The unconditional typed refusal is returned in every build; a build without the feature reports `NativeEngineNotCompiled`. Removing the feature gate itself is F.4 and P.5 work.",
+     "equivalence": "The unconditional typed refusal is returned in every build. F.4 has since removed the feature itself: the STARK verifier is compiled into every build, so no build refuses ZK-ACE because an engine is not compiled.",
      "absent": [
       {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "pattern": "PrivacyEngineUnavailableFailureV1"},
       {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "pattern": "PrivacyVerificationErrorV1::EngineUnavailable"}
@@ -6726,7 +7328,43 @@
      "what": "Request-only X509 carrier bound to its original signed attachment; generic envelope/effect paths refuse this role."
     }
    ]
-  }
+  },
+  "runtime_source": {"path": "crates/iroha_data_model/src/privacy.rs", "enum": "PrivacyRuntimeProtocolIdV1"},
+  "runtime_extensions": [
+   {
+    "variant": "IronwoodHalo2ActionsV1",
+    "product": "ironwood",
+    "label": "ironwood-halo2-actions-v1",
+    "proof_system": "Halo2IpaPasta",
+    "engine": "NativeHalo2Orchard",
+    "security_model": "ClassicalRom",
+    "dispatch_arm": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "PrivacyRuntimeStatementV1::IronwoodHalo2ActionsV1("},
+    "verifier": {"path": "crates/iroha_core_privacy/src/privacy_verifier.rs", "symbol": "fn verify_orchard_actions_v1("},
+    "ledger_effect": ["OrchardActions"],
+    "effect_executor": [
+     {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "VerifiedPrivacyLedgerEffectsV1::OrchardActions(effect) => {"}
+    ],
+    "compiled_profile": {"arm": "compiled_ironwood_profile_v1", "state": "constructed"},
+    "tests": [
+     {
+      "path": "crates/iroha_core/src/smartcontracts/isi/privacy/ironwood_execution_tests.rs",
+      "test": "ironwood_real_recipient_deposit_applies_and_rolls_back_all_effects",
+      "covers": "Dedicated governed Ironwood owner applies a native proof and rolls back state effects; network qualification remains open."
+     }
+    ],
+    "test_evidence": "none",
+    "status": {
+     "presence": "registered",
+     "verification": "implemented",
+     "state_effects": "implemented",
+     "delivery": "not_delivered",
+     "missing": "Governed runtime activation and end-to-end qualification; the dedicated Ironwood wire cannot be used through the frozen Exact12 instruction."
+    },
+    "owner_tasks": ["P.16"],
+    "relation_ref": "exact12/dispatch",
+    "test_note": "The cited component owner test is not independent network or cryptographic qualification."
+   }
+  ]
  },
  "generic_relations": {
   "what": "The closed list of relations generic OpenVerify can establish. The caller names the required relation; a proof cannot select it.",
@@ -7259,7 +7897,7 @@
     "kotodama_builtins": ["AxtBegin"],
     "host": {
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-     "symbol": "fn handle_axt_begin(&mut self, vm: &mut IVM) -> Result<u64, ivm::VMError> {"
+     "symbol": "fn handle_axt_begin( &mut self, vm: &mut dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
     },
     "coverage": {"inventory": "ivm_proof", "key": "syscalls/AXT_BEGIN"},
     "operation": "axt.envelope"
@@ -7272,7 +7910,7 @@
     "kotodama_builtins": ["AxtTouch"],
     "host": {
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-     "symbol": "fn handle_axt_touch(&mut self, vm: &mut IVM) -> Result<u64, ivm::VMError> {"
+     "symbol": "fn handle_axt_touch( &mut self, vm: &mut dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
     },
     "coverage": {"inventory": "ivm_proof", "key": "syscalls/AXT_TOUCH"},
     "operation": "axt.envelope"
@@ -7285,7 +7923,7 @@
     "kotodama_builtins": ["AxtCommit"],
     "host": {
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-     "symbol": "fn handle_axt_commit(&mut self, vm: &IVM) -> Result<u64, ivm::VMError> {"
+     "symbol": "fn handle_axt_commit( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
     },
     "coverage": {"inventory": "ivm_proof", "key": "syscalls/AXT_COMMIT"},
     "relation": "fastpq.axt",
@@ -7299,7 +7937,7 @@
     "kotodama_builtins": ["VerifyDsProof"],
     "host": {
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-     "symbol": "fn handle_axt_verify_ds_proof(&mut self, vm: &mut IVM) -> Result<u64, ivm::VMError> {"
+     "symbol": "fn handle_axt_verify_ds_proof( &mut self, vm: &mut dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
     },
     "coverage": {"inventory": "ivm_proof", "key": "syscalls/VERIFY_DS_PROOF"},
     "relation": "fastpq.axt",
@@ -7313,7 +7951,7 @@
     "kotodama_builtins": ["StageAnchoredSpend"],
     "host": {
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-     "symbol": "fn handle_axt_stage_anchored_spend(&mut self, vm: &IVM) -> Result<u64, ivm::VMError> {"
+     "symbol": "fn handle_axt_stage_anchored_spend( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
     },
     "coverage": {"inventory": "ivm_proof", "key": "syscalls/AXT_STAGE_ANCHORED_SPEND"},
     "relation": "fastpq.axt",
@@ -7323,8 +7961,8 @@
     "name": "SMARTCONTRACT_EXECUTE_INSTRUCTION",
     "number": "0xA0",
     "product": "exact12_admission",
-    "does": "The instruction bridge: queue one operation-tagged instruction. Only the SubmitBallot tag is accepted by the host.",
-    "kotodama_builtins": ["PresentX509", "ScExecuteSubmitBallot"],
+    "does": "The instruction bridge: queue one operation-tagged instruction. The host accepts the SubmitBallot, PresentX509, RegisterRuntimeObligation and CompleteRuntimeObligation tags.",
+    "kotodama_builtins": ["CompleteRuntimeObligation", "PresentX509", "RegisterRuntimeObligation", "ScExecuteSubmitBallot"],
     "host": {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION => {"},
     "coverage": {"inventory": "ivm_proof", "key": "syscalls/SMARTCONTRACT_EXECUTE_INSTRUCTION"}
    },
@@ -7410,6 +8048,8 @@
    "/v1/confidential/",
    "/v1/gov/ballots/",
    "/v1/gov/parliament/",
+   "/v1/gov/anonymous-ballots",
+   "/v1/gov/anonymous-parliament/",
    "/v1/gov/tally/",
    "/v1/debug/axt/",
    "/v1/debug/witness",
@@ -7438,6 +8078,10 @@
     {
      "prefix": "/v1/sorafs/",
      "reason": "SoraFS storage, moderation ballots, PoR/PDP/PoP and reserve proofs; owned by the SoraFS closure (registry.modules.sorafs)."
+    },
+    {
+     "prefix": "/v1/runtime/boundaries/",
+     "reason": "Runtime boundary statements: a validator signs its statement of the adoption anchor or a startup floor from its own certified store (registry.modules.runtime_boundary); signatures, not a proof admission."
     },
     {
      "prefix": "/v1/da/",
@@ -7476,6 +8120,10 @@
     {
      "id": "contracts.amx_debit_approval_proof_post",
      "reason": "Read of one native AMX debit approval with its World snapshot at a certified dataspace root tip, for a canonical-account-signed caller with current CanReadAllLedgerData, checked again before disclosure (crates/iroha_torii/src/amx_approval_proof.rs). Consensus record evidence of registry.modules.sumeragi_amx (specs/sumeragi.md section 11); not a ZK or FHE proof admission and not AXT."
+    },
+    {
+     "id": "trigger.lifecycle_witness",
+     "reason": "Read-only source-authenticated scheduled lifecycle witnesses with consensus finality, Merkle inclusion and state-binding evidence. This is a native execution receipt route, not ZK/FHE proof admission."
     }
    ]
   },
@@ -8536,6 +9184,133 @@
     }
    },
    {
+    "id": "governance.anonymous_ballot.submit",
+    "method": "POST",
+    "path": "/v1/gov/anonymous-ballots",
+    "surface": "public",
+    "effect": "mutation",
+    "sdk": "true",
+    "product": "voting",
+    "does": "Submit one signerless anonymous Parliament ballot envelope; account- and session-free, admitted by its stamp and membership proof.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_anonymous_ballot_submit("},
+    "sdk_literal": "/v1/gov/anonymous-ballots",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AnonymousBallotApiV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/anonymousBallot.js", "via": ["route_path"]}
+     ],
+     "python": [
+      {"path": "python/iroha_torii_client/anonymous_ballot.py", "via": ["route_path"]}
+     ],
+     "csharp": []
+    }
+   },
+   {
+    "id": "governance.anonymous_ballot.board.read",
+    "method": "GET",
+    "path": "/v1/gov/anonymous-ballots/boards/{scope}",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "voting",
+    "does": "Read the public board of one anonymous-ballot scope: sealed context, casting window and corpus.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_anonymous_ballot_board_read("},
+    "handler_calls": [
+     {"path": "crates/iroha_torii/src/gov.rs", "symbol": "fn handle_gov_anonymous_ballot_board_read("}
+    ],
+    "sdk_literal": "/v1/gov/anonymous-ballots/boards/",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AnonymousBallotApiV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
+   },
+   {
+    "id": "governance.anonymous_ballot.attempt.read",
+    "method": "GET",
+    "path": "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "voting",
+    "does": "Read one attempt of the anonymous Parliament family: elections, assignments and schedule.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_anonymous_parliament_attempt_read("},
+    "handler_calls": [
+     {"path": "crates/iroha_torii/src/gov.rs", "symbol": "fn handle_gov_anonymous_parliament_attempt_read("}
+    ],
+    "sdk_literal": "/v1/gov/anonymous-ballots/attempts/",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AnonymousBallotApiV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
+   },
+   {
+    "id": "governance.anonymous_parliament.attempt.draft",
+    "method": "POST",
+    "path": "/v1/gov/anonymous-parliament/attempts/draft",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "voting",
+    "does": "Frame one signed-attempt instruction for exact proposal content and a bounded retry sequence.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/gov/anonymous_drafts.rs", "symbol": "fn attempt("},
+    "sdk_literal": "/v1/gov/anonymous-parliament/attempts/draft",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
+    "id": "governance.anonymous_parliament.credential.draft",
+    "method": "POST",
+    "path": "/v1/gov/anonymous-parliament/credentials/draft",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "voting",
+    "does": "Frame the candidate credential registration, including its public registration proof, for the binding seat.",
+    "operations": ["anonymous_ballot::RegisterParliamentCredentialV1"],
+    "handler": {"path": "crates/iroha_torii/src/gov/anonymous_drafts.rs", "symbol": "fn credential("},
+    "sdk_literal": "/v1/gov/anonymous-parliament/credentials/draft",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
+    "id": "governance.anonymous_parliament.transition.draft",
+    "method": "POST",
+    "path": "/v1/gov/anonymous-parliament/transitions/draft",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "voting",
+    "does": "Validate and frame the requested signed transition against an anonymous Parliament attempt.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/gov/anonymous_drafts.rs", "symbol": "fn transition("},
+    "sdk_literal": "/v1/gov/anonymous-parliament/transitions/draft",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
     "id": "governance.tally.read",
     "method": "GET",
     "path": "/v1/gov/tally/{id}",
@@ -8601,7 +9376,7 @@
     "effect": "read",
     "sdk": "true",
     "product": "wg",
-    "does": "Read the State proof material of a height.",
+    "does": "Read native block finality and the execution write-set root at a height.",
     "operations": ["wg.witness_assertion"],
     "handler": {"path": "crates/iroha_torii/src/ledger_state_finality.rs", "symbol": "fn handler_ledger_state_proof("},
     "sdk_literal": "/v1/ledger/state-proof/",
@@ -8612,7 +9387,34 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiBrowserClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
+     "csharp": []
+    }
+   },
+   {
+    "id": "ledger.state_rows",
+    "method": "POST",
+    "path": "/v1/ledger/state-proof/{height}",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "wg",
+    "does": "Read a bounded ordered set of exact original State rows with inclusion or absence under the current certified keyed Global execution. Requires signed all-ledger or exact direct read authority for all positions. Python StateProofSchemaV1 and verify_state_rows_v1 verify the selected schema, certified height and exact rows independently.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/ledger_state_rows.rs", "symbol": "pub async fn handler("},
+    "sdk_literal": "/v1/ledger/state-proof/",
+    "sdk_files": {
+     "rust": [],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/toriiBrowserClient.js", "via": ["route_path"]}
+     ],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
      "csharp": []
     }
    },
@@ -8624,7 +9426,7 @@
     "effect": "read",
     "sdk": "true",
     "product": "wg",
-    "does": "Read the certified State root of a height.",
+    "does": "Read native block finality and the certified witnessed write-set root of a height.",
     "operations": ["wg.witness_assertion"],
     "handler": {"path": "crates/iroha_torii/src/ledger_state_finality.rs", "symbol": "fn handler_ledger_state_root("},
     "sdk_literal": "/v1/ledger/state/",
@@ -9891,7 +10693,7 @@
     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "pub fn set_verifying_keys("},
     {
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-     "symbol": "fn handle_axt_verify_ds_proof(&mut self, vm: &mut IVM) -> Result<u64, ivm::VMError> {"
+     "symbol": "fn handle_axt_verify_ds_proof( &mut self, vm: &mut dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
     },
     {"path": "crates/iroha_core/src/block.rs", "symbol": "pub fn validate_axt_envelopes<'block>("}
    ],
@@ -9964,20 +10766,6 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "fn validate_soracloud_fhe_stark_verifying_key_record("},
     {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "fn ensure_open_verify_circuit_id_is_admitted_v1("}
    ],
-   "validity_inputs": [
-    {
-     "what": "The STARK key payload of a typed SoraCloud role is validated only when the `zk-stark` feature is compiled.",
-     "source": "cargo_feature",
-     "site": {
-      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-      "symbol": "#[cfg(feature = \"zk-stark\")] validate_soracloud_fhe_stark_verifying_key_payload(profile, vk, state_transaction)?;"
-     },
-     "owner_task": "F.4",
-     "references": [
-      {"inventory": "runtime_validity", "key": "entries/feature.zk_stark"}
-     ]
-    }
-   ],
    "tests": [
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
@@ -10009,10 +10797,13 @@
     "zk::FinalizeElection",
     "governance::CastZkBallot",
     "governance::SubmitParliamentLifecycleTransitionV1",
+    "anonymous_ballot::RegisterParliamentCredentialV1",
     "identifier::ClaimIdentifier",
     "bridge::SubmitBridgeProof",
     "private_settlement::RegisterAtomicPrivateSettlementPrepareV1",
     "private_settlement::FinalizeAtomicPrivateSettlementV1",
+    "private_swap::RecordPricedSettlementCommitV1",
+    "private_swap::RegisterPricedSettlementPrepareV1",
     "ivm_proof.proved_invocation"
    ],
    "sites": [
@@ -10032,7 +10823,10 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/identifier.rs", "symbol": "fn validate_program_receipt("},
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "symbol": "pub fn validate_private_settlement_prepare_barrier_v1("},
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "symbol": "pub fn verify_private_settlement_receipt_v1("},
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_prepare_barrier_v1("},
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_commit_certificate_v1("},
     {"path": "crates/iroha_core_timed_ovn/src/evidence.rs", "symbol": "pub fn finalize_release("},
+    {"path": "crates/iroha_parliament_ballot/src/board.rs", "symbol": "pub fn register("},
     {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn verify_ivm_proved_execution<R>("},
     {"path": "crates/iroha_core/src/executor.rs", "symbol": "let replay_result = crate::pipeline::overlay::verify_ivm_proved_execution("},
     {
@@ -10041,7 +10835,7 @@
     }
    ],
    "completeness": "`entry_point_census` classes every call of a verifier entry point; registry.tripwire finds a handler that calls a proof verifier outside the classed families.",
-   "not_here": "Atomic private settlement: its instructions check committee certificates; the leg proofs are verified by committee validators off the instruction path (operation private_settlement.committee_leg_validation)."
+   "not_here": "Atomic private settlement: its instructions check committee certificates; the leg proofs are verified by committee validators off the instruction path (operation private_settlement.committee_leg_validation). Priced private settlement: its instructions check priced committee certificates and recompute the digest of the swap statement; the swap proof is for committee validators to verify before they sign, and the node links no swap proof system yet."
   },
   "genesis": {
    "what": "Genesis executes its instructions through the same handlers; there is no separate verifier. Genesis tooling derives the verifying-key set hash from the registration instructions, and a privacy proof needs a committed genesis block, so a genesis transaction cannot carry one.",
@@ -10066,7 +10860,7 @@
    ]
   },
   "restore": {
-   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state and the rebuilt Kaigi indexes. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
+   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state and, when a private-swap row exists, that state together with the swap pools, priced bundles, head locks and pool transitions at the current cut and at the cut before the last block, verifying the priced committee certificates again; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state and the rebuilt Kaigi indexes. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
    "sites": [
     {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "pub(super) fn validate_ram_lfe_program_policies("},
     {
@@ -10089,6 +10883,14 @@
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "crate::private_settlement::global_state::validate_private_settlement_persisted_state_v1("
     },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::state::private_swap_execution::validate_private_settlement_and_swap_world_v1("
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::state::private_swap_execution::validate_private_settlement_and_swap_predecessor_v1("
+    },
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "proof_tag_index::rebuild(&mut world)?;"},
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "verifying_key_index::validate_verifying_key_index(&world)?;"},
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": ".validate_identifier_claims()"},
@@ -10110,6 +10912,16 @@
      "symbol": "fn validate_parliament_attempt_encoded_size_bounds_v1(world: &World) -> Result<(), json::Error> {"
     },
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "validate_parliament_randomness_redraw_lineage_v1("},
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::governance::parliament::validate_ordered_parliament_randomness_redraw_lineage_v1(",
+     "what": "Check the redraw lineage of a SoraFS authority proposal's ordered Parliament attempt history at restore."
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "validate_parliament_anonymous_tables( &world, &chain_id, &network_id, restored_height, &execution_budget, )?;",
+     "what": "Check the anonymous Parliament attempts, credentials and boards of the current and predecessor cuts; restore verifies no registration proof."
+    },
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "fn validate_no_standalone_governance_state_for_typed_proposals_v1("},
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "fn validate_soracloud_service_deployment_history("},
     {
@@ -10282,6 +11094,11 @@
     {
      "path": "crates/iroha_core/src/state/deserialize_world_proof_tag_index.rs",
      "symbol": "if tags.is_empty() || tags.windows(2).any(|pair| pair[0] >= pair[1]) {"
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::runtime::validate_privacy_world_storage_v1(",
+     "what": "Restore validates that original or successor selection owns the persisted privacy namespaces; it neither activates a runtime selection nor verifies a new proof."
     }
    ],
    "tests": [
@@ -10415,6 +11232,25 @@
      "what": "The timed-OVN final release verifier."
     },
     {
+     "id": "parliament_registration",
+     "needle": "verify_registration_v1",
+     "pattern": "\\bverify_registration_v1\\s*\\(",
+     "roots": [
+      "crates/iroha_core/src",
+      "crates/iroha_core_privacy/src",
+      "crates/iroha_core_zk/src",
+      "crates/iroha_core_timed_ovn/src",
+      "crates/iroha_torii/src",
+      "crates/iroha_genesis/src",
+      "crates/irohad/src",
+      "crates/fastpq_prover/src",
+      "crates/iroha_data_model/src",
+      "crates/iroha_p2p/src",
+      "crates/iroha_parliament_ballot/src"
+     ],
+     "what": "The anonymous Parliament credential registration verifier, in the node crates and the ballot crate that defines it."
+    },
+    {
      "id": "settlement_leg",
      "needle": "private_settlement",
      "pattern": "\\b(?:validate_private_settlement_leg_v1|verify_atomic_private_settlement_v1)\\s*\\(",
@@ -10425,6 +11261,18 @@
      "needle": "verify_private_settlement_phase_certificate_v1",
      "pattern": "\\bverify_private_settlement_phase_certificate_v1\\s*\\(",
      "what": "The atomic-settlement phase certificate verifier."
+    },
+    {
+     "id": "priced_settlement_certificate",
+     "needle": "verify_priced_phase_certificate_v1",
+     "pattern": "\\bverify_priced_phase_certificate_v1\\s*\\(",
+     "what": "The priced-settlement phase certificate verifier."
+    },
+    {
+     "id": "priced_settlement_swap_proof",
+     "needle": "verify_private_swap_proof_v1",
+     "pattern": "\\bverify_private_swap_proof_v1(?:<[^(]*>)?\\s*\\(",
+     "what": "The committee-side check of a priced-settlement swap proof: exact APX1 wire length, then verification. The priced committee check `verify_priced_prepare_leg_v1` calls it before a priced Prepare vote."
     },
     {
      "id": "ordinary_effects",
@@ -10610,6 +11458,14 @@
      "note": "Restart recovery of the lane producer (`FastpqWitnessJob::recover_next`): the node re-verifies an artifact it persisted itself in Kura against freshly prepared expectations before advancing its cursor; it admits no external proof."
     },
     {
+     "token": "parliament_registration",
+     "path": "crates/iroha_parliament_ballot/src/board.rs",
+     "count": 1,
+     "route": "direct_protocol_instructions",
+     "note": "The registration ledger verifies `pi_reg` after its freshness checks; Core reaches it only through the credential registration handler."
+    },
+    {"token": "parliament_registration", "path": "crates/iroha_parliament_ballot/src/registration.rs", "count": 1, "route": "definition"},
+    {
      "token": "pgc_bootstrap",
      "path": "crates/iroha_core/src/executor/attachment_custody/pgc_bootstrap.rs",
      "count": 1,
@@ -10639,6 +11495,20 @@
     {"token": "preverification", "path": "crates/iroha_core/src/executor.rs", "count": 1, "route": "preverification"},
     {"token": "preverification", "path": "crates/iroha_core/src/state.rs", "count": 2, "route": "preverification"},
     {"token": "preverification", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "preverification"},
+    {
+     "token": "priced_settlement_certificate",
+     "path": "crates/iroha_core/src/private_swap/protocol.rs",
+     "count": 4,
+     "route": "direct_protocol_instructions"
+    },
+    {
+     "token": "priced_settlement_swap_proof",
+     "path": "crates/iroha_core/src/private_swap/committee.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The priced committee check (`verify_priced_prepare_leg_v1`), called only by the priced Prepare signer `PrivateSettlementPhaseSignerV1::priced_prepare_vote`. No Torii route or other production caller reaches the signer yet (design step 5), so it admits nothing today; it becomes a Torii-class route with the priced committee routes."
+    },
+    {"token": "priced_settlement_swap_proof", "path": "crates/iroha_core/src/private_swap/protocol.rs", "count": 1, "route": "definition"},
     {"token": "proof_status_rebuild", "path": "crates/iroha_core/src/state.rs", "count": 1, "route": "restore"},
     {
      "token": "proof_tag_rebuild",
@@ -10734,6 +11604,20 @@
     },
     {
      "token": "restore_validator",
+     "name": "validate_ordered_parliament_randomness_redraw_lineage_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_parliament_anonymous_tables",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
      "name": "validate_parliament_attempt_encoded_size_bounds_v1",
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "count": 1,
@@ -10764,6 +11648,27 @@
     {
      "token": "restore_validator",
      "name": "validate_privacy_public_reserve_dependencies_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_privacy_world_storage_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_private_settlement_and_swap_predecessor_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_private_settlement_and_swap_world_v1",
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "count": 1,
      "route": "restore"
@@ -11077,7 +11982,7 @@
    {
     "product": "race",
     "owner_paths": ["crates/iroha_core_privacy/src/execution_proofs"],
-    "census": {"iroha_hash": 2, "poseidon": 28, "sha2_256": 9, "sha2_384": 1},
+    "census": {"iroha_hash": 2, "poseidon": 21, "sha2_256": 9, "sha2_384": 1},
     "native": [
      {
       "role": "profile identity",
@@ -11094,7 +11999,13 @@
     ],
     "in_circuit": [
      {
-      "role": "Merkle commitments and Fiat-Shamir frames",
+      "role": "RaceV1 Merkle commitments and Fiat-Shamir transcript",
+      "algorithm": "BLAKE2b-384 (RFC 7693, native 48-byte digest, 512-bit chaining state) with length-framed items for Merkle leaves and nodes and the transcript (iroha_execution_stark)",
+      "path": "crates/iroha_execution_stark/src/hash.rs",
+      "symbol": "pub struct FramedHash"
+     },
+     {
+      "role": "ClassedRaceV1 and IVM step chip Merkle commitments and Fiat-Shamir frames",
       "algorithm": "six-lane Goldilocks Poseidon digest",
       "path": "crates/iroha_core_privacy/src/execution_proofs/COMMITMENT_HASH.md",
       "symbol": "fastpq_isi::hash_bytes_384_v1"
@@ -11104,7 +12015,7 @@
      {"inventory": "primitive", "key": "digest_roles/execution.catalog-identity-sha384"},
      {"inventory": "primitive", "key": "digest_roles/fastpq.digest384"}
     ],
-    "note": "RaceV1 runs on the shared proof-managed-note STARK engine with the Poseidon digest context of its own module (COMMITMENT_HASH.md); the SHA3-384 outer hash of the privacy protocols is not its commitment hash. The SHA-384 occurrence is the execution catalog identity, which is metadata."
+    "note": "RaceV1 proves on iroha_execution_stark (specs/execution_stark_v1.md), whose BLAKE2b-384 commitments lie outside this census's owner path. The unregistered ClassedRaceV1 relation and the IVM step chips still run on the proof-managed-note STARK engine with the Poseidon digest context of this module (COMMITMENT_HASH.md); the SHA3-384 outer hash of the privacy protocols is not their commitment hash. The SHA-384 occurrence is the execution catalog identity, which is metadata."
    },
    {
     "product": "exact12_admission",
@@ -11319,7 +12230,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs"
     ],
-    "census": {"poseidon": 1, "sha2_256": 26, "sha3_384": 3},
+    "census": {"poseidon": 1, "sha2_256": 26, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "statement digest and outer commitments",
@@ -11349,7 +12260,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs"
     ],
-    "census": {"poseidon": 1, "sha2_256": 13, "sha3_256": 1, "sha3_384": 3},
+    "census": {"poseidon": 1, "sha2_256": 13, "sha3_256": 1, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "statement digest",
@@ -11412,7 +12323,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs",
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs"
     ],
-    "census": {"iroha_hash": 2, "poseidon": 1, "sha2_256": 2, "sha3_384": 3},
+    "census": {"iroha_hash": 2, "poseidon": 1, "sha2_256": 2, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "carrier and bundle digests",
@@ -11470,27 +12381,38 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 4, "iroha_hash": 8},
+    "census": {"blake2b": 8, "iroha_hash": 9},
     "native": [
      {
       "role": "governance hash scheme",
       "algorithm": "Blake2b-256",
       "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
       "symbol": "const GOVERNANCE_HASH_SCHEME_V1: &str = \"blake2b32\";"
+     },
+     {
+      "role": "anonymous Parliament draw candidate score",
+      "algorithm": "First 32 bytes of Blake2b-512 over the domain, draw seed and bare Norito account encoding",
+      "path": "crates/iroha_core/src/governance/draw/checked.rs",
+      "symbol": "let mut writer = Writer(prefix.clone()); encode_score_input(account, &mut writer)?;"
      }
     ],
     "in_circuit": {"none": "No ballot or tally circuit is qualified; the standalone relations are refused."}
    },
    {
     "product": "wg",
-    "owner_paths": ["crates/iroha_core/src/state/authority_registry/keyed_commitment.rs"],
-    "census": {},
-    "native": {
-     "none": "No keyed State commitment is selected; the certified World root is an unkeyed multiset hash (state inventory G1-D1). G.2 measures candidates and G.3 selects."
-    },
-    "in_circuit": {"none": "No in-circuit State witness exists."},
+    "owner_paths": ["crates/iroha_data_model/src/sumeragi_finality/keyed_state.rs", "crates/iroha_data_model/src/sumeragi_finality/keyed_schema.rs"],
+    "census": {"blake3": 2},
+    "native": [
+     {
+      "role": "governed keyed State root and row openings",
+      "algorithm": "ordered, compressed binary radix tree with domain-separated raw BLAKE3-256 commitments",
+      "path": "crates/iroha_data_model/src/sumeragi_finality/keyed_state.rs",
+      "symbol": "fn hash(tag: u8, parts: &[&[u8]]) -> Digest {"
+     }
+    ],
+    "in_circuit": {"none": "No in-circuit State witness is qualified. Portable point and range verification are native read operations."},
     "primitive_roles": [
-     {"inventory": "primitive", "key": "digest_roles/state.lthash16-accumulator"}
+     {"inventory": "state", "key": "roots/keyed_state_root"}
     ]
    },
    {
@@ -11529,14 +12451,7 @@
       "symbol": "enforce_manifest_is_pre_registered(state_ro, tx.payload(), summary.code_hash)?;"
      }
     ],
-    "in_circuit": {"none": "No invocation relation is registered; step chips are components (M.1 inventory)."},
-    "primitive_roles": [
-     {"inventory": "primitive", "key": "digest_roles/ivm.opcode-sha256block"},
-     {"inventory": "primitive", "key": "digest_roles/ivm.opcode-sha3block"},
-     {"inventory": "primitive", "key": "digest_roles/ivm.opcode-poseidon2"},
-     {"inventory": "primitive", "key": "digest_roles/ivm.opcode-poseidon6"},
-     {"inventory": "primitive", "key": "digest_roles/ivm.opcode-blake2s"}
-    ]
+    "in_circuit": {"none": "No invocation relation is registered; step chips are components (M.1 inventory)."}
    },
    {
     "product": "ram_lfe",
@@ -11575,6 +12490,20 @@
      }
     ],
     "in_circuit": {"none": "The native wrapper replays governed material; the BFV statement hash is carried as eight u32 limbs, not hashed in a circuit."}
+   },
+   {
+    "product": "ironwood",
+    "owner_paths": ["crates/iroha_core_privacy/src/privacy_engines/orchard.rs"],
+    "census": {"sha2_256": 3},
+    "native": [
+     {
+      "role": "bundle sighash",
+      "algorithm": "SHA-256",
+      "path": "crates/iroha_core_privacy/src/privacy_engines/orchard.rs",
+      "symbol": "pub fn derive_orchard_bundle_sighash_v1("
+     }
+    ],
+    "in_circuit": {"none": "The Orchard Halo2 circuit and its Sinsemilla and Poseidon hashes live in the upstream Orchard dependency."}
    }
   ],
   "limit": "The token list is closed: a primitive whose type name is not listed is not counted. The names cover the SHA-2, SHA-3, SHAKE, cSHAKE, TurboSHAKE, BLAKE2, BLAKE3, Keccak, HKDF, HMAC, RIPEMD, SM3, Poseidon, Rescue, Pedersen and Sinsemilla families as they are spelled in the tree, including the `Core` types."
@@ -11774,18 +12703,6 @@
     "test_evidence": "default"
    },
    {
-    "id": "soracloud.typed_role_feature",
-    "selector": "cargo_feature",
-    "chooses_guarantee": true,
-    "what": "The STARK payload of a typed SoraCloud key is validated only in a build with the `zk-stark` feature; a build without it stores the record unchecked.",
-    "site": {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "#[cfg(not(feature = \"zk-stark\"))] let _ = vk;"},
-    "operations": ["verifying_keys::RegisterVerifyingKey"],
-    "open_defect": {"owner_task": "F.4", "what": "A Cargo feature changes which records registration accepts (REQ-061: no feature choice changes validity)."},
-    "references": [
-     {"inventory": "runtime_validity", "key": "entries/feature.zk_stark"}
-    ]
-   },
-   {
     "id": "confidential.asset_unshield_keys",
     "selector": "uploaded_key",
     "chooses_guarantee": false,
@@ -11923,14 +12840,13 @@
      },
      {
       "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
-      "test": "late_finisher_full_native_proof_verifies_and_wrong_profile_is_rejected",
-      "ignored": true
+      "test": "late_finisher_full_native_proof_verifies_and_wrong_profile_is_rejected"
      }
     ],
     "test_evidence": "default",
     "open_defect": {
      "owner_task": "B.3",
-     "what": "A committed State key and an envelope field are a hash of source files (REQ-011, REQ-061). B.3 replaces the adapter; the identity must become the relation's semantic parameters."
+     "what": "A committed State key and an envelope field are a hash of source files (REQ-011, REQ-061). The 2026-11-03 move to iroha_execution_stark kept this source-hash identity, now over the engine sources as well, and the move to the real 1986 roads added the generated road table (games/race_v1_roads.rs) to the hashed sources; it must become the relation's semantic parameters."
     },
     "runtime_validity_note": "The runtime-validity census (F.4) has no entry for this identity: its digest-identity detector reads identifier names, and a profile id hashed from `include_bytes!` sources has none. The source-inclusion census of this inventory is the record."
    },
@@ -12276,7 +13192,7 @@
    "pattern": "include_(?:bytes|str)!\\(\\s*\"[^\"]*\\.rs\"\\s*\\)",
    "scope": "Test modules and test-gated items are not counted.",
    "files": [
-    {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "count": 20, "use": "identity", "site": "race.source_hash_profile"},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "count": 24, "use": "identity", "site": "race.source_hash_profile"},
     {
      "path": "crates/iroha_core_privacy/src/execution_proofs/classed_race_v1/proof.rs",
      "count": 25,
@@ -12521,6 +13437,12 @@
    },
    {
     "family": "rust",
+    "path": "crates/iroha/src/client/anonymous_ballot.rs",
+    "product": "voting",
+    "symbols": ["anonymous_ballot_board", "anonymous_ballot_submission_request", "anonymous_parliament_attempt", "submit_anonymous_ballot"]
+   },
+   {
+    "family": "rust",
     "path": "crates/iroha/src/client/private_settlement.rs",
     "product": "atomic_settlement",
     "symbols": [
@@ -12537,12 +13459,13 @@
      "certify_private_settlement_prepare_v1",
      "certify_private_settlement_prepare_with_recovered_v1",
      "collect_private_settlement_availability_shares_v1",
-     "collect_private_settlement_prepare_responses_v1",
+     "collect_private_settlement_committee_responses_v1",
      "commit_private_settlement_bundle_v1",
      "decode_private_settlement_accepted_response_v1",
      "decode_private_settlement_availability_response_v1",
      "decode_private_settlement_response_v1",
      "decode_private_settlement_response_with_status_v1",
+     "encode_private_settlement_availability_request_v1",
      "exact_private_settlement_carrier_v1",
      "persist_private_settlement_phase_certificate_v1",
      "prepare_private_settlement_bundle_v1",
@@ -12554,12 +13477,14 @@
      "private_settlement_availability_public_code_v1",
      "private_settlement_bundle_receipt_v1",
      "private_settlement_bundle_status_v1",
+     "private_settlement_cleanup_carrier_limit_v1",
      "private_settlement_committee_proof_v1",
      "private_settlement_leg_ordinal_for_payload_v1",
      "private_settlement_leg_status_v1",
      "private_settlement_manifest_with_availability_v1",
      "private_settlement_phase_certificates_from_v1",
      "private_settlement_phase_certificates_v1",
+     "private_settlement_phase_rejected_v1",
      "private_settlement_reserved_prepared_digest_v1",
      "private_settlement_resource_path_v1",
      "private_settlement_test_network_state_evidence_v1",
@@ -12576,7 +13501,7 @@
      "request_private_settlement_commit_vote_v1",
      "request_private_settlement_prepare_vote_v1",
      "select_private_settlement_authenticated_quorum_v1",
-     "send_private_settlement_builder_v1",
+     "send_private_settlement_availability_request_v1",
      "submit_private_settlement_audit_approval_quorum_for_authority_v1",
      "submit_private_settlement_audit_approval_quorum_inner_v1",
      "submit_private_settlement_audit_approval_quorum_v1",
@@ -12590,6 +13515,18 @@
      "validate_private_settlement_endpoint_v1",
      "validate_private_settlement_sponsor_context_v1"
     ]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha/src/client/private_settlement/admission.rs",
+    "product": "atomic_settlement",
+    "symbols": ["send_private_settlement_builder_v1"]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha/src/client/private_settlement/leg_fanout.rs",
+    "product": "atomic_settlement",
+    "symbols": ["collect_private_settlement_leg_results_observed_v1", "collect_private_settlement_leg_results_v1", "collect_private_settlement_legs_v1"]
    },
    {
     "family": "rust",
@@ -12641,6 +13578,7 @@
      "write_moderation_ballots_executor_bundle"
     ]
    },
+   {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver.rs", "product": "voting", "symbols": ["ballot_board"]},
    {"family": "rust", "path": "crates/iroha_cli/src/gov/parliament/member.rs", "product": "voting", "symbols": ["parse_election_attempt_id"]},
    {"family": "rust", "path": "crates/iroha_cli/src/main_shared.rs", "product": "generic_proof", "symbols": ["parse_data_verifying_key_id"]},
    {
@@ -12864,6 +13802,12 @@
    },
    {
     "family": "kotlin_java_android",
+    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AnonymousBallotApiV1.kt",
+    "product": "voting",
+    "symbols": ["getAnonymousBallotBoard", "getAnonymousParliamentAttempt", "submitAnonymousBallot"]
+   },
+   {
+    "family": "kotlin_java_android",
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ClientConfig.kt",
     "product": "confidential_assets",
     "symbols": ["toConfidentialAssetToriiClient"]
@@ -12931,7 +13875,7 @@
     "family": "kotlin_java_android",
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt",
     "product": "voting",
-    "symbols": ["draftParliamentAttemptV1", "draftParliamentTransitionV1", "getElectionTally", "getParliamentAttemptV1"]
+    "symbols": ["draftParliamentAttemptV1", "draftParliamentTransitionV1", "getElectionTally", "getParliamentAttemptV1", "newAnonymousBallotToriiClientV1"]
    },
    {
     "family": "kotlin_java_android",
@@ -13026,12 +13970,6 @@
    {
     "family": "kotlin_java_android",
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyCapabilitiesV1.kt",
-    "product": "atomic_settlement",
-    "symbols": ["requirePrivateSettlementLimitV1"]
-   },
-   {
-    "family": "kotlin_java_android",
-    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyCapabilitiesV1.kt",
     "product": "exact12_admission",
     "symbols": [
      "privacyConsensusLimitValuesV1",
@@ -13043,12 +13981,6 @@
      "requireValidPrivacyConsensusLimitsV1",
      "requireValidPrivacyPolicyScheduleV1"
     ]
-   },
-   {
-    "family": "kotlin_java_android",
-    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyExact12CapabilityManifestV1.kt",
-    "product": "atomic_settlement",
-    "symbols": ["parsePrivateSettlementLimits"]
    },
    {
     "family": "kotlin_java_android",
@@ -13116,6 +14048,12 @@
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/TransactionPayloadAdapter.kt",
     "product": "zk_x509",
     "symbols": ["materializeZkX509StatementV1", "requireDirectZkX509Requests"]
+   },
+   {
+    "family": "swift",
+    "path": "IrohaSwift/Sources/IrohaSwift/AnonymousBallotClientV1.swift",
+    "product": "voting",
+    "symbols": ["getAnonymousBallotBoard", "getAnonymousParliamentAttempt", "submitAnonymousBallot"]
    },
    {
     "family": "swift",
@@ -13201,12 +14139,6 @@
     "path": "IrohaSwift/Sources/IrohaSwift/NativeBridge.swift",
     "product": "voting",
     "symbols": ["encodeGovernanceCastPlainBallot", "encodeGovernanceCastZkBallot"]
-   },
-   {
-    "family": "swift",
-    "path": "IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift",
-    "product": "atomic_settlement",
-    "symbols": ["decodePrivateSettlementLimits"]
    },
    {
     "family": "swift",
@@ -13386,6 +14318,12 @@
    },
    {
     "family": "javascript",
+    "path": "javascript/iroha_js/anonymous-ballot.d.ts",
+    "product": "voting",
+    "symbols": ["getAnonymousBallotBoard", "getAnonymousParliamentAttempt", "submitAnonymousBallot"]
+   },
+   {
+    "family": "javascript",
     "path": "javascript/iroha_js/index.d.ts",
     "product": "axt",
     "symbols": ["buildAxtDescriptor", "computeAxtBinding", "normalizeAxtRejectContext"]
@@ -13557,6 +14495,12 @@
     "path": "javascript/iroha_js/private-settlement.d.ts",
     "product": "atomic_settlement",
     "symbols": ["createPrivateSettlementHost"]
+   },
+   {
+    "family": "javascript",
+    "path": "javascript/iroha_js/src/anonymousBallot.js",
+    "product": "voting",
+    "symbols": ["getAnonymousBallotBoard", "getAnonymousParliamentAttempt", "submitAnonymousBallot"]
    },
    {
     "family": "javascript",
@@ -13866,12 +14810,6 @@
      "normalizeParliamentTransitionDraftResponseV1",
      "parliamentAttemptReadPathV1"
     ]
-   },
-   {
-    "family": "javascript",
-    "path": "javascript/iroha_js/src/privacyCapabilities.js",
-    "product": "atomic_settlement",
-    "symbols": ["parsePrivateSettlementLimits"]
    },
    {
     "family": "javascript",
@@ -14329,6 +15267,7 @@
      "_privacy_output_archive",
      "_privacy_unsigned_byte_view",
      "inspect_privacy_exact12_action_driver_transaction_context_v1",
+     "inspect_signed_privacy_ironwood_note_action_v1",
      "inspect_signed_privacy_ivm_private_note_action_v1",
      "is_privacy_native_available",
      "privacy_bridge_abi_version",
@@ -14510,6 +15449,12 @@
     "path": "python/iroha_python/src/iroha_python/tx.py",
     "product": "zk_x509",
     "symbols": ["prepare_privacy_zk_x509_identity_presentation_action_v1"]
+   },
+   {
+    "family": "python",
+    "path": "python/iroha_torii_client/anonymous_ballot.py",
+    "product": "voting",
+    "symbols": ["get_anonymous_ballot_board", "get_anonymous_parliament_attempt", "submit_anonymous_ballot"]
    },
    {
     "family": "python",

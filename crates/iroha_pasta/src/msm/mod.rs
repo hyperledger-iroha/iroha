@@ -10,12 +10,19 @@
 //!   the shared bucket inversion is constant time, and digit and bucket
 //!   buffers are zeroised. See [`pippenger`] for the remaining timing posture.
 //! - [`msm_secret_bounded_cancellable`]: the same secret kernel with a bound
-//!   chosen from public protocol data and checked against every scalar before
-//!   planning. It does not choose a width from witness values.
+//!   chosen from public protocol data. Bounds narrower than the field are
+//!   checked against every scalar before planning.
 //! - [`msm_secret_columns_cancellable`]: one secret MSM per column over shared
-//!   bases, run as a bounded number of admitted single-task kernels.
+//!   bases, run as one admitted batch of window-range claims across all
+//!   workers; [`msm_secret_bounded_columns_cancellable`] does the same with
+//!   each column planned for its own public bound.
 //! - [`FixedBaseTable`]: precomputed window multiples of a fixed commitment
 //!   key; one bucket set and no doublings per MSM.
+//!
+//! No entry point is constant time in its scalars: the secret kernels choose
+//! buckets by digit and skip zero digits, so their timing and memory accesses
+//! follow the scalars (see [`pippenger`]). Callers that commit private values
+//! through them accept that timing exposure.
 //!
 //! Every entry point runs on the caller's Rayon pool
 //! (`rayon::current_num_threads()` of the pool the call is made from). Scratch
@@ -124,7 +131,8 @@ pub fn msm_public<C: PastaCurve>(
 ///
 /// The plan assumes 255-bit scalars regardless of their values, the batch
 /// inversions are constant time, and scratch holding digits or bucket sums is
-/// zeroised. Bucket selection still follows the digits (see [`pippenger`]).
+/// zeroised. Bucket selection and zero-digit skips still follow the digits, so
+/// the kernel is variable time in the scalars (see [`pippenger`]).
 ///
 /// # Errors
 ///
@@ -204,12 +212,26 @@ pub fn msm_secret_cancellable<C: PastaCurve>(
 /// Committing many columns concurrently through [`msm_secret_cancellable`] lets
 /// nested work stealing open more kernels than the shared ceiling admits; the
 /// refused ones stream or take the allocation-free path. Here one reservation
-/// admits `lanes` single-task plans at once (at most the pool size and the column
-/// count). Each lane claims the next column and runs it on its own thread, so no
-/// more kernels exist than were admitted, and fast workers claim more columns.
-/// Columns left after the last full round of lanes, and every column when fewer
-/// than two lanes fit, run one at a time on the whole pool through
-/// [`msm_secret_cancellable`]. Every result is the exact group element that
+/// admits a batch: the recoded digits of its columns and `loops` claiming
+/// loops (at most the pool size), each holding one claim's buckets at a time.
+///
+/// A claim is a range of consecutive windows of one column, reduced once, so
+/// splitting a column repeats no work. Columns are claimed widest first. Each
+/// claim takes about `1 / (4 * loops)` of the windows still unclaimed, within
+/// the column's claim sizes (see `pippenger::ColumnPlan`). Early claims are
+/// therefore large and the last are single windows: on cores of unequal speed
+/// a fast worker finishes the batch while a slow one completes its last claim,
+/// instead of every worker waiting on whole columns left on slow cores.
+/// Claim boundaries depend only on the batch's public lengths and bounds and
+/// on the admitted loop count; worker timing decides only which loop runs a
+/// claim. Neither depends on scalar values.
+///
+/// A batch reserves a loop for every worker before it takes columns, so
+/// columns whose digits do not all fit beside them run in several batches.
+/// A batch with fewer claims than workers, and every column when no batch of
+/// at least two loops fits, runs one column at a time on the whole pool
+/// through [`msm_secret_cancellable`]; so does a single column, or a pool of
+/// one worker. Every result is the exact group element that
 /// [`msm_secret_cancellable`] returns for its column.
 ///
 /// # Errors
@@ -224,8 +246,52 @@ pub fn msm_secret_columns_cancellable<C: PastaCurve>(
     shared: &SharedMemoryBudget,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Vec<C>, MsmError> {
+    // Secret plans assume full-width scalars, never their values.
+    let columns: Vec<(&[C::ScalarExt], usize)> =
+        columns.iter().map(|column| (*column, 255)).collect();
+    secret_columns::<C>(&columns, bases, budget, shared, cancellation)
+}
+
+/// One secret MSM per bounded column over the same `bases`, returned in column
+/// order.
+///
+/// As [`msm_secret_columns_cancellable`], but each column is recoded and cut
+/// for its own public bound (see [`BoundedSecretScalars`]), so narrow columns
+/// pay for their width only; a column of few buckets is claimed whole. Plans
+/// depend on the public length and bounds, never on the scalar values. Every
+/// result is the exact group element that [`msm_secret_bounded_cancellable`]
+/// returns for its column.
+///
+/// # Errors
+/// As [`msm_secret_columns_cancellable`].
+pub fn msm_secret_bounded_columns_cancellable<C: PastaCurve>(
+    columns: &[BoundedSecretScalars<'_, C::ScalarExt>],
+    bases: &[C::AffineExt],
+    budget: MemoryBudget,
+    shared: &SharedMemoryBudget,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<C>, MsmError> {
+    let columns: Vec<(&[C::ScalarExt], usize)> = columns
+        .iter()
+        .map(|column| (column.scalars, column.bits))
+        .collect();
+    secret_columns::<C>(&columns, bases, budget, shared, cancellation)
+}
+
+/// The shared kernel of the column entry points: `(scalars, public bound)` per
+/// column.
+fn secret_columns<C: PastaCurve>(
+    columns: &[(&[C::ScalarExt], usize)],
+    bases: &[C::AffineExt],
+    budget: MemoryBudget,
+    shared: &SharedMemoryBudget,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<C>, MsmError> {
     CancellationToken::checkpoint(cancellation)?;
-    if let Some(column) = columns.iter().find(|column| column.len() != bases.len()) {
+    if let Some((column, _)) = columns
+        .iter()
+        .find(|(column, _)| column.len() != bases.len())
+    {
         return Err(MsmError::LengthMismatch(crate::LengthMismatch {
             left: column.len(),
             right: bases.len(),
@@ -235,61 +301,97 @@ pub fn msm_secret_columns_cancellable<C: PastaCurve>(
     if u32::try_from(n).is_err() {
         return Err(MsmError::TooLarge { n });
     }
-    let whole_pool = |column: &[C::ScalarExt]| {
-        msm_impl::<C, true>(column, bases, budget, shared, cancellation, None)
+    let whole_pool = |&(column, bits): &(&[C::ScalarExt], usize)| {
+        msm_impl::<C, true>(column, bases, budget, shared, cancellation, Some(bits))
     };
-    let wanted = rayon::current_num_threads().min(columns.len());
-    // Secret plans assume full-width scalars, never their values.
-    let admitted = if wanted < 2 || n <= SMALL_MSM {
-        None
-    } else {
-        pippenger::plan(n, 255, 1, budget.bytes()).and_then(|plan| {
-            admit_lanes(plan.bytes, wanted, shared).map(|(lanes, scratch)| (plan, lanes, scratch))
-        })
-    };
-    let Some((plan, lanes, scratch)) = admitted else {
-        return columns.iter().map(|column| whole_pool(column)).collect();
-    };
-    let head = columns.len() - columns.len() % lanes;
-    let next = AtomicUsize::new(0);
-    let claimed: Vec<Vec<(usize, Result<C, MsmError>)>> = (0..lanes)
-        .into_par_iter()
-        .map(|_| {
-            let mut done = Vec::new();
-            loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(column) = columns[..head].get(index) else {
-                    break;
-                };
-                let sum = run_plan::<C, true>(column, bases, plan, cancellation);
-                let failed = sum.is_err();
-                done.push((index, sum));
-                if failed {
-                    // Every lane stops at its next claim; the error is reported below.
-                    next.store(head, Ordering::Relaxed);
-                    break;
-                }
-            }
-            done
-        })
-        .collect();
-    drop(scratch);
-    let mut sums: Vec<Option<C>> = vec![None; head];
-    let mut failure: Option<(usize, MsmError)> = None;
-    for (index, sum) in claimed.into_iter().flatten() {
-        match sum {
-            Ok(point) => sums[index] = Some(point),
-            Err(error) if failure.is_none_or(|(lowest, _)| index < lowest) => {
-                failure = Some((index, error));
-            }
-            Err(_) => {}
+    let threads = rayon::current_num_threads();
+    if threads < 2 || columns.len() < 2 || n <= SMALL_MSM {
+        return columns.iter().map(&whole_pool).collect();
+    }
+    // One column plan per distinct nonzero bound; a zero bound admits only
+    // zeros, whose sum is the identity. A bound without a plan inside the
+    // per-kernel budget fails exactly as its column does alone.
+    let mut plans: Vec<(usize, pippenger::ColumnPlan)> = Vec::new();
+    for &(_, bits) in columns {
+        if bits == 0 || plans.iter().any(|(planned, _)| *planned == bits) {
+            continue;
+        }
+        match pippenger::column_plan(n, bits, budget.bytes()) {
+            Some(plan) => plans.push((bits, plan)),
+            None => return columns.iter().map(&whole_pool).collect(),
         }
     }
-    if let Some((_, error)) = failure {
-        return Err(error);
+    let mut order: Vec<(usize, pippenger::ColumnPlan)> = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(_, bits))| {
+            plans
+                .iter()
+                .find(|(planned, _)| *planned == bits)
+                .map(|&(_, plan)| (index, plan))
+        })
+        .collect();
+    // Widest first; the sort is stable, so equal widths keep column order.
+    order.sort_by_key(|&(_, plan)| core::cmp::Reverse(plan.nw));
+    let widest_task = order.iter().map(|(_, plan)| plan.task).max().unwrap_or(0);
+    // Identity bases contribute nothing and would break the affine formulas.
+    let skip: Vec<bool> = bases.iter().map(|b| bool::from(b.is_identity())).collect();
+    let mut sums: Vec<Option<C>> = vec![None; columns.len()];
+    let mut next = 0;
+    while next < order.len() {
+        // A loop for every worker first, then the next columns in claim order
+        // whose digits fit beside them; fewer loops only when not even one
+        // column fits.
+        let available = shared.available_bytes();
+        let mut loops = threads;
+        let (fixed, end) = loop {
+            let room = available.saturating_sub(widest_task.saturating_mul(loops));
+            let (mut fixed, mut end) = (0_usize, next);
+            while let Some(&(_, plan)) = order.get(end) {
+                match fixed.checked_add(plan.fixed) {
+                    Some(with) if with <= room => (fixed, end) = (with, end + 1),
+                    _ => break,
+                }
+            }
+            if end > next || loops <= 2 {
+                break (fixed, end);
+            }
+            loops -= 1;
+        };
+        let batch = &order[next..end];
+        let claims: usize = batch
+            .iter()
+            .map(|(_, plan)| plan.nw.div_ceil(plan.least))
+            .sum();
+        let task = batch.iter().map(|(_, plan)| plan.task).max().unwrap_or(0);
+        let admitted = if batch.is_empty() || claims < threads {
+            None
+        } else {
+            admit_batch(fixed, task, loops, shared)
+        };
+        let Some((loops, scratch)) = admitted else {
+            // Fewer claims than workers, or nothing fits: one column at a time
+            // on the whole pool, where a narrow column splits its points.
+            let rest = if batch.is_empty() {
+                &order[next..]
+            } else {
+                batch
+            };
+            for &(index, _) in rest {
+                sums[index] = Some(whole_pool(&columns[index])?);
+            }
+            next += rest.len();
+            continue;
+        };
+        run_batch::<C>(columns, batch, bases, &skip, loops, cancellation, &mut sums)?;
+        // run_batch joined every loop and wiped its scratch before returning.
+        drop(scratch);
+        next = end;
     }
-    // Without a failure every head column was claimed exactly once; computing any
-    // unclaimed one here keeps the result total without trusting that invariant.
+    CancellationToken::checkpoint(cancellation)?;
+    // Every nonzero column was summed above; computing any missing one here
+    // keeps the result total without trusting that (zero bounds give the
+    // identity without scratch).
     let mut out = Vec::with_capacity(columns.len());
     for (sum, column) in sums.into_iter().zip(columns) {
         out.push(match sum {
@@ -297,37 +399,139 @@ pub fn msm_secret_columns_cancellable<C: PastaCurve>(
             None => whole_pool(column)?,
         });
     }
-    for column in &columns[head..] {
-        out.push(whole_pool(column)?);
-    }
     Ok(out)
 }
 
-/// Reserve scratch for `wanted` concurrent kernels of `plan_bytes` each, or as many
-/// as fit; two is the fewest worth running instead of one whole-pool kernel.
-fn admit_lanes(
-    plan_bytes: usize,
+/// Reserve a batch's `fixed` scratch plus `task` bytes for each of as many
+/// claiming loops as fit, at most `wanted`; two is the fewest worth running
+/// instead of one whole-pool kernel per column.
+fn admit_batch(
+    fixed: usize,
+    task: usize,
     wanted: usize,
     shared: &SharedMemoryBudget,
 ) -> Option<(usize, ScratchReservation<'_>)> {
-    let mut lanes = wanted.min(shared.available_bytes() / plan_bytes.max(1));
-    while lanes >= 2 {
-        if let Some(scratch) = plan_bytes
-            .checked_mul(lanes)
+    let room = shared.available_bytes().checked_sub(fixed)?;
+    let mut loops = wanted.min(room / task.max(1));
+    while loops >= 2 {
+        if let Some(scratch) = task
+            .checked_mul(loops)
+            .and_then(|bytes| bytes.checked_add(fixed))
             .and_then(|bytes| shared.try_reserve(bytes))
         {
-            return Some((lanes, scratch));
+            return Some((loops, scratch));
         }
-        lanes -= 1;
+        loops -= 1;
     }
     None
 }
 
+/// One admitted batch (`(column index, plan)` in claim order): recode its
+/// columns, let `loops` claiming loops take window ranges (`pippenger::claim_at`)
+/// until none is left, then combine each column's window sums into `sums`.
+///
+/// Each loop holds one claim's buckets at a time, within the admitted `task`
+/// bytes. Every window is reduced once, by the loop that claimed it; group
+/// addition is exact, so a result does not depend on which loop ran which
+/// claim. All loops have joined, and digits, buckets and window sums are
+/// wiped, before this returns, also on cancellation.
+fn run_batch<C: PastaCurve>(
+    columns: &[(&[C::ScalarExt], usize)],
+    batch: &[(usize, pippenger::ColumnPlan)],
+    bases: &[C::AffineExt],
+    skip: &[bool],
+    loops: usize,
+    cancellation: Option<&CancellationToken>,
+    sums: &mut [Option<C>],
+) -> Result<(), MsmError> {
+    let digits: Vec<pippenger::Digits> = batch
+        .par_iter()
+        .map(|&(index, plan)| {
+            pippenger::Digits::new_cancellable(columns[index].0, plan.c, plan.nw, cancellation)
+        })
+        .collect::<Result<_, _>>()?;
+    let mut starts = Vec::with_capacity(batch.len() + 1);
+    let mut total = 0;
+    starts.push(total);
+    for (_, plan) in batch {
+        total += plan.nw;
+        starts.push(total);
+    }
+    let bounds: Vec<(usize, usize)> = batch
+        .iter()
+        .map(|(_, plan)| (plan.least, plan.most))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let claim = || {
+        let mut pos = next.load(Ordering::Relaxed);
+        while pos < total {
+            let (column, w0, count) = pippenger::claim_at(pos, &starts, &bounds, loops);
+            match next.compare_exchange_weak(pos, pos + count, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Some((column, w0, count)),
+                Err(seen) => pos = seen,
+            }
+        }
+        None
+    };
+    let claimed: Vec<Vec<(usize, usize, Zeroizing<Vec<C>>)>> = (0..loops)
+        .into_par_iter()
+        .map(|_| {
+            let mut done = Vec::new();
+            while CancellationToken::checkpoint(cancellation).is_ok() {
+                let Some((column, w0, count)) = claim() else {
+                    break;
+                };
+                let plan = batch[column].1;
+                // A cancelled claim returns no sums; the checkpoint below reports it.
+                let window_sums = pippenger::run_range_cancellable::<C, true>(
+                    bases,
+                    skip,
+                    &digits[column],
+                    plan.c,
+                    w0..w0 + count,
+                    0..bases.len(),
+                    cancellation,
+                );
+                done.push((column, w0, window_sums));
+            }
+            done
+        })
+        .collect();
+    CancellationToken::checkpoint(cancellation)?;
+    // Without cancellation every window was claimed exactly once.
+    let mut windows: Vec<Zeroizing<Vec<C>>> = batch
+        .iter()
+        .map(|(_, plan)| Zeroizing::new(vec![C::identity(); plan.nw]))
+        .collect();
+    for (column, w0, window_sums) in claimed.into_iter().flatten() {
+        for (offset, sum) in window_sums.iter().enumerate() {
+            windows[column][w0 + offset] += sum;
+        }
+        // Dropping `window_sums` wipes the claim's returned sums.
+    }
+    drop(digits);
+    let results: Vec<C> = windows
+        .par_iter_mut()
+        .zip(batch.par_iter())
+        .map(|(window, &(_, plan))| {
+            let sum = pippenger::combine(window, plan.c);
+            window.zeroize();
+            sum
+        })
+        .collect();
+    for (&(index, _), sum) in batch.iter().zip(results) {
+        sums[index] = Some(sum);
+    }
+    Ok(())
+}
+
 /// Borrowed secret scalars checked against one independently chosen public bit bound.
 ///
-/// Construction checks every scalar before any small-input, zero-width or scratch
-/// fallback can run. It never chooses a width from the values or exposes a private
-/// maximum. Callers must derive `bits` from public protocol data, not a witness.
+/// Construction checks every narrower bound before any small-input, zero-width
+/// or scratch fallback can run. The sealed Pasta field type guarantees its
+/// full-width bound. Callers must derive `bits` from public protocol data.
+/// A witness never chooses its own width.
 /// This type proves only the numerical bound; it authenticates no protocol data.
 /// The borrow prevents mutation of the checked scalars while the proof is held.
 pub struct BoundedSecretScalars<'a, F: PastaField> {
@@ -337,6 +541,7 @@ pub struct BoundedSecretScalars<'a, F: PastaField> {
 
 impl<'a, F: PastaField> BoundedSecretScalars<'a, F> {
     /// Check all canonical integers are below `2^bits`, with no allocation.
+    /// At the field width the canonical representatives already satisfy the bound.
     /// Zero bits admit only zero. No scalar-dependent early exit or bit-length
     /// scan is used; stack limbs and the accumulated overflow mask are cleared.
     ///
@@ -351,6 +556,9 @@ impl<'a, F: PastaField> BoundedSecretScalars<'a, F> {
         CancellationToken::checkpoint(cancellation)?;
         if bits > 255 {
             return Err(MsmError::ScalarBound);
+        }
+        if bits >= F::NUM_BITS as usize {
+            return Ok(Self { scalars, bits });
         }
         let masks: [u64; 4] = core::array::from_fn(|index| {
             let kept = bits.saturating_sub(index * 64).min(64);
@@ -557,6 +765,14 @@ fn planned_msm<C: PastaCurve, const SECRET: bool>(
 
 /// The kernel of [`planned_msm`], for scratch its caller already holds. A plan
 /// with one concurrent task runs entirely on the calling thread.
+///
+/// `plan.concurrency` claiming loops take the next task until none is left, so
+/// at most that many tasks hold buckets at once (the planned bound) and a fast
+/// worker takes more tasks than a slow one. No loop waits for a whole group of
+/// tasks to finish: on cores of unequal speed the slowest core no longer sets
+/// the pace of every round. Each loop adds its tasks' window sums into its own
+/// accumulator; group addition is exact, so the result does not depend on
+/// which loop ran which task.
 fn run_plan<C: PastaCurve, const SECRET: bool>(
     scalars: &[C::ScalarExt],
     bases: &[C::AffineExt],
@@ -572,35 +788,51 @@ fn run_plan<C: PastaCurve, const SECRET: bool>(
         pippenger::Digits::new_cancellable(scalars, plan.c, plan.nw, cancellation)?
     };
     let tasks = plan.groups * plan.chunks;
-    // Waves of at most `plan.concurrency` tasks bound the live bucket memory.
-    let mut windows = Zeroizing::new(vec![C::identity(); plan.nw]);
-    for start in (0..tasks).step_by(plan.concurrency) {
-        CancellationToken::checkpoint(cancellation)?;
-        let mut results: Vec<(usize, Zeroizing<Vec<C>>)> = (start
-            ..(start + plan.concurrency).min(tasks))
-            .into_par_iter()
-            .map(|task| {
-                pippenger::run_task_cancellable::<C, SECRET>(
-                    bases,
-                    &skip,
-                    &digits,
-                    &plan,
-                    task / plan.chunks,
-                    task % plan.chunks,
-                    cancellation,
-                )
-            })
-            .collect();
-        CancellationToken::checkpoint(cancellation)?;
-        for (w0, sums) in &mut results {
+    let next = AtomicUsize::new(0);
+    let claim = || {
+        let mut sums_by_window = Zeroizing::new(vec![C::identity(); plan.nw]);
+        while CancellationToken::checkpoint(cancellation).is_ok() {
+            let task = next.fetch_add(1, Ordering::Relaxed);
+            if task >= tasks {
+                break;
+            }
+            // A cancelled task returns no sums; the checkpoint below reports it.
+            let (w0, sums) = pippenger::run_task_cancellable::<C, SECRET>(
+                bases,
+                &skip,
+                &digits,
+                &plan,
+                task / plan.chunks,
+                task % plan.chunks,
+                cancellation,
+            );
             for (k, s) in sums.iter().enumerate() {
-                windows[*w0 + k] += s;
+                sums_by_window[w0 + k] += s;
             }
-            if SECRET {
-                sums.zeroize();
-            }
+            // Dropping `sums` wipes the task's returned window sums.
+        }
+        sums_by_window
+    };
+    let loops = plan.concurrency.min(tasks);
+    // Production plans admit at least one live task.
+    assert!(
+        loops > 0,
+        "a planned kernel runs at least one claiming loop"
+    );
+    let partial: Vec<Zeroizing<Vec<C>>> = if loops == 1 {
+        vec![claim()]
+    } else {
+        (0..loops).into_par_iter().map(|_| claim()).collect()
+    };
+    CancellationToken::checkpoint(cancellation)?;
+    let mut windows = Zeroizing::new(vec![C::identity(); plan.nw]);
+    for sums in &partial {
+        for (window, s) in windows.iter_mut().zip(sums.iter()) {
+            *window += s;
         }
     }
+    // Dropping `partial` wipes every loop's accumulator.
+    drop(partial);
     let result = pippenger::combine(&windows, plan.c);
     if SECRET {
         windows.zeroize();
@@ -852,3 +1084,7 @@ mod columns_tests;
 #[cfg(test)]
 #[path = "streaming_tests.rs"]
 mod streaming_tests;
+
+#[cfg(test)]
+#[path = "secret_reference_tests.rs"]
+mod secret_reference_tests;

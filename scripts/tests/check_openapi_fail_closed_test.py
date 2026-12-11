@@ -4,6 +4,7 @@ import base64
 import copy
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -122,6 +123,53 @@ def test_openapi_generator_has_no_stub_fallback() -> None:
     assert "try_generate_router_openapi" not in xtask
 
 
+def test_replay_can_update_both_aliases_from_a_read_only_baseline(tmp_path: Path) -> None:
+    gate = OPENAPI_GATE.read_text(encoding="utf-8")
+    function = re.search(r"^copy_replay_baseline\(\) \{\n.*?^\}$", gate, re.M | re.S)
+    assert function is not None
+    assert '  copy_replay_baseline "${output_dir}"' in gate
+    baseline = tmp_path / "sealed baseline"
+    output = tmp_path / "replay copy"
+    leaves = (
+        "torii.json",
+        "manifest.json",
+        "versions.json",
+        "versions/current/torii.json",
+        "versions/current/manifest.json",
+    )
+    (baseline / "versions/current").mkdir(parents=True)
+    output.mkdir(mode=0o700)
+    directories = (baseline, baseline / "versions", baseline / "versions/current")
+    for leaf in leaves:
+        (baseline / leaf).write_bytes(leaf.encode())
+        (baseline / leaf).chmod(0o400)
+    for directory in directories:
+        directory.chmod(0o500)
+    try:
+        command = function[0] + '\nREPLAY_BASELINE="$1"\ncopy_replay_baseline "$2"'
+        subprocess.run(
+            ["bash", "-eu", "-c", command, "openapi-test", str(baseline), str(output)],
+            check=True,
+        )
+        for leaf in leaves:
+            copied = output / leaf
+            original = baseline / leaf
+            assert not copied.samefile(original)
+            assert copied.read_bytes() == original.read_bytes()
+            assert copied.stat().st_mode & 0o200
+            assert copied.parent.stat().st_mode & 0o200
+            copied.write_bytes(b"regenerated")
+            replacement = copied.with_suffix(".new")
+            replacement.write_bytes(b"synchronized")
+            replacement.replace(copied)
+            assert original.read_bytes() == leaf.encode()
+            assert original.stat().st_mode & 0o222 == 0
+        assert all(directory.stat().st_mode & 0o222 == 0 for directory in directories)
+    finally:
+        for directory in directories:
+            directory.chmod(0o700)
+
+
 def test_openapi_static_authorities_are_exact_package_mirrors() -> None:
     authority_bytes = [path.read_bytes() for path in OPENAPI_AUTHORITIES]
 
@@ -179,6 +227,58 @@ def test_native_status_schema_accepts_the_rust_corpus_and_rejects_noncanonical_f
         rejected.append(changed)
     for changed in rejected:
         assert not validator.is_valid(changed), changed
+
+
+def test_parliament_schemas_admit_every_public_transition_of_the_shared_fixture() -> None:
+    """A published union must not reject a transition every SDK may draft."""
+
+    fixture = json.loads(
+        (REPO_ROOT / "fixtures/governance/parliament_api_v1.json").read_bytes()
+    )
+    for authority in OPENAPI_AUTHORITIES:
+        schemas = json.loads(authority.read_bytes())["components"]["schemas"]
+        transitions = {
+            branch["properties"]["transition"]["const"]
+            for branch in schemas["GovernanceParliamentLifecycleTransitionV1"]["oneOf"]
+        }
+        kinds = {
+            branch["properties"]["kind"]["const"]
+            for branch in schemas["GovernanceParliamentTransitionKindV1"]["oneOf"]
+        }
+        for row in fixture["public_transitions"]:
+            assert row["json_tag"] in transitions, row["json_tag"]
+            assert row["json_tag"] in kinds, row["json_tag"]
+        for row in fixture["automatic_execution_outcomes"]:
+            assert row["event_kind"] in kinds, row["event_kind"]
+            assert row["event_kind"] not in transitions, row["event_kind"]
+
+
+def test_runtime_change_set_schema_admits_the_encoder_fixture_and_nothing_wider() -> None:
+    """`iroha_data_model`'s runtime_lifecycle test pins the fixture to the encoder's output."""
+
+    fixture = json.loads(
+        (REPO_ROOT / "fixtures/governance/runtime_change_set_v1.json").read_bytes()
+    )
+    for authority in OPENAPI_AUTHORITIES:
+        spec = json.loads(authority.read_bytes())
+        validator = Draft202012Validator({
+            "$ref": "#/components/schemas/GovernanceParliamentProposalPayloadRuntimeChangeSetV1",
+            "components": spec["components"],
+        })
+        errors = [error.message for error in validator.iter_errors(fixture)]
+        assert not errors, errors[:3]
+        for field in ("publish", "transitions"):
+            assert fixture[field]
+            for index in range(len(fixture[field])):
+                unknown_field = copy.deepcopy(fixture)
+                unknown_field[field][index]["unknown"] = 1
+                assert not validator.is_valid(unknown_field), (field, index)
+                unknown_kind = copy.deepcopy(fixture)
+                unknown_kind[field][index]["kind"] = "Retired"
+                assert not validator.is_valid(unknown_kind), (field, index)
+                missing_content = copy.deepcopy(fixture)
+                del missing_content[field][index]["content"]
+                assert not validator.is_valid(missing_content), (field, index)
 
 
 def test_current_proposal_schemas_are_closed_and_retired_kagemusha_kinds_are_absent() -> None:
@@ -479,6 +579,13 @@ def test_explorer_openapi_matches_dataspace_auth_and_history_cursor_contract() -
             "IrohaCanonicalTimestampMs": [],
         },
         {"IrohaCanonicalWitness": []},
+        {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": [],
+        },
     ]
     dataspace_paths = (
         "/v1/explorer/accounts",
@@ -519,8 +626,12 @@ def test_explorer_openapi_matches_dataspace_auth_and_history_cursor_contract() -
         parameters = {parameter["name"]: parameter for parameter in operation["parameters"]}
         assert set(parameters) == {"filter", "select", "limit", "cursor"}
         assert parameters["cursor"]["schema"]["maxLength"] == 4096
+        # Block summaries are fixed-size rows; only the block feed pages 1,000 of them.
+        maximum, query_schema = (
+            (1000, "ExplorerBlockListQuery") if feed == "blocks" else (100, "ExplorerListQuery")
+        )
         assert parameters["limit"]["schema"]["default"] == 25
-        assert parameters["limit"]["schema"]["maximum"] == 100
+        assert parameters["limit"]["schema"]["maximum"] == maximum
         assert parameters["limit"]["schema"]["minimum"] == 1
         assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
             "$ref": f"#/components/schemas/Explorer{row}Page"
@@ -533,8 +644,10 @@ def test_explorer_openapi_matches_dataspace_auth_and_history_cursor_contract() -
         assert post["security"] == optional_canonical_security
         assert post["x-iroha-tool-effect"] == "read"
         assert post["requestBody"]["content"]["application/json"]["schema"] == {
-            "$ref": "#/components/schemas/ExplorerListQuery"
+            "$ref": f"#/components/schemas/{query_schema}"
         }
+        assert schemas[query_schema]["properties"]["limit"]["maximum"] == maximum
+        assert page["properties"]["items"]["maxItems"] == maximum
     assert "ExplorerCursorMeta" not in schemas
     assert "ExplorerHistoryCursorMeta" not in schemas
     lifecycle = schemas["GovernedContractLifecycleV1"]

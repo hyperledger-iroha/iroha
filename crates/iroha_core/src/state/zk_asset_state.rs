@@ -2,7 +2,14 @@
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::state::FrontierCheckpoint")]
 #[derive(
-    Copy, Clone, Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize,
+    Copy,
+    Clone,
+    Debug,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    iroha_schema::IntoSchema,
 )]
 pub struct FrontierCheckpoint {
     /// Block height when the checkpoint was recorded.
@@ -39,7 +46,9 @@ mod zk_asset_tree_frontier_json {
 /// Canonical shielded asset ledger snapshot persisted within the world state.
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::state::ZkAssetState")]
-#[derive(Clone, Debug, JsonSerialize, NoritoSerialize, NoritoDeserialize)]
+#[derive(
+    Clone, Debug, JsonSerialize, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema,
+)]
 pub struct ZkAssetState {
     /// Authenticated commitment-tree construction for this asset.
     pub tree_profile: ConfidentialTreeProfile,
@@ -190,11 +199,20 @@ impl ZkAssetState {
                     .to_owned(),
             );
         }
-        let prefix_roots = self.tree_profile.compute_prefix_roots(&self.commitments)?;
+        // Only the retained history and the checkpoint roots are compared, so only
+        // the roots of those prefixes are computed, in one linear pass.
+        let prefix_lengths = self.compared_prefix_lengths();
+        let prefix_roots = crate::zk::confidential_v2::compute_confidential_prefix_roots_at_v2(
+            &self.commitments,
+            &prefix_lengths,
+        )?;
         if !self.commitments.is_empty() {
-            let retained_start = self.commitments.len() - self.root_history.len();
+            // The history holds the roots of the last `root_history.len()` prefixes,
+            // which are the largest compared lengths.
             let expected_history = prefix_roots
-                .get(retained_start..)
+                .len()
+                .checked_sub(self.root_history.len())
+                .and_then(|retained_start| prefix_roots.get(retained_start..))
                 .ok_or_else(|| "confidential prefix-root computation truncated state".to_owned())?;
             if self.root_history.as_slice() != expected_history {
                 return Err(
@@ -225,9 +243,14 @@ impl ZkAssetState {
             let expected = if commitment_count == 0 {
                 self.tree_profile.empty_root()
             } else {
-                *prefix_roots.get(commitment_count - 1).ok_or_else(|| {
-                    "confidential prefix-root computation truncated checkpoint state".to_owned()
-                })?
+                prefix_lengths
+                    .binary_search(&commitment_count)
+                    .ok()
+                    .and_then(|index| prefix_roots.get(index))
+                    .copied()
+                    .ok_or_else(|| {
+                        "confidential prefix-root computation truncated checkpoint state".to_owned()
+                    })?
             };
             if checkpoint.root != expected {
                 return Err(
@@ -236,6 +259,25 @@ impl ZkAssetState {
             }
         }
         Ok(())
+    }
+    /// Ascending, distinct prefix lengths whose roots [`Self::validate_tree_integrity`]
+    /// compares: the retained history (the last `root_history.len()` prefixes) and every
+    /// positive checkpoint count within the commitment count. A checkpoint whose count is
+    /// zero uses the profile's empty root, and one whose count exceeds the commitment
+    /// count is rejected before its root is compared.
+    fn compared_prefix_lengths(&self) -> Vec<usize> {
+        let commitment_count = self.commitments.len();
+        let retained_start = commitment_count.saturating_sub(self.root_history.len());
+        let mut lengths = (retained_start + 1..=commitment_count).collect::<Vec<_>>();
+        lengths.extend(
+            self.frontier_checkpoints
+                .iter()
+                .filter_map(|checkpoint| usize::try_from(checkpoint.commitment_count).ok())
+                .filter(|&count| count != 0 && count <= commitment_count),
+        );
+        lengths.sort_unstable();
+        lengths.dedup();
+        lengths
     }
     /// Append a 32-byte note commitment to the shielded ledger and update the root.
     /// Enforces a cap on the number of recent roots kept (`cap`, minimum 1).

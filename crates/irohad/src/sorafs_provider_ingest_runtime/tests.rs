@@ -18,6 +18,7 @@ use sorafs_node::provider_ingest_runtime::{
     ProviderIngestSourceQualificationV1,
 };
 mod quarantine_restart;
+mod staged_publisher_authority;
 #[test]
 fn completed_musubi_capture_composer_has_one_concrete_inert_shape() {
     let composer: fn(

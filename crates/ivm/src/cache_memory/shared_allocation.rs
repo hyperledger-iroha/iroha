@@ -2,7 +2,8 @@
 
 #[cfg(test)]
 use super::REFUSE_NEXT_SHARED_ALLOCATION;
-use super::{MemoryBudget, MemoryReservation, global_budget, strong_owner::StrongOwner};
+use super::{MemoryBudget, MemoryReservation, current_budget, strong_owner::StrongOwner};
+use crate::error::{VmDeferral, VmTrap};
 use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedShared};
 use std::ops::Deref;
 
@@ -91,7 +92,7 @@ impl<T: Copy> SharedAllocation<T> {
         values: &[T],
         budget: &AllocationBudget,
     ) -> Result<Self, crate::VMError> {
-        Self::try_copy_with_budgets(values, budget, global_budget())
+        Self::try_copy_with_budgets(values, budget, &current_budget())
     }
 
     fn try_copy_with_budgets(
@@ -115,7 +116,7 @@ impl<T: Copy> SharedAllocation<T> {
         values: impl ExactSizeIterator<Item = Result<T, E>>,
         budget: &AllocationBudget,
     ) -> Result<Self, E> {
-        Self::try_from_iter_with_budgets(values, budget, global_budget())
+        Self::try_from_iter_with_budgets(values, budget, &current_budget())
     }
 
     fn try_from_iter_with_budgets<E: From<crate::VMError>>(
@@ -127,20 +128,26 @@ impl<T: Copy> SharedAllocation<T> {
         use iroha_allocation::AllocationRefusal;
 
         let len = values.len();
-        let backing = std::alloc::Layout::array::<T>(len)
-            .map_err(|_| VMError::AllocationDeferred(AllocationRefusal::DemandOverflow))?;
+        let backing = std::alloc::Layout::array::<T>(len).map_err(|_| {
+            VMError::Deferred(VmDeferral::AllocationDeferred(
+                AllocationRefusal::DemandOverflow,
+            ))
+        })?;
         let bytes = backing
             .size()
             .checked_add(ChargedShared::<Allocation<T>>::allocation_layout().size())
-            .ok_or(VMError::AllocationDeferred(
+            .ok_or(VMError::Deferred(VmDeferral::AllocationDeferred(
                 AllocationRefusal::DemandOverflow,
-            ))?;
+            )))?;
         let mut admission = budget
             .try_reserve_bytes(bytes)
-            .map_err(VMError::AllocationDeferred)?;
+            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
         let reservation = retention.reserve(bytes);
-        let allocation_failure =
-            || VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable);
+        let allocation_failure = || {
+            VMError::Deferred(VmDeferral::ExecutionDeferred(
+                ExecutionDeferral::AllocationUnavailable,
+            ))
+        };
         #[cfg(test)]
         if REFUSE_NEXT_SHARED_ALLOCATION.replace(false) {
             return Err(allocation_failure().into());
@@ -155,12 +162,12 @@ impl<T: Copy> SharedAllocation<T> {
             .map_err(|_| allocation_failure())?;
         for value in values {
             if storage.as_slice().len() == len {
-                return Err(VMError::DecodeError.into());
+                return Err(VMError::Trap(VmTrap::DecodeError).into());
             }
             storage.push_reserved(value?);
         }
         if storage.as_slice().len() != len {
-            return Err(VMError::DecodeError.into());
+            return Err(VMError::Trap(VmTrap::DecodeError).into());
         }
         debug_assert_eq!(admission.remaining_bytes(), 0);
         let owner = Self(
@@ -177,7 +184,7 @@ impl<T: Copy> SharedAllocation<T> {
     pub(crate) fn try_from_iter<E: From<crate::error::VMError>>(
         values: impl ExactSizeIterator<Item = Result<T, E>>,
     ) -> Result<Self, E> {
-        Self::try_from_iter_with_budget(values, global_budget())
+        Self::try_from_iter_with_budget(values, &current_budget())
     }
 
     pub(super) fn try_from_iter_with_budget<E: From<crate::error::VMError>>(
@@ -186,8 +193,11 @@ impl<T: Copy> SharedAllocation<T> {
     ) -> Result<Self, E> {
         use crate::error::{ExecutionDeferral, VMError};
 
-        let allocation_refusal =
-            || VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable);
+        let allocation_refusal = || {
+            VMError::Deferred(VmDeferral::ExecutionDeferred(
+                ExecutionDeferral::AllocationUnavailable,
+            ))
+        };
         #[cfg(test)]
         if REFUSE_NEXT_SHARED_ALLOCATION.replace(false) {
             return Err(allocation_refusal().into());
@@ -217,12 +227,12 @@ impl<T: Copy> SharedAllocation<T> {
         reservation.set_known_bytes(conversion_peak_bytes);
         for value in values {
             if output.len() == len {
-                return Err(VMError::DecodeError.into());
+                return Err(VMError::Trap(VmTrap::DecodeError).into());
             }
             output.push(value?);
         }
         if output.len() != len {
-            return Err(VMError::DecodeError.into());
+            return Err(VMError::Trap(VmTrap::DecodeError).into());
         }
         let values = output.into_boxed_slice();
         reservation.set_known_bytes(Self::bytes_for_len(values.len()));
@@ -239,7 +249,7 @@ impl<T: Copy> SharedAllocation<T> {
 
     /// Take exclusive ownership of a slice and begin tracking its allocation.
     pub fn from_boxed(values: Box<[T]>) -> Self {
-        Self::with_budget(values, global_budget())
+        Self::with_budget(values, &current_budget())
     }
 
     pub(super) fn with_budget(values: Box<[T]>, budget: &MemoryBudget) -> Self {

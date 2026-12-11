@@ -201,13 +201,13 @@ fn validate_validator_account_peer_id(
     peer_id: &str,
 ) -> Result<(), SoracloudManifestError> {
     validate_peer_id_field(manifest, peer_id)?;
-    validator_account_id.try_signatory().ok_or_else(|| {
-        invalid_field(
+    if validator_account_id.class() != crate::account::AccountClass::SingleKey {
+        return Err(invalid_field(
             manifest,
             "validator_account_id",
             "validator identity requires a single-signatory account",
-        )
-    })?;
+        ));
+    }
     Ok(())
 }
 fn invalid_field(
@@ -3491,5 +3491,42 @@ mod checked_container_cleanup_tests {
         };
         value.validate().expect("original canonical Inrou image profile");
         audit(&value);
+    }
+}
+
+#[cfg(test)]
+mod validator_identity_tests {
+    //! The validator of a placement target is a single-key account.
+    use super::*;
+    use crate::account::{MultisigMember, MultisigPolicy};
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    #[test]
+    fn placement_target_requires_a_single_key_validator_account() {
+        let key = KeyPair::try_from_seed(vec![0x41; 32], Algorithm::Ed25519).expect("key pair");
+        let peer_id = iroha_model_base::peer::PeerId::from(key.public_key().clone()).to_string();
+        let single = SoraInrouPlacementTargetV1 {
+            validator_account_id: AccountId::new(key.public_key().clone()),
+            peer_id: peer_id.clone(),
+        };
+        single.validate().expect("a single-key validator");
+        let multisig = SoraInrouPlacementTargetV1 {
+            validator_account_id: AccountId::new_multisig(
+                MultisigPolicy::new(
+                    1,
+                    vec![MultisigMember::new(key.public_key().clone(), 1).expect("member")],
+                )
+                .expect("policy"),
+            ),
+            peer_id,
+        };
+        assert_eq!(
+            multisig.validate(),
+            Err(invalid_field(
+                "sora inrou placement target",
+                "validator_account_id",
+                "validator identity requires a single-signatory account",
+            ))
+        );
     }
 }

@@ -455,6 +455,8 @@ fn generated_roles_and_original_genesis_are_required_before_coordinator_use() {
     policy.binding.purpose = SignerPurposeBindingV1::StreamToken {
         provider_id: *coordinator.authority.provider_id().unwrap().as_bytes(),
     };
+    // TODO(account-id cutover): the role accounts no longer carry keys; take the
+    // token-signer and attester keys from their credential files.
     policy.binding.public_key = coordinator
         .authority
         .provider_role(StreamTokenAuthorityRole::TokenSigner)

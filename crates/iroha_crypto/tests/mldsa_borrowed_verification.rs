@@ -1,8 +1,8 @@
 //! Existing ML-DSA relation and actual Rust allocator controls for borrowed verification.
 
 use iroha_crypto::{
-    Algorithm, Error, KeyPair, PublicKey, Signature, pqc_verify_batch_deterministic,
-    verify_signature_for_admission,
+    Algorithm, Error, KeyPair, MlDsaSuite, PublicKey, Signature, pqc_verify_aggregate,
+    pqc_verify_batch_deterministic, verify_signature_for_admission,
 };
 #[cfg(feature = "pqc")]
 use iroha_crypto::{Hash, HashOf, SignatureOf};
@@ -70,19 +70,27 @@ fn without_allocations<T>(operation: impl FnOnce() -> T) -> T {
 
 #[cfg(feature = "pqc")]
 fn verify_facades(key: &PublicKey, signature: &Signature, message: &[u8], valid: bool) {
-    let (_, bytes) = key.to_bytes();
-    for outcome in [
-        without_allocations(|| signature.verify(key, message)),
-        without_allocations(|| verify_signature_for_admission(signature, key, message)),
-        without_allocations(|| {
-            pqc_verify_batch_deterministic(&[message], &[signature.payload()], &[bytes], [0; 32])
-        }),
-    ] {
+    let (algorithm, bytes) = key.to_bytes();
+    let check = |outcome| {
         if valid {
-            assert!(outcome.is_ok());
+            assert!(matches!(outcome, Ok(())));
         } else {
             assert!(matches!(outcome, Err(Error::BadSignature)));
         }
+    };
+    check(without_allocations(|| signature.verify(key, message)));
+    check(without_allocations(|| {
+        verify_signature_for_admission(signature, key, message)
+    }));
+    let suite = match algorithm {
+        Algorithm::MlDsa => MlDsaSuite::MlDsa65,
+        Algorithm::MlDsa87 => MlDsaSuite::MlDsa87,
+        _ => panic!("expected an ML-DSA fixture"),
+    };
+    for verify in [pqc_verify_batch_deterministic, pqc_verify_aggregate] {
+        check(without_allocations(|| {
+            verify(suite, &[message], &[signature.payload()], &[bytes])
+        }));
     }
 }
 
@@ -109,13 +117,15 @@ fn native_known_answer_verifies_cold_and_repeated_without_rust_allocation() {
     ))
     .unwrap();
     let rows = vectors.get("mldsa").unwrap().as_array().unwrap();
-    let mut count = 0;
+    let mut seen = std::collections::BTreeSet::new();
     for row in rows {
-        if row.get("suite").unwrap().as_str() != Some("mldsa65") {
-            continue;
-        }
+        let algorithm = match row.get("suite").unwrap().as_str() {
+            Some("mldsa65") => Algorithm::MlDsa,
+            Some("mldsa87") => Algorithm::MlDsa87,
+            _ => continue,
+        };
         let bytes = |field| hex::decode(row.get(field).unwrap().as_str().unwrap()).unwrap();
-        let key = PublicKey::from_bytes(Algorithm::MlDsa, &bytes("public_key")).unwrap();
+        let key = PublicKey::from_bytes(algorithm, &bytes("public_key")).unwrap();
         let signature = Signature::from_bytes(&bytes("signature"));
         let message = bytes("message");
         for _ in 0..3 {
@@ -124,9 +134,12 @@ fn native_known_answer_verifies_cold_and_repeated_without_rust_allocation() {
         let mut changed_message = message.clone();
         changed_message.push(0x51);
         verify_facades(&key, &signature, &changed_message, false);
-        count += 1;
+        seen.insert(algorithm);
     }
-    assert!(count > 0, "the existing native KAT must contain ML-DSA-65");
+    assert_eq!(
+        seen,
+        std::collections::BTreeSet::from([Algorithm::MlDsa, Algorithm::MlDsa87])
+    );
 }
 
 #[cfg(feature = "pqc")]
@@ -221,25 +234,48 @@ fn constructor_and_norito_codec_preserve_canonical_mldsa_envelope() {
 #[cfg(not(feature = "pqc"))]
 #[test]
 fn absent_native_feature_rejects_verification_without_allocating() {
-    let bytes = [0x51; 1952];
-    let key = PublicKey::from_bytes(Algorithm::MlDsa, &bytes).unwrap();
-    let signature = Signature::from_bytes(&[0x61; 3309]);
+    use iroha_crypto::{CryptoOperation, UnsupportedImplementation};
+
     let message = b"feature-independent envelope verification";
-    assert!(matches!(
-        without_allocations(|| signature.verify(&key, message)),
-        Err(Error::BadSignature)
-    ));
-    assert!(matches!(
-        without_allocations(|| verify_signature_for_admission(&signature, &key, message)),
-        Err(Error::BadSignature)
-    ));
-    assert!(matches!(
-        without_allocations(|| pqc_verify_batch_deterministic(
-            &[message],
-            &[signature.payload()],
-            &[&bytes],
-            [0; 32]
-        )),
-        Err(Error::BadSignature)
-    ));
+    for (suite, algorithm, key_len) in [
+        (
+            MlDsaSuite::MlDsa65,
+            Algorithm::MlDsa,
+            iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES,
+        ),
+        (
+            MlDsaSuite::MlDsa87,
+            Algorithm::MlDsa87,
+            iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES,
+        ),
+    ] {
+        let bytes = vec![0x51; key_len];
+        let key = PublicKey::from_bytes(algorithm, &bytes).unwrap();
+        let signature = Signature::from_bytes(&vec![0x61; algorithm.signature_payload_len()]);
+        let expected = Err(Error::UnsupportedImplementation(
+            UnsupportedImplementation {
+                algorithm,
+                operation: CryptoOperation::VerifySignature,
+            },
+        ));
+        assert_eq!(
+            without_allocations(|| signature.verify(&key, message)),
+            expected
+        );
+        assert_eq!(
+            without_allocations(|| verify_signature_for_admission(&signature, &key, message)),
+            expected
+        );
+        for verify in [pqc_verify_batch_deterministic, pqc_verify_aggregate] {
+            assert_eq!(
+                without_allocations(|| verify(
+                    suite,
+                    &[message],
+                    &[signature.payload()],
+                    &[&bytes]
+                )),
+                expected
+            );
+        }
+    }
 }

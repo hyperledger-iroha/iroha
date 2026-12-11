@@ -40,7 +40,8 @@ fn call_authorization_resolves_only_the_authenticated_permission_declaration() -
         let artifact = kotodama_lang::compiler::Compiler::new()
             .compile_source(source)
             .map_err(|error| eyre!(error))?;
-        let verified = ivm_artifact_admission::verify_contract_artifact(&artifact)?;
+        let verified =
+            ivm_artifact_admission::verify_contract_artifact_with_declared_profile(&artifact)?;
         let (intent, _) = trusted_contract_intent(
             &artifact,
             address.clone(),
@@ -206,6 +207,20 @@ fn call_resume_never_resubmits_after_ambiguous_dispatch() -> Result<()> {
     assert_eq!(transport.submits.get(), 1);
     assert_eq!(execute_step(&journal, &step, 1, &transport)?, applied);
     assert_eq!(transport.submits.get(), 1);
+    Ok(())
+}
+#[test]
+fn call_plan_requires_the_single_key_of_its_authority() -> Result<()> {
+    let (config, prepared, _) = fixture()?;
+    validate_plan(&prepared, &config)?;
+    let mut other_key = config.clone();
+    other_key.key_pair = KeyPair::from_seed(vec![0x79; 32], iroha_crypto::Algorithm::Ed25519);
+    assert_eq!(
+        validate_plan(&prepared, &other_key)
+            .unwrap_err()
+            .to_string(),
+        "call journal belongs to a different network, authority, or address profile"
+    );
     Ok(())
 }
 #[test]
@@ -480,7 +495,8 @@ fn call_rejects_retired_payload_and_conflicting_retained_evidence() -> Result<()
 fn call_both_signed_stages_are_retained_before_dispatch_and_grant_applies_first() -> Result<()> {
     let (config, mut prepared, _) = fixture()?;
     let artifact = hex::decode(&prepared.plan.artifact_hex)?;
-    let verified = ivm_artifact_admission::verify_contract_artifact(&artifact)?;
+    let verified =
+        ivm_artifact_admission::verify_contract_artifact_with_declared_profile(&artifact)?;
     let permission =
         required_permission(&verified, &prepared.plan.intent)?.expect("guarded entrypoint");
     let grant = fixture_builder(&config, &prepared)?
@@ -886,6 +902,18 @@ fn applied_charge_projects_the_committed_fee_receipt() -> Result<()> {
         },
     }));
     let charge = AppliedCharge::from_result(&result).expect("committed charge");
+    let c10 = iroha::data_model::ivm_c10::TransactionResultC10V1(
+        Ok(Vec::new()),
+        Vec::new(),
+        result.nexus_fee_receipt().cloned(),
+        Default::default(),
+    );
+    assert_eq!(
+        AppliedCharge::from_profiled_result(
+            iroha::data_model::block::execution_output::TransactionResultRef::C10(&c10),
+        ),
+        Some(charge.clone())
+    );
     assert_eq!(charge.gas_used, 4_321);
     assert_eq!(charge.fee_asset, asset);
     assert_eq!(charge.fee_amount, Quantity::from(3_u32));

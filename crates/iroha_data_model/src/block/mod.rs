@@ -15,19 +15,19 @@ use iroha_schema::IntoSchema;
 use norito::{
     codec::{Decode, Encode},
     core::{
-        Compression, Error as NoritoFrameError, MAGIC, VERSION_MAJOR, VERSION_MINOR,
-        default_encode_flags, hardware_crc64 as norito_crc64,
+        Compression, Error as NoritoFrameError, VERSION_MAJOR, VERSION_MINOR, default_encode_flags,
+        hardware_crc64 as norito_crc64,
     },
 };
 #[cfg(any(test, feature = "transparent_api"))]
 use std::collections::{BTreeMap, BTreeSet};
-use std::{convert::TryInto, fmt, format, string::String, time::Duration, vec::Vec};
+use std::{convert::TryInto, fmt, string::String, time::Duration, vec::Vec};
 pub mod proofs;
 /// Finality-verified historical retail activation; not a current-state proof.
 pub mod retail_activation_proof;
 /// Root-relative retail state inclusion; supplied root still needs current finality.
 pub mod retail_state_map_inclusion;
-fn enforce_payload_len_limit(len: usize) -> Result<(), NoritoFrameError> {
+pub(crate) fn enforce_payload_len_limit(len: usize) -> Result<(), NoritoFrameError> {
     let limit = norito::core::max_archive_len();
     if limit == u64::MAX {
         return Ok(());
@@ -56,7 +56,9 @@ pub mod execution_output;
 pub mod header;
 /// Canonical routing and QueuePlan admission input values.
 pub mod lane_admission;
+mod lifecycle_custody;
 mod native_results;
+pub use lifecycle_custody::LifecycleOutputCustody;
 /// Explicit applying output policy and bounded reservation arithmetic.
 pub mod output_budget;
 #[cfg(test)]
@@ -64,7 +66,9 @@ pub(crate) mod output_test_support;
 #[doc = "Payload container types shared between block variants."]
 pub mod payload;
 mod prepared_signatures;
+pub(crate) mod prepared_source;
 mod proposal;
+mod proposal_prefix;
 mod shared;
 /// Canonical ordered block signatures and original-pool preparation.
 pub mod signatures;
@@ -81,6 +85,7 @@ pub use execution_context::{
 pub use header::{BlockHeader as Header, BlockHeader, BlockSignature};
 pub use payload::{BlockPayload as Payload, BlockPayload, BlockResult};
 pub use prepared_signatures::{PreparedSignatureBlockError, PreparedSignedBlockSignaturesDecode};
+pub use proposal_prefix::{MAX_PROPOSAL_PREFIX_BYTES, ParsedProposalPrefix, parse_proposal_prefix};
 pub use shared::{ReservedSharedSignedBlock, SharedBlockAdmissionError, SharedSignedBlock};
 pub use signatures::{BlockSignatureCustodyError, BlockSignatures, PreparedBlockSignatures};
 #[model]
@@ -189,6 +194,29 @@ impl norito::NoritoSchema for SignedBlockOutputCandidate<'_> {
         <SignedBlock as norito::NoritoSchema>::frame_name()
     }
 }
+/// Immutable projection with the canonical signed block frame identity and bounded field scratch.
+struct ImmutableBlockPayload<'a>(&'a dyn norito::core::SerializePayload);
+impl norito::NoritoSchema for ImmutableBlockPayload<'_> {
+    fn nominal_name() -> String {
+        SignedBlock::nominal_name()
+    }
+    fn frame_name() -> String {
+        SignedBlock::frame_name()
+    }
+    fn static_frame_name() -> Option<&'static str> {
+        // The projection writes the SignedBlock frame, including on a cold thread.
+        SignedBlock::static_frame_name()
+    }
+}
+impl norito::core::SerializePayload for ImmutableBlockPayload<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoFrameError> {
+        writer.write_immutable_payload(self.0)
+    }
+}
+const _: () = assert!(
+    norito::core::Header::SIZE.is_multiple_of(align_of::<ImmutableBlockPayload<'static>>())
+);
+
 /// Original proposal and merge inputs retained unchanged after a rejected lane merge.
 pub type MergeEntrypointsRejection = (
     SignedBlock,
@@ -318,6 +346,42 @@ impl SignedBlock {
         axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
         limits: &output_budget::ExecutionOutputLimits,
     ) -> Result<(), SetExecutionOutputsError> {
+        self.set_execution_outputs_measured(
+            outputs,
+            committed_fragment_count,
+            fastpq_transcripts,
+            axt_envelopes,
+            axt_policy_snapshot,
+            axt_transitioned_dataspaces,
+            limits,
+        )
+        .map(drop)
+    }
+    /// [`Self::set_execution_outputs`], also returning the installed block's
+    /// [`Self::executed_block_wire_identity`] when the complete-wire check measured it.
+    ///
+    /// Unmetered callers size the certificate-free candidate with the immutable stream that
+    /// hashes it: its length is the counted frame plus the version byte, so every limit check
+    /// sees the same values in the same order, and its hash is the identity of the installed
+    /// block (the result moves in unchanged and its custody is not encoded). The stream holds
+    /// no complete payload or frame buffer. A refused traversal, a decode-limit scope or
+    /// bounded encode work keeps the original counting pass and returns `None`; the caller
+    /// then measures the identity itself.
+    ///
+    /// # Errors
+    /// Exactly those of [`Self::set_execution_outputs`], in the same order.
+    #[cfg(any(test, feature = "transparent_api"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_execution_outputs_measured(
+        &mut self,
+        outputs: Vec<ExecutionOutputV1>,
+        committed_fragment_count: u64,
+        fastpq_transcripts: BTreeMap<Hash, Vec<TransferTranscript>>,
+        axt_envelopes: Vec<crate::nexus::AxtEnvelopeRecord>,
+        axt_policy_snapshot: crate::nexus::AxtPolicySnapshot,
+        axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
+        limits: &output_budget::ExecutionOutputLimits,
+    ) -> Result<Option<(u64, Hash)>, SetExecutionOutputsError> {
         self.validate_proposal_commitments()
             .map_err(SetExecutionOutputsError::InvalidProposal)?;
         self.validate_output_rows(&outputs, &fastpq_transcripts)
@@ -328,7 +392,7 @@ impl SignedBlock {
         limits
             .validate_outputs(&outputs)
             .map_err(SetExecutionOutputsError::InvalidLimits)?;
-        let output_merkle = outputs.iter().map(HashOf::new).collect();
+        let output_merkle = outputs.iter().map(payload::output_leaf_hash).collect();
         let result = BlockResult {
             outputs,
             output_merkle,
@@ -337,6 +401,7 @@ impl SignedBlock {
             axt_envelopes,
             axt_policy_snapshot,
             axt_transitioned_dataspaces,
+            lifecycle_custody: LifecycleOutputCustody::default(),
         };
         let candidate = SignedBlockOutputCandidate {
             signatures: OutputFieldRef(&self.signatures),
@@ -344,8 +409,18 @@ impl SignedBlock {
             result: Some(OutputFieldRef(&result)),
             commit_certificate: None,
         };
-        let frame_len = norito::canonical_frame_len(&candidate)
-            .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?;
+        let measured = (!norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active())
+        .then(|| Self::hash_immutable_block(&candidate, u64::MAX).ok())
+        .flatten();
+        let frame_len = match measured {
+            // The measured wire carries the version byte the counted frame omits.
+            Some((wire_len, _)) => usize::try_from(wire_len - 1).map_err(|_| {
+                SetExecutionOutputsError::Encoding("executed wire length overflows usize".into())
+            })?,
+            None => norito::canonical_frame_len(&candidate)
+                .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?,
+        };
         let actual = u64::try_from(frame_len)
             .ok()
             .and_then(|len| len.checked_add(1))
@@ -361,7 +436,7 @@ impl SignedBlock {
         enforce_payload_len_limit(frame_len.saturating_sub(norito::core::Header::SIZE))
             .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?;
         self.result = Some(result);
-        Ok(())
+        Ok(measured)
     }
     /// Revalidate exact complete executed wire at the publication/proof boundary.
     ///
@@ -436,7 +511,7 @@ impl SignedBlock {
                 .position(|hash| hash == *input_hash)?,
         )
         .ok()?;
-        let (output_index, _) = self.network_output_at(input_index)?;
+        let (output_index, _) = self.network_execution_output_at(input_index)?;
         let output = self
             .execution_outputs()
             .get(usize::try_from(output_index).ok()?)?
@@ -652,6 +727,31 @@ impl SignedBlock {
         writer: &mut W,
     ) -> Result<(), NoritoFrameError> {
         let proposal = proposal::Proposal::new(self)?;
+        if !norito::core::decode_limits_active() && !norito::core::encode_work_accounting_active() {
+            // The checksum pass already measures the complete immutable frame. Emit the
+            // version only after its payload fits, then stream into the caller's own backing.
+            let mut started = false;
+            let result = {
+                let _flags = norito::core::DecodeFlagsGuard::enter(default_encode_flags());
+                let mut destination = &mut *writer;
+                let mut encoder = norito::core::Encoder::new(&mut destination);
+                norito::core::write_frame_with_prefix(
+                    &ImmutableBlockPayload(&proposal),
+                    &mut encoder,
+                    |out, frame_len| {
+                        enforce_payload_len_limit(frame_len - norito::core::Header::SIZE)?;
+                        started = true;
+                        out.write_all(&[Self::WIRE_VERSION])?;
+                        Ok(())
+                    },
+                )
+            };
+            // A failed measurement has written nothing. Preserve the original preflight
+            // and serializer error order. A destination refusal can never replay a prefix.
+            if started || result.is_ok() {
+                return result;
+            }
+        }
         proposal.checked_payload_len()?;
         writer.write_all(&[Self::WIRE_VERSION])?;
         norito::core::write_canonical_to_writer(&proposal, writer)
@@ -665,6 +765,36 @@ impl SignedBlock {
     /// # Errors
     /// Returns canonical encoding or archive-limit errors. A differing frame returns false.
     pub fn matches_resultless_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
+        if !self.is_resultless_proposal() || wire.first() != Some(&Self::WIRE_VERSION) {
+            return Ok(false);
+        }
+        let proposal = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&self.signatures),
+            payload: OutputFieldRef(&self.payload),
+            result: None,
+            commit_certificate: None,
+        };
+        Self::matches_proposal_wire(&proposal, wire, || {
+            self.checked_raw_resultless_payload_len()
+        })
+    }
+
+    /// Compare an execution block with its original signed proposal, projecting any lane
+    /// suffix and removing execution results and the commit certificate.
+    ///
+    /// # Errors
+    /// Returns the original projection, archive-limit or serialization error, including
+    /// when the offered bytes differ before the end of the proposal.
+    pub fn matches_original_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
+        let proposal = proposal::Proposal::new(self)?;
+        Self::matches_proposal_wire(&proposal, wire, || proposal.checked_payload_len())
+    }
+
+    fn matches_proposal_wire(
+        proposal: &impl norito::NoritoSerialize,
+        wire: &[u8],
+        preflight: impl FnOnce() -> Result<usize, NoritoFrameError>,
+    ) -> Result<bool, NoritoFrameError> {
         struct Compare<'a> {
             expected: &'a [u8],
             position: usize,
@@ -684,22 +814,35 @@ impl SignedBlock {
                 Ok(())
             }
         }
-        if !self.is_resultless_proposal() || wire.first() != Some(&Self::WIRE_VERSION) {
-            return Ok(false);
+        let version_matches = wire.first() == Some(&Self::WIRE_VERSION);
+        let expected = wire.get(1..).unwrap_or_default();
+        let compare_exact = version_matches
+            && !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active();
+        let exact = compare_exact.then(|| norito::verify_exact_canonical_frame(proposal, expected));
+        if let Some(Ok(())) = exact {
+            // Every field, the header, padding, checksum and end of frame matched. The
+            // verified header therefore gives the actual payload size, even for a padded type.
+            let len = norito::core::Header::read(expected)?.length;
+            enforce_payload_len_limit(
+                usize::try_from(len).map_err(|_| NoritoFrameError::LengthMismatch)?,
+            )?;
+            return Ok(true);
         }
-        self.checked_raw_resultless_payload_len()?;
-        let proposal = SignedBlockOutputCandidate {
-            signatures: OutputFieldRef(&self.signatures),
-            payload: OutputFieldRef(&self.payload),
-            result: None,
-            commit_certificate: None,
-        };
+        // An early mismatch cannot vouch for later fields or the size. Preserve the
+        // original counting error and its priority; metered callers perform every pass.
+        preflight()?;
+        if let Some(Err(error)) = exact
+            && !matches!(error, NoritoFrameError::NonCanonicalEncoding)
+        {
+            return Err(error);
+        }
         let mut compare = Compare {
-            expected: &wire[1..],
+            expected,
             position: 0,
-            equal: true,
+            equal: version_matches,
         };
-        norito::core::write_canonical_to_writer(&proposal, &mut compare)?;
+        norito::core::write_canonical_to_writer(proposal, &mut compare)?;
         Ok(compare.equal && compare.position == compare.expected.len())
     }
     /// Consume the original block and discard its execution result and finality certificate.
@@ -803,24 +946,46 @@ impl SignedBlock {
             result: self.result.as_ref().map(OutputFieldRef),
             commit_certificate: None,
         };
-        let _flags = norito::core::DecodeFlagsGuard::enter(default_encode_flags());
-        let payload_len = norito::core::encoded_payload_len(&candidate)?;
-        enforce_payload_len_limit(payload_len)?;
-        let len = payload_len
-            .checked_add(1 + norito::core::Header::SIZE)
-            .and_then(|len| u64::try_from(len).ok())
-            .ok_or(NoritoFrameError::LengthMismatch)?;
-        let mut codec_error = None;
-        let hash = Hash::new_from_writer(|writer| {
-            writer.write_all(&[Self::WIRE_VERSION])?;
-            norito::core::write_canonical_to_writer(&candidate, writer).map_err(|error| {
-                codec_error = Some(error);
-                std::io::Error::other("canonical executed block encoding failed")
-            })
-        });
-        if let Some(error) = codec_error {
-            return Err(error);
+        // Retain the ordinary source and all original passes under a caller's codec limits.
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return Self::hash_executed_projection(&candidate);
         }
+        match Self::hash_immutable_block(&candidate, norito::core::max_archive_len()) {
+            // A different traversal during measurement cannot supply lengths. Discard the
+            // partial digest and let the ordinary stream determine the exact outcome.
+            Err(NoritoFrameError::LengthMismatch) => Self::hash_executed_projection(&candidate),
+            result => result,
+        }
+    }
+    fn hash_immutable_block(
+        block: &dyn norito::core::SerializePayload,
+        max_payload_len: u64,
+    ) -> Result<(u64, Hash), NoritoFrameError> {
+        Self::hash_block_projection(&ImmutableBlockPayload(block), max_payload_len)
+    }
+    pub(crate) fn hash_executed_projection(
+        candidate: &impl norito::NoritoSerialize,
+    ) -> Result<(u64, Hash), NoritoFrameError> {
+        Self::hash_block_projection(candidate, norito::core::max_archive_len())
+    }
+    fn hash_block_projection(
+        candidate: &impl norito::NoritoSerialize,
+        max_payload_len: u64,
+    ) -> Result<(u64, Hash), NoritoFrameError> {
+        let mut wire_len = Ok(0);
+        let hash = Hash::new_from_writer(|writer| {
+            wire_len = norito::core::write_canonical_with_checked_prefix(
+                candidate,
+                writer,
+                &[Self::WIRE_VERSION],
+                max_payload_len,
+            );
+            if wire_len.is_err() {
+                return Err(std::io::Error::other("canonical block encoding failed"));
+            }
+            Ok(())
+        });
+        let len = u64::try_from(wire_len?).map_err(|_| NoritoFrameError::LengthMismatch)?;
         Ok((len, hash.map_err(NoritoFrameError::from)?))
     }
     #[inline]
@@ -1032,7 +1197,7 @@ impl SignedBlock {
         da_commitments: Option<DaCommitmentBundle>,
         da_proof_policies: Option<DaProofPolicyBundle>,
     ) -> Result<SignedBlock, iroha_crypto::Error> {
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
         let da_commitments = da_commitments.filter(|bundle| !bundle.is_empty());
         let mut entry_merkle = MerkleTree::default();
         for tx in &transactions {
@@ -1050,7 +1215,7 @@ impl SignedBlock {
                 lane_id: iroha_model_base::topology::LaneId::SINGLE,
                 dataspace_id: iroha_model_base::topology::DataSpaceId::UNIVERSAL,
                 alias: "default".to_string(),
-                proof_scheme: DaProofScheme::MerkleSha256,
+                proof_scheme: DaProofScheme::SorafsPorBlake3,
             }])
         });
         let proof_policy_hash = HashOf::new(&proof_policies);
@@ -1109,6 +1274,15 @@ impl SignedBlock {
     /// # Errors
     /// Canonical encoding failure or an encoded length that does not fit in `u64`.
     pub fn canonical_wire_identity(&self) -> Result<(u64, Hash), NoritoFrameError> {
+        // The checksum pass already measures the complete frame, including any
+        // certificate. Stored identity has no additional executed-payload size cap.
+        // On an error retain the original preflight and its refusal order.
+        if !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active()
+            && let Ok(identity) = Self::hash_immutable_block(self, u64::MAX)
+        {
+            return Ok(identity);
+        }
         let length = norito::canonical_frame_len(self)?
             .checked_add(1)
             .and_then(|length| u64::try_from(length).ok())
@@ -1133,12 +1307,8 @@ impl SignedBlock {
     /// Returns [`NoritoFrameError`] if the Norito header cannot be emitted with the V1 layout
     /// flags.
     pub fn canonical_wire(&self) -> Result<SignedBlockWire, NoritoFrameError> {
-        let payload = encode_signed_block_payload(self);
-        let version = Self::WIRE_VERSION;
-        let mut frame = Vec::with_capacity(1 + norito::core::Header::SIZE + payload.len());
-        frame.push(version);
-        write_signed_block_header(&payload, &mut frame)?;
-        frame.extend_from_slice(&payload);
+        let frame = norito::encode_canonical_with_prefix(self, &[Self::WIRE_VERSION])?;
+        enforce_payload_len_limit(frame.len() - (1 + norito::core::Header::SIZE))?;
         Ok(SignedBlockWire { frame })
     }
     fn get_genesis_block_creation_time(transactions: &[SignedTransaction]) -> u64 {
@@ -1471,6 +1641,10 @@ impl fmt::Display for error::BlockRejectionReason {
         }
     }
 }
+// SignedBlockWire places its payload immediately after the version and header.
+// Its typed Norito frame must have zero alignment padding on every target.
+const _: () = assert!(norito::core::Header::SIZE.is_multiple_of(align_of::<SignedBlock>()));
+
 /// Canonical wire representation of a [`SignedBlock`], owning only its framed bytes.
 #[derive(Clone)]
 pub struct SignedBlockWire {
@@ -1501,31 +1675,6 @@ impl SignedBlockWire {
         let header_size = norito::core::Header::SIZE;
         &self.frame[1 + header_size..]
     }
-}
-fn write_signed_block_header(payload: &[u8], out: &mut Vec<u8>) -> Result<(), NoritoFrameError> {
-    enforce_payload_len_limit(payload.len())?;
-    out.extend_from_slice(MAGIC.as_slice());
-    out.push(VERSION_MAJOR);
-    out.push(VERSION_MINOR);
-    out.extend_from_slice(&norito::schema::identity::frame_hash::<SignedBlock>());
-    out.push(Compression::None as u8);
-    let len = u64::try_from(payload.len()).map_err(|_| NoritoFrameError::LengthMismatch)?;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&norito_crc64(payload).to_le_bytes());
-    #[cfg(debug_assertions)]
-    if norito::debug_trace_enabled() {
-        eprintln!(
-            "write_signed_block_header default_flags=0x{:02x}",
-            default_encode_flags()
-        );
-    }
-    let encode_flags = default_encode_flags();
-    #[cfg(debug_assertions)]
-    if norito::debug_trace_enabled() {
-        eprintln!("write_signed_block_header flags=0x{encode_flags:02x}");
-    }
-    out.push(encode_flags);
-    Ok(())
 }
 fn validate_signed_block_header(payload: &[u8]) -> Result<(), NoritoFrameError> {
     let header_size = norito::core::Header::SIZE;
@@ -1636,32 +1785,11 @@ fn borrow_framed_signed_block_payload(bytes: &[u8]) -> Result<(u8, &[u8]), Norit
     validate_signed_block_header(framed_payload)?;
     Ok((version, framed_payload))
 }
-fn encode_signed_block_payload<T: norito::core::SerializePayload>(block: &T) -> Vec<u8> {
-    norito::core::reset_decode_state();
-    norito::codec::encode_adaptive(block)
-}
 fn decode_framed_versioned_signed_block_inner(
     version: u8,
     framed_payload: &[u8],
     source: &[u8],
 ) -> Result<SignedBlock, NoritoFrameError> {
-    struct CanonicalSource<'a> {
-        remaining: &'a [u8],
-        mismatch: bool,
-    }
-    impl std::io::Write for CanonicalSource<'_> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.remaining.get(..bytes.len()) != Some(bytes) {
-                self.mismatch = true;
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-            self.remaining = &self.remaining[bytes.len()..];
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     if version != SignedBlock::WIRE_VERSION {
         return Err(NoritoFrameError::UnsupportedVersion {
             found: version,
@@ -1681,22 +1809,10 @@ fn decode_framed_versioned_signed_block_inner(
     if canonical_len != source.len() {
         return Err(NoritoFrameError::NonCanonicalEncoding);
     }
-    let mut canonical = CanonicalSource {
-        remaining: source,
-        mismatch: false,
-    };
-    if std::io::Write::write_all(&mut canonical, &[version]).is_err() {
-        return Err(NoritoFrameError::NonCanonicalEncoding);
-    }
-    let encoded = norito::core::write_canonical_to_writer(&block, &mut canonical);
-    if canonical.mismatch {
-        return Err(NoritoFrameError::NonCanonicalEncoding);
-    }
-    // A serializer resource error without a byte mismatch is still the original error.
-    encoded?;
-    if !canonical.remaining.is_empty() {
-        return Err(NoritoFrameError::NonCanonicalEncoding);
-    }
+    let framed_source = source
+        .strip_prefix(&[version])
+        .ok_or(NoritoFrameError::NonCanonicalEncoding)?;
+    norito::verify_exact_canonical_frame(&block, framed_source)?;
     Ok(block)
 }
 pub mod prelude {

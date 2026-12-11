@@ -33,7 +33,7 @@ def artifact(mode: int = 0, suffix: bytes = b"", abi_hash: bytes = ABI_HASH) -> 
     return (
         b"IVM\0"
         + bytes([1, 1, mode, 0])
-        + struct.pack("<Q", goldens.MAX_CYCLES)
+        + struct.pack("<Q", goldens.BASELINE_MAX_CYCLES)
         + b"\x01"
         + abi_hash
         + b"CNTR"
@@ -70,6 +70,15 @@ def test_read_map_accepts_aliases_but_rejects_conflicts(tmp_path: Path) -> None:
     )
     with pytest.raises(goldens.GoldenError, match="duplicate logical"):
         goldens.read_map(mapping)
+
+
+def test_golden_build_uses_the_baseline_cycle_ceiling(tmp_path: Path) -> None:
+    source = Path("sample.ko")
+    for mode, flags in (("standard", []), ("zk", ["--zk"])):
+        assert goldens.build_command(Path("koto"), tmp_path, mode, [source]) == [
+            "koto", "build", "--profile", "release", "--target-dir", str(tmp_path),
+            *flags, "sample.ko",
+        ]
 
 
 def test_unique_builds_rejects_stem_collisions() -> None:
@@ -146,17 +155,28 @@ def test_artifact_validation_binds_v1_budget_mode_and_debug_policy(
     with pytest.raises(goldens.GoldenError, match="forbidden debug metadata"):
         goldens.validate_artifact(path, "standard", ABI_HASH)
 
-    mutated = bytearray(artifact())
-    mutated[6] = 0x80
-    path.write_bytes(mutated)
-    with pytest.raises(goldens.GoldenError, match="unknown execution-mode bits"):
-        goldens.validate_artifact(path, "standard", ABI_HASH)
+    for retired_or_unknown in (0x04, 0x80):
+        mutated = bytearray(artifact())
+        mutated[6] = retired_or_unknown
+        path.write_bytes(mutated)
+        with pytest.raises(goldens.GoldenError, match="unknown execution-mode bits"):
+            goldens.validate_artifact(path, "standard", ABI_HASH)
+
+    for mode, max_cycles in ((0, 0), (0, 8), (goldens.ZK_MODE_BIT, 0)):
+        mutated = bytearray(artifact(mode))
+        struct.pack_into("<Q", mutated, goldens.HEADER_BUDGET_OFFSET, max_cycles)
+        path.write_bytes(mutated)
+        with pytest.raises(goldens.GoldenError, match="cycle limit"):
+            goldens.validate_artifact(path, "zk" if mode else "standard", ABI_HASH)
 
     mutated = bytearray(artifact())
-    mutated[7] = 8
+    mutated[goldens.HEADER_VECTOR_LENGTH_OFFSET] = 4
     path.write_bytes(mutated)
-    with pytest.raises(goldens.GoldenError, match="vector-length override"):
+    with pytest.raises(goldens.GoldenError, match="logical vector length"):
         goldens.validate_artifact(path, "standard", ABI_HASH)
+    # The baseline VECTOR mode bit is a known execution mode.
+    path.write_bytes(artifact(goldens.VECTOR_MODE_BIT))
+    goldens.validate_artifact(path, "standard", ABI_HASH)
 
     with pytest.raises(goldens.GoldenError, match="compiler ABI hash"):
         goldens.validate_artifact(path, "standard", b"\xff" * 32)

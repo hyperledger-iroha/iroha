@@ -61,9 +61,11 @@ const _: () = assert!(
 );
 
 // Independent current-profile payload pin: masks, cuts, maximum registration,
-// replay batch, CA coefficients/metadata, and two complete cache batches.
+// replay batch, CA coefficients/metadata, and two complete cache batches. The
+// signature-scalar family selector added one log19 public fixed column:
+// 4 MiB of payload and one vector header.
 #[cfg(test)]
-pub(super) const CURRENT_FULL_PROFILE_PEAK_V1: usize = 3_872_458_392
+pub(super) const CURRENT_FULL_PROFILE_PEAK_V1: usize = 3_876_652_720
     + MAIN_FIXED_OWNER_METADATA_BYTES_V1
     + core::mem::size_of::<super::super::super::accumulator_stark::stages::CaAwaitingMainAuxiliaryV1>(
     );
@@ -241,10 +243,12 @@ type MainFixedReplayScratchV1 = (
 fn fixed_replay_scratch_charges_both_rows_of_the_widest_matrix_producer() {
     assert_eq!(ZK_X509_SHA_BATCH_FIXED_WIDTH_V1, 137);
     assert_eq!(P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1, 134);
-    assert!(P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1 <= MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
-    assert!(P256_BINDING_SINK_FIXED_WIDTH_V1 <= MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
-    assert!(P256_VALUE_EXECUTION_AGGREGATE_FIXED_WIDTH_V1 <= MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
-    assert!(P256_VALUE_BUS_STARK_FIXED_WIDTH_V1 <= MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
+    const {
+        assert!(P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1 <= MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
+        assert!(P256_BINDING_SINK_FIXED_WIDTH_V1 <= MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
+        assert!(P256_VALUE_EXECUTION_AGGREGATE_FIXED_WIDTH_V1 <= MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
+        assert!(P256_VALUE_BUS_STARK_FIXED_WIDTH_V1 <= MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
+    }
     assert_eq!(
         MAIN_FIXED_REPLAY_ROW_WIDTH_V1,
         ZK_X509_SHA_BATCH_FIXED_WIDTH_V1.max(P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1)

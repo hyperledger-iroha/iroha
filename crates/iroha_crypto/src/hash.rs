@@ -3,7 +3,6 @@ use blake2::{
     Blake2b,
     digest::{Digest, consts::U32},
 };
-use derive_more::{Debug, Deref, DerefMut, Display};
 use iroha_schema::{IntoSchema, TypeId};
 #[cfg(feature = "json")]
 use norito::json::JsonKeyCodec;
@@ -21,13 +20,21 @@ use zeroize::Zeroize;
 /// The marker is a logical invariant rather than a Rust validity invariant: the byte-array storage
 /// deliberately has no niche or invalid bit pattern. This lets untrusted archived bytes be
 /// inspected and rejected safely before an owned `Hash` is constructed.
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, TypeId)]
-#[display("{}", hex::encode(self.as_ref()))]
-#[debug("{}", hex::encode(self.as_ref()))]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, TypeId)]
 #[repr(transparent)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::hash::Hash")]
 pub struct Hash([u8; Self::LENGTH]);
+impl core::fmt::Display for Hash {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.fmt_hex(f)
+    }
+}
+impl core::fmt::Debug for Hash {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(self, f)
+    }
+}
 impl Zeroize for Hash {
     fn zeroize(&mut self) {
         self.0.zeroize();
@@ -36,6 +43,15 @@ impl Zeroize for Hash {
 impl Hash {
     /// Length of hash
     pub const LENGTH: usize = 32;
+
+    fn fmt_hex(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut encoded = [0; Self::LENGTH * 2];
+        hex::encode_to_slice(self.as_ref(), &mut encoded)
+            .expect("hash hex buffer has exactly twice the input length");
+        let text = core::str::from_utf8(&encoded).expect("hex encoding contains only ASCII");
+        f.pad(text)
+    }
+
     /// Wrap the given bytes; they must be prehashed with Blake2b-32.
     pub fn prehashed(mut hash: [u8; Self::LENGTH]) -> Self {
         hash[Self::LENGTH - 1] |= 1;
@@ -56,10 +72,10 @@ impl Hash {
     fn decode_archived(
         archived: &norito::core::Archived<Self>,
     ) -> Result<Self, norito::core::Error> {
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
         let mut offset = 0;
-        let bytes = norito::core::decode_context_byte_array::<{ Self::LENGTH }>(ptr, &mut offset)?;
-        norito::core::finish_context_fields(ptr, offset)?;
+        let bytes =
+            norito::core::decode_context_byte_array::<{ Self::LENGTH }>(archived, &mut offset)?;
+        norito::core::finish_context_fields(archived, offset)?;
         Self::from_marked_bytes(bytes).ok_or_else(|| norito::core::Error::InvalidValue {
             context: "hash lsb",
         })
@@ -443,16 +459,33 @@ impl<T> From<HashOf<T>> for Hash {
     }
 }
 /// Represents hash of Iroha entities like `Block` or `Transaction`. Currently supports only blake2b-32.
-#[derive(Debug, Display, Deref, DerefMut, TypeId)]
-#[debug("{{ {} {_0} }}", core::any::type_name::<Self>())]
-#[display("{_0}")]
+#[derive(TypeId)]
 #[repr(transparent)]
-pub struct HashOf<T>(
-    #[deref]
-    #[deref_mut]
-    Hash,
-    PhantomData<T>,
-);
+pub struct HashOf<T>(Hash, PhantomData<T>);
+impl<T> core::fmt::Display for HashOf<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl<T> core::fmt::Debug for HashOf<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{{ {} {} }}", core::any::type_name::<Self>(), self.0)
+    }
+}
+impl<T> core::ops::Deref for HashOf<T> {
+    type Target = Hash;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<T> core::ops::DerefMut for HashOf<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 impl<T> Clone for HashOf<T> {
     fn clone(&self) -> Self {
         *self
@@ -552,6 +585,26 @@ impl<T: norito::codec::Encode> HashOf<T> {
         norito::codec::encode_adaptive_into(value, &mut writer)?;
         Ok(Self(writer.finalize(), PhantomData))
     }
+    /// Construct the typed hash of `value`'s bare payload in an explicit layout.
+    ///
+    /// A payload's layout is part of its identity: the same value hashes differently in the
+    /// current compact layout and in the dense layout. [`norito::core::WireLayout::Compact`]
+    /// gives exactly [`Self::try_new`]. The owner of the hashed bytes names the layout, for
+    /// example from the transaction wire version or the block's selected kernel.
+    ///
+    /// # Errors
+    /// Returns the serializer's codec or local resource refusal without a partial hash.
+    pub fn try_new_with_layout(
+        value: &T,
+        layout: norito::core::WireLayout,
+    ) -> Result<Self, norito::Error> {
+        let mut writer = HashWriter::new();
+        {
+            let _layout = norito::core::WireLayoutGuard::enter(layout);
+            norito::core::serialize_to_writer(value, &mut writer)?;
+        }
+        Ok(Self(writer.finalize(), PhantomData))
+    }
 }
 impl<T> FromStr for HashOf<T> {
     type Err = ParseError;
@@ -633,6 +686,24 @@ impl<'a, T> norito::core::DecodeFromSlice<'a> for HashOf<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_hashes_cover_the_named_layout() {
+        let value = (vec![[7_u8; 4]; 3], "label".to_owned());
+        let compact = HashOf::try_new(&value).unwrap();
+        assert_eq!(
+            HashOf::try_new_with_layout(&value, norito::core::WireLayout::Compact).unwrap(),
+            compact
+        );
+        let dense_bytes =
+            norito::codec::encode_bare_with_layout(&value, norito::core::WireLayout::Dense)
+                .unwrap();
+        let dense = HashOf::try_new_with_layout(&value, norito::core::WireLayout::Dense).unwrap();
+        assert_eq!(
+            dense,
+            HashOf::from_untyped_unchecked(Hash::new(&dense_bytes))
+        );
+        assert_ne!(dense, compact);
+    }
     #[test]
     fn blake2_32b() {
         let mut hasher = Blake2b256::new();
@@ -972,8 +1043,7 @@ mod tests {
             let framed =
                 norito::core::frame_bare_with_header_flags::<Hash>(&bytes, 0).expect("frame");
             let archived = norito::from_bytes::<Hash>(&framed).expect("archive");
-            let err = <Hash as norito::core::DeserializePayload>::try_deserialize(archived)
-                .expect_err("invalid lsb");
+            let err = archived.try_deserialize().expect_err("invalid lsb");
             assert!(matches!(
                 err,
                 norito::core::Error::InvalidValue {
@@ -992,7 +1062,7 @@ mod tests {
             let (slice, archived) = crate::test_allocations::without_allocations(|| {
                 (
                     <Hash as norito::core::DecodeFromSlice>::decode_from_slice(&bytes),
-                    <Hash as norito::core::DeserializePayload>::try_deserialize(archived),
+                    archived.try_deserialize(),
                 )
             });
             if final_byte & 1 == 1 {
@@ -1037,7 +1107,7 @@ mod tests {
             let (slice, archived) = crate::test_allocations::without_allocations(|| {
                 (
                     <HashOf<()> as norito::core::DecodeFromSlice>::decode_from_slice(&bytes),
-                    <HashOf<()> as norito::core::DeserializePayload>::try_deserialize(archived),
+                    archived.try_deserialize(),
                 )
             });
             if final_byte & 1 == 1 {
@@ -1070,7 +1140,7 @@ mod tests {
             let framed =
                 norito::core::frame_bare_with_header_flags::<Hash>(&bytes, 0).expect("frame");
             let archived = norito::from_bytes::<Hash>(&framed).expect("archive");
-            let result = <Hash as norito::core::DeserializePayload>::try_deserialize(archived);
+            let result = archived.try_deserialize();
             if final_byte & 1 == 1 {
                 assert_eq!(
                     <[u8; Hash::LENGTH]>::from(result.expect("marked hash")),
@@ -1110,8 +1180,7 @@ mod tests {
             let framed =
                 norito::core::frame_bare_with_header_flags::<HashOf<()>>(&bytes, 0).expect("frame");
             let archived = norito::from_bytes::<HashOf<()>>(&framed).expect("archive");
-            let err = <HashOf<()> as norito::core::DeserializePayload>::try_deserialize(archived)
-                .expect_err("invalid lsb");
+            let err = archived.try_deserialize().expect_err("invalid lsb");
             assert!(matches!(
                 err,
                 norito::core::Error::InvalidValue {
@@ -1419,13 +1488,14 @@ mod hash_raw_wire_tests {
             let bytes = &aligned.0[..encoded.len()];
             let zero = norito::DecodeLimits::new(0, usize::MAX, 0, 0, 8);
             let (decoded, usage) = norito::core::with_decode_limits_measured(zero, || {
-                let _context = norito::core::PayloadCtxGuard::enter(bytes);
-                let decoded = norito::core::decode_field_canonical::<Hash>(bytes)?;
-                assert_eq!(
-                    norito::core::payload_ctx(),
-                    Some((bytes.as_ptr() as usize, bytes.len()))
-                );
-                Ok::<_, norito::Error>(decoded)
+                norito::core::with_payload_ctx(bytes, || {
+                    let decoded = norito::core::decode_field_canonical::<Hash>(bytes)?;
+                    assert_eq!(
+                        norito::core::payload_ctx(),
+                        Some((bytes.as_ptr() as usize, bytes.len()))
+                    );
+                    Ok::<_, norito::Error>(decoded)
+                })
             });
             assert_eq!(decoded.unwrap(), (value, bytes.len()));
             assert_eq!(usage.total_allocated_bytes(), 0);

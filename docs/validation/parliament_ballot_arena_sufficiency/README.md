@@ -35,15 +35,28 @@ unrelated `iroha` dependency in `Cargo.lock`. `post-build-lock.json`, its diff
 and both exact lock templates preserve that distinction; the oracle is still
 bound to the original lock and has not been repinned to the later checkout.
 
-`run_validation.py` retains exact final commands, per-command outputs, exits,
-source checks and hashes in `validation-receipt.json`. Run it from this checkout
-with the documented local paths available. `--require-qualified` returns 2
-after successful source-model replay because full qualification is unavailable.
-All 99 focused Python tests, six Rust oracle tests, strict release Clippy,
-scoped formatting and the retired-codec guard pass.
-The separate current Core source-contract result is reported without changing
-or waiving the integration guard: it still fails on the existing SCCP
-block-start ordering mismatch. No full workspace suite was run.
+`run_validation.py` uses the Rust toolchain selected at the repository root.
+It locates the `rust-docs` allocation sources with `rustc --print sysroot`.
+To replay with a freshly built oracle, run these commands from the repository
+root with Python 3.11+ and pytest installed.
+
+```sh
+cargo build --release --locked -p iroha_parliament_ballot_proof --example arena_trace_replay
+python3 docs/validation/parliament_ballot_arena_sufficiency/run_validation.py \
+    --oracle target/release/examples/arena_trace_replay
+```
+
+If Cargo uses a custom target directory, pass its executable path to
+`--oracle`. The runner resolves relative oracle paths from the caller's
+working directory. A rerun replaces the reports and logs in this directory and
+records its commands, exit codes and hashes in `validation-receipt.json`.
+`--require-qualified` returns 2 after successful source-model replay because
+full qualification is unavailable.
+
+In the retained run, all 99 focused Python tests, six Rust oracle tests, strict
+release Clippy, scoped formatting and the retired-codec guard passed. The Core
+source-contract check reported an SCCP block-start ordering mismatch. That run
+did not include the full workspace suite.
 
 Earlier successful development replays are kept as `source-model.initial.json`,
 `source-model.source-guard.json` and `native-oracle.initial.json`, with their

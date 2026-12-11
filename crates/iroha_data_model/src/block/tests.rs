@@ -5,6 +5,7 @@ use crate::consensus::NposConsensusEffects;
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, Signature};
 use iroha_version::codec::EncodeVersioned;
 use norito::codec::{DecodeAll as _, Encode};
+use norito::core::MAGIC;
 use std::num::NonZeroU64;
 // Bring commonly used types referenced in transparent API tests.
 #[cfg(feature = "transparent_api")]
@@ -54,7 +55,13 @@ fn test_network_id() -> crate::NetworkId {
 fn frame_block_payload(version: u8, payload: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(1 + norito::core::Header::SIZE + payload.len());
     framed.push(version);
-    write_signed_block_header(payload, &mut framed).expect("canonical V1 block header");
+    framed.extend_from_slice(&MAGIC);
+    framed.extend_from_slice(&[VERSION_MAJOR, VERSION_MINOR]);
+    framed.extend_from_slice(&norito::schema::identity::frame_hash::<SignedBlock>());
+    framed.push(Compression::None as u8);
+    framed.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    framed.extend_from_slice(&norito_crc64(payload).to_le_bytes());
+    framed.push(default_encode_flags());
     framed.extend_from_slice(payload);
     framed
 }
@@ -94,9 +101,15 @@ fn encode_default_norito_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     }
     encoded
 }
+/// The signed transaction V1 wire `canonical` with its one `Log` instruction's wire ID
+/// replaced by the Rust type name.
+///
+/// A signed transaction has four fields: signature, payload, multisig bundle and the
+/// authority witness (`specs/account_id_commitment.md` section 5.2). Only the payload is
+/// rewritten; the other three are carried through byte for byte.
 fn signed_transaction_with_log_type_name_alias(canonical: &[u8]) -> Vec<u8> {
     assert_eq!(canonical.first(), Some(&1), "signed transaction V1 prefix");
-    let mut signed = split_default_norito_fields(&canonical[1..], 3);
+    let mut signed = split_default_norito_fields(&canonical[1..], 4);
     let mut payload = split_default_norito_fields(&signed[1], 9);
 
     assert_eq!(&payload[3][..4], &0_u32.to_le_bytes());
@@ -220,8 +233,9 @@ pub(super) fn test_pin_intent(
         .expect("valid deterministic block pin-intent key");
     let authorization = test_pin_authorization(lane, epoch, sequence);
     let scope = DaPinScopeV1::new(&authorization, storage_ticket, manifest_hash, None);
-    let scope_authorization = DaPinScopeAuthorizationV1::try_sign(scope, &key_pair)
-        .expect("sign deterministic block pin scope");
+    let scope_authorization =
+        DaPinScopeAuthorizationV1::try_sign(scope, &BlobDigest::default(), &key_pair)
+            .expect("sign deterministic block pin scope");
     DaPinIntent::new(authorization, scope_authorization)
 }
 pub(super) fn sample_da_bundle() -> DaCommitmentBundle {
@@ -231,8 +245,8 @@ pub(super) fn sample_da_bundle() -> DaCommitmentBundle {
         1,
         BlobDigest::new([0x11; 32]),
         ManifestDigest::new([0x22; 32]),
-        DaProofScheme::MerkleSha256,
-        Hash::prehashed([0x33; 32]),
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([0x33; 32]),
         Some(Hash::prehashed([0x55; 32])),
         RetentionPolicy::default(),
         StorageTicketId::new([0x66; 32]),
@@ -916,7 +930,7 @@ fn genesis_defaults_confidential_digest() {
 }
 #[test]
 fn canonical_wire_prefixes_the_declared_version_and_header() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let block = SignedBlock {
         signatures: crate::block::BlockSignatures::default(),
@@ -1002,7 +1016,7 @@ fn versioned_block_roundtrip_preserves_instruction_order() {
 }
 #[test]
 fn deframe_rejects_payload_exceeding_max_len() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     const LENGTH_OFFSET: usize = 1 + 4 + 1 + 1 + 16 + 1;
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let block = SignedBlock {
@@ -1046,7 +1060,7 @@ fn deframe_rejects_payload_exceeding_max_len() {
 }
 #[test]
 fn framed_signed_block_decode_rejects_trailing_bytes() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let block = SignedBlock {
         signatures: crate::block::BlockSignatures::default(),
@@ -1077,7 +1091,7 @@ fn framed_signed_block_decode_rejects_trailing_bytes() {
 }
 #[test]
 fn canonical_wire_deframe_roundtrip() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let block = SignedBlock {
         signatures: crate::block::BlockSignatures::default(),
@@ -1108,8 +1122,7 @@ fn canonical_wire_deframe_roundtrip() {
 #[test]
 fn framed_decode_borrows_payload_from_original_wire() {
     let wire_version = SignedBlock::WIRE_VERSION;
-    let mut framed = vec![wire_version];
-    write_signed_block_header(&[], &mut framed).expect("write empty canonical frame header");
+    let framed = frame_block_payload(SignedBlock::WIRE_VERSION, &[]);
     let (version, payload) = borrow_framed_signed_block_payload(&framed)
         .expect("canonical frame header must be borrowable");
     assert_eq!(version, wire_version);
@@ -1118,7 +1131,7 @@ fn framed_decode_borrows_payload_from_original_wire() {
 }
 #[test]
 fn canonical_wire_matches_framed_payload() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let block = SignedBlock {
         signatures: crate::block::BlockSignatures::default(),
@@ -1136,7 +1149,13 @@ fn canonical_wire_matches_framed_payload() {
         commit_certificate: None,
     };
     let versioned = headerless_block_fixture(&block);
-    let canonical = block.canonical_wire().expect("canonical wire");
+    let canonical = {
+        let _ambient =
+            norito::core::DecodeFlagsGuard::enter(norito::core::WireLayout::Dense.code());
+        let wire = block.canonical_wire().expect("canonical wire");
+        assert!(norito::core::dense_layout_active());
+        wire
+    };
     let framed = frame_block_payload(versioned[0], &versioned[1..]);
     assert_eq!(canonical.version(), SignedBlock::WIRE_VERSION);
     assert_eq!(canonical.version(), versioned[0]);
@@ -1165,6 +1184,7 @@ fn signed_block_decoders_keep_a_nested_instruction_type_name_opaque() {
     )])
     .sign(key_pair.private_key());
     let canonical_transaction = transaction.encode_versioned();
+    let witness = transaction.carried_authority_witness().encode();
     let alternate_transaction = signed_transaction_with_log_type_name_alias(&canonical_transaction);
     let canonical_entrypoint = TransactionEntrypoint::from(transaction.clone()).encode_versioned();
     let alternate_entrypoint = external_entrypoint_wire(&alternate_transaction);
@@ -1215,6 +1235,11 @@ fn signed_block_decoders_keep_a_nested_instruction_type_name_opaque() {
     else {
         panic!("one external entrypoint");
     };
+    assert_eq!(
+        transaction.carried_authority_witness().encode(),
+        witness,
+        "the rewrite carries the witness field through"
+    );
     let crate::transaction::Executable::Instructions(instructions) = transaction.instructions()
     else {
         panic!("an instruction executable");
@@ -1429,10 +1454,21 @@ fn framed_decode_counts_canonical_size_before_materialization() {
         decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &wrong_identity,).is_err(),
         "equal byte count never substitutes for exact canonical equality"
     );
+    // The other source has the same extent, version and a valid checksum of its
+    // own. Its payload still has to match the particular block just decoded.
+    let mut different = wire.clone();
+    let payload_start = 1 + norito::core::Header::SIZE;
+    different[payload_start] ^= 1;
+    let checksum = norito_crc64(&different[payload_start..]);
+    different[32..40].copy_from_slice(&checksum.to_le_bytes());
+    assert!(matches!(
+        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &different),
+        Err(NoritoFrameError::NonCanonicalEncoding)
+    ));
 }
 #[test]
 fn set_da_commitments_updates_header_hash() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = SignedBlock {
         signatures: crate::block::BlockSignatures::default(),
@@ -1459,8 +1495,8 @@ fn set_da_commitments_updates_header_hash() {
         3,
         BlobDigest::new([0xAA; 32]),
         ManifestDigest::new([0xBB; 32]),
-        DaProofScheme::MerkleSha256,
-        Hash::prehashed([0xCC; 32]),
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([0xCC; 32]),
         Some(Hash::prehashed([0xEE; 32])),
         RetentionPolicy::default(),
         StorageTicketId::new([0xFF; 32]),
@@ -1512,7 +1548,7 @@ fn decode_versioned_signed_block_handles_genesis_like_payload() {
 }
 #[test]
 fn decode_versioned_signed_block_accepts_framed_payload() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let block = SignedBlock {
         signatures: crate::block::BlockSignatures::default(),
@@ -1587,6 +1623,36 @@ fn borrowed_proposal_wire_comparison_binds_every_original_byte() {
     );
     let certified = block.with_commit_certificate(Some(sample_commit_certificate()));
     assert!(!certified.matches_resultless_proposal_wire(&bytes).unwrap());
+}
+
+#[cfg(feature = "transparent_api")]
+#[test]
+fn native_proposal_comparison_preserves_nested_mismatches_and_work_refusal() {
+    let block = super::output_test_support::proposal(3);
+    let wire = block.encode_wire().unwrap();
+    assert!(block.matches_resultless_proposal_wire(&wire).unwrap());
+    let payload = 1 + norito::core::Header::SIZE;
+    for index in [payload, payload + 1, wire.len() / 2, wire.len() - 2] {
+        let mut changed = wire.clone();
+        changed[index] ^= 0x80;
+        assert!(!block.matches_resultless_proposal_wire(&changed).unwrap());
+    }
+    let refused = norito::core::with_bounded_encode_work(
+        norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: 0,
+            max_operations: usize::MAX,
+            max_depth: usize::MAX,
+        },
+        || block.matches_resultless_proposal_wire(&wire),
+    );
+    assert!(matches!(
+        refused,
+        Err(norito::core::BoundedEncodeWorkError::Refused(
+            norito::core::EncodeWorkRefusal::ByteVisits
+        ))
+    ));
+    assert!(block.matches_resultless_proposal_wire(&wire).unwrap());
 }
 
 fn sample_commit_certificate() -> CommitCertificate {
@@ -1722,8 +1788,36 @@ fn commit_certificate_bytes_are_carried_by_the_stored_frame() {
     );
 }
 #[test]
+fn stored_wire_measurement_matches_full_stream_across_certificate_lengths() {
+    let plain = plain_block_at(4);
+    for len in [0, 1, 127, 128, 16_383, 16_384] {
+        let block =
+            plain
+                .clone()
+                .with_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+                    vec![7; len],
+                    vec![8],
+                    vec![9],
+                    vec![10],
+                )));
+        let bytes = block.encode_wire().unwrap();
+        let expected = (bytes.len() as u64, Hash::new(&bytes));
+        assert_eq!(
+            SignedBlock::hash_immutable_block(&block, u64::MAX).unwrap(),
+            expected
+        );
+        assert_eq!(block.canonical_wire_identity().unwrap(), expected);
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 128);
+        assert_eq!(
+            norito::with_decode_limits_scope(limits, || block.canonical_wire_identity()).unwrap(),
+            expected
+        );
+        assert_ne!(block.executed_block_wire_identity().unwrap(), expected);
+    }
+}
+#[test]
 fn framed_signed_block_uses_v1_layout_flags() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let block = SignedBlock {
         signatures: crate::block::BlockSignatures::default(),
@@ -1748,7 +1842,7 @@ fn framed_signed_block_uses_v1_layout_flags() {
 }
 #[test]
 fn signed_block_da_commitments_roundtrip() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let header = BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
     let mut block = SignedBlock {
         signatures: crate::block::BlockSignatures::default(),
@@ -1779,7 +1873,7 @@ fn signed_block_da_commitments_roundtrip() {
 }
 #[test]
 fn set_da_pin_intents_updates_header_hash() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = SignedBlock {
         signatures: crate::block::BlockSignatures::default(),
@@ -1872,7 +1966,7 @@ fn genesis_can_override_da_proof_policies() {
         lane_id: LaneId::SINGLE,
         dataspace_id: DataSpaceId::UNIVERSAL,
         alias: "custom".to_string(),
-        proof_scheme: DaProofScheme::MerkleSha256,
+        proof_scheme: DaProofScheme::SorafsPorBlake3,
     }]);
     let expected_hash = HashOf::new(&bundle);
     let block = SignedBlock::try_genesis_with_da_proof_policies(
@@ -1908,7 +2002,7 @@ fn try_genesis_with_da_proof_policies_signs_and_rejects_empty() {
         lane_id: LaneId::SINGLE,
         dataspace_id: DataSpaceId::UNIVERSAL,
         alias: "checked".to_string(),
-        proof_scheme: DaProofScheme::MerkleSha256,
+        proof_scheme: DaProofScheme::SorafsPorBlake3,
     }]);
     let block = SignedBlock::try_genesis_with_da_proof_policies(
         vec![tx],
@@ -2294,6 +2388,34 @@ fn network_inputs_are_distinct_from_internal_outputs() {
     assert_eq!(block.execution_outputs().get(1), Some(&time));
     assert_eq!(block.network_output_at(0).unwrap().1.input_index, 0);
     assert!(block.network_output_at(1).is_none());
+}
+
+#[cfg(feature = "transparent_api")]
+#[test]
+fn lifecycle_network_projection_keeps_the_complete_output_as_commitment_owner() {
+    use super::execution_output::{NetworkExecutionOutputV2, TriggerLifecycleEffectsV1};
+    let mut block = fixture::proposal(1);
+    let original = network(0, Ok(Vec::new()));
+    let ExecutionOutputV1::Network(execution) = original.clone() else {
+        unreachable!()
+    };
+    let row = ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 {
+        execution,
+        trigger_lifecycle: TriggerLifecycleEffectsV1::Complete {
+            effects: Vec::new(),
+        },
+    });
+    assert_eq!(row.network(), original.network());
+    assert_ne!(HashOf::new(&row), HashOf::new(&original));
+    assert!(simple_time(&block, 0).network().is_none());
+    fixture::install(&mut block, vec![row.clone()], 1).unwrap();
+    assert_eq!(
+        block.network_output_at(0).unwrap().1,
+        row.network().unwrap()
+    );
+    assert!(block.network_output_at(1).is_none());
+    assert_eq!(block.execution_outputs(), &[row]);
+    block.validate_output_merkle_cache().unwrap();
 }
 #[cfg(feature = "transparent_api")]
 #[test]

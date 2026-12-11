@@ -527,7 +527,9 @@ async fn prepare_contract_execution(
         "signature_b64".to_owned(),
         json::Value::String(base64::engine::general_purpose::STANDARD.encode(signature.payload())),
     );
-    let transaction = builder.build_with_signature(signature);
+    let transaction = builder
+        .try_build_with_signature(signature, app.key_pair.public_key())
+        .expect("the app key controls the contract-call authority");
     transaction
         .verify_signature()
         .expect("retained signature verifies");

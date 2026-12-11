@@ -2,7 +2,7 @@
 
 use crate::{
     compiler::{CompilerOptions, state_operands::with_publication},
-    encoding, instruction,
+    encoding,
     ir::{DataRefKind, Instr, Temp},
     metadata::ProgramMetadata,
     session::{CompileOutput, CompileRequest, CompilerSession},
@@ -32,7 +32,7 @@ fn compile(source: &str, retain_publication: bool) -> CompileOutput {
         // optimization; both sides keep their original exact frame geometry.
         let build = || {
             crate::regalloc::with_conservative_host_operands(|| {
-                CompilerSession::new(CompilerOptions::default())
+                CompilerSession::new(CompilerOptions::c10())
                     .build(CompileRequest {
                         source,
                         source_name: Some("state_operands.ko"),
@@ -53,10 +53,7 @@ fn publication_words(output: &CompileOutput) -> usize {
     let offset = ProgramMetadata::parse(&output.artifact)
         .unwrap()
         .code_offset;
-    let publish = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-    );
+    let publish = encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV);
     output.artifact[offset..]
         .as_chunks::<4>()
         .0
@@ -182,8 +179,10 @@ fn canonical_dlmm_borrowed_state_operands_measure_material_byte_reduction() {
     let after = compile(source, false);
     same_tables_and_frames(&before, &after);
     let savings = before.artifact.len() - after.artifact.len();
+    // The pool stores positions in one record and each fee balance alongside
+    // its growth. Its remaining state/path operations save 911 instruction words.
     assert!(
-        savings >= 4_000,
+        savings >= 911 * size_of::<u32>(),
         "measured state/path owner must materially shrink: {savings}"
     );
     assert!(publication_words(&after) < publication_words(&before));

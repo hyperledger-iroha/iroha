@@ -21,6 +21,35 @@ fn sponsor_vault_custody_account_is_canonical_and_dedicated() {
     assert_eq!(parsed, fees::sponsor_vault_custody_account_id());
     assert_ne!(parsed.to_string(), pipeline::GAS_TECH_ACCOUNT_ID);
 }
+/// The account defaults built from their keys are the retired-layout literals
+/// the defaults carried before.
+///
+/// TODO(account-id cutover): the literals regenerate with the pinned values of
+/// `specs/account_id_commitment.md` section 9.1.
+#[test]
+fn account_defaults_built_from_keys_are_the_retired_literals() {
+    const GAS_TECH: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    const SPONSOR_VAULT_CUSTODY: &str = "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT";
+    assert_eq!(pipeline::gas_tech_account(), GAS_TECH);
+    assert_eq!(pipeline::GAS_TECH_ACCOUNT_ID, GAS_TECH);
+    assert_eq!(fees::fee_sink_account(), GAS_TECH);
+    assert_eq!(fees::FEE_SINK_ACCOUNT_ID, GAS_TECH);
+    assert_eq!(governance::sorafs_pin_fee::treasury_account(), GAS_TECH);
+    assert_eq!(
+        super::super::actual::Gas::default().tech_account_id,
+        GAS_TECH
+    );
+    assert_eq!(
+        fees::sponsor_vault_custody_account_id()
+            .to_i105_for_discriminant(super::common::chain_discriminant())
+            .unwrap(),
+        SPONSOR_VAULT_CUSTODY
+    );
+    assert_eq!(
+        fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID,
+        SPONSOR_VAULT_CUSTODY
+    );
+}
 #[test]
 fn jdg_signature_schemes_includes_simple_threshold() {
     let schemes = governance::jdg_signature_schemes();

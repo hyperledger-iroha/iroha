@@ -39,13 +39,13 @@ const DIST_BROWSER_OPERATOR_CONTEXT = new browserDistSdk.OperatorSigningContext(
   },
 );
 const FIXTURE_ALICE_ID = AccountAddress.fromAccount({
-  publicKey: Buffer.from(
+  algorithm: "ed25519", publicKey: Buffer.from(
     "68F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96",
     "hex",
   ),
 }).toI105();
 const FIXTURE_BOB_ID = AccountAddress.fromAccount({
-  publicKey: Buffer.from(
+  algorithm: "ed25519", publicKey: Buffer.from(
     "EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245",
     "hex",
   ),
@@ -77,7 +77,7 @@ function compactHashSignedTransactionFixture() {
   const networkId = NetworkId.parse(
     "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
   );
-  const authority = AccountAddress.fromAccount({ publicKey }).toI105();
+  const authority = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
   const payload = buildBrowserTransferPayload({
     networkPrefix: 753,
     networkId,
@@ -422,7 +422,7 @@ test("ToriiBrowserClient signs every scoped Explorer and contract read over its 
       return sseResponse(["event: contract_event\ndata: {}\n\n"]);
     }
     if (path === "/v1/explorer/assets/asset-id") {
-      return jsonResponse({ quantity: "0" });
+      return jsonResponse({ id: "asset-id", definition_id: "definition", account_id: FIXTURE_ALICE_ID, value: "0" });
     }
     if (path === "/v1/explorer/rwas/rwa-id") {
       return jsonResponse({ quantity: "0", held_quantity: "0" });
@@ -1209,7 +1209,7 @@ test("ToriiBrowserClient rejects noncanonical asset and RWA quantity readbacks",
     {
       payload: {
         next_cursor: null,
-        items: [{ id: "asset", value: "01" }],
+        items: [{ id: "asset", definition_id: "definition", account_id: FIXTURE_ALICE_ID, value: "01" }],
       },
       invoke: (client) => client.explorerAssets.list(),
     },
@@ -1555,6 +1555,33 @@ test("ToriiBrowserClient requires canonical raw lowercase receipt identities", a
       client.submitTransaction(signedTransaction),
       new RegExp(`${missing}.*exactly once`, "u"),
     );
+  }
+});
+
+test("ToriiBrowserClient binds the transaction receipt to the configured pipeline URL", async () => {
+  const transaction = compactHashSignedTransactionFixture();
+  const hash = browserSignedTransactionHashHex(transaction, 753);
+  const baseUrl = "https://torii.example/proxy";
+  const pipelineUrl = baseUrl + "/v1/pipeline/transactions";
+  let responseUrl = pipelineUrl;
+  const client = new ToriiBrowserClient(baseUrl, {
+    networkPrefix: 753,
+    fetchImpl: async (url) => {
+      assert.equal(String(url), pipelineUrl);
+      const response = jsonResponse({ accepted: true }, {
+        status: 202,
+        headers: { "x-iroha-entrypoint-hash": hash, "x-iroha-signed-transaction-hash": hash },
+      });
+      Object.defineProperty(response, "url", { value: responseUrl });
+      return response;
+    },
+  });
+  assert.deepEqual(await client.submitTransaction(transaction), { accepted: true });
+  for (responseUrl of [
+    "https://other.example/proxy/v1/pipeline/transactions",
+    "https://torii.example/v1/pipeline/transactions",
+  ]) {
+    await assert.rejects(client.submitTransaction(transaction), /receipt URL/u);
   }
 });
 

@@ -8,8 +8,8 @@ enum PrivateSettlementAuthContract {
 #[test]
 fn private_settlement_policy_extension_keeps_original_privacy_and_context_shapes() {
     use iroha_data_model::privacy::{
-        PrivacyConsensusLimitsV1, PrivacyProtocolIdV1, PrivacyProtocolLimitsUpdateV1,
-        PrivacyProtocolLimitsV1, PrivateSettlementPolicyUpdateV1, PrivateSettlementPolicyV1,
+        PrivacyConsensusLimitsV1, PrivacyProtocolLimitsUpdateV1, PrivacyRuntimeProtocolIdV1,
+        PrivacyRuntimeProtocolLimitsV1, PrivateSettlementPolicyUpdateV1, PrivateSettlementPolicyV1,
         PrivateSettlementProtocolClosureDrainV1,
     };
     let private = PrivateSettlementPolicyV1::protocol_default();
@@ -18,11 +18,11 @@ fn private_settlement_policy_extension_keeps_original_privacy_and_context_shapes
         effective_at_height: 2,
         next_limits: private.current_limits,
     };
-    let protocol_id = PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
     let protocol_update = PrivacyProtocolLimitsUpdateV1 {
         scheduled_at_height: 1,
         effective_at_height: 2,
-        next_limits: PrivacyProtocolLimitsV1::canonical_default_v1(protocol_id),
+        next_limits: PrivacyRuntimeProtocolLimitsV1::canonical_default_v1(protocol_id),
     };
     let drain = PrivateSettlementProtocolClosureDrainV1::capture(
         protocol_id,
@@ -297,6 +297,7 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
         "X-Iroha-Timestamp-Ms".to_owned(),
         "X-Iroha-Nonce".to_owned(),
         "X-Iroha-Witness".to_owned(),
+        "X-Iroha-Public-Key".to_owned(),
     ]);
     let operator_headers = BTreeSet::from([
         "X-Iroha-Operator-Public-Key".to_owned(),
@@ -397,6 +398,10 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                     single["forbidden_headers"][0].as_str(),
                     Some("X-Iroha-Witness")
                 );
+                assert_eq!(
+                    single["optional_headers"][0].as_str(),
+                    Some("X-Iroha-Public-Key")
+                );
                 let witness = modes
                     .iter()
                     .find(|mode| mode["kind"].as_str() == Some("multisig_witness"))
@@ -416,12 +421,17 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                         .iter()
                         .map(|header| header.as_str().expect("header name"))
                         .collect::<BTreeSet<_>>(),
-                    BTreeSet::from(["X-Iroha-Signature", "X-Iroha-Timestamp-Ms", "X-Iroha-Nonce",])
+                    BTreeSet::from([
+                        "X-Iroha-Signature",
+                        "X-Iroha-Timestamp-Ms",
+                        "X-Iroha-Nonce",
+                        "X-Iroha-Public-Key",
+                    ])
                 );
                 let security = operation["security"]
                     .as_array()
                     .expect("canonical account security alternatives");
-                assert_eq!(security.len(), 2);
+                assert_eq!(security.len(), 3);
                 assert_eq!(
                     security[0]
                         .as_object()
@@ -444,6 +454,21 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                         .map(String::as_str)
                         .collect::<BTreeSet<_>>(),
                     BTreeSet::from(["IrohaCanonicalWitness"])
+                );
+                assert_eq!(
+                    security[2]
+                        .as_object()
+                        .expect("single-signature security requirement with public key")
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>(),
+                    BTreeSet::from([
+                        "IrohaCanonicalAccount",
+                        "IrohaCanonicalNonce",
+                        "IrohaCanonicalPublicKey",
+                        "IrohaCanonicalSignature",
+                        "IrohaCanonicalTimestampMs",
+                    ])
                 );
                 assert!(private_settlement_response_is_private_no_store(
                     operation,

@@ -249,7 +249,14 @@ class SchemaAndAdapterTests(unittest.TestCase):
                        "signed_transaction_envelope_from_versioned_v1", "signed_transaction_envelope_from_json"):
             self.assertIn(method, source)
 
+    @mock.patch.dict(sys.modules)
     def test_cli_missing_failure_record_cannot_succeed_with_only_retry_record(self):
+        # Another test may have loaded the SDK in this worker. Exercise this
+        # diagnostic from a clean import state and restore every prior entry.
+        for name in tuple(sys.modules):
+            if name == "iroha_python" or name.startswith(("iroha_python.", "iroha_native")):
+                del sys.modules[name]
+        sys.modules.pop("sdk_transaction_workload", None)
         # CLI wiring only: inject delivery faults without importing/calling any
         # SDK function, signing implementation, envelope or native artifact.
         import sdk_transaction_workload as workload

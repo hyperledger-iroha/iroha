@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { bootstrapConnectPreviewSession } from "../src/connectPreviewFlow.js";
 import { NetworkId } from "../src/networkId.js";
 
@@ -40,14 +41,12 @@ class FakeToriiClient {
 }
 
 function fixedPreviewOptions(overrides = {}) {
+  const { publicKey, secretKey } = ml_kem768.keygen(new Uint8Array(64).fill(0x33));
   return {
     networkId: testNetworkId(),
     node: "torii.devnet.example",
     nonce: Buffer.alloc(16, 0x11),
-    appKeyPair: {
-      publicKey: Buffer.alloc(32, 0x22),
-      privateKey: Buffer.alloc(32, 0x33),
-    },
+    appKeyPair: { publicKey, privateKey: secretKey },
     ...overrides,
   };
 }
@@ -74,6 +73,8 @@ test("bootstrapConnectPreviewSession registers by default", async () => {
   assert.equal(client.calls[0].sid, result.preview.sidBase64Url);
   assert.equal(client.calls[0].networkId, result.preview.networkId);
   assert.equal(client.calls[0].node, "torii.devnet.example");
+  assert.deepEqual(client.calls[0].appPublicKey, result.preview.appKeyPair.publicKey);
+  assert.deepEqual(client.calls[0].nonce, result.preview.nonce);
 });
 
 test("bootstrapConnectPreviewSession honours overrides and can skip registration", async () => {

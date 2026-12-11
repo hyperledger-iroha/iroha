@@ -11,7 +11,7 @@ use self::{
 };
 use crate::{
     NetworkId,
-    account::{Account, AccountId},
+    account::{Account, AccountId, AuthorityWitnessRef, SignerKeyError},
     asset::{
         definition::AssetDefinition,
         id::{AssetDefinitionId, AssetId},
@@ -138,6 +138,10 @@ fn verify_query_signature_for_signer(
         }
         Ok(iroha_crypto::Algorithm::MlDsa) => {
             iroha_crypto::mldsa65_validate_signature_encoding(signature.payload())
+                .map_err(|_| SignedQueryValidationError::InvalidSignatureMaterial)?;
+        }
+        Ok(iroha_crypto::Algorithm::MlDsa87) => {
+            iroha_crypto::mldsa87_validate_signature_encoding(signature.payload())
                 .map_err(|_| SignedQueryValidationError::InvalidSignatureMaterial)?;
         }
         _ => {}
@@ -2197,6 +2201,9 @@ mod model {
     #[norito(tag = "kind", content = "content")]
     #[derive(norito::NoritoSchema)]
     #[norito_schema(name = "iroha_data_model::query::model::QueryResponse")]
+    // Keep the established eight padding bytes after the 40-byte Norito frame header
+    // on targets where the largest query variant naturally aligns to eight bytes.
+    #[repr(align(16))]
     pub enum QueryResponse {
         /// Singular query output.
         Singular(SingularQueryOutputBox),
@@ -2382,23 +2389,21 @@ impl CommittedTransaction {
         if signed.network_id() != Some(expected_network) || signed.verify_signature().is_err() {
             return false;
         }
-        let crate::block::execution_output::ExecutionOutputV1::Network(output) = &self.output
-        else {
-            return false;
-        };
         let (Some(inputs), Some(outputs)) = (
             commitment.transaction_input_commitment,
             commitment.transaction_output_commitment,
         ) else {
             return false;
         };
-        output.input_index == self.entrypoint_proof.leaf_index()
-            && self.entrypoint_proof.verify(&self.entrypoint_hash, &inputs)
+        self.output.matches_network_proof_positions(
+            self.entrypoint_proof.leaf_index(),
+            self.output_proof.leaf_index(),
+        ) && self.entrypoint_proof.verify(&self.entrypoint_hash, &inputs)
             && self.output_proof.verify(&self.output_hash, &outputs)
     }
 
     /// Borrow the sole full result from this query's typed output.
-    pub fn result(&self) -> &crate::transaction::TransactionResult {
+    pub fn result(&self) -> crate::block::execution_output::TransactionResultRef<'_> {
         self.output.result()
     }
     /// Verify executed-wire binding against an independently authenticated execution commitment.
@@ -2432,20 +2437,17 @@ impl CommittedTransaction {
     /// that wire separately. Header signatures alone never authenticate outputs.
     #[must_use]
     pub fn verify_inclusion_in_block(&self, block: &SignedBlock) -> bool {
-        let crate::block::execution_output::ExecutionOutputV1::Network(output) = &self.output
-        else {
+        let Some(input_index) = self.output.network_index() else {
             return false;
         };
         if block.hash() != self.block_hash
             || self.entrypoint_hash != self.entrypoint.hash()
             || self.output_hash != HashOf::new(&self.output)
-            || output.input_index != self.entrypoint_proof.leaf_index()
+            || input_index != self.entrypoint_proof.leaf_index()
             || block.validate_output_merkle_cache().is_err()
-            || block.network_entrypoint_at(output.input_index as usize) != Some(&self.entrypoint)
-            || block
-                .execution_outputs()
-                .get(self.output_proof.leaf_index() as usize)
-                != Some(&self.output)
+            || block.network_entrypoint_at(input_index as usize) != Some(&self.entrypoint)
+            || block.network_execution_output_at(input_index)
+                != Some((self.output_proof.leaf_index(), &self.output))
         {
             return false;
         }
@@ -2867,6 +2869,19 @@ impl CommittedTransaction {
             crate::block::execution_output::ExecutionOutputV1::TimeWithLifecycle(row) => {
                 &mut row.execution.result.0
             }
+            crate::block::execution_output::ExecutionOutputV1::C10(row) => {
+                row.result.0 = if row.result.0.is_ok() {
+                    Err(crate::ivm_c10::TransactionRejectionReasonC10V1::Validation(
+                        crate::ivm_c10::ValidationFailC10V1::InternalError("result swapped".into()),
+                    ))
+                } else {
+                    Ok(Vec::new())
+                };
+                self.output_hash = HashOf::new(&self.output);
+                return;
+            }
+            // A governance block-start row has no result to swap.
+            crate::block::execution_output::ExecutionOutputV1::GovernanceBlockStart(_) => return,
         };
         *result = if result.is_ok() {
             Err(TransactionRejectionReason::Validation(
@@ -3372,6 +3387,32 @@ impl SignedQuery {
     pub fn authority(&self) -> &AccountId {
         &self.payload.authority
     }
+    /// The authority's key as algorithm-tagged bytes, once its structure is
+    /// checked and it is bound to [`Self::authority`]
+    /// (`specs/account_id_commitment.md` sections 5.5 and 6.2). Always
+    /// [`AuthorityWitnessRef::Single`]; no key is decoded.
+    ///
+    /// A verifier maps the error before anything else: a non-single-key class
+    /// to [`SignedQueryValidationError::AuthorityNotSingleKey`],
+    /// [`SignerKeyError::MalformedKey`] to
+    /// [`SignedQueryValidationError::InvalidSignatureMaterial`] and, from the
+    /// cutover, a mismatch to `AuthorityKeyMismatch`. It then decodes the key
+    /// with [`AuthorityWitnessRef::single_public_key`]
+    /// (`InvalidSignatureMaterial`) and verifies the signature under it.
+    ///
+    /// TODO(account-id cutover): checks the carried `authority_key` bytes with
+    /// [`AccountId::bind_signer_witness`]. Until then the view borrows the key
+    /// embedded in the authority, so only the class can fail.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol authority,
+    /// and from the cutover [`SignerKeyError::MalformedKey`] and
+    /// [`SignerKeyError::KeyMismatch`] for bytes that are not the authority's
+    /// key.
+    pub fn authority_key(&self) -> Result<AuthorityWitnessRef<'_>, SignerKeyError> {
+        self.payload.authority.embedded_signer_witness()
+    }
     /// Get the request that was signed
     pub fn request(&self) -> &QueryRequest {
         &self.payload.request
@@ -3388,11 +3429,14 @@ impl SignedQuery {
     /// or the signature does not authenticate the complete payload.
     pub fn verify_signature(&self) -> Result<(), SignedQueryValidationError> {
         let QuerySignature(signature) = &self.signature;
+        // TODO(account-id cutover): verify the carried `authority_key`, read
+        // through `Self::authority_key`, in the section 5.5 order (class,
+        // variant, structure, binding, decoding, signature).
         let signatory = self
             .payload
             .authority
-            .try_signatory()
-            .ok_or(SignedQueryValidationError::AuthorityNotSingleKey)?;
+            .embedded_signer_key()
+            .map_err(|_| SignedQueryValidationError::AuthorityNotSingleKey)?;
         verify_query_signature_for_signer(signature, signatory, &self.payload)
     }
 }
@@ -3413,13 +3457,14 @@ mod candidate {
     }
     impl<'a> norito::core::DecodeFromSlice<'a> for SignedQuery {
         fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-            let _guard = norito::core::PayloadCtxGuard::enter(bytes);
-            let mut cursor = std::io::Cursor::new(bytes);
-            let candidate: SignedQueryCandidate =
-                <SignedQueryCandidate as norito::codec::Decode>::decode(&mut cursor)?;
-            let used = usize::try_from(cursor.position())
-                .map_err(|_| norito::core::Error::LengthMismatch)?;
-            Ok((candidate.into_signed(), used))
+            norito::core::with_payload_ctx(bytes, || {
+                let mut cursor = std::io::Cursor::new(bytes);
+                let candidate: SignedQueryCandidate =
+                    <SignedQueryCandidate as norito::codec::Decode>::decode(&mut cursor)?;
+                let used = usize::try_from(cursor.position())
+                    .map_err(|_| norito::core::Error::LengthMismatch)?;
+                Ok((candidate.into_signed(), used))
+            })
         }
     }
 
@@ -3630,43 +3675,50 @@ mod candidate {
         }
         #[test]
         fn malformed_mldsa_signature_lengths_rejected_before_verify() {
-            let keypair = KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::MlDsa)
-                .expect("generate checked ML-DSA query fixture keypair");
-            let make_signed_query = || {
-                QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-                    FindExecutorDataModel,
-                ))
-                .with_test_authority(AccountId::new(keypair.public_key().clone()))
-                .sign(&keypair)
-            };
-            let signed_query = make_signed_query();
-            let valid_signature = signed_query.signature.0.payload().to_vec();
-            iroha_crypto::mldsa65_parse_signature(&valid_signature)
-                .expect("valid ML-DSA signed query signature parses");
-            for (label, replacement_signature) in [
-                (
-                    "short",
-                    valid_signature[..valid_signature.len() - 1].to_vec(),
-                ),
-                ("overlong", {
-                    let mut payload = valid_signature.clone();
-                    payload.push(0x5C);
-                    payload
-                }),
+            for suite in [
+                iroha_crypto::Algorithm::MlDsa,
+                iroha_crypto::Algorithm::MlDsa87,
             ] {
-                let signed_query = make_signed_query();
-                let mut candidate = SignedQueryCandidate {
-                    signature: signed_query.signature,
-                    payload: signed_query.payload,
+                let keypair = KeyPair::try_random_with_algorithm(suite)
+                    .expect("generate checked ML-DSA query fixture keypair");
+                let make_signed_query = || {
+                    QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                        FindExecutorDataModel,
+                    ))
+                    .with_test_authority(AccountId::new(keypair.public_key().clone()))
+                    .sign(&keypair)
                 };
-                *candidate.signature.0 =
-                    iroha_crypto::Signature::from_bytes(&replacement_signature);
-                let err = candidate
-                    .into_signed()
-                    .verify_signature()
-                    .err()
-                    .unwrap_or_else(|| panic!("{label} ML-DSA signature length must be rejected"));
-                assert_eq!(err, SignedQueryValidationError::InvalidSignatureMaterial);
+                let signed_query = make_signed_query();
+                let valid_signature = signed_query.signature.0.payload().to_vec();
+                iroha_crypto::mldsa_parse_signature(suite, &valid_signature)
+                    .expect("valid ML-DSA signed query signature parses");
+                for (label, replacement_signature) in [
+                    (
+                        "short",
+                        valid_signature[..valid_signature.len() - 1].to_vec(),
+                    ),
+                    ("overlong", {
+                        let mut payload = valid_signature.clone();
+                        payload.push(0x5C);
+                        payload
+                    }),
+                ] {
+                    let signed_query = make_signed_query();
+                    let mut candidate = SignedQueryCandidate {
+                        signature: signed_query.signature,
+                        payload: signed_query.payload,
+                    };
+                    *candidate.signature.0 =
+                        iroha_crypto::Signature::from_bytes(&replacement_signature);
+                    let err = candidate
+                        .into_signed()
+                        .verify_signature()
+                        .err()
+                        .unwrap_or_else(|| {
+                            panic!("{label} ML-DSA signature length must be rejected")
+                        });
+                    assert_eq!(err, SignedQueryValidationError::InvalidSignatureMaterial);
+                }
             }
         }
         #[test]
@@ -3705,6 +3757,51 @@ mod candidate {
                 Err(error) => error,
             };
             assert_eq!(error, SignedQueryValidationError::AuthorityNotSingleKey);
+        }
+        #[test]
+        fn authority_key_is_the_single_key_of_the_authority() {
+            let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                FindExecutorDataModel,
+            ))
+            .with_test_authority(ALICE_ID.clone())
+            .sign(&ALICE_KEYPAIR);
+            let witness = signed_query.authority_key().expect("single-key authority");
+            assert!(witness.binds(signed_query.authority()));
+            assert_eq!(
+                witness.single_public_key(),
+                Ok(ALICE_KEYPAIR.public_key().clone())
+            );
+            signed_query
+                .verify_signature()
+                .expect("the query verifies under the same key");
+            // Another key signs a query naming the authority.
+            let other_signer = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                FindExecutorDataModel,
+            ))
+            .with_test_authority(ALICE_ID.clone())
+            .sign(&BOB_KEYPAIR);
+            assert_eq!(
+                other_signer.verify_signature(),
+                Err(SignedQueryValidationError::InvalidSignature)
+            );
+
+            let mut payload = signed_query.payload;
+            payload.authority = multisig_authority();
+            let multisig = SignedQueryCandidate {
+                signature: signed_query.signature,
+                payload,
+            }
+            .into_signed();
+            assert_eq!(
+                multisig.authority_key(),
+                Err(crate::account::SignerKeyError::NotSingleKey(
+                    crate::account::AccountClass::Multisig
+                ))
+            );
+            assert_eq!(
+                multisig.verify_signature(),
+                Err(SignedQueryValidationError::AuthorityNotSingleKey)
+            );
         }
     }
 }
@@ -3861,9 +3958,9 @@ mod json_roundtrip_tests {
         let encoded = norito::to_bytes(&invalid).expect("encode multisig query fixture");
         let archived =
             norito::from_bytes::<SignedQuery>(&encoded).expect("archive multisig query fixture");
-        let decoded =
-            <SignedQuery as norito::core::DeserializePayload<'_>>::try_deserialize(archived)
-                .expect("structural archived decode must not perform authorization");
+        let decoded = archived
+            .try_deserialize()
+            .expect("structural archived decode must not perform authorization");
         assert_eq!(
             decoded.verify_signature(),
             Err(SignedQueryValidationError::AuthorityNotSingleKey)
@@ -4029,9 +4126,7 @@ mod json_roundtrip_tests {
         let encoded = norito::to_bytes(&invalid).expect("encode invalid signed query fixture");
         let archived =
             norito::from_bytes::<SignedQuery>(&encoded).expect("archive invalid signed query");
-        let err = match <SignedQuery as norito::core::DeserializePayload<'_>>::try_deserialize(
-            archived,
-        ) {
+        let err = match archived.try_deserialize() {
             Ok(_) => panic!("empty signed query signature must fail closed"),
             Err(err) => err,
         };
@@ -4068,9 +4163,7 @@ mod json_roundtrip_tests {
         let encoded = norito::to_bytes(&invalid).expect("encode invalid signed query fixture");
         let archived =
             norito::from_bytes::<SignedQuery>(&encoded).expect("archive invalid signed query");
-        let err = match <SignedQuery as norito::core::DeserializePayload<'_>>::try_deserialize(
-            archived,
-        ) {
+        let err = match archived.try_deserialize() {
             Ok(_) => panic!("all-zero signed query signature must fail closed"),
             Err(err) => err,
         };
@@ -4814,7 +4907,7 @@ pub mod trigger {
     //!
     //! Trigger-related queries.
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     queries! {
         /// Find all currently active (as in not disabled and/or expired) trigger IDs.
         #[derive(Copy, Display)]
@@ -4873,7 +4966,7 @@ pub mod transaction {
     //! Queries related to transactions.
     #![allow(clippy::missing_inline_in_public_items)]
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     queries! {
         /// [`FindTransactions`] Iroha Query lists all transactions included in a blockchain
         #[derive(Copy, Display)]
@@ -4892,7 +4985,7 @@ pub mod block {
     //! Queries related to blocks.
     #![allow(clippy::missing_inline_in_public_items)]
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     queries! {
         /// [`FindBlocks`] Iroha Query lists all blocks sorted by height in descending order
         #[derive(Copy, Display)]

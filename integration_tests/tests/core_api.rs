@@ -7,10 +7,15 @@ mod app_api_canonical_auth;
 mod asset;
 #[path = "asset_propagation.rs"]
 mod asset_propagation;
+#[path = "child_runtime_admin.rs"]
+mod child_runtime_admin;
 #[path = "config.rs"]
 mod config;
 #[path = "contracts.rs"]
 mod contracts;
+#[cfg(unix)]
+#[path = "da/admission.rs"]
+mod da_admission;
 #[path = "debug_genesis.rs"]
 mod debug_genesis;
 #[path = "domain_links.rs"]
@@ -19,8 +24,12 @@ mod domain_links;
 mod fraud_monitoring;
 #[path = "genesis_json.rs"]
 mod genesis_json;
+#[path = "governed_activation.rs"]
+mod governed_activation;
 #[path = "iroha_cli.rs"]
 mod iroha_cli;
+#[path = "iroha_cli_storage.rs"]
+mod iroha_cli_storage;
 #[path = "misc.rs"]
 mod misc;
 #[path = "multisig.rs"]
@@ -59,6 +68,7 @@ mod scheduler_teu;
 mod set_parameter;
 #[path = "sns.rs"]
 mod sns;
+#[cfg(unix)]
 #[path = "sorafs_moderation_anchor.rs"]
 mod sorafs_moderation_anchor;
 #[path = "sorafs_network.rs"]
@@ -68,7 +78,6 @@ mod sorafs_orderbook_ledger;
 #[cfg(unix)]
 #[path = "sorafs_publication.rs"]
 mod sorafs_publication;
-#[cfg(unix)]
 #[path = "sorafs_publication_authority.rs"]
 mod sorafs_publication_authority;
 #[cfg(unix)]
@@ -77,7 +86,6 @@ mod sorafs_publication_compliance;
 #[cfg(unix)]
 #[path = "sorafs_publication_config.rs"]
 mod sorafs_publication_config;
-#[cfg(unix)]
 #[path = "sorafs_publication_http.rs"]
 mod sorafs_publication_http;
 #[path = "sorafs_repair_ledger.rs"]

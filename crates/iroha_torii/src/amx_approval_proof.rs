@@ -1244,6 +1244,41 @@ mod tests {
     }
 
     #[test]
+    fn approval_relay_binds_an_optional_public_key_header_to_the_relay_account() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (app, account, key, body, uri, _debit) = disclosure_fixture();
+        let broad: Permission = CanReadAllLedgerData.into();
+        change_disclosure_permission(&app, &account, &broad, true);
+        let with_public_key = |public_key: &iroha_crypto::PublicKey| {
+            let mut headers = signed_disclosure_headers(&app, &account, &key, &body, &uri);
+            headers.insert(
+                crate::app_auth::HEADER_PUBLIC_KEY,
+                STANDARD
+                    .encode(public_key.to_bytes().1)
+                    .parse()
+                    .expect("base64 header value"),
+            );
+            headers
+        };
+        let headers = with_public_key(key.public_key());
+        let (reader, authentication) =
+            relay(&app, &headers, &axum::http::Method::POST, &uri, &body).unwrap_or_else(|error| {
+                panic!(
+                    "the relay's own key must be accepted: {}",
+                    error.into_response().status()
+                )
+            });
+        assert_eq!(reader, account);
+        drop(authentication);
+        let foreign = iroha_crypto::KeyPair::random();
+        let headers = with_public_key(foreign.public_key());
+        let refused = relay(&app, &headers, &axum::http::Method::POST, &uri, &body)
+            .err()
+            .expect("another key must be refused before the signature is checked");
+        assert_eq!(refused.into_response().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
     fn complete_approval_response_is_withheld_after_full_read_revocation() {
         let (app, account, key, body, uri, debit) = disclosure_fixture();
         change_disclosure_permission(&app, &account, &debit, true);

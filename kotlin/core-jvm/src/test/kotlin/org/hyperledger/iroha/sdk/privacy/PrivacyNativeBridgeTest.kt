@@ -212,11 +212,11 @@ class PrivacyNativeBridgeTest {
             Base64.getDecoder().decode(file.readText().trim()),
         )
         val policy = manifest.consensusPolicy
-        assertEquals(2_048, policy.currentLimits.retainedRootCount)
-        assertEquals(1_024, policy.pendingUpdate!!.nextLimits.retainedRootCount)
-        val closing = manifest.rowFor(PrivacyProtocolIdV1.IROHA_IVM_PRIVATE_NOTE_STARK_V1)
-        assertTrue(closing.policy!!.pendingUpdate != null)
-        assertEquals(7, closing.privacyFeatureMask)
+        assertEquals(2048, policy.currentLimits.retainedRootCount)
+        assertEquals(1024, policy.pendingUpdate!!.nextLimits.retainedRootCount)
+        val note = manifest.rowFor(PrivacyProtocolIdV1.IROHA_IVM_PRIVATE_NOTE_STARK_V1)
+        assertTrue(note.policy!!.pendingUpdate != null)
+        assertEquals(7, note.privacyFeatureMask)
     }
 
     @Test

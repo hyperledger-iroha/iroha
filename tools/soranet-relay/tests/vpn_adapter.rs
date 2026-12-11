@@ -925,6 +925,60 @@ async fn bridge_fragments_large_payload() {
     assert_eq!(2, snapshot.vpn_data_frames);
 }
 #[tokio::test]
+async fn bridge_buffer_matches_explicit_payloads_across_batches() {
+    let overlay = VpnOverlay::from_config(VpnConfig {
+        enabled: true,
+        pacing_millis: 1,
+        cover: VpnCoverTrafficConfig {
+            enabled: true,
+            cover_to_data_per_mille: 1_000,
+            heartbeat_ms: 1,
+            max_cover_burst: 1,
+            max_jitter_millis: 1,
+        },
+        ..Default::default()
+    });
+    let make_bridge = || {
+        let mut bridge = overlay
+            .start_bridge(
+                Arc::new(Metrics::new()),
+                [0x33; 16],
+                VpnFlowLabelV1::from_u32(3).expect("flow label"),
+            )
+            .expect("bridge");
+        bridge.set_cover_seed([0x55; 32]).expect("cover seed");
+        bridge.set_ack(17);
+        bridge.set_flags(VpnCellFlagsV1::new(false, true, false, false));
+        bridge
+    };
+    let mut buffered = make_bridge();
+    let mut batched = make_bridge();
+    let max = VpnCellV1::max_payload_len();
+    for len in [0, max, max + 1, 0, 3 * max + 7] {
+        let buffer: Vec<_> = (0..=u8::MAX).cycle().take(len).collect();
+        let payloads: Vec<_> = buffer.chunks(max).map(<[u8]>::to_vec).collect();
+        let mut buffer_wire = Vec::new();
+        let mut batch_wire = Vec::new();
+        let actual = buffered
+            .send_buffer(&mut buffer_wire, &buffer)
+            .await
+            .expect("send buffer");
+        let expected = batched
+            .send_payloads(&mut batch_wire, &payloads)
+            .await
+            .expect("send payloads");
+        assert_eq!(actual, expected, "outcome for {len} bytes");
+        assert_eq!(actual.data_frames, payloads.len());
+        // At 1,000 permille and a burst cap of one, every data cell follows a cover cell.
+        assert_eq!(actual.cover_frames, payloads.len());
+        assert_eq!(buffer_wire, batch_wire, "padded cells for {len} bytes");
+        assert_eq!(
+            buffer_wire.len(),
+            (actual.data_frames + actual.cover_frames) * VPN_CELL_LEN
+        );
+    }
+}
+#[tokio::test]
 async fn bridge_pumps_tun_to_vpn() {
     let metrics = Arc::new(Metrics::new());
     metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");

@@ -1,3 +1,4 @@
+import { computeDaIngestSigningDigest } from "../src/dataAvailability.js";
 import { ISO_PAYMENT_INTENT } from "./fixtures/isoNativePayment.js";
 import { withArtifactResponseIdentity } from "./contractArtifactReadTestHelpers.js";
 import { buildRegisterSmartContractCodeInstruction } from "../src/instructionBuilders.js";
@@ -193,10 +194,10 @@ const CANONICAL_ALIAS_MANIFEST_CID_HEX = `01711f20${"aa".repeat(32)}`;
 const SAMPLE_ACCOUNT_DOMAIN = "wonderland";
 const SORA_I105_DISCRIMINANT = 0x2f1;
 const SAMPLE_ACCOUNT_OWNER = AccountAddress.fromAccount({
-  publicKey: Buffer.from(SAMPLE_ACCOUNT_SIGNATORY.slice(6), "hex"),
+  algorithm: "ed25519", publicKey: Buffer.from(SAMPLE_ACCOUNT_SIGNATORY.slice(6), "hex"),
 }).toI105(SORA_I105_DISCRIMINANT);
 const SEED_11_OWNER = AccountAddress.fromAccount({
-  publicKey: Buffer.from(SEED_11_ED25519_PUBLIC_KEY_HEX, "hex"),
+  algorithm: "ed25519", publicKey: Buffer.from(SEED_11_ED25519_PUBLIC_KEY_HEX, "hex"),
 }).toI105(SORA_I105_DISCRIMINANT);
 const toriiFixtures = JSON.parse(
   readFileSync(new URL("./fixtures/torii_responses.json", import.meta.url), "utf8"),
@@ -378,7 +379,7 @@ function sampleAccountForms() {
   const publicKeyHex = SAMPLE_ACCOUNT_SIGNATORY.slice(6);
   const publicKey = Buffer.from(publicKeyHex, "hex");
   const address = AccountAddress.fromAccount({
-    publicKey,
+    algorithm: "ed25519", publicKey,
   });
   const i105Literal = address.toI105(SORA_I105_DISCRIMINANT);
   const malformedI105 = i105Literal.replace(/^sora/u, "ｓｏｒａ");
@@ -428,7 +429,7 @@ function fixtureAccountAddress(label, variant = "fixture") {
       .update(`fixture:${label}:${variant}:${attempt}`)
       .digest();
     try {
-      return AccountAddress.fromAccount({ publicKey: hash,
+      return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: hash,
       });
     } catch (error) {
       if (
@@ -6236,6 +6237,28 @@ test("fetchDaPayloadViaGateway rejects invalid manifest_b64 for proof summary", 
   );
 });
 
+const DA_AUTH = { accountId: SEED_11_OWNER, privateKey: Buffer.alloc(32, 0x11) };
+
+function preparedDaFixture(init, receipt) {
+  const signed = JSON.parse(init.body);
+  Object.assign(receipt, { client_blob_id: signed.client_blob_id, blob_hash: signed.payload_hash, lane_id: signed.lane_id, epoch: signed.epoch });
+  return {
+    status: "pending_pin_authorization", duplicate: false, receipt,
+    pin_scope: {
+      network_id: signed.network_id, owner: signed.owner, lane_id: signed.lane_id, epoch: signed.epoch, sequence: signed.sequence,
+      request_authorization_digest: [Array.from(computeDaIngestSigningDigest(signed))],
+      storage_ticket: receipt.storage_ticket, manifest_hash: receipt.manifest_hash, commitment_digest: [Array(32).fill(79)], alias: null,
+    },
+  };
+}
+
+const CURRENT_DA_RETENTION = Object.freeze({
+  hot_retention_secs: 3600,
+  cold_retention_secs: 172800,
+  required_replicas: 3,
+  storage_class: { type: "Hot", value: null },
+  governance_tag: ["da.sidecar"],
+});
 const CURRENT_DA_STRIPE_LAYOUT = Object.freeze({
   total_stripes: 1,
   shards_per_stripe: 14,
@@ -6262,8 +6285,9 @@ test("submitDaBlob rejects invalid pdp_commitment payloads", async () => {
     storage_ticket: [digest],
     pdp_commitment: "AAAA====",
     stripe_layout: CURRENT_DA_STRIPE_LAYOUT,
+    retention_policy: CURRENT_DA_RETENTION,
     queued_at_unix: 1234,
-    operator_signature: "aa".repeat(64),
+    operator_signature: "AA".repeat(64),
     rent_quote: CURRENT_DA_ZERO_RENT_QUOTE,
   };
   const fetchImpl = async () =>
@@ -6272,18 +6296,18 @@ test("submitDaBlob rejects invalid pdp_commitment payloads", async () => {
       jsonData: { status: "accepted", duplicate: false, receipt },
       headers: { "content-type": "application/json" },
     });
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
+  const client = new ToriiClient(BASE_URL, { canonicalRequestAuth: DA_AUTH, fetchImpl });
   await assert.rejects(
     () =>
       client.submitDaBlob({
         networkId: VK_SIGNING_NETWORK_ID,
-        owner: SAMPLE_ACCOUNT_OWNER,
+        owner: SEED_11_OWNER,
         payload: Buffer.from("car-bytes"),
         codec: "nexus_lane_sidecar",
         laneId: 11,
         epoch: 22,
         sequence: 33,
-        signerPublicKey: SAMPLE_ACCOUNT_SIGNATORY,
+        signerPublicKey: `ed0120${SEED_11_ED25519_PUBLIC_KEY_HEX}`,
         signatureHex: "aa".repeat(64),
         clientBlobId: Buffer.alloc(32, 0x11),
       }),
@@ -6303,15 +6327,28 @@ test("submitDaBlob rejects pre-release receipt omissions and unknown fields", as
     storage_ticket: [digest],
     pdp_commitment: null,
     stripe_layout: CURRENT_DA_STRIPE_LAYOUT,
+    retention_policy: CURRENT_DA_RETENTION,
     queued_at_unix: 1234,
-    operator_signature: "aa".repeat(64),
+    operator_signature: "AA".repeat(64),
     rent_quote: CURRENT_DA_ZERO_RENT_QUOTE,
   };
   const cases = [
     ["missing pdp_commitment", (receipt) => delete receipt.pdp_commitment, /pdp_commitment/u],
+    ...["YQ", "YR==", "YWJ=", "Y Q==", "YQ==\n"].map((value) => [
+      "noncanonical PDP base64", (receipt) => { receipt.pdp_commitment = value; }, /pdp_commitment/u,
+    ]),
+    ["oversized lane", (receipt) => { receipt.lane_id = 0x1_0000_0000; }, /lane_id/u],
+    ["quoted epoch", (receipt) => { receipt.epoch = "22"; }, /epoch/u],
     ["missing stripe_layout", (receipt) => delete receipt.stripe_layout, /stripe_layout/u],
     ["missing row parity", (receipt) => delete receipt.stripe_layout.row_parity_stripes, /row_parity_stripes/u],
+    ["missing retention", (receipt) => delete receipt.retention_policy, /retention_policy/u],
+    ["control in effective tag", (receipt) => { receipt.retention_policy.governance_tag = ["da\nsidecar"]; }, /governance_tag/u],
+    ["zero effective replicas", (receipt) => { receipt.retention_policy.required_replicas = 0; }, /required_replicas/u],
+    ["invalid retention class", (receipt) => { receipt.retention_policy.storage_class = "Hot"; }, /storage_class/u],
     ["missing rent_quote", (receipt) => delete receipt.rent_quote, /rent_quote/u],
+    ...["", "00", "AA0", "aa", "AB".repeat(4097)].map((signature) => [
+      "invalid operator signature", (receipt) => { receipt.operator_signature = signature; }, /operator_signature/u,
+    ]),
     ["unknown receipt field", (receipt) => { receipt.pre_release_extension = true; }, /unsupported fields.*pre_release_extension/u],
     ["unknown stripe field", (receipt) => { receipt.stripe_layout.pre_release_extension = true; }, /unsupported fields.*pre_release_extension/u],
   ];
@@ -6320,6 +6357,7 @@ test("submitDaBlob rejects pre-release receipt omissions and unknown fields", as
     const receipt = structuredClone(canonicalReceipt);
     mutate(receipt);
     const client = new ToriiClient(BASE_URL, {
+      canonicalRequestAuth: DA_AUTH,
       fetchImpl: async () =>
         createResponse({
           status: 202,
@@ -6331,13 +6369,13 @@ test("submitDaBlob rejects pre-release receipt omissions and unknown fields", as
       () =>
         client.submitDaBlob({
           networkId: VK_SIGNING_NETWORK_ID,
-          owner: SAMPLE_ACCOUNT_OWNER,
+          owner: SEED_11_OWNER,
           payload: Buffer.from("car-bytes"),
           codec: "nexus_lane_sidecar",
           laneId: 11,
           epoch: 22,
           sequence: 33,
-          signerPublicKey: SAMPLE_ACCOUNT_SIGNATORY,
+          signerPublicKey: `ed0120${SEED_11_ED25519_PUBLIC_KEY_HEX}`,
           signatureHex: "aa".repeat(64),
           clientBlobId: Buffer.alloc(32, 0x11),
         }),
@@ -6363,11 +6401,13 @@ test("submitDaBlob rejects coercible non-byte digest entries in responses", asyn
       storage_ticket: [validDigest],
       pdp_commitment: null,
       stripe_layout: CURRENT_DA_STRIPE_LAYOUT,
+      retention_policy: CURRENT_DA_RETENTION,
       queued_at_unix: 1234,
-      operator_signature: "aa".repeat(64),
+      operator_signature: "AA".repeat(64),
       rent_quote: CURRENT_DA_ZERO_RENT_QUOTE,
     };
     const client = new ToriiClient(BASE_URL, {
+      canonicalRequestAuth: DA_AUTH,
       fetchImpl: async () =>
         createResponse({
           status: 202,
@@ -6379,13 +6419,13 @@ test("submitDaBlob rejects coercible non-byte digest entries in responses", asyn
       () =>
         client.submitDaBlob({
           networkId: VK_SIGNING_NETWORK_ID,
-          owner: SAMPLE_ACCOUNT_OWNER,
+          owner: SEED_11_OWNER,
           payload: Buffer.from("car-bytes"),
           codec: "nexus_lane_sidecar",
           laneId: 11,
           epoch: 22,
           sequence: 33,
-          signerPublicKey: SAMPLE_ACCOUNT_SIGNATORY,
+          signerPublicKey: `ed0120${SEED_11_ED25519_PUBLIC_KEY_HEX}`,
           signatureHex: "aa".repeat(64),
           clientBlobId: Buffer.alloc(32, 0x11),
         }),
@@ -6394,8 +6434,30 @@ test("submitDaBlob rejects coercible non-byte digest entries in responses", asyn
   }
 });
 
+nativeTest("submitDaBlob refuses a foreign I105 discriminant before sending any bytes", async () => {
+  const address = AccountAddress.fromI105(SEED_11_OWNER);
+  const context = new LocalSigningContext(VK_SIGNING_NETWORK_ID, 369);
+  const selected = address.toI105(369);
+  const foreign = address.toI105(753);
+  let calls = 0;
+  for (const principal of [selected, foreign]) {
+    const client = new ToriiClient(BASE_URL, {
+      localSigningContext: context,
+      canonicalRequestAuth: { ...DA_AUTH, accountId: principal },
+      fetchImpl: async () => { calls += 1; throw new Error("unexpected DA POST"); },
+    });
+    await assert.rejects(client.submitDaBlob({
+      networkId: VK_SIGNING_NETWORK_ID, owner: foreign, privateKey: DA_AUTH.privateKey, payload: Buffer.from("test"),
+    }), /exact network and I105 owner/u);
+  }
+  assert.equal(calls, 0);
+});
+
 nativeTest("submitDaBlob builds ingest payload and normalizes response", async () => {
   let captured = null;
+  let returnedOwner = SEED_11_OWNER;
+  let returnedStatus = "pending_pin_authorization";
+  let returnedDuplicate = false;
   const digest = Array.from({ length: 32 }, (_, index) => index);
   const receipt = {
     client_blob_id: [digest],
@@ -6407,8 +6469,9 @@ nativeTest("submitDaBlob builds ingest payload and normalizes response", async (
     storage_ticket: [digest.map((value) => (value + 4) & 0xff)],
     pdp_commitment: Buffer.from("commitment").toString("base64"),
     stripe_layout: CURRENT_DA_STRIPE_LAYOUT,
+    retention_policy: CURRENT_DA_RETENTION,
     queued_at_unix: 1234,
-    operator_signature: "aa".repeat(64),
+    operator_signature: "AB".repeat(3309),
     rent_quote: {
       base_rent: "100",
       protocol_reserve: "25",
@@ -6420,17 +6483,21 @@ nativeTest("submitDaBlob builds ingest payload and normalizes response", async (
   };
   const fetchImpl = async (url, init) => {
     captured = { url, init };
+    const reply = preparedDaFixture(init, receipt);
+    reply.pin_scope.owner = returnedOwner;
+    reply.status = returnedStatus;
+    reply.duplicate = returnedDuplicate;
     return createResponse({
       status: 202,
-      jsonData: { status: "accepted", duplicate: false, receipt },
+      jsonData: reply,
       headers: {
         "content-type": "application/json",
         "sora-pdp-commitment": Buffer.from("header").toString("base64"),
       },
     });
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const result = await client.submitDaBlob({
+  const client = new ToriiClient(BASE_URL, { canonicalRequestAuth: DA_AUTH, fetchImpl });
+  const submission = {
     networkId: VK_SIGNING_NETWORK_ID,
     owner: SEED_11_OWNER,
     payload: Buffer.from("car-bytes"),
@@ -6441,7 +6508,11 @@ nativeTest("submitDaBlob builds ingest payload and normalizes response", async (
     retentionPolicy: { governanceTag: "da.demo", storageClass: "Warm" },
     metadata: [{ key: "content-type", value: "application/car" }],
     privateKeyHex: "11".repeat(32),
-  });
+  };
+  const result = await client.submitDaBlob(submission);
+  assert.equal(result.receipt.operator_signature_hex, "AB".repeat(3309));
+  assert.equal(result.receipt.retention_policy.storage_class, "Hot");
+  assert.equal(result.receipt.retention_policy.governance_tag, "da.sidecar");
   assert.equal(captured?.url, `${BASE_URL}/v1/da/ingest`);
   assert.equal(captured?.init?.method, "POST");
   assert.equal(
@@ -6452,7 +6523,7 @@ nativeTest("submitDaBlob builds ingest payload and normalizes response", async (
   const submitted = JSON.parse(captured?.init?.body ?? "{}");
   assert.equal(submitted.blob_class.class, "TaikaiSegment");
   assert.equal(submitted.codec[0], "nexus_lane_sidecar");
-  assert.equal(submitted.compression, "Identity");
+  assert.deepEqual(submitted.compression, { kind: "Identity", value: null });
   assert.equal(submitted.norito_manifest, null);
   assert.equal(submitted.metadata.items[0].key, "content-type");
   assert.equal(
@@ -6464,15 +6535,15 @@ nativeTest("submitDaBlob builds ingest payload and normalizes response", async (
     requestDigest.toString("hex").toUpperCase(),
     result.artifacts.clientBlobIdHex,
   );
-  assert.equal(result.status, "accepted");
+  assert.equal(result.status, "pending_pin_authorization");
   assert.equal(result.duplicate, false);
   assert.equal(result.pdpCommitmentHeader, Buffer.from("header").toString("base64"));
   assert.ok(result.receipt);
-  assert.equal(result.receipt?.lane_id, 1);
+  assert.equal(result.receipt?.lane_id, 11);
   assert.equal(result.receipt?.blob_hash_bytes.length, 32);
   assert.equal(
     result.receipt?.client_blob_id_hex,
-    Buffer.from(digest).toString("hex").toUpperCase(),
+    Buffer.from(receipt.client_blob_id[0]).toString("hex").toUpperCase(),
   );
   assert.deepEqual(result.receipt?.rent_quote, {
     base_rent: "100",
@@ -6482,6 +6553,17 @@ nativeTest("submitDaBlob builds ingest payload and normalizes response", async (
     potr_bonus: "3",
     egress_credit_per_gib: "2",
   });
+  returnedOwner = AccountAddress.fromI105(SEED_11_OWNER).toI105(369);
+  await assert.rejects(client.submitDaBlob(submission), /differs from the original signed request/u);
+  returnedOwner = SEED_11_OWNER;
+  returnedStatus = "accepted";
+  await assert.rejects(client.submitDaBlob(submission), /acknowledgement status/u);
+  returnedDuplicate = true;
+  assert.equal((await client.submitDaBlob(submission)).status, "accepted");
+  const authorized = { ...submission, pinScopeSignatureHex: "31".repeat(64) };
+  assert.equal((await client.submitDaBlob(authorized)).status, "accepted");
+  returnedStatus = "pending_pin_authorization";
+  await assert.rejects(client.submitDaBlob(authorized), /acknowledgement status/u);
 });
 
 nativeTest("submitDaBlob writes artefacts when artifactDir is set", async () => {
@@ -6496,20 +6578,24 @@ nativeTest("submitDaBlob writes artefacts when artifactDir is set", async () => 
     storage_ticket: [digest.map((value) => (value + 4) & 0xff)],
     pdp_commitment: Buffer.from("commitment").toString("base64"),
     stripe_layout: CURRENT_DA_STRIPE_LAYOUT,
+    retention_policy: CURRENT_DA_RETENTION,
     queued_at_unix: 1234,
-    operator_signature: "aa".repeat(64),
+    operator_signature: "AA".repeat(64),
     rent_quote: CURRENT_DA_ZERO_RENT_QUOTE,
   };
-  const fetchImpl = async () =>
-    createResponse({
+  let postedBody;
+  const fetchImpl = async (_url, init) => {
+    postedBody = init.body;
+    return createResponse({
       status: 202,
-      jsonData: { status: "accepted", duplicate: false, receipt },
+      jsonData: preparedDaFixture(init, receipt),
       headers: {
         "content-type": "application/json",
         "sora-pdp-commitment": Buffer.from("header").toString("base64"),
       },
     });
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
+  };
+  const client = new ToriiClient(BASE_URL, { canonicalRequestAuth: DA_AUTH, fetchImpl });
   const dir = await fs.mkdtemp(path.join(tmpdir(), "tmp-js-da-submit-"));
   try {
     const result = await client.submitDaBlob({
@@ -6527,9 +6613,9 @@ nativeTest("submitDaBlob writes artefacts when artifactDir is set", async () => 
     });
     assert.ok(result.artifactPaths);
     const { artifactPaths } = result;
-    const requestJson = JSON.parse(
-      await fs.readFile(artifactPaths?.requestJsonPath ?? "", "utf8"),
-    );
+    const requestSource = await fs.readFile(artifactPaths?.requestJsonPath ?? "", "utf8");
+    assert.equal(requestSource, postedBody);
+    const requestJson = JSON.parse(requestSource);
     assert.equal(requestJson.lane_id, 11);
     const receiptJson = JSON.parse(
       await fs.readFile(artifactPaths?.receiptJsonPath ?? "", "utf8"),
@@ -11764,6 +11850,8 @@ test("getRuntimeAbiHash enforces AbortSignal option type", async () => {
 
 const RUNTIME_UPGRADE_PROPOSAL_WIRE_ID =
   "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal";
+const RUNTIME_ENDORSED_UPGRADE_PROPOSAL_WIRE_ID =
+  "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal";
 
 function runtimeChangeSetFixture(overrides = {}) {
   return {
@@ -11819,10 +11907,13 @@ function runtimeSnapshotResponse(snapshot) {
   });
 }
 
-function runtimeDraftResponseFixture(payloadHex = "0a0b0c0d") {
+function runtimeDraftResponseFixture(
+  payloadHex = "0a0b0c0d",
+  wireId = RUNTIME_UPGRADE_PROPOSAL_WIRE_ID,
+) {
   return {
     ok: true,
-    tx_instructions: [{ wire_id: RUNTIME_UPGRADE_PROPOSAL_WIRE_ID, payload_hex: payloadHex }],
+    tx_instructions: [{ wire_id: wireId, payload_hex: payloadHex }],
   };
 }
 
@@ -12084,12 +12175,13 @@ test("proposeRuntimeUpgrade posts the exact change set and admits the drafted pr
 
 test("proposeRuntimeUpgrade carries the release signers' endorsements", async () => {
   let captured;
+  let draft = runtimeDraftResponseFixture("0a0b0c0d", RUNTIME_ENDORSED_UPGRADE_PROPOSAL_WIRE_ID);
   const client = new ToriiClient(BASE_URL, {
     fetchImpl: async (url, init) => {
       captured = { url, init };
       return createResponse({
         status: 200,
-        jsonData: runtimeDraftResponseFixture(),
+        jsonData: draft,
         headers: { "content-type": "application/json" },
       });
     },
@@ -12100,11 +12192,18 @@ test("proposeRuntimeUpgrade carries the release signers' endorsements", async ()
     signer: `ed0120${"AB".repeat(32)}`,
     signature: "CD".repeat(64),
   };
-  await client.proposeRuntimeUpgrade(changeSet, { provenance: [endorsement] });
+  // Endorsements travel only in the release addition's endorsed proposal.
+  const result = await client.proposeRuntimeUpgrade(changeSet, { provenance: [endorsement] });
   assert.deepEqual(JSON.parse(captured.init.body), {
     change_set: changeSet,
     provenance: [endorsement],
   });
+  assert.deepEqual(result, draft);
+  draft = runtimeDraftResponseFixture();
+  await assert.rejects(
+    client.proposeRuntimeUpgrade(changeSet, { provenance: [endorsement] }),
+    /wire_id must be iroha\.instruction\.v1::governance::ProposeEndorsedRuntimeUpgradeProposal/u,
+  );
 
   let calls = 0;
   const offline = new ToriiClient(BASE_URL, {
@@ -13088,71 +13187,6 @@ test("getGovernanceContract reads active and suspended governed bindings", async
   const inactive = await client.getGovernanceContract(result.contract_address, canonicalReadOptions());
   assert.equal(inactive.lifecycle.active_code_hash_hex, null);
   assert.equal(inactive.lifecycle.retained_code_hash_hex, fakeHashHex(0xaa));
-});
-
-test("iterateTriggers paginates list endpoint", async () => {
-  let callCount = 0;
-  const fetchImpl = async (url) => {
-    const parsed = new URL(url);
-    assert.equal(parsed.pathname, "/v1/triggers");
-    assert.equal(parsed.searchParams.get("namespace"), "apps");
-    const offset = Number(parsed.searchParams.get("offset") ?? "0");
-    callCount += 1;
-    const items =
-      offset === 0
-        ? [
-            { id: "trigger-1", owner: FIXTURE_ALICE_ID },
-            { id: "trigger-2", owner: FIXTURE_BOB_ID },
-          ]
-        : [{ id: "trigger-3", owner: FIXTURE_CAROL_ID }];
-    return createResponse({
-      status: 200,
-      jsonData: { items, total: 3 },
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const ids = [];
-  for await (const trigger of client.iterateTriggers({ namespace: "apps", pageSize: 2 })) {
-    ids.push(trigger.id);
-  }
-  assert.deepEqual(ids, ["trigger-1", "trigger-2", "trigger-3"]);
-  assert.equal(callCount, 2);
-});
-
-test("iterateTriggersQuery paginates query payloads", async () => {
-  let callCount = 0;
-  const fetchImpl = async (url, init) => {
-    assert.equal(init.method, "POST");
-    const parsed = new URL(url);
-    assert.equal(parsed.pathname, "/v1/triggers/query");
-    const body = JSON.parse(init.body);
-    const offset = Number(body.pagination?.offset ?? 0);
-    assert.deepEqual(body.filter, { op: "eq", args: ["object.authority", FIXTURE_ALICE_ID] });
-    callCount += 1;
-    const items =
-      offset === 0
-        ? [
-            { id: "trigger-1", owner: FIXTURE_ALICE_ID },
-            { id: "trigger-2", owner: FIXTURE_ALICE_ID },
-          ]
-        : [{ id: "trigger-3", owner: FIXTURE_ALICE_ID }];
-    return createResponse({
-      status: 200,
-      jsonData: { items, total: 3 },
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const ids = [];
-  for await (const trigger of client.iterateTriggersQuery({
-    filter: { op: "eq", args: ["object.authority", FIXTURE_ALICE_ID] },
-    pageSize: 2,
-  })) {
-    ids.push(trigger.id);
-  }
-  assert.deepEqual(ids, ["trigger-1", "trigger-2", "trigger-3"]);
-  assert.equal(callCount, 2);
 });
 
 test("resolveToriiClientConfig merges config, env, and overrides", async () => {
@@ -20560,378 +20594,6 @@ test("getGovernanceContract rejects unsupported option keys", async () => {
   );
 });
 
-test("listTriggers encodes query params and normalizes payload", async () => {
-  let capturedUrl;
-  const authority = normalizeAccountId(
-    FIXTURE_AUTHORITY_ID,
-    "listTriggers.authority",
-  );
-  const triggerPayload = {
-    id: "apps::mint_rewards",
-    action: { Mint: { Asset: { object: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM" } } },
-    metadata: { label: "demo" },
-  };
-  const fetchImpl = async (url) => {
-    capturedUrl = url;
-    return createResponse({
-      status: 200,
-      jsonData: { items: [triggerPayload], total: "1" },
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const page = await client.listTriggers({
-    namespace: "apps",
-    authority,
-    limit: 5,
-    offset: 10,
-  });
-  const parsed = new URL(capturedUrl);
-  assert.equal(parsed.pathname, "/v1/triggers");
-  assert.equal(parsed.searchParams.get("namespace"), "apps");
-  assert.equal(parsed.searchParams.get("authority"), authority);
-  assert.equal(parsed.searchParams.get("limit"), "5");
-  assert.equal(parsed.searchParams.get("offset"), "10");
-  assert.equal(page.total, 1);
-  assert.equal(page.items[0].id, triggerPayload.id);
-  assert.deepEqual(page.items[0].action, triggerPayload.action);
-  assert.deepEqual(page.items[0].metadata, triggerPayload.metadata);
-  assert.deepEqual(page.items[0].raw, triggerPayload);
-});
-
-test("listTriggers rejects invalid signal values", async () => {
-  const fetchImpl = async () => {
-    throw new Error("should not fetch");
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  await assert.rejects(
-    () => client.listTriggers({ signal: {} }),
-    /triggers options\.signal must be an AbortSignal/,
-  );
-});
-
-test("getTrigger validates options before network access", async () => {
-  const fetchImpl = async () => {
-    throw new Error("should not fetch");
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  await assert.rejects(
-    () => client.getTrigger("apps::mint_rewards", 123),
-    /getTrigger options must be an object/,
-  );
-  await assert.rejects(
-    () => client.getTrigger("apps::mint_rewards", { signal: {} }),
-    /getTrigger options\.signal must be an AbortSignal/,
-  );
-  await assert.rejects(
-    () => client.getTrigger("apps::mint_rewards", { extra: "nope" }),
-    /getTrigger options contains unsupported fields: extra/,
-  );
-});
-
-test("getTrigger handles 404 and normalizes metadata", async () => {
-  let calls = 0;
-  const payload = {
-    id: "apps::mint_rewards",
-    action: { Mint: { Asset: { object: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM" } } },
-  };
-  const fetchImpl = async () => {
-    calls += 1;
-    if (calls === 1) {
-      return createResponse({ status: 404 });
-    }
-    return createResponse({
-      status: 200,
-      jsonData: payload,
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const missing = await client.getTrigger("apps::missing");
-  assert.equal(missing, null);
-  const record = await client.getTrigger("apps::mint_rewards");
-  assert.ok(record);
-  assert.equal(record.id, payload.id);
-  assert.deepEqual(record.action, payload.action);
-  assert.deepEqual(record.metadata, {});
-});
-
-test("registerTrigger posts JSON body", async () => {
-  let captured;
-  const fetchImpl = async (url, init) => {
-    captured = { url, init };
-    return createResponse({
-      status: 202,
-      jsonData: { ok: true },
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const response = await client.registerTrigger({
-    id: "apps::rotate_peer",
-    namespace: "apps",
-    action: { Mint: {} },
-  });
-  assert.equal(captured.url, `${BASE_URL}/v1/triggers`);
-  assert.equal(captured.init.method, "POST");
-  assert.equal(captured.init.headers["Content-Type"], "application/json");
-  assert.equal(captured.init.headers.Accept, "application/json");
-  assert.deepEqual(JSON.parse(captured.init.body), {
-    id: "apps::rotate_peer",
-    namespace: "apps",
-    action: { Mint: {} },
-  });
-  assert.deepEqual(response, { ok: true });
-});
-
-test("registerTrigger validates options before dispatch", async () => {
-  const fetchImpl = async () => {
-    throw new Error("should not fetch");
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const payload = { id: "apps::rotate_peer", namespace: "apps", action: { Mint: {} } };
-  await assert.rejects(
-    () => client.registerTrigger(payload, "oops"),
-    /registerTrigger options must be an object/,
-  );
-  await assert.rejects(
-    () => client.registerTrigger(payload, { signal: {} }),
-    /registerTrigger options\.signal must be an AbortSignal/,
-  );
-  await assert.rejects(
-    () => client.registerTrigger(payload, { memo: "not-allowed" }),
-    /registerTrigger options contains unsupported fields: memo/,
-  );
-});
-
-test("registerTrigger normalizes base64 actions and metadata", async () => {
-  let captured;
-  const fetchImpl = async (_url, init) => {
-    captured = init;
-    return createResponse({ status: 202 });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  await client.registerTrigger({
-    id: "apps::encoded_trigger",
-    namespace: "apps",
-    action: "  AAECAwQ=  ",
-    metadata: { window: 4n, labels: ["demo"] },
-  });
-  const payload = JSON.parse(captured.body);
-  assert.equal(payload.action, "AAECAwQ=");
-  assert.deepEqual(payload.metadata, { window: "4", labels: ["demo"] });
-  assert.equal(payload.namespace, "apps");
-});
-
-test("registerTrigger rejects invalid base64 actions", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => {
-      throw new Error("should not fetch");
-    },
-  });
-  await assert.rejects(
-    () =>
-      client.registerTrigger({
-        id: "apps::bad_action",
-        namespace: "apps",
-        action: "AAAA====",
-      }),
-    /registerTrigger\.action must be a valid base64 string/,
-  );
-});
-
-test("registerTrigger rejects invalid payloads", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => {
-      throw new Error("should not reach fetch when validation fails");
-    },
-  });
-  await assert.rejects(
-    () => client.registerTrigger({ id: "", action: { Mint: {} } }),
-    /registerTrigger\.id/,
-  );
-  await assert.rejects(
-    () =>
-      client.registerTrigger({
-        id: "apps::bad",
-        action: { Mint: {} },
-        metadata: "oops",
-      }),
-    /registerTrigger\.metadata/,
-  );
-  await assert.rejects(
-    () =>
-      client.registerTrigger({
-        id: "apps::missing_action",
-      }),
-    /registerTrigger\.action is required/,
-  );
-});
-
-test("registerTriggerTyped normalizes response payloads", async () => {
-  const fetchImpl = async (url, init) => {
-    assert.equal(url, `${BASE_URL}/v1/triggers`);
-    assert.equal(init.method, "POST");
-    return createResponse({
-      status: 202,
-      jsonData: {
-        ok: true,
-        trigger_id: "apps::mint_rewards",
-        tx_instructions: [
-          {
-            wire_id: "RegisterTrigger",
-            payload_hex: "0xDEADBEEF",
-          },
-        ],
-        accepted: true,
-        message: "queued",
-      },
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const draft = await client.registerTriggerTyped({
-    id: "apps::mint_rewards",
-    namespace: "apps",
-    action: { Mint: {} },
-  });
-  assert(draft);
-  assert.equal(draft.trigger_id, "apps::mint_rewards");
-  assert.equal(draft.ok, true);
-  assert.equal(draft.accepted, true);
-  assert.equal(draft.message, "queued");
-  assert.deepEqual(draft.tx_instructions, [
-    { wire_id: "RegisterTrigger", payload_hex: "deadbeef" },
-  ]);
-});
-
-test("deleteTriggerTyped returns null when Torii omits payloads", async () => {
-  const fetchImpl = async (url, init) => {
-    const encoded = encodeURIComponent("apps::archived");
-    assert.equal(url, `${BASE_URL}/v1/triggers/${encoded}`);
-    assert.equal(init.method, "DELETE");
-    return createResponse({ status: 204 });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const result = await client.deleteTriggerTyped("apps::archived");
-  assert.equal(result, null);
-});
-
-test("queryTriggers posts iterable envelope", async () => {
-  let capturedBody;
-  const fetchImpl = async (_url, init) => {
-    capturedBody = JSON.parse(init.body);
-    return createResponse({
-      status: 200,
-      jsonData: { items: [], total: 0 },
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const result = await client.queryTriggers({
-    filter: { op: "eq", args: ["namespace", "apps"] },
-    sort: [{ key: "created_at", order: "desc" }],
-    limit: 5,
-    offset: 2,
-    fetchSize: 25,
-    queryName: "recent-triggers",
-  });
-  assert.deepEqual(capturedBody.pagination, { offset: 2, limit: 5 });
-  assert.deepEqual(capturedBody.filter, { op: "eq", args: ["namespace", "apps"] });
-  assert.deepEqual(capturedBody.sort, [{ key: "created_at", order: "desc" }]);
-  assert.equal(capturedBody.fetch_size, 25);
-  assert.equal(capturedBody.query, "recent-triggers");
-  assert.deepEqual(result.items, []);
-  assert.equal(result.total, 0);
-});
-
-test("queryTriggers normalizes alias fields", async () => {
-  let capturedBody;
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async (_url, init) => {
-      capturedBody = JSON.parse(init.body);
-      return createResponse({
-        status: 200,
-        jsonData: { items: [], total: 0 },
-        headers: { "content-type": "application/json" },
-      });
-    },
-  });
-  const result = await client.queryTriggers({
-    fetch_size: 3,
-    query_name: "alias-query",
-  });
-  assert.equal(capturedBody.fetch_size, 3);
-  assert.equal(capturedBody.query, "alias-query");
-  assert.equal(capturedBody.canonical_i105, undefined);
-  assert.deepEqual(result.items, []);
-  assert.equal(result.total, 0);
-});
-
-test("queryTriggers rejects non-object options", async () => {
-  let fetchCalled = false;
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => {
-      fetchCalled = true;
-      return createResponse({
-        status: 200,
-        jsonData: { items: [], total: 0 },
-        headers: { "content-type": "application/json" },
-      });
-    },
-  });
-  await assert.rejects(
-    () => client.queryTriggers(5),
-    /trigger query options must be a plain object/,
-  );
-  assert.equal(fetchCalled, false);
-});
-
-test("queryTriggers rejects unsupported option keys", async () => {
-  let fetchCalled = false;
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => {
-      fetchCalled = true;
-      return createResponse({
-        status: 200,
-        jsonData: { items: [], total: 0 },
-        headers: { "content-type": "application/json" },
-      });
-    },
-  });
-  await assert.rejects(
-    () => client.queryTriggers({ limit: 1, extra: true }),
-    /trigger query options contains unsupported fields: extra/,
-  );
-  assert.equal(fetchCalled, false);
-});
-
- test("deleteTrigger tolerates missing records", async () => {
-  const fetchImpl = async () => createResponse({ status: 404 });
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const result = await client.deleteTrigger("apps::obsolete");
-  assert.equal(result, null);
-});
-
-test("deleteTrigger validates options before issuing request", async () => {
-  const fetchImpl = async () => {
-    throw new Error("should not fetch");
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  await assert.rejects(
-    () => client.deleteTrigger("apps::obsolete", 123),
-    /deleteTrigger options must be an object/,
-  );
-  await assert.rejects(
-    () => client.deleteTrigger("apps::obsolete", { signal: {} }),
-    /deleteTrigger options\.signal must be an AbortSignal/,
-  );
-  await assert.rejects(
-    () => client.deleteTrigger("apps::obsolete", { memo: "nope" }),
-    /deleteTrigger options contains unsupported fields: memo/,
-  );
-});
-
 test("listPeers hits Torii endpoint and returns raw payload", async () => {
   let capturedRequest;
   const sample = [
@@ -21094,92 +20756,39 @@ test("getExplorerMetrics rejects unsupported option fields", async () => {
   );
 });
 
-test("getExplorerAccountQr normalizes payloads", async () => {
-  const accountId = FIXTURE_ALICE_ID;
-  let callCount = 0;
-  const fetchImpl = async (url, init = {}) => {
-    callCount += 1;
-    const requestUrl = new URL(url);
-    assert.equal(init.method, "GET");
-    assert.equal(init.headers.Accept, "application/json");
-    assert.equal(
-      requestUrl.pathname,
-      `/v1/explorer/accounts/${encodeURIComponent(accountId)}/qr`,
-    );
-    if (callCount === 1) {
-      assert.equal(requestUrl.search, "");
-      return createResponse({
-        status: 200,
-        jsonData: {
-          canonical_id: accountId,
-          literal: "i105testliteral",
-          network_prefix: 73,
-          error_correction: "M",
-          modules: 192,
-          qr_version: 5,
-          svg: "<svg />",
-        },
-        headers: { "content-type": "application/json" },
-      });
-    }
-    assert.equal(requestUrl.search, "");
-    return createResponse({
-      status: 200,
-      jsonData: {
-        canonical_id: accountId,
-        literal: "i105defaultliteral",
-        network_prefix: 73,
-        error_correction: "M",
-        modules: 192,
-        qr_version: 5,
-        svg: "<svg />",
-      },
-      headers: { "content-type": "application/json" },
-    });
+test("getExplorerAccountQr reads the QR for the requested canonical account", async () => {
+  const account = FIXTURE_ALICE_ID;
+  const signal = new AbortController().signal;
+  const record = {
+    canonical_id: account, literal: account, network_prefix: 753,
+    error_correction: "M", modules: 192, qr_version: 5, svg: "<svg />",
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const firstSnapshot = await client.getExplorerAccountQr(accountId);
-  assert.deepEqual(firstSnapshot, {
-    canonicalId: accountId,
-    literal: "i105testliteral",
-    networkPrefix: 73,
-    errorCorrection: "M",
-    modules: 192,
-    qrVersion: 5,
-    svg: "<svg />",
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async (url, init) => {
+      assert.equal(new URL(url).pathname, `/v1/explorer/accounts/${encodeURIComponent(account)}/qr`);
+      assert.equal(new URL(url).search, "");
+      assert.equal(init.method, "GET");
+      assert.equal(init.headers.Accept, "application/json");
+      return createResponse({
+        status: 200, jsonData: record, headers: { "content-type": "application/json" },
+      });
+    },
   });
-  const defaultSnapshot = await client.getExplorerAccountQr(accountId);
-  assert.equal(defaultSnapshot.literal, "i105defaultliteral");
-  assert.equal(callCount, 2);
+  const expected = {
+    canonicalId: account, literal: account, networkPrefix: 753,
+    errorCorrection: "M", modules: 192, qrVersion: 5, svg: "<svg />",
+  };
+  assert.deepEqual(await client.getExplorerAccountQr(account, { signal }), expected);
+  assert.deepEqual(await client.getExplorerAccountQr(account), expected);
+  record.literal = "other";
+  await assert.rejects(() => client.getExplorerAccountQr(account), /does not match the requested account/);
 });
 
-test("getExplorerAccountQr accepts account aliases on account-id paths", async () => {
-  const alias = "operator@banka.universal";
-  const fetchImpl = async (url, init = {}) => {
-    const requestUrl = new URL(url);
-    assert.equal(init.method, "GET");
-    assert.equal(
-      requestUrl.pathname,
-      `/v1/explorer/accounts/${encodeURIComponent(alias)}/qr`,
-    );
-    return createResponse({
-      status: 200,
-      jsonData: {
-        canonical_id: FIXTURE_ALICE_ID,
-        literal: "i105aliasresolved",
-        network_prefix: 73,
-        error_correction: "M",
-        modules: 192,
-        qr_version: 5,
-        svg: "<svg />",
-      },
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const snapshot = await client.getExplorerAccountQr(alias);
-  assert.equal(snapshot.canonicalId, FIXTURE_ALICE_ID);
-  assert.equal(snapshot.literal, "i105aliasresolved");
+test("getExplorerAccountQr rejects account aliases before transport", async () => {
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () => assert.fail("alias should not be sent to the account ID route"),
+  });
+  await assert.rejects(() => client.getExplorerAccountQr("operator@banka.universal"), /accountId/);
 });
 
 test("getExplorerAccountQr rejects non-object options", async () => {

@@ -7,6 +7,8 @@ export * from './noritoGameRegistry.js';
 const fields = (text) => text.split(" ").map((entry) => entry.split(":"));
 const SCHEMAS = Object.freeze({
   ...GAME_INSTRUCTION_SCHEMAS_V1,
+  GameVerificationRequestV1: fields("version:u16 computation:GameComputationV1 network_id:hash trusted_context_id:gameContext first_height:workerU64 target_height:workerU64 target_block_hash:hash session_id:hash revision:workerU64 mode:GameRecordModeV1 terminal_tick:u32"),
+  GameExecutionReportV1: fields("computation:GameComputationV1 network_id:hash session_id:hash revision:workerU64 carrier_height:workerU64 carrier_hash:hash state_origin:hash snapshot_root:hash association_digest:hash implementation_id:hash outcome:GameOutcomeV1 components:u32 proofs:u32 proof_bytes:workerU64 replay_bytes:workerU64 record_finality_verified:bool computation_verified:bool latest_freshness_verified:bool removal_transitions_replayed:bool profile_registered:bool settlement_verified:bool composed_security_qualified:bool"),
   ...CLASSED_RACE_SCHEMAS_V1,
   RaceRulesV1: fields("version:u16 track:track max_racers:u8"),
   RaceCheckpointV1: fields("race_id:hash epoch:u64 tick:u32 transcript_root:hash state_root:hash terminal:bool"),
@@ -61,7 +63,7 @@ const VECTORS = Object.freeze({
   hashes: ["hash", 8],
   controls: ["control", 6],
   frameControls: ["control", 8],
-  frames: ["RaceInputFrameV1", 5400],
+  frames: ["RaceInputFrameV1", 8100],
   standings: ["RaceStandingV1", 8],
   slots: ["slot", 8],
   cars: ["RaceCarStateV1", 8],
@@ -97,13 +99,19 @@ function validateAdmission(value) {
 }
 function validateRecord(name, value) {
   validateClassedRaceRecordV1(name, value);
+  if (name === "GameVerificationRequestV1") {
+    if (Number(value.version) !== 1) throw new RangeError("GameVerificationRequestV1.version must be 1");
+    if (BigInt(value.first_height) === 0n || BigInt(value.target_height) < BigInt(value.first_height)) {
+      throw new RangeError("game verification requires an ordered nonzero height interval");
+    }
+  }
   if (name === "GameAdmissionBodyV1") validateAdmission(value);
 
   if ((name === "RaceRulesV1" || name === "GameManifestV1" || name === "ExecutionProofEnvelopeV1") && Number(value.version) !== 1) throw new RangeError(`${name}.version must be 1`);
   if (name === "RaceRulesV1" && (Number(value.max_racers) < 2 || Number(value.max_racers) > 8)) throw new RangeError("RaceRulesV1.max_racers must be 2..8");
   if (name === "GameManifestV1" && (Number(value.max_participants) === 0 || Number(value.batch_ticks) === 0 || Number(value.max_ticks) === 0 || Number(value.max_input_bytes) === 0)) throw new RangeError("Game manifest bounds must be positive");
   if (name.startsWith("Race") && Object.hasOwn(value, "slot") && Number(value.slot) > 7) throw new RangeError(`${name}.slot must be 0..7`);
-  for (const field of ["tick", "ticks", "start_tick"]) if (name.startsWith("Race") && Object.hasOwn(value, field) && Number(value[field]) > 5400) throw new RangeError(`${name}.${field} exceeds the race tick limit`);
+  for (const field of ["tick", "ticks", "start_tick"]) if (name.startsWith("Race") && Object.hasOwn(value, field) && Number(value[field]) > 8100) throw new RangeError(`${name}.${field} exceeds the race tick limit`);
   if (name === "RaceInputRevealV1" && value.controls.length !== 6) throw new RangeError("Race input reveals require exactly six controls");
   if (name === "RaceReplayV1" && (Number(value.player_count) < 1 || Number(value.player_count) > 8 || value.frames.some((frame, index) => Number(frame.tick) !== index || frame.controls.length !== Number(value.player_count)))) throw new RangeError("Race replay frames must be consecutive and match the roster size");
   if (Object.hasOwn(value, "signatures") && value.signatures.some((item, index, all) => index > 0 && Number(item.slot) <= Number(all[index - 1].slot))) throw new RangeError("Race signatures must be unique and ordered by slot");

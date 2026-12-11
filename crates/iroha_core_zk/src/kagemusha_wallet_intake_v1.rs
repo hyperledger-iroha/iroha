@@ -23,18 +23,19 @@ use rand::rand_core::TryRng as _;
 use crate::{
     kagemusha_wallet_advance_v1::{
         KagemushaWalletFsV1, KagemushaWalletMarkerRecordV1, KagemushaWalletPlatformV1,
-        KagemushaWalletProbeV1, KagemushaWalletProviderErrorV1, KagemushaWalletProviderV1,
-        KagemushaWalletSlotIdV1, KagemushaWalletSlotStatusV1, KagemushaWalletUnavailableV1,
+        KagemushaWalletProbeV1, KagemushaWalletProviderErrorV1, KagemushaWalletSlotIdV1,
+        KagemushaWalletSlotStatusV1, KagemushaWalletUnavailableV1,
         kagemusha_wallet_provider_digest_v1,
     },
     kagemusha_wallet_artifacts_v1::{
         InstalledVerifierPackV1, producer_inventory::QualifiedWalletSourcesV1,
     },
     kagemusha_wallet_preparation_v1::PreparationV1,
+    kagemusha_wallet_state_v1::{NativeCapsuleV1, NativeProviderV1},
 };
 
 type AdmittedParts<F, P> = (
-    KagemushaWalletProviderV1<F, P>,
+    NativeProviderV1<F, P>,
     Arc<InstalledVerifierPackV1>,
     Arc<QualifiedWalletSourcesV1>,
     KagemushaWalletSlotIdV1,
@@ -136,10 +137,9 @@ pub(crate) fn account(original: &[u8], expected_digest: &[u8; 32]) -> Result<Acc
         )
     })
     .map_err(|error| Error::decode_attempt(error, "canonical account frame"))?;
-    account
-        .try_signatory()
-        .filter(|key| key.algorithm() == Algorithm::Ed25519)
-        .ok_or(Error::Authority("existing single Ed25519 account"))?;
+    if account.single_key_algorithm() != Ok(Algorithm::Ed25519) {
+        return Err(Error::Authority("existing single Ed25519 account"));
+    }
     if kagemusha_wallet_account_digest_v1(&account)
         .map_err(|_| Error::Authority("account digest"))?
         != *expected_digest
@@ -149,7 +149,10 @@ pub(crate) fn account(original: &[u8], expected_digest: &[u8; 32]) -> Result<Acc
     Ok(account)
 }
 
-fn asset_scope(original: &[u8], expected: &[u8; 32]) -> Result<KagemushaWalletAssetScopeV1, Error> {
+pub(crate) fn asset_scope(
+    original: &[u8],
+    expected: &[u8; 32],
+) -> Result<KagemushaWalletAssetScopeV1, Error> {
     if original.is_empty() || original.len() > ASSET_SCOPE_ORIGINAL_MAX_BYTES_V1 {
         return Err(Error::Authority("asset scope original bound"));
     }
@@ -197,7 +200,15 @@ fn bind_challenge(
     Ok(())
 }
 
-fn authorize_account(account: &AccountId, challenge: &[u8], original: &[u8]) -> Result<(), Error> {
+pub(crate) fn authorize_account(
+    account: &AccountId,
+    challenge: &[u8],
+    original: &[u8],
+) -> Result<(), Error> {
+    // TODO(account-id cutover): verify under the carried account key once it
+    // is bound to `account`, checking class, clear curve `0x01`, key and
+    // binding in the order of `specs/account_id_commitment.md` section 6.5;
+    // an ID no longer yields its key.
     let key = account
         .try_signatory()
         .filter(|key| key.algorithm() == Algorithm::Ed25519)
@@ -210,7 +221,7 @@ fn authorize_account(account: &AccountId, challenge: &[u8], original: &[u8]) -> 
         .map_err(|_| Error::Authority("existing account authorization"))
 }
 
-fn open_message(
+pub(crate) fn open_message(
     nonce: &[u8; 32],
     manifest: &[u8; 32],
     slot: &KagemushaWalletSlotIdV1,
@@ -285,7 +296,7 @@ fn pin_selected_source(
 // Native's existing begin is the only constructor. These private fields carry real
 // exclusive provider ownership and original DATA; a failed check grants no admission.
 struct WalletOpenIntakeV1<F: KagemushaWalletFsV1, P> {
-    provider: KagemushaWalletProviderV1<F, P>,
+    provider: NativeProviderV1<F, P>,
     installed: Arc<InstalledVerifierPackV1>,
     sources: Arc<QualifiedWalletSourcesV1>,
     originals: [Vec<u8>; 4],
@@ -346,7 +357,7 @@ impl<F: KagemushaWalletFsV1, P> WalletOpenFinishFailureV1<F, P> {
 /// Move-only account authorization challenge retaining exclusive real provider custody.
 /// It cannot be reconstructed from a foreign handle/identifier or serialized checkpoint.
 pub struct PendingWalletOpenV1<F: KagemushaWalletFsV1, P> {
-    provider: KagemushaWalletProviderV1<F, P>,
+    provider: NativeProviderV1<F, P>,
     installed: Arc<InstalledVerifierPackV1>,
     sources: Arc<QualifiedWalletSourcesV1>,
     slot: KagemushaWalletSlotIdV1,
@@ -364,7 +375,7 @@ pub struct PendingWalletOpenV1<F: KagemushaWalletFsV1, P> {
 /// Fully admitted original owner, awaiting the genuine native operation/folding owner.
 /// Private fields confer no arbitrary signature, fabricated proof or replacement-key path.
 pub struct AdmittedWalletV1<F: KagemushaWalletFsV1, P> {
-    provider: KagemushaWalletProviderV1<F, P>,
+    provider: NativeProviderV1<F, P>,
     installed: Arc<InstalledVerifierPackV1>,
     sources: Arc<QualifiedWalletSourcesV1>,
     slot: KagemushaWalletSlotIdV1,
@@ -407,7 +418,7 @@ fn bind_source_credential(
 }
 
 fn source<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1>(
-    provider: &mut KagemushaWalletProviderV1<F, P>,
+    provider: &mut NativeProviderV1<F, P>,
     slot: &KagemushaWalletSlotIdV1,
     credential: &KagemushaWalletCredentialV1,
     credential_original: &[u8],
@@ -456,9 +467,15 @@ fn source<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1>(
     bind_source_credential(
         credential,
         credential_original,
-        capsule.as_ref().map(|capsule| {
-            let body = capsule.body();
-            (&body.successor_state, &body.statement)
+        capsule.as_ref().map(|capsule| match capsule {
+            NativeCapsuleV1::Ordinary(capsule) => {
+                let body = capsule.body();
+                (&body.successor_state, &body.statement)
+            }
+            NativeCapsuleV1::Suffix(capsule) => {
+                let body = capsule.body();
+                (&body.successor_state, &body.statement)
+            }
         }),
         || provider.credential(slot, 0),
     )?;
@@ -477,7 +494,7 @@ fn source<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1>(
 // positive orphan key cannot own that credential; all selected-source checks remain below.
 // Kept crate-visible for provider-custody regression tests of this exact opening path.
 pub(crate) fn select_enrolled_source<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1>(
-    provider: &mut KagemushaWalletProviderV1<F, P>,
+    provider: &mut NativeProviderV1<F, P>,
     credential: &KagemushaWalletCredentialV1,
     credential_original: &[u8],
     pinned: Option<(KagemushaWalletSlotIdV1, [u8; 32])>,
@@ -486,9 +503,11 @@ pub(crate) fn select_enrolled_source<F: KagemushaWalletFsV1, P: KagemushaWalletP
     for slot in provider.slots()? {
         // Enrollment originals can identify retained custody of another scheme without
         // reconciling it as this provider's wallet. A pinned source may never be excluded.
-        if let Some(intent) = provider.read_intent_for_enrollment_search(&slot)?
-            && &intent.challenge.scheme_id != provider.scheme_id()
-        {
+        let foreign = match provider.read_intent_for_enrollment_search(&slot)? {
+            Some(intent) => &intent.challenge.scheme_id != provider.scheme_id(),
+            None => provider.foreign_enrollment_without_intent(&slot)?,
+        };
+        if foreign {
             if pinned.is_some_and(|(selected, _)| selected == slot) {
                 return Err(Error::SourceChanged);
             }
@@ -534,7 +553,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> PendingWalletOpenV1<F
         reason = "return the exact original custody owner on refusal without allocating a replacement"
     )]
     pub fn begin(
-        provider: KagemushaWalletProviderV1<F, P>,
+        provider: NativeProviderV1<F, P>,
         installed: Arc<InstalledVerifierPackV1>,
         sources: Arc<QualifiedWalletSourcesV1>,
         credential_original: &[u8],
@@ -674,7 +693,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> PendingWalletOpenV1<F
     /// Explicitly abandon this account challenge while retaining the actual unadmitted provider.
     /// Ordinary validation/IO failures never invoke this deliberate cancellation path.
     #[must_use]
-    pub fn abandon(self) -> KagemushaWalletProviderV1<F, P> {
+    pub fn abandon(self) -> NativeProviderV1<F, P> {
         self.provider
     }
 

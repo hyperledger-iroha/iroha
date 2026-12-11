@@ -2,7 +2,8 @@
 use super::*;
 use crate::runtime_credential::load_bounded_runtime_credential_v1;
 use iroha_core::{state::StateReadOnly, tx::AcceptedTransaction};
-use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair, PublicKey};
+use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
+use iroha_data_model::account::AccountClass;
 use iroha_data_model::transaction::{
     FeePaymentIntent, SignedTransaction, TransactionBuilder, TransactionEntrypoint,
 };
@@ -30,35 +31,42 @@ impl NativeTransactions {
         config: &SorafsStreamTokenGatewayNativeConfig,
         qualification: Qualification,
     ) -> Result<Self, Error> {
-        let operator_public = config
-            .operator
-            .try_signatory()
-            .ok_or(Error::BindingMismatch)?;
-        let observer_public = config
-            .observer
-            .try_signatory()
-            .ok_or(Error::BindingMismatch)?;
-        let recorder_public = config
-            .reputation_recorder
-            .try_signatory()
-            .ok_or(Error::BindingMismatch)?;
-        if recorder_public == operator_public
-            || recorder_public == observer_public
-            || recorder_public.algorithm() != Algorithm::Ed25519
+        // Each role is a distinct single-key Ed25519 account whose credential
+        // holds the key that binds it (`AccountId::new(key) == account`). Two
+        // single-key accounts are the same account exactly when their keys are
+        // the same key.
+        let roles = [
+            &config.operator,
+            &config.observer,
+            &config.reputation_recorder,
+        ];
+        if roles
+            .iter()
+            .any(|account| account.class() != AccountClass::SingleKey)
+        {
+            return Err(Error::BindingMismatch);
+        }
+        let is_ed25519 =
+            |account: &AccountId| account.single_key_algorithm() == Ok(Algorithm::Ed25519);
+        if config.reputation_recorder == config.operator
+            || config.reputation_recorder == config.observer
+            || !is_ed25519(&config.reputation_recorder)
             || config.reputation_recorder_credential == config.operator_credential
             || config.reputation_recorder_credential == config.observer_credential
-            || operator_public == observer_public
-            || operator_public.algorithm() != Algorithm::Ed25519
-            || observer_public.algorithm() != Algorithm::Ed25519
+            || config.operator == config.observer
+            || !is_ed25519(&config.operator)
+            || !is_ed25519(&config.observer)
             || config.operator_credential == config.observer_credential
             || config.fee_payment.validate().is_err()
         {
             return Err(Error::BindingMismatch);
         }
-        let operator_key = load_key(&config.operator_credential, operator_public)?;
-        let observer_key = load_key(&config.observer_credential, observer_public)?;
-        let reputation_recorder_key =
-            load_key(&config.reputation_recorder_credential, recorder_public)?;
+        let operator_key = load_key(&config.operator_credential, &config.operator)?;
+        let observer_key = load_key(&config.observer_credential, &config.observer)?;
+        let reputation_recorder_key = load_key(
+            &config.reputation_recorder_credential,
+            &config.reputation_recorder,
+        )?;
         Ok(Self {
             state,
             queue,
@@ -231,7 +239,7 @@ impl NativeTransactions {
                         matches!(entry, TransactionEntrypoint::External(actual) if actual == signed)
                     })
                     && let Ok(index) = u32::try_from(index)
-                    && block.network_output_at(index).is_some()
+                    && block.network_execution_output_at(index).is_some()
                 {
                     // Only a readiness hint. A failed native action also appears in this index.
                     // The purpose-specific opaque Check authenticates success and original rows;
@@ -255,7 +263,9 @@ fn remaining(deadline: Instant) -> Result<Duration, Error> {
         .filter(|value| !value.is_zero())
         .ok_or(Error::Unavailable)
 }
-fn load_key(path: &Path, expected: &PublicKey) -> Result<KeyPair, Error> {
+/// Load the canonical private key at `path` and require its public key to bind
+/// `account` (`AccountId::new(key) == account`).
+fn load_key(path: &Path, account: &AccountId) -> Result<KeyPair, Error> {
     let bytes = load_bounded_runtime_credential_v1(path, 2, 16 * 1024 + 256)
         .map_err(|_| Error::Unavailable)?;
     let text = bytes
@@ -272,7 +282,7 @@ fn load_key(path: &Path, expected: &PublicKey) -> Result<KeyPair, Error> {
         return Err(Error::Unavailable);
     }
     let key = KeyPair::from_private_key(private.0).map_err(|_| Error::Unavailable)?;
-    if key.public_key() != expected {
+    if account.bind_signer_key(key.public_key()).is_err() {
         return Err(Error::BindingMismatch);
     }
     Ok(key)

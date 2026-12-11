@@ -1532,8 +1532,19 @@ fn apply_owned_test_mint(transaction: &mut StateTransaction<'_, '_>, alice: &Ass
 #[test]
 fn original_signed_owner_typed_writes_and_state_application_match_mv_lineage() {
     with_signed_quantity_block(|block, alice, _, call| {
+        let original_context = block.fastpq_quantity_candidate.entries[&call].context;
         let mut transaction = block.transaction();
         let prepared = prepare_owned_test_mint(&mut transaction, alice, call);
+        let tape = prepared.archive.as_ref().unwrap().tape.wire();
+        assert_eq!(tape.context, original_context);
+        assert_eq!(
+            tape.effects[1].authority_digest,
+            crate::fastpq::authority_digest(&ALICE_ID)
+        );
+        assert_eq!(
+            tape.effects[1].authorization_context,
+            Hash::new(b"quantity-write-owner-regression")
+        );
         transaction
             .apply_with_quantity_candidate(Ok(prepared), |transaction| {
                 apply_owned_test_mint(transaction, alice);
@@ -2667,6 +2678,68 @@ fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_w
             block.fastpq_quantity_candidate.require_complete(),
             Err(QuantityCaptureIssue::IncompleteCoverage)
         );
+    });
+}
+
+#[test]
+fn original_quantity_census_reuses_only_unmetered_frozen_tapes_and_checks_the_live_journal() {
+    use super::source_census::{QuantitySourceCensusState, TAPE_MEASUREMENTS};
+    with_sealed_quantity_source_census(|block, _, _, _| {
+        let QuantitySourceCensusState::Sealed(census) =
+            &block.fastpq_quantity_candidate.source_census
+        else {
+            panic!("original census retained");
+        };
+        let initial = TAPE_MEASUREMENTS.get();
+        let archive = census.retained_archive_for_work(block).unwrap();
+        assert!(
+            block
+                .fastpq_quantity_candidate
+                .entries
+                .retains_frozen(&archive)
+        );
+        assert_eq!(TAPE_MEASUREMENTS.get(), initial);
+
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            census.retained_archive_for_work(block).unwrap();
+        });
+        assert_eq!(TAPE_MEASUREMENTS.get() - initial, census.entries().len());
+
+        let before_encode_meter = TAPE_MEASUREMENTS.get();
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        };
+        norito::core::with_bounded_encode_work(limits, || {
+            census.retained_archive_for_work(block).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            TAPE_MEASUREMENTS.get() - before_encode_meter,
+            census.entries().len()
+        );
+
+        // Model a damaged independent journal below the public State seal. The
+        // exact same retained tape must still fail even on the unmetered path.
+        block
+            .fields
+            .as_mut()
+            .unwrap()
+            .fastpq_quantity_candidate
+            .commitments
+            .invalidate();
+        let QuantitySourceCensusState::Sealed(census) =
+            &block.fastpq_quantity_candidate.source_census
+        else {
+            panic!("original census retained");
+        };
+        assert!(matches!(
+            census.retained_archive_for_work(block),
+            Err(QuantityCaptureIssue::InvalidFacts)
+        ));
     });
 }
 

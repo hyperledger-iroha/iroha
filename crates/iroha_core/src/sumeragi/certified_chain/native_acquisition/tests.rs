@@ -6,6 +6,7 @@ use crate::{
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
 use iroha_allocation::AllocationRefusal;
+use ivm_abi::error::VmDeferral;
 use norito::core::DecodeBudgetContext;
 
 #[test]
@@ -142,7 +143,7 @@ fn native_storage_mapper_retains_actual_scoped_and_physical_causes_without_alloc
     assert_eq!(owner.decode_refusal(), Some(&original));
     assert!(owner.allocation_refusal().is_none());
     assert!(owner.allocator_refusal().is_none());
-    let ivm::VMError::DecodeDeferred(exported) = owner.into_vm_error() else {
+    let ivm::VMError::Deferred(VmDeferral::DecodeDeferred(exported)) = owner.into_vm_error() else {
         panic!("same original decoder owner");
     };
     assert_eq!(exported, original);
@@ -176,7 +177,8 @@ fn native_storage_mapper_retains_actual_scoped_and_physical_causes_without_alloc
         ivm::error::ExecutionDeferral::AllocationUnavailable
     );
     assert!(owner.allocation_refusal().is_none());
-    let ivm::VMError::AllocatorDeferred(original) = owner.into_vm_error() else {
+    let ivm::VMError::Deferred(VmDeferral::AllocatorDeferred(original)) = owner.into_vm_error()
+    else {
         panic!("typed original allocator refusal");
     };
     assert!(
@@ -467,4 +469,49 @@ fn native_counter_actual_physical_refusal_retains_source_and_maps_original_typed
     drop(body);
     drop(acquisition);
     assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding() {
+    let _state_retirement = crossbeam_epoch::pin();
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    chain.commit_at(2_000, Vec::new());
+    let view = chain.state().view();
+    let budget = view.execution_budget();
+    let index = NonZeroUsize::new(2).unwrap();
+    let expected = *view.block_hashes().get(1).unwrap();
+    let mut donor = NativeCarrierAcquisition::new_owned(
+        view.kura_handle(),
+        index,
+        expected,
+        budget.clone(),
+        usize::MAX,
+    );
+    assert!(
+        donor.adopt_delivered(usize::MAX).is_none(),
+        "an undelivered acquisition lends nothing"
+    );
+    let body = donor.complete().unwrap();
+    let adopted = donor.adopt_delivered(usize::MAX).unwrap();
+    assert!(adopted.delivered, "the adopter owns a delivered body");
+    assert!(
+        adopted.bytes.is_none() && adopted.decoded.is_none() && adopted.decoder.is_none(),
+        "the adopter neither reads nor decodes the frame"
+    );
+    assert!(adopted.matches_owner(chain.kura(), 2, expected, &budget));
+    adopted.recheck_original_source().unwrap();
+    assert!(
+        adopted.adopt_delivered(usize::MAX).is_some(),
+        "an adopter selects the same original slot"
+    );
+
+    let mut borrowed =
+        NativeCarrierAcquisition::new(chain.kura(), index, expected, budget.clone(), usize::MAX);
+    let borrowed_body = borrowed.complete().unwrap();
+    assert_eq!(borrowed_body.hash(), expected);
+    assert!(
+        borrowed.adopt_delivered(usize::MAX).is_none(),
+        "a borrowed storage owner cannot back an owned adopter"
+    );
+    drop((adopted, donor, body, borrowed, borrowed_body));
 }

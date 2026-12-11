@@ -494,7 +494,7 @@ evidence.
   metadata before backend verifier dispatch; Core
   STARK verifier-dispatch and preverify coverage now pin those generic
   rejections before backend-native proof decoding or dedup/cache admission.
-  Under `zk-stark`, Core also decodes Soracloud FHE input-admission,
+  Core also decodes Soracloud FHE input-admission,
   bootstrap-key, full-bootstrap material, and full-bootstrap execution native
   `StarkVerifyEnvelopeV1` payloads before backend verification and
   adversarially rejects drift across transcript label, domain tag, AIR section
@@ -532,7 +532,7 @@ evidence.
 	  and material/execution generic AIR drift, so cache hits cannot bypass native
 	  envelope binding, verifier-owned material checks, the required material
 	  context, or the dedicated arithmetic-AIR boundary.
-  `zk-stark` full-bootstrap fixtures now install governed artifact-backed
+  The full-bootstrap fixtures now install governed artifact-backed
   STARK verifier keys and generate backend-verified binding-AIR
   `OpenVerifyEnvelope` payloads only as rejection fixtures: the active
   full-bootstrap material and execution verifier gates reject them before
@@ -3052,10 +3052,8 @@ evidence.
   `Result` paths instead of panic-only assertions, and ML-KEM 12-bit
   coefficient validators now reject partial byte groups as `BadEncoding`
   instead of relying on debug-only divisibility assertions;
-  Kotlin/Java Connect X25519 direction-key derivation now maps provider
-  low-order agreement failures into `ConnectProtocolException`, while the
-  native Connect bridge FFI rejects the same low-order peer key without touching
-  output buffers;
+  Kotlin/Java Connect and the native Connect bridge validate ML-KEM-768
+  inputs before deriving directional session keys.
   Kotlin/Java Connect nonce, frame/envelope codec, and queue journal paths now
   reject negative signed sequence values before nonce/AAD construction,
   encoding, decode handoff, or journal persistence, high-bit `uint64` frame
@@ -6338,6 +6336,13 @@ redistributable schemas, and official trust/revocation bundles.
   parallel execution, or both. Use the matrix runner for every optimization
   step and require the consensus liveness gate to stay green before accepting a
   higher-throughput result.
+  The Iroha 3 national service target is **20,000 independently signed,
+  committed transactions per second with p95 latency at most one second**.
+  Measure each scheduled arrival through its authenticated committed result,
+  including queueing and proof verification. Bind the offered transaction
+  hashes to the run before load starts, reconcile every offer and report
+  sustained commits across the steady window. The May campaign above measured
+  block cadence and ingress acceptance. End-to-end qualification remains open.
 - Keep hardening the actor-owned vNext round state now that the standalone
   runtime reactor boundary is gone. vNext control frames, body-backed proposal
   acceptance, DA/RBC availability handoffs, timeout ticks, validation worker

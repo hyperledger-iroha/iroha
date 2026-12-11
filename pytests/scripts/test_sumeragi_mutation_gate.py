@@ -509,6 +509,64 @@ def test_mutation_ids_select_one_rule_across_all_implementation_owners():
             assert name.rsplit("::", 1)[-1] in row, (identifier, name)
 
 
+def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls():
+    """Slice 4 rules (ballot design section 12.3): one owner and one causal control each."""
+    expected = {
+        "HC812": ("governance/parliament_anonymous/ballot_input.rs",
+                  "a_charge_that_does_not_fit_takes_nothing",
+                  "crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs"),
+        "HC813": ("queue/anonymous_ballots.rs",
+                  "an_identity_has_one_verified_pending_holder_until_its_carrier_leaves",
+                  "crates/iroha_core/src/queue/anonymous_ballots.rs"),
+        "HC814": ("sumeragi/lanes/routing.rs",
+                  "an_anonymous_ballot_routes_to_lane_zero_only_where_the_global_root_installs_the_family",
+                  "crates/iroha_core/src/sumeragi/lanes/routing.rs"),
+        "HC815": ("state/output_network.rs",
+                  "a_ballot_needs_a_block_whose_governance_pass_ran_parliaments_items",
+                  "crates/iroha_core/src/state/output_network_ballot_tests.rs"),
+    }
+    registered = gate.index_mutations(gate.CORE_MUTATIONS)
+    source = gate.REPO / "crates/iroha_core/src"
+    owners = {identifier: set() for identifier in expected}
+    for path in source.rglob("*.rs"):
+        for identifier in re.findall(r'sumeragi_core_mutation\s*=\s*"([^"]+)"', path.read_text()):
+            if identifier in owners:
+                owners[identifier].add(path.relative_to(source).as_posix())
+    spec = (ROOT / "specs/sumeragi.md").read_text()
+    for identifier, (owner, control, panic_source) in expected.items():
+        assert owners[identifier] == {owner}
+        rule = registered[identifier]
+        assert len(rule.tests) == 1 and rule.tests[0].rsplit("::", 1)[-1] == control
+        assert not rule.scenarios
+        (cause,) = rule.causes
+        assert cause.source == panic_source and cause.cause and not cause.worker_thread
+        # The control asserts the registered cause in the file the panic is attributed to.
+        assert cause.cause.split(", scope:")[0].split(": false")[0] in (gate.REPO / panic_source).read_text()
+        row = re.search(rf"^\| {identifier} \| .+$", spec, re.MULTILINE)
+        assert row is not None and rule.tests[0] in row.group(0)
+        # The switch is a test-only fault: it never exists in a shipping build.
+        text = (source / owner).read_text()
+        assert f'cfg!(all(test, sumeragi_core_mutation = "{identifier}"))' in text
+        assert f"SPEC: §13.4 {identifier}" in text
+
+
+def test_visible_commit_marker_has_a_sync_recovery_control():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC816"]
+    name = "visible_marker_requires_successful_directory_sync_before_acknowledgement"
+    assert rule.tests == ("kura::tests::" + name,)
+    (cause,) = rule.causes
+    assert cause.source == "crates/iroha_core/src/kura/tests/13_manifests_and_fsync.rs"
+    control = (ROOT / cause.source).read_text().split("fn " + name + "()", 1)[1].split("#[test]", 1)[0]
+    assert cause.cause in control
+    assert "for failures in [1, 2]" in control
+    assert "DaBlockRewriteCommitStateUnknown" in control
+    assert "reopened.prepare_strict_journals(true).unwrap()" in control
+    owner = (ROOT / "crates/iroha_core/src/kura.rs").read_text()
+    assert 'cfg!(all(test, sumeragi_core_mutation = "HC816"))' in owner
+    row = re.search(r"^\| HC816 \| .+$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE)
+    assert row and rule.tests[0] in row.group(0)
+
+
 def test_core_custody_mutations_have_distinct_source_owners():
     expected = {
         "HC120": {"sumeragi/evidence_history.rs"},
@@ -990,6 +1048,24 @@ def test_sccp_preflight_mutations_require_exact_owned_causes(identifier, control
     assert not gate.has_switch(identifier)
 
 
+def test_native_execution_rollback_credit_mutation_requires_worker_owned_repeat_dispatch_cause():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC983"]
+    name = ("sumeragi::executor::uid_binding_retry_tests::"
+            "native_worker_binding_rollback_cannot_repeatedly_dispatch_without_external_release")
+    cause = "whole execution rollback repeatedly wakes the same native job without external credit return"
+    source = "crates/iroha_core/src/sumeragi/executor_uid_binding_retry_tests.rs"
+    join_source = "crates/iroha_core/src/sumeragi/executor_publication_tests.rs"
+    assert rule.tests == (name,)
+    assert rule.causes == (gate.ExpectedFailure(
+        cause, source, worker_thread="sumeragi-publication-test",
+        join_source=join_source, join_message="publication worker fixture: Any { .. }"),)
+    body = named_rust_function((ROOT / source).read_text(), name.rsplit("::", 1)[-1])
+    assert f'"{cause}"' in body
+    assert "publication worker fixture" in (ROOT / join_source).read_text()
+    assert gate.has_switch("HC983", core=True)
+    assert not gate.has_switch("HC983")
+
+
 def test_core_decode_refusal_classifier_gate_retains_global_and_inner_format_rejections():
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC33"]
     assert rule.tests == (
@@ -1457,11 +1533,12 @@ def test_physical_history_contention_ignores_logical_membership_release():
     assert 'sumeragi_core_mutation = "HC73"' in source.read_text()
 
 
-def test_opaque_host_and_replay_preserve_signed_staking_authority():
+def test_opaque_host_and_replay_preserve_signed_staking_and_selected_sorafs_authority():
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC66"]
     assert rule.tests == (
         'executor::opaque_monetary_tests::raw_ivm_staking_trigger_requires_signed_monetary_plan',
         'executor::opaque_monetary_tests::supplied_proved_staking_effects_require_signed_monetary_plan',
+        'smartcontracts::isi::sorafs_authority::tests::delegated_trigger_cannot_exercise_selected_holder_credit_authority',
     )
     assert not rule.scenarios
     assert gate.has_switch("HC66", core=True)
@@ -2522,6 +2599,42 @@ def test_main_report_preserves_strict_and_error_semantics_of_grouped_scenarios(
     assert len(report['mutations'][0]['scenario']['steps']) == 2
     assert report['summary']['scenario_missed'] == ([mu.id] if scenario_statuses == ('pass', 'pass') else [])
     assert report['summary']['error'] == ([mu.id] if verdict == 'error' else [])
+
+
+@pytest.mark.parametrize('held_name,skip_baseline,refused', [
+    ('baseline.build.runtime.json', False, True),
+    ('baseline.build.log', True, False),
+    ('SYNTHETIC_A.build.runtime.json', True, True),
+    ('SYNTHETIC_A.named.log', False, True),
+    ('SYNTHETIC_AB.build.log', True, False),
+])
+def test_main_refuses_a_target_holding_earlier_evidence_before_writing(
+    monkeypatch, tmp_path, held_name, skip_baseline, refused
+):
+    """A rerun into an earlier campaign's target directory must not truncate its evidence."""
+    mu = gate.m('SYNTHETIC_A', 'fixture', ['tests::named'])
+    monkeypatch.setattr(gate, 'MUTATIONS', [mu, gate.m('SYNTHETIC_AB', 'fixture', ['tests::other'])])
+    monkeypatch.setattr(gate, 'has_switch', lambda *args, **kwargs: True)
+    built = []
+    monkeypatch.setattr(gate, 'build', lambda *args: built.append(args) or gate.Step(status='pass'))
+    monkeypatch.setattr(gate, 'run_step', lambda *args, **kwargs: gate.Step(
+        status='fail', selected=['tests::named'], ran=['tests::named'], failed=['tests::named']))
+    logs = tmp_path / 'logs'
+    logs.mkdir()
+    (logs / held_name).write_bytes(b'run 1 evidence\n')
+    monkeypatch.setattr(sys, 'argv', ['sumeragi_mutation_gate.py', '--jobs', '1', '--fast',
+                                    '--only', 'SYNTHETIC_A', '--target-dir', str(tmp_path),
+                                    *(['--skip-baseline'] if skip_baseline else [])])
+    if refused:
+        with pytest.raises(SystemExit) as exit_info:
+            gate.main()
+        assert exit_info.value.code == 2
+        assert built == []
+        assert not (tmp_path / 'report.json').exists()
+    else:
+        gate.main()
+        assert built
+    assert (logs / held_name).read_bytes() == b'run 1 evidence\n'
 
 
 def test_grouped_substring_discovery_preserves_extra_and_overlapping_actual_names(monkeypatch, tmp_path):
@@ -4012,7 +4125,9 @@ def test_retained_cell_revision_mutations_bind_actual_core_pair_and_exact_contro
         assert "revision.retained_read_matches_source(source)" in implementation
         assert "revision: Option<mv::cell::FrozenDetachedRead<MusubiResolverIndexRevisionV1>>" in implementation
     else:
-        cell = implementation.split("impl<V: Value", 1)[1]
+        cell_impl = "CellField<'_, V, C> {"
+        assert implementation.count(cell_impl) == 1
+        cell = implementation.split(cell_impl, 1)[1]
         assert "original.matches_read(source)" in cell
         assert "original.try_into_detached()" in cell
         assert "self.phase = Some(Phase::Reading(original))" in cell
@@ -4429,7 +4544,8 @@ def test_detached_native_amx_source_has_exact_transfer_mutation_and_control():
     record = tracker_source.split("pub fn verify_record(", 1)[1].split("/// Apply a handoff proof", 1)[0]
     assert "result_scope: CertifiedResultScope" in constructor
     assert "instance,result_scope,current:anchor,previous:None," in re.sub(r"\s+", "", constructor)
-    assert "CertifiedResultV1::decode(&block.result_preimage,self.result_scope)" in re.sub(r"\s+", "", verifier)
+    decode = "CertifiedResultV1::decode_with_validation(&block.result_preimage, self.result_scope, &mut validation,)"
+    assert re.sub(r"\s+", "", decode) in re.sub(r"\s+", "", verifier)
     assert "&self,proof:&AmxRecordProofV1" in re.sub(r"\s+", "", record)
     assert "self.verify_record_with_contexts(proof, &[])" in record
     assert "let verified = self.verify_block_with_contexts(&proof.block, decision_contexts)?;" in record
@@ -4648,9 +4764,9 @@ def test_checkpoint_status_preserves_g1_h2_and_internal_full_prefix_boundaries()
     source = (ROOT / "crates/iroha_torii/src/lib_pipeline_handlers.rs").read_text()
     selected = source.split("fn read_pipeline_transaction_carrier(", 1)[1].split("\nfn ", 1)[0]
     assert "read_pipeline_execution_carrier(app, anchor.height)" in selected
-    wrapper = named_rust_function(source, "read_pipeline_execution_carrier")
-    assert "read_pipeline_execution_carrier_within(app, height, work, bytes)" in wrapper
-    http = named_rust_function(source, "read_pipeline_execution_carrier_within")
+    http = named_rust_function(source, "read_pipeline_execution_carrier")
+    assert "let work = routing::app_query_limits().max_fetch_size;" in http
+    assert "let bytes = iroha_core::smartcontracts::isi::tx::transaction_history_byte_limit(work);" in http
     assert "HistoryProducerOwner::authentication_read(app)?" in http
     assert "read_execution_carrier_under_owner(app, owner, height, work, bytes)" in http
     assert "or_else" not in http and "unwrap_or" not in http
@@ -6094,7 +6210,7 @@ def test_account_cause_mutation_owns_all_actual_parser_address_projections():
     assert parser.count('AccountIdParseError::from_address_error') == 1
     assert 'address::parse_account_literal(input).map_err(|error| match error' in parser
     assert 'error => AccountIdParseError::from_address_error(error)' in parser
-    assert 'Ok(Self { controller })' in parser
+    assert 'Ok(Self::from_embedded_controller(controller))' in parser
     address = (ROOT / "crates/iroha_data_model/src/account/address.rs").read_text()
     entry = named_rust_function(address, "parse_account_literal")
     assert 'decode::account_literal(input, &decode::Ordinary)?.to_account_controller()' in entry
@@ -6409,7 +6525,8 @@ def test_json_scoped_attempt_delegates_original_error_to_existing_hc32_owner():
     assert len(rule.tests) == 31
     assert negative not in rule.tests
     source = (ROOT / 'crates/iroha_core/src/execution_attempt.rs').read_text()
-    start = source.index('pub(crate) fn json_decode_attempt_error<E>(')
+    # Public since the node's runtime-checkpoint receiver classifies its transport JSON with it.
+    start = source.index('pub fn json_decode_attempt_error<E>(')
     stop = source.index('pub(crate) fn genesis_read_attempt_error<E>(', start)
     decoder = source[start:stop]
     assert 'norito::json::Error::ScopedDecodeResource(original)' in decoder
@@ -6924,11 +7041,16 @@ def test_native_cursor_output_retention_has_original_owner_and_causal_control():
     assert "ProofError::Deferred(_)" in mutation and "self.projecting = None;" in mutation
     compact = re.sub(r"\s+", "", source)
     for obligation in (
-        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current)?",
+        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current, typed)?",
         "if original.native_height == target", "drop(completed)",
         "checkpoint: Option<SumeragiFinalityCheckpoint>", "carrier: Option<Carrier>",
         "admit_verification_slot(budget).map_err(ProofError::from)?",
-        "coherent_height(view)? != current", "authenticated.block().hash() != *hash",
+        "if !typed { return coherent_height(view).map(Cut::Continue); }",
+        "let cut = captured_cut(view, typed)?;",
+        "let captured = match cut { Cut::Continue(count) => count, Cut::Break(cut) => cut.height, };",
+        "if captured != current", "authenticated.block().hash() != *hash",
+        "Ok(match cut { Cut::Continue(_) => None, Cut::Break(cut) => Some(cut), })",
+        "if let Some(cut) = completed? { return Ok(Projection::Superseded(cut)); }",
         "receipt.result() != authenticated.result()", "receipt.id().0.as_ref() != authenticated.context_id().as_ref()",
         "read_frame(durable.clone(), *height, authenticated.root_scope())",
         "receipt.block_hash() != authenticated.block().hash()", "receipt.core_hash() != authenticated.core_hash()",
@@ -7078,7 +7200,11 @@ def test_sccp_control_mutation_preserves_original_cause_and_pause_owner(mid, own
     compact = re.sub(r"\s+", "", source)
     assert f'all(test,{needle.replace(" ", "")})' in compact
     if mid == "HC237":
-        effect = named_rust_function(source, "enact")
+        parliament = named_rust_function(source, "enact")
+        assert re.sub(r"\s+", "", parliament).split("{", 1)[1] == (
+            "enact_as(state_transaction,Enactor::Parliament,certificate_id,effect_hash,s0,proposal,)}"
+        )
+        effect = named_rust_function(source, "enact_as")
         compact_effect = re.sub(r"\s+", "", effect)
         assert "letcertificate_id={let_=certificate_id;proposal_id};" in compact_effect
         assert "ControlCauseV1::from_parliament(certificate_id,effect_hash)?" in compact_effect
@@ -7152,13 +7278,14 @@ def test_sccp_parliament_boundary_owns_certificate_checks_and_requires_original_
         "attempt.attempt().status != GovernanceAttemptStatusV1::Certified",
         "certificate.validate()",
         "certificate.enact_at_height != current_height",
-        "ensure_certificate_only_proposal_v1(proposal_id, &proposal, state_transaction)?",
-        "validate_proposal_bindings_v1(&proposal.kind)",
+        "ParliamentProposalHost::resolve(&state_transaction.world, proposal_id)?",
+        "proposal.validate_record(crate::state::GovernanceProposalStatus::Proposed, state_transaction,)?",
+        "proposal.validate_bindings(&attempt)",
         "certificate.proposal_content_id != attempt.proposal_content_id()",
         "certificate.governance_attempt_id != governance_attempt_id",
         "certificate.governance_attempt_sequence != attempt.attempt().sequence",
-        "certificate.effect_preimage_hash != proposal.kind.effect_preimage_hash_v1()",
-        "proposal.kind.fingerprint() != proposal_id",
+        "certificate.effect_preimage_hash != proposal.effect_hash()",
+        "proposal.fingerprint() != proposal_id",
     ):
         assert re.sub(r"\s+", "", obligation) in context
     executor = named_rust_function(world, "execute_due_parliament_certificate_v1")
@@ -7166,14 +7293,33 @@ def test_sccp_parliament_boundary_owns_certificate_checks_and_requires_original_
     assert "exact_due_parliament_certificate_context_v1(governance_attempt_id,state_transaction)?" in compact_executor
     assert "observed_head!=certificate.expected_head" in compact_executor
     assert executor.index("exact_due_parliament_certificate_context_v1(") < executor.index("observed_head != certificate.expected_head")
-    assert executor.index("observed_head != certificate.expected_head") < executor.index("apply_parliament_proposal_effect_v1(")
+    assert executor.index("observed_head != certificate.expected_head") < executor.index("proposal.apply_effect(")
+
+    # The selected proposal host must preserve every baseline certificate check
+    # and effect dispatch; changing the caller alone is not enough evidence.
+    host = (core / "smartcontracts/isi/world_authority_host.rs").read_text()
+    for function, baseline_obligation in (
+        ("validate_record", "Self::Baseline(r) => { ensure_certificate_only_proposal_status_v1(self.fingerprint(), r, status, tx) }"),
+        ("validate_bindings", "Self::Baseline(r) => attempt.validate_proposal_bindings_v1(&r.kind)"),
+        ("fingerprint", "Self::Baseline(r) => r.kind.fingerprint()"),
+        ("effect_hash", "Self::Baseline(r) => r.kind.effect_preimage_hash_v1()"),
+        ("expected_head", "Self::Baseline(r) => parliament_expected_head_v1(&r.kind, tx)"),
+        ("apply_effect", "Self::Baseline(r) => { apply_parliament_proposal_effect_v1(self.fingerprint(), r, certificate, tx) }"),
+    ):
+        body = re.sub(r"\s+", "", named_rust_function(host, function))
+        assert re.sub(r"\s+", "", baseline_obligation) in body
 
     governance = (core / "smartcontracts/isi/sccp/governance.rs").read_text()
     enact = named_rust_function(governance, "enact")
     signature = enact.split("->", 1)[0]
     assert "GovernanceCertificateV1" not in enact and "GovernanceCertificateId" not in enact
     assert "certificate_id:[u8;32],effect_hash:[u8;32],s0:GovernanceAnchorV1,proposal:&SccpGovernanceProposalV1," in re.sub(r"\s+", "", signature)
-    assert "apply_action(state_transaction,action,proposal_id,cause,s0)" in re.sub(r"\s+", "", enact)
+    assert re.sub(r"\s+", "", enact).split("{", 1)[1] == (
+        "enact_as(state_transaction,Enactor::Parliament,certificate_id,effect_hash,s0,proposal,)}"
+    )
+    effect = named_rust_function(governance, "enact_as")
+    assert "GovernanceCertificateV1" not in effect and "GovernanceCertificateId" not in effect
+    assert "apply_action(state_transaction,enactor,action,proposal_id,cause,s0)" in re.sub(r"\s+", "", effect)
     action = re.sub(r"\s+", "", named_rust_function(governance, "apply_action"))
     assert action.count("super::fast_pause::lift(") == 2
     assert "SccpFastPausePartV1::Taira,s0,)?" in action
@@ -7241,7 +7387,10 @@ def test_sccp_registration_and_anchor_mutations_keep_exact_owners_and_failures(m
     if mid == "HC400":
         registration = named_rust_function(source, "register_route")
         compact_registration = re.sub(r"\s+", "", registration)
-        assert 'if!(cfg!(all(test,sumeragi_core_mutation="HC400"))||gates.0&&gates.1)' in compact_registration
+        assert (
+            'if!(cfg!(all(test,sumeragi_core_mutation="HC400"))||enactor==Enactor::Operator||gates.0&&gates.1)'
+            in compact_registration
+        )
         assert registration.index("registration::validate_available(") < registration.index(needle)
         assert registration.index(needle) < registration.index("store::routes::insert(")
         assert '#[cfg(test)]letgates=tests::LAUNCH_GATES.with(' in compact_registration
@@ -7259,10 +7408,14 @@ def test_sccp_registration_and_anchor_mutations_keep_exact_owners_and_failures(m
                                       (iface, "parliament_binding_ballot_available")):
             assert named_rust_function(gate_source, function).split("{", 1)[1].strip() == "false\n}"
     else:
-        enact = named_rust_function(source, "enact")
+        parliament = named_rust_function(source, "enact")
+        assert re.sub(r"\s+", "", parliament).split("{", 1)[1] == (
+            "enact_as(state_transaction,Enactor::Parliament,certificate_id,effect_hash,s0,proposal,)}"
+        )
+        enact = named_rust_function(source, "enact_as")
         compact_enact = re.sub(r"\s+", "", enact)
         assert '#[cfg(all(test,sumeragi_core_mutation="HC401"))]lets0={let_=s0;GovernanceAnchorV1{height:0,position:0,timestamp_ms:0,}};' in compact_enact
-        assert "apply_action(state_transaction,action,proposal_id,cause,s0)" in compact_enact
+        assert "apply_action(state_transaction,enactor,action,proposal_id,cause,s0)" in compact_enact
         assert "forpartin[Part::Taira,Part::Destination{revision:1}]" in compact_control
         for anchor in ("(1,u32::MAX,false)", "(2,4,false)", "(2,5,false)", "(2,6,true)", "(3,0,true)"):
             assert anchor in compact_control
@@ -7531,7 +7684,12 @@ def test_fast_pause_lapse_mutation_retains_exact_global_native_controls():
         assert "control_chain(false)" in body
     assert "mod lapse_tests;" in (core / "smartcontracts/isi/sccp/read/native/control_producer_tests.rs").read_text()
     state = (core / "state.rs").read_text()
-    assert state.index("Self::apply_block_start_parliament_enactments(&mut sb, now_h)?") < state.index("pause_lifecycle::lapse_after_enactments(&mut sb)")
+    # The baseline enactments run inside the positioned governance pass, before G4's lapse.
+    enactments = ("governance_start::run(&mut sb, |sb| {\n"
+                  "            Self::apply_block_start_parliament_enactments(sb, now_h)\n"
+                  "        })?;")
+    assert state.count(enactments) == 1
+    assert state.index(enactments) < state.index("pause_lifecycle::lapse_after_enactments(&mut sb)")
     rows = re.findall(r"^\| HC246 \|.*$", (ROOT / "specs/sumeragi.md").read_text(), re.M)
     assert len(rows) == 1 and all(name in rows[0] for name in rule.tests)
 
@@ -7859,6 +8017,10 @@ def test_authenticated_proposer_time_rejects_unrelated_execution_outcome(outcome
      "amx_relay::tests::growing_source_tip_cannot_starve_pending_original_handoff_retry",
      "crates/irohad/src/amx_relay.rs",
      "continuous source growth must not starve bounded retry of the original handoff"),
+    ("HC811", True,
+     "amx_relay::tests::restarted_route_visits_pending_epoch_boundaries_before_ordinary_heights",
+     "crates/irohad/src/amx_relay.rs",
+     "a restarted route must visit pending epoch boundaries before ordinary heights"),
 ])
 def test_native_amx_handoff_mutations_require_exact_recovery_regressions(
     mutation, daemon, test, path, cause
@@ -8655,7 +8817,9 @@ def test_native_append_physical_state_refusal_keeps_actual_driver_release_owner(
     assert owners == {"sumeragi/driver/mod.rs"}
     authority = (root / "sumeragi/runtime_availability.rs").read_text()
     compact = re.sub(r"\s+", "", authority)
-    assert compact.count("try_view_once().map_err(state_view_error)?") == 2
+    # Construction, schedule resolution and the portable-startup checkpoint headers each
+    # take one non-blocking State view; none waits on a blocking `view()`.
+    assert compact.count("try_view_once().map_err(state_view_error)?") == 3
     assert "letview=state.view();" not in compact and "letview=self.state.view();" not in compact
     assert "io::Error::new(kind,error).into()" in compact
     driver = (root / "sumeragi/driver/mod.rs").read_text()
@@ -8671,7 +8835,10 @@ def test_native_append_physical_state_refusal_keeps_actual_driver_release_owner(
                        "scheduler.next(u64::MAX - 1)", "Arc::ptr_eq(&original, &append)",
                        "drop(state.crypto.read())", "drop(blocker)", "worker.join()"):
         assert re.sub(r"\s+", "", obligation) in re.sub(r"\s+", "", controls)
-    assert "if !self.appended" in fixture and "self.appended = true" in fixture
+    publish = fixture.split("pub fn publish(&mut self, signers: Signers)", 1)[1]
+    retry = publish.index("while !self.appended {")
+    assert retry < publish.index("match self.append_prepared()", retry) < publish.index("self.chain.executor.commit", retry)
+    assert "self.chain.blocks.append(&self.block, qc)?;\n        self.appended = true;" in fixture
     assert "super::driver::run_original_append_for_test" in fixture
     assert "AllocationBudget::new" not in controls and "set_limit_bytes" not in controls
     rows = re.findall(r"^\| HC275 \|.*$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE)
@@ -10085,7 +10252,12 @@ def test_p2p_constructor_mutation_owns_exact_refusal_controls_and_source_order()
     assert compact.index("super::writer_partitions(maximum,limits)?") < compact.index(late)
     assert 'letpeer_matches=source.peer==*peer.id();' in compact
     assert 'letpeer_matches=transport.source.peer==*peer.id();' in compact
-    assert "record::encrypted_len::<E>(0)?>64" in compact
+    reading = "Reading::new(ncore::archived_payload_align::<T>(),record::encrypted_len::<E>(0)?,)?"
+    assert compact.index(reading) < compact.index(late)
+    assert "const MAX_CRYPTO_OVERHEAD: usize = 64;" in texts["peer/receive_credit.rs"]
+    reader = source.split("impl Reading {", 1)[1].split("Ok(Self {", 1)[0]
+    assert "if crypto_overhead > MAX_CRYPTO_OVERHEAD" in reader
+    assert "return Err(Error::Format);" in reader
     manifest = (root / "Cargo.toml").read_text()
     assert "mutation-testing = []" in manifest and "/mutation-testing" not in manifest
     build = (root / "build.rs").read_text()
@@ -11383,6 +11555,14 @@ def test_incoming_read_mutation_kill_requires_exact_completed_native_cause(monke
     assert result["verdict"] == verdict, result
 
 
+def execution_attempt() -> str:
+    """The one attempt `run_execution_with_finisher` runs inside its State-pool credit scope."""
+    executor = (ROOT / "crates/iroha_core/src/sumeragi/executor.rs").read_text()
+    wrapper = named_rust_function(executor, "run_execution_with_finisher")
+    assert wrapper.count("self.run_attempt_with_finisher(") == 1
+    return named_rust_function(executor, "run_attempt_with_finisher")
+
+
 def test_incoming_execution_uses_one_scoped_merge_algorithm_and_explicit_native_cleanup():
     lanes = ROOT / "crates/iroha_core/src/sumeragi/lanes"
     merge = (lanes / "merge.rs").read_text()
@@ -11402,7 +11582,7 @@ def test_incoming_execution_uses_one_scoped_merge_algorithm_and_explicit_native_
     fields = re.findall(r"pub\(super\) (\w+): ([^,]+),", coordinates)
     assert fields == [("instance", "Hash32"), ("height", "u64"), ("view", "u64"),
                       ("block_hash", "Hash32"), ("scope", "lanes::ProposalReadScope")]
-    execution = named_rust_function((ROOT / "crates/iroha_core/src/sumeragi/executor.rs").read_text(), "run_execution_with_finisher")
+    execution = execution_attempt()
     assert execution.index("if attempt.source != *block") < execution.index("self.retain_incoming_lane_reads(")
     assert execution.index("block.source().config() != &configured") < execution.index("self.retain_incoming_lane_reads(")
     assert execution.index("proposal_matches_header(") < execution.index("self.retain_incoming_lane_reads(")
@@ -12121,7 +12301,7 @@ def test_semantic_parent_qc_custody_controls_have_unique_sources_and_exact_cause
     for name in ("verify_parent_service_at", "authenticate"):
         body = named_rust_function(source, name)
         assert "decode_canonical" not in body
-    worker = named_rust_function((ROOT / "crates/iroha_core/src/sumeragi/executor.rs").read_text(), "run_execution_with_finisher")
+    worker = execution_attempt()
     assert worker.index("prepare_proposal_qc") < worker.index("validate_sumeragi_block")
 
 
@@ -12181,7 +12361,7 @@ def test_parent_service_signer_rules_bind_original_custody_and_exact_native_caus
         body = named_rust_function(relation, name)
         assert "verify_parent_service_relation" in body
         assert "decode_canonical" not in body
-    worker = named_rust_function((ROOT / "crates/iroha_core/src/sumeragi/executor.rs").read_text(), "run_execution_with_finisher")
+    worker = execution_attempt()
     assert worker.index("prepare_proposal_qc") < worker.index("validate_sumeragi_block")
 
 
@@ -12308,7 +12488,7 @@ def test_execution_prefix_mutation_pins_actual_retained_charge_and_native_cause(
     ), "original unresolved or applied custody must refuse a fresh signature after journal reset"),
     ("HC490", "pending_custody.rs", "pending_custody/tests.rs", (
         "amx_relay::pending_custody::tests::cold_full_ordinary_custody_preserves_capacity_for_one_exact_handoff_group",
-    ), "a full ordinary pool must not strand its prerequisite handoff"),
+    ), "a full ordinary pool must not strand its prerequisite handoff: Capacity"),
 ])
 def test_pending_amx_mutations_bind_original_daemon_controls(mid, owner, control_owner, selectors, cause):
     rule = gate.index_mutations(gate.DAEMON_MUTATIONS)[mid]
@@ -12322,8 +12502,26 @@ def test_pending_amx_mutations_bind_original_daemon_controls(mid, owner, control
         if mid == "HC488":
             assert "exercise_pair(" in body
             assert cause in named_rust_function(controls, "exercise_pair")
+        elif mid == "HC490":
+            assertion, error = cause.rsplit(": ", 1)
+            assert f'.expect("{assertion}")' in body
+            assert error == "Capacity"
+            assert "return Err(CustodyError::Capacity);" in (
+                ROOT / "crates/irohad/src/amx_relay" / owner
+            ).read_text()
         else:
             assert cause in body
+
+
+def test_pending_handoff_mutation_requires_the_capacity_error_from_its_exact_call():
+    rule = gate.index_mutations(gate.DAEMON_MUTATIONS)["HC490"]
+    name, = rule.tests
+    expected, = rule.causes
+    assertion = "a full ordinary pool must not strand its prerequisite handoff"
+    panic = {"thread": name, "source": expected.source, "message": assertion + ": Capacity"}
+    assert gate.expected_test_failure(name, expected, [panic])
+    for message in (assertion, assertion + ": Storage"):
+        assert not gate.expected_test_failure(name, expected, [{**panic, "message": message}])
 
 
 @pytest.mark.parametrize("mid", ["HC488", "HC489", "HC490"])

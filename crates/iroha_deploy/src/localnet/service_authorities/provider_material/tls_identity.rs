@@ -82,7 +82,7 @@ pub(super) fn generate(
 pub(super) fn validate_key(certificate: &[u8], secret: &[u8]) -> Result<Hash> {
     let key = PrivateKeyDer::try_from(secret.to_vec())
         .map_err(|_| eyre!("invalid retained provider TLS private key"))?;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let certified = CertifiedKey::from_der(
         vec![CertificateDer::from(certificate.to_vec())],
         key,
@@ -110,7 +110,7 @@ pub(super) fn verify(root: &[u8], leaf: &[u8], host: &str, at: u64) -> Result<()
         .map_err(|_| eyre!("invalid retained provider TLS root"))?;
     let verifier = WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .map_err(|_| eyre!("invalid retained provider TLS verifier"))?;

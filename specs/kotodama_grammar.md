@@ -211,8 +211,8 @@ seiyaku         = seiyaku-keyword identifier "{" seiyaku-item* "}" ;
 seiyaku-keyword = "seiyaku" | "誓約" ;
 module          = "module" identifier "{" module-item* "}" ;
 
-seiyaku-item    = struct | data-enum | error-enum | event | constant | state | function | kotoage
-                | view | hajimari | kaizen | trigger | include | import ;
+seiyaku-item    = struct | data-enum | error-enum | event | constant | state | invariant | function
+                | kotoage | view | hajimari | kaizen | trigger | include | import ;
 module-item     = exported-item | include | import ;
 exported-item   = "export"? (struct | data-enum | error-enum | constant | function) ;
 include         = "include" string-literal ";" ;
@@ -337,14 +337,21 @@ error-message   = "#[" "message" "(" string-literal ")" "]" ;
 constant        = "const" type identifier "=" expression ";" ;
 state           = "state" type identifier ";" ;
 
-function        = "fn" identifier parameters return-type? block ;
-kotoage         = kotoage-keyword "fn" identifier parameters authorization return-type? block ;
+function        = attribute* "fn" identifier parameters return-type? clause* block ;
+kotoage         = attribute* kotoage-keyword "fn" identifier parameters authorization
+                  return-type? clause* block ;
 kotoage-keyword = "kotoage" | "言挙げ" ;
-view            = "view" "fn" identifier parameters authorization return-type? block ;
-hajimari        = hajimari-keyword parameters block ;
+view            = attribute* "view" "fn" identifier parameters authorization
+                  return-type? clause* block ;
+hajimari        = attribute* hajimari-keyword parameters clause* block ;
 hajimari-keyword = "hajimari" | "始まり" ;
-kaizen          = kaizen-keyword parameters block ;
+kaizen          = attribute* kaizen-keyword parameters clause* block ;
 kaizen-keyword  = "kaizen" | "改善" ;
+attribute       = "#[" ("verified" | "test" test-options?) "]" ;
+test-options    = "(" ("fixture" "=" (identifier | string-literal) ","?)? ")" ;
+clause          = "requires" "(" specification ("," expression)? ","? ")"
+                | "ensures" "(" specification ","? ")" ;
+invariant       = "invariant" identifier "(" specification ","? ")" ";" ;
 authorization   = "authorize" "(" ("anyone" | identifier) ")" ;
 permission      = "permission" identifier ";" ;
 shared-permission = "import" "permission" string-literal "as" identifier ";" ;
@@ -450,8 +457,8 @@ together. Pointer TLVs prefer INPUT and spill into owned HEAP; argument/result
 tables and raw `List` and sum storage use owned HEAP. Raw decode-syscall quoting uses
 only bounded record/schema envelope lengths and reserves the full HEAP before
 authenticating either payload. The argument-record protocol cap is inclusive
-at 1 MiB, while the selected artifact/node cycle ceiling still limits what an
-invocation can afford. Struct
+at 1 MiB, while the caller's gas budget still limits what an invocation can
+afford. Struct
 parameters use exact JSON objects, tuples use
 exact arrays, `Option<T>` uses exactly `{"some": value}` or `{"none": true}`,
 and `Result<T,E>` uses exactly `{"ok": value}` or `{"err": value}`. Decoding
@@ -742,7 +749,9 @@ the work bound. A continuation may therefore lead to an empty page; continue
 until `next` is `Option::none`. A cursor is opaque and binds the contract
 instance, declared map, value schema, and key type. Page items are materialized
 before the loop body executes. `break` and `continue` are valid only inside an
-accepted bounded loop. `#[test]` is the only source attribute.
+accepted bounded loop. The source attributes are `#[test]`, for local test
+functions, and `#[verified]`, for production functions whose implicit faults
+the verifier rules out; `#[message("...")]` belongs to error variants.
 
 `&&` and `||` short-circuit. The right operand is evaluated only when required.
 
@@ -750,14 +759,19 @@ accepted bounded loop. `#[test]` is the only source attribute.
 block           = "{" statement* tail-expression? "}" ;
 tail-expression = expression ;
 statement       = binding | assignment | expression ";" | return-statement
-                | if-statement | if-let-statement | for-statement
+                | if-statement | if-let-statement | for-statement | prove-statement
                 | "break" ";" | "continue" ";" ;
 return-statement = "return" expression? ";" ;
 if-statement    = "if" expression block ("else" (block | if-statement))? ;
 if-let-statement = "if" "let" sum-pattern "=" expression block
                    ("else" block)? ;
-for-statement   = "for" identifier "in" "range" "(" expression ")" block
-                | "for" binding-pattern "in" expression block ;
+for-statement   = "for" identifier "in" "range" "(" expression ")" loop-invariant* block
+                | "for" binding-pattern "in" expression loop-invariant* block ;
+loop-invariant  = "invariant" "(" specification ","? ")" ;
+prove-statement = "prove" "(" specification ","? ")" ";" ;
+specification   = expression | quantified ;
+quantified      = ("forall" | "exists") "(" type identifier ("," type identifier)*
+                  ":" specification ")" ;
 
 expression      = conditional ;
 conditional     = logical-or ("?" expression ":" expression)? ;
@@ -958,7 +972,11 @@ List methods accept positional arguments or their declared labels, so
 `xs.set(0, value)` and `xs.set(index: 0, value: value)` are the same call.
 All four writes and `pop` require a mutable `var`
 receiver or a struct/tuple field chain rooted in that local `var`. Temporary
-products and durable state values are not mutable List receivers. Checked `set`/`push` abort and revert the invocation with the same
+products and durable state values are not mutable List receivers. Durable state
+holds list contents: every read of a durable value that contains a List yields
+lists of its own, and a write stores the contents the list has at the write, so
+mutating a list that was read from or written to durable state changes neither
+the state nor another read. Checked `set`/`push` abort and revert the invocation with the same
 nominal `ListError` their fallible counterpart returns. `IndexOutOfBounds = 1`
 and `CapacityExceeded = 2` are the complete compiler-owned ListError schema.
 Recoverable failures preserve both list contents and length. Resource exhaustion
@@ -1320,6 +1338,92 @@ seiyaku Vault {
 ```
 
 Assertions intended only for local tests or diagnostics must not replace public seiyaku errors.
+
+## Specifications
+
+A source unit states what it guarantees with `requires` and `ensures` clauses,
+seiyaku `invariant` declarations, loop `invariant` clauses, `prove` statements
+and `#[verified]`. [Kotodama native verification](kotodama_verification.md) is
+normative for their meaning, for the obligations the compiler generates and for
+the trust boundary. This section fixes where they may be written.
+
+```kotodama
+seiyaku Savings {
+    permission Operator;
+    error enum SavingsError {
+        NotPositive = 1,
+    }
+
+    state quantity total;
+
+    invariant positive(total >= 0);
+
+    hajimari() {
+        total = 0;
+    }
+
+    kotoage fn deposit(quantity amount) authorize(Operator)
+        requires(amount > 0, SavingsError::NotPositive)
+        ensures(total == old(total) + amount)
+    {
+        total = total + amount;
+    }
+
+    view fn held() authorize(anyone) -> quantity
+        ensures(result == total)
+    {
+        return total;
+    }
+}
+```
+
+Clauses follow the complete signature, that is the parameters, the
+authorization and the return type, and precede the body. They may be written on
+every function form, including functions a module exports; they are not part of
+a signature or of an exported interface. Conditions are `bool` and use the
+ordinary operator and type rules. A clause on a public function is checked
+against its parameters and durable state before the body; `prove` and loop
+invariants see the locals in scope, and the invariant of a collection loop
+cannot name the element, because it also holds before the first one.
+
+A public `requires` (`kotoage`/`言挙げ` fn, `view fn`, `hajimari`/`始まり`,
+`kaizen`/`改善`) names a nominal error (`E_REQUIRES_ERROR_MISSING`) and compiles
+to `require(condition, error)` at entry, in clause order. Its condition is
+executed code: `old`, quantifiers, `sum`, `implies`, `ledger::asset::total_supply`
+and `ledger::nft::owner` are rejected there, and `ledger::asset::balance` is the
+ordinary ledger read. A private `requires` takes the condition alone
+(`E_REQUIRES_ERROR_PRIVATE`). Every other specification emits no code and no
+access metadata: the artifact is identical to the artifact of the same source
+without it.
+
+A specification is pure (`E_SPEC_IMPURE`). It cannot assign, write durable
+state, queue a ledger instruction, emit an event, call another seiyaku or an
+effectful function, mention a `Secret<T>`, use `expect` or postfix `?`; a block
+inside a `match` or `if` expression may bind immutable `let` locals. Division,
+remainder and the rounding methods are unavailable (`E_SPEC_TYPE`). A
+specification may call effect-free private functions, and its calls together
+with ordinary calls form no cycle (`K2006`).
+
+`result` is available in `ensures` of a function that returns a value
+(`E_RESULT_OUTSIDE_ENSURES`); inside a specification the name never refers to a
+binding. `old(e)` is available in `ensures`, loop invariants and `prove`
+(`E_OLD_OUTSIDE_POST`); it reads durable state and the ledger at entry, while
+parameters, locals and quantified variables keep their value, so `old` takes a
+value and never a whole `StateMap`. Quantified variables have a value type with
+equality. `sum`, `implies`, `forall`, `exists` and `old` are specification forms
+when called inside a specification, and the ledger forms take the labels
+`account:`, `asset_definition:`, `dataspace:` and `nft:` under the rule of
+[argument labels](#argument-labels).
+
+An `invariant` declaration belongs to a seiyaku, directly or through an included
+fragment. Its name shares the seiyaku's declaration namespace. It may mention
+durable state and constants only, including through the functions it calls:
+`context::` values and ledger reads describe one invocation
+(`E_SPEC_POSITION`). Modules declare no invariants, and test code carries no
+specification.
+
+A `prove(...)` statement is a specification unless the source declares a
+function named `prove`, in which case it is a call to that function.
 
 ## Local test mode
 
@@ -1694,6 +1798,14 @@ fingerprint. A rejected positional argument reports
 
 ### Assets
 
+The two `ledger::runtime` operations, `register_obligation(bytes)` and
+`complete_obligation(bytes)`, require the exact build profile
+`iroha.ivm.runtime_lifecycle.v1`. Each accepts canonical Norito `InstructionBox` bytes and queues
+one host effect; returning from the builtin does not certify successful State execution. Registration
+accepts `RegisterContractRuntimeObligationV1`, whose owner and contract identity come from the
+authenticated invocation. Completion accepts `CompleteRuntimeObligationV1` only for that same
+contract subject. These operations keep ABI version 1 and are unavailable in baseline builds.
+
 `ledger::asset::register(asset_definition:, name:, spec:, mintable:, owning_domain:)`
 registers exactly the definition it names under the explicit `owning_domain`
 (`DomainId`). `name` is the human-readable display name;
@@ -1781,6 +1893,11 @@ deterministically.
 
 ### Reserved names
 
+`requires`, `ensures`, `invariant`, `prove`, `verified`, `forall`, `exists`,
+`old`, `result`, `sum` and `implies` are not reserved. They have their
+specification meaning only in the positions of
+[Specifications](#specifications) and are ordinary identifiers everywhere else.
+
 Only names that source can refer to are reserved for declarations. Compiler
 lowering names such as `min`, `authority`, `chain_id` or `mint_asset` are not
 source names. Private helpers and public selectors may use them. Typed calls
@@ -1828,10 +1945,9 @@ private VM memory.
 The V1 source declassifier is `crypto::valcom`. Both operands must be typed
 secrets. It binds the nominal kind and every byte of each canonical numeric TLV,
 derives full-width BLS12-381 scalars without `u64` truncation, and returns the
-complete compressed Pedersen point as a public `int`. The scalar `POSEIDON2`
-and `POSEIDON6` opcodes are internal proof gadgets that reject private
-operands. ABI V1 has no register-level BLS12-381 public-key, commitment, or
-curve operations; full-width typed syscall boundaries provide those semantics.
+complete compressed Pedersen point as a public `int`. ABI V1 has no
+register-level BLS12-381 public-key, commitment, or curve operations;
+full-width typed syscall boundaries provide those semantics.
 
 Secrets cannot influence public control flow, public returns, logs, error
 selection, state keys, state values, ledger writes, host queries, seiyaku calls,
@@ -1873,16 +1989,18 @@ The compiler rejects inputs exceeding any V1 hard limit:
 | Signed argument record | 1 MiB |
 | Complete nested-return TLV | 1 MiB (1,048,537-byte record + 39-byte envelope) |
 | Typed module graph | 512 sources / 16 MiB total |
-| Default artifact cycle ceiling | 1,000,000 |
+| Default ZK trace bound | 1,000,000 cycles |
 
-The chain's committed admission ceiling is authoritative. The
+The caller supplies gas on both engines. Baseline artifacts built by `koto` also
+carry a 1,000,000-cycle ceiling. Ordinary C10 artifacts carry a zero cycle bound.
+A C10 ZK artifact embeds its positive trace bound in the execution header, so the
+canonical artifact hash covers it. The chain's committed admission ceiling applies
+to that bound. The
 `ivm_max_cycles_upper_bound` field of the committed
 `pipeline_validity_policy_v1` parameter is a mandatory positive integer
 (default `1_000_000`); an authorized `SetParameter` changes it from the next
 block, a zero value is rejected, and neither a node configuration file nor an
-environment variable can set or disable it. The selected positive
-cycle ceiling is embedded in the execution header and therefore covered by the
-canonical artifact hash.
+environment variable can set or disable it.
 
 ## Tooling and build configuration
 
@@ -1893,16 +2011,19 @@ configuration, locked package resolution, and project-wide commands through
 ```text
 koto check seiyaku.ko
 musubi check --manifest-path Musubi.toml
-koto build seiyaku.ko --max-cycles 1000000
+koto build seiyaku.ko
+koto build obligation.ko --host-profile iroha.ivm.runtime_lifecycle.v1
 musubi build --manifest-path Musubi.toml
 koto build --format sarif seiyaku.ko
 koto check --zk proof_seiyaku.ko
 koto build --zk proof_seiyaku.ko
+koto build --host-profile iroha.ivm.c10.v1 --zk --zk-trace-cycles 250000 proof_seiyaku.ko
 koto test seiyaku.test.ko
 koto test run --gas-report --junit report.xml seiyaku.test.ko
 koto test list --format json seiyaku.test.ko
 koto test coverage seiyaku.test.ko
 koto test trace --filter withdraw seiyaku.test.ko
+koto test trace --host-profile iroha.ivm.c10.v1 --filter withdraw seiyaku.test.ko
 koto fmt seiyaku.ko
 koto fmt --check .
 koto doc seiyaku.ko
@@ -1937,10 +2058,17 @@ with its authorization, an example JSON argument record, and access analysis,
 and lists compiler-owned list and numeric errors separately from the seiyaku's
 own error enums.
 
+`koto build` and `koto test` default to the baseline host profile (`abi-v1`). A test
+run and its register trace use the selected engine for the harness and the contract.
+With `iroha.ivm.runtime_lifecycle.v1`, the deployed contract carries the lifecycle
+policy and the local harness invokes it from C10’s ordinary ABI.
+Baseline headers carry a cycle ceiling of 1,000,000. Only a C10 ZK build accepts
+`--zk-trace-cycles`.
+
 `--zk` is an explicit build capability, not source metadata. It is required for
 `Secret<T>` and the approved proof/commitment operations; ordinary builds reject
 those constructs. `koto check|build|doc|lsp` and `musubi check|build|test|lsp --zk` pass this policy to the same in-process compiler session.
-It does not make ABI, vector, or pointer policy selectable.
+It does not make ABI or pointer policy selectable.
 
 `koto fmt` and LSP formatting consume the compiler's lossless token stream and
 the parser's syntax roles. They refuse syntactically invalid input, preserve
@@ -1952,9 +2080,12 @@ of it (`amount /* in nanos */, fee`). A block comment that leads code on its
 line stays with that code, and an attribute stays on its own line above the
 item or error variant it annotates. Formatting canonicalizes four-space
 indentation, declaration spacing, operators, and block layout with a
-100-column target: an argument list, parameter list, tuple or list literal
+100-display-cell target (wide Japanese characters occupy two cells): an argument list, parameter list, tuple or list literal
 that does not fit is laid out one item per line, a declaration head breaks its
-parameter list first and keeps `authorize(Role) -> T` together, and a
+parameter list first and keeps `authorize(Role) -> T` together, each
+specification clause of a function or loop takes its own line one level below
+the signature or loop header and puts the opening brace of the body on its own
+line, and a
 statement or condition that still does not fit breaks before its
 lowest-precedence top-level operators, or, when it has none, before each call
 of a method chain with two or more calls; a continuation line that still does
@@ -2247,13 +2378,13 @@ compiler-service client. SDK adapters enforce the same 1 MiB UTF-8 source limit
 before native or network dispatch. There is no independent JavaScript compiler
 or offline browser compiler.
 
-ABI version, vector width, execution-mode bits, and compiler features are not
-source declarations or user-selectable language metadata. Build configuration
-may request a permitted execution capability such as ZK and may select a
-positive cycle ceiling no greater than node admission policy. Source-level
+ABI version, execution-mode bits, and compiler features are not source
+declarations or user-selectable language metadata. Build configuration
+may request a permitted execution capability such as ZK and, for a C10 ZK build,
+select a positive trace bound no greater than node admission policy. Source-level
 `meta` blocks are errors. The manifest's hash-covered `features_bitmap` is
-derived from the execution header and currently mirrors only ZK and
-deterministic VECTOR capability; it never advertises host SIMD, Metal, or CUDA
+derived from the execution header and mirrors only the ZK capability, the
+sole ABI v1 execution-mode bit; it never advertises host SIMD, Metal, or CUDA
 availability.
 
 ## Seiyaku artifact

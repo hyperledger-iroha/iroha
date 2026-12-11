@@ -1,8 +1,9 @@
 //! Complete original service bytes and native directory custody; no current-state authority.
 
 use super::*;
+use iroha_config::parameters::{actual::NodeSecretFile, defaults::data_dir as layout};
 use iroha_config_base::file_source::{ConfigFileAccess, ConfigFileRequest, ConfigFileSource};
-use iroha_fs::{PrivateDirectory, PrivateFileComparison, PrivateReadTreeScope};
+use iroha_fs::{PrivateDirectory, PrivateFileComparison, PrivateReadScope, PrivateReadTreeScope};
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -12,8 +13,8 @@ const MAX_CONFIG: usize = 1024 * 1024;
 const MAX_IDENTITY: usize = 512;
 const MAX_RANS: usize = 64 * 1024;
 const MAX_TOTAL: usize = 70 * 1024 * 1024;
-const INPUT_COUNT: usize = 75;
-const DIRECTORY_COUNT: usize = 11;
+const INPUT_COUNT: usize = 87;
+const DIRECTORY_COUNT: usize = 20;
 const GENERATION: usize = 0;
 const RUNTIME: usize = 1;
 const AUTHORITY: usize = 2;
@@ -23,6 +24,17 @@ const FIRST_PROVIDER: usize = 5;
 const CODEC: usize = 8;
 const RANS: usize = 9;
 const TABLES: usize = 10;
+const NODES: usize = 11;
+/// First validator's node data directory; each validator adds that directory and its `secrets`.
+const FIRST_NODE: usize = 12;
+/// The four original validators, whose configurations and keys the image holds.
+const PEER_COUNT: usize = 4;
+/// Key files a validator configuration reads from its `<data_dir>/secrets/`.
+const NODE_KEY_FILES: [NodeSecretFile; 3] = [
+    NodeSecretFile::Validator,
+    NodeSecretFile::Transport,
+    NodeSecretFile::Streaming,
+];
 
 struct Input {
     name: &'static str,
@@ -97,43 +109,21 @@ impl CapturedDirectory {
         )
     }
 
-    // The root and standalone fixtures retain the same closed canonical file policy.
-    fn compare_inputs(&self) -> crate::managed::Result<()> {
-        self.compare_inputs_with(|inputs| self.directory.compare_files(inputs))
-    }
-
-    fn revalidate_in_tree(
-        &self,
-        tree: &mut PrivateReadTreeScope<'_>,
-    ) -> crate::managed::Result<()> {
-        // Keep the native census and complete-name comparison in one fresh suffix bracket.
-        // Its exit closes even empty inventories and overrides ordinary comparison errors.
-        tree.read_scope(&self.directory, |reader| match &self.inventory {
-            Some(expected) => {
-                let expected = expected.iter().cloned().collect::<BTreeSet<_>>();
-                if reader
-                    .entries(expected.len())?
-                    .into_iter()
-                    .collect::<BTreeSet<_>>()
-                    != expected
-                {
-                    return Err(Error::Invalid(
-                        "original service directory inventory differs".into(),
-                    ));
-                }
-                Ok(())
+    fn check_inventory(&self, reader: &PrivateReadScope<'_>) -> crate::managed::Result<()> {
+        if let Some(expected) = &self.inventory {
+            let expected = expected.iter().cloned().collect::<BTreeSet<_>>();
+            if reader
+                .entries(expected.len())?
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                != expected
+            {
+                return Err(Error::Invalid(
+                    "original service directory inventory differs".into(),
+                ));
             }
-            None => Ok(()),
-        })
-    }
-
-    fn compare_inputs_in_tree(
-        &self,
-        tree: &mut PrivateReadTreeScope<'_>,
-    ) -> crate::managed::Result<()> {
-        self.compare_inputs_with(|inputs| {
-            tree.read_scope(&self.directory, |reader| reader.compare_files(inputs))
-        })
+        }
+        Ok(())
     }
 
     // Borrow the same fixed bounded metadata for both callers. The canonical private leaf
@@ -176,7 +166,12 @@ impl ServiceKeySource for CapturedDirectory {
     }
 }
 
-/// The eleven original links share native ancestry, with only one transient file read at a time.
+/// The twenty original links share native ancestry, with only one transient file read at a time.
+///
+/// Peer configurations name no private key: each reads its validator, `SoraNet` transport and
+/// streaming keys from the fixed files of its `data_dir` (`nodes/peerN/secrets/`). Those twelve
+/// files are therefore inputs of the image, so the canonical parser resolves every key from the
+/// original captured bytes and never from the disk.
 pub(super) struct CapturedProfile {
     directories: Vec<CapturedDirectory>,
 }
@@ -246,6 +241,22 @@ impl CapturedProfile {
         append(GENERATION, "codec", None)?;
         append(CODEC, "rans", None)?;
         append(RANS, "tables", None)?;
+        // A validator writes its state beside `secrets`, so only the key directory is closed.
+        append(GENERATION, super::super::config::NODES_DIRECTORY, None)?;
+        for index in 0..PEER_COUNT {
+            let node = FIRST_NODE + 2 * index;
+            append(NODES, &format!("peer{index}"), None)?;
+            append(
+                node,
+                layout::SECRETS_DIR,
+                Some(
+                    NODE_KEY_FILES
+                        .into_iter()
+                        .map(|file| OsString::from(file.relative_path()))
+                        .collect(),
+                ),
+            )?;
+        }
         let mut total = 0;
         directories[GENERATION].capture(
             "genesis.signed.nrt",
@@ -321,6 +332,16 @@ impl CapturedProfile {
             ConfigFileAccess::Public,
             &mut total,
         )?;
+        for index in 0..PEER_COUNT {
+            for file in NODE_KEY_FILES {
+                directories[FIRST_NODE + 2 * index + 1].capture(
+                    file.relative_path(),
+                    MAX_ROLE_CREDENTIAL_BYTES,
+                    ConfigFileAccess::Private,
+                    &mut total,
+                )?;
+            }
+        }
         if directories.len() != DIRECTORY_COUNT
             || directories
                 .iter()
@@ -361,45 +382,42 @@ impl CapturedProfile {
                 value.set(Some(count.checked_add(1).expect("profile image count")));
             }
         });
-        let generation = self.directories.first().ok_or_else(invalid)?;
-        // One fresh complete profile pass, never a shared verdict across callers. The
-        // retained generation closes full ancestry on every ordinary result; descendants
-        // share only the complete identical native prefix and otherwise use full checks.
-        // Intermediate prefix observations consolidate: fully restored changes inside this
-        // readonly pass may go unobserved. This is not an atomic snapshot or unwind guard.
+        let (generation, descendants) = self.directories.split_first().ok_or_else(invalid)?;
+        if self.directories.len() > DIRECTORY_COUNT {
+            return Err(invalid());
+        }
         generation
             .directory
-            .read_tree_scope(|tree| self.revalidate_in_tree(tree))
+            .read_tree_scope_with_root(|tree, reader| {
+                Self::revalidate_directory(generation, descendants, tree, reader, &mut || Ok(()))
+            })
     }
 
-    fn revalidate_in_tree(
-        &self,
+    // Open in captured order and keep the original native custody of each directory
+    // until its final inventory. At the last entry, run the bounded chain of file
+    // comparisons in that same order, then close inventories in reverse. Every native
+    // scope rechecks its directory on ordinary error as well as success. A change wholly
+    // restored inside a scope may be unobserved. No reader survives this profile pass.
+    fn revalidate_directory(
+        directory: &CapturedDirectory,
+        remaining: &[CapturedDirectory],
         tree: &mut PrivateReadTreeScope<'_>,
+        reader: &mut PrivateReadScope<'_>,
+        preceding_inputs: &mut dyn FnMut() -> crate::managed::Result<()>,
     ) -> crate::managed::Result<()> {
-        // Keep the generation's original full checks without wrapping it in another
-        // full-fallback directory view. Only genuine descendants can share its prefix.
-        for (index, directory) in self.directories.iter().enumerate() {
-            if index == GENERATION {
-                directory.revalidate()?;
-            } else {
-                directory.revalidate_in_tree(tree)?;
-            }
+        directory.check_inventory(reader)?;
+        let mut compare_inputs = || {
+            preceding_inputs()?;
+            directory.compare_inputs_with(|inputs| reader.compare_files(inputs))
+        };
+        if let Some((next, rest)) = remaining.split_first() {
+            tree.read_scope_with_tree(&next.directory, |tree, reader| {
+                Self::revalidate_directory(next, rest, tree, reader, &mut compare_inputs)
+            })?;
+        } else {
+            compare_inputs()?;
         }
-        for (index, directory) in self.directories.iter().enumerate() {
-            if index == GENERATION {
-                directory.compare_inputs()?;
-            } else {
-                directory.compare_inputs_in_tree(tree)?;
-            }
-        }
-        for (index, directory) in self.directories.iter().enumerate().rev() {
-            if index == GENERATION {
-                directory.revalidate()?;
-            } else {
-                directory.revalidate_in_tree(tree)?;
-            }
-        }
-        Ok(())
+        directory.check_inventory(reader)
     }
 
     /// Reject external inheritance/profile resolution before the general SDK byte loader.

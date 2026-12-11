@@ -410,16 +410,16 @@ fn initial_trigger_authority(
     authority: &AccountId,
     trigger_id: &iroha_data_model::trigger::TriggerId,
 ) -> Result<bool, ValidationFail> {
-    use crate::smartcontracts::isi::triggers::set::SetReadOnly as _;
-    state_transaction
-        .world
-        .triggers()
-        .inspect_by_id(trigger_id, |action| action.authority() == authority)
-        .ok_or_else(|| {
-            ValidationFail::NotPermitted(format!(
-                "permission references unknown trigger `{trigger_id}`"
-            ))
-        })
+    crate::smartcontracts::isi::triggers::isi::trigger_belongs_to(
+        &state_transaction.world,
+        trigger_id,
+        authority,
+    )
+    .ok_or_else(|| {
+        ValidationFail::NotPermitted(format!(
+            "permission references unknown trigger `{trigger_id}`"
+        ))
+    })
 }
 #[allow(clippy::too_many_lines)]
 /// Return whether `authority` is a legitimate non-token root for delegating `permission`.
@@ -863,7 +863,7 @@ fn contract_permission_delegation_allowed(
         .map_err(|error| invalid_initial_permission_payload(permission, error))?;
     let manifest =
         retained_contract_authorization_manifest(&state_transaction.world, &token.contract)?;
-    if !manifest.permissions.iter().any(|declaration| {
+    if !manifest.permissions().iter().any(|declaration| {
         declaration.name == token.permission
             && matches!(declaration.scope, ContractPermissionScopeV1::Instance)
     }) {
@@ -904,15 +904,10 @@ fn contract_entrypoint_authorization_delegation_allowed(
     }
     let manifest =
         retained_contract_authorization_manifest(&state_transaction.world, &token.contract)?;
-    if !manifest.entrypoints.as_ref().is_some_and(|entries| {
-        entries.iter().any(|entry| {
-            entry.name == token.entrypoint
-                && matches!(
-                    entry.authorization,
-                    EntrypointAuthorizationV1::RuntimeLifecycle
-                )
-        })
-    }) {
+    if !matches!(
+        manifest.authorization(&token.entrypoint),
+        Some((_, EntrypointAuthorizationV1::RuntimeLifecycle))
+    ) {
         return Err(ValidationFail::NotPermitted(
             "lifecycle grant must name a RuntimeLifecycle hook declared by the current code"
                 .to_owned(),
@@ -940,6 +935,17 @@ fn initial_permission_delegation_allowed(
     authority: &AccountId,
     permission: &Permission,
 ) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    if (permission.name() == "CanReadStateRow"
+        && crate::runtime::keyed_state::selected(state_transaction.world.runtime_selection()))
+        || (permission.name() == crate::runtime::state_scope_permission::NAME
+            && crate::runtime::state_scope_permission::selected(state_transaction.world.runtime_selection()))
+    {
+        return Ok(authority_has_permission(
+            &state_transaction.world,
+            authority,
+            &executor_permission::query::CanReadAllLedgerData.into(),
+        )?);
+    }
     if initial_permission_is_genesis_only(permission) {
         return Ok(false);
     }
@@ -1086,6 +1092,159 @@ fn initial_permission_revocation_allowed(
     }
     initial_permission_delegation_allowed(state_transaction, authority, permission)
 }
+/// The successor grants only from current ledger-backed ownership, never from token possession.
+fn restricted_dataspace_read_owner(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    permission: &Permission,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    let token = executor_permission::query::CanReadRestrictedDataspace::try_from(permission)
+        .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+    if Permission::from(token) != *permission {
+        return Err(invalid_initial_permission_payload(
+            permission,
+            "requires an exact data space scope",
+        )
+        .into());
+    }
+    Ok(crate::sns::active_dataspace_owner_by_id(
+        &state_transaction.world,
+        state_transaction.world.dataspace_catalog(),
+        token.dataspace,
+        state_transaction.block_unix_timestamp_ms(),
+    )
+    .map_err(sns_permission_attempt_error)?
+    .as_ref()
+        == Some(authority))
+}
+
+/// Dispatch permission authority with the instruction's selected implementation. The frozen
+/// baseline helper remains genesis-only for restricted reads, including unselected role paths.
+fn selected_permission_mutation_allowed(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    instruction: &InstructionBox,
+    permission: &Permission,
+    is_revoke: bool,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    if permission.name() == "CanReadRestrictedDataspace"
+        && crate::runtime::restricted_dataspace_read::selected_for(
+            state_transaction.world.runtime_selection(),
+            instruction,
+        )
+    {
+        return restricted_dataspace_read_owner(state_transaction, authority, permission);
+    }
+    if permission.name() == crate::runtime::content_publish_permission::NAME
+        && crate::runtime::content_publish_permission::selected(
+            state_transaction.world.runtime_selection(),
+        )
+    {
+        return content_publish_permission_issuer(
+            state_transaction,
+            authority,
+            permission,
+            is_revoke,
+        );
+    }
+    if is_revoke {
+        initial_permission_revocation_allowed(state_transaction, authority, permission)
+    } else {
+        initial_permission_delegation_allowed(state_transaction, authority, permission)
+    }
+}
+
+/// On a root that selected the governed content-publishing permission
+/// (`crate::runtime::content_publish_permission`), only the parameter authority issues or
+/// withdraws it, and only in its exact unit form; holding it never authorizes delegation. While
+/// any restriction names the definition, nothing new is issued, so its grants only shrink.
+fn content_publish_permission_issuer(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    permission: &Permission,
+    is_revoke: bool,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    if *permission != crate::runtime::content_publish_permission::token() {
+        return Err(invalid_initial_permission_payload(
+            permission,
+            "permission requires the unit payload",
+        )
+        .into());
+    }
+    if !is_revoke
+        && !crate::runtime::content_publish_permission::active(
+            state_transaction.world.runtime_selection(),
+        )
+    {
+        return Err(ValidationFail::NotPermitted(
+            "content publishing is restricted; CanPublishContentBundle cannot be granted"
+                .to_owned(),
+        )
+        .into());
+    }
+    Ok(authority_has_permission(
+        &state_transaction.world,
+        authority,
+        &executor_permission::parameter::CanSetParameters.into(),
+    )?)
+}
+
+/// Enforce the selected native successor even for an installed user executor. Other permission
+/// semantics stay with that executor; wrapping a restricted read in a role cannot bypass its
+/// owner authority. The caller has already resolved the instruction's selected implementation.
+pub(crate) fn validate_selected_restricted_read_mutation(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    instruction: &InstructionBox,
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    if is_initial_genesis_context(state_transaction)
+        || !crate::runtime::restricted_dataspace_read::selected_for(
+            state_transaction.world.runtime_selection(),
+            instruction,
+        )
+    {
+        return Ok(());
+    }
+    let check = |permission: &Permission| -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+        if permission.name() == "CanReadRestrictedDataspace"
+            && !restricted_dataspace_read_owner(state_transaction, authority, permission)?
+        {
+            return Err(ValidationFail::NotPermitted(
+                "only the active data space owner may mutate CanReadRestrictedDataspace".to_owned(),
+            )
+            .into());
+        }
+        Ok(())
+    };
+    match extract_permission_or_role_mutation(instruction) {
+        Some(
+            PermissionOrRoleMutation::AccountPermission { permission, .. }
+            | PermissionOrRoleMutation::RolePermission { permission, .. },
+        ) => check(permission)?,
+        Some(PermissionOrRoleMutation::AccountRole { role, .. }) => {
+            if let Some(role) = state_transaction.world.roles().get(role) {
+                for permission in role.permissions() {
+                    check(permission)?;
+                }
+            }
+        }
+        None => {}
+    }
+    if let Some(register) = extract_register_role(instruction) {
+        for permission in register.object().inner().permissions() {
+            check(permission)?;
+        }
+    }
+    if let Some(unregister) = extract_unregister_role(instruction)
+        && let Some(role) = state_transaction.world.roles().get(unregister.object())
+    {
+        for permission in role.permissions() {
+            check(permission)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_initial_account_permission_destination(
     _state_transaction: &StateTransaction<'_, '_>,
     permission: &Permission,
@@ -1134,11 +1293,22 @@ fn validate_initial_permission_or_role_mutation(
                 is_genesis,
                 is_revoke,
             )?;
-            let allowed = if is_revoke {
-                initial_permission_revocation_allowed(state_transaction, authority, permission)?
-            } else {
-                initial_permission_delegation_allowed(state_transaction, authority, permission)?
-            };
+            let allowed = selected_permission_mutation_allowed(
+                state_transaction,
+                authority,
+                instruction,
+                permission,
+                is_revoke,
+            )?;
+            // A holder may renounce its own governed content-publishing grant.
+            let renunciation = !is_genesis
+                && !allowed
+                && is_revoke
+                && destination == authority
+                && permission.name() == crate::runtime::content_publish_permission::NAME
+                && crate::runtime::content_publish_permission::selected(
+                    state_transaction.world.runtime_selection(),
+                );
             let scoped_enrollment = !is_genesis
                 && !allowed
                 && !is_revoke
@@ -1149,7 +1319,7 @@ fn validate_initial_permission_or_role_mutation(
                     destination,
                     state_transaction.block_unix_timestamp_ms(),
                 )?;
-            if is_genesis || allowed || scoped_enrollment {
+            if is_genesis || allowed || renunciation || scoped_enrollment {
                 return Ok(());
             }
             Err(ValidationFail::NotPermitted(format!(
@@ -1179,19 +1349,13 @@ fn validate_initial_permission_or_role_mutation(
                 let normalized =
                     normalize_role_permission_for_initial_executor(state_transaction, permission)?;
                 if !is_genesis {
-                    let allowed = if is_revoke {
-                        initial_permission_revocation_allowed(
-                            state_transaction,
-                            authority,
-                            &normalized,
-                        )?
-                    } else {
-                        initial_permission_delegation_allowed(
-                            state_transaction,
-                            authority,
-                            &normalized,
-                        )?
-                    };
+                    let allowed = selected_permission_mutation_allowed(
+                        state_transaction,
+                        authority,
+                        instruction,
+                        &normalized,
+                        is_revoke,
+                    )?;
                     if !allowed {
                         return Err(ValidationFail::NotPermitted(format!(
                             "authority cannot grant or revoke role `{role_id}` because it cannot delegate contained permission `{}`",
@@ -1212,17 +1376,27 @@ fn validate_initial_permission_or_role_mutation(
             if is_genesis {
                 return Ok(());
             }
-            if !authority_has_role(&state_transaction.world, authority, role) {
+            // A new native SNS owner must be able to remove its exact read capability from
+            // roles created by a previous owner, without first receiving those roles.
+            let owner_revoke = is_revoke
+                && normalized.name() == "CanReadRestrictedDataspace"
+                && crate::runtime::restricted_dataspace_read::selected_for(
+                    state_transaction.world.runtime_selection(),
+                    instruction,
+                );
+            if !authority_has_role(&state_transaction.world, authority, role) && !owner_revoke {
                 return Err(ValidationFail::NotPermitted(
                     "authority cannot modify a role it does not hold".to_owned(),
                 )
                 .into());
             }
-            let allowed = if is_revoke {
-                initial_permission_revocation_allowed(state_transaction, authority, &normalized)?
-            } else {
-                initial_permission_delegation_allowed(state_transaction, authority, &normalized)?
-            };
+            let allowed = selected_permission_mutation_allowed(
+                state_transaction,
+                authority,
+                instruction,
+                &normalized,
+                is_revoke,
+            )?;
             if !allowed {
                 return Err(ValidationFail::NotPermitted(format!(
                     "authority cannot grant or revoke role permission `{}`",
@@ -1610,6 +1784,7 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
     // code, nonce, and deployment permissions inside Core.
     if is_any!(
         iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode,
+        iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1,
         iroha_data_model::isi::smart_contract_code::DeactivateContractInstance,
         iroha_data_model::isi::smart_contract_code::ActivateContractInstance,
         iroha_data_model::isi::smart_contract_code::SetContractParliamentDelegation,
@@ -1998,6 +2173,17 @@ fn validate_initial_native_instruction_authority(
         if matches!(
             set_parameter.inner(),
             iroha_data_model::parameter::Parameter::Custom(parameter)
+                if parameter.id().name().as_ref()
+                    == iroha_data_model::nexus::DataSpaceRetirementRequestV1::PARAMETER_ID_STR
+        ) {
+            // Owner-signed dataspace retirement. Its Core handler requires the signer to be
+            // the exact active SNS owner and generation of the catalogued dataspace and writes
+            // only the protected retirement record; it never stores this request.
+            return Ok(());
+        }
+        if matches!(
+            set_parameter.inner(),
+            iroha_data_model::parameter::Parameter::Custom(parameter)
                 if iroha_data_model::hijiri::is_hijiri_parameter_id(parameter.id())
         ) {
             if is_genesis
@@ -2047,6 +2233,42 @@ fn validate_initial_native_instruction_authority(
             return Ok(());
         }
         return deny("Can't upgrade executor without CanUpgradeExecutor");
+    }
+    // A root that selected the governed content-publishing permission admits content bundles
+    // after genesis (`crate::runtime::content_publish_permission`); every other root keeps the
+    // baseline's genesis-only rule below.
+    if !is_genesis
+        && crate::runtime::content_publish_permission::selected(
+            state_transaction.world.runtime_selection(),
+        )
+    {
+        if any
+            .downcast_ref::<iroha_data_model::isi::content::RetireContentBundle>()
+            .is_some()
+        {
+            // Core lets only the bundle's creator retire it.
+            return Ok(());
+        }
+        if any
+            .downcast_ref::<iroha_data_model::isi::content::PublishContentBundle>()
+            .is_some()
+        {
+            if !crate::runtime::content_publish_permission::active(
+                state_transaction.world.runtime_selection(),
+            ) {
+                return deny("content publishing is restricted on this root");
+            }
+            if authority_has_direct_permission(
+                &state_transaction.world,
+                authority,
+                &crate::runtime::content_publish_permission::token(),
+            )? {
+                return Ok(());
+            }
+            return deny(
+                "publishing a content bundle requires a direct CanPublishContentBundle grant",
+            );
+        }
     }
     // The default executor does not admit these authority-free administrative
     // instructions. Genesis may seed their state, but post-genesis callers must use
@@ -2575,16 +2797,12 @@ pub fn enforce_named_contract_entrypoint_authorization(
     authorization: &EntrypointAuthorizationV1,
 ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let manifest = current_contract_authorization_manifest(world, contract_address)?;
-    let declared_entrypoint = manifest
-        .entrypoints
-        .as_ref()
-        .and_then(|entries| entries.iter().find(|entry| entry.name == entrypoint))
-        .ok_or_else(|| {
-            ValidationFail::NotPermitted(
-                "contract entrypoint is not declared by the current code".to_owned(),
-            )
-        })?;
-    if &declared_entrypoint.authorization != authorization {
+    let (kind, declaration) = manifest.authorization(entrypoint).ok_or_else(|| {
+        ValidationFail::NotPermitted(
+            "contract entrypoint is not declared by the current code".to_owned(),
+        )
+    })?;
+    if declaration != authorization {
         return Err(ValidationFail::NotPermitted(
             "contract entrypoint authorization differs from the current signed declaration"
                 .to_owned(),
@@ -2595,7 +2813,7 @@ pub fn enforce_named_contract_entrypoint_authorization(
         EntrypointAuthorizationV1::Anyone => true,
         EntrypointAuthorizationV1::RuntimeLifecycle => {
             if !matches!(
-                declared_entrypoint.kind,
+                kind,
                 iroha_data_model::smart_contract::manifest::EntryPointKind::Hajimari
                     | iroha_data_model::smart_contract::manifest::EntryPointKind::Kaizen
             ) {
@@ -2625,7 +2843,7 @@ pub fn enforce_named_contract_entrypoint_authorization(
         }
         EntrypointAuthorizationV1::Permission(name) => {
             let declaration = manifest
-                .permissions
+                .permissions()
                 .iter()
                 .find(|declaration| &declaration.name == name)
                 .ok_or_else(|| {
@@ -2687,7 +2905,7 @@ pub fn enforce_named_contract_entrypoint_authorization(
 fn current_contract_authorization_manifest<'a>(
     world: &'a impl WorldReadOnly,
     contract: &iroha_data_model::smart_contract::ContractAddress,
-) -> Result<&'a iroha_data_model::smart_contract::manifest::ContractManifest, ValidationFail> {
+) -> Result<code::registered_manifest::RegisteredManifest<'a>, ValidationFail> {
     world.contract_instances().get(contract).ok_or_else(|| {
         ValidationFail::NotPermitted("contract permission requires a live instance".to_owned())
     })?;
@@ -2698,7 +2916,7 @@ fn current_contract_authorization_manifest<'a>(
 fn retained_contract_authorization_manifest<'a>(
     world: &'a impl WorldReadOnly,
     contract: &iroha_data_model::smart_contract::ContractAddress,
-) -> Result<&'a iroha_data_model::smart_contract::manifest::ContractManifest, ValidationFail> {
+) -> Result<code::registered_manifest::RegisteredManifest<'a>, ValidationFail> {
     let code_hash = code::fetch_contract_lifecycle_binding(world, contract)
         .map_err(ValidationFail::NotPermitted)?
         .and_then(|binding| binding.lifecycle.retained_code_hash)
@@ -2710,16 +2928,15 @@ fn retained_contract_authorization_manifest<'a>(
     let dataspace = contract
         .dataspace_id()
         .map_err(|_| ValidationFail::NotPermitted("invalid contract dataspace".to_owned()))?;
-    world
-        .contract_manifests()
-        .get(&iroha_data_model::smart_contract::ContractArtifactId::new(
-            dataspace, code_hash,
-        ))
-        .ok_or_else(|| {
-            ValidationFail::NotPermitted(
-                "contract permission requires the current signed manifest".to_owned(),
-            )
-        })
+    code::registered_manifest::RegisteredManifest::get(
+        world,
+        &iroha_data_model::smart_contract::ContractArtifactId::new(dataspace, code_hash),
+    )
+    .ok_or_else(|| {
+        ValidationFail::NotPermitted(
+            "contract permission requires the current signed manifest".to_owned(),
+        )
+    })
 }
 
 fn enforce_transaction_contract_permission_before_proof_verification<R>(
@@ -2754,31 +2971,43 @@ where
                     ))
                 })?;
             ensure_contract_invocation_code_hash(call, identity.code_hash)?;
+            let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::for_address(
+                &identity.contract_address,
+                identity.code_hash,
+            )
+            .map_err(|_| ValidationFail::NotPermitted("invalid contract dataspace".into()))?;
+            let c10 = code::registered_manifest::RegisteredManifest::captured_c10(
+                state.world(),
+                &artifact_id,
+            )?;
             let code_bytes = state
                 .world()
                 .contract_code()
-                .get(&iroha_data_model::smart_contract::ContractArtifactId::new(
-                    identity.contract_address.dataspace_id().map_err(|_| {
-                        ValidationFail::NotPermitted("invalid contract dataspace".into())
-                    })?,
-                    identity.code_hash,
-                ))
+                .get(&artifact_id)
                 .ok_or_else(|| {
                     ValidationFail::NotPermitted(format!(
                         "contract bytecode `{}` not found in WSV",
                         identity.code_hash
                     ))
                 })?;
-            let summary = if let Some(summary) = ivm_cache
-                .cached_program_summary(identity.code_hash)
-                .map_err(|error| ValidationFail::InternalError(error.to_string()))?
-            {
-                summary
+            let profile = if c10 {
+                crate::smartcontracts::ivm::host_profile::ensure_at_height(
+                    state.world(),
+                    ivm::IvmProfileId::C10_ABI_V1,
+                    execution_height,
+                )?;
+                ivm::IvmProfileId::C10_ABI_V1
             } else {
-                ivm_cache
-                    .summarize_program_with_hash(identity.code_hash, code_bytes.as_ref())
-                    .map_err(|error| ValidationFail::InternalError(error.to_string()))?
+                crate::smartcontracts::ivm::profile::resolve_raw_artifact(state.world(), code_bytes)
+                    .id()
             };
+            let summary = ivm_cache
+                .summarize_program_with_hash_for_profile(identity.code_hash, code_bytes, profile)
+                .map_err(|error| {
+                    crate::execution_attempt::vm_attempt_error(error, |error| {
+                        ValidationFail::InternalError(error.to_string())
+                    })
+                })?;
             if summary.prepared_contract().artifact() != code_bytes.as_slice() {
                 return Err(ValidationFail::NotPermitted(format!(
                     "cached contract bytecode `{}` does not match live WSV",
@@ -2800,24 +3029,21 @@ where
                 summary.prepared_contract(),
                 identity.contract_alias.as_ref(),
             )?;
-            validate_prepared_ivm_execution_policy(state, &summary.metadata)?;
-            let manifest = state
-                .world()
-                .contract_manifests()
-                .get(&iroha_data_model::smart_contract::ContractArtifactId::new(
-                    identity.contract_address.dataspace_id().map_err(|_| {
-                        ValidationFail::NotPermitted("invalid contract dataspace".into())
-                    })?,
-                    identity.code_hash,
-                ))
-                .ok_or_else(|| {
-                    ValidationFail::NotPermitted(format!(
-                        "contract instance `{}` has no manifest",
-                        identity.contract_address
-                    ))
-                })?;
-            crate::smartcontracts::ivm::validate_manifest_hashes(
-                manifest,
+            validate_prepared_ivm_execution_policy_for_profile(
+                state,
+                summary.profile(),
+                &summary.metadata,
+            )?;
+            let manifest =
+                code::registered_manifest::RegisteredManifest::get(state.world(), &artifact_id)
+                    .ok_or_else(|| {
+                        ValidationFail::NotPermitted(format!(
+                            "contract instance `{}` has no manifest",
+                            identity.contract_address
+                        ))
+                    })?;
+            crate::smartcontracts::ivm::validate_manifest_hash_fields(
+                manifest.hashes(),
                 summary.code_hash,
                 summary.abi_hash,
             )
@@ -2842,7 +3068,11 @@ where
                             summary.code_hash,
                         ),
                     )?;
-                    validate_prepared_ivm_execution_policy(state, &summary.metadata)?;
+                    validate_prepared_ivm_execution_policy_for_profile(
+                        state,
+                        summary.profile(),
+                        &summary.metadata,
+                    )?;
                     return Ok(());
                 }
                 ExecutableProgramSummary::Contract(summary) => summary,
@@ -2871,7 +3101,11 @@ where
                 &selector,
                 &identity,
             )?;
-            validate_prepared_ivm_execution_policy(state, &summary.metadata)?;
+            validate_prepared_ivm_execution_policy_for_profile(
+                state,
+                summary.profile(),
+                &summary.metadata,
+            )?;
             crate::pipeline::overlay::validate_contract_binding(
                 state,
                 transaction.payload(),
@@ -2902,7 +3136,11 @@ where
                 &selector,
                 &identity,
             )?;
-            validate_governed_ivm_proved_execution_policy(state, &summary.metadata)?;
+            validate_governed_ivm_proved_execution_policy(
+                state,
+                summary.profile(),
+                &summary.metadata,
+            )?;
             crate::pipeline::overlay::validate_contract_binding(
                 state,
                 transaction.payload(),
@@ -3079,6 +3317,17 @@ fn normalize_role_permission_for_initial_executor(
     state_transaction: &StateTransaction<'_, '_>,
     permission: &Permission,
 ) -> Result<Permission, ValidationFail> {
+    // The governed content-publishing permission is a direct account permission wherever the
+    // root selected it; elsewhere its name stays unknown, as on the frozen baseline.
+    if permission.name() == crate::runtime::content_publish_permission::NAME
+        && crate::runtime::content_publish_permission::selected(
+            state_transaction.world.runtime_selection(),
+        )
+    {
+        return Err(ValidationFail::NotPermitted(
+            "CanPublishContentBundle is a direct account permission".to_owned(),
+        ));
+    }
     let known_permission = state_transaction
         .world
         .executor_data_model

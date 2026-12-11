@@ -217,7 +217,7 @@ mod tests {
     };
     use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, Signature};
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm)
             .expect("generate checked block-builder fixture keypair")
@@ -337,7 +337,7 @@ mod tests {
             lane_id: LaneId::new(1),
             dataspace_id: DataSpaceId::UNIVERSAL,
             alias: "lane-1".to_string(),
-            proof_scheme: DaProofScheme::MerkleSha256,
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
         };
         let bundle = DaProofPolicyBundle::new(vec![policy]);
         let mut builder = BlockBuilder::new(header);
@@ -389,8 +389,8 @@ mod tests {
             1,
             BlobDigest::new([0x11; 32]),
             ManifestDigest::new([0x22; 32]),
-            DaProofScheme::MerkleSha256,
-            Hash::prehashed([0x33; 32]),
+            DaProofScheme::SorafsPorBlake3,
+            BlobDigest::new([0x33; 32]),
             Some(Hash::prehashed([0x55; 32])),
             RetentionPolicy::default(),
             StorageTicketId::new([0x66; 32]),

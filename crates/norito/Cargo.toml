@@ -9,10 +9,8 @@ license.workspace = true
 
 [dependencies]
 iroha_allocation.workspace = true
-byteorder = "1.5"
 thiserror.workspace = true
 norito_derive = { path = "../norito_derive" }
-crc64fast = "1.1"
 iroha_schema.workspace = true
 simdutf8 = { version = "0.1.5", optional = true }
 rayon = { version = "1.11.0", optional = true }
@@ -25,7 +23,7 @@ chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["
 blake3 = "1.8.2"
 iroha_audio = { path = "../iroha_audio" }
 ryu = "1.0.20"
-zstd.workspace = true
+zstd = { workspace = true, features = ["zdict_builder"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 gpuzstd_metal = { path = "../gpuzstd_metal", optional = true }
@@ -33,7 +31,6 @@ gpuzstd_metal = { path = "../gpuzstd_metal", optional = true }
 [dev-dependencies]
 criterion = { workspace = true }
 rand = "0.10.3"
-regex = { version = "1.12.2", default-features = false, features = ["std"] }
 iroha_schema = { workspace = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0"
@@ -169,7 +166,8 @@ node-codec = [
     "parallel-stage1-rayon",
 ]
 simd-accel = []
-compression = []
+# Indexed signed-wire archives train dictionaries through zstd's ZDICT API.
+compression = ["zstd/zdict_builder"]
 gpu-compression = ["compression", "dep:gpuzstd_metal"]
 schema-structural = ["iroha_audio/schema-structural"]
 json = []
@@ -233,3 +231,17 @@ required-features = ["json"]
 name = "json_object_key_allocations"
 path = "tests/json_object_key_allocations.rs"
 required-features = ["json"]
+
+[lints.clippy]
+# Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the
+# flagged sites and remove each allow.
+chunks_exact_to_as_chunks = "allow"
+explicit_counter_loop = "allow"
+for_kv_map = "allow"
+question_mark = "allow"
+# Deliberate, not a pending fix: `ok_or_else(|| Error::..)` keeps the error
+# off the success path. `ok_or(Error::..)` builds an `Error` for every `Some`
+# and then drops it through an out-of-line call, which was measurable in
+# every decoded field.
+unnecessary_lazy_evaluations = "allow"
+unnecessary_sort_by = "allow"

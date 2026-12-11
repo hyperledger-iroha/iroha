@@ -1,4 +1,5 @@
 //! Immutable, validated contract programs prepared for repeated IVM execution.
+use crate::error::VmTrap;
 use crate::{
     ProgramMetadata, VMError,
     cache_memory::{MemoryReservation, SharedValue},
@@ -20,19 +21,22 @@ use owner::{PreparedOwner, PreparedShell};
 pub(crate) struct PreparedContractParts {
     pub(crate) artifact: crate::cache_memory::SharedAllocation<u8>,
     pub(crate) metadata: ProgramMetadata,
+    pub(crate) profile: crate::IvmProfileId,
+    pub(crate) vector_length: u8,
     pub(crate) manifest: ContractManifest,
     pub(crate) header_len: usize,
     pub(crate) code_offset: usize,
     pub(crate) code_hash: Hash,
     pub(crate) contract_interface: SharedValue<EmbeddedContractInterfaceV1>,
     pub(crate) literal_table: DecodedLiteralTable,
-    pub(crate) decoded: crate::ivm_cache::DecodedStream,
     pub(crate) prepared_program: PreparedProgram,
     pub(crate) control_flow: PreparedControlFlow,
 }
 struct PreparedContractInner {
     artifact: crate::cache_memory::SharedAllocation<u8>,
     metadata: ProgramMetadata,
+    profile: crate::IvmProfileId,
+    vector_length: u8,
     manifest: SharedValue<ContractManifest>,
     header_len: usize,
     code_offset: usize,
@@ -41,7 +45,6 @@ struct PreparedContractInner {
     contract_interface: SharedValue<EmbeddedContractInterfaceV1>,
     entrypoints: Entrypoints,
     literal_table: DecodedLiteralTable,
-    decoded: crate::ivm_cache::DecodedStream,
     prepared_program: PreparedProgram,
     control_flow: PreparedControlFlow,
     reservation: MemoryReservation,
@@ -100,19 +103,27 @@ impl PreparedContract {
             .code_offset
             .checked_sub(parts.header_len)
             .and_then(|offset| u64::try_from(offset).ok())
-            .ok_or(VMError::DecodeError)?;
+            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
         let (shell, reservation) = PreparedShell::reserve(budget)?;
         let entrypoints = Entrypoints::prepare(
             &parts.contract_interface.entrypoints,
-            parts.decoded.as_ref(),
+            crate::ivm_cache::ValidatedInstructions::from_admitted(
+                parts
+                    .artifact
+                    .get(parts.code_offset..)
+                    .ok_or(VMError::Trap(VmTrap::DecodeError))?,
+            ),
             &parts.control_flow,
             instruction_entry_pc,
             budget,
+            parts.profile.engine(),
         )?;
         Ok(Self {
             inner: shell.initialize(PreparedContractInner {
                 artifact: parts.artifact,
                 metadata: parts.metadata,
+                profile: parts.profile,
+                vector_length: parts.vector_length,
                 manifest: {
                     let exclusively_owned =
                         parts.manifest.entrypoints.as_ref().is_none_or(|entries| {
@@ -127,7 +138,6 @@ impl PreparedContract {
                 contract_interface: parts.contract_interface,
                 entrypoints,
                 literal_table: parts.literal_table,
-                decoded: parts.decoded,
                 prepared_program: parts.prepared_program,
                 control_flow: parts.control_flow,
                 reservation,
@@ -148,7 +158,6 @@ impl PreparedContract {
             && self.inner.reservation.try_retain()
             && self.inner.entrypoints.try_retain()
             && self.inner.artifact.try_retain()
-            && self.inner.decoded.try_retain()
             && self.inner.prepared_program.try_retain()
             && self.inner.literal_table.try_retain()
             && self.inner.control_flow.boundaries.try_retain()
@@ -177,6 +186,24 @@ impl PreparedContract {
     #[must_use]
     pub fn metadata(&self) -> &ProgramMetadata {
         &self.inner.metadata
+    }
+    /// Exact named host policy authenticated at artifact admission.
+    #[must_use]
+    pub fn syscall_policy(&self) -> crate::SyscallPolicy {
+        self.inner.profile.policy()
+    }
+    /// Compiled identity of the profile this contract was admitted and prepared under.
+    ///
+    /// Caches bind it into their keys: a contract prepared for one profile is never a valid
+    /// result for another, whatever its code hash.
+    #[must_use]
+    pub fn profile_id(&self) -> crate::IvmProfileId {
+        self.inner.profile
+    }
+    /// Logical vector length a baseline header declared; zero for a C10 contract.
+    #[must_use]
+    pub fn vector_length(&self) -> u8 {
+        self.inner.vector_length
     }
     /// Return the manifest derived from the validated artifact.
     ///
@@ -277,8 +304,11 @@ impl PreparedContract {
     pub(crate) fn literal_table(&self) -> &DecodedLiteralTable {
         &self.inner.literal_table
     }
-    pub(crate) fn decoded(&self) -> &crate::ivm_cache::DecodedStream {
-        &self.inner.decoded
+    /// Borrow the verified executable words without retaining a second instruction array.
+    pub(crate) fn instructions(&self) -> crate::ivm_cache::ValidatedInstructions<'_> {
+        crate::ivm_cache::ValidatedInstructions::from_admitted(
+            &self.artifact()[self.code_offset()..],
+        )
     }
     pub(crate) fn prepared_program(&self) -> &PreparedProgram {
         &self.inner.prepared_program
@@ -298,7 +328,7 @@ impl fmt::Debug for PreparedContract {
             .field("code_offset", &self.inner.code_offset)
             .field("seiyaku_name", &self.inner.contract_interface.seiyaku_name)
             .field("entrypoint_count", &self.inner.entrypoints.len())
-            .field("instructions", &self.inner.decoded.len())
+            .field("instructions", &self.instructions().len())
             .finish()
     }
 }

@@ -423,18 +423,21 @@ pub(super) fn matched_benchmark_builder(
         } // The shared AllLedger grant occurs once.
         post.extend(genesis);
     }
-    Ok(localnet_builder(shape)
+    // Benchmark sessions measure latency on the protocol-default signed cadence.
+    let cadence = REAL_PROCESS_BENCHMARK_BLOCK_CADENCE;
+    Ok(localnet_builder_with_cadence(shape, cadence)
         .with_base_seed(network_seed.to_owned())
         .with_genesis_block_and_committee_validator_entries(move |topology, entries, committee| {
             let mut processes = topology.iter().cloned().collect::<Vec<_>>();
             processes.extend(committee.iter().map(|entry| entry.peer.clone()));
-            let mut transactions = genesis_post_topology(shape, &processes, &committee);
+            let mut transactions = genesis_post_topology(shape, &processes, &committee, cadence);
             transactions.extend(post.clone());
             unexecuted_genesis_factory_with_post_topology(
                 Vec::new(),
                 transactions,
                 topology,
                 entries,
+                genesis_staking_policy(),
             )
         })
         .with_genesis_instruction(npos_override_instruction(VALIDATORS_PER_LANE))
@@ -697,8 +700,12 @@ pub(super) fn validate_matched_replay_details(
         "settlement id `{}` has already been committed",
         settlement.settlement_id
     );
+    let result = transaction
+        .result()
+        .baseline()
+        .ok_or_else(|| eyre!("native settlement replay did not produce its baseline result"))?;
     ensure!(
-        matches!(&transaction.result().0,
+        matches!(&result.0,
         Err(TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
             InstructionExecutionError::InvariantViolation(message)))) if message.as_ref() == expected),
         "replay lacks the typed committed-settlement failure"
@@ -1081,7 +1088,13 @@ mod tests {
     fn matched_replay_requires_exact_authenticated_transaction_and_typed_result() {
         use iroha::data_model::{
             ValidationFail,
+            block::execution_output::{
+                ExecutionOutputC10V1, ExecutionOutputV1, ExecutionSourceC10V1,
+            },
             isi::error::InstructionExecutionError,
+            ivm_c10::{
+                TransactionRejectionReasonC10V1, TransactionResultC10V1, ValidationFailC10V1,
+            },
             query::CommittedTransaction,
             transaction::{
                 TransactionBuilder, TransactionResult, error::TransactionRejectionReason,
@@ -1125,6 +1138,24 @@ mod tests {
             }
         };
         validate_matched_replay_details(&make(&expected), &replay, &settlement).unwrap();
+        let mut wrong_family = make(&expected);
+        wrong_family.transaction.output = ExecutionOutputV1::C10(ExecutionOutputC10V1 {
+            source: ExecutionSourceC10V1::Network(0),
+            result: TransactionResultC10V1(
+                Err(TransactionRejectionReasonC10V1::Validation(
+                    ValidationFailC10V1::InstructionFailed(
+                        InstructionExecutionError::InvariantViolation(expected.clone().into()),
+                    ),
+                )),
+                Vec::new(),
+                None,
+                Default::default(),
+            ),
+            completions: Vec::new(),
+            trigger_lifecycle: None,
+        });
+        wrong_family.transaction.output_hash = HashOf::new(&wrong_family.transaction.output);
+        assert!(validate_matched_replay_details(&wrong_family, &replay, &settlement).is_err());
         assert!(
             validate_matched_replay_details(&make("other invariant"), &replay, &settlement)
                 .is_err()

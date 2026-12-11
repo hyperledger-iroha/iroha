@@ -5,9 +5,9 @@
 //! performs: it adds the published definitions, applies the transitions in order, and requires the
 //! result to be the declared successor and to satisfy the closure rules. Validators state that
 //! their release executes that successor with a [`SupportAttestationV1`]. Effects that leave work
-//! behind register it as an [`ObligationRecordV1`], emergency containment is a [`ContainmentV1`],
-//! and a running network that adopts the foundation records its trust anchor as an
-//! [`AdoptionRecordV1`].
+//! behind register it through the kernel ([`super::obligation`]), emergency containment is a
+//! [`ContainmentV1`], and a running network that adopts the foundation records its trust anchor
+//! as an [`AdoptionRecordV1`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,10 +17,13 @@ use norito::codec::{Decode, Encode};
 
 use super::definition::{
     BindingV1, CompletionClosureV1, DefinitionDescriptorV1, DefinitionError, DefinitionId,
-    DefinitionKind, DefinitionLookup, ResourceLimitsV1, RestrictionEntryV1, RestrictionV1,
-    RootSelectionV1, SelectionError, SelectionId, StorageShapeV1,
+    DefinitionKind, DefinitionLookup, RestrictionEntryV1, RestrictionV1, RootSelectionV1,
+    SelectionError, SelectionId, StorageShapeV1,
 };
 use crate::NetworkId;
+
+mod checked;
+pub use checked::{CheckedChangeSetErrorV1, checked_change_set_id_v1, checked_selection_id_v1};
 
 /// Domain separator of [`ChangeSetId`].
 pub const CHANGE_SET_ID_DOMAIN: &[u8] = b"iroha:runtime:change-set:v1\0";
@@ -299,13 +302,32 @@ impl ChangeSetV1 {
         predecessor: &RootSelectionV1,
         published: &impl DefinitionLookup,
     ) -> Result<AppliedChangeSet, ChangeSetError> {
-        if predecessor.id()? != self.predecessor {
+        self.apply_with_identities(
+            predecessor,
+            published,
+            |selection| selection.id().map_err(ChangeSetError::from),
+            |definition| definition.id().map_err(ChangeSetError::from),
+            |change, kernel| Ok(super::keyed_state::imports_existing_storage(change, kernel)),
+        )
+    }
+
+    // Both entrypoints share the exact transition engine. The installed API above retains
+    // its identity encoders and errors; only the new checked owner keeps original refusals.
+    fn apply_with_identities(
+        &self,
+        predecessor: &RootSelectionV1,
+        published: &impl DefinitionLookup,
+        selection_id: impl Fn(&RootSelectionV1) -> Result<SelectionId, ChangeSetError>,
+        definition_id: impl Fn(&DefinitionDescriptorV1) -> Result<DefinitionId, ChangeSetError>,
+        import_source: impl Fn(&ChangeSetV1, DefinitionId) -> Result<bool, ChangeSetError>,
+    ) -> Result<AppliedChangeSet, ChangeSetError> {
+        if selection_id(predecessor)? != self.predecessor {
             return Err(ChangeSetError::PredecessorMismatch);
         }
         let mut added = BTreeMap::new();
         let mut previous = None;
         for descriptor in &self.publish {
-            let id = descriptor.id()?;
+            let id = definition_id(descriptor)?;
             if previous.is_some_and(|previous| previous >= id)
                 || published.definition(&id).is_some()
             {
@@ -341,6 +363,7 @@ impl ChangeSetV1 {
         let mut commitment_profile = predecessor.commitment_profile;
         let mut services_profile = predecessor.services_profile;
 
+        let import_existing = std::cell::OnceCell::new();
         for (index, transition) in self.transitions.iter().enumerate() {
             let fail = |reason| ChangeSetError::Transition { index, reason };
             let needed = |id: &DefinitionId, closures: &BTreeMap<[u8; 32], CompletionClosureV1>| {
@@ -354,7 +377,13 @@ impl ChangeSetV1 {
                     else {
                         return Err(fail("only a published storage definition can be installed"));
                     };
-                    if matches!(storage.shape, StorageShapeV1::Cell) && storage.initial.is_none() {
+                    if matches!(storage.shape, StorageShapeV1::Cell)
+                        && storage.initial.is_none()
+                        && !*import_existing
+                            .get_or_init(|| import_source(self, predecessor.kernel))
+                            .as_ref()
+                            .map_err(Clone::clone)?
+                    {
                         return Err(fail(
                             "a cell without initial bytes is installed only by the act that founds its root",
                         ));
@@ -452,7 +481,7 @@ impl ChangeSetV1 {
             completion_closures: closures.into_values().collect(),
         };
         selection.check_closure(&lookup)?;
-        if selection.id()? != self.successor {
+        if selection_id(&selection)? != self.successor {
             return Err(ChangeSetError::SuccessorMismatch);
         }
         Ok(AppliedChangeSet {
@@ -672,8 +701,10 @@ pub struct AdoptionRecordV1 {
     pub committee: [u8; 32],
     /// The foundation's initial selection.
     pub selection: SelectionId,
-    /// Identity of the governance record that authorized the adoption or, for a network whose node
-    /// configuration alone authorized it (Taira), the record that ratifies this anchor.
+    /// Identity of the governance record that authorized the adoption. All zero for a network
+    /// whose node configuration alone authorized it (Taira): the record that ratifies its anchor
+    /// is the activated change set that publishes the anchor's definition
+    /// ([`super::checkpoint`]), which this field cannot name without a hash cycle.
     #[norito(json = "crate::json_helpers::fixed_bytes_hex")]
     pub authorization: [u8; 32],
 }
@@ -719,37 +750,6 @@ pub enum ObligationKindV1 {
     MigrationCursor,
     /// An AMX participation awaiting decision or settlement.
     AmxParticipation,
-}
-
-/// An obligation registered through the kernel, with what its completion needs.
-#[derive(
-    Clone,
-    Debug,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Encode,
-    Decode,
-    iroha_schema::IntoSchema,
-    norito::NoritoSchema,
-    crate::DeriveJsonSerialize,
-    crate::DeriveJsonDeserialize,
-)]
-#[norito_schema(name = "iroha_data_model::runtime::lifecycle::ObligationRecordV1")]
-pub struct ObligationRecordV1 {
-    /// What kind of work it is.
-    pub kind: ObligationKindV1,
-    /// The implementation that created it.
-    pub creator: DefinitionId,
-    /// Height at which it was created.
-    pub created_at: u64,
-    /// Definitions its completion needs; `closure.obligation` is the obligation's identity.
-    pub closure: CompletionClosureV1,
-    /// Terminal effects the completion may perform, sorted and unique.
-    pub terminal_effects: Vec<String>,
-    /// Resource budget reserved for completion.
-    pub budget: ResourceLimitsV1,
 }
 
 /// What emergency containment may impose (§7.1).
@@ -1275,7 +1275,91 @@ impl RuntimeRejectionV1 {
 }
 
 impl ExpectationV1 {
+    /// Capture the resolved closure of `wire_ids` in an authenticated selection (§8.1–8.2).
+    ///
+    /// Traversal follows both immutable descriptor dependencies and the current binding of
+    /// every reached interface. Execution cycles are visited once. An opaque executable sets
+    /// `exact_bindings`: every callable interface and active host profile is then captured,
+    /// because its dynamic calls cannot be narrowed to the listed wire IDs.
+    ///
+    /// This records semantics, not authority to execute them. Admission must additionally call
+    /// [`Self::check_at`] at its committed height, and deferred execution must check again.
+    ///
+    /// # Errors
+    /// The selection is malformed, a requested wire ID is unbound, or a dependency is absent.
+    pub fn capture(
+        selection: &RootSelectionV1,
+        lookup: &impl DefinitionLookup,
+        wire_ids: &[String],
+        exact_bindings: bool,
+    ) -> Result<Self, SelectionError> {
+        selection.check_closure(lookup)?;
+        let mut pending = vec![
+            selection.kernel,
+            selection.commitment_profile,
+            selection.services_profile,
+        ];
+        for wire_id in wire_ids {
+            let index = selection
+                .bindings
+                .binary_search_by(|binding| binding.wire_id.cmp(wire_id))
+                .map_err(|_| SelectionError::Unbound(wire_id.clone()))?;
+            let binding = &selection.bindings[index];
+            pending.extend([binding.interface, binding.implementation]);
+        }
+        if exact_bindings {
+            for binding in &selection.bindings {
+                pending.extend([binding.interface, binding.implementation]);
+            }
+            pending.extend(selection.active.iter().copied().filter(|id| {
+                matches!(
+                    lookup.definition(id),
+                    Some(DefinitionDescriptorV1::HostProfile(_))
+                )
+            }));
+        }
+        let mut definitions = BTreeSet::new();
+        let mut bindings = BTreeMap::new();
+        while let Some(id) = pending.pop() {
+            if !definitions.insert(id) {
+                continue;
+            }
+            let descriptor = lookup
+                .definition(&id)
+                .ok_or(SelectionError::Unpublished(id))?;
+            if let DefinitionDescriptorV1::Interface(interface) = descriptor {
+                let index = selection
+                    .bindings
+                    .binary_search_by(|binding| binding.wire_id.cmp(&interface.wire_id))
+                    .map_err(|_| SelectionError::Unbound(interface.wire_id.clone()))?;
+                let binding = &selection.bindings[index];
+                if binding.interface != id {
+                    return Err(SelectionError::BadBinding(interface.wire_id.clone()));
+                }
+                bindings.insert(binding.wire_id.clone(), binding.clone());
+                pending.push(binding.implementation);
+            }
+            pending.extend(
+                descriptor
+                    .typed_dependencies()
+                    .into_iter()
+                    .map(|(_, dependency)| dependency),
+            );
+        }
+        Ok(Self {
+            bindings: bindings.into_values().collect(),
+            services_profile: selection.services_profile,
+            kernel: selection.kernel,
+            commitment_profile: selection.commitment_profile,
+            definitions: definitions.into_iter().collect(),
+            exact_bindings,
+        })
+    }
+
     /// Check the expectation against a selection.
+    ///
+    /// This compares immutable semantics only. Execution additionally uses [`Self::check_at`]
+    /// so a still-bound but restricted definition cannot reuse earlier consent.
     ///
     /// # Errors
     /// The stable rejection for the first difference.
@@ -1318,6 +1402,67 @@ impl ExpectationV1 {
             }
         }
         Ok(())
+    }
+
+    /// Check captured semantics and restrictions at the committed execution `height`.
+    ///
+    /// Deprecation does not stop already registered work. Admission closure, completion-only
+    /// and disabling refuse ordinary deferred execution from their effective height: an
+    /// expectation never grants a completion capability or selects a previous implementation.
+    ///
+    /// # Errors
+    /// The stable rejection for changed semantics or the first restricted captured definition.
+    pub fn check_at(
+        &self,
+        selection: &RootSelectionV1,
+        height: u64,
+    ) -> Result<(), RuntimeRejectionV1> {
+        self.check(selection)?;
+        for entry in &selection.restrictions {
+            let captured = self.definitions.binary_search(&entry.definition).is_ok()
+                || self.bindings.iter().any(|binding| {
+                    binding.interface == entry.definition
+                        || binding.implementation == entry.definition
+                });
+            let blocking = match entry.restriction {
+                RestrictionV1::Deprecated(_) => false,
+                RestrictionV1::AdmissionClosed(from)
+                | RestrictionV1::CompletionOnly(from)
+                | RestrictionV1::Disabled(from) => height >= from,
+            };
+            if captured && blocking {
+                return Err(RuntimeRejectionV1::DefinitionRestricted {
+                    definition: entry.definition,
+                    restriction: entry.restriction,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Check one dynamic call against the captured closure and current selection.
+    ///
+    /// A call outside the declared closure requires new consent even if the root currently
+    /// binds it. Callers must invoke this at every dynamic dispatch boundary (§8.1).
+    ///
+    /// # Errors
+    /// The wire ID was not captured, semantics changed, or a captured definition is restricted.
+    pub fn check_call(
+        &self,
+        selection: &RootSelectionV1,
+        wire_id: &str,
+        height: u64,
+    ) -> Result<(), RuntimeRejectionV1> {
+        if self
+            .bindings
+            .binary_search_by(|binding| binding.wire_id.as_str().cmp(wire_id))
+            .is_err()
+        {
+            return Err(RuntimeRejectionV1::ExpectationMismatch {
+                wire_id: Some(wire_id.to_owned()),
+            });
+        }
+        self.check_at(selection, height)
     }
 }
 
@@ -1398,6 +1543,8 @@ pub struct ChangeSetRecordV1 {
     Debug,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Encode,
     Decode,
     iroha_schema::IntoSchema,

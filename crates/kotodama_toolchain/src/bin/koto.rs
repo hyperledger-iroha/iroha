@@ -1,11 +1,13 @@
 //! Unified Kotodama V1 developer command.
 //!
-//! Kotodama compiles to IVM bytecode (`.to`). `koto` checks, builds, tests, formats, documents and
-//! explains Kotodama sources, and serves the language server.
+//! Kotodama compiles to IVM bytecode (`.to`). `koto` checks, proves, builds, tests, formats,
+//! documents and explains Kotodama sources, and serves the language server.
 #[path = "koto/doc_builtins.rs"]
 mod doc_builtins;
 #[path = "koto/explain.rs"]
 mod explain;
+#[path = "koto/verify.rs"]
+mod verify;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use kotodama_lang::{
     compiler::CompilerOptions,
@@ -98,8 +100,8 @@ fn hex_lower(bytes: &[u8]) -> String {
         out
     })
 }
-/// Kotodama V1 toolchain: check, build, test, format, document, and explain seiyaku compiled to
-/// IVM bytecode.
+/// Kotodama V1 toolchain: check, prove, build, test, format, document, and explain seiyaku compiled
+/// to IVM bytecode.
 #[derive(Parser, Debug)]
 #[command(
     name = "koto",
@@ -116,6 +118,8 @@ struct Cli {
 enum KotoCommand {
     /// Type-check sources and report diagnostics without writing artifacts.
     Check(CheckArgs),
+    /// Prove the specification of a seiyaku with the built-in proof kernel.
+    Verify(verify::VerifyArgs),
     /// Compile seiyaku into IVM `.to` artifacts and their interface manifests.
     Build(BuildArgs),
     /// Discover and run `#[test]` functions against the seiyaku under test.
@@ -220,6 +224,25 @@ impl LintArgs {
         Ok(config)
     }
 }
+#[derive(Args, Clone, Debug)]
+struct HostProfileArgs {
+    /// Exact named ABI V1 host profile required by the produced contract: `abi-v1`, the frozen
+    /// baseline every root runs (the default); `iroha.ivm.c10.v1`, C10's own ABI V1 surface, which
+    /// a root runs only after a governed change set activates the `iroha.runtime.ivm_c10.v1`
+    /// release addition; or `iroha.ivm.runtime_lifecycle.v1`, the runtime-lifecycle profile on
+    /// the C10 engine.
+    #[arg(
+        long,
+        value_parser = [BASELINE_HOST_PROFILE, C10_HOST_PROFILE, ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE],
+        default_value = BASELINE_HOST_PROFILE
+    )]
+    host_profile: String,
+}
+impl HostProfileArgs {
+    fn profile(&self) -> ivm::IvmProfileId {
+        host_profile_target(&self.host_profile).expect("clap validates the named host profile")
+    }
+}
 #[derive(Args, Debug)]
 struct BuildArgs {
     /// Diagnostic output format.
@@ -237,9 +260,11 @@ struct BuildArgs {
     /// Write the manifest to this path, or `-` for stdout (one source only).
     #[arg(long, value_name = "FILE.json")]
     manifest_out: Option<PathBuf>,
-    /// Cycle ceiling recorded in the artifact header; must not exceed node admission policy.
-    #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u64).range(1..))]
-    max_cycles: Option<u64>,
+    /// C10-only ZK trace bound. Baseline artifacts use a cycle ceiling of 1,000,000.
+    #[arg(long, value_name = "COUNT", requires = "zk")]
+    zk_trace_cycles: Option<std::num::NonZeroU64>,
+    #[command(flatten)]
+    target: HostProfileArgs,
     /// Check durable-state compatibility with the previous complete `.to` artifact before
     /// publishing one replacement. Runtime migration must still initialize newly added scalars.
     #[arg(long, value_name = "PREVIOUS.to")]
@@ -273,11 +298,14 @@ enum TestAction {
     /// Run the selected tests and report which seiyaku functions executed.
     Coverage(TestCoverageArgs),
     /// Run the selected tests and print a per-instruction execution trace.
+    #[command(long_flag = "trace")]
     Trace(TestTraceArgs),
 }
 /// Suite discovery and selection shared by every `koto test` action.
 #[derive(Args, Debug, Clone)]
 struct TestSuiteArgs {
+    #[command(flatten)]
+    target: HostProfileArgs,
     /// Run only tests whose name contains this text (or equals it with --exact).
     #[arg(long, value_name = "TEXT")]
     filter: Option<String>,
@@ -589,6 +617,7 @@ fn report_clap_error(error: &clap::Error) -> ExitStatus {
 fn run(cli: Cli) -> Result<(), KotoError> {
     match cli.command {
         KotoCommand::Check(args) => check(args),
+        KotoCommand::Verify(args) => verify::run(args),
         KotoCommand::Build(args) => build(args),
         KotoCommand::Test(args) => run_tests(args),
         KotoCommand::Fmt(args) => format_sources(args),
@@ -604,6 +633,7 @@ fn test_cli_options(args: TestArgs) -> kotodama_toolchain::koto_test_driver::Kot
     };
     let suite_options = |action: KotoTestAction, suite: TestSuiteArgs| {
         let TestSuiteArgs {
+            target,
             filter,
             exact,
             seed,
@@ -612,6 +642,7 @@ fn test_cli_options(args: TestArgs) -> kotodama_toolchain::koto_test_driver::Kot
             source,
         } = suite;
         let mut options = KotoTestCliOptions::new(action, capabilities.chain_discriminant());
+        options.host_profile = target.profile();
         options.source = source;
         options.source_root = selection.source_root;
         options.filter = filter;
@@ -1022,6 +1053,37 @@ fn check_paths(
     }
     (checked, DiagnosticBundle::new(diagnostics))
 }
+/// `--host-profile` name of the frozen baseline profile, the default build target.
+const BASELINE_HOST_PROFILE: &str = "abi-v1";
+/// `--host-profile` name of C10's own ABI V1 surface, the host profile of the
+/// `iroha.runtime.ivm_c10.v1` release addition.
+const C10_HOST_PROFILE: &str = "iroha.ivm.c10.v1";
+
+/// The compiled profile a `--host-profile` name builds for, `None` for an unknown name.
+///
+/// `abi-v1` builds for the engine the interface policy runs (the frozen baseline); C10's own ABI
+/// V1 surface and the runtime-lifecycle profile run on the C10 engine. Building for a profile
+/// does not authorize deploying it: a root admits an artifact only under a profile its
+/// committed selection activates.
+fn host_profile_target(name: &str) -> Option<ivm::IvmProfileId> {
+    match name {
+        BASELINE_HOST_PROFILE => Some(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        C10_HOST_PROFILE => Some(ivm::IvmProfileId::C10_ABI_V1),
+        ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE => {
+            Some(ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE)
+        }
+        _ => None,
+    }
+}
+
+/// Offline upgrade comparison selects only a compiled, exact authenticated profile. This does
+/// not authorize deployment: node admission separately requires the root's committed selection.
+fn verify_build_contract_artifact(
+    bytes: &[u8],
+) -> Result<ivm::VerifiedContractArtifact, ivm::ContractArtifactError> {
+    ivm::verify_contract_artifact_with_declared_profile(bytes)
+}
+
 fn build(args: BuildArgs) -> Result<(), KotoError> {
     let BuildArgs {
         format: diagnostic_format,
@@ -1029,13 +1091,21 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
         target_dir,
         out: explicit_output,
         manifest_out: explicit_manifest_output,
-        max_cycles,
+        zk_trace_cycles,
+        target,
         upgrade_from,
         verify,
         capabilities,
         selection,
         sources: inputs,
     } = args;
+    let target = target.profile();
+    if zk_trace_cycles.is_some() && target.engine() == ivm::IvmEngine::Baseline {
+        return Err(KotoError::Usage(format!(
+            "--zk-trace-cycles requires a C10 host profile; abi-v1 uses a cycle ceiling of {}",
+            kotodama_lang::compiler::DEFAULT_BASELINE_MAX_CYCLES
+        )));
+    }
     let publish_mode = if verify {
         PublishMode::Verify
     } else {
@@ -1067,7 +1137,7 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
                     path.display()
                 ))
             })?;
-            ivm::verify_contract_artifact(&bytes).map_err(|error| {
+            verify_build_contract_artifact(&bytes).map_err(|error| {
                 upgrade_diagnostic(
                     diagnostic_format,
                     "E_UPGRADE_BASE_INVALID",
@@ -1080,8 +1150,9 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
         })
         .transpose()?;
     let mut compiler_options = CompilerOptions::default();
-    if let Some(max_cycles) = max_cycles {
-        compiler_options.max_cycles = max_cycles;
+    (compiler_options.host_policy, compiler_options.engine) = (target.policy(), target.engine());
+    if let Some(zk_trace_cycles) = zk_trace_cycles {
+        compiler_options.zk_trace_cycles = zk_trace_cycles;
     }
     compiler_options.chain_discriminant = capabilities.chain_discriminant();
     compiler_options.force_zk = capabilities.zk;
@@ -1127,7 +1198,7 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
             .compile_project(graph.clone(), source_name)
             .map_err(|error| located_build_error(diagnostic_format, error, &diagnostic_sources))?;
         let replacement =
-            ivm::verify_contract_artifact(&replacement.artifact).map_err(|error| {
+            verify_build_contract_artifact(&replacement.artifact).map_err(|error| {
                 KotoError::Internal(format!(
                     "fresh replacement artifact failed canonical admission: {error}"
                 ))
@@ -1386,9 +1457,10 @@ fn document(args: DocArgs) -> Result<(), KotoError> {
     let output = driver
         .compile_project(graph, &source_name)
         .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
-    let verified = ivm::verify_contract_artifact(&output.artifact).map_err(|error| {
-        KotoError::Internal(format!("documentation artifact failed admission: {error}"))
-    })?;
+    let verified =
+        ivm::verify_contract_artifact_with_declared_profile(&output.artifact).map_err(|error| {
+            KotoError::Internal(format!("documentation artifact failed admission: {error}"))
+        })?;
     let private_input_entrypoints = verified.private_input_entrypoints();
     let rendered = match format {
         DocFormat::Json => {
@@ -2076,7 +2148,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             inventory,
-            ["check", "build", "test", "fmt", "doc", "explain", "lsp"]
+            [
+                "check", "verify", "build", "test", "fmt", "doc", "explain", "lsp"
+            ]
         );
         for retired in ["compile", "lint", "koto_compile", "koto_lint", "koto_test"] {
             let error = parse_cli(&[retired, "x.ko"]).expect_err("retired command");
@@ -2143,7 +2217,9 @@ mod tests {
     }
     #[test]
     fn every_subcommand_has_help_and_the_binary_reports_its_version() {
-        for command in ["check", "build", "test", "fmt", "doc", "explain", "lsp"] {
+        for command in [
+            "check", "verify", "build", "test", "fmt", "doc", "explain", "lsp",
+        ] {
             for flag in ["--help", "-h"] {
                 let error = parse_cli(&[command, flag]).expect_err("help is reported through clap");
                 assert_eq!(
@@ -2244,6 +2320,7 @@ mod tests {
             ("list", KotoTestAction::List),
             ("coverage", KotoTestAction::Coverage),
             ("trace", KotoTestAction::Trace),
+            ("--trace", KotoTestAction::Trace),
         ] {
             let Cli {
                 command: KotoCommand::Test(args),
@@ -3180,6 +3257,92 @@ mod tests {
         }
     }
     #[test]
+    fn zk_trace_bound_is_a_positive_zk_only_build_option() {
+        assert_eq!(build_args(&["a.ko"]).zk_trace_cycles, None);
+        let args = build_args(&["--zk", "--zk-trace-cycles", "4096", "a.ko"]);
+        assert!(args.capabilities.zk);
+        assert_eq!(
+            args.zk_trace_cycles.map(std::num::NonZeroU64::get),
+            Some(4096)
+        );
+        let error = parse_cli(&["build", "--zk-trace-cycles", "4096", "a.ko"])
+            .expect_err("a trace bound requires ZK mode");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(report_status_for(&error), ExitStatus::Usage);
+        assert!(parse_cli(&["build", "--zk", "--zk-trace-cycles", "0", "a.ko"]).is_err());
+        assert!(parse_cli(&["build", "--max-cycles", "1000000", "a.ko"]).is_err());
+    }
+    #[test]
+    fn host_profile_names_select_their_compiled_profiles() {
+        assert_eq!(
+            build_args(&["a.ko"]).target.host_profile,
+            BASELINE_HOST_PROFILE
+        );
+        for (name, profile) in [
+            (BASELINE_HOST_PROFILE, ivm::IvmProfileId::BASELINE_ABI_V1),
+            (C10_HOST_PROFILE, ivm::IvmProfileId::C10_ABI_V1),
+            (
+                ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE,
+                ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE,
+            ),
+        ] {
+            assert_eq!(
+                build_args(&["--host-profile", name, "a.ko"])
+                    .target
+                    .host_profile,
+                name
+            );
+            assert_eq!(host_profile_target(name), Some(profile));
+            let session = CompilerSession::new(CompilerOptions {
+                host_policy: profile.policy(),
+                engine: profile.engine(),
+                ..CompilerOptions::default()
+            });
+            let output = session
+                .build(CompileRequest {
+                    source: "seiyaku Profile { view fn read() authorize(anyone) -> int { 1 } }",
+                    source_name: Some("profile.ko"),
+                })
+                .unwrap();
+            assert_eq!(ivm::IvmProfileId::declared(&output.artifact), Some(profile));
+            let verified = verify_build_contract_artifact(&output.artifact).unwrap();
+            assert_eq!(verified.profile, profile);
+        }
+        assert!(parse_cli(&["build", "--host-profile", "iroha.ivm.c11.v1", "a.ko"]).is_err());
+        assert_eq!(host_profile_target("C10"), None);
+    }
+    #[test]
+    fn offline_upgrade_verification_accepts_only_exact_compiled_host_profiles() {
+        for policy in [
+            ivm::SyscallPolicy::AbiV1,
+            ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
+        ] {
+            // Each named policy is built for the engine that implements it: the baseline for
+            // ABI V1, C10 for the runtime-lifecycle profile.
+            let session = CompilerSession::new(CompilerOptions {
+                host_policy: policy,
+                engine: ivm::IvmProfileId::of_policy(policy).engine(),
+                ..CompilerOptions::default()
+            });
+            let output = session
+                .build(CompileRequest {
+                    source: "seiyaku Profile { view fn read() authorize(anyone) -> int { 1 } }",
+                    source_name: Some("profile.ko"),
+                })
+                .unwrap();
+            let verified = verify_build_contract_artifact(&output.artifact).unwrap();
+            assert_eq!(verified.syscall_policy, policy);
+            let layout = verified.profile.engine().header_layout();
+            let mut unknown = output.artifact;
+            unknown[layout.abi_hash_offset..layout.size].fill(0xA5);
+            assert!(verify_build_contract_artifact(&unknown).is_err());
+        }
+        assert!(verify_build_contract_artifact(b"truncated").is_err());
+    }
+    #[test]
     fn upgrade_build_checks_admitted_interfaces_before_publishing() {
         let root = std::env::temp_dir().join(format!(
             "koto-upgrade-{}-{}",
@@ -3228,7 +3391,8 @@ mod tests {
         std::fs::write(&source_path, "seiyaku Counter { state int total; state int added; hajimari() { total = 0; added = 0; } kaizen() { added = 1; } view fn read() authorize(anyone) -> int { total + added } }").unwrap();
         build(args()).expect("compatible upgrade with explicit migration obligation");
         let published = std::fs::read(&output).unwrap();
-        ivm::verify_contract_artifact(&published).expect("complete replacement artifact");
+        ivm::verify_contract_artifact_with_declared_profile(&published)
+            .expect("complete replacement artifact");
         std::fs::write(&previous_path, b"not an artifact").unwrap();
         let error = build(args()).expect_err("base artifact must pass admission");
         assert!(

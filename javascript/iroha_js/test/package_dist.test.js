@@ -289,7 +289,7 @@ test("package dist quantity builders reject numbers and noncanonical strings", (
   assert.equal(typeof packageExports.NumericV1?.decodeQuantityJson, "function");
   assert.equal(typeof packageExports.KotodamaQuantity, "function");
   const account = packageExports.AccountAddress.fromAccount({
-    publicKey: Buffer.from(
+    algorithm: "ed25519", publicKey: Buffer.from(
       "5866666666666666666666666666666666666666666666666666666666666666",
       "hex",
     ),
@@ -384,6 +384,7 @@ test("package publishes the exact general-purpose subpath inventory", () => {
   assert.deepEqual(Object.keys(packageJson.exports).sort(), [
     ".",
     "./address",
+    "./anonymous-ballot",
     "./atomic-private-settlement",
     "./blake2b",
     "./bootle-lantern-issuance",
@@ -394,6 +395,7 @@ test("package publishes the exact general-purpose subpath inventory", () => {
     "./contract-payload",
     "./crypto",
     "./game",
+    "./game-proof-worker",
     "./instruction-builders",
     "./ivm-artifact",
     "./kotodama-compiler",
@@ -505,13 +507,17 @@ test("package Nexus browser export has an enforced browser-only dependency graph
   assert.deepEqual(
     inputs.filter((input) => input.startsWith("dist/")).sort(),
     [
+      "dist/accountId.js",
       "dist/address.js",
       "dist/addressErrors.js",
       "dist/addressPrimitives.js",
+      "dist/aigisVerify.js",
       "dist/blake2b.js",
       "dist/blockProofVerification.js",
       "dist/commonLiterals.js",
       "dist/connect.browser.js",
+      "dist/connectApproval.js",
+      "dist/connectKem.js",
       "dist/contractAddress.js",
       "dist/contractDeclarations.js",
       "dist/contractErrorTypes.js",
@@ -551,6 +557,7 @@ test("package Nexus browser export has an enforced browser-only dependency graph
       "dist/noritoValueCodecs.js",
       "dist/normalizers.js",
       "dist/numericV1.js",
+      "dist/offchainSigning.js",
       "dist/privacyExact12Network.js",
       "dist/privacyX509Wire.js",
       "dist/proofAttachment.js",

@@ -22,6 +22,7 @@ event-exporter = [
     "dep:time",
     "dep:tokio",
     "dep:tokio-tungstenite",
+    "dep:rustls",
     "dep:url",
     "tokio/fs",
     "tokio/io-util",
@@ -51,6 +52,7 @@ metric-instrumentation = ["iroha_telemetry_derive/metric-instrumentation"]
 telegram = [
     "dep:iroha_logger",
     "dep:reqwest",
+    "dep:rustls",
     "dep:tokio",
     "tokio/rt",
     "tokio/sync",
@@ -58,6 +60,7 @@ telegram = [
 ]
 
 [dependencies]
+rustls = { workspace = true, optional = true }
 norito = { workspace = true, default-features = false, features = ["node-codec"] }
 iroha_telemetry_derive = { path = "../iroha_telemetry_derive" }
 
@@ -77,7 +80,6 @@ prometheus = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls"], optional = true }
 blake3 = { workspace = true }
 thiserror = { workspace = true }
-hex = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 iroha_fs = { workspace = true }

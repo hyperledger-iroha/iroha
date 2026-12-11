@@ -288,7 +288,7 @@ def response(
 ONBOARDING_TOKEN = "0123456789abcdef0123456789ABCDEF"
 ONBOARDING_KEY_PAIR = Ed25519KeyPair.from_private_key(bytes(range(1, 33)))
 ONBOARDING_ACCOUNT_ID = client_module.AccountAddress.from_account(
-    public_key=ONBOARDING_KEY_PAIR.public_key,
+    algorithm="ed25519", public_key=ONBOARDING_KEY_PAIR.public_key,
 ).to_i105(client_module.DEFAULT_I105_DISCRIMINANT)
 
 
@@ -1038,7 +1038,7 @@ def test_proof_required_onboarding_classifies_absent_and_conflicting_aliases(
 ) -> None:
     substituted_key_pair = Ed25519KeyPair.from_private_key(bytes(range(33, 65)))
     substituted_account = client_module.AccountAddress.from_account(
-        public_key=substituted_key_pair.public_key,
+        algorithm="ed25519", public_key=substituted_key_pair.public_key,
     ).to_i105(client_module.DEFAULT_I105_DISCRIMINANT)
     proof_required = {
         "account_id": ONBOARDING_ACCOUNT_ID,
@@ -1086,7 +1086,7 @@ def test_proof_required_onboarding_rejects_open_substituted_or_unanchored_respon
 ) -> None:
     substituted_key_pair = Ed25519KeyPair.from_private_key(bytes(range(33, 65)))
     substituted_account = client_module.AccountAddress.from_account(
-        public_key=substituted_key_pair.public_key,
+        algorithm="ed25519", public_key=substituted_key_pair.public_key,
     ).to_i105(client_module.DEFAULT_I105_DISCRIMINANT)
     proof_required = {
         "account_id": ONBOARDING_ACCOUNT_ID,

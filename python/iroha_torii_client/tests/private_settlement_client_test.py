@@ -84,6 +84,10 @@ class _AcceptingNativeVerifier:
         self.capsule_calls: list[tuple[Any, ...]] = []
         self.approval_calls: list[tuple[Any, ...]] = []
 
+    @staticmethod
+    def private_settlement_audit_approval_signature_domain_v1() -> bytes:
+        return b"iroha:nexus:private-settlement:audit-approval-signature:v1\x00"
+
     def private_settlement_verify_committee_proof_response_v1(
         self, *arguments: Any
     ) -> None:
@@ -148,15 +152,24 @@ def _approval_request(fixture: dict[str, Any]) -> AtomicPrivateSettlementPrepare
                 "network_id": network_id,
                 "bundle_id": fixture["identifiers"]["bundle_json"],
                 "leg_ordinal": 0,
-                "dataspace_id": 7,
+                "route": copy.deepcopy(
+                    fixture["responses"]["audit_approval"]["committee_authority"][
+                        "route"
+                    ]
+                ),
                 "auditor_id": "auditor-test",
                 "audit_policy_digest": fixture["identifiers"]["payload_json"],
                 "audit_key_epoch": 1,
+                "statement_digest": fixture["identifiers"]["payload_json"],
                 "proof_digest": fixture["identifiers"]["payload_json"],
                 "capsule_digest": fixture["identifiers"]["payload_json"],
                 "delta_digest": fixture["identifiers"]["payload_json"],
                 "old_root": "11" * 32,
                 "new_root": "22" * 32,
+                "authority_digest": fixture["responses"]["audit_approval"][
+                    "responder_attestation"
+                ]["body"]["authority_digest"],
+                "authority_context_height": 100,
                 "expiry_height": 200,
             },
             "signature": "opaque-native-signature",
@@ -527,6 +540,20 @@ def test_approval_acknowledgement_binds_request_and_rejects_attestation_substitu
     wrong_dataspace["committee_authority"]["route"]["dataspace_id"] = 8
     candidates.append(wrong_dataspace)
 
+    for field, replacement in (
+        ("lane_id", 4),
+        ("lane_incarnation", fixture["identifiers"]["bundle_json"]),
+    ):
+        wrong_route = copy.deepcopy(valid)
+        wrong_route["committee_authority"]["route"][field] = replacement
+        candidates.append(wrong_route)
+
+    wrong_authority = copy.deepcopy(valid)
+    wrong_authority["responder_attestation"]["body"]["authority_digest"] = fixture[
+        "identifiers"
+    ]["bundle_json"]
+    candidates.append(wrong_authority)
+
     expired = copy.deepcopy(valid)
     expired["authoritative_height"] = 201
     expired["responder_attestation"]["body"]["authoritative_height"] = 201
@@ -553,15 +580,24 @@ def test_approval_acknowledgement_binds_request_and_rejects_attestation_substitu
                 "network_id": fixture["identifiers"]["payload_json"],
                 "bundle_id": fixture["identifiers"]["bundle_json"],
                 "leg_ordinal": 0,
-                "dataspace_id": 7,
+                "route": copy.deepcopy(
+                    fixture["responses"]["audit_approval"]["committee_authority"][
+                        "route"
+                    ]
+                ),
                 "auditor_id": "auditor-test",
                 "audit_policy_digest": fixture["identifiers"]["payload_json"],
                 "audit_key_epoch": 1,
+                "statement_digest": fixture["identifiers"]["payload_json"],
                 "proof_digest": fixture["identifiers"]["payload_json"],
                 "capsule_digest": fixture["identifiers"]["payload_json"],
                 "delta_digest": fixture["identifiers"]["payload_json"],
                 "old_root": "11" * 32,
                 "new_root": "22" * 32,
+                "authority_digest": fixture["responses"]["audit_approval"][
+                    "responder_attestation"
+                ]["body"]["authority_digest"],
+                "authority_context_height": 100,
                 "expiry_height": 200,
             },
             "signature": "opaque-native-signature",
@@ -611,6 +647,35 @@ def test_restricted_routes_require_and_redact_native_verification() -> None:
     assert rejected.value.__cause__ is None
     assert rejected.value.__context__ is None
     assert "LEAK_CANARY_NATIVE_RESPONSE" not in repr(rejected.value)
+
+
+class _RetiredDomainNativeVerifier(_AcceptingNativeVerifier):
+    """A module built before approvals carried their signature domain."""
+
+    private_settlement_audit_approval_signature_domain_v1 = None
+
+
+class _OtherDomainNativeVerifier(_AcceptingNativeVerifier):
+    @staticmethod
+    def private_settlement_audit_approval_signature_domain_v1() -> bytes:
+        return b"iroha:nexus:private-settlement:audit-approval-signature:v0\x00"
+
+
+def test_native_verifier_without_the_current_approval_domain_is_refused() -> None:
+    fixture = _fixture()
+    valid = fixture["responses"]["auditor_capsule"]
+    for verifier, message in (
+        (_RetiredDomainNativeVerifier(), "missing private_settlement_audit_approval"),
+        (_OtherDomainNativeVerifier(), "another approval signature domain"),
+    ):
+        session = _ExactSession(_ExactResponse(valid))
+        with pytest.raises(RuntimeError, match=message):
+            ToriiClient(
+                "https://node.test",
+                session=session,
+                private_settlement_native_verifier=verifier,
+            )
+        assert session.calls == []
 
 
 def test_http_errors_redact_bodies_and_untrusted_reject_codes() -> None:

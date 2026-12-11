@@ -1,9 +1,14 @@
-//! Explicit eight-process attachment regression through the installed native CLI.
+//! Eight-validator attachment checks through the installed CLI and native macOS window.
 //!
 //! All authority material is independently generated in owner-private temporary
 //! custody. The parent is a disposable native Global root, never public Taira. This fixture
 //! establishes no release, native-platform matrix or reference-host latency qualification.
 
+#[cfg(target_os = "macos")]
+#[path = "attachment_installed_tests/desktop.rs"]
+mod desktop;
+#[path = "attachment_installed_tests/parent.rs"]
+mod parent;
 #[path = "attachment_installed_tests/timing.rs"]
 mod timing;
 
@@ -13,8 +18,10 @@ use crate::{
         BootstrapError, BootstrapStore, InstalledNetworkProfile, InstalledNetworkProfiles,
     },
     verify::{
-        finality::{FinalitySource, FinalityVerifier, GenesisAnchor},
-        http::HttpFinalitySource,
+        finality::{
+            AttestationOutcome, AttestationQuorum, FinalitySource, FinalityVerifier, GenesisAnchor,
+        },
+        http::{HttpFinalityError, HttpFinalitySource},
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -172,7 +179,8 @@ struct Harness {
     root: PrivateDirectory,
     kagami: PathBuf,
     profiles: PathBuf,
-    parent: ManagedStore,
+    parent: PrivateDirectory,
+    parent_peers: runtime::FixturePeers,
     child: ManagedStore,
     workspace: PrivateDirectory,
     sequence: usize,
@@ -180,6 +188,16 @@ struct Harness {
     timing: Option<timing::CampaignAttempt>,
     shutdown_confirmed: bool,
     verified: bool,
+}
+
+struct LoopbackParent {
+    prepared: PreparedLocalnet,
+    parent_config: Config,
+    anchor: GenesisAnchor,
+    faucet: iroha_config::parameters::actual::ToriiFaucet,
+    node_peers: Vec<PeerId>,
+    verifier: FinalityVerifier,
+    profiles: InstalledNetworkProfiles,
 }
 
 // Preserve original custody on every early return or panic. Only the successful
@@ -272,7 +290,8 @@ impl Harness {
         let timing = timing::CampaignAttempt::from_environment(installed, binaries.path())?;
         Ok(Self {
             temporary: Some(temporary),
-            parent: ManagedStore::open(&root.path().join("parent"))?,
+            parent: root.create_child("parent")?,
+            parent_peers: runtime::FixturePeers::default(),
             child: ManagedStore::open(&root.path().join("child"))?,
             root,
             kagami: binaries
@@ -289,11 +308,6 @@ impl Harness {
     }
 
     fn command(&mut self, args: &[&str]) -> TestResult<Value> {
-        let state = self.child.root().to_path_buf();
-        self.command_for_state(args, &state)
-    }
-
-    fn command_for_state(&mut self, args: &[&str], state: &Path) -> TestResult<Value> {
         self.sequence += 1;
         let output = format!("cli-{}.stdout", self.sequence);
         let error = format!("cli-{}.stderr", self.sequence);
@@ -301,7 +315,7 @@ impl Harness {
         command
             .args(args)
             .arg("--state")
-            .arg(state)
+            .arg(self.child.root())
             .arg("--json")
             .current_dir(self.workspace.path())
             .env("PATH", self.root.path().join("empty-path"))
@@ -375,28 +389,18 @@ impl Harness {
         verify_private_call(prepared, &initialized, "0")
     }
 
-    fn exercise(&mut self) -> TestResult<()> {
-        let parent_state = self.parent.root().to_path_buf();
-        // Both roots start through the copied installed frontend. The parent keeps
-        // its normal thirty-second readiness budget over its numeric-loopback listeners.
-        let ready = parse_parent_ready(
-            self.command_for_state(&["localnet", "up", "parent"], &parent_state)?,
-        )?;
-        let prepared = self.parent.prepared("parent")?;
-        ensure!(
-            ready.context == prepared.context && prepared.peers.len() == 4,
-            "parent CLI observation differs from its retained four-validator generation"
-        );
+    fn provision_parent(&mut self) -> TestResult<LoopbackParent> {
+        let prepared = self.start_loopback_parent()?;
         eprintln!("ATTACHMENT_PARENT_READY peers=4");
         let parent_config = prepared.context.load_client_config()?;
-        let (anchor, faucet, node_peers) = original_parent(&prepared)?;
-        let mut verifier =
+        let (anchor, faucet, node_peers) = original_parent(&prepared, true)?;
+        let faucet = faucet.ok_or_else(|| eyre!("disposable parent faucet absent"))?;
+        let verifier =
             independently_observed_parent(&prepared, &parent_config, &anchor, &node_peers)?;
         eprintln!(
             "ATTACHMENT_PARENT_VERIFIED height={}",
             verifier.checkpoint().height()
         );
-        let initial = verifier.clone();
         let ingress_directory = self.root.create_child("ingress")?;
         ensure!(
             self.ingress.is_none(),
@@ -420,7 +424,28 @@ impl Harness {
             PublishMode::CreateNew,
         )?;
         eprintln!("ATTACHMENT_PARENT_LOOPBACK_READY roots=4");
+        Ok(LoopbackParent {
+            prepared,
+            parent_config,
+            anchor,
+            faucet,
+            node_peers,
+            verifier,
+            profiles,
+        })
+    }
 
+    fn exercise(&mut self) -> TestResult<()> {
+        let LoopbackParent {
+            prepared,
+            parent_config,
+            anchor,
+            faucet,
+            node_peers,
+            mut verifier,
+            profiles,
+        } = self.provision_parent()?;
+        let initial = verifier.clone();
         // This one call owns real funding, paid SNS, authenticated generation binding,
         // owner-private genesis, registration and independently verified parent inclusion.
         let mut attachment_timing = self
@@ -763,7 +788,7 @@ impl Harness {
             captured > 0,
             "no original parent request capture was retained"
         );
-        inspect_parent_files(self.parent.root(), &needles)?;
+        inspect_parent_files(self.parent.path(), &needles)?;
         self.verified = true;
         eprintln!(
             "ATTACHMENT_SMOKE_PASSED={} parent_height={} private_height={}",
@@ -812,25 +837,27 @@ impl Harness {
     fn stop(&mut self) -> TestResult<()> {
         self.shutdown_confirmed = false;
         let mut failures = Vec::new();
-        for (store, name) in [(&self.child, "dpn"), (&self.parent, "parent")] {
-            match store.down(name) {
-                Ok(stopped)
-                    if stopped.phase == ManagedPhase::Stopped && stopped.running_peers == 0 => {}
-                Ok(status) if status.phase == ManagedPhase::Failed && status.running_peers == 0 => {
-                    eprintln!(
-                        "ATTACHMENT_CLEANUP {name}: authenticated zero live peers, original failure retained: {:?}",
-                        status.failure
-                    );
-                }
-                Ok(_) => failures.push(format!("{name}: authenticated shutdown was not confirmed")),
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => failures.push(format!("{name}: {error}")),
+        let name = "dpn";
+        match self.child.down(name) {
+            Ok(stopped) if stopped.phase == ManagedPhase::Stopped && stopped.running_peers == 0 => {
             }
+            Ok(status) if status.phase == ManagedPhase::Failed && status.running_peers == 0 => {
+                eprintln!(
+                    "ATTACHMENT_CLEANUP {name}: authenticated zero live peers, original failure retained: {:?}",
+                    status.failure
+                );
+            }
+            Ok(_) => failures.push(format!("{name}: authenticated shutdown was not confirmed")),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => failures.push(format!("{name}: {error}")),
         }
         if let Some(ingress) = self.ingress.as_mut()
             && ingress.stop().is_err()
         {
             failures.push("loopback controller shutdown was not confirmed".into());
+        }
+        if let Err(error) = self.parent_peers.stop() {
+            failures.push(format!("parent validator shutdown: {error}"));
         }
         ensure!(
             failures.is_empty(),
@@ -838,6 +865,7 @@ impl Harness {
             failures.join("; ")
         );
         self.shutdown_confirmed = true;
+        eprintln!("ATTACHMENT_CLEANUP_CONFIRMED parent=0 child=0 ingress=0");
         Ok(())
     }
 
@@ -872,24 +900,12 @@ impl Drop for Harness {
     }
 }
 
-fn parse_parent_ready(value: Value) -> TestResult<ManagedStatus> {
-    let ready: ManagedStatus = json::from_value(value)?;
-    ensure!(
-        ready.phase == ManagedPhase::Ready
-            && ready.running_peers == 4
-            && ready.context.name == "parent"
-            && ready.context.dataspace_id == 0
-            && ready.failure.is_none(),
-        "parent CLI did not report its exact Ready4 Global context"
-    );
-    Ok(ready)
-}
-
 pub(super) fn original_parent(
     prepared: &PreparedLocalnet,
+    sora: bool,
 ) -> TestResult<(
     GenesisAnchor,
-    iroha_config::parameters::actual::ToriiFaucet,
+    Option<iroha_config::parameters::actual::ToriiFaucet>,
     Vec<PeerId>,
 )> {
     use iroha_config::node_config::{NodeConfigOptions, NodeFile, open_node_config};
@@ -900,7 +916,7 @@ pub(super) fn original_parent(
     let _profile = ChainDiscriminantGuard::enter(profile);
     let reader = open_node_config(
         NodeFile::Path(prepared.peers[0].config_path.clone()),
-        NodeConfigOptions::default(),
+        NodeConfigOptions { sora },
     )
     .map_err(|_| eyre!("original parent node configuration could not be read"))?;
     let (user, _) = reader
@@ -909,6 +925,10 @@ pub(super) fn original_parent(
     let config = user
         .parse()
         .map_err(|_| eyre!("original parent node configuration failed validation"))?;
+    ensure!(
+        !sora || config.torii.account_onboarding.is_some(),
+        "disposable parent onboarding absent"
+    );
     // The generated bundle retains its manifest beside the client configuration;
     // running validators consume the bound signed wire, not an optional manifest.
     let generation = PrivateDirectory::open(
@@ -960,7 +980,7 @@ pub(super) fn original_parent(
     for peer in &prepared.peers {
         let reader = open_node_config(
             NodeFile::Path(peer.config_path.clone()),
-            NodeConfigOptions::default(),
+            NodeConfigOptions { sora },
         )
         .map_err(|_| eyre!("original parent peer configuration could not be read"))?;
         let (user, _) = reader
@@ -987,10 +1007,7 @@ pub(super) fn original_parent(
             genesis,
             validators,
         },
-        config
-            .torii
-            .faucet
-            .ok_or_else(|| eyre!("disposable parent faucet absent"))?,
+        config.torii.faucet,
         nodes,
     ))
 }
@@ -1002,6 +1019,16 @@ pub(super) fn source_for(
     height: u64,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
 ) -> TestResult<HttpFinalitySource> {
+    source_for_with_deadline(prepared, config, peers, height, root_scope).map(|(source, _)| source)
+}
+
+fn source_for_with_deadline(
+    prepared: &PreparedLocalnet,
+    config: &Config,
+    peers: &[PeerId],
+    height: u64,
+    root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+) -> TestResult<(HttpFinalitySource, Instant)> {
     ensure!(
         prepared.peers.len() == 4 && peers.len() == 4,
         "parent committee endpoints differ"
@@ -1015,14 +1042,61 @@ pub(super) fn source_for(
             Ok(Client::builder(selected).build()?)
         })
         .collect::<TestResult<Vec<_>>>()?;
-    Ok(HttpFinalitySource::new(
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let source = HttpFinalitySource::new(
         config.network_id,
         NonZeroU64::new(height).ok_or_else(|| eyre!("zero parent cursor"))?,
         clients.clone(),
         peers.iter().cloned().zip(clients).collect(),
-        Instant::now() + Duration::from_secs(20),
+        deadline,
         root_scope,
-    )?)
+    )?;
+    Ok((source, deadline))
+}
+
+fn observe_all_parent_peers(
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    wait: impl Fn(Duration),
+    mut observe: impl FnMut() -> TestResult<AttestationQuorum>,
+) -> TestResult<()> {
+    ensure!(
+        now() < deadline,
+        "parent finality observation deadline elapsed"
+    );
+    loop {
+        let report = observe()?;
+        let finished = now();
+        ensure!(
+            finished < deadline,
+            "parent finality observation arrived after its deadline: {report:?}"
+        );
+        ensure!(
+            report.required == 3 && report.peers.len() == 4,
+            "unexpected parent committee: {report:?}"
+        );
+        if report.verified() == 4 {
+            return Ok(());
+        }
+        // The verifier retains this HTTP source's closed error as its Display string.
+        // Read includes authentication and decoding failures, so it must remain terminal.
+        ensure!(
+            report.verified() == report.required
+                && report.peers.iter().all(|(_, outcome)| match outcome {
+                    AttestationOutcome::Verified(_) => true,
+                    AttestationOutcome::Unreachable(reason) =>
+                        reason == &HttpFinalityError::MovingTip.to_string()
+                            || reason == &HttpFinalityError::Deadline.to_string(),
+                    AttestationOutcome::Rejected(_) | AttestationOutcome::Missing => false,
+                }),
+            "independent parent release needs all four actual HTTP attestations: {report:?}"
+        );
+        wait(Duration::from_millis(50).min(deadline.saturating_duration_since(finished)));
+        ensure!(
+            now() < deadline,
+            "parent finality observation deadline elapsed with a partial round: {report:?}"
+        );
+    }
 }
 
 fn independently_observed_parent(
@@ -1031,7 +1105,7 @@ fn independently_observed_parent(
     anchor: &GenesisAnchor,
     peers: &[PeerId],
 ) -> TestResult<FinalityVerifier> {
-    let source = source_for(
+    let (source, deadline) = source_for_with_deadline(
         prepared,
         config,
         peers,
@@ -1040,60 +1114,70 @@ fn independently_observed_parent(
             .sumeragi_context
             .root_scope,
     )?;
+    let source = source.at_durable_tip();
     let mut verifier = FinalityVerifier::from_genesis(
         anchor,
         &source.finality_proof(NonZeroU64::new(1).unwrap())?,
     )?;
-    let challenge: [u8; 32] = rand::random();
-    let quorum = match verifier.observe(&source, &challenge) {
-        Ok(quorum) => quorum,
-        Err(failure) => {
-            // The production source deliberately bounds its transport diagnostics. Keep
-            // the exact SDK failure in this disposable fixture without printing configs,
-            // signing material or request headers. These reads establish no readiness.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut diagnostics = Vec::new();
-            for (index, (endpoint, peer)) in prepared.peers.iter().zip(peers).enumerate() {
-                let mut selected = config.clone();
-                selected.torii_api_url = endpoint.torii_url.parse()?;
-                let client = Client::builder(selected)
-                    .build()?
-                    .with_request_deadline(deadline);
-                let scope = iroha_genesis::signed_genesis_consensus_metadata(&anchor.genesis)?
-                    .sumeragi_context
-                    .root_scope;
-                let mut height = NonZeroU64::new(1).unwrap();
-                for _ in 0..4 {
-                    match client.get_sumeragi_finality_attestation(height, challenge, peer, scope) {
-                        Ok(_) => {
-                            diagnostics
-                                .push(format!("peer {index}: authenticated height {height}"));
+    observe_all_parent_peers(deadline, Instant::now, thread::sleep, || {
+        // Each complete observation authenticates fresh statements from the original roster.
+        let challenge: [u8; 32] = rand::random();
+        match verifier.observe(&source, &challenge) {
+            Ok(quorum) => Ok(quorum),
+            Err(failure) => {
+                // The production source deliberately bounds its transport diagnostics. Keep
+                // the exact SDK failure in this disposable fixture without printing configs,
+                // signing material or request headers. These reads establish no readiness.
+                let diagnostic_deadline = deadline.min(Instant::now() + Duration::from_secs(10));
+                let mut diagnostics = Vec::new();
+                for (index, (endpoint, peer)) in prepared.peers.iter().zip(peers).enumerate() {
+                    if Instant::now() >= diagnostic_deadline {
+                        break;
+                    }
+                    let mut selected = config.clone();
+                    selected.torii_api_url = endpoint.torii_url.parse()?;
+                    let client = Client::builder(selected)
+                        .build()?
+                        .with_request_deadline(diagnostic_deadline);
+                    let scope = iroha_genesis::signed_genesis_consensus_metadata(&anchor.genesis)?
+                        .sumeragi_context
+                        .root_scope;
+                    let mut height = NonZeroU64::new(1).unwrap();
+                    for _ in 0..4 {
+                        if Instant::now() >= diagnostic_deadline {
                             break;
                         }
-                        Err(error) => {
-                            let detail: String = format!("{error:#}").chars().take(2_048).collect();
-                            diagnostics.push(format!("peer {index}, height {height}: {detail}"));
-                            let Some(next) = error
+                        match client
+                            .get_sumeragi_finality_attestation(height, challenge, peer, scope)
+                        {
+                            Ok(_) => {
+                                diagnostics
+                                    .push(format!("peer {index}: authenticated height {height}"));
+                                break;
+                            }
+                            Err(error) => {
+                                let detail: String =
+                                    format!("{error:#}").chars().take(2_048).collect();
+                                diagnostics
+                                    .push(format!("peer {index}, height {height}: {detail}"));
+                                let Some(next) = error
                                 .downcast_ref::<iroha::client::BridgeFinalityAttestationTipMismatch>()
                                 .and_then(|progress| NonZeroU64::new(progress.response().applied_height))
                             else {
                                 break;
                             };
-                            height = next;
+                                height = next;
+                            }
                         }
                     }
                 }
+                Err(eyre!(
+                    "parent finality observation failed: {failure:?}; direct SDK diagnostics: {}",
+                    diagnostics.join("; ")
+                ))
             }
-            return Err(eyre!(
-                "parent finality observation failed: {failure:?}; direct SDK diagnostics: {}",
-                diagnostics.join("; ")
-            ));
         }
-    };
-    ensure!(
-        quorum.verified() == 4,
-        "independent parent release needs all four actual HTTP attestations"
-    );
+    })?;
     Ok(verifier)
 }
 
@@ -1563,6 +1647,129 @@ fn inspect_parent_files(root: &Path, needles: &[&[u8]]) -> TestResult<()> {
 }
 
 #[test]
+fn parent_attachment_requires_one_complete_round_before_the_shared_deadline() {
+    use crate::verify::finality::{AttestedTip, FinalityError};
+    use iroha_crypto::{Algorithm, KeyPair};
+    use std::cell::Cell;
+
+    let roster: Vec<_> = (1_u8..=4)
+        .map(|seed| {
+            PeerId::new(
+                KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal)
+                    .public_key()
+                    .clone(),
+            )
+        })
+        .collect();
+    let height = NonZeroU64::MIN;
+    let block_hash = HashOf::from_untyped_unchecked(Hash::new(b"observed parent"));
+    let full = || AttestationQuorum {
+        height,
+        block_hash,
+        required: 3,
+        peers: roster
+            .iter()
+            .cloned()
+            .map(|peer| {
+                (
+                    peer,
+                    AttestationOutcome::Verified(AttestedTip { height, block_hash }),
+                )
+            })
+            .collect(),
+    };
+    let partial = |index: usize, outcome| {
+        let mut report = full();
+        report.peers[index].1 = outcome;
+        report
+    };
+    let unavailable = |error: HttpFinalityError| AttestationOutcome::Unreachable(error.to_string());
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let wait = |duration| now.set(now.get() + duration);
+
+    // The two partial sets have all four signers in their union. Neither may authorize release.
+    let mut complementary = [
+        partial(0, unavailable(HttpFinalityError::MovingTip)),
+        partial(1, unavailable(HttpFinalityError::Deadline)),
+    ]
+    .into_iter();
+    let failure = observe_all_parent_peers(
+        start + Duration::from_millis(100),
+        || now.get(),
+        wait,
+        || {
+            Ok(complementary
+                .next()
+                .expect("no read past the original deadline"))
+        },
+    )
+    .unwrap_err();
+    assert!(failure.to_string().contains("deadline"));
+    assert_eq!(now.get(), start + Duration::from_millis(100));
+    assert!(complementary.next().is_none());
+
+    now.set(start);
+    let mut eventual = [
+        partial(2, unavailable(HttpFinalityError::MovingTip)),
+        full(),
+    ]
+    .into_iter();
+    observe_all_parent_peers(
+        start + Duration::from_secs(1),
+        || now.get(),
+        wait,
+        || {
+            Ok(eventual
+                .next()
+                .expect("release immediately on one full round"))
+        },
+    )
+    .unwrap();
+    assert!(eventual.next().is_none());
+
+    // Generic SDK Read collapses transport, codec, and authentication refusals. A later
+    // successful sample cannot erase such a refusal, a missing response, or a rejected signer.
+    for outcome in [
+        unavailable(HttpFinalityError::Read),
+        AttestationOutcome::Missing,
+        AttestationOutcome::Rejected(FinalityError::StaleChallenge),
+    ] {
+        let mut report = Some(partial(3, outcome));
+        let refusal = observe_all_parent_peers(
+            start + Duration::from_secs(1),
+            || now.get(),
+            |_| panic!("hard refusal cannot wait"),
+            || Ok(report.take().expect("hard refusal cannot be retried")),
+        )
+        .unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .starts_with("independent parent release needs all four actual HTTP attestations")
+        );
+        assert!(report.is_none());
+    }
+
+    now.set(start);
+    let deadline = start + Duration::from_secs(1);
+    let late = observe_all_parent_peers(
+        deadline,
+        || now.get(),
+        |_| panic!("late response cannot wait"),
+        || {
+            now.set(deadline);
+            Ok(full())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        late.to_string()
+            .starts_with("parent finality observation arrived after its deadline")
+    );
+}
+
+#[test]
 fn fixture_temporary_custody_is_retained_unless_explicitly_closed() {
     let retained = RetainedTemporary(Some(tempfile::tempdir().unwrap()));
     let retained_path = retained.path().to_path_buf();
@@ -1816,61 +2023,6 @@ fn private_execution_report_requires_exact_separate_parent_and_child_bindings() 
             json::to_value(&ManagedParentObservation::NotConfigured).unwrap(),
         );
     assert!(verify_execution_report(&changed, child, scope).is_err());
-}
-
-#[test]
-fn parent_cli_status_requires_exact_ready_global_context() {
-    let status = ManagedStatus {
-        context: ManagedContext {
-            name: "parent".into(),
-            chain_id: "fixture-parent".into(),
-            network_id: "fixture-parent-network".into(),
-            account_id: "fixture-owner".into(),
-            dataspace_id: 0,
-            dataspace_alias: "universal".into(),
-            torii_url: "http://127.0.0.1:18080/".into(),
-            client_config: "/fixture/client.toml".into(),
-        },
-        phase: ManagedPhase::Ready,
-        running_peers: 4,
-        failure: None,
-        validators: (0..4)
-            .map(|index| ManagedValidatorStatus {
-                index,
-                state: ManagedValidatorState::Running,
-            })
-            .collect(),
-    };
-    let value = json::to_value(&status).unwrap();
-    assert_eq!(parse_parent_ready(value.clone()).unwrap(), status);
-    for (field, changed) in [
-        ("phase", Value::from("stopped")),
-        ("running_peers", Value::from(3_u64)),
-        ("failure", Value::from("not ready")),
-    ] {
-        let mut invalid = value.clone();
-        invalid
-            .as_object_mut()
-            .unwrap()
-            .insert(field.into(), changed);
-        assert!(parse_parent_ready(invalid).is_err());
-    }
-    for (field, changed) in [
-        ("name", Value::from("child")),
-        ("dataspace_id", Value::from(u64::MAX)),
-    ] {
-        let mut invalid = value.clone();
-        invalid
-            .as_object_mut()
-            .unwrap()
-            .get_mut("context")
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .insert(field.into(), changed);
-        assert!(parse_parent_ready(invalid).is_err());
-    }
-    assert!(parse_parent_ready(norito::json!({"status": "ready"})).is_err());
 }
 
 #[test]

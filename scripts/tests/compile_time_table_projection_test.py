@@ -18,7 +18,7 @@ KOTODAMA_MANIFEST = (
 )
 ISO_MANIFEST = ROOT / "crates/ivm/src/assets/iso20022_schema_v1/manifest.json"
 REGISTRY_PROVIDER_SHA256 = (
-    "271d94e13fd7e983489121d0b1cae601e04ce60dcb2f3a0dd44e5bdb1fc452f2"
+    "793f7ff44ae4099e560de67fd9f7301c6d6d409a7f05b360ed0a0993842c1408"
 )
 
 
@@ -425,27 +425,42 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
         provider = provider_path.read_text(encoding="utf-8")
         start = provider.index("pub(super) const ALL:")
         end = provider.index("\n];", start) + 3
+        inventory = provider[start:end]
         rows: list[tuple[str, str, str, str]] = []
         for match in re.finditer(
             r"(built_in_wire_id|governance_wire_id)!\(\s*(.*?)\s*=>\s*"
-            r'"((?:\\.|[^"\\])*)"(?:\s*,\s*'
-            r"(register|register_with_id|register_with_id_slice))?\s*\)",
-            provider[start:end],
+            r'"((?:\\.|[^"\\])*)"(?:\s*,\s*(register))?(?:\s*,\s*(tolerant))?\s*\)',
+            inventory,
             re.DOTALL,
         ):
             scope = "governance" if match.group(1) == "governance_wire_id" else "base"
             type_name = re.sub(r"\s+", "", match.group(2))
-            mode = match.group(4) or "register_slice"
+            mode = "register" if match.group(4) else "register_slice"
+            # A tolerant registration is an instruction a release adds after the frozen baseline.
+            if match.group(5):
+                mode += "_tolerant"
             rows.append((scope, type_name, mode, match.group(3)))
-        self.assertEqual(len(rows), 395)
+        # Every registration parses into exactly one row.
+        self.assertEqual(
+            len(rows),
+            inventory.count("built_in_wire_id!(") + inventory.count("governance_wire_id!("),
+        )
+        self.assertEqual(len(rows), 453)
         self.assertEqual(len({row[1] for row in rows}), len(rows))
         self.assertEqual(len({row[3] for row in rows}), len(rows))
         self.assertEqual(
             collections.Counter(row[2] for row in rows),
             {
-                "register_slice": 359,
+                "register_slice": 374,
                 "register": 36,
+                "register_tolerant": 36,
+                "register_slice_tolerant": 7,
             },
+        )
+        self.assertIn(
+            ("base", "crate::isi::taira_read_scope::ScheduleTairaReadScopeV1",
+             "register_tolerant", "iroha.runtime.taira_read_scope.schedule.v1"),
+            rows,
         )
         self.assertIn(
             ("base", "crate::isi::kagemusha_wallet::KagemushaWalletLedgerV1",
@@ -465,6 +480,23 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             "ProposeKagemushaVerifierReleaseRetireV1",
         ):
             self.assertFalse(any(retired in row[1] for row in rows), retired)
+        # The four additions retain the registration mode and order of the preceding 449 rows.
+        additions = {
+            ("base", "crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1",
+             "register_tolerant", "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1"),
+            ("base", "crate::isi::child_runtime::AuthorizeChildRuntimeActionV1",
+             "register_tolerant", "iroha.runtime.child_admin.authorize.v1"),
+            ("base", "crate::isi::child_runtime::AttestChildRuntimeSupportV1",
+             "register_tolerant", "iroha.runtime.child_admin.attest.v1"),
+            ("base", "crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1",
+             "register_tolerant", "iroha.runtime.generic_carrier.stage_artifact.v1"),
+        }
+        self.assertTrue(additions.issubset(rows))
+        preceding = "".join("\t".join(row) + "\n" for row in rows if row not in additions)
+        self.assertEqual(
+            hashlib.sha256(preceding.encode()).hexdigest(),
+            "70afb35bbfb24e318f28e0015d7ea2de705aa2e5298190ae6ae5e5b0356bec1e",
+        )
         canonical = "".join("\t".join(row) + "\n" for row in rows).encode()
         self.assertEqual(hashlib.sha256(canonical).hexdigest(), REGISTRY_PROVIDER_SHA256)
         registry = (

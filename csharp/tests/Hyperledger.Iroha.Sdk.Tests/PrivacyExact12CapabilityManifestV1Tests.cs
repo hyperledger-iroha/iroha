@@ -460,17 +460,36 @@ public sealed class PrivacyExact12CapabilityManifestV1Tests
         Assert.Equal(manifest, decoded.CanonicalArchive);
         Assert.Equal(3UL, decoded.CommittedHeight);
         Assert.All(decoded.Protocols, row => Assert.True(row.LocalCompiledTupleMatches));
+        // Core's bytes spell the consensus policy exactly as the managed builder does.
+        Assert.Equal(
+            ConsensusPolicy(pending: Struct(U64(2), U64(4), ConsensusLimits(1024))),
+            decoded.ConsensusPolicy);
         Assert.NotEmpty(decoded.Protocols[(int)PrivacyProtocolIdV1.IrohaIvmPrivateNoteStarkV1].PolicyCanonicalBytes);
         Assert.NotEmpty(decoded.Protocols[(int)PrivacyProtocolIdV1.AnonymousPgcKOutOfNV1].PolicyCanonicalBytes);
+        foreach (var (protocol, reason) in new[]
+        {
+            (PrivacyProtocolIdV1.VegaExistingCredentialZkV1, PrivacyCompiledProfileUnavailableReasonV1.StatementSchemaInvalid),
+            (PrivacyProtocolIdV1.IrohaBootleLanternAnoncredV1, PrivacyCompiledProfileUnavailableReasonV1.ProfileInitializationFailed),
+            (PrivacyProtocolIdV1.MoneroFcmpPlusPlusV1, PrivacyCompiledProfileUnavailableReasonV1.EngineUnavailable),
+            (PrivacyProtocolIdV1.IrohaZkX509StarkP256V1, PrivacyCompiledProfileUnavailableReasonV1.JointSecurityReductionIncomplete),
+        })
+        {
+            Assert.Equal(reason, decoded.Protocols[(int)protocol].CompiledProfileUnavailableReason);
+        }
     }
 
     [Fact]
-    public void RetiredProtocolDrainFieldIsRejected()
+    public void LimitAndUpdateFieldsCoreDoesNotSerializeAreRejected()
     {
-        var fixture = BuildFixture(jindoCurrentLimit: 2, pendingJindo:
-            Struct(U64(3), U64(4), EnumValue(6, Struct(U32(3))), Option(U64(7_200), present: true)));
-        Assert.Throws<PrivacyExact12CapabilityManifestException>(() =>
-            PrivacyExact12CapabilityManifestCodecV1.DecodeValidated(fixture.Manifest, fixture.Catalog));
+        foreach (var fixture in new[]
+        {
+            BuildFixture(pendingConsensus: Struct(U64(3), U64(4), ConsensusLimits(1024, U64(1)))),
+            BuildFixture(jindoCurrentLimit: 2, pendingJindo: Struct(U64(3), U64(4), EnumValue(6, Struct(U32(3))), Option(U64(1), true))),
+        })
+        {
+            Assert.Throws<PrivacyExact12CapabilityManifestException>(() =>
+                PrivacyExact12CapabilityManifestCodecV1.DecodeValidated(fixture.Manifest, fixture.Catalog));
+        }
     }
 
     [Fact]
@@ -689,6 +708,16 @@ public sealed class PrivacyExact12CapabilityManifestV1Tests
         return Struct(fields.ToArray());
     }
 
+    private static byte[] ConsensusLimits(uint retainedRootCount, params byte[][] extraFields) => Struct(
+        new[]
+        {
+            U32(1), U32(2), U32(9 * 1024 * 1024), U32(9_699_840), U32(9_699_840),
+            U32(16_711_680), U32(256 * 1024), U32(8), U32(8), U32(retainedRootCount),
+        }.Concat(extraFields).ToArray());
+
+    private static byte[] CoreFixture(string name) => Convert.FromBase64String(
+        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures/privacy", name)).Trim());
+
     private static byte[] ConsensusPolicy(
         uint maxActionsPerTransaction = 1, byte[]? pending = null, uint retainedRootCount = 2048, byte[]? verangePolicy = null)
     {
@@ -707,9 +736,6 @@ public sealed class PrivacyExact12CapabilityManifestV1Tests
             consensusLimits,
             Option(pending ?? Array.Empty<byte>(), present: pending is not null));
     }
-
-    private static byte[] CoreFixture(string name) => Convert.FromBase64String(
-        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures/privacy", name)).Trim());
 
     private static byte[] BuildManifestArchive(
         IReadOnlyList<byte[]> rows,

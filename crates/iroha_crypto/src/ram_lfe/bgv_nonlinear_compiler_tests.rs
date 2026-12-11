@@ -251,20 +251,20 @@ fn plan<const O: usize>(profile: &BgvProfile) -> SlotLinearPlan<21, O> {
 fn exact_geometry_class_budget_and_original_rank_are_preserved() {
     assert_eq!(
         RamLfeBgvNonlinearShapeV1::Bounded.private_payload_bytes(),
-        589_246
+        393_406
     );
     assert_eq!(
         RamLfeBgvNonlinearShapeV1::Bounded.maximum_layer_payload_bytes(),
-        1_177_080
+        588_540
     );
     assert_eq!(
         RamLfeBgvNonlinearShapeV1::Bounded.projection_payload_bytes(),
-        90_112
+        45_056
     );
     assert_eq!(
         16 * RamLfeBgvNonlinearShapeV1::Bounded.maximum_layer_payload_bytes()
             + RamLfeBgvNonlinearShapeV1::Bounded.projection_payload_bytes(),
-        18_923_392
+        9_461_696
     );
     let program = tape([Op::Output(0)]);
     let before = cleared_cells();
@@ -291,6 +291,25 @@ fn exact_geometry_class_budget_and_original_rank_are_preserved() {
         ram_lfe_reference_normalize_v1(RamLfeClassV1::Bounded, &tape(operations)),
         Err(RamLfeError::ClassRankExceeded { rank: 17, .. })
     ));
+}
+
+#[test]
+fn each_packed_operand_ends_before_the_current_gate_and_the_next_row() {
+    for shape in [
+        RamLfeBgvNonlinearShapeV1::Bounded,
+        RamLfeBgvNonlinearShapeV1::Refresh,
+    ] {
+        let mut next = 0;
+        for gate in 0..shape.gates() {
+            for operand in 0..3 {
+                let width = RAM_LFE_V1_NORMAL_BASE_COLUMNS + gate;
+                let row = gate_operand_range(gate, operand);
+                assert_eq!(row, next..next + width);
+                next = row.end;
+            }
+        }
+        assert_eq!(next, shape.operands());
+    }
 }
 
 #[test]
@@ -599,16 +618,22 @@ fn public_support_is_complete_fixed_and_rejects_future_and_bias_coefficients() {
         &tape([Op::LoadInput(0, 1), Op::Mul(0, 0, 0), Op::Output(0)]),
     )
     .unwrap();
-    let mut compiler = RamLfeBgvNonlinearCompilerV1::from_normal_form(&normal, usize::MAX).unwrap();
-    // Deliberately corrupt the opaque test owner: future gate1 must not disappear.
-    compiler.private[97 + 1] = 1;
+    let compiler = RamLfeBgvNonlinearCompilerV1::from_normal_form(&normal, usize::MAX).unwrap();
+    // A gate-zero operand has no future column. Inject gate one's result into
+    // the emitted row to exercise the routing check at its actual boundary.
+    assert_eq!(compiler.operand(0, 0).len(), RAM_LFE_V1_NORMAL_BASE_COLUMNS);
     let planned = plan::<60>(&profile);
-    assert!(matches!(
-        compiler.prepare_layer(RamLfeBgvNonlinearStageV1::BoundedLayer(1), &planned),
-        Err(RamLfeBgvNonlinearCompileErrorV1::Routing(
-            SlotLinearError::OutsideSupport { .. }
-        ))
-    ));
+    let bad = SlotLinearMap::prepare_rows(&planned, |row, values| {
+        compiler.fill_layer_row(1, row, values);
+        if row == 9 {
+            values[19] = 1;
+        }
+        Ok(())
+    });
+    assert_eq!(
+        bad.unwrap_err(),
+        SlotLinearError::OutsideSupport { row: 9, column: 19 }
+    );
     let mut dense_budget = SlotLinearBudget {
         coefficient_bytes: 82_606_080,
         layout_metadata_bytes: 1 << 20,

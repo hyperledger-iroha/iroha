@@ -12,6 +12,9 @@ Right now it exposes:
 - `CarBuildPlan::from_files[_with_profile]` to plan multi-file directory trees
   (paths are provided as UTF-8 components) and return the concatenated payload
   bytes.
+- `CarBuildPlan::from_payload_reader` to plan an ordered inventory of paths and
+  sizes from one concatenated stream. It restarts chunking at each file, hashes
+  across read boundaries, and checks that the stream ends at the declared length.
 - `CarBuildPlan::from_directory[_with_profile]` to walk a real filesystem tree
   (lexicographic order, UTF-8 paths) and emit the same plan/payload pair in one
   call.

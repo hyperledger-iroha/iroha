@@ -112,7 +112,7 @@ pub(super) struct FriGroup {
     pub(super) values: FriValues,
 }
 
-/// Fixed-profile plans, derived from caller-owned transcript query positions.
+/// Fixed-profile plans, determined entirely by the ordered initial query positions.
 pub(super) struct OpeningPlans {
     /// Same initial positions and shape for row and quotient-pair commitments.
     pub(super) initial: MultiproofPlan,
@@ -239,12 +239,12 @@ fn exact_indices(actual: impl Iterator<Item = u32>, expected: &[usize]) -> Resul
     Ok(())
 }
 
-/// Check dimensions/canonical values and exact transcript-derived minimal shapes.
+/// Check dimensions/canonical values and exact minimal shapes for the given positions.
 ///
-/// `queries` must come from the verifier's final transcript challenge. This
-/// performs no transcript, hash, AIR, OOD, or terminal-polynomial verification.
+/// During decoding these positions are claims. Only the independent transcript
+/// challenge can bind the plans to the verifier's queries.
 pub(super) fn preflight(proof: &DeepProof, queries: &[usize]) -> Result<OpeningPlans> {
-    if proof.fri_roots.len() != 6 || proof.rounds.len() != 5 {
+    if proof.fri_roots.len() != FRI_LENGTHS.len() || proof.rounds.len() != ARITIES.len() {
         return Err(shape(
             "DEEP proof has another FRI commitment or round count",
         ));
@@ -314,35 +314,65 @@ fn decode_limits_with_allocation(frame_bytes: usize, allocation_charges: usize) 
 ///
 /// The byte check precedes header/checksum parsing. Sequence/allocation/depth
 /// budgets remain active through canonical re-encoding. The proof's positions
-/// are checked for internal shape only: final verification must call `preflight`
-/// again with independently transcript-derived positions after replay.
+/// are checked for internal shape only.
 #[cfg(test)]
 pub(super) fn decode(bytes: &[u8], caller_max_bytes: usize) -> Result<DeepProof> {
     decode_with_allocation(bytes, caller_max_bytes, MAX_ALLOCATION_CHARGES)
 }
 
-/// Canonical decode with the stricter caller/profile allocation-charge ceiling.
-/// Enclosing request scopes remain cumulative and cannot be reset by this call.
+/// Inspect the DTO under caller and enclosing allocation ceilings in tests.
+#[cfg(test)]
 pub(super) fn decode_with_allocation(
     bytes: &[u8],
     caller_max_bytes: usize,
     allocation_charges: usize,
 ) -> Result<DeepProof> {
-    limit(
-        "max_proof_bytes",
-        bytes.len(),
-        caller_max_bytes.min(MAX_FRAME_BYTES),
-    )?;
-    let proof: DeepProof = norito::decode_canonical_with_limits(
-        bytes,
-        decode_limits_with_allocation(bytes.len(), allocation_charges),
-    )?;
-    if proof.rows.len() != QUERY_COUNT {
-        return Err(shape("DEEP proof needs exactly 77 complete retained rows"));
+    Ok(DecodedProof::decode(bytes, caller_max_bytes, allocation_charges)?.proof)
+}
+
+/// A structurally checked, immutable proof paired with its unique opening plans.
+pub(super) struct DecodedProof {
+    proof: DeepProof,
+    plans: OpeningPlans,
+}
+
+impl DecodedProof {
+    /// Bounded canonical decode. Enclosing allocation ceilings remain cumulative.
+    pub(super) fn decode(
+        bytes: &[u8],
+        caller_max_bytes: usize,
+        allocation_charges: usize,
+    ) -> Result<Self> {
+        limit(
+            "max_proof_bytes",
+            bytes.len(),
+            caller_max_bytes.min(MAX_FRAME_BYTES),
+        )?;
+        let proof: DeepProof = norito::decode_canonical_with_limits(
+            bytes,
+            decode_limits_with_allocation(bytes.len(), allocation_charges),
+        )?;
+        if proof.rows.len() != QUERY_COUNT {
+            return Err(shape("DEEP proof needs exactly 77 complete retained rows"));
+        }
+        let positions: Vec<_> = proof.rows.iter().map(|row| row.index as usize).collect();
+        let plans = preflight(&proof, &positions)?;
+        Ok(Self { proof, plans })
     }
-    let positions: Vec<_> = proof.rows.iter().map(|row| row.index as usize).collect();
-    preflight(&proof, &positions)?;
-    Ok(proof)
+
+    /// Checked frame for transcript replay; its commitments are still unauthenticated.
+    pub(super) fn proof(&self) -> &DeepProof {
+        &self.proof
+    }
+
+    /// Release the paired plans only on exact, ordered transcript-query equality.
+    pub(super) fn plans_for(&self, queries: &[u32]) -> Result<&OpeningPlans> {
+        exact_indices(
+            queries.iter().copied(),
+            self.plans.initial.queried_indices(),
+        )?;
+        Ok(&self.plans)
+    }
 }
 
 /// Exact maximum framed bytes derived from the implemented Norito DTO's fields.

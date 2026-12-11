@@ -43,6 +43,8 @@ fn local_sorafs_pack_accepts_no_config_and_rejects_transaction_globals() {
         "toolkit",
         "pack",
         "public-assets",
+        "--pin-retention-epoch",
+        "4000000000",
     ])
     .expect("parse local CAR pack");
     assert!(matches!(
@@ -859,6 +861,8 @@ fn fallback_config_is_limited_to_local_commands() {
     ])
     .expect("parse offline taikai watcher");
     assert!(args.command.allows_fallback_config());
+    // DA publication must name the trusted Torii receipt key.
+    let operator_public_key = KeyPair::random().public_key().to_string();
     let args = Args::try_parse_from([
         "iroha",
         "app",
@@ -874,6 +878,8 @@ fn fallback_config_is_limited_to_local_commands() {
         "--rendition-id",
         "1080p-main",
         "--publish-da",
+        "--operator-public-key",
+        operator_public_key.as_str(),
     ])
     .expect("parse publishing taikai watcher");
     assert!(!args.command.allows_fallback_config());
@@ -1080,6 +1086,76 @@ fn trigger_completed_list_rejects_retired_timeout_flag() {
         Args::try_parse_from(["iroha", "trigger", "completed", "list", "--timeout-ms", "1"])
             .expect_err("completed list must reject the retired timeout flag");
     assert!(error.to_string().contains("--timeout-ms"));
+}
+
+#[test]
+fn trigger_completed_list_builds_the_collection_query_from_its_flags() {
+    let parse = |flags: &[&str]| {
+        let mut argv = vec!["iroha", "trigger", "completed", "list"];
+        argv.extend_from_slice(flags);
+        let args = Args::try_parse_from(argv).expect("parse trigger completed list");
+        let Command::Trigger(trigger::Command::Completed(trigger::Completed::List(list))) =
+            args.command
+        else {
+            panic!("expected trigger completed list command");
+        };
+        list
+    };
+    // Without flags the read is the collection's first page in its default order.
+    assert_eq!(
+        parse(&[]).to_query().expect("default query"),
+        iroha::collections::ListQuery::new()
+    );
+    let list = parse(&[
+        "--id",
+        "soraswap_tick",
+        "--outcome",
+        "failure",
+        "--from-height",
+        "10",
+        "--to-height",
+        "20",
+        "--filter",
+        "step_index = 0",
+        "--select",
+        "block_height,trigger_id,message",
+        "--limit",
+        "5",
+        "--all",
+    ]);
+    assert!(list.list.all);
+    let query = list.to_query().expect("collection query");
+    assert_eq!(
+        query.filter.as_ref().map(ToString::to_string).as_deref(),
+        Some(
+            r#"step_index = 0 and trigger_id = "soraswap_tick" and outcome = "Failure" and block_height >= 10 and block_height <= 20"#
+        )
+    );
+    assert_eq!(query.limit, Some(5));
+    assert_eq!(
+        query.select.as_ref().map(Vec::len),
+        Some(3),
+        "the projection is the shared `--select` control"
+    );
+    // History order is fixed, and the bespoke scan window is gone.
+    for (flags, code) in [
+        (&["--sort", "block_height"][..], "invalid_sort"),
+        (&["--include-total"][..], "invalid_include_total"),
+        (&["--filter", "from_height >"][..], "invalid_filter"),
+    ] {
+        let error = parse(flags).to_query().expect_err("rejected control");
+        assert_eq!(error.code(), code, "{flags:?}");
+    }
+    let error = Args::try_parse_from([
+        "iroha",
+        "trigger",
+        "completed",
+        "list",
+        "--scan-limit-blocks",
+        "5",
+    ])
+    .expect_err("the retired scan window flag is rejected");
+    assert!(error.to_string().contains("--scan-limit-blocks"));
 }
 
 fn json_output() -> OutputSelection {
@@ -2888,7 +2964,6 @@ fn multisig_register_run_defaults_to_domainless_home_domain() {
         signatories: vec![account.to_string()],
         weights: vec![1],
         quorum: 1,
-        account: Some(account.to_string()),
         transaction_ttl: std::time::Duration::from_millis(
             iroha::executor_data_model::isi::multisig::DEFAULT_MULTISIG_TTL_MS,
         )
@@ -2917,6 +2992,14 @@ fn multisig_register_run_defaults_to_domainless_home_domain() {
     assert_eq!(
         register.home_domain, None,
         "CLI default multisig registration should not invent a home domain"
+    );
+    assert_eq!(
+        register.account,
+        register
+            .spec
+            .account_id()
+            .expect("the specification derives an identity"),
+        "CLI multisig registration should name the identity its specification derives"
     );
 }
 #[test]

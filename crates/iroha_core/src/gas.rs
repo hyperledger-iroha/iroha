@@ -85,6 +85,9 @@ const PER_BYTE_PARLIAMENT: u64 = 5;
 const PARLIAMENT_PROOF_UNIT: u64 = 250_000;
 /// Fixed charge for one bounded timed-OVN registration proof verification.
 const PARLIAMENT_REGISTRATION_VERIFY: u64 = 750_000;
+/// Fixed charge for verifying one anonymous Parliament credential registration proof
+/// (`pi_reg`, 160,148 bytes on the candidate row).
+const PARLIAMENT_ANONYMOUS_REGISTRATION_VERIFY: u64 = 750_000;
 /// Fixed charge for a bounded timed-OVN ballot OR-proof chunk verification.
 const PARLIAMENT_BALLOT_OR_VERIFY: u64 = 750_000;
 /// Fixed charge for validating a final threshold release.
@@ -112,6 +115,14 @@ const SCCP_LIGHT_CLIENT_VERIFY: u64 = DEFAULT_ZK_GAS_BASE_VERIFY;
 /// Light-client proof bytes per gas unit (decoding and hashing). A maximal 8 MiB source proof
 /// stays below the shipped 1 680 000 block gas limit.
 const SCCP_PROOF_BYTES_PER_GAS: u64 = 8;
+/// Public inputs of an AXT FASTPQ statement: data space, slot, old and new roots, permission
+/// root and transaction set.
+const FASTPQ_AXT_PUBLIC_INPUTS: u64 = 6;
+/// FASTPQ proof bytes per gas unit. The verifier decodes and Merkle-hashes these bytes, the
+/// work SCCP light-client proof bytes are priced for, so they use the same rate. The ZK
+/// schedule's per-proof-byte rate is set for small SNARK proofs: at that rate an ordinary
+/// 500 KB FASTPQ proof alone would exceed the shipped 1 680 000 block gas limit.
+const FASTPQ_PROOF_BYTES_PER_GAS: u64 = 8;
 /// Per byte of SCCP payload or recipient data hashed and stored.
 const PER_BYTE_SCCP: u64 = 1;
 const PER_BYTE_JSON: u64 = 1; // charge per JSON byte
@@ -234,6 +245,23 @@ fn gas_for_kaigi_proof_verification(
         .saturating_add(zk_gas.per_nullifier.saturating_mul(nullifiers))
         .saturating_add(zk_gas.per_commitment.saturating_mul(commitments))
 }
+/// Verification gas of an AXT FASTPQ proof blob under the executing block's schedule `zk_gas`:
+/// one proof base, the statement's public inputs, and the blob's bytes at
+/// [`FASTPQ_PROOF_BYTES_PER_GAS`].
+fn gas_for_fastpq_axt_proof(
+    proof_blob: &iroha_data_model::nexus::ProofBlob,
+    zk_gas: &ActualConfidentialGas,
+) -> u64 {
+    let proof_bytes = u64::try_from(proof_blob.payload.len()).unwrap_or(u64::MAX);
+    zk_gas
+        .proof_base
+        .saturating_add(
+            zk_gas
+                .per_public_input
+                .saturating_mul(FASTPQ_AXT_PUBLIC_INPUTS),
+        )
+        .saturating_add(proof_bytes.div_ceil(FASTPQ_PROOF_BYTES_PER_GAS))
+}
 fn gas_for_register_pin_manifest(manifest_bytes: usize) -> u64 {
     BASE_REGISTER_PIN_MANIFEST.saturating_add(
         PER_BYTE_PIN_MANIFEST.saturating_mul(u64::try_from(manifest_bytes).unwrap_or(u64::MAX)),
@@ -249,6 +277,22 @@ fn kaigi_create_record_gas(create: &dm_isi::kaigi::CreateKaigi) -> u64 {
     KAIGI_RECORD_READ_ESCROW.saturating_add(
         PER_BYTE_JSON.saturating_mul(u64::try_from(create.call.encode().len()).unwrap_or(u64::MAX)),
     )
+}
+
+/// The proof work of one anonymous credential registration: one proof suite and its
+/// verification. Rebuilding the election's ledger is bounded by the jury's seats and
+/// alternates and is small beside it.
+const fn parliament_anonymous_registration_proof_gas() -> u64 {
+    PARLIAMENT_PROOF_UNIT.saturating_add(PARLIAMENT_ANONYMOUS_REGISTRATION_VERIFY)
+}
+
+/// Gas of an anonymous credential registration: its encoded bytes and its proof work, charged
+/// whether or not the registration is accepted.
+fn gas_for_parliament_credential_registration(
+    registration: &iroha_data_model::governance::anonymous_ballot::RegisterParliamentCredentialV1,
+) -> u64 {
+    parliament_encoded_input_gas(registration.encode().len())
+        .saturating_add(parliament_anonymous_registration_proof_gas())
 }
 
 fn parliament_max_cached_record_gas() -> u64 {
@@ -686,6 +730,7 @@ fn meter_instruction_without_proof_attachment(
     if any
         .downcast_ref::<dm_isi::smart_contract_code::RegisterSmartContractCode>()
         .is_some()
+        || any.is::<iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1>()
     {
         return BASE_REGISTER_SMART_CONTRACT;
     }
@@ -702,8 +747,31 @@ fn meter_instruction_without_proof_attachment(
     {
         return gas_for_parliament_transition(transition);
     }
+    if let Some(registration) = any.downcast_ref::<
+        iroha_data_model::governance::anonymous_ballot::RegisterParliamentCredentialV1,
+    >() {
+        return gas_for_parliament_credential_registration(registration);
+    }
+    // An anonymous attempt's creation and its account-signed transitions cost their encoded
+    // bytes, as their baseline counterparts do: none verifies a proof.
+    if let Some(create) = any.downcast_ref::<
+        iroha_data_model::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
+    >() {
+        return parliament_encoded_input_gas(create.encode().len());
+    }
+    if let Some(transition) = any.downcast_ref::<
+        iroha_data_model::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1,
+    >() {
+        return parliament_encoded_input_gas(transition.encode().len());
+    }
     if let Some(gas) = sccp_instruction_gas(any) {
         return gas;
+    }
+    if let Some(allocation) =
+        any.downcast_ref::<dm_isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation>()
+    {
+        return BASE_REGISTER
+            .saturating_add(gas_for_fastpq_axt_proof(&allocation.proof_blob, zk_gas));
     }
     // Unclassified instructions have a fixed first-release cost. Avoid encoding
     // the full instruction here: the retired per-byte factor was zero, so that
@@ -779,6 +847,14 @@ fn confidential_gas_cost_without_proof_attachment(
         any.downcast_ref::<dm_isi::governance::SubmitParliamentLifecycleTransitionV1>()
     {
         return parliament_transition_confidential_work_gas(&transition.transition);
+    }
+    if any.is::<iroha_data_model::governance::anonymous_ballot::RegisterParliamentCredentialV1>() {
+        return parliament_anonymous_registration_proof_gas();
+    }
+    if let Some(allocation) =
+        any.downcast_ref::<dm_isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation>()
+    {
+        return gas_for_fastpq_axt_proof(&allocation.proof_blob, zk_gas);
     }
     0
 }
@@ -893,6 +969,108 @@ mod tests {
     use iroha_test_samples::gen_account_in;
     fn sample_account() -> AccountId {
         gen_account_in("wonderland").0
+    }
+    /// A vault allocation pays for verifying its FASTPQ proof under the block's committed
+    /// schedule: one proof base and six public inputs, plus the blob's bytes at the hashing
+    /// rate rather than the schedule's per-proof-byte rate. The receipt reports that
+    /// verification share as confidential gas, and a maximal blob still fits a shipped block.
+    #[test]
+    fn fee_sponsor_vault_allocation_meters_its_fastpq_proof_with_the_committed_schedule() {
+        use iroha_data_model::{
+            isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation,
+            nexus::{MAX_AXT_PROOF_BLOB_PAYLOAD_BYTES, ProofBlob},
+        };
+        use iroha_model_base::topology::DataSpaceId;
+
+        const SHIPPED_BLOCK_GAS_LIMIT: u64 = 1_680_000;
+
+        let owner = sample_account();
+        let allocation = |proof_bytes: usize| -> InstructionBox {
+            RegisterVerifiedFeeSponsorVaultAllocation {
+                program_id: FeeSponsorProgramId::new(
+                    owner.clone(),
+                    "gas".parse().expect("program name"),
+                ),
+                program_revision: 1,
+                asset_definition_id: AssetDefinitionId::derive_from_components(
+                    DomainId::try_new("wonderland", "universal").expect("valid domain id"),
+                    "xor".parse().expect("asset name"),
+                ),
+                verified_allocation: 1_u32.into(),
+                source_dataspace_id: DataSpaceId::UNIVERSAL,
+                source_height: 1,
+                source_state_root: iroha_crypto::Hash::new(b"gas-source"),
+                expires_at_height: 2,
+                lease_id: iroha_crypto::Hash::new(b"gas-lease"),
+                manifest_root: [1; 32],
+                proof_blob: ProofBlob {
+                    payload: vec![0xA5; proof_bytes],
+                    expiry_slot: None,
+                },
+            }
+            .into()
+        };
+        let schedule = ActualConfidentialGas {
+            proof_base: 1_337,
+            per_public_input: 41,
+            per_proof_byte: 17,
+            per_nullifier: 43,
+            per_commitment: 47,
+        };
+        let meter = |instruction: &InstructionBox, zk_gas: &ActualConfidentialGas| {
+            meter_instruction(instruction, zk_gas).expect("gas attempt must complete")
+        };
+
+        let instruction = allocation(1_000);
+        let expected_proof_gas = 1_337 + 41 * 6 + 1_000_u64.div_ceil(8);
+        assert_eq!(
+            meter(&instruction, &schedule),
+            BASE_REGISTER + expected_proof_gas
+        );
+        assert_eq!(
+            confidential_gas_cost(&instruction, &schedule).expect("gas attempt must complete"),
+            expected_proof_gas
+        );
+        // Proof bytes cost one gas per started eight-byte unit, whatever `per_proof_byte` says.
+        assert_eq!(
+            meter(&allocation(1_001), &schedule) - meter(&instruction, &schedule),
+            1
+        );
+        assert_eq!(
+            meter(&allocation(1_008), &schedule),
+            meter(&allocation(1_001), &schedule)
+        );
+        let other_byte_rate = ActualConfidentialGas {
+            per_proof_byte: 1,
+            ..schedule
+        };
+        assert_eq!(
+            meter(&instruction, &other_byte_rate),
+            meter(&instruction, &schedule)
+        );
+        // The committed base and public-input rates move the price.
+        let raised = ActualConfidentialGas {
+            proof_base: schedule.proof_base + 1,
+            per_public_input: schedule.per_public_input + 1,
+            ..schedule
+        };
+        assert_eq!(
+            meter(&instruction, &raised) - meter(&instruction, &schedule),
+            1 + 6
+        );
+        // A maximal blob under the protocol default fits a block of the shipped limit.
+        let maximal = meter(
+            &allocation(MAX_AXT_PROOF_BLOB_PAYLOAD_BYTES),
+            &DEFAULT_ZK_GAS,
+        );
+        assert_eq!(
+            maximal,
+            BASE_REGISTER
+                + DEFAULT_ZK_GAS_BASE_VERIFY
+                + 6 * DEFAULT_ZK_GAS_PER_PUBLIC_INPUT
+                + 262_144
+        );
+        assert!(maximal < SHIPPED_BLOCK_GAS_LIMIT);
     }
     #[test]
     fn set_kv_scales_with_value_length() {
@@ -1192,6 +1370,45 @@ mod tests {
         if usize::BITS == u64::BITS {
             assert_eq!(maximum_host_length, u64::MAX);
         }
+    }
+    #[test]
+    fn anonymous_credential_registration_pays_for_its_bytes_and_proof() {
+        use iroha_data_model::governance::{
+            anonymous_ballot::{
+                CredentialCommitmentV1, CredentialRegistrationV1, RegisterParliamentCredentialV1,
+                RegistrationAuthorizationV1, RegistrationProofBytesV1,
+            },
+            types::BodyElectionAttemptId,
+        };
+        let registration = RegisterParliamentCredentialV1 {
+            governance_attempt_id: GovernanceAttemptId::new([0x38; 32]),
+            election_attempt_id: BodyElectionAttemptId::new([0x39; 32]),
+            registration: CredentialRegistrationV1 {
+                commitment: CredentialCommitmentV1::new([0x3a; 128]),
+                authorization: RegistrationAuthorizationV1::new([0x3b; 64]),
+                proof: RegistrationProofBytesV1::new(vec![0x3c; RegistrationProofBytesV1::LENGTH])
+                    .expect("fixed-length proof bytes"),
+            },
+        };
+        let proof_work = PARLIAMENT_PROOF_UNIT + PARLIAMENT_ANONYMOUS_REGISTRATION_VERIFY;
+        let expected = parliament_encoded_input_gas(registration.encode().len()) + proof_work;
+        let instruction = InstructionBox::from(registration);
+        assert_eq!(
+            meter_instruction(&instruction, &DEFAULT_ZK_GAS)
+                .expect("gas attempt must complete in this fixture"),
+            expected
+        );
+        // Every proof byte is paid for, beside the fixed verification charge.
+        assert!(
+            expected
+                > PER_BYTE_PARLIAMENT * u64::try_from(RegistrationProofBytesV1::LENGTH).unwrap()
+                    + proof_work
+        );
+        assert_eq!(
+            confidential_gas_cost(&instruction, &DEFAULT_ZK_GAS)
+                .expect("confidential gas attempt must complete in this fixture"),
+            proof_work
+        );
     }
     #[test]
     fn timed_ovn_registration_gas_covers_proof_and_max_committed_roster_scan() {

@@ -34,6 +34,8 @@ required-features = ["dev-tools"]
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+# The suite drives the `xtask` binary, which exists only with `dev-tools`.
+required-features = ["dev-tools"]
 
 [features]
 default = []
@@ -82,6 +84,8 @@ rand_chacha = "0.10.0"
 rand = { version = "0.10.3", features = ["std", "std_rng"] }
 rand_distr = "0.6.0"
 walkdir = "2.5"
+rayon = { workspace = true }
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 blake2 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["rand_core"] }
 soranet-handshake-harness = { path = "../tools/soranet-handshake-harness" }
@@ -92,7 +96,6 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros
 tower = { version = "0.5.2", features = ["util"] }
 axum = { workspace = true }
 base64 = { workspace = true }
-data-encoding = "2.5.0"
 zeroize = "1.8.2"
 blake3 = { version = "1.8.2" }
 reqwest = { workspace = true, features = ["blocking", "rustls"] }
@@ -102,7 +105,6 @@ time = { version = "0.3.44", features = ["formatting", "macros"] }
 thiserror = "2.0.17"
 toml = { workspace = true }
 eyre = { workspace = true }
-once_cell = { workspace = true }
 soranet-relay = { path = "../tools/soranet-relay", default-features = false }
 soranet_pq = { path = "../crates/soranet_pq" }
 

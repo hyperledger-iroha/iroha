@@ -4,8 +4,9 @@
 //! enabled features and optional cycle limit.  This module defines a
 //! [`ProgramMetadata`] structure and helpers for encoding and decoding this header.
 //!
-//! The metadata header encodes the VM version, the ABI-v1 `ZK` and `VECTOR`
-//! mode flags, an optional logical vector length, and a cycle limit.
+//! The 48-byte metadata header encodes the VM version, the ABI-v1 `ZK` mode flag,
+//! the execution budget, the ABI version and the authenticated ABI descriptor hash.
+use crate::error::VmTrap;
 mod literal_table;
 mod manifest_projection;
 #[cfg(test)]
@@ -29,13 +30,17 @@ use norito::{
     },
 };
 use std::io::Write;
-/// Maximum accepted logical vector length for admission.
-pub const VECTOR_LENGTH_MAX: u8 = 64;
 /// Magic prefix identifying IVM bytecode.
 pub const MAGIC: &[u8; 4] = b"IVM\0";
-/// Fixed IVM V1 header size: 17 bytes of execution metadata followed by the
+/// Fixed IVM V1 header size: 16 bytes of execution metadata followed by the
 /// authenticated 32-byte ABI descriptor hash.
-pub const HEADER_SIZE: usize = 49;
+pub const HEADER_SIZE: usize = 48;
+/// Header offset of the little-endian `u64` execution budget.
+pub const HEADER_BUDGET_OFFSET: usize = 7;
+/// Header offset of the ABI version byte.
+pub const HEADER_ABI_VERSION_OFFSET: usize = 15;
+/// Header offset of the authenticated 32-byte ABI descriptor hash.
+pub const HEADER_ABI_HASH_OFFSET: usize = 16;
 /// Maximum bytes after the fixed header in one first-release IVM image.
 pub const MAX_PROGRAM_IMAGE_BYTES_V1: usize = 0x0010_0000;
 /// Maximum cumulative native allocation while decoding a `CNTR` section.
@@ -82,7 +87,7 @@ impl TryFrom<u8> for LiteralKindV1 {
         match value {
             0 => Ok(Self::PointerTlv),
             1 => Ok(Self::I64),
-            _ => Err(VMError::InvalidMetadata),
+            _ => Err(VMError::Trap(VmTrap::InvalidMetadata)),
         }
     }
 }
@@ -109,10 +114,8 @@ pub const EMBEDDED_STATE_TYPE_SCHEMA_NAME_V1: &str = "iroha.kotodama.EmbeddedSta
 pub const CONTRACT_DEBUG_SECTION_MAGIC: [u8; 4] = *b"DBG1";
 /// Embedded contract execution-capability bit: zero-knowledge mode.
 pub const CONTRACT_FEATURE_BIT_ZK: u64 = 1 << 0;
-/// Embedded contract execution-capability bit: deterministic IVM vector mode.
-pub const CONTRACT_FEATURE_BIT_VECTOR: u64 = 1 << 1;
 /// Bitmask of all currently supported embedded execution-capability bits.
-pub const CONTRACT_FEATURE_KNOWN_BITS: u64 = CONTRACT_FEATURE_BIT_ZK | CONTRACT_FEATURE_BIT_VECTOR;
+pub const CONTRACT_FEATURE_KNOWN_BITS: u64 = CONTRACT_FEATURE_BIT_ZK;
 const CONTRACT_INTERFACE_SECTION_HEADER_SIZE: usize = 8;
 const CONTRACT_DEBUG_SECTION_HEADER_SIZE: usize = 8;
 /// Artifact-local entrypoint metadata carried inside the required `CNTR` section.
@@ -1366,7 +1369,7 @@ pub struct EmbeddedContractInterfaceV1 {
     /// silently reinterpreted under changed syscall, pointer, gas, or state
     /// semantics while retaining `abi_version = 1`.
     pub abi_hash: [u8; 32],
-    /// Compiler-derived ZK/VECTOR capability bits mirrored from the execution header.
+    /// Compiler-derived ZK capability bit mirrored from the execution header.
     ///
     /// The complete `CNTR` section is covered by the artifact hash. These bits
     /// are unrelated to optional host hardware acceleration.
@@ -1450,34 +1453,41 @@ impl EmbeddedContractDebugInfoV1 {
     }
 }
 impl EmbeddedContractInterfaceV1 {
+    /// Encode the complete canonical `CNTR` section.
     #[must_use]
     pub fn encode_section(&self) -> Vec<u8> {
-        let payload = norito::encode_canonical(self)
+        self.encode_section_with_prefix(Vec::new())
+    }
+
+    /// Encode the supplied prefix followed by `CNTR`, its frame length, and the canonical frame.
+    /// The length counts the complete Norito frame, whose bytes are independent of the prefix.
+    ///
+    /// # Panics
+    /// Panics if canonical encoding fails or the frame exceeds the section's `u32` length.
+    #[must_use]
+    pub fn encode_section_with_prefix(&self, mut prefix: Vec<u8>) -> Vec<u8> {
+        prefix.extend_from_slice(&CONTRACT_INTERFACE_SECTION_MAGIC);
+        let length_start = prefix.len();
+        prefix.extend_from_slice(&0_u32.to_le_bytes());
+        let frame_start = prefix.len();
+        let mut out = norito::encode_canonical_with_prefix(self, &prefix)
             .expect("embedded contract interface canonical encoding must succeed");
-        let payload_len =
-            u32::try_from(payload.len()).expect("embedded contract interface exceeds u32");
-        let mut section =
-            Vec::with_capacity(CONTRACT_INTERFACE_SECTION_HEADER_SIZE + payload.len());
-        section.extend_from_slice(&CONTRACT_INTERFACE_SECTION_MAGIC);
-        section.extend_from_slice(&payload_len.to_le_bytes());
-        section.extend_from_slice(&payload);
-        section
+        let frame_len = u32::try_from(out.len() - frame_start)
+            .expect("embedded contract interface exceeds u32");
+        out[length_start..frame_start].copy_from_slice(&frame_len.to_le_bytes());
+        out
     }
 }
 /// Execution mode flags used in the metadata header.
 pub mod mode {
     /// Zero-knowledge proof mode enabled.
     pub const ZK: u8 = 0x01;
-    /// Vector extension (SIMD/crypto ops) enabled.
-    pub const VECTOR: u8 = 0x02;
 }
 #[derive(Clone, Debug)]
 pub struct ProgramMetadata {
     pub version_major: u8,
     pub version_minor: u8,
     pub mode: u8,
-    /// Logical vector length in lanes. `0` selects the runtime default.
-    pub vector_length: u8,
     pub max_cycles: u64,
     /// ABI version for syscall table and pointer-ABI schema.
     pub abi_version: u8,
@@ -1489,6 +1499,12 @@ pub use program_header::ParsedProgramHeader;
 #[derive(Clone, Debug)]
 pub struct ParsedProgramMetadata {
     pub metadata: ProgramMetadata,
+    /// Exact named policy authenticated by the original fixed header.
+    pub syscall_policy: crate::SyscallPolicy,
+    /// Profile (engine and named policy) whose header layout authenticated the artifact.
+    pub profile: crate::IvmProfileId,
+    /// Logical vector length declared by a baseline-engine header; zero for C10 headers.
+    pub vector_length: u8,
     /// Number of bytes occupied by the metadata header.
     pub header_len: usize,
     /// Absolute offset within the artifact where executable code begins.
@@ -1523,29 +1539,91 @@ impl ParsedProgramMetadata {
     }
 }
 impl ProgramMetadata {
-    /// Validate the fixed header while borrowing the unchanged original artifact.
+    /// Validate a C10 fixed header (the explicit [`crate::IvmProfileId::C10_ABI_V1`] profile)
+    /// while borrowing the unchanged original artifact.
     ///
     /// This does not decode or validate CNTR/DBG1 payloads or executable code. Callers may use
     /// the fixed-position marker only to select the canonical admission owner, not as approval.
-    /// Header policy and error precedence are identical to [`Self::parse`].
+    /// Header policy and error precedence are identical to [`Self::parse`]. An artifact
+    /// submitted to a root is parsed under the profile resolved for it
+    /// ([`Self::parse_header_for_profile`]), never with this C10 convenience.
     pub fn parse_header(bytes: &[u8]) -> Result<ParsedProgramHeader<'_>, VMError> {
-        program_header::parse(bytes)
+        Self::parse_header_for_profile(bytes, crate::IvmProfileId::C10_ABI_V1)
     }
 
+    /// Validate the fixed header against one explicitly selected named host policy.
+    /// Callers with a committed root must obtain this policy from that root's selection.
+    ///
+    /// The policy is resolved before this call and decides the parser: the header is read only
+    /// in the layout of the policy's engine, and a refusal never falls back to another layout.
+    pub fn parse_header_for_policy(
+        bytes: &[u8],
+        policy: crate::SyscallPolicy,
+    ) -> Result<ParsedProgramHeader<'_>, VMError> {
+        Self::parse_header_for_profile(bytes, crate::IvmProfileId::of_policy(policy))
+    }
+
+    /// Validate the fixed header in the layout of one explicitly resolved profile's engine.
+    ///
+    /// The engine decides the layout and the rejection precedence; a refusal never falls back
+    /// to another engine's layout.
+    pub fn parse_header_for_profile(
+        bytes: &[u8],
+        profile: crate::IvmProfileId,
+    ) -> Result<ParsedProgramHeader<'_>, VMError> {
+        match profile.engine() {
+            crate::IvmEngine::C10 => program_header::parse(bytes, profile.policy()),
+            crate::IvmEngine::Baseline => program_header::parse_baseline(bytes),
+        }
+    }
+
+    /// Parse the header and ordered sections of one explicitly resolved profile.
+    pub fn parse_for_profile(
+        bytes: &[u8],
+        profile: crate::IvmProfileId,
+    ) -> Result<ParsedProgramMetadata, VMError> {
+        Self::parse_header_for_profile(bytes, profile)?.parse_sections()
+    }
+    /// Parse a C10 header and its ordered sections under the explicit
+    /// [`crate::IvmProfileId::C10_ABI_V1`] profile (see [`Self::parse_header`]).
     pub fn parse(bytes: &[u8]) -> Result<ParsedProgramMetadata, VMError> {
         Self::parse_header(bytes)?.parse_sections()
     }
+    /// Parse the unchanged header and ordered sections for an explicit named host policy, in
+    /// the layout of the engine [`crate::IvmProfileId::of_policy`] binds it to.
+    pub fn parse_for_policy(
+        bytes: &[u8],
+        policy: crate::SyscallPolicy,
+    ) -> Result<ParsedProgramMetadata, VMError> {
+        Self::parse_header_for_policy(bytes, policy)?.parse_sections()
+    }
+    /// Encode a C10 header of the explicit [`crate::IvmProfileId::C10_ABI_V1`] profile.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_for_policy(crate::SyscallPolicy::AbiV1)
+    }
+    /// Encode the fixed header of one resolved profile in its engine's layout.
+    ///
+    /// A baseline header carries `vector_length` after the mode byte; a C10 header has no such
+    /// field and ignores it.
+    #[must_use]
+    pub fn encode_for_profile(&self, profile: crate::IvmProfileId, vector_length: u8) -> Vec<u8> {
+        match profile.engine() {
+            crate::IvmEngine::C10 => self.encode_for_policy(profile.policy()),
+            crate::IvmEngine::Baseline => crate::baseline::encode_header(self, vector_length),
+        }
+    }
+    /// Encode a 48-byte C10 header carrying the C10 surface hash of a named host policy.
+    /// Admission still rejects an unsupported ABI version or malformed metadata.
+    pub fn encode_for_policy(&self, policy: crate::SyscallPolicy) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(MAGIC);
         v.push(self.version_major);
         v.push(self.version_minor);
         v.push(self.mode);
-        v.push(self.vector_length);
         v.extend_from_slice(&self.max_cycles.to_le_bytes());
         v.push(self.abi_version);
         let abi_hash = match self.abi_version {
-            1 => crate::syscalls::compute_abi_hash(crate::SyscallPolicy::AbiV1),
+            1 => crate::syscalls::compute_c10_abi_hash(policy),
             _ => [0; 32],
         };
         v.extend_from_slice(&abi_hash);
@@ -1558,7 +1636,6 @@ impl ProgramMetadata {
             version_major,
             version_minor,
             mode: 0,
-            vector_length: 0,
             max_cycles: 0,
             abi_version,
         }
@@ -1567,10 +1644,11 @@ impl ProgramMetadata {
 fn parse_program_sections(
     bytes: &[u8],
     metadata: ProgramMetadata,
+    profile: crate::IvmProfileId,
+    header_len: usize,
+    vector_length: u8,
 ) -> Result<ParsedProgramMetadata, VMError> {
-    let header_len = HEADER_SIZE;
-    // Note: vector_length may be non-zero even if VECTOR flag is off; the
-    // host/runtime may ignore it depending on policy.
+    let syscall_policy = profile.policy();
     let mut code_offset = header_len;
     let mut contract_interface = None;
     let mut contract_debug = None;
@@ -1608,7 +1686,7 @@ fn parse_program_sections(
             if bytes[idx..idx + 4] == LITERAL_SECTION_MAGIC {
                 let pad = &bytes[header_len..idx];
                 if pad.iter().all(|b| *b == 0) {
-                    return Err(VMError::InvalidMetadata);
+                    return Err(VMError::Trap(VmTrap::InvalidMetadata));
                 }
                 break;
             } else if bytes[idx] != 0 {
@@ -1617,8 +1695,24 @@ fn parse_program_sections(
             idx += 1;
         }
     }
+    // Runtime lifecycle calls require an admitted contract identity. No generic artifact
+    // or generic test harness claims this named profile through a header alone.
+    if syscall_policy == crate::SyscallPolicy::AbiV1RuntimeLifecycle && contract_interface.is_none()
+    {
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
+    }
+    // The independently selected carrier interface invokes only raw C10 `main`; it cannot
+    // borrow deployed-contract identity, private inputs or debug entrypoints from CNTR.
+    if syscall_policy == crate::SyscallPolicy::AbiV1GenericCarrier
+        && (contract_interface.is_some() || contract_debug.is_some())
+    {
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
+    }
     Ok(ParsedProgramMetadata {
         metadata,
+        syscall_policy,
+        profile,
+        vector_length,
         header_len,
         code_offset,
         contract_interface,
@@ -1633,7 +1727,6 @@ impl Default for ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            vector_length: 0,
             max_cycles: 0,
             abi_version: 1,
         }
@@ -1644,21 +1737,21 @@ fn parse_contract_interface_section(
     start: usize,
 ) -> Result<(EmbeddedContractInterfaceV1, usize), VMError> {
     if bytes.len() < start + CONTRACT_INTERFACE_SECTION_HEADER_SIZE {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     if bytes[start..start + 4] != CONTRACT_INTERFACE_SECTION_MAGIC {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     let len_bytes: [u8; 4] = bytes[start + 4..start + 8]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let payload_len = u32::from_le_bytes(len_bytes) as usize;
     let payload_start = start + CONTRACT_INTERFACE_SECTION_HEADER_SIZE;
     let payload_end = payload_start
         .checked_add(payload_len)
-        .ok_or(VMError::InvalidMetadata)?;
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
     if payload_end > bytes.len() {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     let decoded = section_decode::decode::<EmbeddedContractInterfaceV1>(
         &bytes[payload_start..payload_end],
@@ -1671,21 +1764,21 @@ fn parse_contract_debug_section(
     start: usize,
 ) -> Result<(EmbeddedContractDebugInfoV1, usize), VMError> {
     if bytes.len() < start + CONTRACT_DEBUG_SECTION_HEADER_SIZE {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     if bytes[start..start + 4] != CONTRACT_DEBUG_SECTION_MAGIC {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     let len_bytes: [u8; 4] = bytes[start + 4..start + 8]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let payload_len = u32::from_le_bytes(len_bytes) as usize;
     let payload_start = start + CONTRACT_DEBUG_SECTION_HEADER_SIZE;
     let payload_end = payload_start
         .checked_add(payload_len)
-        .ok_or(VMError::InvalidMetadata)?;
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
     if payload_end > bytes.len() {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     let decoded = section_decode::decode::<EmbeddedContractDebugInfoV1>(
         &bytes[payload_start..payload_end],
@@ -1699,49 +1792,51 @@ fn parse_literal_section(
     header_len: usize,
 ) -> Result<ParsedLiteralSection, VMError> {
     if bytes.len() < start + 16 {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     let count_bytes: [u8; 4] = bytes[start + 4..start + 8]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let post_bytes: [u8; 4] = bytes[start + 8..start + 12]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let data_bytes: [u8; 4] = bytes[start + 12..start + 16]
         .try_into()
-        .map_err(|_| VMError::InvalidMetadata)?;
+        .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
     let lit_count = u32::from_le_bytes(count_bytes) as usize;
     let post_pad = u32::from_le_bytes(post_bytes) as usize;
     let data_len = u32::from_le_bytes(data_bytes) as usize;
     if lit_count > usize::from(u16::MAX) + 1 || post_pad > 3 {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
-    let entries_len = lit_count.checked_mul(8).ok_or(VMError::InvalidMetadata)?;
+    let entries_len = lit_count
+        .checked_mul(8)
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
     let data_start = start
         .checked_add(16)
         .and_then(|offset| offset.checked_add(entries_len))
-        .ok_or(VMError::InvalidMetadata)?;
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
     let data_end = data_start
         .checked_add(data_len)
-        .ok_or(VMError::InvalidMetadata)?;
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
     let code_offset = data_end
         .checked_add(post_pad)
-        .ok_or(VMError::InvalidMetadata)?;
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
     if code_offset > bytes.len() || start < header_len {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     let unpadded_len_from_header = start
         .checked_sub(header_len)
         .and_then(|prefix_len| prefix_len.checked_add(16))
         .and_then(|len| len.checked_add(entries_len))
         .and_then(|len| len.checked_add(data_len))
-        .ok_or(VMError::InvalidMetadata)?;
+        .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
     let expected_pad = (4 - (unpadded_len_from_header % 4)) % 4;
     if post_pad != expected_pad {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     if bytes[data_end..code_offset].iter().any(|byte| *byte != 0) {
-        return Err(VMError::InvalidMetadata);
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
     Ok(ParsedLiteralSection {
         start,
@@ -1755,55 +1850,82 @@ fn parse_literal_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::VmTrap;
+    #[test]
+    fn header_encoders_follow_the_profile_engine() {
+        let meta = ProgramMetadata {
+            max_cycles: 7,
+            ..ProgramMetadata::default()
+        };
+        let baseline = meta.encode_for_profile(crate::IvmProfileId::BASELINE_ABI_V1, 3);
+        assert_eq!(baseline, crate::baseline::encode_header(&meta, 3));
+        assert_eq!(baseline.len(), crate::baseline::HEADER_SIZE);
+        let c10 = ProgramMetadata::default().encode_for_profile(crate::IvmProfileId::C10_ABI_V1, 3);
+        assert_eq!(c10, ProgramMetadata::default().encode());
+        assert_eq!(c10.len(), HEADER_SIZE);
+        assert_eq!(
+            &c10[HEADER_ABI_HASH_OFFSET..HEADER_SIZE],
+            crate::IvmProfileId::C10_ABI_V1.abi_hash().as_slice(),
+            "the C10 encoder carries C10's own surface hash"
+        );
+        assert_eq!(
+            ProgramMetadata::parse_header(&c10)
+                .expect("the C10 convenience parser reads C10")
+                .profile(),
+            crate::IvmProfileId::C10_ABI_V1
+        );
+        assert!(
+            ProgramMetadata::parse_for_policy(&c10, crate::SyscallPolicy::AbiV1).is_err(),
+            "the interface policy reads the baseline layout"
+        );
+        assert_eq!(
+            ProgramMetadata::parse_for_policy(&baseline, crate::SyscallPolicy::AbiV1)
+                .expect("the interface policy reads the baseline")
+                .profile,
+            crate::IvmProfileId::BASELINE_ABI_V1
+        );
+    }
     #[test]
     fn fixed_header_policy_errors_have_stable_precedence() {
-        let mut bytes = ProgramMetadata {
-            max_cycles: 1,
-            ..ProgramMetadata::default()
-        }
-        .encode();
+        let mut bytes = ProgramMetadata::default().encode();
         bytes[4] = 2;
         bytes[6] = 0x80;
-        bytes[7] = VECTOR_LENGTH_MAX + 1;
-        bytes[16] = 3;
-        assert!(
-            matches!((&(ProgramMetadata::parse(&bytes).expect_err("version must win")), &(VMError::UnsupportedProgramVersion { major: 2, minor: 1 })), (VMError::UnsupportedProgramVersion { major: __actual_major, minor: __actual_minor }, VMError::UnsupportedProgramVersion { major: __expected_major, minor: __expected_minor }) if __actual_major == __expected_major && __actual_minor == __expected_minor)
-        );
+        bytes[HEADER_ABI_VERSION_OFFSET] = 3;
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes).expect_err("version must win"),
+            VMError::Trap(VmTrap::UnsupportedProgramVersion { major: 2, minor: 1 })
+        ));
         bytes[4] = 1;
         bytes[5] = 2;
-        assert!(
-            matches!((&(ProgramMetadata::parse(&bytes).expect_err("minor version must be explicit")), &(VMError::UnsupportedProgramVersion { major: 1, minor: 2 })), (VMError::UnsupportedProgramVersion { major: __actual_major, minor: __actual_minor }, VMError::UnsupportedProgramVersion { major: __expected_major, minor: __expected_minor }) if __actual_major == __expected_major && __actual_minor == __expected_minor)
-        );
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes).expect_err("minor version must be explicit"),
+            VMError::Trap(VmTrap::UnsupportedProgramVersion { major: 1, minor: 2 })
+        ));
         bytes[5] = 1;
-        assert!(
-            matches!((&(ProgramMetadata::parse(&bytes).expect_err("feature bits must precede ABI")), &(VMError::UnsupportedProgramFeatureBits { bits: 0x80 })), (VMError::UnsupportedProgramFeatureBits { bits: __actual_bits }, VMError::UnsupportedProgramFeatureBits { bits: __expected_bits }) if __actual_bits == __expected_bits)
-        );
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes).expect_err("feature bits must precede ABI"),
+            VMError::Trap(VmTrap::UnsupportedProgramFeatureBits { bits: 0x80 })
+        ));
         bytes[6] = 0;
-        assert!(
-            matches!((&(ProgramMetadata::parse(&bytes).expect_err("ABI must precede vector width")), &(VMError::UnsupportedProgramAbiVersion { version: 3 })), (VMError::UnsupportedProgramAbiVersion { version: __actual_version }, VMError::UnsupportedProgramAbiVersion { version: __expected_version }) if __actual_version == __expected_version)
-        );
-        bytes[16] = 1;
-        assert!(
-            matches!((&(ProgramMetadata::parse(&bytes).expect_err("vector width must precede ABI hash")), &(VMError::ProgramVectorLengthTooLarge {
-                vector_length: VECTOR_LENGTH_MAX + 1,
-                max_allowed: VECTOR_LENGTH_MAX,
-            })), (VMError::ProgramVectorLengthTooLarge { vector_length: __actual_vector_length, max_allowed: __actual_max_allowed }, VMError::ProgramVectorLengthTooLarge { vector_length: __expected_vector_length, max_allowed: __expected_max_allowed }) if __actual_vector_length == __expected_vector_length && __actual_max_allowed == __expected_max_allowed)
-        );
-        bytes[7] = 0;
-        bytes[17] ^= 1;
+        assert!(matches!(
+            ProgramMetadata::parse(&bytes).expect_err("ABI version must precede ABI hash"),
+            VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { version: 3 })
+        ));
+        bytes[HEADER_ABI_VERSION_OFFSET] = 1;
+        bytes[HEADER_ABI_HASH_OFFSET] ^= 1;
         assert!(matches!(
             ProgramMetadata::parse(&bytes),
-            Err(VMError::ArtifactAbiHashMismatch { .. })
+            Err(VMError::Trap(VmTrap::ArtifactAbiHashMismatch { .. }))
         ));
         assert!(matches!(
             ProgramMetadata::parse(&bytes[..HEADER_SIZE - 1])
                 .expect_err("truncated fixed header is structural corruption"),
-            VMError::InvalidMetadata
+            VMError::Trap(VmTrap::InvalidMetadata)
         ));
         bytes[0] ^= 0xff;
         assert!(matches!(
             ProgramMetadata::parse(&bytes).expect_err("bad magic is structural corruption"),
-            VMError::InvalidMetadata
+            VMError::Trap(VmTrap::InvalidMetadata)
         ));
     }
     #[test]
@@ -1816,14 +1938,14 @@ mod tests {
         assert!(matches!(
             ProgramMetadata::parse(&exact)
                 .expect_err("an image above the V1 budget must fail before decoding sections"),
-            VMError::InvalidMetadata
+            VMError::Trap(VmTrap::InvalidMetadata)
         ));
 
         exact[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(&CONTRACT_INTERFACE_SECTION_MAGIC);
         assert!(matches!(
             ProgramMetadata::parse(&exact)
                 .expect_err("an oversized CNTR-shaped image must not reach Norito decoding"),
-            VMError::InvalidMetadata
+            VMError::Trap(VmTrap::InvalidMetadata)
         ));
     }
     #[test]
@@ -2396,6 +2518,10 @@ mod tests {
             }],
         };
         let section = interface.encode_section();
+        let frame =
+            norito::encode_canonical(&interface).expect("encode independent canonical frame");
+        let reference = test_section(CONTRACT_INTERFACE_SECTION_MAGIC, &frame);
+        assert_eq!(section, reference);
         let (decoded, next_offset) =
             parse_contract_interface_section(&section, 0).expect("parse CNTR section");
         assert_eq!(next_offset, section.len());
@@ -2405,6 +2531,20 @@ mod tests {
                 norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN,
             );
             assert_eq!(interface.encode_section(), section);
+            let metadata = ProgramMetadata::default();
+            for prefix in [
+                vec![0xca, 0xfe, 0x00],
+                metadata.encode(),
+                crate::baseline::encode_header(&metadata, 0),
+            ] {
+                let encoded = interface.encode_section_with_prefix(prefix.clone());
+                assert_eq!(&encoded[..prefix.len()], prefix.as_slice());
+                assert_eq!(&encoded[prefix.len()..], reference.as_slice());
+                let (decoded, end) = parse_contract_interface_section(&encoded, prefix.len())
+                    .expect("parse CNTR at its prefix offset");
+                assert_eq!(decoded, interface);
+                assert_eq!(end, encoded.len());
+            }
         }
         let alternate = test_section(
             CONTRACT_INTERFACE_SECTION_MAGIC,
@@ -2413,7 +2553,7 @@ mod tests {
         assert!(matches!(
             parse_contract_interface_section(&alternate, 0)
                 .expect_err("alternate-layout CNTR payload must be rejected"),
-            VMError::InvalidMetadata
+            VMError::Trap(VmTrap::InvalidMetadata)
         ));
         let mut artifact = ProgramMetadata::default().encode();
         artifact.extend_from_slice(&section);
@@ -2467,7 +2607,7 @@ mod tests {
         assert!(matches!(
             parse_contract_debug_section(&alternate, 0)
                 .expect_err("alternate-layout DBG1 payload must be rejected"),
-            VMError::InvalidMetadata
+            VMError::Trap(VmTrap::InvalidMetadata)
         ));
     }
 }

@@ -218,6 +218,27 @@ fn catalog_retires_consensus_vrf_metrics() {
     );
 }
 #[test]
+fn catalog_leaves_ivm_owned_metrics_to_the_ivm_collector() {
+    // IVM owns these families (`ivm::metrics`) and Core registers its collector in
+    // this registry; a catalog copy would make that registration a duplicate.
+    let catalog = include_str!("catalog_v2.tsv");
+    for name in [
+        "merkle_root_gpu_total",
+        "merkle_root_cpu_total",
+        "ivm_memory_commit_ms",
+        "ivm_memory_commit_dirty_chunks",
+        "ivm_merkle_rebuild_total",
+        "ivm_merkle_incremental_leaf_updates_total",
+    ] {
+        assert!(
+            !catalog
+                .lines()
+                .any(|row| row.split('\t').take(2).any(|field| field == name)),
+            "`{name}` belongs to the IVM collector, not the telemetry catalog"
+        );
+    }
+}
+#[test]
 fn records_alias_cache_metrics() {
     let metrics = Metrics::default();
     metrics.record_sorafs_alias_cache("success", "fresh", 42.0);
@@ -1899,7 +1920,7 @@ fn status_uses_one_complete_v1_binary_layout() {
     let expected_json = json::to_json(&status).expect("serialize status JSON");
     let bytes = norito::to_bytes(&status).expect("serialize status");
     let archived = norito::from_bytes::<Status>(&bytes).expect("deserialize status");
-    let decoded = <Status as norito::DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
 
     assert_eq!(
         json::to_json(&decoded).expect("serialize decoded status JSON"),
@@ -1929,7 +1950,7 @@ fn sumeragi_status_v1_binary_roundtrip_preserves_every_field() {
     let bytes = norito::to_bytes(&status).expect("serialize consensus status");
     let archived = norito::from_bytes::<SumeragiConsensusStatus>(&bytes)
         .expect("deserialize consensus status");
-    let decoded = <SumeragiConsensusStatus as norito::DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
 
     assert_eq!(
         json::to_json(&decoded).expect("serialize decoded consensus status JSON"),
@@ -2132,7 +2153,7 @@ fn status_snapshot_reports_node_build_and_crypto_capabilities() {
     assert_build_status_eq(&status.build, &build);
     let wire = norito::to_bytes(&status).expect("encode executable status");
     let archived = norito::from_bytes::<Status>(&wire).expect("decode executable status");
-    let decoded = <Status as norito::DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
     assert_build_status_eq(&decoded.build, &build);
     let json = norito::json::to_json(&status).expect("encode executable status JSON");
     let decoded: Status = norito::json::from_str(&json).expect("decode executable status JSON");

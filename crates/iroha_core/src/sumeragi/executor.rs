@@ -103,7 +103,7 @@ use super::{
     lanes,
     network_topology::Topology,
     payload::{self, Assembly},
-    schedule::{self, NativeExecutionInputs},
+    schedule::{self, CompletedExecution, CompletedResult},
 };
 use crate::{
     EventsSender,
@@ -242,6 +242,7 @@ fn archive_publication_deferral(original: PublicationDeferral) -> PublicationErr
 
 /// One State publication awaiting durable archive capture and its remaining notifications.
 struct PendingCommit {
+    event_block: iroha_data_model::block::SharedSignedBlock,
     telemetry_origin: CommitTelemetryOrigin,
     native_contexts: PreparedNativeContext,
     header: iroha_sumeragi::message::BlockHeader,
@@ -272,6 +273,31 @@ impl WitnessInspection<'_> {
     /// Borrow the wire currently offered to the same native production checks.
     pub fn wire(&self) -> &iroha_data_model::block::consensus::ExecWitness {
         self.0.wire()
+    }
+    /// Visit the original invocation census and complete quantity tapes retained by this Worker.
+    /// The test consumer cannot replace an entry or retain a borrow beyond the inspection.
+    pub fn fastpq_originals_for_testing(
+        &self,
+        entries: impl FnOnce(&[iroha_data_model::fastpq::FastpqSourceExecutionEntryV1]),
+        mut statement: impl FnMut(
+            &iroha_data_model::fastpq::FastpqOrdinarySourceStatementLeafV1,
+            &iroha_data_model::fastpq::FastpqExecutionEffectsV1,
+        ),
+    ) -> Result<(), String> {
+        self.0.verify_source_binding()?;
+        entries(self.0.source_entries());
+        for i in 0..self.0.leaves().len() {
+            let original = self.0.quantity_entry(i).map_err(|e| format!("{e:?}"))?;
+            statement(original.leaf(), original.effects());
+        }
+        Ok(())
+    }
+
+    /// Borrow the retained owner itself, for the production checks that take it.
+    /// An offered tamper stays visible through it: the owner hashes offered bytes afresh.
+    #[cfg(test)]
+    pub(crate) fn captured(&self) -> &crate::state::CapturedExecWitness {
+        self.0
     }
     /// Reconstruct and alter an offered wire, retaining the funded original separately.
     /// This test injection never lends mutable original buffers or creates authority.
@@ -457,6 +483,18 @@ impl Drop for StateExecutor {
 }
 
 impl StateExecutor {
+    /// Drop and join this fixture's actual worker before reconstructing startup replay.
+    /// The inert handle carries no sender and cannot retain or replace an execution owner.
+    #[cfg(test)]
+    pub(super) fn retire_worker_for_testing(&mut self) {
+        let retired = Self {
+            execution_budget: self.execution_budget.clone(),
+            requests: None,
+            thread: None,
+        };
+        drop(std::mem::replace(self, retired));
+    }
+
     /// Move the one already-published original witness to complete-effect work.
     /// The caller must retain actual native execution authority; this performs no
     /// proof dispatch and accepts no advertised roots or replacement witness.
@@ -839,10 +877,10 @@ impl std::ops::Deref for ScheduledAuthority {
 )]
 enum FinishingPhase {
     ContextProof {
-        inputs: iroha_allocation::RetainedPayload<NativeExecutionInputs>,
+        inputs: CompletedExecution,
         refusal: Option<NativeLaneStateProofError>,
     },
-    Ready(iroha_allocation::RetainedPayload<CertifiedResultV1>),
+    Ready(CompletedResult),
     /// A one-shot deterministic transition failed or unwound; only recovery may release it.
     Consuming,
 }
@@ -900,7 +938,7 @@ struct Live<'s> {
     /// Complete original canonical epoch result and its exact source-bound allocation ledger.
     /// Retained for custody through the same Live lifetime and field drop order, even when
     /// shipping execution no longer reads its value after encoding the original preimage.
-    _commitment: iroha_allocation::RetainedPayload<CertifiedResultV1>,
+    _commitment: CompletedResult,
     applied_config: AppliedConfig,
     committee: Vec<PeerId>,
     events: Vec<EventBox>,
@@ -926,7 +964,7 @@ enum PublicationPhase {
     },
     /// Each successful encoding remains owned while a later allocation is refused.
     EncodingCertificate {
-        valid: ValidBlock,
+        valid: WitnessedBlock,
         preimage: iroha_allocation::ChargedBuffer<u8>,
         header_wire: Option<iroha_allocation::ChargedBuffer<u8>>,
         qc_wire: Option<iroha_allocation::ChargedBuffer<u8>>,
@@ -936,14 +974,16 @@ enum PublicationPhase {
     },
     /// All four original byte allocations await shared-control admission.
     Certifying {
-        valid: ValidBlock,
+        valid: WitnessedBlock,
         parts: Option<iroha_data_model::block::ChargedCertificateParts>,
         qc: Qc,
         refusal: Option<iroha_data_model::block::CertificateAdmissionError>,
     },
     Prepared {
+        hashes: Vec<iroha_crypto::HashOf<TransactionEntrypoint>>,
         committed: CommittedBlock,
         staged: StagedBlock,
+        prepared_wire: PreparedWireIdentity,
         qc: Qc,
         state_events: Option<Vec<EventBox>>,
     },
@@ -951,6 +991,7 @@ enum PublicationPhase {
     Consuming,
     Published {
         staged: StagedBlock,
+        prepared_wire: PreparedWireIdentity,
         qc: Qc,
     },
 }
@@ -963,7 +1004,9 @@ mod prepare_admission;
 #[path = "executor/prepare_admission_tests.rs"]
 mod prepare_admission_tests;
 mod proposal_publication;
-mod publication;
+pub(super) mod witnessed_block;
+use witnessed_block::{PreparedWireIdentity, WitnessedBlock};
+pub(crate) mod publication;
 mod replay;
 
 /// Exact validation identity permitting transaction isolation; a control refusal never sets it.
@@ -976,6 +1019,7 @@ struct QuarantineContext {
 }
 
 mod payload_owner;
+mod proposal_sizing;
 use payload_owner::{CompletedPayload, OriginalPayloadScope};
 
 struct GlobalPayloadSource {
@@ -1025,9 +1069,13 @@ struct SignatureDecodeAttempt {
     /// Completed leg graphs and decoder controls from this exact original proposal.
     amx_legs: Option<super::amx::NativeAmxLegPreparations>,
     /// Original captured UID binding rows and decoder prefixes survive overlay rollback.
-    /// TODO: retain the unfinished execution's other actual resources; their rollback
-    /// can still wake this job's original shared-pool refusal before external release.
     uid_bindings: Option<crate::state::asset_uid::binding_custody::retry::BindingPreparations>,
+    /// State-pool credits this job's refused attempt kept from its own refunds, its
+    /// rollback included. The job's next attempt spends them first; dropping them
+    /// returns them to the pool.
+    /// TODO: an attempt's refunds made on other threads, such as deferred
+    /// reclamation, still return to the shared pool and can wake its refusal.
+    rollback_credits: Option<iroha_allocation::RetainedAttemptCredits>,
     parent_service: super::certified_chain::ParentServicePreparation,
     /// Original parent receipt and signed genesis survive pristine overlay retries.
     successor_context: super::certified_chain::SuccessorContextPreparation,
@@ -1073,44 +1121,57 @@ impl SignatureDecodeAttempt {
         {
             self.decoded = None;
         }
-        if self.decoded.is_none() {
-            self.decoded = Some(payload::decode_prepared(source, &mut self.decoder)?);
-        }
-        let original = self.decoded.as_ref().expect("completed original decode");
-        // This rechecks the original address, length, whole-wire hash and pool, without
-        // reentering the canonical field walker or issuing new decode counters.
-        let original_control = self
-            .decoder
-            .retains_signature_custody(source, original)
-            .map_err(|error| payload::PayloadError::SignatureCustodyInvariant(error.to_string()))?;
-        // HC131 mutates only this physical-control obligation. The same source,
-        // pool, canonical wire and current authority checks remain mandatory.
-        if (!cfg!(all(test, sumeragi_core_mutation = "HC131")) && !original_control)
-            || !original.signatures_admitted_to(budget)
-        {
-            return Err(payload::PayloadError::SignatureCustodyInvariant(
-                "completed proposal lost its original signature custody".into(),
-            ));
-        }
-        let original_actions = self
-            .decoder
-            .retains_npos_penalty_action_custody(source, original)
-            .map_err(|error| payload::PayloadError::SignatureCustodyInvariant(error.to_string()))?;
-        if !cfg!(all(test, sumeragi_core_mutation = "HC458")) && !original_actions {
-            return Err(payload::PayloadError::SignatureCustodyInvariant(
-                "completed proposal lost its original penalty-action custody".into(),
-            ));
-        }
-        let original_parent = self
-            .decoder
-            .retains_parent_service_custody(source, original)
-            .map_err(|error| payload::PayloadError::SignatureCustodyInvariant(error.to_string()))?;
-        if !cfg!(all(test, sumeragi_core_mutation = "HC460")) && !original_parent {
-            return Err(payload::PayloadError::SignatureCustodyInvariant(
-                "completed proposal lost its original parent-QC custody".into(),
-            ));
-        }
-        Ok(original)
+        let decoder = &mut self.decoder;
+        let decoded = &mut self.decoded;
+        // One immutable borrow of the original input: the decode and the three custody
+        // checks share one whole-input digest; each still checks pool, address and span.
+        iroha_data_model::block::PreparedSignedBlockSignaturesDecode::with_input_borrow(
+            source,
+            || -> Result<(), payload::PayloadError> {
+                if decoded.is_none() {
+                    *decoded = Some(payload::decode_prepared(source, decoder)?);
+                }
+                let original = decoded.as_ref().expect("completed original decode");
+                // This rechecks the original address, length, whole-wire hash and pool, without
+                // reentering the canonical field walker or issuing new decode counters.
+                let original_control = decoder
+                    .retains_signature_custody(source, original)
+                    .map_err(|error| {
+                        payload::PayloadError::SignatureCustodyInvariant(error.to_string())
+                    })?;
+                // HC131 mutates only this physical-control obligation. The same source,
+                // pool, canonical wire and current authority checks remain mandatory.
+                if (!cfg!(all(test, sumeragi_core_mutation = "HC131")) && !original_control)
+                    || !original.signatures_admitted_to(budget)
+                {
+                    return Err(payload::PayloadError::SignatureCustodyInvariant(
+                        "completed proposal lost its original signature custody".into(),
+                    ));
+                }
+                let original_actions = decoder
+                    .retains_npos_penalty_action_custody(source, original)
+                    .map_err(|error| {
+                        payload::PayloadError::SignatureCustodyInvariant(error.to_string())
+                    })?;
+                if !cfg!(all(test, sumeragi_core_mutation = "HC458")) && !original_actions {
+                    return Err(payload::PayloadError::SignatureCustodyInvariant(
+                        "completed proposal lost its original penalty-action custody".into(),
+                    ));
+                }
+                let original_parent = decoder
+                    .retains_parent_service_custody(source, original)
+                    .map_err(|error| {
+                        payload::PayloadError::SignatureCustodyInvariant(error.to_string())
+                    })?;
+                if !cfg!(all(test, sumeragi_core_mutation = "HC460")) && !original_parent {
+                    return Err(payload::PayloadError::SignatureCustodyInvariant(
+                        "completed proposal lost its original parent-QC custody".into(),
+                    ));
+                }
+                Ok(())
+            },
+        )?;
+        Ok(self.decoded.as_ref().expect("completed original decode"))
     }
 
     /// Recover only the actual block returned by the consuming production validator.
@@ -1229,6 +1290,7 @@ fn check_progress_clock(
 }
 
 struct Worker<'s> {
+    proposal_sizing: proposal_sizing::ProposalSizing,
     proposal_reads: Option<(payload_owner::ProposalReadRequest, lanes::ProposalReadScope)>,
     payload_build: Option<GlobalPayloadBuild>,
     assembly_parent_service: Option<(
@@ -1276,6 +1338,7 @@ impl Drop for Worker<'_> {
 fn run(context: &ExecutorContext, requests: &mpsc::Receiver<Request>) {
     let state = Arc::clone(&context.state);
     let mut worker = Worker {
+        proposal_sizing: Default::default(),
         proposal_reads: None,
         incoming_lane_reads: None,
         payload_build: None,
@@ -1613,7 +1676,26 @@ impl<'s> Worker<'s> {
             );
             return Ok(None);
         }
+        // Time only fresh speculative work. Cached verdicts return above, while finishing
+        // and decode retries can skip expensive stages and would understate the cost.
+        let started = (!certified
+            && self
+                .finishing
+                .as_ref()
+                .is_none_or(|old| old.block_hash != block_hash)
+            && self
+                .signature_decode
+                .as_ref()
+                .is_none_or(|old| old.block_hash != block_hash))
+        .then(std::time::Instant::now);
         let executed = self.run_execution(block, block_hash, certified)?;
+        if let (Some(started), Some(_), Some(live)) = (started, executed, self.live.as_ref())
+            && let PublicationPhase::Executed { valid, .. } = &live.phase
+            && valid.as_ref().lane_merge().is_none()
+        {
+            self.proposal_sizing
+                .observe(valid.as_ref().network_entrypoint_count(), started.elapsed());
+        }
         let admission = self
             .live
             .as_ref()
@@ -1716,6 +1798,13 @@ impl<'s> Worker<'s> {
     }
 
     /// The callback receives the sole completed original, before any proof scratch allocation.
+    ///
+    /// Superseded owners retire first and return their credits to the pool. The attempt
+    /// then runs in one block-start credit scope of the State pool: the worker thread's
+    /// refunds to that pool stay with the attempt and pay for its later reservations. A
+    /// refusal that waits on that pool keeps them with its job, and the job's next attempt
+    /// starts from them, so its own rollback cannot satisfy the refusal's release wait;
+    /// only another owner's release can. Other outcomes return them to the pool.
     #[expect(
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
@@ -1733,6 +1822,83 @@ impl<'s> Worker<'s> {
                 "the original prepared publication is still retained".into(),
             ));
         }
+        if self
+            .finishing
+            .as_ref()
+            .is_none_or(|original| original.block_hash != block_hash)
+        {
+            self.retire_superseded_execution(block_hash);
+        }
+        let pool = self.state.ivm_execution_budget();
+        let retained = self
+            .job_decode(block_hash)
+            .and_then(|attempt| attempt.rollback_credits.take());
+        let (outcome, credits) = pool.with_attempt_credits(retained, || {
+            self.run_attempt_with_finisher(block, block_hash, certified, finish)
+        });
+        if let Err(PublicationError::Deferred(reason)) = &outcome
+            && reason
+                .release_wait()
+                .is_some_and(|wait| pool.is_source_of(wait))
+            // SPEC: §13.4 HC983 returns the attempt's credits to the pool before the
+            // refusal reaches the scheduler, so its own rollback wakes its retry again.
+            && !cfg!(all(test, sumeragi_core_mutation = "HC983"))
+            && let Some(attempt) = self.job_decode(block_hash)
+        {
+            attempt.rollback_credits = credits;
+        }
+        // Other outcomes return the attempt's credits to the pool here.
+        outcome
+    }
+
+    /// Retire the previous execution and any other candidate's original owners before
+    /// `block_hash` executes. This runs outside the attempt's credit scope, so their
+    /// credits return to the pool and wake its waiters.
+    fn retire_superseded_execution(&mut self, block_hash: Hash32) {
+        // An explicitly superseded candidate releases its original private execution.
+        self.finishing = None;
+        // The state admits one overlay: drop the previous one first.
+        if let Some(previous) = self.live.take() {
+            // Its overlay is gone; a later `prepare` executes again.
+            self.results.remove(&previous.block_hash);
+        }
+        if self
+            .signature_decode
+            .as_ref()
+            .is_some_and(|attempt| attempt.block_hash != block_hash)
+        {
+            // A different authenticated candidate explicitly retires the old original owners.
+            self.signature_decode = None;
+            self.cancel_incoming_lane_reads();
+        }
+    }
+
+    /// Original decode custody of the job executing `block_hash`, before or after validation.
+    fn job_decode(&mut self, block_hash: Hash32) -> Option<&mut SignatureDecodeAttempt> {
+        if let Some(original) = self
+            .finishing
+            .as_mut()
+            .filter(|original| original.block_hash == block_hash)
+        {
+            return Some(&mut original.signature_decode);
+        }
+        self.signature_decode
+            .as_mut()
+            .filter(|attempt| attempt.block_hash == block_hash)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
+    )]
+    fn run_attempt_with_finisher(
+        &mut self,
+        block: &AvailableBody,
+        block_hash: Hash32,
+        certified: bool,
+        finish: impl FnOnce(&mut Self) -> Result<Option<Hash32>, PublicationError>,
+    ) -> Result<Option<Hash32>, PublicationError> {
+        // `run_execution_with_finisher` already retired every superseded owner.
         if let Some(original) = &self.finishing
             && original.block_hash == block_hash
         {
@@ -1750,24 +1916,8 @@ impl<'s> Worker<'s> {
             }
             return finish(self);
         }
-        // An explicitly superseded candidate releases its original private execution.
-        self.finishing = None;
-        // The state admits one overlay: drop the previous one first.
-        if let Some(previous) = self.live.take() {
-            // Its overlay is gone; a later `prepare` executes again.
-            self.results.remove(&previous.block_hash);
-        }
         let height = block.header().height;
         let budget = self.state.ivm_execution_budget();
-        if self
-            .signature_decode
-            .as_ref()
-            .is_some_and(|attempt| attempt.block_hash != block_hash)
-        {
-            // A different authenticated candidate explicitly retires the old original owners.
-            self.signature_decode = None;
-            self.cancel_incoming_lane_reads();
-        }
         if self.signature_decode.is_none() {
             // Recovery already paid for this exact graph. Transfer its custody, then
             // recheck ordinary execution authority below; signing admission is retained.
@@ -1809,6 +1959,7 @@ impl<'s> Worker<'s> {
                 returned_refusal: None,
                 amx_legs: None,
                 uid_bindings: None,
+                rollback_credits: None,
                 successor_context:
                     crate::sumeragi::certified_chain::SuccessorContextPreparation::default(),
                 policy_decode_controls: None,
@@ -1861,19 +2012,41 @@ impl<'s> Worker<'s> {
             preparation::validation_failure(BlockValidationError::StateView(error))
                 .expect("every State reader refusal has an explicit classification")
         })?;
-        match original_view.latest_block() {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return Err(PublicationError::Retryable(
-                    "the applied parent block is not available".into(),
-                ));
+        let parent_creation_time = if original_view.kura().checkpoint_prefix_height()
+            == Some(original_view.height() as u64)
+        {
+            // Complete-State restoration authenticated this exact header and clock through
+            // the portable successor. Its opaque publication tip lends the clock only;
+            // omitted parent bodies never become native receipts.
+            let native = original_view
+                .native_execution_tip()
+                .filter(|native| {
+                    native.height() == original_view.height() as u64
+                        && Some(native.iroha_hash()) == original_view.latest_block_hash()
+                        && native.root_scope() == self.context.root_scope
+                })
+                .ok_or_else(|| {
+                    PublicationError::RecoveryRequired(
+                        "the original checkpoint parent differs from its published native identity"
+                            .into(),
+                    )
+                })?;
+            Duration::from_millis(native.creation_time_ms())
+        } else {
+            match original_view.latest_block() {
+                Ok(Some(parent)) => parent.header().creation_time(),
+                Ok(None) => {
+                    return Err(PublicationError::Retryable(
+                        "the applied parent block is not available".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(parent_history_error(error.map_rejection(
+                        iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory,
+                    )));
+                }
             }
-            Err(error) => {
-                return Err(parent_history_error(error.map_rejection(
-                    iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory,
-                )));
-            }
-        }
+        };
         let Some(scheduled) = ScheduledAuthority::from_view(&original_view, height) else {
             return Err(PublicationError::Retryable(format!(
                 "no scheduled configuration for height {height}"
@@ -1914,6 +2087,24 @@ impl<'s> Worker<'s> {
                 Ok(None)
             };
         }
+        // The immutable parent/input floor is a deterministic rule even while the local
+        // clock refuses this proposal. Reject it first so an invalid Byzantine timestamp
+        // cannot occupy every retry until the view timer expires.
+        if height > 1 && !cfg!(all(test, sumeragi_core_mutation = "HC985")) {
+            let floor =
+                ValidBlock::sumeragi_block_time_floor(iroha_block, parent_creation_time, cadence);
+            match floor {
+                Ok(minimum) if iroha_block.header().creation_time() >= minimum => {}
+                Ok(_) => {
+                    invalid_attempt(height, &"block timestamp precedes its parent/input floor");
+                    return Ok(None);
+                }
+                Err(error) => {
+                    invalid_attempt(height, &error);
+                    return Ok(None);
+                }
+            }
+        }
         // CT1 is a local refusal before effects, not deterministic invalidity. The original
         // decoded source remains available for retry after the clock advances or a genuine
         // PrepareQC authorizes certified execution. Read the committed parent allowance,
@@ -1941,8 +2132,12 @@ impl<'s> Worker<'s> {
                 u64::try_from(iroha_block.header().creation_time().as_millis()).map_err(|_| {
                     PublicationError::Retryable("candidate clock is unavailable".into())
                 })?;
+            // This worker's authenticated scope is the one the block's own governance pass
+            // runs under. Reading it again from the committed metadata here would decode
+            // that JSON under the attempt's budget before routing does, without an owner
+            // for its refusal.
             Some(
-                crate::smartcontracts::isi::sccp::keepalive::ProgressClock::capture(
+                crate::smartcontracts::isi::sccp::keepalive::ProgressClock::capture_on_global_root(
                     original_view.world(),
                     original_view
                         .native_execution_tip()
@@ -1964,6 +2159,28 @@ impl<'s> Worker<'s> {
             .lane_merge()
             .is_some_and(|section| !section.merges.is_empty());
         if height > 2 {
+            // A leader executing at the height its own assembly prepared continues that
+            // assembly's parent-service custody: the same complete parent and predecessor
+            // reads and authority, rechecked against this cut, instead of reading and decoding
+            // both frames again. Otherwise the attempt prepares its own.
+            let attempt = self
+                .signature_decode
+                .as_mut()
+                .expect("original signed proposal");
+            if attempt.parent_service.is_unprepared()
+                && self
+                    .assembly_parent_service
+                    .as_ref()
+                    .is_some_and(|(scope, assembly)| {
+                        scope.height == height && assembly.serves(&original_view, height - 1)
+                    })
+            {
+                attempt.parent_service = self
+                    .assembly_parent_service
+                    .take()
+                    .expect("checked assembly preparation")
+                    .1;
+            }
             let prepared = self
                 .signature_decode
                 .as_mut()
@@ -1999,6 +2216,11 @@ impl<'s> Worker<'s> {
                 }
                 Err(error) => return Err(parent_service_preparation_error(error)),
             }
+            // Successor authentication reads the same parent frame; it adopts the body decoded
+            // here rather than reading and decoding that frame a second time.
+            attempt
+                .successor_context
+                .adopt_parent(&attempt.parent_service);
         }
         let due_work_max_lag_ms = original_view
             .world()
@@ -2321,6 +2543,7 @@ impl<'s> Worker<'s> {
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     fn prepare_original_result(&mut self) -> Result<(), PublicationError> {
+        use crate::state::world_projection::world_state_accumulator::world_state_cut::CutError;
         let original = self
             .finishing
             .as_ref()
@@ -2362,14 +2585,17 @@ impl<'s> Worker<'s> {
         // (§4.1, Appendix E, E51), read from the same sealed original overlay.
         let transition = match self
             .finishing
-            .as_ref()
+            .as_mut()
             .expect("original completed execution")
             .overlay
-            .world_state_transition()
+            .seal_state_transition()
         {
             Ok(transition) => transition,
+            Err(CutError::Deferred(reason)) => {
+                return Err(PublicationError::Deferred(reason.into()));
+            }
             Err(error) => {
-                let reason = format!("original World state transition requires recovery: {error}");
+                let reason = format!("original State commitment requires recovery: {error}");
                 self.recovery = Some(reason.clone());
                 return Err(PublicationError::RecoveryRequired(reason));
             }
@@ -2383,7 +2609,6 @@ impl<'s> Worker<'s> {
             .overlay
             .capture_original_world_cut(transition.world_state_root)
         {
-            use crate::state::world_projection::world_state_accumulator::world_state_cut::CutError;
             let failure = match error {
                 CutError::Deferred(original) => PublicationError::Deferred(original.into()),
                 CutError::Invalid(reason) => {
@@ -2395,9 +2620,9 @@ impl<'s> Worker<'s> {
             return Err(failure);
         }
         let original = self.finishing.as_mut().unwrap();
-        let header = original
+        let verified = original
             .overlay
-            .sealed_sccp_finality_header(original.valid.as_ref())
+            .verified_execution_output(original.valid.as_ref())
             .map_err(|error| {
                 let reason = format!("original sealed finality header requires recovery: {error}");
                 self.recovery = Some(reason.clone());
@@ -2410,11 +2635,10 @@ impl<'s> Worker<'s> {
         };
         let commitment = execution_result(
             &mut original.witness,
-            original.valid.as_ref(),
+            verified,
             &transition,
             inputs,
             proof,
-            header,
             self.context.root_scope.into(),
         )
         .map_err(|error| {
@@ -3047,11 +3271,13 @@ impl<'s> Worker<'s> {
         match &live.phase {
             PublicationPhase::Prepared {
                 staged,
+                prepared_wire,
                 qc: original,
                 ..
             }
             | PublicationPhase::Published {
                 staged,
+                prepared_wire,
                 qc: original,
             } => {
                 if original != qc {
@@ -3059,7 +3285,9 @@ impl<'s> Worker<'s> {
                         "prepared certificate cannot be replaced".into(),
                     ));
                 }
-                self.context.staging.stage(staged.clone());
+                self.context
+                    .staging
+                    .stage_prepared(staged.clone(), prepared_wire);
                 return Ok(Some(live.result));
             }
             PublicationPhase::Consuming => {
@@ -3084,32 +3312,17 @@ impl<'s> Worker<'s> {
             return Ok(Some(live.result));
         }
         let budget = self.state.ivm_execution_budget();
-        if let PublicationPhase::Executed { valid, .. } = &live.phase {
-            live.overlay
-                .as_ref()
-                .ok_or_else(|| {
-                    PublicationError::Retryable("original pending overlay was consumed".into())
-                })?
-                .verify_sumeragi_execution_witness(
-                    valid.as_ref(),
-                    live.witness
-                        .as_ref()
-                        .ok_or_else(|| {
-                            PublicationError::RecoveryRequired(
-                                "original witness disappeared before publication".into(),
-                            )
-                        })?
-                        .wire(),
-                )
-                .map_err(PublicationError::Retryable)?;
-        }
-        live.telemetry_origin = Some(origin);
         if matches!(live.phase, PublicationPhase::Executed { .. }) {
-            let PublicationPhase::Executed { valid, preimage } =
-                std::mem::replace(&mut live.phase, PublicationPhase::Consuming)
-            else {
-                unreachable!("original executed phase")
-            };
+            let overlay = live.overlay.as_ref().ok_or_else(|| {
+                PublicationError::Retryable("original pending overlay was consumed".into())
+            })?;
+            let witness = live.witness.as_ref().ok_or_else(|| {
+                PublicationError::RecoveryRequired(
+                    "original witness disappeared before publication".into(),
+                )
+            })?;
+            let (valid, preimage) = WitnessedBlock::verify(&mut live.phase, overlay, witness)
+                .map_err(PublicationError::Retryable)?;
             live.phase = PublicationPhase::EncodingCertificate {
                 valid,
                 preimage,
@@ -3120,6 +3333,7 @@ impl<'s> Worker<'s> {
                 refusal: None,
             };
         }
+        live.telemetry_origin = Some(origin);
         if let PublicationPhase::EncodingCertificate {
             header_wire,
             qc_wire,
@@ -3214,21 +3428,26 @@ impl<'s> Worker<'s> {
         // Move the original graph once. Staging is an inline immutable handle; every reader
         // retains this same physically funded control and independently checked certificate.
         // TODO: finish admission of the graph's nested execution/decode allocations.
-        let committed = valid
-            .with_commit_certificate(certificate)
-            .commit_unchecked(shell)
-            .unpack(|event| live.events.push(event.into()));
+        let (committed, prepared_wire) = valid.certify(certificate, shell, &mut live.events);
         let staged = StagedBlock {
             block_hash,
             executed: committed.shared().clone(),
         };
+        let hashes: Vec<_> = committed
+            .as_ref()
+            .external_entrypoints_slice()
+            .iter()
+            .map(TransactionEntrypoint::hash)
+            .collect();
         live.phase = PublicationPhase::Prepared {
+            hashes,
             committed,
             staged: staged.clone(),
+            prepared_wire: prepared_wire.clone(),
             qc: qc.clone(),
             state_events: None,
         };
-        self.context.staging.stage(staged);
+        self.context.staging.stage_prepared(staged, &prepared_wire);
         Ok(Some(live.result))
     }
 
@@ -3242,7 +3461,7 @@ impl<'s> Worker<'s> {
         block: &AvailableBody,
         qc: &Qc,
     ) -> Result<AppliedConfig, PublicationError> {
-        self.commit_with(block, qc, StateBlock::try_publish)
+        self.commit_with(block, qc, StateBlock::try_publish_with_queue_fees)
     }
 
     // One original State boundary. Tests inject failures on either side of actual visibility
@@ -3255,7 +3474,10 @@ impl<'s> Worker<'s> {
         &mut self,
         block: &AvailableBody,
         qc: &Qc,
-        publish: impl FnOnce(&mut StateBlock<'s>) -> crate::state::StatePublicationOutcome,
+        publish: impl FnOnce(
+            &mut StateBlock<'s>,
+            Option<(&Queue, &[iroha_crypto::HashOf<TransactionEntrypoint>])>,
+        ) -> crate::state::StatePublicationOutcome,
     ) -> Result<AppliedConfig, PublicationError> {
         if let Some(reason) = &self.recovery {
             return Err(PublicationError::RecoveryRequired(reason.clone()));
@@ -3263,7 +3485,10 @@ impl<'s> Worker<'s> {
 
         match catch_unwind(AssertUnwindSafe(|| self.commit_inner(block, qc, publish))) {
             Ok(Err(error)) if self.recovery.is_some() => {
-                let reason = format!("publication requires recovery: {error}");
+                let reason = match error {
+                    PublicationError::RecoveryRequired(reason) => reason,
+                    other => format!("publication requires recovery: {other}"),
+                };
                 self.recovery = Some(reason.clone());
                 Err(PublicationError::RecoveryRequired(reason))
             }
@@ -3284,7 +3509,10 @@ impl<'s> Worker<'s> {
         &mut self,
         block: &AvailableBody,
         qc: &Qc,
-        publish: impl FnOnce(&mut StateBlock<'s>) -> crate::state::StatePublicationOutcome,
+        publish: impl FnOnce(
+            &mut StateBlock<'s>,
+            Option<(&Queue, &[iroha_crypto::HashOf<TransactionEntrypoint>])>,
+        ) -> crate::state::StatePublicationOutcome,
     ) -> Result<AppliedConfig, PublicationError> {
         if let Some(pending) = &self.pending_commit {
             if !pending.matches(block, qc) {
@@ -3312,6 +3540,7 @@ impl<'s> Worker<'s> {
             _ => return Err("commit without its exact prepared certificate".into()),
         }
         let PublicationPhase::Prepared {
+            hashes,
             committed,
             staged,
             state_events,
@@ -3364,18 +3593,16 @@ impl<'s> Worker<'s> {
                 },
                 parent: Some((live.header.parent_hash, live.header.parent_result)),
             };
-            overlay.authorize_sumeragi_output_publication(
+            overlay.authorize_captured_output_publication(
                 committed,
-                live.witness
-                    .as_ref()
-                    .ok_or_else(|| {
-                        PublicationError::RecoveryRequired(
-                            "original witness disappeared before publication".into(),
-                        )
-                    })?
-                    .wire(),
+                live.witness.as_ref().ok_or_else(|| {
+                    PublicationError::RecoveryRequired(
+                        "original witness disappeared before publication".into(),
+                    )
+                })?,
                 certificate,
                 native_execution,
+                self.context.staging.appended_identity(staged),
             )?;
             self.recovery =
                 Some("finalizing original metadata; recovery required on failure".into());
@@ -3390,7 +3617,11 @@ impl<'s> Worker<'s> {
             );
         }
         self.recovery = Some("publishing original State; recovery required on failure".into());
-        match publish(overlay) {
+        let fees = self
+            .queue
+            .as_deref()
+            .map(|queue| (queue, hashes.as_slice()));
+        match publish(overlay, fees) {
             crate::state::StatePublicationOutcome::Published => {}
             crate::state::StatePublicationOutcome::Deferred(reason) => {
                 let error = publication::original_refusal(reason);
@@ -3400,7 +3631,7 @@ impl<'s> Worker<'s> {
                 return Err(error);
             }
             crate::state::StatePublicationOutcome::RecoveryRequired(reason) => {
-                return Err(reason.to_string().into());
+                return Err(publication::original_recovery(reason));
             }
         }
         let state_events = state_events
@@ -3410,8 +3641,10 @@ impl<'s> Worker<'s> {
         // have published. State's Drop releases siblings before refunds and notices.
         drop(live.overlay.take().expect("original published overlay"));
         let PublicationPhase::Prepared {
+            hashes,
             committed,
             staged,
+            prepared_wire,
             qc,
             ..
         } = std::mem::replace(&mut live.phase, PublicationPhase::Consuming)
@@ -3419,6 +3652,7 @@ impl<'s> Worker<'s> {
             unreachable!("original prepared owner")
         };
         self.pending_commit = Some(PendingCommit {
+            event_block: committed.shared().clone(),
             telemetry_origin: live
                 .telemetry_origin
                 .expect("original prepared telemetry origin"),
@@ -3432,18 +3666,17 @@ impl<'s> Worker<'s> {
             qc: qc.clone(),
             state_hash: committed.as_ref().hash(),
             next: live.applied_config.clone(),
-            hashes: committed
-                .as_ref()
-                .external_entrypoints_slice()
-                .iter()
-                .map(TransactionEntrypoint::hash)
-                .collect(),
+            hashes,
             events: std::mem::take(&mut live.events)
                 .into_iter()
                 .chain(state_events)
                 .collect(),
         });
-        live.phase = PublicationPhase::Published { staged, qc };
+        live.phase = PublicationPhase::Published {
+            staged,
+            prepared_wire,
+            qc,
+        };
         self.recovery = None;
         self.finish_commit()
     }
@@ -3545,6 +3778,7 @@ impl<'s> Worker<'s> {
         }
         self.admit_scheduled(height.saturating_add(1));
         self.admit_scheduled(height.saturating_add(2));
+        self.state.publish_c10_event_block(pending.event_block);
         for event in pending.events {
             let _ = self.context.events.send(event);
         }
@@ -3777,10 +4011,11 @@ impl<'s> Worker<'s> {
         // One reading governs FIFO filtering, final SCCP recheck and payload assembly.
         // Retries of a retained original never replace its already authenticated time.
         let proposed_time = self.context.time_source.now();
-        let mut selected = match payload::select(
+        let mut selected = match payload::select_with_input_limit(
             &current_view,
             queue,
             max_bytes.saturating_sub(PAYLOAD_OVERHEAD),
+            self.proposal_sizing.input_limit(exec_budget_ms),
             &merges,
             proposed_time,
         ) {
@@ -3841,6 +4076,7 @@ impl<'s> Worker<'s> {
                 proposed_time
             },
         };
+        let mut include_da = true;
         while !selected.is_empty() || !merges.merges.is_empty() {
             if let Err(error) = payload::recheck_progress_for_proposal(
                 &current_view,
@@ -3881,6 +4117,7 @@ impl<'s> Worker<'s> {
                 self.assembly_parent_service
                     .as_ref()
                     .map(|(_, prepared)| prepared),
+                include_da,
             ) {
                 Ok(block) => block,
                 Err(error) => {
@@ -3911,6 +4148,10 @@ impl<'s> Worker<'s> {
                         proposal_admission: None,
                     });
                     return self.finish_payload_build();
+                }
+                Ok(_) if block.da_commitments().is_some() => {
+                    // Retry the entire ordinary selection before reducing its paid work.
+                    include_da = false;
                 }
                 Ok(_) if !selected.is_empty() => {
                     selected.pop();
@@ -4401,6 +4642,10 @@ mod archive_tests;
 #[cfg(test)]
 #[path = "executor_publication_tests.rs"]
 mod publication_tests;
+
+#[cfg(test)]
+#[path = "executor_suffix_performance_tests.rs"]
+mod suffix_performance_tests;
 
 #[cfg(test)]
 pub(crate) mod clock_tests;

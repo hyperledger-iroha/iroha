@@ -44,6 +44,8 @@ mod precomputed;
 mod print_asset_norito;
 #[path = "../privacy_generated_schema_identity.rs"]
 mod privacy_generated_schema_identity;
+#[path = "../private_settlement_base_signed_frames.rs"]
+mod private_settlement_base_signed_frames;
 #[path = "../query_accessors.rs"]
 mod query_accessors;
 #[path = "../query_batch_invariants.rs"]

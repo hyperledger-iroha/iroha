@@ -764,6 +764,477 @@ mod tests {
         )
         .expect("appended frontier remains self-consistent");
     }
+    /// The root as computed before the linear fold: the last of every prefix root,
+    /// or the canonical empty root when there is no commitment.
+    fn last_prefix_root_v3_reference(commitments: &[[u8; 32]]) -> Result<[u8; 32], String> {
+        super::compute_confidential_prefix_roots_v3(commitments).map(|roots| {
+            roots
+                .last()
+                .copied()
+                .unwrap_or_else(super::poseidon_empty_root_v2)
+        })
+    }
+    /// One SplitMix64 step: a fixed-seed generator for reproducible test shapes.
+    fn splitmix64_next(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = *state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^ (mixed >> 31)
+    }
+    /// Full-width canonical nonzero commitments derived from a fixed seed.
+    fn seeded_commitments_v3(seed: u64, count: usize) -> Vec<[u8; 32]> {
+        (0..count)
+            .map(|index| {
+                let index = u64::try_from(index).expect("test index fits u64");
+                let commitment = super::scalar_to_repr_bytes(super::hash_to_scalar(
+                    b"iroha.test.confidential_root_v3",
+                    &[&seed.to_le_bytes(), &index.to_le_bytes()],
+                ));
+                assert_ne!(commitment, [0; 32], "seeded commitments are nonzero");
+                commitment
+            })
+            .collect()
+    }
+    #[test]
+    fn frontier_push_makes_exactly_the_append_frontier_updates_and_errors() {
+        let empty_roots = super::confidential_empty_subtree_roots_v3();
+        let mut pushed = [None; super::CONFIDENTIAL_TREE_DEPTH_V2];
+        let mut appended = [None; super::CONFIDENTIAL_TREE_DEPTH_V2];
+        for position in 0_usize..300 {
+            let node =
+                super::Scalar::from(u64::try_from(position).expect("test position fits u64") + 1);
+            super::push_confidential_tree_leaf_v3(position, node, &mut pushed)
+                .expect("sequential push from an empty frontier");
+            super::append_confidential_tree_leaf_v3(position, node, &mut appended, &empty_roots)
+                .expect("sequential append from an empty frontier");
+            assert_eq!(pushed, appended, "frontier after position {position}");
+        }
+        // The last leaf of a full tree carries through every level and clears every slot.
+        let full: [Option<super::Scalar>; super::CONFIDENTIAL_TREE_DEPTH_V2] =
+            core::array::from_fn(|level| {
+                Some(super::Scalar::from(
+                    u64::try_from(level).expect("tree level fits u64") + 1,
+                ))
+            });
+        let last = super::CONFIDENTIAL_TREE_CAPACITY_V2 - 1;
+        let one = super::Scalar::from(1_u64);
+        let mut pushed = full;
+        let mut appended = full;
+        super::push_confidential_tree_leaf_v3(last, one, &mut pushed).expect("final push");
+        super::append_confidential_tree_leaf_v3(last, one, &mut appended, &empty_roots)
+            .expect("final append");
+        assert!(pushed.iter().all(Option::is_none));
+        assert_eq!(pushed, appended);
+        // A missing left sibling is the same error at the same level.
+        for (position, populated_levels) in [(1_usize, 0_usize), (3, 1), (7, 2)] {
+            let mut frontier = [None; super::CONFIDENTIAL_TREE_DEPTH_V2];
+            for slot in frontier.iter_mut().take(populated_levels) {
+                *slot = Some(one);
+            }
+            let mut pushed = frontier;
+            let mut appended = frontier;
+            let push_error = super::push_confidential_tree_leaf_v3(position, one, &mut pushed)
+                .expect_err("missing frontier slot");
+            let append_error =
+                super::append_confidential_tree_leaf_v3(position, one, &mut appended, &empty_roots)
+                    .expect_err("missing frontier slot");
+            assert_eq!(push_error, append_error);
+            assert_eq!(
+                push_error,
+                format!("missing confidential tree frontier at level {populated_levels}")
+            );
+        }
+    }
+    #[test]
+    fn frontier_push_writes_the_append_slot_at_every_level() {
+        let empty_roots = super::confidential_empty_subtree_roots_v3();
+        let depth = super::CONFIDENTIAL_TREE_DEPTH_V2;
+        // Position 2^h - 1 stores its subtree at level h; at h = depth the carry
+        // consumes every slot. The other positions end in trailing-ones runs of
+        // several lengths under set and unset higher bits.
+        let mut positions = (0..=depth)
+            .map(|height| (1_usize << height) - 1)
+            .collect::<Vec<_>>();
+        positions.extend([
+            0b1000_0000_0000_0000_usize,
+            0b0011_1111_1111_1110,
+            0b1011_1111_1111_1111,
+            0b0101_1111_1111_1111,
+            0b1101_1111_1111_1111,
+            0b1110_1111_1111_1111,
+            0b0100_0011_1111_1111,
+            0b1000_0001_1111_1111,
+            0b1111_1110_1111_1111,
+            0b1010_0000_0111_1111,
+            0b1111_1111_0111_1111,
+            0b0101_0101_0011_1111,
+        ]);
+        for position in positions {
+            let scalar = |value: usize| {
+                super::Scalar::from(u64::try_from(value).expect("test value fits u64"))
+            };
+            // The frontier a `position`-leaf prefix leaves: one stored subtree per set bit.
+            let frontier: [Option<super::Scalar>; super::CONFIDENTIAL_TREE_DEPTH_V2] =
+                core::array::from_fn(|level| {
+                    ((position >> level) & 1 == 1).then(|| scalar(position * 64 + level + 1))
+                });
+            let node = scalar(position + 7);
+            let mut pushed = frontier;
+            let mut appended = frontier;
+            super::push_confidential_tree_leaf_v3(position, node, &mut pushed)
+                .expect("push onto the prefix frontier");
+            super::append_confidential_tree_leaf_v3(position, node, &mut appended, &empty_roots)
+                .expect("append onto the prefix frontier");
+            assert_eq!(pushed, appended, "frontier after position {position:#b}");
+            // The write itself, derived independently: the leaf merges with the
+            // stored subtree of every trailing set bit and lands at the first unset
+            // bit, whose slot is empty before the push.
+            let carry = usize::try_from(position.trailing_ones()).expect("bit count fits usize");
+            let mut stored = node;
+            for left in &frontier[..carry.min(depth)] {
+                stored = super::merkle_parent_v3(left.expect("set bit has a subtree"), stored);
+            }
+            for (level, slot) in pushed.iter().enumerate() {
+                let expected = match level.cmp(&carry) {
+                    core::cmp::Ordering::Less => None,
+                    core::cmp::Ordering::Equal => Some(stored),
+                    core::cmp::Ordering::Greater => frontier[level],
+                };
+                assert_eq!(*slot, expected, "position {position:#b}, level {level}");
+            }
+        }
+    }
+    #[test]
+    fn linear_root_matches_last_prefix_root_past_level_nine() {
+        // Position 511 is the first whose frontier write lands at level 9; the
+        // 513-leaf root reads that stored subtree.
+        let commitments = seeded_commitments_v3(0x5EED_0006, 513);
+        let prefix_roots = super::compute_confidential_prefix_roots_v3(&commitments)
+            .expect("canonical prefix roots");
+        for size in [511_usize, 512, 513] {
+            assert_eq!(
+                super::compute_confidential_root_v3(&commitments[..size]),
+                Ok(prefix_roots[size - 1]),
+                "{size}-leaf root"
+            );
+        }
+    }
+    #[test]
+    fn requested_prefix_roots_match_every_prefix_root() {
+        let commitments = seeded_commitments_v3(0x5EED_0007, 300);
+        let prefix_roots = super::compute_confidential_prefix_roots_v3(&commitments)
+            .expect("canonical prefix roots");
+        let every = (1..=commitments.len()).collect::<Vec<_>>();
+        assert_eq!(
+            super::compute_confidential_prefix_roots_at_v2(&commitments, &every),
+            Ok(prefix_roots.clone())
+        );
+        let mut requests = vec![
+            vec![],
+            vec![1],
+            vec![300],
+            vec![1, 2, 3],
+            vec![63, 64, 65, 127, 128, 129, 255, 256, 257, 300],
+            (297..=300).collect(),
+        ];
+        let mut state = 0x5EED_0008_u64;
+        for _ in 0..6 {
+            requests.push(
+                (1..=commitments.len())
+                    .filter(|_| splitmix64_next(&mut state) % 8 == 0)
+                    .collect(),
+            );
+        }
+        for lengths in requests {
+            let expected = lengths
+                .iter()
+                .map(|length| prefix_roots[length - 1])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                super::compute_confidential_prefix_roots_at_v2(&commitments, &lengths),
+                Ok(expected),
+                "requested lengths {lengths:?}"
+            );
+        }
+        assert_eq!(
+            super::compute_confidential_prefix_roots_at_v2(&[], &[]),
+            Ok(Vec::new())
+        );
+    }
+    #[test]
+    fn requested_prefix_roots_report_the_errors_of_every_prefix_root() {
+        let valid = seeded_commitments_v3(0x5EED_0009, 40);
+        let zero = [0_u8; 32];
+        let noncanonical = [0xFF_u8; 32];
+        let requests: [&[usize]; 5] = [&[], &[1], &[10], &[3, 30], &[40]];
+        let mut cases = Vec::new();
+        for bad in [zero, noncanonical] {
+            // Also beyond the longest requested prefix: every commitment is validated.
+            for index in [0_usize, 5, 20, 39] {
+                let mut case = valid.clone();
+                case[index] = bad;
+                cases.push((case, index));
+            }
+        }
+        for (low, high) in [(3_usize, 5_usize), (20, 39)] {
+            let mut case = valid.clone();
+            case[high] = zero;
+            case[low] = noncanonical;
+            cases.push((case, low));
+        }
+        for (case, index) in cases {
+            let old_error =
+                super::compute_confidential_prefix_roots_v3(&case).expect_err("invalid commitment");
+            assert_eq!(
+                old_error,
+                format!("confidential V3 commitment[{index}] must be non-zero and canonical")
+            );
+            for lengths in requests {
+                assert_eq!(
+                    super::compute_confidential_prefix_roots_at_v2(&case, lengths),
+                    Err(old_error.clone()),
+                    "invalid index {index}, requested lengths {lengths:?}"
+                );
+            }
+        }
+        // Capacity is checked first, before the requested lengths and any commitment.
+        let mut oversized = vec![valid[0]; super::CONFIDENTIAL_TREE_CAPACITY_V2 + 1];
+        oversized[0] = zero;
+        let capacity_error =
+            super::compute_confidential_prefix_roots_v3(&oversized).expect_err("capacity exceeded");
+        for lengths in [&[][..], &[0], &[2, 1]] {
+            assert_eq!(
+                super::compute_confidential_prefix_roots_at_v2(&oversized, lengths),
+                Err(capacity_error.clone())
+            );
+        }
+        // Lengths that are zero, repeated, decreasing or past the commitment count are
+        // rejected before any commitment is hashed.
+        let lengths_error: Result<Vec<[u8; 32]>, String> =
+            Err("confidential prefix lengths must be strictly increasing within 1..=40".to_owned());
+        for lengths in [&[0_usize][..], &[5, 5], &[6, 5], &[41], &[1, 41]] {
+            super::reset_confidential_commitment_leaf_hash_calls_v3();
+            assert_eq!(
+                super::compute_confidential_prefix_roots_at_v2(&valid, lengths),
+                lengths_error,
+                "requested lengths {lengths:?}"
+            );
+            assert_eq!(super::confidential_commitment_leaf_hash_calls_v3(), 0);
+        }
+    }
+    #[test]
+    fn requested_prefix_roots_cost_linear_work_plus_depth_per_root() {
+        let _ = super::confidential_empty_subtree_roots_v3();
+        let commitments = seeded_commitments_v3(0x5EED_000A, 1_000);
+        let requests: [Vec<usize>; 5] = [
+            vec![],
+            vec![1_000],
+            vec![1, 500, 1_000],
+            (997..=1_000).collect(),
+            (937..=1_000).collect(),
+        ];
+        for lengths in requests {
+            super::reset_confidential_commitment_leaf_hash_calls_v3();
+            super::reset_confidential_merkle_parent_hash_calls_v3();
+            let roots = super::compute_confidential_prefix_roots_at_v2(&commitments, &lengths)
+                .expect("canonical requested roots");
+            assert_eq!(roots.len(), lengths.len());
+            assert_eq!(
+                super::confidential_commitment_leaf_hash_calls_v3(),
+                commitments.len()
+            );
+            let parents = super::confidential_merkle_parent_hash_calls_v3();
+            assert!(
+                parents <= commitments.len() + lengths.len() * super::CONFIDENTIAL_TREE_DEPTH_V2,
+                "{} requested roots performed {parents} internal hashes",
+                lengths.len()
+            );
+        }
+    }
+    #[test]
+    fn linear_root_matches_last_prefix_root_at_edges_and_seeded_sizes() {
+        let longest = 300_usize;
+        let commitments = seeded_commitments_v3(0x5EED_0001, longest);
+        // The prefix-root computation appends the same leaves in the same order for
+        // every prefix, so its roots over the longest prefix are the old root of
+        // every shorter prefix.
+        let prefix_roots = super::compute_confidential_prefix_roots_v3(&commitments)
+            .expect("canonical prefix roots");
+        let mut sizes = (0_usize..=40).collect::<Vec<_>>();
+        for power in [64_usize, 128, 256] {
+            sizes.extend([power - 1, power, power + 1]);
+        }
+        let mut state = 0x0DDB_A115_EED0_u64;
+        let bound = u64::try_from(longest).expect("test size fits u64");
+        for _ in 0..8 {
+            let draw = splitmix64_next(&mut state) % bound;
+            sizes.push(usize::try_from(draw).expect("draw fits usize") + 1);
+        }
+        for size in sizes {
+            let expected = size
+                .checked_sub(1)
+                .map_or_else(super::poseidon_empty_root_v2, |last| prefix_roots[last]);
+            assert_eq!(
+                super::compute_confidential_root_v3(&commitments[..size]),
+                Ok(expected),
+                "{size}-leaf root"
+            );
+            assert_eq!(
+                super::compute_confidential_root_v2(&commitments[..size]),
+                Ok(expected),
+                "{size}-leaf V2 root"
+            );
+        }
+        for size in [0_usize, 1, 2, 3, 15, 16, 17, 63, 64, 65] {
+            assert_eq!(
+                super::compute_confidential_root_v3(&commitments[..size]),
+                last_prefix_root_v3_reference(&commitments[..size]),
+                "{size}-leaf root against the direct reference"
+            );
+        }
+    }
+    #[test]
+    fn linear_root_reports_the_first_error_of_the_prefix_roots() {
+        let valid = seeded_commitments_v3(0x5EED_0002, 40);
+        let zero = [0_u8; 32];
+        let noncanonical = [0xFF_u8; 32];
+        let mut cases = Vec::new();
+        for bad in [zero, noncanonical] {
+            for index in [0_usize, 1, 2, 3, 31, 32, 38, 39] {
+                let mut case = valid.clone();
+                case[index] = bad;
+                cases.push((case, index));
+            }
+            let mut only = valid[..1].to_vec();
+            only[0] = bad;
+            cases.push((only, 0));
+        }
+        // Several invalid commitments: the lowest index is reported, whatever its kind.
+        for (first, second) in [(zero, noncanonical), (noncanonical, zero)] {
+            for (low, high) in [(3_usize, 5_usize), (38, 39), (0, 39)] {
+                let mut case = valid.clone();
+                case[high] = second;
+                case[low] = first;
+                cases.push((case, low));
+            }
+        }
+        for (case, index) in cases {
+            let actual = super::compute_confidential_root_v3(&case);
+            assert_eq!(
+                actual,
+                last_prefix_root_v3_reference(&case),
+                "invalid index {index}"
+            );
+            assert_eq!(
+                actual,
+                Err(format!(
+                    "confidential V3 commitment[{index}] must be non-zero and canonical"
+                ))
+            );
+        }
+        // Capacity is checked before any commitment, valid or not.
+        let capacity_error: Result<[u8; 32], String> = Err(format!(
+            "confidential V3 tree supports at most {} leaves",
+            super::CONFIDENTIAL_TREE_CAPACITY_V2
+        ));
+        let mut oversized = vec![valid[0]; super::CONFIDENTIAL_TREE_CAPACITY_V2 + 1];
+        super::reset_confidential_commitment_leaf_hash_calls_v3();
+        assert_eq!(
+            super::compute_confidential_root_v3(&oversized),
+            capacity_error
+        );
+        oversized[0] = zero;
+        assert_eq!(
+            super::compute_confidential_root_v3(&oversized),
+            capacity_error
+        );
+        assert_eq!(last_prefix_root_v3_reference(&oversized), capacity_error);
+        assert_eq!(super::confidential_commitment_leaf_hash_calls_v3(), 0);
+    }
+    #[test]
+    fn linear_root_performs_a_linear_number_of_internal_hashes() {
+        // Initialise the cached empty subtrees outside the counted calls.
+        let _ = super::confidential_empty_subtree_roots_v3();
+        let commitments = seeded_commitments_v3(0x5EED_0003, 1_000);
+        for size in [1_usize, 2, 3, 64, 65, 255, 256, 1_000] {
+            let (_, leaves, parents) =
+                count_root_hashes_v3(&commitments[..size], super::compute_confidential_root_v3);
+            assert_eq!(leaves, size, "{size}-leaf root hashes each commitment once");
+            assert!(
+                parents <= size + super::CONFIDENTIAL_TREE_DEPTH_V2,
+                "{size}-leaf root performed {parents} internal hashes"
+            );
+        }
+        // The counter sees the per-prefix cost: every prefix root walks every level.
+        let size = 64_usize;
+        let (old_root, _, old_parents) =
+            count_root_hashes_v3(&commitments[..size], last_prefix_root_v3_reference);
+        assert_eq!(old_parents, size * super::CONFIDENTIAL_TREE_DEPTH_V2);
+        assert!(old_parents > size + super::CONFIDENTIAL_TREE_DEPTH_V2);
+        let (new_root, _, _) =
+            count_root_hashes_v3(&commitments[..size], super::compute_confidential_root_v3);
+        assert_eq!(new_root, old_root);
+    }
+    /// Hash counts and root of one commitment prefix, counted on this thread.
+    fn count_root_hashes_v3(
+        prefix: &[[u8; 32]],
+        root: fn(&[[u8; 32]]) -> Result<[u8; 32], String>,
+    ) -> ([u8; 32], usize, usize) {
+        super::reset_confidential_commitment_leaf_hash_calls_v3();
+        super::reset_confidential_merkle_parent_hash_calls_v3();
+        let value = root(prefix).expect("canonical root");
+        (
+            value,
+            super::confidential_commitment_leaf_hash_calls_v3(),
+            super::confidential_merkle_parent_hash_calls_v3(),
+        )
+    }
+    /// Run by hand: `cargo test -p iroha_core_zk --lib -- --ignored --nocapture
+    /// full_tree_linear_root_matches_last_prefix_root`. The prefix-root reference
+    /// walks every level for each of the 65,536 leaves, which takes minutes.
+    #[test]
+    #[ignore = "full-tree differential against the per-prefix reference; run by hand"]
+    fn full_tree_linear_root_matches_last_prefix_root() {
+        // A full tree of one repeated commitment has a closed-form root: one leaf hash
+        // doubled at every level. Its linear root needs one internal hash per node.
+        let _ = super::confidential_empty_subtree_roots_v3();
+        let filler = seeded_commitments_v3(0x5EED_0005, 1)[0];
+        let mut expected =
+            super::confidential_commitment_leaf_v3(filler, 0).expect("canonical filler");
+        for _ in 0..super::CONFIDENTIAL_TREE_DEPTH_V2 {
+            expected = super::merkle_parent_v3(expected, expected);
+        }
+        let full = vec![filler; super::CONFIDENTIAL_TREE_CAPACITY_V2];
+        let (root, leaves, parents) =
+            count_root_hashes_v3(&full, super::compute_confidential_root_v3);
+        assert_eq!(root, super::scalar_to_repr_bytes(expected));
+        assert_eq!(leaves, super::CONFIDENTIAL_TREE_CAPACITY_V2);
+        assert_eq!(parents, super::CONFIDENTIAL_TREE_CAPACITY_V2 - 1);
+        let commitments = seeded_commitments_v3(0x5EED_0004, super::CONFIDENTIAL_TREE_CAPACITY_V2);
+        let started = std::time::Instant::now();
+        let prefix_roots = super::compute_confidential_prefix_roots_v3(&commitments)
+            .expect("canonical prefix roots");
+        let reference_elapsed = started.elapsed();
+        for size in [
+            super::CONFIDENTIAL_TREE_CAPACITY_V2 / 2 - 1,
+            super::CONFIDENTIAL_TREE_CAPACITY_V2 / 2,
+            super::CONFIDENTIAL_TREE_CAPACITY_V2 / 2 + 1,
+            super::CONFIDENTIAL_TREE_CAPACITY_V2 - 1,
+            super::CONFIDENTIAL_TREE_CAPACITY_V2,
+        ] {
+            super::reset_confidential_merkle_parent_hash_calls_v3();
+            let started = std::time::Instant::now();
+            let root = super::compute_confidential_root_v3(&commitments[..size]);
+            let elapsed = started.elapsed();
+            assert_eq!(root, Ok(prefix_roots[size - 1]), "{size}-leaf root");
+            eprintln!(
+                "{size} leaves: linear root {elapsed:?}, {} internal hashes",
+                super::confidential_merkle_parent_hash_calls_v3()
+            );
+        }
+        eprintln!("every prefix root of the full tree (old root path): {reference_elapsed:?}");
+    }
     #[test]
     fn production_circuit_selectors_reject_noncanonical_aliases() {
         type Selector = (&'static str, fn(&str) -> bool);

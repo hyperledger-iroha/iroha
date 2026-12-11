@@ -112,13 +112,17 @@ where
 
 impl<T: SerializePayload> SerializePayload for ConstVec<T> {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), ncore::Error> {
-        ncore::write_element_sequence::<T, _>(writer, self.0.iter())
+        ncore::write_element_slice::<T>(writer, &self.0)
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
         let slice: &[T] = &self.0;
         let len = slice.len();
         let seq_hdr = ncore::seq_len_prefix_len(len);
+        if ncore::dense_layout_active() && T::__norito_byte_elements(&[]).is_some() {
+            // A dense byte sequence is raw after its count.
+            return seq_hdr.checked_add(len);
+        }
         let flags = ncore::effective_decode_flags().unwrap_or_else(ncore::default_encode_flags);
         let mut total = seq_hdr;
         for item in slice {
@@ -135,6 +139,9 @@ impl<T: SerializePayload> SerializePayload for ConstVec<T> {
         let slice: &[T] = &self.0;
         let len = slice.len();
         let seq_hdr = ncore::seq_len_prefix_len(len);
+        if ncore::dense_layout_active() && T::__norito_byte_elements(&[]).is_some() {
+            return seq_hdr.checked_add(len);
+        }
         let flags = ncore::effective_decode_flags().unwrap_or_else(ncore::default_encode_flags);
         let mut total = seq_hdr;
         for item in slice {
@@ -181,8 +188,7 @@ where
     }
 
     fn try_deserialize(archived: &'a ncore::Archived<Self>) -> Result<Self, ncore::Error> {
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
-        let bytes = ncore::payload_slice_from_ptr(ptr)?;
+        let bytes = ncore::payload_slice(archived)?;
         decode_const_vec_exact::<T>(bytes)
     }
 }
@@ -415,7 +421,7 @@ mod tests {
         let value = ConstVec::new(bytes.clone());
         let framed = norito::core::to_bytes(&value).expect("frame ConstVec");
         let archived = norito::core::from_bytes::<ConstVec<u8>>(&framed).expect("decode header");
-        let decoded = ConstVec::<u8>::deserialize(archived);
+        let decoded = archived.deserialize();
         assert_eq!(decoded.into_vec(), bytes);
     }
     #[test]
@@ -423,9 +429,10 @@ mod tests {
         let value = ConstVec::from(vec![1_u8, 2, 3]);
         let framed = norito::core::to_bytes(&value).expect("frame const vec");
         let archived = norito::core::from_bytes::<ConstVec<u8>>(&framed).expect("decode header");
-        let _payload_ctx = ncore::PayloadCtxGuard::enter_with_len(framed.as_slice(), 0);
-        let error = <ConstVec<u8> as DeserializePayload>::try_deserialize(archived)
-            .expect_err("an empty logical payload cannot contain a sequence count");
+        let error = ncore::with_payload_ctx(&archived.bytes()[..0], || {
+            <ConstVec<u8> as DeserializePayload>::try_deserialize(archived.archived())
+        })
+        .expect_err("an empty logical payload cannot contain a sequence count");
         assert!(matches!(error, ncore::Error::LengthMismatch));
     }
     #[test]
@@ -494,9 +501,9 @@ mod tests {
         }
         let archived =
             ncore::archived_from_slice::<ConstVec<u8>>(&payload).expect("archived const vec");
-        let _payload_ctx = ncore::PayloadCtxGuard::enter(&payload);
         let _flags = ncore::DecodeFlagsGuard::enter(ncore::header_flags::COMPACT_LEN);
-        let decoded = <ConstVec<u8> as DeserializePayload>::try_deserialize(archived.as_ref())
+        let decoded = archived
+            .try_deserialize()
             .expect("compact unpacked byte const vec should decode");
         assert_eq!(decoded.as_ref(), bytes.as_slice());
     }

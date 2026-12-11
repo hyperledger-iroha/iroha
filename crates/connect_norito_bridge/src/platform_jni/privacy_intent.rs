@@ -18,8 +18,10 @@ fn project_instruction(archive: &[u8]) -> Option<Vec<u8>> {
     );
     let instruction =
         norito::decode_canonical_with_limits::<SubmitPrivacyProofV1>(archive, limits).ok()?;
-    if instruction.envelope.protocol_id == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1
-        || instruction.envelope.proof.protocol_id() == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1
+    if instruction.envelope.protocol_id
+        == iroha_data_model::privacy::PrivacyProtocolIdV1::IrohaZkX509StarkP256V1
+        || instruction.envelope.proof.protocol_id()
+            == iroha_data_model::privacy::PrivacyProtocolIdV1::IrohaZkX509StarkP256V1
         || matches!(
             &instruction.envelope.statement,
             iroha_data_model::privacy::PrivacyStatementV1::IrohaZkX509StarkP256V1(_)
@@ -70,7 +72,7 @@ mod tests {
             iroha_data_model::privacy::privacy_exact12_fixture_bundle_v1().expect("fixtures");
         for row in fixtures.rows {
             let input = row.submit_proof_instruction_norito;
-            let x509 = row.protocol_id == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1;
+            let x509 = row.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1;
             let project = |archive: &[u8]| {
                 if x509 {
                     privacy_x509_request::inspect_request(archive).map(|fields| fields[0].clone())
@@ -86,7 +88,8 @@ mod tests {
                     Some(norito::encode_canonical(&typed).unwrap())
                 );
                 assert!(project_instruction(&input).is_none());
-                let envelope = norito::decode_canonical(&row.envelope_norito).unwrap();
+                let envelope: iroha_data_model::privacy::PrivacyProofEnvelopeV1 =
+                    norito::decode_canonical(&row.envelope_norito).unwrap();
                 let retired =
                     norito::encode_canonical(&SubmitPrivacyProofV1::new(envelope)).unwrap();
                 assert!(project_instruction(&retired).is_none());
@@ -129,7 +132,7 @@ mod tests {
         let x509 = fixtures
             .rows
             .iter()
-            .find(|row| row.protocol_id == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1)
+            .find(|row| row.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1)
             .unwrap();
         let x509: iroha_data_model::privacy::PrivacyProofEnvelopeV1 =
             norito::decode_canonical(&x509.envelope_norito).unwrap();

@@ -26,8 +26,8 @@
 //! metadata.`display-name` is not null
 //! ```
 //!
-//! See [`text`] for the grammar, [`builder`] for Rust construction helpers
-//! and [`FilterExpr`] for the JSON form. Unknown members, unknown parameters,
+//! See [`text`](crate::list_query::text) for the grammar, [`builder`](crate::list_query::builder) for Rust construction helpers
+//! and [`FilterExpr`](crate::list_query::FilterExpr) for the JSON form. Unknown members, unknown parameters,
 //! unknown fields and malformed values are rejected with an error naming the
 //! offending parameter; nothing is silently ignored.
 pub mod aggregate;

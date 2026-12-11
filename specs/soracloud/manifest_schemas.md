@@ -224,6 +224,13 @@ Validation rejects unsupported versions with
     at most 256 bytes and 64 components. Guest-image member paths use the same
     64-component limit below `/inrou/`; CLI publication also rejects missing,
     non-regular, or empty kernel, rootfs, and initrd members before any upload.
+  - The Inrou application archive uses one exact ASCII spelling for each
+    directory, including directories implied by file paths. For example,
+    `App/main` and `app/config` conflict. The bundle writer checks this
+    before emitting bytes, and the host checks it before publishing the
+    extracted tree. Extraction streams into private staging. Publication
+    requires a valid gzip footer, end of input immediately after that member,
+    and compliance with both compressed and decoded byte ceilings.
   - Every admitted Inrou guest-image profile must carry one concrete,
     validation-complete `published_artifact` reference. Missing and JSON `null`
     artifact representations are not V1 wire values. Its canonical
@@ -313,8 +320,8 @@ Validation rejects unsupported versions with
   - `max_output_ciphertexts <= max_input_ciphertexts`.
   - Full-bootstrap verifier-key artifacts carry exactly the governed
     BFV-native V1 payload on every build. A normalized Core STARK payload is
-    not a second wire format; `zk-stark` builds validate the native payload and
-    convert it deterministically for internal verification.
+    not a second wire format; every build validates the native payload and
+    converts it deterministically for internal verification.
   - Bootstrap-capable policies (`max_bootstrap_count > 0`) must use exactly one
     governed mode: `bootstrap_key_zero_refresh_proof_statement_digest` for
     `RefreshOnlyV1`, or a digest-pinned, trusted-reviewer-signed full-bootstrap

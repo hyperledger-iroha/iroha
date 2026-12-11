@@ -1,7 +1,7 @@
 //! First-release Musubi registry wire model.
 //!
 //! Musubi package identity is structural and stable: a package is keyed by its
-//! home [`DataSpaceId`], package scope, and package name.  Human-facing
+//! home [`iroha_model_base::topology::DataSpaceId`], package scope, and package name.  Human-facing
 //! `namespace/package` selectors are resolved through immutable namespace
 //! bindings before they enter releases, resolver rows, or lock graphs.
 use core::cmp::Ordering;
@@ -23,7 +23,7 @@ mod text_validation;
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     NetworkId,
-    account::{AccountController, AccountId, MultisigMember, MultisigPolicy},
+    account::{AccountController, AccountId, MultisigMember, MultisigPolicy, SignerPolicyError},
     sorafs::{
         capacity::ProviderId,
         pin_registry::{
@@ -3115,18 +3115,23 @@ impl MusubiNamespaceDelegationV1 {
             MUSUBI_NAMESPACE_DELEGATION_SIGNATURE_DOMAIN_V1,
             &self.payload,
         )?;
-        match authoritative_owner.controller() {
-            AccountController::Single(public_key) => {
+        // TODO(account-id cutover): the policy is the record's carried
+        // `signer_policy`, and a binding failure is reachable.
+        let signer_policy = self
+            .signer_policy()
+            .map_err(|_| ParseError::new("Musubi approval policy does not bind the account"))?;
+        match signer_policy {
+            None => {
                 let [approval] = self.approvals.as_slice() else {
                     return Err(ParseError::new(
                         "Musubi single-key namespace owner requires exactly one approval",
                     ));
                 };
-                if &approval.public_key != public_key {
-                    return Err(ParseError::new(
-                        "Musubi namespace delegation approval is not an owner key",
-                    ));
-                }
+                let public_key = authoritative_owner
+                    .bind_signer_key(&approval.public_key)
+                    .map_err(|_| {
+                        ParseError::new("Musubi namespace delegation approval is not an owner key")
+                    })?;
                 iroha_crypto::verify_signature_borrowed(
                     &approval.signature,
                     public_key,
@@ -3134,7 +3139,7 @@ impl MusubiNamespaceDelegationV1 {
                 )
                 .map_err(|_| ParseError::new("Musubi namespace delegation signature failed"))
             }
-            AccountController::Multisig(policy) => {
+            Some(policy) => {
                 let mut approved_weight = 0_u32;
                 for approval in &self.approvals {
                     let Some(member) = policy
@@ -3166,6 +3171,27 @@ impl MusubiNamespaceDelegationV1 {
                 Ok(())
             }
         }
+    }
+    /// The owner's multisig policy, once it binds `payload.owner`
+    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
+    /// single-key owner, whose one approval key a verifier then binds with
+    /// [`AccountId::bind_signer_key`].
+    ///
+    /// After the approval-set checks a verifier maps the error to "Musubi
+    /// approval policy does not bind the account" before it verifies any
+    /// signature.
+    ///
+    /// TODO(account-id cutover): checks the carried `signer_policy` field with
+    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
+    /// embedded in the owner ID, so this never fails.
+    ///
+    /// # Errors
+    ///
+    /// From the cutover, [`SignerPolicyError`] for a protocol owner, for a
+    /// policy whose presence does not match the owner's class, and for a
+    /// policy that is not the owner's.
+    pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.payload.owner.embedded_signer_policy()
     }
 }
 /// Independent package governance revisions used for compare-and-set mutations.
@@ -3742,6 +3768,8 @@ fn maintainer_cursor_key_is_canonical_v1(raw: &str) -> bool {
     else {
         return false;
     };
+    // TODO(account-id cutover): an ID carries no policy to normalize; the
+    // check reduces to the exact decode of the fixed-size ID.
     if let AccountController::Multisig(policy) = account_id.controller() {
         let Ok(members) = policy
             .members()

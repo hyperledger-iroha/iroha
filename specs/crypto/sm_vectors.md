@@ -93,13 +93,13 @@ assert (pow(y, 2, p) - (pow(x, 3, p) + a * x + b)) % p == 0
 
 | Key | IV | AAD | Plaintext | Ciphertext | Tag | Source |
 |-----|----|-----|-----------|------------|-----|--------|
-| `0123456789abcdeffedcba9876543210` | `00001234567800000000abcd` | `feedfacedeadbeeffeedfacedeadbeefabaddad2` | `d9313225f88406e5a55909c5aff5269a` | `42831ec2217774244b7221b784d0d49c` | `4d5c2af327cd64a62cf35abd2ba6fab4` | RFC 8998 Appendix A.2 |
+| `0123456789abcdeffedcba9876543210` | `00001234567800000000abcd` | `feedfacedeadbeeffeedfacedeadbeefabaddad2` | `aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbccccccccccccccccddddddddddddddddeeeeeeeeeeeeeeeeffffffffffffffffeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaa` | `17f399f08c67d5ee19d0dc9969c4bb7d5fd46fd3756489069157b282bb200735d82710ca5c22f0ccfa7cbf93d496ac15a56834cbcf98c397b4024a2691233b8d` | `83de3541e4c2b58177e065a9bf7b62ec` | [RFC 8998 Appendix A.1](https://www.rfc-editor.org/rfc/rfc8998.html#appendix-A.1) |
 
 ## SM4-CCM Authenticated Encryption
 
 | Key | Nonce | AAD | Plaintext | Ciphertext | Tag | Source |
 |-----|-------|-----|-----------|------------|-----|--------|
-| `404142434445464748494a4b4c4d4e4f` | `10111213141516` | `000102030405060708090a0b0c0d0e0f` | `202122232425262728292a2b2c2d2e2f` | `7162015b4dac2555` | `4d26de5a` | RFC 8998 Appendix A.3 |
+| `0123456789abcdeffedcba9876543210` | `00001234567800000000abcd` | `feedfacedeadbeeffeedfacedeadbeefabaddad2` | `aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbccccccccccccccccddddddddddddddddeeeeeeeeeeeeeeeeffffffffffffffffeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaa` | `48af93501fa62adbcd414cce6034d895dda1bf8f132f042098661572e7483094fd12e518ce062c98acee28d95df4416bed31a2f04476c18bb40c84a74b97dc5b` | `16842d4fa186f56ab33256971fa110f4` | [RFC 8998 Appendix A.2](https://www.rfc-editor.org/rfc/rfc8998.html#appendix-A.2) |
 
 ### Wycheproof Negative Cases (SM4 GCM/CCM)
 

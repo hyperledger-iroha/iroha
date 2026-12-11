@@ -314,9 +314,11 @@ test `feature_parity_record` prints a record of one fixed scenario (a certified
 history with an authorized policy change, policy identities, limit decisions
 and verification gas) and `python3 scripts/check_zk_feature_parity.py` builds
 `iroha_core` under several feature selections and compares the records. Every
-`must_equal` record has to agree; a `gated` record (today the real native STARK
-proof, which a build without `zk-stark` does not compile) may differ only while
-the census lists that feature as an open gate.
+`must_equal` record has to agree, the outcome of a real native STARK proof
+among them: STARK/FRI verification is compiled into every build and has no
+Cargo feature (`feature.zk_stark`). A `gated` record names an operation still
+compiled only under a feature and may differ only while the census lists that
+feature as an open gate; the test prints none today.
 
 Verification gas is metered with the schedule frozen in each block's settings.
 `iroha_core::gas::meter_instruction`, `meter_instructions` and
@@ -343,8 +345,7 @@ Open in this family, each a census entry with its owner:
 - `halo2.enabled` and `stark.enabled` are committed fields. The plan author
   decided they are deleted; that changes the consensus-policy hash preimage and
   needs the pinned first-release history regenerated in a declared cutover
-  (`switch.zk.backend_enabled`). `zk-stark` is still a Cargo feature
-  (`feature.zk_stark`).
+  (`switch.zk.backend_enabled`).
 - `confidential.enabled`, `assume_valid` and `verifier_backend` are still
   node-local and compared in the P2P handshake; the plan author decided they
   are deleted (`cfg.confidential.node_switches`).
@@ -510,7 +511,7 @@ Facts it records about the current tree:
   history; State construction rebuilds the proof-status index and validates
   standalone election state. The content of a verifying-key record is
   validated at use, not at restore.
-- Of 19 selection sites, a substituted Halo2 key, a generic STARK key under a
+- Of 17 selection sites, a substituted Halo2 key, a generic STARK key under a
   semantic name, an election key without a vote role, an uploaded RAM-LFE
   verifier description, a drifted SoraCloud role key, a changed envelope
   digest, a release manifest with another catalog commitment and a fee-sponsor
@@ -1076,10 +1077,7 @@ the original zero-prefix equations over canonical source bits with native
 six-gas, one-cycle behavior. CMOV/CMOVI now bind the full public condition and
 only the native conditionally read source and written destination. DIV/DIVU/REM/REMU
 reuse the original arithmetic bank and preserve public trap-sensitive operands,
-native gas and the original 21 packet ports. GETGAS binds the destination directly
-to the original gas port, preserves its native zero-gas tariff and one-cycle
-transition, clears the destination's private tag, and ignores both encoded source
-bytes. Register zero remains unwritable, including at zero remaining opcode gas.
+native gas and the original 21 packet ports.
 ABS constrains the public operand and rejects signed overflow. MEAN owns exact
 65-bit signed addition and truncation toward zero, 44 shared result cells and
 native two-gas/three-cycle behavior. ISQRT constrains the 32-bit floor root and
@@ -1208,7 +1206,7 @@ other admitted scalars one; all advance one cycle and four code bytes. The canon
 descriptor supplies witness debit arithmetic; equations bind the actual original
 debit. Native packet geometry remains fixed. The shared instruction workspace has
 1,512 fields per row, including disabled arithmetic banks; all 65 rows reserve
-786,240 bytes before private construction. The composed maximum degree remains four. Conditional moves, GETGAS, division, branching and
+786,240 bytes before private construction. The composed maximum degree remains four. Conditional moves, division, branching and
 fault outcomes remain outside this native source's coverage.
 
 Public-root LOAD64/STORE64 consume the original compact memory and initialization
@@ -1361,6 +1359,33 @@ composition challenges; both composition and FRI-mask roots precede the common
 DEEP point. All joint openings precede local mixing. The
 [joint relation contract](zk_x509_joint_private_relation.md) records the exact
 schedule, geometry and still-conditional algebraic ledger.
+
+A constraint-coverage read of the native reference relation is recorded in the
+[coverage ledger](zk_x509_relation_coverage.md). It found two soundness
+defects, both closed in source: the Projection inputs were not joined to the
+RFC outputs, and the CRL serial comparisons were not forced to cover every
+entry. The key plan now carries a Projection block and the entry census runs
+over the comparison slots. The changed compiled profile is `cbf1bd12`; proofs,
+pins and measurements of its predecessor `f5d2b994` are not evidence for it.
+Its ordinary and maximum diagnostic proofs verify on one macOS host with
+replay and negative controls; that host was loaded, so no time is recorded.
+A second read covered the remaining segments and found that non-minimal
+SHA-256 padding was accepted, so one certificate could publish up to 29
+different nullifiers. A minimal-padding residue closes that gap (profile
+`dd803a10`, whose ordinary and maximum diagnostic proofs verified with
+replay and negative controls in 492 s and 441 s on one loaded host). An
+address anchor on every `FixedByte` row then closes the profile-pattern
+gap and masks the BIT STRING unused-bit gap (profile `a7d5eaa2`, whose
+diagnostic proofs verified likewise in 340 s and 456 s). Four key-plan blocks
+then join each certificate's and the CRL's `r` and `s`, parsed in the RFC
+adapter from the document's strict-DER `signatureValue`, to their P-256
+binding sinks; the compiled profile is now `82e3b93f`, with `a7d5eaa2`,
+`dd803a10` and `cbf1bd12` as rejection fixtures, and its maximum proof is
+9,436,144 bytes; its diagnostic proofs verify likewise in 336 s and 330 s.
+The compiled profile then binds every verifier-derived fixed table by digest
+(profile `694620f9`, with `82e3b93f` as a rejection fixture); no constraint or
+proof byte changes. Unconstrained sibling ordinals and forged-proof controls
+remain open.
 
 The public presentation window has one definition, recorded in the
 [interval contract](zk_x509_presentation_interval.md): it starts at or after the

@@ -200,7 +200,7 @@ test("canonical decoding rejects reserved headers and controller class mismatche
     ["dist", distAddressModule],
   ]) {
     const compactSingle = Buffer.from(
-      addressModule.AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY }).canonicalBytes(),
+      addressModule.AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY }).canonicalBytes(),
     );
     for (let version = 1; version <= 0b111; version += 1) {
       const reserved = Buffer.from(compactSingle);
@@ -431,7 +431,7 @@ test("multisig policies enforce core validation rules", () => {
 });
 
 test("account address golden vectors round-trip", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
 
   const canonical = address.canonicalHex();
@@ -454,7 +454,7 @@ test("account address golden vectors round-trip", () => {
 });
 
 test("decodeI105AccountAddress accepts live canonical I105 literals", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const decoded = decodeI105AccountAddress(DEFAULT_PUBLIC_KEY_I105, {
     expectDiscriminant: 753,
@@ -465,7 +465,7 @@ test("decodeI105AccountAddress accepts live canonical I105 literals", () => {
 });
 
 test("mixed canonical I105 literals round-trip to the original ed25519 payload", () => {
-  const address = AccountAddress.fromAccount({ publicKey: AMBIGUOUS_ED25519_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: AMBIGUOUS_ED25519_PUBLIC_KEY,
   });
   assert.equal(address.canonicalHex(), "0x02000120bc717326224e4b4119298e7b1db8133cb27d6cdf6b3e04d75a6d27b29a34c1cf");
   assert.equal(address.toI105(), AMBIGUOUS_ED25519_I105);
@@ -506,7 +506,7 @@ test("i105 format rejects noncanonical fullwidth kana payloads", () => {
 });
 
 test("account address rejects extension flag", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const bytes = Uint8Array.from(address.canonicalBytes());
   bytes[0] |= 0x01;
@@ -521,7 +521,7 @@ test("account address rejects extension flag", () => {
 });
 
 test("canonical address bytes honor binary views without coercing array entries", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY });
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY });
   const canonical = address.canonicalBytes();
   const arrayBuffer = canonical.buffer.slice(
     canonical.byteOffset,
@@ -551,7 +551,7 @@ test("canonical address bytes honor binary views without coercing array entries"
 });
 
 test("selector-prefixed noncanonical payloads are rejected", () => {
-  const selectorFree = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const selectorFree = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const baseCanonical = Array.from(selectorFree.canonicalBytes());
   const prefixedLocal = [baseCanonical[0], 0x01];
@@ -588,7 +588,7 @@ test("parseEncoded rejects non-string address literals", () => {
 });
 
 test("parseEncoded rejects canonical hex literals", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const canonical = address.canonicalHex();
   const rawHex = canonical.replace(/^0x/i, "");
@@ -604,7 +604,7 @@ test("parseEncoded rejects canonical hex literals", () => {
 
 test("displayFormats exposes immutable i105 UI hints", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: DEFAULT_PUBLIC_KEY,
+    algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const formats = address.displayFormats();
   assert.equal(formats.chainDiscriminant, 753);
@@ -695,6 +695,8 @@ test("curve registry accepts only exact canonical V1 algorithm labels in src and
     for (const [algorithm, curveId] of [
       ["ed25519", 1],
       ["ml-dsa", 2],
+      ["ml-dsa-87", 16],
+      ["aigis-sig2-sm3", 17],
       ["bls_normal", 3],
       ["secp256k1", 4],
       ["bls_small", 5],
@@ -737,27 +739,27 @@ test("curve registry accepts only exact canonical V1 algorithm labels in src and
 });
 
 test("fromAccount accepts buffer sources and rejects invalid hex strings", () => {
-  const base = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const base = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const arrayBuffer = DEFAULT_PUBLIC_KEY.buffer.slice(
     DEFAULT_PUBLIC_KEY.byteOffset,
     DEFAULT_PUBLIC_KEY.byteOffset + DEFAULT_PUBLIC_KEY.byteLength,
   );
-  const asArrayBuffer = AccountAddress.fromAccount({ publicKey: arrayBuffer,
+  const asArrayBuffer = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: arrayBuffer,
   });
   assert.deepEqual(
     Buffer.from(asArrayBuffer.canonicalBytes()),
     Buffer.from(base.canonicalBytes()),
   );
   const dataView = new DataView(arrayBuffer);
-  const asDataView = AccountAddress.fromAccount({ publicKey: dataView,
+  const asDataView = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: dataView,
   });
   assert.deepEqual(Buffer.from(asDataView.canonicalBytes()), Buffer.from(base.canonicalBytes()));
 
   for (const invalid of ["abc", "zz", "0x123g"]) {
     assert.throws(
       () =>
-        AccountAddress.fromAccount({ publicKey: invalid,
+        AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: invalid,
         }),
       (error) => error instanceof TypeError && /hex string inputs/.test(error.message),
     );
@@ -770,7 +772,7 @@ test("fromAccount rejects numeric arrays with out-of-range bytes", () => {
     mutator(bytes);
     assert.throws(
       () =>
-        AccountAddress.fromAccount({ publicKey: bytes,
+        AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: bytes,
         }),
       (error) =>
         error instanceof TypeError &&
@@ -797,7 +799,7 @@ test("fromAccount rejects numeric arrays with out-of-range bytes", () => {
 });
 
 test("displayFormats validates chain discriminant input", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const coerced = address.displayFormats("753");
   assert.equal(coerced.chainDiscriminant, 753);
@@ -821,6 +823,8 @@ test("every V1 curve round-trips without process-wide configuration", () => {
   for (const [algorithm, publicKey] of [
     ["secp256k1", SECP256K1_PUBLIC_KEY],
     ["gost3410-2012-256-paramset-a", GOST256_PUBLIC_KEY],
+    ["ml-dsa-87", Buffer.alloc(2592, 0xa5)],
+    ["aigis-sig2-sm3", Buffer.alloc(1312, 0xa5)],
     ["sm2", SM2_PUBLIC_KEY],
     ["bls_normal", BLS_NORMAL_PUBLIC_KEY],
     ["bls_small", BLS_SMALL_PUBLIC_KEY],
@@ -837,7 +841,7 @@ test("every V1 curve round-trips without process-wide configuration", () => {
 });
 
 test("i105 helper exports mirror instance methods", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const canonicalBytes = address.canonicalBytes();
   const encoded = encodeI105AccountAddress(canonicalBytes);
@@ -861,7 +865,7 @@ test("decodeI105AccountAddress enforces string input", () => {
 });
 
 test("encodeI105AccountAddress rejects invalid options", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const canonicalBytes = address.canonicalBytes();
   for (const value of [null, [], "full"]) {
@@ -880,7 +884,7 @@ test("encodeI105AccountAddress rejects invalid options", () => {
 });
 
 test("i105 prefix mismatch raises", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const i105 = address.toI105(5);
   assert.throws(
@@ -894,7 +898,7 @@ test("i105 prefix mismatch raises", () => {
 });
 
 test("toI105 enforces prefix bounds and type", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   for (const value of [-1, 0x1_0000, ""]) {
     assert.throws(
@@ -941,7 +945,7 @@ test("parseEncoded rejects malformed i105 literals", () => {
 });
 
 test("inspectAccountId enforces option shape", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const literal = address.toI105();
   for (const options of [null, [], "prefix"]) {
@@ -967,7 +971,7 @@ test("inspectAccountId enforces option shape", () => {
 });
 
 test("inspectAccountId rejects invalid expectDiscriminant values", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const literal = address.toI105();
   for (const value of ["abc", [], {}, -1, 0x1_0000]) {
@@ -983,7 +987,7 @@ test("inspectAccountId rejects invalid expectDiscriminant values", () => {
 });
 
 test("inspectAccountId preserves detected i105 prefix when rendering outputs", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const literal = address.toI105(7);
   const summary = inspectAccountId(literal);
@@ -996,7 +1000,7 @@ test("inspectAccountId preserves detected i105 prefix when rendering outputs", (
 });
 
 test("fromI105 normalizes expectedPrefix inputs", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const i105 = address.toI105(8);
 
@@ -1015,7 +1019,7 @@ test("fromI105 normalizes expectedPrefix inputs", () => {
 });
 
 test("fromAccountId parses canonical account ids with an expected prefix", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const accountId = address.toI105(8);
 

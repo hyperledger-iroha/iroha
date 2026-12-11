@@ -206,6 +206,7 @@ fn check_schema(field: &'static Field, schema: Schema) -> Result<(), CompleteInv
         Schema::Norito {
             nominal_name,
             layout,
+            ..
         } => {
             if layout != V1_LAYOUT {
                 return Err(CompleteInventoryError::NonV1Layout(field.id));
@@ -814,6 +815,7 @@ mod tests {
         ];
         assert_eq!(require_complete_inventory(VALID_DERIVATION), Ok(()));
         const INVALID_DISCLOSURE: &[Field] = &[Field {
+            member: "",
             id: "test.rows",
             role: Role::Canonical(Canonical::Cell(schema::<u64>())),
             disclosure: Disclosure::NotApplicable,

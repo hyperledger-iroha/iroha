@@ -26,6 +26,14 @@ durable journal names another network is refused before a State is anchored to
 it, and a supplied genesis that is not the stored one is refused before anything
 is applied.
 
+On a clean Strict restart, Kura checks that the published count and tip agree
+with both journals and that the tip body ends at the data-file boundary. It
+then audits the frames once, building the transaction index during that pass.
+The framed decoder streams the canonical encoding against the stored bytes.
+Kura checks the decoded height, parent and header hash against the journal.
+An unpublished suffix or a pending marker requires a prefix audit before
+reconciliation. The native execution replay described above follows Kura opening.
+
 Every history-bearing wire type admits exactly one version (`history_wire` in
 the inventory). A stored block is the version byte `1`, the Norito header with
 the fixed V1 flags and the canonical payload. Storage, block distribution and
@@ -218,36 +226,50 @@ declaration says no fresh genesis is needed. It compares bytes: it computes no
 ABI hash and admits no contract, which `abi_hash_versions` and the admission
 tests do.
 
-Declared ABI cutover: surface `abi`, cutover `contract_redeployment`. The
-current sole V1 descriptor binds the compact CS1 callable schema, declared
-permission identities, authenticated native event schemas, typed contract-call
-arguments and results, generation-bound aliases, and the current asset UID,
-linked-FI and escrow custody operations. Its generated hash is recorded in the
-[ABI header contract](ivm_header.md) and the shared
-`crates/iroha_data_model/tests/fixtures/abi_v1_hash.rs` golden; the inventory
-pins that same complete descriptor.
+Fixtures of another engine profile carry that profile's hash, never the ABI V1
+hash. Each such hash is declared in `declared_profile_abi_hashes` with its
+golden, its engine (which fixes where the hash sits in the program header: bytes
+17..49 for the baseline, 16..48 for C10) and every carrier. C10's own ABI V1
+surface (`iroha.ivm.c10.v1`, the host profile of the release addition
+`iroha.runtime.ivm_c10.v1`) is declared with
+`bdd5188fba28f664a4c672746934450ef1aa4a2e53fe3f3a5433ea0ff73dd849`, its golden in
+`crates/ivm_abi/tests/runtime_upgrade_abi_fixture.rs`; its carriers are the five
+Kotodama emission captures (`fixtures/kotodama/*/native_v1.tsv`, whose tests
+select the C10 target) and the `predecoder` rows of the artifact map. Every row
+of an artifact map carries exactly one declared hash: the ABI V1 carrier names
+its `carrier_owners`, and a profile carrier names the rest. A profile hash never
+sits in the pinned history, and declaring one is not an activation: no root
+selects C10 until a governed change set activates the addition.
 
-The operation-tagged `0xA0` bridge accepts `1=SubmitBallot` and
+Declared ABI cutover: surface `abi`, cutover `contract_redeployment`. ABI V1 is
+the interface profile, the frozen baseline engine
+([IVM baseline and C10 host profiles](runtime/ivm_baseline_and_c10_profiles.md)).
+Its descriptor binds the 49-byte program header with its vector length and
+required `max_cycles`, the baseline instruction encodings and fault layout, and
+the compact CS1 callable schema, declared permissions, authenticated native
+events, typed contract-call records, generation-bound aliases, and the asset
+UID, linked-FI and controller-bound escrow operations. The C10 48-byte header
+and encodings are refused under ABI V1. The baseline hash is
+`7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7`, matching the
+[ABI header contract](ivm_header.md), the shared golden, the inventory and the
+live baseline selection.
+
+The baseline operation-tagged `0xA0` bridge accepts `1=SubmitBallot` and
 `2=SubmitPrivacyZkX509CertificateV1`. Tag 2 consumes original signed attachment
-custody and returns a queued action ordinal; it does not report proof success or
-applied effects. Neither tag accepts `RecordSccpMessage` or arbitrary
-instructions. Contracts carrying an obsolete interface or ABI hash must be
-recompiled and redeployed; there is no hash alias or compatibility decoder.
-The pinned history holds no contract or runtime-ABI record, so this ABI cutover
-alone does not require fresh genesis for that fixture. A history that holds
-either requires fresh genesis with the cutover.
+custody and returns a queued action ordinal; proof success and applied effects
+remain authoritative only in the transaction receipt. The independently selected
+`iroha.ivm.runtime_lifecycle.v1` host profile adds the exact runtime-obligation
+operations at tags 3 and 4 under its own authenticated C10 descriptor. It does
+not change the baseline hash. Neither profile permits arbitrary instructions.
 
-Declared cutover, 2026-10-22: surface `abi`, cutover `contract_redeployment`.
-The controller-bound asset-lock, holding-quote, linked-FI, waterfall,
-link-revision and same-UID syscalls `0x010220` through `0x01022A` form the
-current authenticated contract ABI V1 surface. Its hash is now
-`cd18f9400b814b2b00724f6d3a077ef34a838c4b5be3f5f1c0663f45ec8ebc19`.
-The bundled executor, compiled contracts, manifests and compiler captures must
-be regenerated by their owning generators with this descriptor. Programs that
-still carry the preceding hash remain inadmissible; recompile and redeploy
-them. ABI V1 remains the sole version. The pinned history contains no contract
-or runtime-ABI record, so this ABI change alone does not require its replacement.
-A history containing either requires fresh genesis. No live network is changed.
+The owning compiler, admission tool and fixture generators regenerate the
+bundled executor, contracts, manifests, compiler captures and SDK carriers.
+Artifacts with the former header, retired vector/system modes or an obsolete
+ABI hash are refused; their owners must recompile and redeploy. ABI V1 remains
+the sole version, with no alternate decoder or hash alias. The pinned history
+contains no contract or runtime-ABI record, so this ABI cutover alone does not
+require its replacement. A history containing either requires fresh genesis.
+This local artifact update authorizes no live network change.
 
 Declared cutover, 2026-10-05 (ZK delivery plan task F.4): surfaces `genesis` and
 `execution_semantics`, cutover `fresh_genesis`. Every limit, window, verifier
@@ -338,7 +360,9 @@ capture in `e93b3f9d7f`, without regenerating history to make a replay pass.
 The original V1 signing schema retains its atomic-private-settlement record in
 the nested SORA Nexus policy digest and its five named provenance fields in the
 execution-policy digest. Their removal in `e1f137143e` and `3b47f8a49f` changed the
-preimage of that retained history. The single canonical encoder restores their
+preimage of that retained history. Likewise the quarantine budget keeps its V1
+slot name `pipeline.quarantine_tx_max_cycles` after `e562d91f81` renamed the
+field to the gas cap `quarantine_tx_max_gas`. The single canonical encoder restores their
 original positions, types and frozen baseline values. They are immutable signing
 slots: neither current private-payment limits nor local sidecar capacities alter
 them, and deleted node-local provenance controls remain deleted. Independent byte
@@ -374,6 +398,51 @@ committed root. The inventory anchors the metering semantics at their definition
 `ivm::gas::schedule_hash`, which the baseline host profile binds; dormant extra
 profiles are capabilities, not an execution-semantics change or a reason to
 reset history.
+
+Declared cutover, 2026-12-11 (account ID commitment,
+[`account_id_commitment.md`](account_id_commitment.md) section 9.1): surfaces
+`wire`, `state_layout`, `execution_root`, `genesis` and `execution_semantics`,
+cutover `fresh_genesis`; surface `abi`, cutover `contract_redeployment`;
+surface `proof`, cutover `fresh_genesis_when_stored`. `AccountId` becomes a
+fixed 50-byte commitment to its controller: a class header, a curve byte and a
+BLAKE2b-384 digest. It no longer embeds a key or a multisig policy.
+Transactions, signed queries and sealed commitments carry the controller as a
+witness bound to the ID, a multisig signature names its signer by an index into
+the witness policy's members, and a multisig policy has one stored source,
+`world.account_controllers`. Every layout that contains
+`AccountId` changes, and so do the World keys, order and root, signed genesis
+manifests and profile literals, the per-byte fee basis, the controller-record
+gas, the admission order, the pointer-ABI account payloads and with them the
+ABI V1 hash, the native bridge ABI (33 to 34), and the KAGEMUSHA and FASTPQ
+values that encode an account. The embedded layout (account headers `0x02` and
+`0x0A`) and every API that derives a controller from an ID are deleted, with no
+decoder, alias or version dispatch. The retired-layout decoder exists afterwards
+only inside Minamoto's one-time adoption import, which is deleted after the
+adoption.
+
+The cutover lands as a declared series of compiling commits that begins with
+this declaration (section 9.4 of that spec). The series carries and checks
+every witness while the ID still embeds its controller. One commit then flips
+the representation, and a final commit regenerates the artifacts that section
+9.1 lists, deletes the retired layout and records the regenerated pinned
+history's `history_sha256`. No series commit is deployable to Taira's current
+chain. Until the commit that changes them, the pinned history and
+`declared_abi_cutover` stay those of the previous build, and the guard checks
+them as before; the commit that changes the ABI hash regenerates every carrier
+the `abi` surface lists.
+
+Two networks take the cutover. Taira takes a fresh genesis and enters the
+live-upgrade foundation by genesis, the one exception to its no-reset rule
+(`live_runtime_upgrades.md` §13, `account_id_commitment.md` section 9.2). Its
+current history, adoption record and checkpoint become an obsolete history kept
+as evidence, never as input. Minamoto, which has not adopted the foundation,
+adopts it and this layout together at one governed checkpoint (section 9.3 of
+that spec). Its one-time adoption import re-keys its State, and its blocks up
+to the checkpoint stay predecessor history, verified only with the archived
+release. Contracts are recompiled and redeployed on both networks. No claim is
+made that a previous history replays in the new binary. The inventory records
+this declaration under `declared_cutovers`, which the guard does not check.
+This declaration changes no live network.
 
 Classify by effect on the stored history, not by intent. When unsure, run the
 pinned-history test and the read-only probes against a store written by the

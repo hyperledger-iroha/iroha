@@ -5,7 +5,7 @@ import { AccountAddress, NetworkId, deriveMultisigProposalId } from "../src/inde
 import * as browser from "../src/browser.js";
 
 const network = NetworkId.parse("hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0");
-const account = seed => AccountAddress.fromAccount({publicKey: ed25519.getPublicKey(new Uint8Array(32).fill(seed))}).toI105(753);
+const account = seed => AccountAddress.fromAccount({algorithm: "ed25519", publicKey: ed25519.getPublicKey(new Uint8Array(32).fill(seed))}).toI105(753);
 
 test("native occurrence identity is stable for retries and distinct for nonce, network and account", () => {
   const nonce = "01".repeat(32), owner = account(7);

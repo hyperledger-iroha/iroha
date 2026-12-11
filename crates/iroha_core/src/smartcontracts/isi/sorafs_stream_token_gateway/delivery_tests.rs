@@ -707,10 +707,7 @@ fn native_delivery_capture_rejects_extraneous_multisig_envelopes_before_generic_
         iroha_crypto::SignatureOf::try_new(extra.private_key(), original.payload()).unwrap();
     for bundle in [
         MultisigSignatures::new(Vec::new()),
-        MultisigSignatures::new(vec![MultisigSignature::new(
-            extra.public_key().clone(),
-            additional_signature,
-        )]),
+        MultisigSignatures::new(vec![MultisigSignature::new(0, additional_signature)]),
     ] {
         let mut substituted = original.clone();
         substituted.set_multisig_signatures(bundle);
@@ -720,12 +717,20 @@ fn native_delivery_capture_rejects_extraneous_multisig_envelopes_before_generic_
             original.hash_as_entrypoint(),
             "unsigned identity cannot stand in for the complete authorization envelope"
         );
+        // Admission refuses a bundle on a single-key authority at step W2b
+        // (`specs/account_id_commitment.md` section 5.3), before any signature.
+        assert_eq!(
+            substituted.verify_signature(),
+            Err(
+                iroha_data_model::transaction::signed::TransactionSignatureError::UnexpectedMultisigSignatures
+            )
+        );
         bind(&mut tx, &substituted);
-        // Call the source capture directly: neither queue acceptance nor generic signature
-        // verification can hide a missing fixed-envelope check in this owner.
+        // Execution reads no unsigned part of the envelope (section 5.2): the owner decides by
+        // the authority class, so the copy yields exactly the original's signed payload.
         assert_eq!(
             Executor::direct_stream_token_reputation_payload(&tx, &substituted, &instruction, true),
-            None
+            Some(original.payload().clone())
         );
     }
 }

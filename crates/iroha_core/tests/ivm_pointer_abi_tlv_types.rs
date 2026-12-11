@@ -5,20 +5,18 @@ use iroha_data_model::prelude::*;
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::name::Name;
 use iroha_test_samples::{ALICE_ID, BOB_ID};
-use ivm::{IVM, Memory, PointerType, ProgramMetadata, encoding, instruction, syscalls as ivm_sys};
+use ivm::{IVM, Memory, PointerType, ProgramMetadata, encoding, syscalls as ivm_sys};
+use ivm_abi::error::VmTrap;
 use norito::to_bytes;
 fn program_scall(sys: u32) -> Vec<u8> {
     let mut code = Vec::new();
-    let scall = instruction::wide::system::SCALL;
-    let sys_u8 = u8::try_from(sys).unwrap();
-    code.extend_from_slice(&encoding::wide::encode_sys(scall, sys_u8).to_le_bytes());
+    code.extend_from_slice(&encoding::wide::encode_scall(sys).to_le_bytes());
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let meta = ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 10_000,
+        max_cycles: 0,
         abi_version: 1,
     };
     let mut out = meta.encode();
@@ -74,9 +72,14 @@ fn wrong_type_for_asset_def_rejected() {
     vm.set_register(11, Memory::INPUT_START + off_to);
     vm.set_register(12, Memory::INPUT_START + off_wrong);
     vm.set_register(13, Memory::INPUT_START + off_amount);
-    vm.load_program(&program).unwrap();
+    vm.load_program_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .unwrap();
     let err = vm.run().unwrap_err();
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
 }
 #[test]
 fn wrong_type_for_set_account_detail_value_rejected() {
@@ -112,7 +115,12 @@ fn wrong_type_for_set_account_detail_value_rejected() {
     vm.set_register(10, Memory::INPUT_START + off_acc);
     vm.set_register(11, Memory::INPUT_START + off_key);
     vm.set_register(12, Memory::INPUT_START + off_wrong);
-    vm.load_program(&program).unwrap();
+    vm.load_program_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .unwrap();
     let err = vm.run().unwrap_err();
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
 }

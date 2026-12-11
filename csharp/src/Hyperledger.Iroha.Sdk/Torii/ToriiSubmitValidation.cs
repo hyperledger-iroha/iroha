@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Numeric;
 
@@ -192,7 +193,7 @@ internal static class ToriiSubmitValidation
         WriteBigEndian(canonical, checked((ushort)canonicalMembers.Count));
         foreach (var member in canonicalMembers)
         {
-            canonical.WriteByte(CanonicalCurveId(member.PublicKey[0]));
+            canonical.WriteByte(AccountIdCodec.CurveIdForPublicKeyWireTag(member.PublicKey[0]));
             WriteBigEndian(canonical, member.Weight);
             WriteBigEndian(canonical, checked((ushort)(member.PublicKey.Length - 1)));
             canonical.Write(member.PublicKey.AsSpan(1));
@@ -208,28 +209,12 @@ internal static class ToriiSubmitValidation
         var keyOffset = extended ? 4 : 3;
         var result = new byte[keyOffset + keyLength];
         result[0] = extended ? (byte)2 : (byte)0;
-        result[1] = CanonicalCurveId(publicKey[0]);
+        result[1] = AccountIdCodec.CurveIdForPublicKeyWireTag(publicKey[0]);
         if (extended) BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(2), keyLength);
         else result[2] = (byte)keyLength;
         publicKey.AsSpan(1).CopyTo(result.AsSpan(keyOffset));
         return result;
     }
-
-    private static byte CanonicalCurveId(byte algorithm) => algorithm switch
-    {
-        0 => 1,
-        1 => 4,
-        2 => 3,
-        3 => 5,
-        4 => 2,
-        5 => 10,
-        6 => 11,
-        7 => 12,
-        8 => 13,
-        9 => 14,
-        10 => 15,
-        _ => throw new ArgumentException("Transaction public key algorithm is unknown."),
-    };
 
     private static void WriteBigEndian(Stream output, ushort value)
     {
@@ -285,7 +270,7 @@ internal static class ToriiSubmitValidation
     {
         if (payload.Length is < 2
             || payload.Length - 1 > maximumKeyBytes
-            || payload[0] > 10
+            || payload[0] > 12
             || payload[0] == 0 && payload.Length != 1 + Ed25519Signer.PublicKeyLength)
         {
             throw new ArgumentException($"{field} is not a closed compact public key.");
@@ -307,6 +292,8 @@ internal static class ToriiSubmitValidation
             8 => "gost3410-2012-512-paramset-a",
             9 => "gost3410-2012-512-paramset-b",
             10 => "sm2",
+            11 => "ml-dsa-87",
+            12 => "aigis-sig2-sm3",
             _ => throw new ArgumentException("Transaction public key algorithm is unknown."),
         };
         var prefix = StrictUtf8.GetBytes(algorithm);

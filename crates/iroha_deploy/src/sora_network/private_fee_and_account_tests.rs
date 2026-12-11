@@ -31,12 +31,14 @@ fn private_profile_fee_policy_is_signed_and_absent_from_node_config() {
         let fees = iroha_genesis::signed_genesis_root_fee_policy(&signed)
             .expect("complete authenticated root fee policy");
         let generated_custody = localnet_gas_account_id(
-            signed
+            &signed
                 .external_transactions()
                 .next()
                 .unwrap()
-                .authority()
-                .try_signatory()
+                .bound_authority_witness()
+                .unwrap()
+                .view()
+                .single_public_key()
                 .unwrap(),
         );
         assert_eq!(fees.fee_asset_id, localnet_xor_asset_definition_id());

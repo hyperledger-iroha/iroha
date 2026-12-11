@@ -233,7 +233,7 @@ fn soracloud_response_frame_gas_boundary_precedes_state_observation() -> Result<
         ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_payload.len(), response_bytes);
     let mut code = Vec::new();
     code.extend_from_slice(
-        &ivm::encoding::wide::encode_syscallx(SYSCALL_SORACLOUD_READ_COMMITTED_STATE).to_le_bytes(),
+        &ivm::encoding::wide::encode_scall(SYSCALL_SORACLOUD_READ_COMMITTED_STATE).to_le_bytes(),
     );
     code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
     for reserve in [response_gas - 1, response_gas] {
@@ -255,7 +255,7 @@ fn soracloud_response_frame_gas_boundary_precedes_state_observation() -> Result<
         let result = vm.run_with_host(&mut host);
         assert_eq!(host.metering_query_count(), 1);
         if reserve < response_gas {
-            assert!(matches!(result, Err(VMError::OutOfGas)));
+            assert!(matches!(result, Err(VMError::Trap(VmTrap::OutOfGas))));
             assert_eq!(vm.register(10), request_ptr);
             assert_eq!(host.metering_allocation_count(), 0);
             assert!(

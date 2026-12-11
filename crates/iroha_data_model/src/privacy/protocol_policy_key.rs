@@ -1,6 +1,6 @@
 //! Canonical Model-owned key for committed optional protocol limits.
 
-use super::PrivacyProtocolIdV1;
+use super::PrivacyRuntimeProtocolIdV1;
 use norito::{Decode, Encode};
 
 /// Canonical key of an optional committed per-protocol resource policy.
@@ -22,19 +22,19 @@ use norito::{Decode, Encode};
 )]
 #[norito_schema(name = "iroha_core::privacy_state::PrivacyProtocolPolicyKeyV1")]
 pub struct PrivacyProtocolPolicyKeyV1 {
-    protocol_id: PrivacyProtocolIdV1,
+    protocol_id: PrivacyRuntimeProtocolIdV1,
 }
 
 impl PrivacyProtocolPolicyKeyV1 {
     /// Select exactly one canonical native protocol.
     #[must_use]
-    pub const fn new(protocol_id: PrivacyProtocolIdV1) -> Self {
+    pub const fn new(protocol_id: PrivacyRuntimeProtocolIdV1) -> Self {
         Self { protocol_id }
     }
 
     /// Protocol identified by this storage key.
     #[must_use]
-    pub const fn protocol_id(self) -> PrivacyProtocolIdV1 {
+    pub const fn protocol_id(self) -> PrivacyRuntimeProtocolIdV1 {
         self.protocol_id
     }
 
@@ -53,6 +53,13 @@ const MAX_POLICY_KEY_FRAME_BYTES: usize = 128;
 impl norito::json::JsonKeyCodec for PrivacyProtocolPolicyKeyV1 {
     fn encode_json_key(&self, out: &mut String) {
         norito::json::write_json_string(&self.canonical_json_key(), out);
+    }
+
+    fn encode_json_key_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::write_canonical_json_hex_to(self, out)
     }
 
     fn decode_json_key(encoded: &str) -> Result<Self, norito::json::Error> {
@@ -88,6 +95,35 @@ impl norito::json::JsonObjectKey for PrivacyProtocolPolicyKeyV1 {
     ) -> Result<(), E> {
         visitor(&self.canonical_json_key())
     }
+    fn visit_json_key_text_checked(
+        &self,
+        mut visitor: impl FnMut(&str) -> Result<(), norito::json::BoundedJsonError>,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        // This key's binary frame is fixed-size; stream its text through the same bounded
+        // codec and omit only the two surrounding quote characters.
+        struct KeyContent<'a, F> {
+            visitor: &'a mut F,
+        }
+        impl<F: FnMut(&str) -> Result<(), norito::json::BoundedJsonError>>
+            norito::json::JsonWriteSink for KeyContent<'_, F>
+        {
+            fn push(&mut self, value: char) -> Result<(), norito::json::BoundedJsonError> {
+                if value == '"' {
+                    return Ok(());
+                }
+                (self.visitor)(value.encode_utf8(&mut [0; 4]))
+            }
+            fn push_str(&mut self, value: &str) -> Result<(), norito::json::BoundedJsonError> {
+                (self.visitor)(value)
+            }
+        }
+        norito::json::JsonKeyCodec::encode_json_key_to(
+            self,
+            &mut KeyContent {
+                visitor: &mut visitor,
+            },
+        )
+    }
 }
 
 impl norito::json::JsonObjectKeyOwned for PrivacyProtocolPolicyKeyV1 {
@@ -112,7 +148,8 @@ mod tests {
             "iroha_core::privacy_state::PrivacyProtocolPolicyKeyV1"
         );
         let expected = hex::decode(ORIGINAL_FRAME).unwrap();
-        let key = PrivacyProtocolPolicyKeyV1::new(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
+        let key =
+            PrivacyProtocolPolicyKeyV1::new(PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
         assert_eq!(norito::encode_canonical(&key).unwrap(), expected);
         assert_eq!(
             norito::decode_canonical::<PrivacyProtocolPolicyKeyV1>(&expected).unwrap(),
@@ -127,10 +164,11 @@ mod tests {
 
     #[test]
     fn policy_key_roundtrip_is_bounded_and_canonical() {
-        let key = PrivacyProtocolPolicyKeyV1::new(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
+        let key =
+            PrivacyProtocolPolicyKeyV1::new(PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
         assert_eq!(
             key.protocol_id(),
-            PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1
+            PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1
         );
         let mut encoded = String::new();
         key.encode_json_key(&mut encoded);

@@ -192,6 +192,18 @@
           "role": "test"
         },
         {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/initial_evaluated_column.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_pair.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_avx2_test_kernel.rs",
+          "role": "source"
+        },
+        {
           "path": "crates/iroha_core_privacy/tests/fastpq_phase_tree_measurement.rs",
           "role": "test"
         },
@@ -248,26 +260,47 @@
           "tree": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/",
           "files": [
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/prover_observation.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_aggregate.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_arithmetic_fixed_basis.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_avx2_butterfly_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_ca_links.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_ca_resources.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_cpu_metal_geometry_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fft_scheduler_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_basis_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_coset.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_coset_device_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_prepared_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_replay_batch_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_forward_transform_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_full_dispatch_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_initial_coalescing_resource_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_initial_readonly_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_key_joins.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_log16_fixed.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_transform.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_transform_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_coset_powers_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_cache.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_cache_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resources.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_retained_rfc.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sample_commit_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_coset_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_owner_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_union.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_shared_fft_powers_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_linear_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_links.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_weighted.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_trace_replay.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_trace_replay_inverse_tests.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs"
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_value_fixed_tests.rs"
           ]
         }
       ]
@@ -323,16 +356,16 @@
           "role": "source"
         },
         {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/transparent_stark.rs",
-          "role": "source"
-        },
-        {
           "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ace.rs",
           "role": "source"
         },
         {
           "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ace_stark.rs",
           "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_initial_readonly_tests.rs",
+          "role": "test"
         },
         {
           "path": "crates/iroha_core_privacy/tests/fastpq_phase_tree_measurement.rs",
@@ -355,7 +388,7 @@
           "role": "test"
         },
         {
-          "path": "crates/iroha_crypto/src/privacy.rs",
+          "path": "crates/iroha_crypto/src/native_commitment.rs",
           "role": "source"
         },
         {
@@ -375,10 +408,6 @@
           "role": "source"
         },
         {
-          "path": "crates/iroha_data_model/src/kaigi/authorization.rs",
-          "role": "source"
-        },
-        {
           "path": "crates/iroha_data_model/src/privacy.rs",
           "role": "source"
         },
@@ -389,6 +418,10 @@
         {
           "path": "crates/iroha_data_model/src/zk.rs",
           "role": "source"
+        },
+        {
+          "path": "crates/iroha_data_model/tests/fastpq_amx_formal.rs",
+          "role": "test"
         },
         {
           "path": "crates/iroha_data_model/tests/manual_frame_identity/protocol.rs",
@@ -497,15 +530,7 @@
           "role": "fuzz"
         },
         {
-          "path": "crates/fastpq_prover/src/backend/extension_trace.rs",
-          "role": "source"
-        },
-        {
           "path": "crates/fastpq_prover/src/backend/fixed_domain.rs",
-          "role": "source"
-        },
-        {
-          "path": "crates/fastpq_prover/src/backend/phased_trace.rs",
           "role": "source"
         },
         {
@@ -603,18 +628,6 @@
           "role": "source"
         },
         {
-          "path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs",
-          "role": "source"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
-          "role": "test"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/execution_proofs/staged_race_air.rs",
-          "role": "source"
-        },
-        {
           "tree": "crates/iroha_core_privacy/src/execution_proofs/ivm_step_air/",
           "files": [
             "crates/iroha_core_privacy/src/execution_proofs/ivm_step_air/branch.rs",
@@ -654,6 +667,59 @@
       ]
     },
     {
+      "id": "iroha-execution-stark",
+      "class": "duplicate",
+      "family": "fastpq-style-stark",
+      "summary": "Bounded-integer execution STARK (crates/iroha_execution_stark, specs/execution_stark_v1.md): a circuit builder for bounded-integer state machines, Goldilocks/Fp4 DEEP-ALI with LogUp range checks against a verifier-summed 16-bit table and fixed-table reads as a second verifier-summed LogUp argument with its own challenge, BLAKE2b-384 Merkle commitments and transcript (48-byte digests, 512-bit chaining state), arity-8 FRI with grinding and no masking (public replays). RaceV1 proves on it since 2026-11-03 and reads each track's real road (the bend under every 5 m, src/games/race_v1_roads.rs) through the fixed-table argument.",
+      "components": {
+        "field": "own Goldilocks base and quartic extension X^4 - 7 (src/field.rs)",
+        "air": "bounded-integer circuit builder compiled to row identities with a split quotient (src/circuit.rs, src/air.rs)",
+        "commitment": "BLAKE2b-384 Merkle trees with batch openings (src/hash.rs, src/merkle.rs)",
+        "fri": "arity-8 FRI with a committed DEEP layer and grinding (src/fri.rs)",
+        "transcript": "BLAKE2b-384 Fiat-Shamir transcript (src/hash.rs, src/transcript.rs)"
+      },
+      "owner_paths": [
+        "crates/iroha_execution_stark/"
+      ],
+      "detect": [
+        {
+          "needles": [
+            "iroha_execution_stark"
+          ],
+          "exclude": [
+            "crates/iroha_execution_stark/"
+          ]
+        }
+      ],
+      "importers": [
+        {
+          "path": "crates/iroha_core_privacy/src/execution_proofs/environment.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/execution_proofs/error.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/execution_proofs/kernel_export.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/execution_proofs/race_air.rs",
+          "role": "source"
+        }
+      ],
+      "note": "Added at the user's request as a generic prover for SORA Nexus games; whether B.3 consolidates it onto fastpq-q77 is open."
+    },
+    {
       "id": "privacy-substrate",
       "class": "duplicate",
       "family": "fastpq-style-stark",
@@ -662,11 +728,19 @@
         "field": "own Goldilocks base and quartic extension (transparent_stark.rs)",
         "air": "relation-supplied AggregateOpenedRowEvaluatorV1 (aggregate_stark.rs) and shared note chips (proof_managed_note_stark.rs)",
         "commitment": "SHA3-384 byte vector-row Merkle multiproofs (privacy_outer_hash.rs, aggregate_stark/)",
+        "composition": "Shared adjacent quotient masking and private coefficient owners for APZ1 and zk-X509.",
         "fri": "binary FRI with grinding (transparent_stark.rs, aggregate_stark.rs)",
         "transcript": "framed SHA3-384 Fiat-Shamir (privacy_outer_hash.rs)"
       },
       "owner_paths": [
         "crates/iroha_core_privacy/src/privacy_engines/transparent_stark.rs",
+        "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_goldilocks_avx2.rs",
+        "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_avx2_test_kernel.rs",
+        "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_avx2_dif_test_kernel.rs",
+        "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_fft_grain_tests.rs",
+        "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_prefix_fft_tests.rs",
+        "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_product_difference.rs",
+        "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_word_views_tests.rs",
         "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark.rs",
         "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/",
         "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark_compact_ca_geometry_tests.rs",
@@ -674,6 +748,10 @@
         "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark_fixed_queries.rs",
         "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
         "crates/iroha_core_privacy/src/privacy_engines/outer_hash_experiment.rs"
+      ],
+      "shared_owner_paths": [
+        "crates/iroha_core_privacy/src/privacy_engines/zk_x509/composition_masking.rs",
+        "crates/iroha_core_privacy/src/privacy_engines/zk_x509/private_table.rs"
       ],
       "detect": [
         {
@@ -695,6 +773,10 @@
         },
         {
           "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/stark.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet.rs",
           "role": "source"
         },
         {
@@ -726,6 +808,14 @@
           "role": "source"
         },
         {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash_avx2_tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash_persistent_avx2_tests.rs",
+          "role": "test"
+        },
+        {
           "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ace_stark.rs",
           "role": "source"
         },
@@ -752,13 +842,13 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stages_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stark.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/air.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/composition_masking.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_joint.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_joint_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_pre_aux.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_air.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_native_columns.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_residue_scratch_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_stark.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_stark_fp4_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_stark_unit_tests.rs",
@@ -770,8 +860,11 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/main_assembly.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_aggregate_adapter.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_air.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_arithmetic_convolution_cost_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_arithmetic_convolution_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_arithmetic_fp4_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_auxiliary_replay_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_base_parallel.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_binding_sink_fp4_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_cross_trace_bus.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_external_binding_air.rs",
@@ -780,15 +873,17 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_scalar_bit_bus.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_scalar_bit_bus_fp4_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_selected_input_binding_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_value_aux_batch_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_value_bus.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_window_air.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_writer_inactive_tests.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/private_table.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile/readiness_certificates.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/projection_air.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/projection_air_fp4_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/proof_instance.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/prover_observation.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/prover_observation_worker_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_aux_replay.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_copy_census_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_inverse_window.rs",
@@ -811,34 +906,65 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha256_word_air.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_call_bus_stark.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_cyclic_padding_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_frame_prefix_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_native_aux_cache.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_native_aux_cache_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_native_base_cache.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_residue_output.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_residue_output_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_residue_scratch_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_word_stark.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_word_stark_polynomial_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/der_and_native_proof_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/io_fp4_air_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_avx2_butterfly_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_common22_coarse_diagnostic_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_composition_mix_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_cpu_metal_geometry_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_deep_replay_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fft_scheduler_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_coset.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_replay_batch_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_forward_transform_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_full_coset_avx2_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_full_coset_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_full_dispatch_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_initial_readonly_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_log16_fixed_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_mask_sampling_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_mixed_deep_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_deep.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_deep_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_transform.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_transform_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_oods_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_p256_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_coset_powers_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_crl_times_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_sha_digests_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_cache_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_denominator_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_stripes.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resource_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resources.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sample_commit_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_batch_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_coset.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_coset_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_owner_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_reuse_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_fp4_air_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_shared_fft_powers_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_family_batch_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_linear_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_weighted.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_trace_replay.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform_observation.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_weighted_deep_cost_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/native_registration_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/registration_phase_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/support_and_io_tests.rs"
@@ -891,7 +1017,7 @@
       "components": {
         "field": "Goldilocks/Fp4 from the privacy substrate plus its own modulus constant (profile.rs)",
         "air": "DER, RFC 5280, SHA-256, P-256 and accumulator adapters (zk_x509/*_stark.rs, *_air.rs)",
-        "composition": "adjacent-chunk quotient masking (composition_masking.rs) and fixed algebraic openings (fixed_algebraic.rs)",
+        "composition": "adjacent quotient masking shared with APZ1 (composition_masking.rs), and X509 fixed algebraic openings (fixed_algebraic.rs)",
         "commitment": "privacy-substrate SHA3-384 aggregate commitments (stark.rs, stark/main_aggregate.rs)",
         "fri": "binary FRI with retention and terminal links (stark.rs, stark/main_fri_retention.rs)",
         "acceleration": "fastpq_prover::goldilocks_transform and ExecutionMode (stark/main_transform.rs and siblings)"
@@ -932,6 +1058,14 @@
       ],
       "importers": [
         {
+          "path": "crates/connect_norito_bridge/src/zk_x509_holder_ffi.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/connect_norito_bridge/src/zk_x509_transaction_ffi.rs",
+          "role": "source"
+        },
+        {
           "path": "crates/iroha_core/src/privacy_release_evidence.rs",
           "role": "source"
         },
@@ -948,8 +1082,28 @@
           "role": "source"
         },
         {
+          "path": "crates/iroha_core/src/smartcontracts/isi/privacy/tests/x509_submission_tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/iroha_core/src/state/world_state_snapshot.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core/src/state/world_state_snapshot/zk_x509/tests.rs",
+          "role": "test"
+        },
+        {
           "path": "crates/iroha_core_privacy/src/privacy_engines/mod.rs",
           "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash_avx2_tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash_persistent_avx2_tests.rs",
+          "role": "test"
         },
         {
           "path": "crates/iroha_core_privacy/src/privacy_profiles.rs",
@@ -984,6 +1138,22 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_call_bus_stark.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_word_stark.rs"
           ]
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_verifier/x509_attachment/tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/iroha_core_privacy/tests/zk_x509_holder_prover.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/iroha_core_privacy/tests/zk_x509_presentation_bounds.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/iroha_js_host/src/privacy_x509_transaction/tests.rs",
+          "role": "test"
         }
       ]
     },
@@ -1027,6 +1197,10 @@
         }
       ],
       "importers": [
+        {
+          "path": "crates/iroha_core/src/execution_attempt/zk_snapshot_refusal_tests.rs",
+          "role": "test"
+        },
         {
           "path": "crates/iroha_core/src/executor_tests.rs",
           "role": "test"
@@ -1365,7 +1539,7 @@
       "id": "race-v1",
       "plan_role": "RaceV1",
       "engines": [
-        "privacy-execution-fork"
+        "iroha-execution-stark"
       ],
       "entry_points": [
         {
@@ -1381,8 +1555,8 @@
           "symbol": "pub fn verify_execution_proof_v1"
         },
         {
-          "path": "crates/iroha_core_privacy/src/execution_proofs/staged_race_air.rs",
-          "symbol": "transparent_stark"
+          "path": "crates/iroha_execution_stark/src/games/race_v1.rs",
+          "symbol": "pub fn circuit"
         },
         {
           "path": "crates/iroha_core_privacy/src/execution_proofs/race_air.rs",
@@ -1393,7 +1567,7 @@
           "symbol": "fn lateral_velocity"
         }
       ],
-      "migration": "B.3 replaces the fork adapter with a FASTPQ adapter (commitment hash and transcript from the shared backend, Digest384 only for retained native identities).",
+      "migration": "Moved off the execution fork to iroha-execution-stark on 2026-11-03 (bounded-integer RaceV1 circuit, BLAKE2b-384 commitments and transcript). race_air.rs and environment_air.rs remain only for the browser kernel export. Since the move to the real 1986 roads the reference simulation (environment.rs), the kernel generator (race_air.rs) and the kernel export read the engine's generated road tables (games/race_v1_roads.rs), which the circuit reads through its fixed-table argument. Whether B.3 later moves it onto the shared FASTPQ backend is open.",
       "facade": {
         "detect": [
           {
@@ -1438,6 +1612,10 @@
           {
             "path": "crates/iroha_core/src/smartcontracts/isi/game_resources.rs",
             "role": "source"
+          },
+          {
+            "path": "crates/iroha_core/tests/isi_findings.rs",
+            "role": "test"
           },
           {
             "path": "crates/iroha_torii/src/game.rs",
@@ -1715,6 +1893,14 @@
             "role": "cli"
           },
           {
+            "path": "crates/iroha_core/benches/kaigi.rs",
+            "role": "bench"
+          },
+          {
+            "path": "crates/iroha_core/src/execution_attempt/zk_snapshot_refusal_tests.rs",
+            "role": "test"
+          },
+          {
             "path": "crates/iroha_core/src/executor_tests.rs",
             "role": "test"
           },
@@ -1795,6 +1981,10 @@
             "role": "test"
           },
           {
+            "path": "crates/iroha_core/tests/zk_proof_retention.rs",
+            "role": "test"
+          },
+          {
             "path": "crates/iroha_core/tests/zk_stark.rs",
             "role": "test"
           },
@@ -1829,6 +2019,10 @@
           {
             "path": "crates/iroha_core_zk/src/kaigi_authorization_v1_tests.rs",
             "role": "test"
+          },
+          {
+            "path": "crates/iroha_core_zk/src/kaigi_client_v1.rs",
+            "role": "source"
           },
           {
             "path": "crates/iroha_core_zk/src/kaigi_usage_v1_tests.rs",
@@ -2233,6 +2427,10 @@
             "role": "source"
           },
           {
+            "path": "crates/iroha_private_settlement/src/wallet_store/test_fixture.rs",
+            "role": "source"
+          },
+          {
             "path": "integration_tests/tests/nexus/atomic_private_settlement_localnet.rs",
             "role": "test"
           },
@@ -2362,6 +2560,10 @@
             "role": "source"
           },
           {
+            "path": "crates/iroha_core/src/private_settlement/global_state/tests/commit_vote.rs",
+            "role": "test"
+          },
+          {
             "path": "crates/iroha_core/src/private_settlement/sidecar_store.rs",
             "role": "source"
           },
@@ -2382,6 +2584,30 @@
             "role": "source"
           },
           {
+            "path": "crates/iroha_private_settlement/src/native_session/files.rs",
+            "role": "source"
+          },
+          {
+            "path": "crates/iroha_private_settlement/src/native_session/files/tests.rs",
+            "role": "test"
+          },
+          {
+            "path": "crates/iroha_private_settlement/src/native_session/tests.rs",
+            "role": "test"
+          },
+          {
+            "path": "crates/iroha_private_settlement/src/wallet_store.rs",
+            "role": "source"
+          },
+          {
+            "path": "crates/iroha_private_settlement/src/wallet_store/test_fixture.rs",
+            "role": "source"
+          },
+          {
+            "path": "crates/iroha_private_settlement/src/wallet_store/tests.rs",
+            "role": "test"
+          },
+          {
             "path": "crates/iroha_torii/src/private_settlement.rs",
             "role": "source"
           },
@@ -2391,6 +2617,10 @@
           },
           {
             "path": "integration_tests/tests/nexus/atomic_private_settlement_onecall/wallet.rs",
+            "role": "test"
+          },
+          {
+            "path": "integration_tests/tests/nexus/atomic_private_settlement_wallet_input.rs",
             "role": "test"
           },
           {
@@ -2574,6 +2804,11 @@
       "engine": "fastpq-q77"
     },
     {
+      "path": "crates/fastpq_prover/src/gadgets/rns_chain_air/integer.rs",
+      "engine": "fastpq-q77",
+      "note": "test-only independent integer-oracle modulus"
+    },
+    {
       "path": "crates/fastpq_prover/src/proof.rs",
       "engine": "fastpq-legacy-replay"
     },
@@ -2608,19 +2843,12 @@
       "note": "spelled u64::MAX - u32::MAX as u64 + 1 over two lines"
     },
     {
-      "path": "crates/ivm/src/field.rs",
-      "engine": null,
-      "note": "IVM vector field opcodes; execution semantics, not a proof engine"
+      "path": "crates/iroha_execution_stark/src/field.rs",
+      "engine": "iroha-execution-stark"
     },
     {
-      "path": "crates/ivm/tests/field_ops.rs",
-      "engine": null,
-      "note": "IVM field opcode tests"
-    },
-    {
-      "path": "crates/kaigi_zk/src/relation_v1.rs",
-      "engine": null,
-      "note": "Kaigi relation digest domain constant; Halo2 family"
+      "path": "crates/ivm/src/ivm/baseline/field.rs",
+      "note": "frozen baseline engine's FADD/FSUB/FMUL/FINV opcode arithmetic, restored from the pre-C10 anchor 77600a4840; no proof engine"
     }
   ],
   "retained_utilities": [
@@ -2863,10 +3091,6 @@
           "role": "source"
         },
         {
-          "path": "crates/fastpq_prover/src/backend/phased_trace.rs",
-          "role": "source"
-        },
-        {
           "path": "crates/fastpq_prover/src/backend/tests.rs",
           "role": "test"
         },
@@ -2937,12 +3161,40 @@
           "role": "cli"
         },
         {
+          "path": "crates/fastpq_prover/src/goldilocks_prefix_tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/fastpq_prover/src/goldilocks_prepared_forward_tests.rs",
+          "role": "test"
+        },
+        {
           "path": "crates/fastpq_prover/src/goldilocks_transform.rs",
           "role": "source"
         },
         {
           "path": "crates/fastpq_prover/src/lib.rs",
           "role": "source"
+        },
+        {
+          "path": "crates/fastpq_prover/src/metal_completed_erase_tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/fastpq_prover/src/metal_exact_root_canonical_scan_tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/fastpq_prover/src/metal_exact_root_prefix_tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/fastpq_prover/src/metal_exact_root_readonly_tests.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/fastpq_prover/src/metal_exact_root_transaction_tests.rs",
+          "role": "test"
         },
         {
           "path": "crates/fastpq_prover/src/proof.rs",
@@ -2965,24 +3217,34 @@
           "role": "test"
         },
         {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_avx2_test_kernel.rs",
+          "role": "source"
+        },
+        {
           "path": "crates/iroha_core_privacy/tests/fastpq_phase_tree_measurement.rs",
           "role": "test"
         },
         {
           "tree": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/",
           "files": [
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_avx2_butterfly_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform_tests.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_ca_links.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_cpu_metal_geometry_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fft_scheduler_tests.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_coset.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_coset_device_tests.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_cache.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_prepared_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_replay_batch_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_forward_transform_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_full_dispatch_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_transform.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_transform_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_coset_powers_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_cache_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sample_commit_tests.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_union.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_coset_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_owner_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_shared_fft_powers_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_weighted.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_trace_replay.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_trace_replay_inverse_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs"
           ]
@@ -3332,26 +3594,52 @@
       ],
       "importers": [
         {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/initial_evaluated_column.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/transparent_stark_avx2_test_kernel.rs",
+          "role": "source"
+        },
+        {
           "tree": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/",
           "files": [
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/prover_observation.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_aggregate.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_arithmetic_fixed_basis.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_avx2_butterfly_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_ca_links.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_ca_resources.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_cpu_metal_geometry_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fft_scheduler_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_basis_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_coset.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_coset_device_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_prepared_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_replay_batch_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_forward_transform_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_initial_coalescing_resource_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_initial_readonly_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_key_joins.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_log16_fixed.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_transform.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_transform_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_coset_powers_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_cache.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resources.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_retained_rfc.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_coset_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_union.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_shared_fft_powers_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_linear_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_links.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_weighted.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_trace_replay.rs",
-            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs"
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_value_fixed_tests.rs"
           ]
         }
       ]
@@ -3395,10 +3683,6 @@
         },
         {
           "path": "crates/fastpq_prover/src/backend/compact_transfer_air.rs",
-          "role": "source"
-        },
-        {
-          "path": "crates/fastpq_prover/src/backend/extension_trace.rs",
           "role": "source"
         },
         {
@@ -3923,10 +4207,6 @@
           "role": "source"
         },
         {
-          "path": "crates/fastpq_prover/src/backend/coefficient_masking/tests.rs",
-          "role": "test"
-        },
-        {
           "path": "crates/fastpq_prover/src/backend/compact_hash_quotient.rs",
           "role": "source"
         },
@@ -3983,10 +4263,6 @@
           "role": "test"
         },
         {
-          "path": "crates/fastpq_prover/src/backend/extension_trace.rs",
-          "role": "source"
-        },
-        {
           "path": "crates/fastpq_prover/src/backend/fixed_domain.rs",
           "role": "source"
         },
@@ -4039,16 +4315,20 @@
           "role": "test"
         },
         {
-          "path": "crates/fastpq_prover/src/cyclotomic.rs",
-          "role": "source"
-        },
-        {
           "path": "crates/fastpq_prover/src/fft.rs",
           "role": "source"
         },
         {
           "path": "crates/fastpq_prover/src/proof.rs",
           "role": "source"
+        },
+        {
+          "path": "crates/fastpq_prover/tests/rns_chain_air.rs",
+          "role": "test"
+        },
+        {
+          "path": "crates/fastpq_prover/tests/rns_chain_air/extension_cases.rs",
+          "role": "test"
         }
       ]
     },
@@ -4072,14 +4352,6 @@
         {
           "path": "crates/fastpq_prover/src/backend/air_quotient.rs",
           "role": "source"
-        },
-        {
-          "path": "crates/fastpq_prover/src/backend/coefficient_masking.rs",
-          "role": "source"
-        },
-        {
-          "path": "crates/fastpq_prover/src/backend/coefficient_masking/tests.rs",
-          "role": "test"
         },
         {
           "path": "crates/fastpq_prover/src/backend/compact_axt_air.rs",
@@ -4146,10 +4418,6 @@
           "role": "test"
         },
         {
-          "path": "crates/fastpq_prover/src/backend/deep_prover_plan/tests.rs",
-          "role": "test"
-        },
-        {
           "path": "crates/fastpq_prover/src/backend/fixed_domain.rs",
           "role": "source"
         },
@@ -4164,10 +4432,6 @@
         {
           "path": "crates/fastpq_prover/src/backend/fri_fold/tests.rs",
           "role": "test"
-        },
-        {
-          "path": "crates/fastpq_prover/src/backend/masked_quotient.rs",
-          "role": "source"
         },
         {
           "path": "crates/fastpq_prover/src/backend/merkle_cache.rs",

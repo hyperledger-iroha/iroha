@@ -1,5 +1,6 @@
 //! End-point querying logic, including custom public and authenticated routes.
 mod account_alias_readers;
+mod anonymous_ballot;
 mod authority_originals;
 pub(crate) mod bounded_async_response;
 #[cfg(test)]
@@ -44,6 +45,7 @@ mod repair;
 mod reputation_journal;
 mod reserve;
 mod resource_names_state;
+mod sorafs_authority;
 pub use authority_originals::NativeAuthorityOriginalsReadV1;
 pub use resource_names_state::NativeReadHttpError;
 mod runtime_governance_client_auth;
@@ -58,6 +60,7 @@ pub use native_worker::{
 };
 mod payment_inbox;
 mod payment_return;
+mod state_rows;
 pub mod status;
 #[cfg(test)]
 mod status_http_tests;
@@ -79,12 +82,13 @@ pub use payment_return::{
 };
 pub use private_settlement::{
     FilePrivateSettlementFinality, MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES,
-    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementError,
-    PrivateSettlementFinalityStorageError, PrivateSettlementOperation,
-    PrivateSettlementReceiptError, PrivateSettlementRecovery, PrivateSettlementRequest,
-    PrivateSettlementResult, PrivateSettlementRunOptions, VerifiedPrivateSettlementAbort,
-    VerifiedPrivateSettlementOutcome, VerifiedPrivateSettlementReceipt,
-    validate_private_settlement_committee_endpoints_v1,
+    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementAdmissionError,
+    PrivateSettlementCommitAuthorityError, PrivateSettlementError,
+    PrivateSettlementFinalityStorageError, PrivateSettlementLegEvidence,
+    PrivateSettlementOperation, PrivateSettlementPhaseQuorumError, PrivateSettlementReceiptError,
+    PrivateSettlementRecovery, PrivateSettlementRequest, PrivateSettlementResult,
+    PrivateSettlementRunOptions, VerifiedPrivateSettlementAbort, VerifiedPrivateSettlementOutcome,
+    VerifiedPrivateSettlementReceipt, validate_private_settlement_committee_endpoints_v1,
 };
 pub use transaction_wait::TransactionFinalityFailure;
 pub use verified_payment::{PaymentReceiptVerificationError, VerifiedPaymentReceipt};
@@ -114,7 +118,6 @@ use crate::{
 };
 use base64::Engine as _;
 use bytes::Bytes;
-use derive_more::Display;
 use eyre::{Result, WrapErr, eyre};
 #[cfg(test)]
 use futures_util::{Stream, StreamExt};
@@ -142,7 +145,7 @@ use iroha_data_model::{
         AliasSetupReportV1, AliasTransactionPlanBodyV1, AliasTransactionPlanV1,
     },
     da::{
-        ingest::{DaIngestReceipt, DaIngestRequest, DaPinScopeV1},
+        ingest::{DaIngestReceipt, DaIngestRequest, DaPinScopeProposalV1},
         types::{BlobDigest, ExtraMetadata},
     },
     nexus::{
@@ -275,8 +278,7 @@ use iroha_torii_shared::{
     AccountOnboardingCurrentStateRequestV1, AccountOnboardingCurrentStateResponseV1,
     AccountReadResponse, ErrorEnvelope, FeeQuoteRequest as FeeQuoteWireRequest, FeeQuoteResponse,
     FeeSponsorProgramByIdRequest, NORITO_V1_WEBSOCKET_SUBPROTOCOL,
-    PipelineTransactionStatusResponse, TriggerCompletionListResponse,
-    route_catalog as torii_routes,
+    PipelineTransactionStatusResponse, route_catalog as torii_routes,
 };
 use iroha_version::codec::{DecodeVersioned as _, EncodeVersioned};
 use norito::{
@@ -346,6 +348,9 @@ const HEADER_SIGNATURE: &str = "x-iroha-signature";
 const HEADER_TIMESTAMP_MS: &str = "x-iroha-timestamp-ms";
 const HEADER_NONCE: &str = "x-iroha-nonce";
 const HEADER_WITNESS: &str = "x-iroha-witness";
+/// Single-key signer of a canonical request (`specs/account_id_commitment.md`
+/// section 6.3).
+const HEADER_PUBLIC_KEY: &str = "x-iroha-public-key";
 const HEADER_SORA_CLIENT: &str = "x-sorafs-client";
 const HEADER_SORA_NONCE: &str = "x-sorafs-nonce";
 const HEADER_OPERATOR_PUBLIC_KEY: &str = "x-iroha-operator-public-key";
@@ -358,7 +363,7 @@ const CANONICAL_REQUEST_MAX_PATH_BYTES_V1: usize = 64 * 1024;
 const CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1: usize = 36 * 1024;
 const CANONICAL_REQUEST_MAX_NONCE_BYTES_V1: usize = 256;
 const CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1: usize = 64;
-const CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1: usize = Algorithm::MlDsa.signature_payload_len();
+const CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1: usize = Algorithm::MlDsa87.signature_payload_len();
 /// Maximum decoded bytes in one canonical V1 request witness.
 pub const CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1: usize = 3 * 1024 * 1024 / 4;
 /// Maximum canonical base64 bytes in one canonical V1 request-witness header.
@@ -1478,6 +1483,11 @@ impl AccountOnboardingPlanReceiptV1 {
     /// Verify the body hash and configured-authority signature.
     #[must_use]
     pub fn verify(&self) -> bool {
+        // TODO(account-id cutover): the receipt carries no key, so the
+        // authority's key is read from its ID. The receipt then gains
+        // `authority_public_key` (`specs/account_id_commitment.md` section
+        // 6.2), bound with `body.authority.bind_signer_key` before the
+        // signature is checked.
         self.plan_hash == self.body.canonical_hash()
             && self
                 .body
@@ -2107,7 +2117,7 @@ impl AccountFaucetPolicyV1 {
         asset_definition_id: AssetDefinitionId,
         amount: Quantity,
     ) -> Result<Self> {
-        if faucet_authority.try_signatory().is_none() {
+        if faucet_authority.class() != iroha_data_model::account::AccountClass::SingleKey {
             return Err(eyre!(
                 "faucet policy authority must be a single-signatory account"
             ));
@@ -2217,6 +2227,7 @@ impl AccountAliasResolutionV1 {
 impl norito::json::JsonSerialize for AccountAliasResolutionV1 {
     fn json_serialize(&self, out: &mut String) {
         let wire = AccountAliasResolutionWireV1 {
+            rekey_from_account_id: None,
             alias: self.alias.to_string(),
             account_id: self.account_id.to_string(),
             index: self.index.map(|index| index.0),
@@ -2476,6 +2487,9 @@ impl norito::json::JsonSerialize for AccountAliasesByAccountV1 {
 #[norito(deny_unknown_fields)]
 struct AccountAliasResolveRequestWireV1 {
     alias: String,
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    rekey_from_account_id: Option<String>,
 }
 #[derive(Clone, Copy, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -2487,6 +2501,9 @@ struct AccountAliasResolveIndexRequestWireV1 {
 struct AccountAliasResolutionWireV1 {
     alias: String,
     account_id: String,
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    rekey_from_account_id: Option<String>,
     #[norito(default)]
     #[norito(skip_serializing_if = "Option::is_none")]
     index: Option<u64>,
@@ -3913,6 +3930,12 @@ fn verify_prepared_payload_signature(
     signature: &Signature,
     authority: &AccountId,
 ) -> Result<()> {
+    // TODO(account-id cutover): the prepared envelopes carry no key, so the
+    // server authority's key is read from its ID. They then carry
+    // `authority_public_key` next to the server signature, and the faucet
+    // policy the faucet authority's key (`specs/account_id_commitment.md`
+    // section 6.2); this takes that key and binds it with
+    // `authority.bind_signer_key` before verifying.
     let key = authority
         .try_signatory()
         .ok_or_else(|| eyre!("prepared transaction authority is not a single-signatory account"))?;
@@ -5536,7 +5559,7 @@ pub struct DaIngestSubmitResult {
     /// Parsed ingest receipt, when the server returns one.
     pub receipt: Option<DaIngestReceipt>,
     /// Exact durable pin scope returned for producer authorization, when present.
-    pub pin_scope: Option<DaPinScopeV1>,
+    pub pin_scope: Option<DaPinScopeProposalV1>,
     /// Rendered JSON form of the receipt for logging/persistence.
     pub receipt_json: Option<String>,
     /// Optional PDP commitment advertised via the `sora-pdp-commitment` header.
@@ -5565,7 +5588,7 @@ struct DaIngestResponsePayload {
     status: String,
     duplicate: bool,
     receipt: Option<DaIngestReceipt>,
-    pin_scope: Option<DaPinScopeV1>,
+    pin_scope: Option<DaPinScopeProposalV1>,
 }
 /// Aggregated portfolio totals returned by the UAID portfolio endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7143,8 +7166,14 @@ impl SumeragiEvidenceListFilter {
     }
 
     fn apply_to_url(self, url: &mut Url) -> Result<()> {
+        let entries = self.param_entries()?;
+        // Torii refuses a present query without a pair, and opening the serializer alone
+        // leaves a bare `?`. An unfiltered listing therefore carries no query at all.
+        if entries.is_empty() {
+            return Ok(());
+        }
         let mut query = url.query_pairs_mut();
-        for (key, value) in self.param_entries()? {
+        for (key, value) in entries {
             query.append_pair(key, &value);
         }
         Ok(())
@@ -8368,6 +8397,24 @@ mod evidence_filter_tests {
     }
 
     #[test]
+    fn evidence_filter_without_params_leaves_the_url_without_a_query() {
+        let mut url = Url::parse("http://127.0.0.1:8080/v1/sumeragi/evidence").expect("url");
+        SumeragiEvidenceListFilter::default()
+            .apply_to_url(&mut url)
+            .expect("default filter is valid");
+        // A bare `?` is a present, empty query, which Torii rejects with 400.
+        assert_eq!(url.query(), None);
+        assert_eq!(url.as_str(), "http://127.0.0.1:8080/v1/sumeragi/evidence");
+        SumeragiEvidenceListFilter {
+            limit: Some(7),
+            ..SumeragiEvidenceListFilter::default()
+        }
+        .apply_to_url(&mut url)
+        .expect("bounded filter is valid");
+        assert_eq!(url.query(), Some("limit=7"));
+    }
+
+    #[test]
     fn evidence_filter_rejects_out_of_range_pagination() {
         for limit in [0, SUMERAGI_EVIDENCE_LIST_MAX_LIMIT + 1, u32::MAX] {
             let error = SumeragiEvidenceListFilter {
@@ -9109,6 +9156,55 @@ mod evidence_http_tests {
         );
         assert_eq!(accept_headers[0].1, expected);
     }
+    #[test]
+    fn client_display_preserves_identity_endpoint_flags_and_header_privacy() {
+        use std::fmt::Write as _;
+
+        let mut builder =
+            client_with_base_url("https://example.com:1443/torii/".parse().expect("endpoint"))
+                .to_builder();
+        builder.headers.insert(
+            "authorization".into(),
+            "Bearer display-header-secret-fixture".into(),
+        );
+        let client = builder.build().expect("valid client configuration");
+        // Only the public identity and validated endpoint are printable; neither
+        // the signing key nor authentication headers are included.
+        let expected = format!(
+            "{}@https://example.com:1443/torii/",
+            client.key_pair.public_key()
+        );
+        assert_eq!(format!("{client}"), expected);
+        assert_eq!(format!("{client:>256.3}"), expected);
+        assert_eq!(format!("{client:🦀^256.3}"), expected);
+        assert_eq!(format!("{client:+#0256.3}"), expected);
+
+        struct FailingWriter;
+        impl fmt::Write for FailingWriter {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+        assert_eq!(write!(FailingWriter, "{client}"), Err(fmt::Error));
+    }
+
+    #[test]
+    fn client_display_endpoint_cannot_contain_url_credentials_query_or_fragment() {
+        // Display retains the endpoint path. The public constructor rejects URL
+        // credential fields, queries, and fragments before a Client can exist.
+        let client = client_with_base_url(base_url());
+        for endpoint in [
+            "https://display-user:display-password@example.com/torii/",
+            "https://display-user@example.com/torii/",
+            "https://example.com/torii/?token=display-query",
+            "https://example.com/torii/#display-fragment",
+        ] {
+            let mut builder = client.to_builder();
+            builder.torii_url = endpoint.parse().expect("URL fixture");
+            assert!(builder.build().is_err());
+        }
+    }
+
     #[test]
     fn client_debug_redacts_runtime_headers_and_torii_url_secrets() {
         let mut client = client_with_base_url(base_url()).to_builder();
@@ -14241,8 +14337,7 @@ pub(crate) fn test_network_id() -> NetworkId {
 ///     client.torii_url = endpoint;
 /// }
 /// ```
-#[derive(Clone, Display)]
-#[display("{}@{torii_url}", key_pair.public_key())]
+#[derive(Clone)]
 pub struct Client {
     /// Human-readable business chain label used by APIs that explicitly carry a [`ChainId`].
     pub(crate) chain: ChainId,
@@ -14556,6 +14651,34 @@ impl PreparedTransactionPayload {
         self.bytes.as_ref()
     }
 }
+
+/// Writes Torii's `Vec<Vec<u8>>` body directly from the already signed carriers.
+struct PreparedTransactionBatch<'a>(&'a [PreparedTransactionPayload]);
+
+impl norito::NoritoSchema for PreparedTransactionBatch<'_> {
+    fn nominal_name() -> String {
+        Vec::<Vec<u8>>::nominal_name()
+    }
+
+    fn frame_name() -> String {
+        Vec::<Vec<u8>>::frame_name()
+    }
+}
+
+impl norito::core::SerializePayload for PreparedTransactionBatch<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        norito::core::write_element_sequence::<&[u8], _>(
+            writer,
+            self.0.iter().map(PreparedTransactionPayload::as_bytes),
+        )
+    }
+}
+
+// Minor-0 frames include padding derived from the root type's alignment.
+const _: () = assert!(
+    std::mem::align_of::<PreparedTransactionBatch<'_>>() == std::mem::align_of::<Vec<Vec<u8>>>()
+);
+
 impl AccountClient {
     /// Borrow the exact account authority bound to this context.
     #[must_use]
@@ -14657,6 +14780,16 @@ impl OperatorClient {
     #[must_use]
     pub fn endpoint(&self) -> &Url {
         &self.context.torii_url
+    }
+}
+impl fmt::Display for Client {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}@{}",
+            self.key_pair.public_key(),
+            self.torii_url
+        )
     }
 }
 impl fmt::Debug for Client {
@@ -14848,6 +14981,7 @@ impl Client {
                 HEADER_TIMESTAMP_MS,
                 HEADER_NONCE,
                 HEADER_WITNESS,
+                HEADER_PUBLIC_KEY,
             ]
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
@@ -15033,11 +15167,27 @@ impl Client {
         let account = canonical_request_account_header_value(&self.account)?;
         let signature_b64 = canonical_request_signature_header_value(&signature)?;
         let timestamp = canonical_request_timestamp_header_value(timestamp_ms)?;
+        // A single-key account names its signing key, which Torii verifies
+        // the signature with instead of deriving a key from the account
+        // (`specs/account_id_commitment.md` section 6.3). Torii treats the
+        // header as optional until the cutover. A multisig account
+        // authenticates with `X-Iroha-Witness` and sends no key.
+        let public_key =
+            if self.account.class() == iroha_data_model::account::AccountClass::SingleKey {
+                Some(canonical_request_public_key_header_value(
+                    self.key_pair.public_key(),
+                )?)
+            } else {
+                None
+            };
         let mut headers = self.headers_without_canonical_account_auth();
         headers.insert(HEADER_ACCOUNT.to_owned(), account);
         headers.insert(HEADER_SIGNATURE.to_owned(), signature_b64);
         headers.insert(HEADER_TIMESTAMP_MS.to_owned(), timestamp);
         headers.insert(HEADER_NONCE.to_owned(), nonce);
+        if let Some(public_key) = public_key {
+            headers.insert(HEADER_PUBLIC_KEY.to_owned(), public_key);
+        }
         Ok(headers)
     }
     fn enforce_alias_policy(&self, response: &Response<Vec<u8>>) -> Result<()> {
@@ -15358,16 +15508,27 @@ impl AccountClient {
         self.ensure_transaction_signing_domain(&payload)
             .map_err(SdkError::from)?;
         let client = self.client();
-        let signatory = payload
+        // The context key must be the authority's single key
+        // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+        // section 6.2).
+        if let Err(error) = payload
             .authority
-            .try_signatory()
-            .ok_or_else(|| TransactionSigningError::AuthorityNotDirect {
+            .bind_signer_key(client.key_pair.public_key())
+        {
+            let not_direct = || TransactionSigningError::AuthorityNotDirect {
                 authority: payload.authority.clone(),
-            })
-            .map_err(SdkError::from)?;
-        if signatory != client.key_pair.public_key() {
+            };
+            if let iroha_data_model::account::SignerKeyError::NotSingleKey(_) = error {
+                return Err(not_direct().into());
+            }
+            // TODO(account-id cutover): an ID no longer yields a key, so
+            // `KeyMismatch` then names the expected authority instead of its
+            // key.
+            let Some(expected) = payload.authority.try_signatory() else {
+                return Err(not_direct().into());
+            };
             return Err(TransactionSigningError::KeyMismatch {
-                expected: signatory.clone(),
+                expected: expected.clone(),
                 actual: client.key_pair.public_key().clone(),
             }
             .into());
@@ -15411,6 +15572,11 @@ impl AccountClient {
                 "fee-quote witness subject differs from the payload authority"
             ));
         }
+        // TODO(account-id cutover): an ID no longer carries its policy. The
+        // witness then carries `policy` (`CanonicalRequestWitnessV1`,
+        // `specs/account_id_commitment.md` section 6.3), bound here with
+        // `payload.authority().bind_signer_policy(Some(&witness.policy))`, and
+        // its entries name members by index.
         let AccountController::Multisig(policy) = payload.authority().controller() else {
             return Err(eyre!(
                 "multisig-witness fee quoting requires a multisig payload authority"
@@ -16074,11 +16240,8 @@ impl AccountClient {
             .iter()
             .map(PreparedTransactionPayload::hash)
             .collect::<Vec<_>>();
-        let body = payloads
-            .iter()
-            .map(|payload| payload.as_bytes().to_vec())
-            .collect::<Vec<_>>();
-        let body = to_bytes(&body).wrap_err("failed to encode transaction batch as Norito")?;
+        let body = to_bytes(&PreparedTransactionBatch(payloads))
+            .wrap_err("failed to encode transaction batch as Norito")?;
         let mut request = client
             .default_request(
                 HttpMethod::POST,
@@ -16362,8 +16525,15 @@ impl Client {
             Err(QueryError::Sdk(error)) => return Err(error.into()),
             Err(QueryError::Other(error)) => return Err(error),
         };
-        match rejection_reason_from_transaction_details(&details, hash, entrypoint_hash) {
-            Ok(reason) => Ok(Some(TxConfirmationStatus::Rejected(Some(reason)))),
+        match profiled_rejection_from_transaction_details(&details, hash, entrypoint_hash) {
+            Ok(
+                iroha_data_model::block::execution_output::ProfiledTransactionRejection::Baseline(
+                    reason,
+                ),
+            ) => Ok(Some(TxConfirmationStatus::Rejected(Some(reason)))),
+            Ok(iroha_data_model::block::execution_output::ProfiledTransactionRejection::C10(
+                reason,
+            )) => Err(tx_confirmation_final_report(eyre::Report::new(reason))),
             Err(error) => {
                 warn!(
                     %hash,
@@ -16589,54 +16759,40 @@ impl Client {
         self.fetch_transaction_status_response_with_scope(hash, Some("global"))
             .await
     }
-    /// Operator-signed GET `/v1/triggers/completed` — list historical trigger completions from
-    /// committed blocks.
+    /// Operator-signed GET `/v1/triggers/completed` — one page of trigger completions
+    /// persisted in committed execution outputs, newest first by `block_height`,
+    /// `output_index` and `completion_index`.
+    ///
+    /// The route is a history collection of the Torii collection contract
+    /// (`specs/torii/collection_queries.md`): `query` carries `filter`, `select`,
+    /// `limit` and `cursor`, while `sort`, `include_total` and `aggregate` are
+    /// rejected before dispatch. Rows hold `block_height`, `output_index`,
+    /// `completion_index`, `trigger_id`, `trigger_execution_hash`,
+    /// `entrypoint_index` (number or null), `step_index`, `outcome` (`Success` or
+    /// `Failure`) and `message` (string or null). A page has a bounded scan budget,
+    /// so it may hold fewer than `limit` rows, or none, and still carry a
+    /// `next_cursor`: pass it back with [`ListQuery::next_page`] until it is absent.
+    ///
+    /// [`ListQuery::next_page`]: crate::collections::ListQuery::next_page
     ///
     /// # Errors
-    /// Returns an error if the HTTP request fails, the response has an unexpected content type,
-    /// or the typed JSON payload cannot be decoded.
-    #[allow(clippy::too_many_arguments)]
+    /// Returns an error if the query is invalid, the HTTP request fails, the response
+    /// has an unexpected content type, or the JSON page cannot be decoded.
     pub fn get_trigger_completions(
         &self,
-        trigger_id: Option<&str>,
-        entrypoint_hash: Option<&str>,
-        outcome: Option<&str>,
-        from_height: Option<u64>,
-        to_height: Option<u64>,
-        limit: Option<u64>,
-        scan_limit_blocks: Option<u64>,
-    ) -> Result<TriggerCompletionListResponse> {
+        query: &crate::collections::ListQuery,
+    ) -> Result<crate::collections::Page<norito::json::Value>> {
+        crate::collections::validate_trigger_completions_query(query)?;
         let mut url = join_torii_url(&self.torii_url, "v1/triggers/completed");
-        {
-            let mut query = url.query_pairs_mut();
-            if let Some(trigger_id) = trigger_id {
-                query.append_pair("id", trigger_id);
-            }
-            if let Some(entrypoint_hash) = entrypoint_hash {
-                query.append_pair("entrypoint_hash", entrypoint_hash);
-            }
-            if let Some(outcome) = outcome {
-                query.append_pair("outcome", outcome);
-            }
-            if let Some(from_height) = from_height {
-                query.append_pair("from_height", &from_height.to_string());
-            }
-            if let Some(to_height) = to_height {
-                query.append_pair("to_height", &to_height.to_string());
-            }
-            if let Some(limit) = limit {
-                query.append_pair("limit", &limit.to_string());
-            }
-            if let Some(scan_limit_blocks) = scan_limit_blocks {
-                query.append_pair("scan_limit_blocks", &scan_limit_blocks.to_string());
-            }
+        for (name, value) in query.to_query_pairs()? {
+            url.query_pairs_mut().append_pair(name, &value);
         }
         let builder = self
             .operator_signed_request(HttpMethod::GET, url, Vec::new())?
             .header("Accept", APPLICATION_JSON);
         let resp = self.send_builder(builder)?;
         match resp.status() {
-            StatusCode::OK | StatusCode::ACCEPTED => {
+            StatusCode::OK => {
                 Self::parse_typed_json_ok_response(&resp, "Failed to get trigger completions")
             }
             status => Err(eyre!(
@@ -16667,7 +16823,10 @@ impl Client {
     /// terminal hints and every non-final status continue polling; callers cannot weaken this
     /// first-release finality rule. HTTP 429 backpressure repeats only the status read within
     /// the original deadline, respecting Torii's delta-seconds `Retry-After` when present.
-    /// It never resubmits the transaction. Other HTTP and malformed-response errors fail.
+    /// A transient transport failure of the read (a refused, reset or prematurely closed
+    /// connection, or a transport timeout) repeats it at the poll interval. Neither resubmits
+    /// the transaction, and an exhausted deadline reports the last read error. Other
+    /// transport, HTTP and malformed-response errors fail at once.
     /// One absolute monotonic deadline bounds every status dispatch, polling sleep and
     /// outcome admission, shortened by any earlier context request deadline. Explicit
     /// zero timeout fails unresolved without a read; use the one-shot status API for
@@ -16689,9 +16848,9 @@ impl Client {
     /// Wait for this configured peer to report the exact transaction as state-resolved `Applied`.
     ///
     /// Every request explicitly uses local scope; no fanout or submission occurs. Cached
-    /// observations remain pending. One absolute deadline includes transport, decoding and
-    /// backpressure waits. A local rejection or expiry fails this peer observation without
-    /// creating an authoritative global [`TransactionFinalityFailure`].
+    /// observations remain pending. One absolute deadline includes transport, decoding,
+    /// backpressure and transient-transport repeats. A local rejection or expiry fails this
+    /// peer observation without creating an authoritative global [`TransactionFinalityFailure`].
     ///
     /// # Errors
     /// Returns binding, transport, malformed status, local terminal observation or deadline errors.
@@ -17810,6 +17969,7 @@ impl Client {
         ensure_typed_account_alias_is_canonical(alias, "alias")?;
         let url = join_torii_url(&self.torii_url, "v1/aliases/resolve");
         let body = norito::json::to_vec(&AccountAliasResolveRequestWireV1 {
+            rekey_from_account_id: None,
             alias: alias.to_string(),
         })?;
         let response = self.send_builder(
@@ -17839,6 +17999,7 @@ impl Client {
         ensure_typed_account_alias_is_canonical(alias, "alias")?;
         let url = join_torii_url(&self.torii_url, "v1/aliases/resolve");
         let body = norito::json::to_vec(&AccountAliasResolveRequestWireV1 {
+            rekey_from_account_id: None,
             alias: alias.to_string(),
         })?;
         let request = self
@@ -18417,7 +18578,7 @@ impl Client {
             manifest_bytes,
         )
     }
-    /// Add the client's signature over an exact pin scope returned for a prepared request.
+    /// Verify the prepared receipt's commitment before signing its pin scope.
     ///
     /// The original request is left unchanged. The returned clone retains the original
     /// request authorization and adds the post-ingest scope witness needed to finalize it.
@@ -18429,19 +18590,26 @@ impl Client {
     pub fn authorize_da_pin_scope(
         &self,
         request: &DaIngestRequest,
-        scope: &DaPinScopeV1,
+        scope: &DaPinScopeProposalV1,
+        receipt: &DaIngestReceipt,
+        operator: &PublicKey,
     ) -> Result<DaIngestRequest> {
         let mut authorized_request = request.clone();
-        authorized_request
-            .try_add_pin_scope_signature(scope, &self.key_pair)
-            .wrap_err("failed to authorize DA pin scope")?;
+        crate::da::authorize_da_pin_receipt(
+            &mut authorized_request,
+            scope,
+            receipt,
+            operator,
+            self.network_id,
+            &self.account,
+            &self.key_pair,
+        )?;
         Ok(authorized_request)
     }
-    /// Authorize an exact pin scope and retry the prepared DA ingest request once.
+    /// Check the prepared receipt, authorize its exact pin scope and submit the request once.
     ///
-    /// This method performs one HTTP submission and returns its response even when Torii still
-    /// reports `pending_pin_authorization`; callers can gather additional controller witnesses
-    /// explicitly without entering an unbounded retry loop.
+    /// This method submits once and requires Torii to acknowledge the authorized receipt.
+    /// Supply the trusted Torii receipt public key independently of the HTTP response.
     ///
     /// # Errors
     ///
@@ -18450,14 +18618,16 @@ impl Client {
     pub fn authorize_and_retry_da_ingest(
         &self,
         request: &DaIngestRequest,
-        scope: &DaPinScopeV1,
+        scope: &DaPinScopeProposalV1,
+        receipt: &DaIngestReceipt,
+        operator: &PublicKey,
     ) -> Result<DaIngestSubmitResult> {
-        self.authorize_and_retry_da_ingest_with_request(request, scope)
+        self.authorize_and_retry_da_ingest_with_request(request, scope, receipt, operator)
             .map(|(result, _)| result)
     }
     /// Submit a DA blob to `/v1/da/ingest` and return the Torii receipt.
     ///
-    /// This is equivalent to running `iroha da submit` with the provided parameters.
+    /// Supply the trusted receipt public key for the selected Torii endpoint.
     ///
     /// # Errors
     ///
@@ -18468,9 +18638,10 @@ impl Client {
         params: &DaIngestParams,
         metadata: ExtraMetadata,
         manifest_bytes: Option<Vec<u8>>,
+        operator: &PublicKey,
     ) -> Result<DaIngestSubmitResult> {
         let request = self.build_da_ingest_request(payload, params, metadata, manifest_bytes)?;
-        self.submit_prepared_da_request(&request)
+        self.submit_prepared_da_request(&request, operator)
     }
     /// Build and persist a DA ingest request without submitting it to Torii.
     ///
@@ -18494,7 +18665,8 @@ impl Client {
     }
     /// Submit a DA ingest request and persist the CLI-compatible artefacts.
     ///
-    /// Writes `da_request.{norito,json}` and, when present, `da_receipt.{norito,json}` plus
+    /// Authenticates the receipt against the supplied operator key and writes
+    /// `da_request.{norito,json}` and, when present, `da_receipt.{norito,json}` plus
     /// `da_response_headers.json` into `output_dir`, mirroring `iroha da submit`.
     ///
     /// # Errors
@@ -18508,11 +18680,13 @@ impl Client {
         metadata: ExtraMetadata,
         manifest_bytes: Option<Vec<u8>>,
         output_dir: impl AsRef<Path>,
+        operator: &PublicKey,
     ) -> Result<(DaIngestSubmitResult, DaIngestPersistedPaths)> {
         let request = self.build_da_ingest_request(payload, params, metadata, manifest_bytes)?;
         // Persist the request up front so the caller retains the Norito bytes even if submit fails.
         Self::persist_da_ingest_artifacts(&request, None, None, &output_dir)?;
-        let (result, authorized_request) = self.submit_prepared_da_request_with_retry(&request)?;
+        let (result, authorized_request) =
+            self.submit_prepared_da_request_with_retry(&request, operator)?;
         let persisted_request = authorized_request.as_ref().unwrap_or(&request);
         let persisted = Self::persist_da_ingest_artifacts(
             persisted_request,
@@ -18525,20 +18699,28 @@ impl Client {
     fn submit_prepared_da_request(
         &self,
         request: &DaIngestRequest,
+        operator: &PublicKey,
     ) -> Result<DaIngestSubmitResult> {
-        self.submit_prepared_da_request_with_retry(request)
+        self.submit_prepared_da_request_with_retry(request, operator)
             .map(|(result, _)| result)
     }
     fn submit_prepared_da_request_with_retry(
         &self,
         request: &DaIngestRequest,
+        operator: &PublicKey,
     ) -> Result<(DaIngestSubmitResult, Option<DaIngestRequest>)> {
         let prepared_result = self.submit_prepared_da_request_once(request)?;
         if prepared_result.status == "accepted" {
             let scope = prepared_result.pin_scope.as_ref().ok_or_else(|| {
                 eyre!("Torii returned `accepted` without the durable DA pin scope")
             })?;
-            Self::validate_da_ingest_scoped_response(request, scope, &prepared_result)?;
+            let receipt =
+                Self::validate_da_ingest_scoped_response(request, scope, &prepared_result)?;
+            eyre::ensure!(
+                prepared_result.duplicate || !request.pin_scope_signatures.is_empty(),
+                "Torii accepted a new DA publication without producer pin authorization"
+            );
+            crate::da::verify_da_pin_receipt(request, scope, receipt, operator)?;
             return Ok((prepared_result, None));
         }
         if prepared_result.status != "pending_pin_authorization" {
@@ -18547,26 +18729,19 @@ impl Client {
                 prepared_result.status
             ));
         }
+        eyre::ensure!(
+            request.pin_scope_signatures.is_empty(),
+            "Torii returned pending after producer pin authorization"
+        );
         let scope = prepared_result.pin_scope.as_ref().ok_or_else(|| {
             eyre!("Torii returned `pending_pin_authorization` without a DA pin scope")
         })?;
-        Self::validate_da_ingest_scoped_response(request, scope, &prepared_result)?;
+        let receipt = Self::validate_da_ingest_scoped_response(request, scope, &prepared_result)?;
         let (finalized_result, authorized_request) =
-            self.authorize_and_retry_da_ingest_with_request(request, scope)?;
-        if finalized_result.status != "accepted"
-            && finalized_result.status != "pending_pin_authorization"
-        {
+            self.authorize_and_retry_da_ingest_with_request(request, scope, receipt, operator)?;
+        if finalized_result.pdp_commitment != prepared_result.pdp_commitment {
             return Err(eyre!(
-                "Torii returned unexpected DA ingest status `{}` after pin authorization",
-                finalized_result.status
-            ));
-        }
-        if finalized_result.pin_scope != prepared_result.pin_scope
-            || finalized_result.receipt != prepared_result.receipt
-            || finalized_result.pdp_commitment != prepared_result.pdp_commitment
-        {
-            return Err(eyre!(
-                "Torii changed the durable DA receipt, pin scope, or PDP commitment during pin authorization"
+                "Torii changed the PDP commitment during pin authorization"
             ));
         }
         Ok((finalized_result, Some(authorized_request)))
@@ -18574,18 +18749,28 @@ impl Client {
     fn authorize_and_retry_da_ingest_with_request(
         &self,
         request: &DaIngestRequest,
-        scope: &DaPinScopeV1,
+        scope: &DaPinScopeProposalV1,
+        receipt: &DaIngestReceipt,
+        operator: &PublicKey,
     ) -> Result<(DaIngestSubmitResult, DaIngestRequest)> {
-        let authorized_request = self.authorize_da_pin_scope(request, scope)?;
+        let authorized_request = self.authorize_da_pin_scope(request, scope, receipt, operator)?;
         let result = self.submit_prepared_da_request_once(&authorized_request)?;
-        Self::validate_da_ingest_scoped_response(request, scope, &result)?;
+        eyre::ensure!(
+            result.status == "accepted",
+            "Torii failed to accept the authorized DA pin scope"
+        );
+        if Self::validate_da_ingest_scoped_response(request, scope, &result)? != receipt {
+            return Err(eyre!(
+                "Torii changed the durable DA receipt during pin authorization"
+            ));
+        }
         Ok((result, authorized_request))
     }
-    fn validate_da_ingest_scoped_response(
+    fn validate_da_ingest_scoped_response<'a>(
         request: &DaIngestRequest,
-        expected_scope: &DaPinScopeV1,
-        result: &DaIngestSubmitResult,
-    ) -> Result<()> {
+        expected_scope: &DaPinScopeProposalV1,
+        result: &'a DaIngestSubmitResult,
+    ) -> Result<&'a DaIngestReceipt> {
         if result.status != "accepted" && result.status != "pending_pin_authorization" {
             return Err(eyre!(
                 "Torii returned unexpected DA ingest status `{}` for a scoped response",
@@ -18606,59 +18791,49 @@ impl Client {
             .receipt
             .as_ref()
             .ok_or_else(|| eyre!("Torii scoped DA ingest response is missing its receipt"))?;
-        let receipt_matches_request = (
-            &receipt.client_blob_id,
-            receipt.lane_id,
-            receipt.epoch,
-            &receipt.blob_hash,
-        ) == (
-            &request.client_blob_id,
-            request.lane_id,
-            request.epoch,
-            &request.payload_hash,
-        );
-        let receipt_matches_scope = receipt.storage_ticket == expected_scope.storage_ticket
-            && receipt.manifest_hash.as_bytes() == expected_scope.manifest_hash.as_bytes();
-        if !receipt_matches_request || !receipt_matches_scope {
+        if !receipt.matches_request_and_pin_scope(request, expected_scope) {
             return Err(eyre!(
                 "Torii DA receipt does not match the submitted request and exact pin scope"
             ));
         }
-        if result.pdp_commitment.as_ref().is_some_and(|commitment| {
-            commitment.manifest_digest != *expected_scope.manifest_hash.as_bytes()
-                || commitment.payload_len != request.total_size
-        }) {
-            return Err(eyre!(
-                "Torii PDP commitment does not match the submitted request and exact pin scope"
-            ));
+        if let Some(header) = &result.pdp_commitment {
+            eyre::ensure!(
+                Some(header) == crate::da::receipt_pdp_commitment(receipt)?.as_ref(),
+                "Torii PDP header differs from the signed DA receipt"
+            );
         }
-        Ok(())
+        Ok(receipt)
     }
     fn submit_prepared_da_request_once(
         &self,
         request: &DaIngestRequest,
     ) -> Result<DaIngestSubmitResult> {
-        let body =
-            norito::json::to_vec(request).wrap_err("failed to encode DA ingest request JSON")?;
-        let url = join_torii_url(&self.torii_url, "v1/da/ingest");
-        let response = self
-            .account_signed_request(HttpMethod::POST, url, body)?
-            .header("Content-Type", APPLICATION_JSON)
-            .header("Accept", APPLICATION_JSON)
-            .build()?;
-        let response = self.send_prepared_request(response)?;
-        let status_code = response.status();
-        if status_code != StatusCode::ACCEPTED && status_code != StatusCode::OK {
-            return Err(
-                ResponseReport::with_msg("failed to submit DA ingest request", &response)
+        let url = join_torii_url(
+            &self.torii_url,
+            torii_routes::data_availability::INGEST.path(),
+        );
+        let (bytes, pdp_header) =
+            data_availability::submit_ingest_phase(&url, request, |endpoint, body| {
+                let request = self
+                    .account_signed_request(HttpMethod::POST, endpoint.clone(), body)?
+                    .header("Content-Type", APPLICATION_JSON)
+                    .header("Accept", APPLICATION_JSON)
+                    .max_response_bytes(crate::da::DA_INGEST_RESPONSE_MAX_BYTES_V1)
+                    .build()?;
+                let response = self.send_prepared_request(request)?;
+                if !matches!(response.status(), StatusCode::ACCEPTED | StatusCode::OK) {
+                    return Err(ResponseReport::with_msg(
+                        "failed to submit DA ingest request",
+                        &response,
+                    )
                     .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
-        }
-        let (payload, receipt_json, pdp_commitment) = Self::decode_da_ingest_response(
-            response.body(),
-            response.headers().get(PDP_COMMITMENT_HEADER),
-        )?;
+                    .into());
+                }
+                let header = response.headers().get(PDP_COMMITMENT_HEADER).cloned();
+                Ok((response.into_body(), header))
+            })?;
+        let (payload, receipt_json, pdp_commitment) =
+            Self::decode_da_ingest_response(&bytes, pdp_header.as_ref())?;
         Ok(DaIngestSubmitResult {
             status: payload.status,
             duplicate: payload.duplicate,
@@ -18740,7 +18915,7 @@ impl Client {
                 let headers_path = pdp_commitment
                     .map(|commitment| -> Result<_> {
                         let mut headers = JsonMap::new();
-                        let encoded = to_bytes(commitment)
+                        let encoded = norito::encode_canonical(commitment)
                             .wrap_err("failed to encode PDP commitment for header JSON")?;
                         headers.insert(
                             PDP_COMMITMENT_HEADER.into(),
@@ -20614,6 +20789,71 @@ impl Client {
         }
         Ok(code)
     }
+    /// Read a signed C10 manifest and verify it against the caller's network, artifact and host.
+    ///
+    /// # Errors
+    /// Returns an error if the server lacks the representation, or any requested identity differs.
+    pub fn get_c10_contract_manifest(
+        &self,
+        artifact_id: &iroha_data_model::smart_contract::ContractArtifactId,
+        expected_host: iroha_data_model::runtime::definition::DefinitionId,
+        expected_abi: iroha_crypto::Hash,
+        context: &norito::core::DecodeBudgetContext,
+    ) -> Result<iroha_data_model::ivm_c10::ContractManifestC10V1> {
+        use iroha_data_model::ivm_c10::manifest::{
+            REGISTERED_MANIFEST_MEDIA_TYPE, RegisteredManifestC10V1,
+        };
+        let path = format!(
+            "v1/contracts/artifacts/{}/{}",
+            artifact_id.dataspace_id.as_u64(),
+            hex::encode(artifact_id.code_hash.as_ref())
+        );
+        let url = join_torii_url(&self.torii_url, &path);
+        let response = self.send_builder(
+            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
+                .header("Accept", REGISTERED_MANIFEST_MEDIA_TYPE)
+                .max_response_bytes(CONTRACT_CODE_ARTIFACT_RESPONSE_MAX_BYTES),
+        )?;
+        Self::ensure_response_status(
+            &response,
+            StatusCode::OK,
+            "Failed to get C10 contract manifest",
+            " ",
+        )?;
+        if response.body().len() > CONTRACT_CODE_ARTIFACT_RESPONSE_MAX_BYTES
+            || response
+                .headers()
+                .get("content-type")
+                .map(|value| value.as_bytes())
+                != Some(REGISTERED_MANIFEST_MEDIA_TYPE.as_bytes())
+        {
+            return Err(eyre!("invalid C10 contract manifest representation"));
+        }
+        let registered: RegisteredManifestC10V1 = norito::json::from_slice(response.body())?;
+        if registered.network_id != self.network_id
+            || registered.artifact_id != *artifact_id
+            || registered.host_profile != expected_host
+            || registered.manifest.abi_hash != Some(expected_abi)
+            || registered.manifest.code_hash != Some(artifact_id.code_hash)
+        {
+            return Err(eyre!(
+                "C10 registry response differs from the requested network, artifact or host"
+            ));
+        }
+        let provenance = registered
+            .manifest
+            .provenance
+            .as_ref()
+            .ok_or_else(|| eyre!("C10 manifest has no provenance"))?;
+        let frame = registered
+            .manifest
+            .signature_payload_bytes(context, CONTRACT_CODE_ARTIFACT_RESPONSE_MAX_BYTES)?;
+        provenance
+            .signature
+            .verify(&provenance.signer, &frame)
+            .wrap_err("C10 manifest provenance does not authenticate the response")?;
+        Ok(registered.manifest)
+    }
     /// Account-signed GET of the manifest for one exact network and dataspace artifact.
     ///
     /// # Errors
@@ -21584,6 +21824,60 @@ impl Client {
             .send_blocking()?;
         Self::decode_json_ok(resp, "Failed to propose runtime upgrade")
     }
+    /// POST `/v1/runtime/upgrades/draft`: the node drafts, from its release catalog and the
+    /// committed selection, the change set that activates its release addition `addition` from
+    /// `effective_height`, with `qualification_hex` the 32-byte hex digest of the qualification
+    /// evidence. The response is `{"id_hex": …, "change_set": …}`.
+    ///
+    /// # Errors
+    /// Returns an error if operator signing or the HTTP request fails, the node refuses the draft
+    /// (the addition is not one of its release, or its activation does not apply to the committed
+    /// selection), or JSON deserialization fails.
+    pub fn post_runtime_draft_upgrade_json(
+        &self,
+        addition: &str,
+        effective_height: u64,
+        qualification_hex: &str,
+    ) -> Result<norito::json::Value> {
+        let url = join_torii_url(&self.torii_url, "v1/runtime/upgrades/draft");
+        let body = norito::json::to_vec(&norito::json!({
+            "addition": addition,
+            "effective_height": effective_height,
+            "qualification_hex": qualification_hex,
+        }))?;
+        let resp = self.send_builder(
+            self.operator_signed_request(HttpMethod::POST, url, body)?
+                .header("Content-Type", APPLICATION_JSON),
+        )?;
+        Self::decode_json_ok(resp, "Failed to draft runtime upgrade")
+    }
+    /// POST `/v1/runtime/migrations/draft`: the node drafts, from its release catalog and the
+    /// committed selection, the change set of one `step` (`start`, `cut_over` or `retire`) of a
+    /// migration its release compiles.
+    ///
+    /// # Errors
+    /// Returns an error if operator signing or the HTTP request fails, the response is non-OK, or
+    /// JSON deserialization fails.
+    pub fn post_runtime_draft_migration_json(
+        &self,
+        migration: &str,
+        step: &str,
+        effective_height: u64,
+        qualification_hex: &str,
+    ) -> Result<norito::json::Value> {
+        let url = join_torii_url(&self.torii_url, "v1/runtime/migrations/draft");
+        let body = norito::json::to_vec(&norito::json!({
+            "migration": migration,
+            "step": step,
+            "effective_height": effective_height,
+            "qualification_hex": qualification_hex,
+        }))?;
+        let resp = self.send_builder(
+            self.operator_signed_request(HttpMethod::POST, url, body)?
+                .header("Content-Type", APPLICATION_JSON),
+        )?;
+        Self::decode_json_ok(resp, "Failed to draft runtime migration step")
+    }
     /// POST `/v1/runtime/upgrades/cancel/:id` (change-set id hex in path); the response drafts the
     /// SORA Parliament proposal that withdraws the scheduled change set.
     ///
@@ -21614,6 +21908,51 @@ impl Client {
                 .header("Content-Type", APPLICATION_JSON),
         )?;
         Self::decode_json_ok(resp, "Failed to attest runtime upgrade")
+    }
+    /// GET `/v1/runtime/boundaries`: the root's checkpoint policy, ratified adoption anchor and
+    /// startup floors, the history boundary they set, and the upgrade checkpoint and checkpoints
+    /// this node holds.
+    ///
+    /// # Errors
+    /// Returns an error if operator signing or the HTTP request fails, the response is non-OK, or
+    /// JSON deserialization fails.
+    pub fn get_runtime_boundaries_json(&self) -> Result<norito::json::Value> {
+        let url = join_torii_url(&self.torii_url, "v1/runtime/boundaries");
+        let resp = self.send_builder(
+            self.operator_signed_request(HttpMethod::GET, url, Vec::new())?
+                .header("Accept", APPLICATION_JSON),
+        )?;
+        Self::decode_json_ok(resp, "Failed to get runtime boundaries")
+    }
+    /// POST `/v1/runtime/boundaries/anchor/attest`: the node derives the adoption record from its
+    /// own store and returns it with its statement, signed with its validator key.
+    ///
+    /// # Errors
+    /// Returns an error if operator signing or the HTTP request fails, the response is non-OK, or
+    /// JSON deserialization fails.
+    pub fn post_runtime_attest_anchor_json(&self) -> Result<norito::json::Value> {
+        let url = join_torii_url(&self.torii_url, "v1/runtime/boundaries/anchor/attest");
+        let resp = self.send_builder(
+            self.operator_signed_request(HttpMethod::POST, url, Vec::new())?
+                .header("Content-Type", APPLICATION_JSON),
+        )?;
+        Self::decode_json_ok(resp, "Failed to attest the runtime adoption anchor")
+    }
+    /// POST `/v1/runtime/boundaries/floor/attest`: the node states the startup floor at `height`
+    /// from its own history and returns it with its statement, signed with its validator key,
+    /// while it holds a checkpoint at that height.
+    ///
+    /// # Errors
+    /// Returns an error if operator signing or the HTTP request fails, the response is non-OK, or
+    /// JSON deserialization fails.
+    pub fn post_runtime_attest_floor_json(&self, height: u64) -> Result<norito::json::Value> {
+        let url = join_torii_url(&self.torii_url, "v1/runtime/boundaries/floor/attest");
+        let body = norito::json::to_vec(&norito::json!({ "height": height }))?;
+        let resp = self.send_builder(
+            self.operator_signed_request(HttpMethod::POST, url, body)?
+                .header("Content-Type", APPLICATION_JSON),
+        )?;
+        Self::decode_json_ok(resp, "Failed to attest the runtime startup floor")
     }
     /// GET `/v1/runtime/release`: this node's release digest and whether it executes the committed
     /// selection and the successor of each scheduled change set.
@@ -21852,8 +22191,21 @@ impl Client {
 /// Render a rejection and its causes on one line, for people reading a failed transaction.
 #[must_use]
 pub fn rejection_summary(reason: &TransactionRejectionReason) -> String {
-    let mut summary = reason.to_string();
-    let mut cause = std::error::Error::source(reason);
+    profiled_rejection_summary(reason.into())
+}
+
+/// Render the original profile's error and its typed source chain for a failed transaction.
+#[must_use]
+pub fn profiled_rejection_summary(
+    reason: iroha_data_model::block::execution_output::TransactionRejectionRef<'_>,
+) -> String {
+    use iroha_data_model::block::execution_output::TransactionRejectionRef;
+    let error: &dyn std::error::Error = match reason {
+        TransactionRejectionRef::Baseline(reason) => reason,
+        TransactionRejectionRef::C10(reason) => reason,
+    };
+    let mut summary = error.to_string();
+    let mut cause = error.source();
     while let Some(error) = cause {
         let text = error.to_string();
         if !summary.contains(&text) {
@@ -21865,11 +22217,11 @@ pub fn rejection_summary(reason: &TransactionRejectionReason) -> String {
     summary
 }
 
-pub(crate) fn rejection_reason_from_transaction_details(
+pub(crate) fn profiled_rejection_from_transaction_details(
     details: &iroha_torii_shared::PipelineTransactionDetailsResponse,
     signed_hash: HashOf<SignedTransaction>,
     entrypoint_hash: HashOf<TransactionEntrypoint>,
-) -> Result<TransactionRejectionReason> {
+) -> Result<iroha_data_model::block::execution_output::ProfiledTransactionRejection> {
     crate::query::validate_transaction_details_bindings(details, entrypoint_hash)?;
     let transaction = &details.transaction;
     let TransactionEntrypoint::External(committed) = transaction.entrypoint() else {
@@ -21884,10 +22236,9 @@ pub(crate) fn rejection_reason_from_transaction_details(
     }
     transaction
         .result()
-        .0
         .as_ref()
         .err()
-        .cloned()
+        .map(|reason| reason.into_owned())
         .ok_or_else(|| {
             eyre!("transaction-details response contains a successful transaction result")
         })
@@ -22881,11 +23232,64 @@ mod tx_confirmation_stream_tests {
         },
     };
     use eyre::eyre;
-    use futures_util::stream;
+    use futures_util::{StreamExt as _, stream};
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
     use std::{future, time::Duration};
     use tokio::sync::{mpsc, oneshot};
-    use tokio_stream::wrappers::UnboundedReceiverStream;
+    // Test events retain Tokio's own receive, wakeup and close behavior without another adapter.
+    fn receiver_stream<T>(
+        mut receiver: mpsc::UnboundedReceiver<T>,
+    ) -> impl futures_util::Stream<Item = T> + Unpin {
+        stream::poll_fn(move |context| receiver.poll_recv(context))
+    }
+
+    #[test]
+    fn receiver_stream_wakes_and_drains_buffered_events_before_close() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            task::{Context, Poll, Wake, Waker},
+        };
+
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_count));
+        let mut context = Context::from_waker(&waker);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut events = receiver_stream(receiver);
+        assert_eq!(events.poll_next_unpin(&mut context), Poll::Pending);
+        sender.send(1).unwrap();
+        sender.send(2).unwrap();
+        assert!(wake_count.0.load(Ordering::Relaxed) > 0);
+        drop(sender);
+        assert_eq!(events.poll_next_unpin(&mut context), Poll::Ready(Some(1)));
+        assert_eq!(events.poll_next_unpin(&mut context), Poll::Ready(Some(2)));
+        assert_eq!(events.poll_next_unpin(&mut context), Poll::Ready(None));
+        assert_eq!(events.poll_next_unpin(&mut context), Poll::Ready(None));
+
+        let (sender, receiver) = mpsc::unbounded_channel::<u8>();
+        let mut events = receiver_stream(receiver);
+        assert_eq!(events.poll_next_unpin(&mut context), Poll::Pending);
+        let wakes_before_close = wake_count.0.load(Ordering::Relaxed);
+        drop(sender);
+        assert!(wake_count.0.load(Ordering::Relaxed) > wakes_before_close);
+        assert_eq!(events.poll_next_unpin(&mut context), Poll::Ready(None));
+    }
+
+    #[test]
+    fn dropping_receiver_stream_closes_the_channel() {
+        let (sender, receiver) = mpsc::unbounded_channel::<u8>();
+        drop(receiver_stream(receiver));
+        assert!(sender.send(1).is_err());
+    }
     fn block_event(height: std::num::NonZeroU64, status: BlockStatus) -> EventBox {
         EventBox::Pipeline(PipelineEventBox::Block(BlockEvent {
             header: BlockHeader {
@@ -23050,7 +23454,7 @@ mod tx_confirmation_stream_tests {
             HashOf::from_untyped_unchecked(Hash::prehashed([7_u8; Hash::LENGTH]));
         let queued_event = transaction_event(hash, None, TransactionStatus::Queued);
         let (tx, rx) = mpsc::unbounded_channel::<Result<EventBox, eyre::Report>>();
-        let mut events = UnboundedReceiverStream::new(rx);
+        let mut events = receiver_stream(rx);
         tokio::spawn(async move {
             let _ = tx.send(Ok(queued_event.clone()));
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -23129,7 +23533,7 @@ mod tx_confirmation_stream_tests {
         let committed_event = block_event(height, BlockStatus::Committed);
         let applied_event = block_event(height, BlockStatus::Applied);
         let (tx, rx) = mpsc::unbounded_channel::<Result<EventBox, eyre::Report>>();
-        let mut events = UnboundedReceiverStream::new(rx);
+        let mut events = receiver_stream(rx);
         let status_is_applied = Arc::new(AtomicBool::new(false));
         let status_is_applied_in_task = Arc::clone(&status_is_applied);
         let mut handle = tokio::spawn(async move {
@@ -23202,7 +23606,7 @@ mod tx_confirmation_stream_tests {
         let height = std::num::NonZeroU64::new(12).expect("nonzero height");
         let block_event = block_event(height, BlockStatus::Applied);
         let (tx, rx) = mpsc::unbounded_channel::<Result<EventBox, eyre::Report>>();
-        let mut events = UnboundedReceiverStream::new(rx);
+        let mut events = receiver_stream(rx);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(5)).await;
             let _ = tx.send(Ok(block_event));
@@ -23237,7 +23641,7 @@ mod tx_confirmation_stream_tests {
             "rejected".to_string(),
         ));
         let (tx, rx) = mpsc::unbounded_channel::<Result<EventBox, eyre::Report>>();
-        let mut events = UnboundedReceiverStream::new(rx);
+        let mut events = receiver_stream(rx);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(5)).await;
             let _ = tx.send(Ok(block_event));
@@ -23371,7 +23775,7 @@ mod tx_confirmation_stream_tests {
                 TransactionStatus::Rejected(Box::new(rejection)),
             )))
             .expect("queue peer-local rejection before submission result");
-        let mut events = UnboundedReceiverStream::new(event_receiver);
+        let mut events = receiver_stream(event_receiver);
         let (submit_result_sender, submit_result_receiver) = oneshot::channel();
         let status_checks = Arc::new(AtomicUsize::new(0));
         let producer = {
@@ -23892,7 +24296,7 @@ mod tests {
         CONTRACT_CODE_ARTIFACT_MAX_BYTES, CONTRACT_CODE_ARTIFACT_RESPONSE_MAX_BYTES,
         CanonicalRequestWitnessV1, CapabilityProbeError, ChainId, Client, ClientBuilder,
         ContractCodeBytesResponse, ContractManifestResponse, DATA_MODEL_VERSION, DaIngestParams,
-        DaIngestReceipt, DaIngestRequest, DaIngestResponsePayload, DaPinScopeV1,
+        DaIngestReceipt, DaIngestRequest, DaIngestResponsePayload, DaPinScopeProposalV1,
         DataModelCompatibility, DataModelCompatibilityError, DefaultHttpTransport,
         DeployContractProposalDraftRequestV1, DeployContractProposalDraftResponseV1, ErrorEnvelope,
         Executable, FEE_QUOTE_RESPONSE_MAX_BYTES, FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES,
@@ -23900,10 +24304,10 @@ mod tests {
         FeeQuoteResponse, FeeQuoteWireRequest, FeeSponsorProgram, FeeSponsorProgramId,
         GOVERNANCE_PROPOSAL_JSON_RESPONSE_MAX_BYTES, GovernanceProposalInstructionDraftV1,
         HEADER_ACCOUNT, HEADER_NONCE, HEADER_OPERATOR_NONCE, HEADER_OPERATOR_PUBLIC_KEY,
-        HEADER_OPERATOR_SIGNATURE, HEADER_OPERATOR_TIMESTAMP_MS, HEADER_SIGNATURE,
-        HEADER_TIMESTAMP_MS, HEADER_WITNESS, InstructionBox, Json, JsonDeserialize, JsonSerialize,
-        JsonValue, KeyPair, LaneCatalog, LaneLifecycleStatusV1, Level, Log, Metadata,
-        MultisigProposalsQueryRequest, NODE_CAPABILITIES_RESPONSE_MAX_BYTES,
+        HEADER_OPERATOR_SIGNATURE, HEADER_OPERATOR_TIMESTAMP_MS, HEADER_PUBLIC_KEY,
+        HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, HEADER_WITNESS, InstructionBox, Json,
+        JsonDeserialize, JsonSerialize, JsonValue, KeyPair, LaneCatalog, LaneLifecycleStatusV1,
+        Level, Log, Metadata, MultisigProposalsQueryRequest, NODE_CAPABILITIES_RESPONSE_MAX_BYTES,
         NORITO_V1_WEBSOCKET_SUBPROTOCOL, NetworkId, NonZeroU64,
         PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES, PinStatusKindV1,
         PipelineTransactionStatusResponse, PreparedOperationBindingV1,
@@ -23941,10 +24345,10 @@ mod tests {
         WireFormatPreference, account_onboarding_test_fixture, apply_fee_quote_intent,
         attach_client_fixture_outputs, blocks_api, canonical_network_request_hash,
         canonical_network_request_message, canonical_network_request_signature_message,
-        canonical_norito_websocket_headers, canonical_request_signature_header_value,
-        canonical_request_witness_header_value, canonical_request_witness_message,
-        canonicalize_uaid_literal, capabilities_body_with, checked_random_keypair,
-        client_fixture_network_output, compatible_capabilities_body,
+        canonical_norito_websocket_headers, canonical_request_public_key_header_value,
+        canonical_request_signature_header_value, canonical_request_witness_header_value,
+        canonical_request_witness_message, canonicalize_uaid_literal, capabilities_body_with,
+        checked_random_keypair, client_fixture_network_output, compatible_capabilities_body,
         decode_account_alias_index_resolution, decode_account_alias_resolution,
         decode_account_aliases_by_account, decode_and_verify_account_onboarding_plan_for_request,
         decode_canonical_prepared_transaction, decode_from_bytes, decode_parameters_for_test,
@@ -24007,8 +24411,9 @@ mod tests {
             PrivacyCompiledProfileSnapshotV1, PrivacyCompiledProfileUnavailableReasonV1,
             PrivacyConsensusPolicyV1, PrivacyEngineManifestDigestV1,
             PrivacyExact12CapabilityManifestV1, PrivacyParameterDigestV1, PrivacyParameterIdV1,
-            PrivacyProtocolIdV1, PrivacyProtocolLimitsUpdateV1, PrivacyProtocolLimitsV1,
-            PrivacyProtocolPolicyV1, PrivacyStatementSchemaDigestV1, PrivacyVerifierDigestV1,
+            PrivacyProtocolLimitsUpdateV1, PrivacyProtocolPolicyV1, PrivacyRuntimeProtocolIdV1,
+            PrivacyRuntimeProtocolLimitsV1, PrivacyStatementSchemaDigestV1,
+            PrivacyVerifierDigestV1,
         },
         sorafs::{
             moderation::{
@@ -24319,6 +24724,32 @@ mod tests {
         assert_eq!(body_b, b"transport-b");
         assert_eq!(sends_a.load(Ordering::Relaxed), 1);
         assert_eq!(sends_b.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prepared_transaction_batch_matches_the_owned_torii_frame_in_every_layout() {
+        use norito::core::{WireLayout, WireLayoutGuard};
+
+        let payloads: Vec<_> = [0, 1, 127, 128, 511]
+            .into_iter()
+            .map(|len| PreparedTransactionPayload {
+                bytes: vec![len as u8; len].into(),
+                hash: HashOf::from_untyped_unchecked(Hash::new(len.to_le_bytes())),
+            })
+            .collect();
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            for count in 0..=payloads.len() {
+                let batch = &payloads[..count];
+                let owned: Vec<_> = batch.iter().map(|p| p.as_bytes().to_vec()).collect();
+                let frame = norito::to_bytes(&super::PreparedTransactionBatch(batch)).unwrap();
+                assert_eq!(frame, norito::to_bytes(&owned).unwrap());
+                assert_eq!(
+                    norito::decode_canonical_with_layout::<Vec<Vec<u8>>>(&frame, layout).unwrap(),
+                    owned
+                );
+            }
+        }
     }
 
     #[test]
@@ -24794,8 +25225,17 @@ mod tests {
     #[test]
     fn account_onboarding_receipt_with_multisig_authority_fails_closed() {
         let mut receipt = deterministic_account_onboarding_receipt_vector().receipt_json;
+        let authority_signer = KeyPair::try_from_seed(
+            vec![account_onboarding_test_fixture::ONBOARDING_AUTHORITY_KEY_SEED_V1; 32],
+            Algorithm::Ed25519,
+        )
+        .expect("derive deterministic onboarding authority");
+        assert_eq!(
+            receipt.body.authority,
+            AccountId::new(authority_signer.public_key().clone())
+        );
         let member = iroha_data_model::account::MultisigMember::new(
-            receipt.body.authority.expect_single_signatory().clone(),
+            authority_signer.public_key().clone(),
             1,
         )
         .expect("valid multisig member");
@@ -25018,9 +25458,12 @@ mod tests {
     fn prepared_fee_payment_fixture() -> FeePaymentIntent {
         FeePaymentIntent::authority(Vec::new(), None)
     }
+    fn faucet_signer_fixture() -> KeyPair {
+        KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
+            .expect("derive trusted faucet fixture signer")
+    }
     fn faucet_policy_fixture() -> AccountFaucetPolicyV1 {
-        let signer = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
-            .expect("derive trusted faucet fixture signer");
+        let signer = faucet_signer_fixture();
         AccountFaucetPolicyV1::try_new(
             AccountId::new(signer.public_key().clone()),
             "4rPeAP6jAjiLVZThZYwwPRBuQagt"
@@ -25367,6 +25810,26 @@ mod tests {
                 "canonical authentication header {header} must be sent exactly once",
             );
         }
+        let public_key_headers: Vec<&str> = snapshot
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(HEADER_PUBLIC_KEY))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        if client.account.class() == iroha_data_model::account::AccountClass::SingleKey {
+            let expected = canonical_request_public_key_header_value(client.key_pair.public_key())
+                .expect("client signing key has a canonical header value");
+            assert_eq!(
+                public_key_headers,
+                [expected.as_str()],
+                "a single-key request names its signing key exactly once",
+            );
+        } else {
+            assert!(
+                public_key_headers.is_empty(),
+                "a multisig request sends no signing key",
+            );
+        }
         assert_eq!(
             headers.get(HEADER_ACCOUNT),
             Some(
@@ -25594,6 +26057,7 @@ mod tests {
                 .expect("canonical by-account request");
         let response_body = match fixture {
             AliasReadFixture::Alias => norito::json::to_json(&AccountAliasResolutionWireV1 {
+                rekey_from_account_id: None,
                 alias: alias.to_string(),
                 account_id: TEST_WORKER_I105.to_owned(),
                 index: (!authenticated).then_some(7),
@@ -25888,6 +26352,7 @@ mod tests {
         let substituted_alias = json_response(
             StatusCode::OK,
             &norito::json::to_json(&AccountAliasResolutionWireV1 {
+                rekey_from_account_id: None,
                 alias: "other@banka.paynet".to_owned(),
                 account_id: TEST_WORKER_I105.to_owned(),
                 index: None,
@@ -26915,11 +27380,13 @@ mod tests {
             "a zero issuance amount must not form a trusted faucet policy"
         );
 
-        let member = iroha_data_model::account::MultisigMember::new(
-            policy.faucet_authority().expect_single_signatory().clone(),
-            1,
-        )
-        .expect("valid multisig member");
+        let signer = faucet_signer_fixture();
+        assert_eq!(
+            policy.faucet_authority(),
+            &AccountId::new(signer.public_key().clone())
+        );
+        let member = iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
+            .expect("valid multisig member");
         let multisig = iroha_data_model::account::MultisigPolicy::new(1, vec![member])
             .expect("valid multisig policy");
         assert!(
@@ -29959,6 +30426,69 @@ mod tests {
         }
     }
     #[test]
+    fn c10_manifest_read_authenticates_artifact_host_provenance_and_representation() {
+        use iroha_data_model::ivm_c10::{
+            ContractManifestC10V1,
+            manifest::{REGISTERED_MANIFEST_MEDIA_TYPE, RegisteredManifestC10V1},
+        };
+        use iroha_data_model::runtime::definition::DefinitionId;
+        let client = client_with_base_url(base_url());
+        let owner = iroha_allocation::AllocationBudget::new(1 << 20);
+        let ctx = norito::core::DecodeBudgetContext::try_new_owned(
+            norito::DecodeLimits::new(65536, 65536, 65536, 1 << 18, 256),
+            &owner,
+        )
+        .unwrap();
+        let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::new(
+            DataSpaceId::new(9),
+            iroha_data_model::smart_contract::contract_code_hash(b"C10 scoped response"),
+        );
+        let host = DefinitionId([0x5a; 32]);
+        let abi = iroha_crypto::Hash::new(b"C10 fixture ABI");
+        let mut baseline: iroha_data_model::smart_contract::manifest::ContractManifest =
+            norito::json::from_str(r#"{"code_hash":null,"abi_hash":null,"compiler_fingerprint":null,"features_bitmap":null,"permissions":[],"events":[],"enum_types":[]}"#).unwrap();
+        baseline.code_hash = Some(artifact_id.code_hash);
+        baseline.abi_hash = Some(abi);
+        let manifest = ContractManifestC10V1::try_from(baseline)
+            .unwrap()
+            .try_signed(&ctx, 65536, &client.key_pair)
+            .unwrap();
+        let registered = RegisteredManifestC10V1 {
+            network_id: client.network_id,
+            artifact_id,
+            host_profile: host,
+            manifest,
+        };
+        let read = |record: &RegisteredManifestC10V1, media| {
+            let response = mk_response(
+                StatusCode::OK,
+                norito::json::to_json(record).unwrap().into_bytes(),
+                Some(media),
+            );
+            let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let result = with_mock_http(respond_with(&store, response), |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .get_c10_contract_manifest(&artifact_id, host, abi, &ctx)
+            });
+            assert_canonical_account_signed_request(&client, &store.lock().unwrap()[0]);
+            result
+        };
+        assert_eq!(
+            read(&registered, REGISTERED_MANIFEST_MEDIA_TYPE).unwrap(),
+            registered.manifest
+        );
+        assert!(read(&registered, APPLICATION_JSON).is_err());
+        let mut wrong = registered.clone();
+        wrong.host_profile = DefinitionId([9; 32]);
+        assert!(read(&wrong, REGISTERED_MANIFEST_MEDIA_TYPE).is_err());
+        let mut wrong = registered;
+        wrong.manifest.seiyaku_name = Some("Substituted".to_owned());
+        assert!(read(&wrong, REGISTERED_MANIFEST_MEDIA_TYPE).is_err());
+    }
+
+    #[test]
     fn contract_manifest_read_is_signed_and_rejects_scope_or_payload_substitution() {
         let client = client_with_base_url(base_url());
         let code = b"manifest response binding fixture";
@@ -30590,37 +31120,66 @@ mod tests {
         let expected_blob = blake3::hash(&payload);
         assert_eq!(request.client_blob_id.as_ref(), expected_blob.as_bytes());
     }
-    fn inline_chunk_profile() -> sorafs_manifest::ChunkingProfileV1 {
-        use sorafs_manifest::{ChunkingProfileV1, ProfileId, chunker_registry};
-        ChunkingProfileV1 {
-            profile_id: ProfileId(0),
-            namespace: "inline".into(),
-            name: "inline".into(),
-            semver: "0.0.0".into(),
-            min_size: 512,
-            target_size: 512,
-            max_size: 512,
-            break_mask: 1,
-            multihash_code: chunker_registry::DEFAULT_MULTIHASH_CODE,
-            aliases: vec!["inline.inline@0.0.0".into()],
+    #[test]
+    fn resumable_da_transport_skips_acknowledged_parts_and_finishes_with_exact_signed_metadata() {
+        use iroha_torii_shared::da::upload::{
+            DA_UPLOAD_PART_BYTES, DaUploadAction, DaUploadRequest,
+        };
+        let client = client_with_base_url(base_url());
+        let mut payload = vec![0x34; DA_UPLOAD_PART_BYTES + 1];
+        payload[DA_UPLOAD_PART_BYTES] = 0xab;
+        let request = client
+            .build_da_ingest_request(
+                payload,
+                &DaIngestParams::default(),
+                ExtraMetadata::default(),
+                None,
+            )
+            .expect("signed request");
+        let endpoint = base_url().join("v1/da/ingest").unwrap();
+        let mut actions = Vec::new();
+        let result =
+            super::data_availability::submit_ingest_phase(&endpoint, &request, |url, body| {
+                assert_eq!(url.path(), "/v1/da/ingest/parts");
+                let message: DaUploadRequest = norito::json::from_slice(&body)?;
+                assert_eq!(
+                    message.upload.wire_hash,
+                    BlobDigest::from_hash(blake3::hash(&request.payload))
+                );
+                match message.action {
+                    DaUploadAction::Begin => {
+                        actions.push("begin");
+                        Ok((br#"{"next_part":1}"#.to_vec(), ()))
+                    }
+                    DaUploadAction::Put(part) => {
+                        assert_eq!(part.index, 1);
+                        assert_eq!(part.bytes_b64, "qw==");
+                        actions.push("put");
+                        Ok((br#"{"next_part":2}"#.to_vec(), ()))
+                    }
+                    DaUploadAction::Finish(mut meta) => {
+                        assert!(meta.payload.is_empty());
+                        meta.payload.clone_from(&request.payload);
+                        assert_eq!(*meta, request);
+                        actions.push("finish");
+                        Ok((b"receipt".to_vec(), ()))
+                    }
+                    DaUploadAction::Release => panic!("client released its pending authorization"),
+                }
+            })
+            .unwrap();
+        assert_eq!(result.0, b"receipt");
+        assert_eq!(actions, ["begin", "put", "finish"]);
+        for reported in [0, 3] {
+            let result =
+                super::data_availability::submit_ingest_phase(&endpoint, &request, |_, _| {
+                    Ok((format!(r#"{{"next_part":{reported}}}"#).into_bytes(), ()))
+                });
+            assert!(result.is_err());
         }
     }
-    fn inline_pdp_commitment(
-        manifest_digest: [u8; 32],
-        payload: &[u8],
-        sample_window: u64,
-        sealed_at: u64,
-    ) -> sorafs_manifest::pdp::PdpCommitmentV1 {
-        use sorafs_manifest::pdp::{PdpCommitmentV1, PdpMerkleTreeV1};
-        let tree = PdpMerkleTreeV1::from_bytes(payload).expect("build inline PDP tree");
-        PdpCommitmentV1::from_tree(
-            &tree,
-            manifest_digest,
-            inline_chunk_profile(),
-            u16::try_from(sample_window).expect("sample window should fit in commitment layout"),
-            sealed_at,
-        )
-        .expect("build canonical inline PDP commitment")
+    fn sample_da_operator() -> iroha_crypto::KeyPair {
+        iroha_crypto::KeyPair::try_from_seed(vec![0x43; 32], Algorithm::Ed25519).unwrap()
     }
     fn sample_ingest_receipt() -> DaIngestReceipt {
         DaIngestReceipt {
@@ -30632,6 +31191,7 @@ mod tests {
             manifest_hash: BlobDigest::new([0x44; 32]),
             storage_ticket: StorageTicketId::new([0x55; 32]),
             pdp_commitment: None,
+            retention_policy: Default::default(),
             stripe_layout: DaStripeLayout {
                 total_stripes: 1,
                 shards_per_stripe: 1,
@@ -30643,19 +31203,29 @@ mod tests {
                 .expect("nonzero DA receipt signature fixture"),
         }
     }
-    fn sample_pin_scope(request: &DaIngestRequest) -> DaPinScopeV1 {
-        DaPinScopeV1::new(
-            &request.authorization(),
-            StorageTicketId::new([0x66; 32]),
-            ManifestDigest::new([0x77; 32]),
-            None,
-        )
+    fn sample_pin_scope(request: &DaIngestRequest) -> DaPinScopeProposalV1 {
+        let mut scope = DaPinScopeProposalV1::new(
+            iroha_data_model::da::ingest::DaPinScopeV1::new(
+                &request.authorization(),
+                StorageTicketId::new([0x66; 32]),
+                ManifestDigest::new([0x77; 32]),
+                None,
+            ),
+            BlobDigest::default(),
+        );
+        scope.commitment_digest = sample_ingest_receipt_for_scope(request, &scope)
+            .commitment_record(
+                request.sequence,
+                iroha_data_model::da::commitment::DaProofScheme::SorafsPorBlake3,
+            )
+            .pin_scope_digest();
+        scope
     }
     fn sample_ingest_receipt_for_scope(
         request: &DaIngestRequest,
-        scope: &DaPinScopeV1,
+        scope: &DaPinScopeProposalV1,
     ) -> DaIngestReceipt {
-        DaIngestReceipt {
+        let mut receipt = DaIngestReceipt {
             client_blob_id: request.client_blob_id,
             lane_id: request.lane_id,
             epoch: request.epoch,
@@ -30663,7 +31233,23 @@ mod tests {
             manifest_hash: BlobDigest::new(*scope.manifest_hash.as_bytes()),
             storage_ticket: scope.storage_ticket,
             ..sample_ingest_receipt()
-        }
+        };
+        let (root, pdp) = sorafs_manifest::da::source_commitments(
+            &request.payload,
+            request.chunk_size,
+            *receipt.manifest_hash.as_bytes(),
+            iroha_torii_shared::da::sampling::compute_sample_window(request.total_size),
+            receipt.queued_at_unix,
+        )
+        .unwrap();
+        receipt.chunk_root = BlobDigest::new(root);
+        receipt.pdp_commitment = Some(norito::encode_canonical(&pdp).unwrap());
+        receipt.operator_signature = Signature::try_new(
+            sample_da_operator().private_key(),
+            &receipt.operator_signing_bytes(request.sequence).unwrap(),
+        )
+        .unwrap();
+        receipt
     }
     #[test]
     fn authorize_da_pin_scope_preserves_primary_request_digest() {
@@ -30680,7 +31266,12 @@ mod tests {
         let original_digest = request.signing_digest();
 
         let authorized = client
-            .authorize_da_pin_scope(&request, &scope)
+            .authorize_da_pin_scope(
+                &request,
+                &scope,
+                &sample_ingest_receipt_for_scope(&request, &scope),
+                sample_da_operator().public_key(),
+            )
             .expect("authorize DA pin scope");
 
         assert!(request.pin_scope_signatures.is_empty());
@@ -30693,6 +31284,73 @@ mod tests {
             .signature
             .verify(&witness.signer, &scope.signing_digest())
             .expect("verify DA pin-scope signature");
+    }
+    #[test]
+    fn da_pin_authorization_requires_pinned_operator_and_original_chunk_root() {
+        let client = client_with_base_url(base_url());
+        let request = client
+            .build_da_ingest_request(
+                vec![0x36],
+                &DaIngestParams::default(),
+                ExtraMetadata::default(),
+                None,
+            )
+            .unwrap();
+        let mut scope = sample_pin_scope(&request);
+        let mut receipt = sample_ingest_receipt_for_scope(&request, &scope);
+        let operator = sample_da_operator();
+        assert!(
+            client
+                .authorize_da_pin_scope(&request, &scope, &receipt, client.key_pair.public_key())
+                .is_err()
+        );
+        let mut wrong_root = *receipt.chunk_root.as_bytes();
+        wrong_root[31] ^= 1;
+        receipt.chunk_root = BlobDigest::new(wrong_root);
+        receipt.operator_signature = Signature::try_new(
+            operator.private_key(),
+            &receipt.operator_signing_bytes(request.sequence).unwrap(),
+        )
+        .unwrap();
+        scope.commitment_digest = receipt
+            .commitment_record(
+                request.sequence,
+                iroha_data_model::da::commitment::DaProofScheme::SorafsPorBlake3,
+            )
+            .pin_scope_digest();
+        let error = client
+            .authorize_da_pin_scope(&request, &scope, &receipt, operator.public_key())
+            .unwrap_err();
+        assert!(error.to_string().contains("chunk root"));
+        assert!(request.pin_scope_signatures.is_empty());
+    }
+    #[test]
+    fn explicit_da_pin_authorization_refuses_substituted_retention_before_signing() {
+        let client = client_with_base_url(base_url());
+        let request = client
+            .build_da_ingest_request(
+                vec![0x36],
+                &DaIngestParams::default(),
+                ExtraMetadata::default(),
+                None,
+            )
+            .unwrap();
+        let scope = sample_pin_scope(&request);
+        let mut receipt = sample_ingest_receipt_for_scope(&request, &scope);
+        assert!(receipt.matches_request_and_pin_scope(&request, &scope));
+        receipt.retention_policy.required_replicas += 1;
+        assert!(!receipt.matches_request_and_pin_scope(&request, &scope));
+        assert!(
+            client
+                .authorize_da_pin_scope(
+                    &request,
+                    &scope,
+                    &receipt,
+                    sample_da_operator().public_key()
+                )
+                .is_err()
+        );
+        assert!(request.pin_scope_signatures.is_empty());
     }
     #[test]
     fn authorize_and_retry_da_ingest_submits_one_scoped_request() {
@@ -30710,7 +31368,7 @@ mod tests {
         let response_body = norito::json::to_vec(&DaIngestResponsePayload {
             status: "accepted".into(),
             duplicate: true,
-            receipt: Some(receipt),
+            receipt: Some(receipt.clone()),
             pin_scope: Some(scope.clone()),
         })
         .expect("encode accepted response");
@@ -30725,7 +31383,12 @@ mod tests {
                 .clone()
                 .with_test_http_transport(mock_transport.clone());
 
-            client.authorize_and_retry_da_ingest(&request, &scope)
+            client.authorize_and_retry_da_ingest(
+                &request,
+                &scope,
+                &receipt,
+                sample_da_operator().public_key(),
+            )
         });
         let result = result.expect("authorize and retry DA ingest");
         assert_eq!(snapshots.len(), 1, "one scoped request must be submitted");
@@ -30733,6 +31396,10 @@ mod tests {
 
         assert_eq!(result.status, "accepted");
         assert_eq!(result.pin_scope, Some(scope));
+        assert_eq!(
+            snapshot.max_response_bytes,
+            crate::da::DA_INGEST_RESPONSE_MAX_BYTES_V1
+        );
         assert_canonical_account_signed_request(&client, &snapshot);
         let submitted: DaIngestRequest =
             norito::json::from_slice(&snapshot.body).expect("decode scoped DA request");
@@ -30757,7 +31424,7 @@ mod tests {
         let response_body = norito::json::to_vec(&DaIngestResponsePayload {
             status: "accepted".into(),
             duplicate: true,
-            receipt: Some(receipt),
+            receipt: Some(receipt.clone()),
             pin_scope: Some(substituted_scope),
         })
         .expect("encode substituted response");
@@ -30772,7 +31439,12 @@ mod tests {
                 .clone()
                 .with_test_http_transport(mock_transport.clone());
 
-            client.authorize_and_retry_da_ingest(&request, &scope)
+            client.authorize_and_retry_da_ingest(
+                &request,
+                &scope,
+                &receipt,
+                sample_da_operator().public_key(),
+            )
         });
         let error = result.expect_err("public finalize helper must reject a substituted scope");
         assert!(
@@ -30793,18 +31465,11 @@ mod tests {
             .expect("build prepared DA request");
         let scope = sample_pin_scope(&prepared);
         let receipt = sample_ingest_receipt_for_scope(&prepared, &scope);
-        let commitment_b64 = base64::engine::general_purpose::STANDARD.encode(
-            norito::to_bytes(&inline_pdp_commitment(
-                *scope.manifest_hash.as_bytes(),
-                &payload,
-                1,
-                1,
-            ))
-            .expect("encode commitment"),
-        );
+        let commitment_b64 = base64::engine::general_purpose::STANDARD
+            .encode(receipt.pdp_commitment.as_ref().unwrap());
         let response_payload = DaIngestResponsePayload {
             status: "accepted".into(),
-            duplicate: false,
+            duplicate: true,
             receipt: Some(receipt.clone()),
             pin_scope: Some(scope.clone()),
         };
@@ -30821,11 +31486,17 @@ mod tests {
                 .clone()
                 .with_test_http_transport(mock_transport.clone());
 
-            client.submit_da_blob(payload.clone(), &params, metadata.clone(), None)
+            client.submit_da_blob(
+                payload.clone(),
+                &params,
+                metadata.clone(),
+                None,
+                sample_da_operator().public_key(),
+            )
         })
         .expect("submit da blob");
         assert_eq!(result.status, "accepted");
-        assert!(!result.duplicate);
+        assert!(result.duplicate);
         assert_eq!(result.payload_len, payload.len());
         let expected_blob = BlobDigest::from_hash(blake3::hash(&payload));
         assert_eq!(result.client_blob_id, expected_blob);
@@ -30858,6 +31529,46 @@ mod tests {
         assert_eq!(echoed.lane_id, params.lane_id);
     }
     #[test]
+    fn submit_da_blob_rejects_new_acceptance_without_pin_witnesses() {
+        let client = client_with_base_url(base_url());
+        let payload = vec![0x51, 0x52];
+        let params = DaIngestParams::default();
+        let request = client
+            .build_da_ingest_request(payload.clone(), &params, ExtraMetadata::default(), None)
+            .unwrap();
+        let scope = sample_pin_scope(&request);
+        let body = norito::json::to_vec(&DaIngestResponsePayload {
+            status: "accepted".into(),
+            duplicate: false,
+            receipt: Some(sample_ingest_receipt_for_scope(&request, &scope)),
+            pin_scope: Some(scope),
+        })
+        .unwrap();
+        let response = HttpResponse::builder()
+            .status(StatusCode::ACCEPTED)
+            .body(body)
+            .unwrap();
+        let (result, snapshots) = capture_requests(response, |transport| {
+            client
+                .clone()
+                .with_test_http_transport(transport.clone())
+                .submit_da_blob(
+                    payload,
+                    &params,
+                    ExtraMetadata::default(),
+                    None,
+                    sample_da_operator().public_key(),
+                )
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("without producer pin authorization")
+        );
+        assert_eq!(snapshots.len(), 1);
+    }
+    #[test]
     fn submit_da_blob_rejects_accepted_response_without_durable_scope() {
         let client = client_with_base_url(base_url());
         let params = DaIngestParams::default();
@@ -30885,7 +31596,13 @@ mod tests {
                 .clone()
                 .with_test_http_transport(mock_transport.clone());
 
-            client.submit_da_blob(payload, &params, metadata, None)
+            client.submit_da_blob(
+                payload,
+                &params,
+                metadata,
+                None,
+                sample_da_operator().public_key(),
+            )
         })
         .0
         .expect_err("accepted response without durable scope must fail closed");
@@ -30926,7 +31643,13 @@ mod tests {
                 .clone()
                 .with_test_http_transport(mock_transport.clone());
 
-            client.submit_da_blob(payload, &params, metadata, None)
+            client.submit_da_blob(
+                payload,
+                &params,
+                metadata,
+                None,
+                sample_da_operator().public_key(),
+            )
         })
         .0
         .expect_err("accepted response with a substituted scope must fail closed");
@@ -30992,7 +31715,13 @@ mod tests {
                 let client = client
                     .clone()
                     .with_test_http_transport(mock_transport.clone());
-                client.submit_da_blob(payload, &params, metadata, None)
+                client.submit_da_blob(
+                    payload,
+                    &params,
+                    metadata,
+                    None,
+                    sample_da_operator().public_key(),
+                )
             },
         )
         .expect("submit and finalize DA blob");
@@ -31066,7 +31795,13 @@ mod tests {
                 let client = client
                     .clone()
                     .with_test_http_transport(mock_transport.clone());
-                client.submit_da_blob(payload, &params, metadata, None)
+                client.submit_da_blob(
+                    payload,
+                    &params,
+                    metadata,
+                    None,
+                    sample_da_operator().public_key(),
+                )
             },
         )
         .expect_err("scope substitution must fail closed");
@@ -31078,7 +31813,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
     #[test]
-    fn submit_da_blob_returns_second_pending_response_without_looping() {
+    fn submit_da_blob_rejects_second_pending_response_without_looping() {
         let client = client_with_base_url(base_url());
         let params = DaIngestParams::default();
         let metadata = ExtraMetadata::default();
@@ -31107,12 +31842,16 @@ mod tests {
                 .clone()
                 .with_test_http_transport(mock_transport.clone());
 
-            client.submit_da_blob(payload, &params, metadata, None)
+            client.submit_da_blob(
+                payload,
+                &params,
+                metadata,
+                None,
+                sample_da_operator().public_key(),
+            )
         })
-        .expect("submit DA blob with a still-pending finalize response");
-
-        assert_eq!(result.status, "pending_pin_authorization");
-        assert_eq!(result.pin_scope, Some(scope));
+        .expect_err("a witnessed submission must complete");
+        assert!(result.to_string().contains("failed to accept"));
         assert_eq!(snapshots.lock().expect("lock snapshots").len(), 2);
     }
     #[test]
@@ -31146,7 +31885,7 @@ mod tests {
     }
     fn da_ingest_pin_authorization_responses(
         receipt: &DaIngestReceipt,
-        scope: &DaPinScopeV1,
+        scope: &DaPinScopeProposalV1,
         commitment_b64: &str,
     ) -> (HttpResponse<Vec<u8>>, HttpResponse<Vec<u8>>) {
         let pending_payload = DaIngestResponsePayload {
@@ -31189,9 +31928,8 @@ mod tests {
             .expect("build prepared DA request");
         let scope = sample_pin_scope(&prepared);
         let receipt = sample_ingest_receipt_for_scope(&prepared, &scope);
-        let commitment = inline_pdp_commitment(*scope.manifest_hash.as_bytes(), &payload, 2, 99);
         let commitment_b64 = base64::engine::general_purpose::STANDARD
-            .encode(norito::to_bytes(&commitment).expect("encode commitment"));
+            .encode(receipt.pdp_commitment.as_ref().unwrap());
         let (pending_response, accepted_response) =
             da_ingest_pin_authorization_responses(&receipt, &scope, &commitment_b64);
         let stored_snapshots = Arc::clone(&snapshots);
@@ -31220,6 +31958,7 @@ mod tests {
                     ExtraMetadata::default(),
                     None,
                     dir.path(),
+                    sample_da_operator().public_key(),
                 )
             },
         )
@@ -32143,9 +32882,8 @@ mod tests {
             let mut config = config_factory();
             let member = MultisigMember::new(config.key_pair.public_key().clone(), 1)
                 .expect("valid multisig member");
-            config.account = AccountId::new_multisig(
-                MultisigPolicy::new(1, vec![member]).expect("valid multisig policy"),
-            );
+            let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
+            config.account = AccountId::new_multisig(policy.clone());
             let client = Client::builder(config)
                 .build()
                 .expect("valid client configuration")
@@ -32163,7 +32901,7 @@ mod tests {
                 FeePaymentIntent::authority(Vec::new(), None),
             )
             .with_instructions(Vec::<InstructionBox>::new())
-            .sign_multisig([client.key_pair.private_key()]);
+            .sign_multisig_with_policy(&policy, [client.key_pair.private_key()]);
             transaction
                 .verify_signature()
                 .expect("multisig fixture must carry a complete valid signature bundle");
@@ -33621,24 +34359,95 @@ mod tests {
                     .with_test_http_transport(mock_transport.clone());
 
                 client.get_trigger_completions(
-                    Some("timer"),
-                    Some("abcd"),
-                    Some("failure"),
-                    Some(10),
-                    Some(20),
-                    Some(5),
-                    Some(100),
+                    &crate::collections::ListQuery::new()
+                        .filter(
+                            crate::collections::field("trigger_id").eq("timer")
+                                & crate::collections::field("outcome").eq("Failure")
+                                & crate::collections::field("block_height").gte(10)
+                                & crate::collections::field("block_height").lte(20),
+                        )
+                        .select(["block_height", "trigger_id", "outcome", "message"])
+                        .limit(5)
+                        .cursor("opaque-cursor"),
                 )
             });
         let _ = result.expect_err("mocked unauthorized response should fail");
         assert_request(&snapshot, &HttpMethod::GET, "/v1/triggers/completed");
         assert_operator_signature_headers(&snapshot);
+        let pairs: Vec<(String, String)> = snapshot
+            .url
+            .query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
         assert_eq!(
-            snapshot.url.query(),
-            Some(
-                "id=timer&entrypoint_hash=abcd&outcome=failure&from_height=10&to_height=20&limit=5&scan_limit_blocks=100"
-            )
+            pairs,
+            [
+                (
+                    "filter",
+                    r#"trigger_id = "timer" and outcome = "Failure" and block_height >= 10 and block_height <= 20"#
+                ),
+                ("select", "block_height,trigger_id,outcome,message"),
+                ("limit", "5"),
+                ("cursor", "opaque-cursor"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned())),
+            "the shared list-query controls replace the retired bespoke parameters"
         );
+    }
+    #[test]
+    fn trigger_completion_history_rejects_fixed_order_controls_before_dispatch() {
+        let client = client_with_base_url(base_url());
+        let mut builder = client.to_builder();
+        builder.operator_key_pair = Some(checked_random_keypair());
+        let client = builder.build().expect("valid operator client");
+        for (query, code) in [
+            (
+                crate::collections::ListQuery::new()
+                    .sort_by(crate::collections::SortKey::desc("block_height")),
+                "invalid_sort",
+            ),
+            (
+                crate::collections::ListQuery::new().include_total(),
+                "invalid_include_total",
+            ),
+        ] {
+            let error = client
+                .get_trigger_completions(&query)
+                .expect_err("history collections have a fixed order");
+            let error = error
+                .downcast_ref::<crate::collections::ListQueryError>()
+                .expect("list-query validation error");
+            assert_eq!(error.code(), code);
+        }
+    }
+    #[test]
+    fn trigger_completion_history_decodes_the_collection_page() {
+        let client = client_with_base_url(base_url());
+        let mut builder = client.to_builder();
+        builder.operator_key_pair = Some(checked_random_keypair());
+        let client = builder.build().expect("valid operator client");
+        let body = r#"{"items":[{"block_height":7,"output_index":1,"completion_index":0,"trigger_id":"timer","trigger_execution_hash":"abcd","entrypoint_index":null,"step_index":0,"outcome":"Failure","message":"out of fuel"}],"next_cursor":"next"}"#;
+        let (result, _snapshot) =
+            capture_request(json_response(StatusCode::OK, body), |mock_transport| {
+                let client = client
+                    .clone()
+                    .with_test_http_transport(mock_transport.clone());
+                client.get_trigger_completions(&crate::collections::ListQuery::new().limit(1))
+            });
+        let page = result.expect("collection page");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0]["trigger_id"],
+            norito::json::Value::from("timer")
+        );
+        assert_eq!(page.items[0]["entrypoint_index"], norito::json::Value::Null);
+        assert_eq!(page.next_cursor.as_deref(), Some("next"));
+        assert_eq!(page.total, None);
+        let next = crate::collections::ListQuery::new()
+            .limit(1)
+            .next_page(&page)
+            .expect("continuation request");
+        assert_eq!(next.cursor.as_deref(), Some("next"));
     }
     #[test]
     fn debug_witness_json_uses_exact_operator_authentication_boundary() {
@@ -35226,13 +36035,13 @@ mod tests {
             network_id: test_network_id(),
             committed_height: 42,
             consensus_policy: PrivacyConsensusPolicyV1::taira_default(),
-            protocols: PrivacyProtocolIdV1::ALL
+            protocols: PrivacyRuntimeProtocolIdV1::ALL
                 .into_iter()
                 .map(|protocol_id| PrivacyCapabilityRowV1 {
                     protocol_id,
                     // This HTTP decoding fixture is not native admission evidence.
                     compiled_profile: if protocol_id
-                        == PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1
+                        == PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1
                     {
                         PrivacyCompiledProfileResultV1::Available(PrivacyCompiledProfileSnapshotV1 {
                             protocol_id,
@@ -35243,11 +36052,11 @@ mod tests {
                             verifier_digest: PrivacyVerifierDigestV1::new([0x13; 32]),
                             statement_schema_digest: PrivacyStatementSchemaDigestV1::new([0x14; 32]),
                             engine_manifest_digest: PrivacyEngineManifestDigestV1::new([0x15; 32]),
-                            protocol_limits: PrivacyProtocolLimitsV1::canonical_default_v1(protocol_id),
+                            protocol_limits: PrivacyRuntimeProtocolLimitsV1::canonical_default_v1(protocol_id),
                         })
                     } else {
                         PrivacyCompiledProfileResultV1::Unavailable(
-                            if protocol_id == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1 {
+                            if protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 {
                                 PrivacyCompiledProfileUnavailableReasonV1::JointSecurityReductionIncomplete
                             } else {
                                 PrivacyCompiledProfileUnavailableReasonV1::EngineUnavailable
@@ -35582,12 +36391,12 @@ mod tests {
         for (current, next) in [(2, 3), (3, 2)] {
             let mut manifest = default.clone();
             let limits = |count| {
-                PrivacyProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(JindoLimitsV1 {
+                PrivacyRuntimeProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(JindoLimitsV1 {
                     max_polynomial_count: count,
                 })
             };
             manifest.protocols[6].policy = Some(PrivacyProtocolPolicyV1 {
-                protocol_id: PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
+                protocol_id: PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
                 current_limits: limits(current),
                 pending_update: Some(PrivacyProtocolLimitsUpdateV1 {
                     scheduled_at_height: 42,
@@ -35616,10 +36425,10 @@ mod tests {
     #[test]
     fn privacy_capability_clients_preserve_exact_joint_security_refusal_with_policy() {
         let mut manifest = sample_privacy_capabilities();
-        let protocol_id = PrivacyProtocolIdV1::IrohaZkX509StarkP256V1;
+        let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1;
         manifest.protocols[5].policy = Some(PrivacyProtocolPolicyV1 {
             protocol_id,
-            current_limits: PrivacyProtocolLimitsV1::canonical_default_v1(protocol_id),
+            current_limits: PrivacyRuntimeProtocolLimitsV1::canonical_default_v1(protocol_id),
             pending_update: None,
         });
         manifest.manifest_digest = manifest.computed_manifest_digest().expect("bind policy");
@@ -35719,11 +36528,11 @@ mod tests {
         else {
             panic!("Jindo profile")
         };
-        profile.engine_id = PrivacyProtocolIdV1::IrohaZkX509StarkP256V1.expected_engine();
+        profile.engine_id = PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1.expected_engine();
         let mut malformed_policy = valid.clone();
         malformed_policy.protocols[6].policy = Some(PrivacyProtocolPolicyV1 {
-            protocol_id: PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
-            current_limits: PrivacyProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(
+            protocol_id: PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
+            current_limits: PrivacyRuntimeProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(
                 JindoLimitsV1 {
                     max_polynomial_count: 0,
                 },
@@ -35731,11 +36540,12 @@ mod tests {
             pending_update: None,
         });
         let mut no_op = valid.clone();
-        let limits = PrivacyProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(JindoLimitsV1 {
-            max_polynomial_count: 2,
-        });
+        let limits =
+            PrivacyRuntimeProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(JindoLimitsV1 {
+                max_polynomial_count: 2,
+            });
         no_op.protocols[6].policy = Some(PrivacyProtocolPolicyV1 {
-            protocol_id: PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
+            protocol_id: PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
             current_limits: limits,
             pending_update: Some(PrivacyProtocolLimitsUpdateV1 {
                 scheduled_at_height: 42,
@@ -35754,7 +36564,7 @@ mod tests {
         update.scheduled_at_height = 41;
         update.effective_at_height = 42;
         update.next_limits =
-            PrivacyProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(JindoLimitsV1 {
+            PrivacyRuntimeProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(JindoLimitsV1 {
                 max_polynomial_count: 3,
             });
         for (mut invalid, reason) in [

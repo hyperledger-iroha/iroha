@@ -16,11 +16,14 @@ use std::{
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     account::AccountId,
-    block::{BlockHeader, SharedSignedBlock, SignedBlock},
+    block::{
+        BlockHeader, SharedSignedBlock, SignedBlock,
+        execution_output::{TransactionRejectionRef, TransactionResultRef},
+    },
     isi::InstructionBox,
     transaction::{
-        SignedTransaction, TransactionEntrypoint, TransactionResult,
-        error::TransactionRejectionReason, executable::Executable,
+        SignedTransaction, TransactionEntrypoint, error::TransactionRejectionReason,
+        executable::Executable,
     },
 };
 use iroha_model_base::metadata::Metadata;
@@ -88,7 +91,7 @@ pub struct HistoryTransactionRow {
     pub(crate) entrypoint_hash: HashOf<TransactionEntrypoint>,
 }
 impl HistoryTransactionRow {
-    fn source(&self) -> Result<(&SignedTransaction, &TransactionResult), BoundedJsonError> {
+    fn source(&self) -> Result<(&SignedTransaction, TransactionResultRef<'_>), BoundedJsonError> {
         let source = self
             .block
             .network_entrypoint_at(self.entrypoint_index)
@@ -105,9 +108,9 @@ impl HistoryTransactionRow {
             u32::try_from(self.entrypoint_index).map_err(|_| BoundedJsonError::LengthMismatch)?;
         let (_, output) = self
             .block
-            .network_output_at(index)
+            .network_execution_output_at(index)
             .ok_or(BoundedJsonError::LengthMismatch)?;
-        Ok((transaction, &output.result))
+        Ok((transaction, output.result()))
     }
     fn projection(&self) -> Result<TransactionProjection<'_>, BoundedJsonError> {
         let (transaction, result) = self.source()?;
@@ -168,20 +171,26 @@ struct RejectionProjection<'a> {
     message: RejectionMessage<'a>,
 }
 /// Borrow the model's sole canonical reason codec without copying its graph.
-struct RejectionReason<'a>(&'a TransactionRejectionReason);
+struct RejectionReason<'a>(TransactionRejectionRef<'a>);
 impl FastJsonWrite for RejectionReason<'_> {
     fn write_json(&self, out: &mut String) {
         json::write_json_unbounded(self, out);
     }
     fn write_json_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
-        self.0.json_serialize_to(out)
+        match self.0 {
+            TransactionRejectionRef::Baseline(reason) => reason.json_serialize_to(out),
+            TransactionRejectionRef::C10(reason) => reason.json_serialize_to(out),
+        }
     }
 }
-struct RejectionMessage<'a>(&'a TransactionRejectionReason);
+struct RejectionMessage<'a>(TransactionRejectionRef<'a>);
 impl fmt::Display for RejectionMessage<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         use iroha_data_model::{ValidationFail, isi::error::InstructionExecutionError};
-        match self.0 {
+        let TransactionRejectionRef::Baseline(reason) = self.0 else {
+            return fmt::Display::fmt(&self.0, out);
+        };
+        match reason {
             TransactionRejectionReason::Validation(fail) => {
                 out.write_str("Validation failed: ")?;
                 match fail {
@@ -329,7 +338,7 @@ fn executable_label(executable: &Executable) -> &'static str {
         Executable::Batch(_) => "Batch",
     }
 }
-fn status(result: &TransactionResult) -> &'static str {
+fn status(result: TransactionResultRef<'_>) -> &'static str {
     if result.as_ref().is_ok() {
         "Committed"
     } else {
@@ -484,8 +493,8 @@ impl HistoryBlockRow {
             }
             total = total.saturating_add(1);
             if block
-                .network_output_at(u32::try_from(index).unwrap_or(u32::MAX))
-                .is_some_and(|(_, output)| output.result.is_err())
+                .network_execution_output_at(u32::try_from(index).unwrap_or(u32::MAX))
+                .is_some_and(|(_, output)| output.result().is_err())
             {
                 rejected = rejected.saturating_add(1);
             }
@@ -570,6 +579,9 @@ type ExplorerBlockSummaryEntries = BTreeMap<(u64, [u8; 32]), Arc<ExplorerBlockSu
 pub struct ExplorerBlockSummaryCache {
     entries: Mutex<ExplorerBlockSummaryEntries>,
     capacity: usize,
+    /// Summaries inserted so far: each one is a cold canonical body read.
+    #[cfg(test)]
+    inserted: std::sync::atomic::AtomicUsize,
 }
 
 impl ExplorerBlockSummaryCache {
@@ -577,6 +589,8 @@ impl ExplorerBlockSummaryCache {
         Self {
             entries: Mutex::new(BTreeMap::new()),
             capacity: capacity.max(1),
+            #[cfg(test)]
+            inserted: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -597,6 +611,9 @@ impl ExplorerBlockSummaryCache {
 
     /// Keep `summary`, dropping the lowest heights past the capacity.
     pub(crate) fn insert(&self, summary: ExplorerBlockSummary) -> Arc<ExplorerBlockSummary> {
+        #[cfg(test)]
+        self.inserted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let summary = Arc::new(summary);
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.insert(
@@ -607,6 +624,12 @@ impl ExplorerBlockSummaryCache {
             entries.pop_first();
         }
         summary
+    }
+
+    /// Summaries inserted since construction: one per cold canonical body read.
+    #[cfg(test)]
+    pub(crate) fn inserted(&self) -> usize {
+        self.inserted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -660,6 +683,7 @@ mod tests {
             cache.insert(summary(height));
         }
         assert_eq!(cache.len(), 2);
+        assert_eq!(cache.inserted(), 3, "every insert counts, kept or evicted");
         assert!(
             cache.get(1, summary(1).hash, [0; 32], [9; 32]).is_none(),
             "the lowest height leaves first"
@@ -674,6 +698,30 @@ mod tests {
             cache.get(3, summary(2).hash, [0; 32], [9; 32]).is_none(),
             "another block at that height is a miss"
         );
+    }
+
+    #[test]
+    fn block_summaries_own_no_heap_so_the_cache_bound_is_a_byte_bound() {
+        // A summary without drop glue owns no vector, string, map or shared body: every
+        // field is inline, whatever the block's transaction count or route plans were.
+        assert!(!std::mem::needs_drop::<ExplorerBlockSummary>());
+        let entry = std::mem::size_of::<ExplorerBlockSummary>();
+        assert!(entry <= 256, "{entry} bytes per retained summary");
+        assert!(
+            entry.saturating_mul(EXPLORER_BLOCK_SUMMARY_CACHE_CAPACITY) <= 4 * 1024 * 1024,
+            "all readers together retain at most the cache capacity in fixed-size summaries"
+        );
+        // A row restored from a summary carries the same fixed fields and nothing else.
+        let row = summary(7).row();
+        assert_eq!(
+            (
+                row.height,
+                row.transactions_total,
+                row.transactions_rejected
+            ),
+            (7, 1, 0)
+        );
+        assert!(!std::mem::needs_drop::<HistoryBlockRow>());
     }
 
     #[test]
@@ -731,8 +779,8 @@ mod tests {
         let reason =
             TransactionRejectionReason::Validation(iroha_data_model::ValidationFail::TooComplex);
         let projected = RejectionProjection {
-            reason: RejectionReason(&reason),
-            message: RejectionMessage(&reason),
+            reason: RejectionReason(TransactionRejectionRef::Baseline(&reason)),
+            message: RejectionMessage(TransactionRejectionRef::Baseline(&reason)),
         };
         let body = json::to_json_bounded_boxed(&projected, 4096).unwrap();
         let object: json::Value = json::from_slice(&body).unwrap();

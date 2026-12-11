@@ -265,11 +265,18 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
     /** Cancels this client's calls; an injected executor remains application-owned. */
     override fun close() { executor.close() }
 
+    private data class SettlementRoute(
+        val dataspaceId: BigInteger,
+        val laneId: BigInteger,
+        val laneIncarnation: String,
+    )
+
     private data class AuditApprovalRequestContext(
         val networkId: String,
         val bundleId: String,
         val legOrdinal: BigInteger,
-        val dataspaceId: BigInteger,
+        val route: SettlementRoute,
+        val authorityDigest: String,
         val expiryHeight: BigInteger,
     )
 
@@ -958,8 +965,13 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             "settlement approval acknowledgement bundle is substituted"
         }
         val authority = parsed["committee_authority"] as Map<*, *>
-        val authorityRoute = authority["route"] as? Map<*, *>
-        require(authorityRoute != null && integer(authorityRoute["dataspace_id"]) == approvalContext.dataspaceId) {
+        require(
+            settlementRoute(
+                authority["route"],
+                "settlement approval acknowledgement authority route",
+            ) == approvalContext.route &&
+                typedBody["authority_digest"] == approvalContext.authorityDigest,
+        ) {
             "settlement approval acknowledgement authority is substituted"
         }
         requireCanonicalBlsSignature(
@@ -1002,15 +1014,18 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             "network_id",
             "bundle_id",
             "leg_ordinal",
-            "dataspace_id",
+            "route",
             "auditor_id",
             "audit_policy_digest",
             "audit_key_epoch",
+            "statement_digest",
             "proof_digest",
             "capsule_digest",
             "delta_digest",
             "old_root",
             "new_root",
+            "authority_digest",
+            "authority_context_height",
             "expiry_height",
         )
         require(body is Map<*, *> && body.keys == expectedFields) {
@@ -1025,23 +1040,26 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         requireCanonicalHashLiteral(bundleId, "prepared settlement approval.bundle_id")
         val version = integer(typedBody["version"])
         val legOrdinal = integer(typedBody["leg_ordinal"])
-        val dataspaceId = integer(typedBody["dataspace_id"])
+        val route = settlementRoute(typedBody["route"], "prepared settlement approval.route")
+        val authorityContextHeight = integer(typedBody["authority_context_height"])
         val expiryHeight = integer(typedBody["expiry_height"])
         require(version == BigInteger.ONE) { "prepared settlement approval version is invalid" }
         require(legOrdinal >= BigInteger.ZERO && legOrdinal < U8_MAX) {
             "prepared settlement approval leg ordinal is outside 0..=254"
         }
-        require(dataspaceId >= BigInteger.ZERO && dataspaceId <= U64_MAX) {
-            "prepared settlement approval dataspace is invalid"
+        require(authorityContextHeight > BigInteger.ZERO && authorityContextHeight <= U64_MAX) {
+            "prepared settlement approval authority context height is invalid"
         }
         require(expiryHeight > BigInteger.ZERO && expiryHeight <= U64_MAX) {
             "prepared settlement approval expiry is invalid"
         }
         for (field in listOf(
             "audit_policy_digest",
+            "statement_digest",
             "proof_digest",
             "capsule_digest",
             "delta_digest",
+            "authority_digest",
         )) {
             requireCanonicalHashLiteral(typedBody[field], "prepared settlement approval.$field")
         }
@@ -1049,9 +1067,25 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             networkId,
             bundleId,
             legOrdinal,
-            dataspaceId,
+            route,
+            typedBody["authority_digest"] as String,
             expiryHeight,
         )
+    }
+
+    private fun settlementRoute(value: Any?, context: String): SettlementRoute {
+        require(
+            value is Map<*, *> &&
+                value.keys == setOf("dataspace_id", "lane_id", "lane_incarnation"),
+        ) { "$context is invalid" }
+        val dataspaceId = integer(value["dataspace_id"])
+        val laneId = integer(value["lane_id"])
+        require(dataspaceId >= BigInteger.ZERO && dataspaceId <= U64_MAX) {
+            "$context dataspace is invalid"
+        }
+        require(laneId >= BigInteger.ZERO && laneId <= U32_MAX) { "$context lane is invalid" }
+        requireCanonicalHashLiteral(value["lane_incarnation"], "$context.lane_incarnation")
+        return SettlementRoute(dataspaceId, laneId, value["lane_incarnation"] as String)
     }
 
     private fun integer(value: Any?): BigInteger = when (value) {
@@ -1249,6 +1283,7 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             "atomic private settlement response is invalid"
         private val U64_MAX: BigInteger = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
         private val U8_MAX: BigInteger = BigInteger.valueOf(255)
+        private val U32_MAX: BigInteger = BigInteger.valueOf(0xFFFF_FFFFL)
         private const val BLS_SIGNATURE_BYTES = 96
         private val REJECT_CODE = Regex("^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -1260,6 +1295,7 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             CanonicalRequestSigner.HEADER_SIGNATURE.lowercase(Locale.ROOT),
             CanonicalRequestSigner.HEADER_TIMESTAMP_MS.lowercase(Locale.ROOT),
             CanonicalRequestSigner.HEADER_NONCE.lowercase(Locale.ROOT),
+            CanonicalRequestSigner.HEADER_PUBLIC_KEY.lowercase(Locale.ROOT),
             OperatorRequestSigner.HEADER_PUBLIC_KEY.lowercase(Locale.ROOT),
             OperatorRequestSigner.HEADER_TIMESTAMP_MS.lowercase(Locale.ROOT),
             OperatorRequestSigner.HEADER_NONCE.lowercase(Locale.ROOT),

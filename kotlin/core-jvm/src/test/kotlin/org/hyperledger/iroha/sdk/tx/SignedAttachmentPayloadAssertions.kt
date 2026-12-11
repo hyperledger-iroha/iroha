@@ -251,8 +251,11 @@ internal object SignedAttachmentPayloadAssertions {
     }
 
     fun nativeRegistryMatches() {
+        // The inventory ends where the Rust unit tests, which register their own test wire IDs,
+        // begin.
         val source = String(Files.readAllBytes(findVectors().parent.parent.parent.parent
             .resolve("crates/iroha_data_model/src/isi/registry/wire_ids.rs")), StandardCharsets.UTF_8)
+            .substringBefore("\n#[cfg(test)]\nmod tests {")
         val wireIds = Regex("\\b(?:built_in_wire_id|governance_wire_id)!\\(\\s*[A-Za-z_][A-Za-z0-9_:]*\\s*=>\\s*\"([^\"]+)\"")
             .findAll(source).map { it.groupValues[1] }.toList()
         val entryCount = Regex("\\b(?:built_in_wire_id|governance_wire_id)\\s*!\\s*\\(").findAll(source).count()
@@ -262,7 +265,7 @@ internal object SignedAttachmentPayloadAssertions {
         assertEquals(wireIds.toSet(), InstructionWireIdsV1.values)
     }
 
-    fun nonIrohaNativeOperationsRoundtrip() {
+    fun nativeOperationsRoundtrip() {
         val vector = vectors().arrayValue("accepted").map { it.objectValue() }
             .single { it.text("name") == "contract_subject_nested_invocation" }
         val payload = adapter.decodeTransaction(hex(vector.text("payload_hex")))
@@ -286,6 +289,12 @@ internal object SignedAttachmentPayloadAssertions {
             "soracloud::DeploySoracloudService",
             "consensus::RegisterConsensusKey",
             "identity::ClaimIdentifier",
+            "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1",
+            "iroha.runtime.child_admin.attest.v1",
+            "iroha.runtime.child_admin.authorize.v1",
+            "iroha.runtime.generic_carrier.stage_artifact.v1",
+            "iroha.smart_contract.code.c10.register.v1",
+            "iroha.trigger.c10.register.v1",
             "zk::ScheduleConfidentialPolicyTransition",
         )) {
             val candidate = rebound(wireId)

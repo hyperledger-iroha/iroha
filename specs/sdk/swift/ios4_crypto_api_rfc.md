@@ -145,9 +145,9 @@ the mapping Swift will reuse when serialising keys/signatures:
 
 | SigningAlgorithm case | `Algorithm` variant | `repr(u8)` ID | String ID | Parameter set / source |
 |-----------------------|---------------------|---------------|-----------|------------------------|
-| `.ed25519` | `Algorithm::Ed25519` | `0` (default) | `ed25519` | CryptoKit-backed today; matches the default Norito layout |
+| `.ed25519` | `Algorithm::Ed25519` | `0` | `ed25519` | CryptoKit-backed signing |
 | `.secp256k1` | `Algorithm::Secp256k1` | `1` | `secp256k1` | Deterministic ECDSA signing via `signature::secp256k1` |
-| `.mlDsa44` (aka `.mlDsa`) | `Algorithm::MlDsa` | `4` | `ml-dsa` | `PublicKeyFull::MlDsa` uses `pqcrypto_mldsa::mldsa65`, i.e. NIST ML‑DSA‑65 (`crates/iroha_crypto/src/lib.rs`, `ml-dsa` feature) |
+| `.mlDsa` | `Algorithm::MlDsa` | `4` (default) | `ml-dsa` | ML-DSA-65 through NoritoBridge |
 | `.sm2` | `Algorithm::Sm2` | `10` | `sm2` | `Sm2PublicKey::from_sec1_bytes` enforces the canonical 65-byte SEC1 encoding; SM2 public key payloads prefix `distid_len (u16 BE) || distid bytes` ahead of the SEC1 bytes (`crates/iroha_crypto/src/lib.rs`). |
 
 Swift will keep these IDs in a small lookup so `SignatureEnvelope` encodes the

@@ -427,7 +427,7 @@ fn soracloud_status_app_for_test(nexus: iroha_config::parameters::actual::Nexus)
             audit.action,
             iroha_data_model::soracloud::SoraServiceLifecycleActionV1::Deploy
         );
-        assert_eq!(audit.signer, *authority.expect_single_signatory());
+        assert!(authority.bind_signer_key(&audit.signer).is_ok());
         assert_eq!(audit.to_version, "2026.02.0");
     }
     app
@@ -662,7 +662,8 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
     let service_name: iroha_model_base::name::Name =
         "web_portal".parse().expect("hosted topology service");
     let service_version = "2026.02.0";
-    let alice_peer_id = PeerId::from(ALICE_ID.expect_single_signatory().clone()).to_string();
+    let alice_peer_id =
+        PeerId::from(iroha_test_samples::ALICE_KEYPAIR.public_key().clone()).to_string();
     let (validator_two, validator_two_peer_id) = checked_torii_test_inrou_host_identity(
         0x7d,
         "derive canonical hosted HTTP topology second validator host fixture key",
@@ -1079,11 +1080,11 @@ async fn profiling_enforces_token_policy() {
         AxQuery(params),
     )
     .await;
+    // A missing token is refused by the token policy, before any rate accounting.
     assert!(matches!(
         missing,
-        Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
-        )))
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(message)))
+            if message == "missing or invalid API token"
     ));
     let mut headers_with_token = HeaderMap::new();
     headers_with_token.insert("x-api-token", HeaderValue::from_static("token-456"));
@@ -1528,6 +1529,136 @@ impl RuntimeApiRouterFixture {
         self.router.shutdown().await;
     }
 }
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn c10_manifest_http_requires_the_original_account_and_exact_representation() {
+    use iroha_core::{
+        smartcontracts::Execute as _,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+    use iroha_data_model::{
+        isi::smart_contract_code::RegisterSmartContractBytes,
+        ivm_c10::{
+            ContractManifestC10V1, RegisterSmartContractCodeC10V1,
+            manifest::{REGISTERED_MANIFEST_MEDIA_TYPE, RegisteredManifestC10V1},
+        },
+        smart_contract::ContractArtifactId,
+    };
+
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    let key = config.genesis_key.clone();
+    config.chain_id = ChainId::from("c10-manifest-torii");
+    let chain = CertifiedTestChain::start(config).unwrap();
+    let caller = chain.genesis_account();
+    let network = chain.network_id();
+    iroha_core::runtime::activate_additions_for_testing(
+        &chain.state().world,
+        "iroha.runtime.ivm_c10.v1",
+    )
+    .unwrap();
+    let (code, manifest) = kotodama_lang::compiler::Compiler::new_c10()
+        .compile_source_with_manifest(
+            "seiyaku QueryFixture { view fn amount() authorize(anyone) -> int { return 4; } }",
+        )
+        .unwrap();
+    let artifact_id = ContractArtifactId::new(DataSpaceId::UNIVERSAL, manifest.code_hash.unwrap());
+    let signing = crate::routing::manifest_signing_test_support::ManifestSigningFixture::new(1);
+    let manifest = ContractManifestC10V1::try_from(manifest)
+        .unwrap()
+        .try_signed(signing.context(), signing.max_frame_bytes(), &key)
+        .unwrap();
+    chain.setup_world_at(2_000, |tx| {
+        RegisterSmartContractBytes { artifact_id, code }
+            .execute(caller, tx)
+            .unwrap();
+        RegisterSmartContractCodeC10V1 {
+            artifact_id,
+            manifest: manifest.clone(),
+        }
+        .execute(caller, tx)
+        .unwrap();
+    });
+    let host_profile = *chain
+        .state()
+        .world_view()
+        .c10_contract_profiles()
+        .get(&artifact_id)
+        .unwrap();
+    let fixture = RuntimeApiRouterFixture::with_runtime(
+        "c10-manifest-torii",
+        Arc::clone(chain.kura()),
+        Arc::clone(chain.state()),
+        ToriiRuntimeDeps::new(
+            crate::build_identity_test_fixture::build_identity(),
+            routing::MaybeTelemetry::disabled(),
+        ),
+    );
+    let uri: axum::http::Uri = format!(
+        "/v1/contracts/artifacts/0/{}",
+        hex::encode(artifact_id.code_hash.as_ref())
+    )
+    .parse()
+    .unwrap();
+    for (signed, accept, status) in [
+        (
+            false,
+            REGISTERED_MANIFEST_MEDIA_TYPE,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (true, "application/json", StatusCode::NOT_FOUND),
+        (true, REGISTERED_MANIFEST_MEDIA_TYPE, StatusCode::OK),
+        (true, "application/json;q=0, application/vnd.iroha.c10-manifest.v1+json;q=0.8", StatusCode::OK),
+    ] {
+        let mut request = Request::builder()
+            .method(HttpMethod::GET)
+            .uri(uri.clone())
+            .header(axum::http::header::ACCEPT, accept)
+            .body(Body::empty())
+            .unwrap();
+        if signed {
+            request.headers_mut().extend(signed_network_app_headers(
+                &network,
+                caller,
+                &key,
+                &HttpMethod::GET,
+                &uri,
+                &[],
+            ));
+        }
+        request
+            .extensions_mut()
+            .insert(crate::loopback_connect_info());
+        let response = fixture.router.clone().oneshot(request).await.unwrap();
+        let actual = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(actual, status, "{}", String::from_utf8_lossy(&body));
+        if status.is_success() {
+            assert_eq!(
+                headers[axum::http::header::CONTENT_TYPE].to_str().unwrap(),
+                format!("{REGISTERED_MANIFEST_MEDIA_TYPE}; charset=utf-8")
+            );
+            assert!(
+                headers
+                    .get_all(axum::http::header::VARY)
+                    .iter()
+                    .any(|v| v == "Accept")
+            );
+            assert_eq!(
+                norito::json::from_slice::<RegisteredManifestC10V1>(&body).unwrap(),
+                RegisteredManifestC10V1 {
+                    network_id: network,
+                    artifact_id,
+                    manifest: manifest.clone(),
+                    host_profile
+                }
+            );
+        }
+    }
+    fixture.shutdown().await;
+}
 #[tokio::test]
 async fn node_capabilities_http_bootstraps_without_registered_account() {
     // An unsigned caller needs no registered account to discover the node.
@@ -1580,6 +1711,67 @@ async fn node_capabilities_http_bootstraps_without_registered_account() {
                 hex::encode(norito::schema::identity::frame_hash::<SignedTransaction>())
             );
         }
+    }
+    fixture.shutdown().await;
+}
+#[tokio::test]
+async fn runtime_governance_http_routes_require_operator_signatures() {
+    let fixture = RuntimeApiRouterFixture::standard("runtime-operator-route-contract-test");
+    for (method, path) in [
+        (HttpMethod::GET, "/v1/runtime/release"),
+        (HttpMethod::GET, "/v1/runtime/upgrades"),
+        (HttpMethod::GET, "/v1/runtime/containments"),
+        (HttpMethod::POST, "/v1/runtime/upgrades/draft"),
+        (HttpMethod::POST, "/v1/runtime/upgrades/propose"),
+        (HttpMethod::POST, "/v1/runtime/upgrades/cancel/invalid-id"),
+        (HttpMethod::POST, "/v1/runtime/upgrades/attest/invalid-id"),
+        (HttpMethod::POST, "/v1/runtime/migrations/draft"),
+        (HttpMethod::GET, "/v1/runtime/boundaries"),
+        (HttpMethod::POST, "/v1/runtime/boundaries/anchor/attest"),
+        (HttpMethod::POST, "/v1/runtime/boundaries/floor/attest"),
+    ] {
+        // Even malformed draft bodies and identifiers must reach the mandatory
+        // operator gate before payload decoding. A missing route returning 404
+        // must not be mistaken for a working protected runtime endpoint.
+        let body = if method == HttpMethod::POST {
+            Body::from("{")
+        } else {
+            Body::empty()
+        };
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(axum::http::header::ACCEPT, "application/json")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("unsigned runtime request");
+        request
+            .extensions_mut()
+            .insert(crate::loopback_connect_info());
+        let response = fixture
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("production runtime route response");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {path}"
+        );
+        assert_eq!(
+            response.headers()[axum::http::header::WWW_AUTHENTICATE],
+            "IrohaOperatorSignature realm=\"torii\"",
+            "{method} {path}"
+        );
+        let body = torii_body_bytes(response, "runtime operator challenge body").await;
+        let challenge: norito::json::Value =
+            norito::json::from_slice(&body).expect("typed runtime operator challenge");
+        assert_eq!(
+            challenge["code"].as_str(),
+            Some("operator_signature_missing"),
+            "{method} {path}"
+        );
     }
     fixture.shutdown().await;
 }
@@ -2433,7 +2625,7 @@ fn iso_error_mapping_returns_expected_variants() {
 }
 #[test]
 fn push_into_queue_error_sets_backpressure_headers() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let err = super::Error::PushIntoQueue {
         source: Box::new(queue::Error::Full),
         backpressure: queue::BackpressureState::Saturated {
@@ -2457,7 +2649,7 @@ fn push_into_queue_error_sets_backpressure_headers() {
 }
 #[test]
 fn push_into_queue_error_sets_reject_code_header() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let err = super::Error::PushIntoQueue {
         source: Box::new(queue::Error::InBlockchain),
         backpressure: queue::BackpressureState::Healthy {
@@ -2477,7 +2669,7 @@ fn push_into_queue_error_sets_reject_code_header() {
 }
 #[test]
 fn push_into_queue_unresolved_route_maps_to_bad_request() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     let err = super::Error::PushIntoQueue {
         source: Box::new(queue::Error::UnresolvedRoute {
             reason: "lane 9 is not present in the lane catalog".to_owned(),
@@ -2499,7 +2691,7 @@ fn push_into_queue_unresolved_route_maps_to_bad_request() {
 }
 #[test]
 fn push_into_queue_fee_rejections_are_typed_and_redacted() {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     const PRIVATE_REASON: &str = "private sponsor rule internals";
     for (source, expected_status, expected_code) in [
         (

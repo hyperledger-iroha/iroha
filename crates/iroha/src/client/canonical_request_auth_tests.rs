@@ -277,3 +277,65 @@ fn canonical_request_witness_signing_retains_envelope_validation() {
             .contains("V1 limit")
     );
 }
+
+#[test]
+fn canonical_request_public_key_header_is_padded_base64_of_the_untagged_key() {
+    let public_key: iroha_crypto::PublicKey =
+        "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+            .parse()
+            .expect("fixture public key");
+    assert_eq!(
+        canonical_request_public_key_header_value(&public_key).expect("Ed25519 key header"),
+        "zn+kbJ3OfqSxJeLja9tj6jMHPnWQrJKBauHoYbcEiwM="
+    );
+    let ml_dsa = KeyPair::from_seed(vec![0x62; 32], Algorithm::MlDsa);
+    let header =
+        canonical_request_public_key_header_value(ml_dsa.public_key()).expect("ML-DSA-65 header");
+    assert_eq!(header.len(), 2_604);
+    let (_, payload) = ml_dsa.public_key().to_bytes();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(header.as_bytes())
+            .expect("strict padded base64"),
+        payload
+    );
+}
+
+#[test]
+fn single_key_requests_name_their_signing_key_and_multisig_requests_do_not() {
+    let mut client = client_with_base_url(base_url());
+    client.headers.insert(
+        "X-Iroha-Public-Key".to_owned(),
+        "untrusted-static-value".to_owned(),
+    );
+    let url = Url::parse("http://mock.local/v1/test").expect("test URL");
+    let headers = client
+        .account_signed_headers(&HttpMethod::GET, &url, &[])
+        .expect("single-key request headers");
+    let expected = canonical_request_public_key_header_value(client.key_pair.public_key())
+        .expect("client key header");
+    let sent: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(HEADER_PUBLIC_KEY))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(sent, [expected.as_str()]);
+    assert!(
+        client
+            .headers_without_canonical_account_auth()
+            .keys()
+            .all(|name| !name.eq_ignore_ascii_case(HEADER_PUBLIC_KEY)),
+        "a configured key header never reaches an unsigned request"
+    );
+
+    let multisig = super::capability_test_support::multisig_member_context(&client);
+    let headers = multisig
+        .account_signed_headers(&HttpMethod::GET, &url, &[])
+        .expect("multisig request headers");
+    assert!(
+        headers
+            .keys()
+            .all(|name| !name.eq_ignore_ascii_case(HEADER_PUBLIC_KEY)),
+        "a multisig account sends no signing key"
+    );
+}

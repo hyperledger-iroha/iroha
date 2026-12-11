@@ -9,7 +9,6 @@
 use crate::guarded_try_deserialize;
 #[cfg(feature = "schema-structural")]
 use crate::json;
-pub use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use core::convert::TryFrom;
 pub use norito_derive::{DeserializePayload, NoritoDeserialize, NoritoSerialize};
 use sha2::{Digest, Sha256};
@@ -36,17 +35,28 @@ mod encoder_tests;
 pub use encoder::Encoder;
 mod encode_frames;
 mod encode_work;
+#[path = "core/prepaid_validation.rs"]
+mod prepaid_validation;
+pub use prepaid_validation::{
+    prepaid_validation_active, prepaid_validation_error, try_box_for_decode,
+    verify_exact_payload_bounded, with_bounded_encode_work, with_prepaid_validation,
+};
 mod encode_writers;
 pub use encode_work::{
-    BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, charge_encode_prewrite,
-    refuse_encode_source,
+    BoundedEncodeWorkError, EncodeWorkBudget, EncodeWorkLimits, EncodeWorkRefusal,
+    charge_encode_prewrite, refuse_encode_source,
+    thread_accounting_active as encode_work_accounting_active, with_cumulative_encode_work,
 };
 mod fixed_frame;
 mod heap_payload;
 mod nominal_text;
+pub(crate) use encode_frames::compare_typed_frame;
 use encode_frames::write_frame_to_writer_with_flags;
 #[doc(hidden)]
-pub use encode_frames::write_frame_with_prefix;
+pub use encode_frames::{
+    write_canonical_payload_with_identity, write_canonical_with_checked_prefix,
+    write_frame_with_prefix,
+};
 pub(crate) use encode_writers::ExactSliceWriter;
 use encode_writers::{ExactLengthWriter, LengthCountingWriter};
 pub use fixed_frame::FixedFrameLayout;
@@ -91,8 +101,14 @@ pub use payload_ref::PayloadRef;
 #[path = "core/byte_element_tests.rs"]
 mod byte_element_tests;
 #[cfg(test)]
+#[path = "core/compare_tests.rs"]
+mod compare_tests;
+#[cfg(test)]
 #[path = "core/counting_tests.rs"]
 mod counting_tests;
+#[cfg(test)]
+#[path = "core/dense_layout_tests.rs"]
+mod dense_layout_tests;
 #[cfg(test)]
 #[path = "core/element_sequence_tests.rs"]
 mod element_sequence_tests;
@@ -106,12 +122,15 @@ mod payload_decode_tests;
 #[cfg(test)]
 #[path = "core/payload_tests.rs"]
 mod payload_tests;
+#[cfg(test)]
+#[path = "core/scalar_field_tests.rs"]
+mod scalar_field_tests;
 pub mod simd_crc64;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use simd_crc64::crc64_neon;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
 pub use simd_crc64::crc64_sse42;
-pub use simd_crc64::{crc64_fallback, hardware_crc64};
+pub use simd_crc64::{Crc64Digest, crc64_fallback, hardware_crc64};
 #[cfg(feature = "gpu-compression")]
 pub mod gpu_zstd;
 /// Default upper bound on Norito archive length (bytes) when hosts do not
@@ -195,39 +214,23 @@ fn serialize_owned<T: SerializePayload>(writer: &mut Encoder<'_>, value: &T) -> 
     } else {
         Some(DecodeFlagsGuard::enter(default_encode_flags()))
     };
-    let flags = effective_layout_flags();
-    // Count a real serialization pass instead of trusting an optional length
-    // hint or retaining a second payload-sized `Vec`. The counted write below
-    // also detects a stateful serializer that changes between passes.
-    let exact_len = encoded_payload_len(value)?;
-    let len = u64::try_from(exact_len).map_err(|_| Error::LengthMismatch)?;
-    write_len_with_flags(writer, len, flags)?;
-    // An error from this point leaves the prefix and at most `exact_len`
-    // payload bytes in `writer`; the caller propagates it and discards the
-    // incomplete enclosing serialization.
-    write_counted_payload(value, writer, exact_len)
+    // An error leaves the prefix and a payload prefix in `writer`; the caller
+    // propagates it and discards the incomplete enclosing serialization.
+    write_framed_payload(
+        writer,
+        value,
+        LengthPrefix::Layout(effective_layout_flags()),
+    )
 }
 #[cfg(test)]
 mod serialize_owned_tests {
     include!("core/serialize_owned_tests.rs");
 }
-fn owned_bytes_from_ctx<A>(archived: &Archived<A>) -> Result<&[u8], Error> {
-    let ptr = archived as *const _ as *const u8;
-    let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-    let offset = (ptr as usize)
-        .checked_sub(base)
-        .ok_or(Error::LengthMismatch)?;
-    if offset > total {
-        return Err(Error::LengthMismatch);
-    }
-    let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-    Ok(&payload[offset..])
-}
 fn parse_owned_payload(bytes: &[u8]) -> Result<(&[u8], usize), Error> {
     // The wrapper decoder borrows this field directly and charges only the
     // allocation it actually constructs (`Box`, `Rc`, or `Arc`) below.
     let (len, hdr) = inspect_len_from_slice(bytes)?;
-    let end = hdr.checked_add(len).ok_or(Error::LengthMismatch)?;
+    let end = hdr.checked_add(len).ok_or_else(|| Error::LengthMismatch)?;
     if end > bytes.len() {
         return Err(Error::LengthMismatch);
     }
@@ -297,7 +300,7 @@ pub(crate) fn payload_without_leading_padding_exact(
 ) -> Result<&[u8], Error> {
     let expected = padding
         .checked_add(payload_len)
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     if slice.len() != expected {
         return Err(Error::LengthMismatch);
     }
@@ -314,6 +317,140 @@ pub mod header_flags {
     /// Compact varint lengths are used for per-field/element length prefixes (including string/blob
     /// lengths). Does not affect the fixed u64 sequence count header.
     pub const COMPACT_LEN: u8 = 0x02;
+}
+/// Context bit that selects the dense layout.
+///
+/// It never appears in a header: a dense frame declares itself through
+/// [`VERSION_MINOR_DENSE`] and a zero flag byte. Decode and encode contexts
+/// carry it together with [`header_flags::COMPACT_LEN`], because dense
+/// per-value lengths are compact varints as well.
+const DENSE_LAYOUT_BIT: u8 = 0x80;
+/// Layout code of the dense layout in decode and encode contexts.
+const DENSE_LAYOUT_CODE: u8 = DENSE_LAYOUT_BIT | header_flags::COMPACT_LEN;
+/// A Norito payload layout (`norito.md`, "Dense layout").
+///
+/// A frame declares its layout in the header (minor version and flags); a
+/// headerless payload's owner names it explicitly. Nothing infers a layout
+/// from payload bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WireLayout {
+    /// Minor `0` with fixed-width `u64` per-value lengths (header flags `0x00`).
+    Fixed,
+    /// Minor `0` with compact varint per-value lengths (header flags `0x02`).
+    /// This is the default encode layout.
+    Compact,
+    /// Minor `1`: varint lengths and counts, raw byte arrays, varint enum
+    /// tags and no header alignment padding.
+    Dense,
+}
+impl WireLayout {
+    /// Header minor version that declares this layout.
+    #[must_use]
+    pub const fn minor(self) -> u8 {
+        match self {
+            Self::Fixed | Self::Compact => VERSION_MINOR,
+            Self::Dense => VERSION_MINOR_DENSE,
+        }
+    }
+    /// The layout declared by a header's minor version and flag byte.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnsupportedMinorVersion`] for an unknown minor version
+    /// and [`Error::UnsupportedFeature`] for flags the minor version does not
+    /// admit (any flag with minor `1`, reserved bits with minor `0`).
+    pub fn from_header(minor: u8, flags: u8) -> Result<Self, Error> {
+        match minor {
+            VERSION_MINOR => {
+                validate_header_flags(flags)?;
+                Ok(Self::from_code(flags))
+            }
+            VERSION_MINOR_DENSE => {
+                if flags != 0 {
+                    return Err(Error::UnsupportedFeature("layout flag"));
+                }
+                Ok(Self::Dense)
+            }
+            found => Err(Error::UnsupportedMinorVersion {
+                found,
+                supported: VERSION_MINOR,
+            }),
+        }
+    }
+    /// Layout code of this layout in decode and encode contexts.
+    ///
+    /// For minor-0 layouts the code equals the header flag byte. The dense
+    /// code is accepted by [`DecodeFlagsGuard`], the payload context guard and the
+    /// explicit-flag readers, and it is never written to a header.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Fixed => 0,
+            Self::Compact => header_flags::COMPACT_LEN,
+            Self::Dense => DENSE_LAYOUT_CODE,
+        }
+    }
+    /// The layout a context code selects.
+    ///
+    /// Only the exact dense code selects [`WireLayout::Dense`]. Any other byte
+    /// is read as minor-0 flags with reserved bits ignored, exactly as layout
+    /// guards have always ignored them, so an unvalidated flag byte can never
+    /// select the dense layout.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Self {
+        if code == DENSE_LAYOUT_CODE {
+            Self::Dense
+        } else if code & header_flags::COMPACT_LEN != 0 {
+            Self::Compact
+        } else {
+            Self::Fixed
+        }
+    }
+}
+/// Whether a context layout code is the dense layout's.
+///
+/// Only the exact dense code qualifies; see [`WireLayout::from_code`].
+#[inline]
+#[must_use]
+pub const fn is_dense_layout_code(code: u8) -> bool {
+    code == DENSE_LAYOUT_CODE
+}
+/// Validate a context layout code: a supported minor-0 flag set or the dense
+/// code.
+///
+/// # Errors
+/// Returns [`Error::UnsupportedFeature`] for any other value.
+#[inline]
+pub fn validate_layout_code(code: u8) -> Result<(), Error> {
+    if code == DENSE_LAYOUT_CODE {
+        return Ok(());
+    }
+    validate_header_flags(code)
+}
+/// Require an explicit layout code to agree with the active context on whether
+/// counts are dense.
+///
+/// Sequence counts are read through the active context. A caller that also
+/// passes an explicit code (span planners, element visitors) must not see a
+/// count of one layout followed by element prefixes of another.
+///
+/// # Errors
+/// Returns [`Error::DecodeFlagsMismatch`] when they disagree.
+#[inline]
+pub(crate) fn require_context_layout(code: u8) -> Result<(), Error> {
+    let active = effective_layout_flags();
+    if is_dense_layout_code(code) == is_dense_layout_code(active) {
+        return Ok(());
+    }
+    Err(Error::DecodeFlagsMismatch {
+        header_flags: code,
+        active_flags: active,
+    })
+}
+/// Normalize a context layout code: the dense code, or the supported minor-0
+/// flag bits.
+#[inline]
+const fn sanitize_layout_code(code: u8) -> u8 {
+    WireLayout::from_code(code).code()
 }
 fn schema_hash_with_domain(domain: &[u8], bytes: &[u8]) -> [u8; 16] {
     let mut hasher = Sha256::new();
@@ -358,7 +495,7 @@ where
     structural_schema_hash_from_bytes(out.as_bytes())
 }
 #[cfg(feature = "schema-structural")]
-/// Compute a structural schema hash from a pre-built Norito JSON [`Value`].
+/// Compute a structural schema hash from a pre-built Norito JSON [`Value`](crate::json::Value).
 ///
 /// The `Value` is serialized using Norito's canonical writer to guarantee the
 /// same byte representation as other language bindings (Python, Java).
@@ -412,6 +549,11 @@ fn len_prefixed_payload_len_with_flags(payload_len: usize, flags: u8) -> Option<
 fn len_prefixed_payload_len(payload_len: usize) -> Option<usize> {
     len_prefixed_payload_len_with_flags(payload_len, effective_layout_flags())
 }
+/// Add a length-prefixed field to a derived payload size, propagating unknown lengths and overflow.
+#[doc(hidden)]
+pub fn add_framed_field_len(total: usize, field_len: Option<usize>) -> Option<usize> {
+    total.checked_add(len_prefixed_payload_len(field_len?)?)
+}
 #[inline]
 fn tagged_len_prefixed_payload_len_with_flags(payload_len: usize, flags: u8) -> Option<usize> {
     1usize
@@ -424,10 +566,19 @@ fn tagged_len_prefixed_payload_len(payload_len: usize) -> Option<usize> {
 }
 /// Number of bytes used to encode a sequence length prefix for `value`.
 ///
-/// Sequence length headers are fixed-width in v1.
+/// Sequence counts are a fixed 8-byte `u64` in minor-0 layouts and a varint in
+/// the dense layout.
 pub fn seq_len_prefix_len(value: usize) -> usize {
-    let _ = value;
-    8
+    seq_len_prefix_len_with_flags(value, effective_layout_flags())
+}
+/// Number of bytes of a sequence count for `value` under an explicit layout code.
+#[doc(hidden)]
+pub fn seq_len_prefix_len_with_flags(value: usize, flags: u8) -> usize {
+    if is_dense_layout_code(flags) {
+        varint_encoded_len(value as u64)
+    } else {
+        8
+    }
 }
 /// Number of bytes used to encode a compact varint length prefix.
 pub fn varint_len_prefix_len(value: usize) -> usize {
@@ -450,10 +601,6 @@ pub fn validate_header_flags(flags: u8) -> Result<(), Error> {
     }
     Ok(())
 }
-#[inline]
-fn sanitize_layout_flags(flags: u8) -> u8 {
-    flags & supported_header_flags()
-}
 /// Return the default v1 encode layout flags.
 ///
 /// The v1 minor byte remains fixed at [`VERSION_MINOR`]; payloads advertise layout selections
@@ -463,9 +610,17 @@ fn sanitize_layout_flags(flags: u8) -> u8 {
 pub const fn default_encode_flags() -> u8 {
     header_flags::COMPACT_LEN
 }
-#[derive(Clone)]
+/// The payload installed for the current thread's decoders.
+///
+/// `base` and `len` describe a byte slice borrowed by the [`PayloadCtxGuard`]
+/// that installed this state. Guards are crate-private, never leaked and
+/// dropped in LIFO order, and the public installers ([`with_payload_ctx`] and
+/// its variants) are closure-scoped, so a state is never observable after the
+/// borrow of its slice ends. See [`PayloadCtxState::bytes_from`] for how a
+/// marker's lifetime bounds the bytes handed out of this state.
+#[derive(Clone, Copy)]
 struct PayloadCtxState {
-    base: usize,
+    base: *const u8,
     len: usize,
     schema: Option<[u8; 16]>,
     max_access: usize,
@@ -473,17 +628,321 @@ struct PayloadCtxState {
     flags_active: bool,
 }
 // Decode context managed per-thread; set based on header flags.
-thread_local! {
-    static DECODE_FLAGS: Cell<u8> = const { Cell::new(0) };
+/// Explicit layout flags of the current thread and whether they are in force.
+#[derive(Clone, Copy)]
+struct DecodeFlags {
+    flags: u8,
+    active: bool,
+}
+/// Decoder state of the current thread.
+///
+/// One thread-local holds every cell, so decoding a field reaches all of its
+/// state through a single lookup instead of one lookup per guard. The cells
+/// keep their individual save/restore discipline; only their storage is shared.
+struct DecodeTls {
+    flags: Cell<DecodeFlags>,
+    payload: Cell<Option<PayloadCtxState>>,
+    boundary: Cell<FieldDecodeBoundary>,
+    nesting_depth: Cell<usize>,
+    budget: Cell<*const budget_scope::ScopeNode<'static>>,
+    panic_depth: Cell<u32>,
 }
 thread_local! {
-    static DECODE_FLAGS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static DECODE: DecodeTls = const {
+        DecodeTls {
+            flags: Cell::new(DecodeFlags {
+                flags: 0,
+                active: false,
+            }),
+            payload: Cell::new(None),
+            boundary: Cell::new(FieldDecodeBoundary::Canonical),
+            nesting_depth: Cell::new(0),
+            budget: Cell::new(core::ptr::null()),
+            panic_depth: Cell::new(0),
+        }
+    };
+}
+/// One cell of [`DECODE`], with the access shape of a thread-local key.
+pub(crate) struct DecodeCell<T: 'static>(fn(&DecodeTls) -> &Cell<T>);
+impl<T: 'static> DecodeCell<T> {
+    #[inline]
+    pub(crate) fn with<R>(&'static self, body: impl FnOnce(&Cell<T>) -> R) -> R {
+        DECODE.with(|tls| body((self.0)(tls)))
+    }
+    #[inline]
+    fn get(&'static self) -> T
+    where
+        T: Copy,
+    {
+        self.with(Cell::get)
+    }
+    #[inline]
+    fn set(&'static self, value: T) {
+        self.with(|cell| cell.set(value));
+    }
+}
+static DECODE_FLAGS: DecodeCell<DecodeFlags> = DecodeCell(|tls| &tls.flags);
+static DECODE_PAYLOAD_CTX: DecodeCell<Option<PayloadCtxState>> = DecodeCell(|tls| &tls.payload);
+static FIELD_DECODE_BOUNDARY: DecodeCell<FieldDecodeBoundary> = DecodeCell(|tls| &tls.boundary);
+static DECODE_NESTING_DEPTH: DecodeCell<usize> = DecodeCell(|tls| &tls.nesting_depth);
+/// Depth of nested decodes whose panics are reported as decode errors.
+pub(crate) static DECODE_PANIC_DEPTH: DecodeCell<u32> = DecodeCell(|tls| &tls.panic_depth);
+
+impl PayloadCtxState {
+    /// Extend this payload's recorded access by what a nested payload read.
+    #[inline]
+    fn absorb_nested_access(&mut self, base: *const u8, len: usize, accessed: usize) {
+        if accessed == 0 {
+            return;
+        }
+        let (nested, own) = (base.addr(), self.base.addr());
+        if nested == own && len == self.len {
+            if accessed > self.max_access {
+                self.max_access = accessed;
+            }
+        } else if nested >= own && nested - own < self.len {
+            let end = (nested - own).saturating_add(accessed);
+            if end > self.max_access {
+                self.max_access = self.len.min(end);
+            }
+        }
+    }
+    /// Offset of `archived` in this payload.
+    ///
+    /// `None` means the marker came from an empty slice: such markers share one
+    /// dangling address that never locates bytes. A marker outside
+    /// `base..=base + len` is refused.
+    #[inline]
+    fn marker_offset<A: ?Sized>(&self, archived: &Archived<A>) -> Result<Option<usize>, Error> {
+        let address = core::ptr::from_ref(archived).addr();
+        if address == empty_marker_ptr().addr() {
+            return Ok(None);
+        }
+        match address.checked_sub(self.base.addr()) {
+            Some(offset) if offset <= self.len => Ok(Some(offset)),
+            _ => Err(Error::LengthMismatch),
+        }
+    }
+    /// Borrow this payload from `archived` to its end, for the marker's lifetime.
+    ///
+    /// Soundness rests on three invariants kept by this module:
+    /// - this state's slice is live and borrowed while the state is installed
+    ///   (see [`PayloadCtxState`]);
+    /// - a marker is created only from a borrowed byte slice: at the address of
+    ///   its first byte for a non-empty slice, at the shared empty-marker
+    ///   address otherwise ([`borrowed_archived_marker`]). Markers cannot be
+    ///   constructed, copied or moved by value;
+    /// - so a marker at offset `< len` lies strictly inside both its own source
+    ///   slice and this one. Two live allocations never overlap, so both slices
+    ///   belong to one allocation, and the marker's borrow freezes that
+    ///   allocation's owner for `'a`: safe code can neither free nor mutate any
+    ///   byte of it while the marker lives, including the bytes past the
+    ///   marker's own source slice that this function returns.
+    ///
+    /// A marker at offset `len` yields an empty slice, and so does an
+    /// empty-source marker, so neither can reach bytes of an adjacent buffer.
+    #[inline]
+    fn bytes_from<'a, A: ?Sized>(&self, archived: &'a Archived<A>) -> Result<&'a [u8], Error> {
+        let Some(offset) = self.marker_offset(archived)? else {
+            return Ok(&[]);
+        };
+        // SAFETY: `offset <= len` and `base..base + len` is the installed,
+        // live slice, so the range is in bounds; the method documentation
+        // explains why the bytes stay valid and immutable for `'a`.
+        Ok(unsafe { core::slice::from_raw_parts(self.base.add(offset), self.len - offset) })
+    }
+}
+/// Payload context and layout flags displaced by one installed payload.
+struct PayloadFrame {
+    previous: Option<PayloadCtxState>,
+    previous_flags: Option<DecodeFlags>,
+}
+impl DecodeTls {
+    /// Layout flags in force: an explicit selection, else the payload's own.
+    #[inline]
+    fn effective_flags(&self) -> Option<u8> {
+        let explicit = self.flags.get();
+        if explicit.active {
+            Some(explicit.flags)
+        } else {
+            self.payload
+                .get()
+                .and_then(|state| state.flags_active.then_some(state.flags))
+        }
+    }
+    /// Select `flags` as the explicit layout, returning the displaced selection.
+    #[inline]
+    fn select_flags(&self, flags: u8) -> DecodeFlags {
+        #[cfg(debug_assertions)]
+        if crate::debug_trace_enabled() {
+            eprintln!("DecodeFlagsGuard::enter flags=0x{flags:02x}");
+        }
+        self.flags.replace(DecodeFlags {
+            flags: sanitize_layout_code(flags),
+            active: true,
+        })
+    }
+    /// Install `bytes` as the active payload, keeping the active schema.
+    ///
+    /// An explicit layout selection is authoritative over a restored outer
+    /// payload, so nested field decoders never revert to stale layout flags.
+    #[inline]
+    fn enter_inherited_payload(&self, bytes: &[u8], logical_len: usize) -> PayloadFrame {
+        let schema = self.payload.get().and_then(|state| state.schema);
+        self.enter_payload(bytes, logical_len, schema, self.effective_flags())
+    }
+    /// Install `bytes` as the active payload. `flags`, when given and not
+    /// already the explicit selection, become it until the frame is left.
+    #[inline]
+    fn enter_payload(
+        &self,
+        bytes: &[u8],
+        logical_len: usize,
+        schema: Option<[u8; 16]>,
+        flags: Option<u8>,
+    ) -> PayloadFrame {
+        let previous = self.payload.replace(Some(PayloadCtxState {
+            base: bytes.as_ptr(),
+            len: logical_len.min(bytes.len()),
+            schema,
+            max_access: 0,
+            flags: flags.unwrap_or(0),
+            flags_active: flags.is_some(),
+        }));
+        let previous_flags = flags
+            .filter(|flags| {
+                let explicit = self.flags.get();
+                !explicit.active || explicit.flags != *flags
+            })
+            .map(|flags| self.select_flags(flags));
+        PayloadFrame {
+            previous,
+            previous_flags,
+        }
+    }
+    /// Restore the payload displaced by `frame`, widening its recorded access
+    /// by whatever the nested payload read inside it.
+    #[inline]
+    fn leave_payload(&self, frame: &PayloadFrame) {
+        // Restore the layout selection before reconciling the payload stack.
+        if let Some(previous_flags) = frame.previous_flags {
+            self.flags.set(previous_flags);
+        }
+        let restored = match (frame.previous, self.payload.take()) {
+            (Some(mut merged), Some(nested)) => {
+                merged.absorb_nested_access(nested.base, nested.len, nested.max_access);
+                Some(merged)
+            }
+            (previous, _) => previous,
+        };
+        self.payload.set(restored);
+    }
+    /// Widen the active payload's recorded access by `accessed` bytes read
+    /// from a nested payload at `base`, exactly as leaving that payload does.
+    #[inline]
+    fn absorb_nested_access(&self, base: *const u8, len: usize, accessed: usize) {
+        if let Some(mut state) = self.payload.get() {
+            state.absorb_nested_access(base, len, accessed);
+            self.payload.set(Some(state));
+        }
+    }
+    /// Record that `len` bytes at `ptr` of the active payload were read.
+    #[inline]
+    fn record_access(&self, ptr: *const u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let Some(mut state) = self.payload.get() else {
+            return;
+        };
+        let Some(offset) = ptr.addr().checked_sub(state.base.addr()) else {
+            return;
+        };
+        let end = offset.saturating_add(len);
+        // A read past the payload end marks the whole payload as consumed.
+        let reached = if end > state.len {
+            state.len
+        } else if end > state.max_access {
+            end
+        } else {
+            return;
+        };
+        state.max_access = reached;
+        self.payload.set(Some(state));
+    }
+    /// The active payload from `archived` to its end; see [`payload_slice`].
+    #[inline]
+    fn payload_from<'a, A: ?Sized>(&self, archived: &'a Archived<A>) -> Result<&'a [u8], Error> {
+        let Some(state) = self.payload.get() else {
+            return Err(Error::MissingPayloadContext);
+        };
+        state.bytes_from(archived)
+    }
+    /// Exactly `len` bytes of the active payload at `archived`, recorded as
+    /// read; see [`payload_range`].
+    #[inline]
+    fn payload_range<'a, A: ?Sized>(
+        &self,
+        archived: &'a Archived<A>,
+        len: usize,
+    ) -> Result<&'a [u8], Error> {
+        let Some(mut state) = self.payload.get() else {
+            return Err(Error::MissingPayloadContext);
+        };
+        // An empty-source marker yields an empty tail, so it locates no bytes.
+        let tail = state.bytes_from(archived)?;
+        let Some(bytes) = tail.get(..len) else {
+            return Err(Error::LengthMismatch);
+        };
+        if len != 0 {
+            let end = tail.as_ptr().addr() - state.base.addr() + len;
+            if end > state.max_access {
+                state.max_access = end;
+                self.payload.set(Some(state));
+            }
+        }
+        Ok(bytes)
+    }
+    /// Tightest stateless budget limits of this thread's active scopes.
+    #[inline]
+    fn tightest_limits(&self) -> budget_scope::TightestLimits {
+        budget_scope::tightest_limits_of(self.budget.get())
+    }
+    /// Check a field body against every active layer's per-field ceiling.
+    #[inline]
+    fn check_field_length(&self, length: u64) -> Result<(), Error> {
+        if length <= self.tightest_limits().field_bytes {
+            return Ok(());
+        }
+        refuse_decode_field_length(length)
+    }
+    /// Enter one nested value, returning the depth to restore on exit.
+    #[inline]
+    fn enter_depth(&self) -> Result<usize, Error> {
+        let previous = self.nesting_depth.get();
+        let depth = match previous.checked_add(1) {
+            Some(depth) if depth <= self.tightest_limits().depth_ceiling => depth,
+            // The ordered walk reports the refusing layer or the overflow.
+            _ => checked_decode_depth(1)?,
+        };
+        self.nesting_depth.set(depth);
+        Ok(previous)
+    }
+}
+/// Encode-pass state: whether a pass is active and whether it emitted a
+/// compact length. One cell, so recording a prefix is a single lookup.
+#[derive(Clone, Copy)]
+struct EncodeContext {
+    active: bool,
+    compact_len_used: bool,
 }
 thread_local! {
-    static ENCODE_CONTEXT_ACTIVE: Cell<bool> = const { Cell::new(false) };
-}
-thread_local! {
-    static ENCODE_COMPACT_LEN_USED: Cell<bool> = const { Cell::new(false) };
+    static ENCODE_CONTEXT: Cell<EncodeContext> = const {
+        Cell::new(EncodeContext {
+            active: false,
+            compact_len_used: false,
+        })
+    };
 }
 thread_local! {
     static ENCODE_VALUE_NESTING_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -590,6 +1049,39 @@ impl DecodeBudgetContext {
         })
     }
 
+    /// Borrow the same cumulative counters with a stricter enclosing-depth view.
+    /// No counter or physical owner is allocated, reset, or replaced. The prefix
+    /// represents enclosing fields already traversed by a caller's borrowed parser.
+    ///
+    /// # Errors
+    /// Refuses overflow or a prefix exceeding either original or caller depth limit.
+    #[doc(hidden)]
+    pub fn with_enclosing_depth(&self, prefix: usize, maximum: usize) -> Result<Self, Error> {
+        let limits = self.layer.budget.limits;
+        let maximum = maximum.min(limits.max_nesting_depth());
+        let depth = self
+            .depth
+            .checked_add(prefix)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        if depth.saturating_sub(self.layer.base_depth) > maximum {
+            return Err(Error::NestingDepthExceeded {
+                depth,
+                limit: maximum,
+                context: "decode budget",
+            });
+        }
+        let mut view = self.clone();
+        view.depth = depth;
+        view.layer.budget.limits = DecodeLimits::new(
+            limits.max_sequence_elements(),
+            limits.max_field_bytes(),
+            limits.max_total_elements(),
+            limits.max_total_allocated_bytes(),
+            maximum,
+        );
+        Ok(view)
+    }
+
     /// Cumulative native allocation charges retained across all scopes and clones.
     pub fn consumed_allocated_bytes(&self) -> u64 {
         self.layer
@@ -598,9 +1090,53 @@ impl DecodeBudgetContext {
             .total_allocated_bytes
             .load(Ordering::Relaxed)
     }
-}
-thread_local! {
-    static DECODE_NESTING_DEPTH: Cell<usize> = const { Cell::new(0) };
+
+    /// Charge this thread's active scopes with everything charged to this context.
+    ///
+    /// For work run on other threads under limits from [`active_decode_limits_remaining`].
+    /// It charges every active layer or none, unless another thread charges those layers
+    /// at the same moment, which can only charge too much.
+    ///
+    /// # Errors
+    /// An active layer cannot absorb the charges, so the caller can redo the work under
+    /// its own scopes and get their exact refusal.
+    #[doc(hidden)]
+    pub fn charge_to_active(&self) -> Result<(), Error> {
+        let counters = &self.layer.budget.counters;
+        let elements = counters.total_elements.load(Ordering::Relaxed);
+        let allocated = counters.total_allocated_bytes.load(Ordering::Relaxed);
+        budget_scope::with_active(|layers| {
+            for layer in layers.iter() {
+                let limits = layer.budget.limits;
+                let total = layer.budget.counters.total_elements.load(Ordering::Relaxed);
+                let attempted = total.saturating_add(elements);
+                let limit = limit_to_u64(limits.max_total_elements());
+                if attempted > limit {
+                    return Err(Error::TotalElementsExceeded { attempted, limit });
+                }
+                let total = layer
+                    .budget
+                    .counters
+                    .total_allocated_bytes
+                    .load(Ordering::Relaxed);
+                let attempted = total.saturating_add(allocated);
+                let limit = limit_to_u64(limits.max_total_allocated_bytes());
+                if attempted > limit {
+                    return Err(Error::TotalAllocationExceeded { attempted, limit });
+                }
+            }
+            for layer in layers.iter() {
+                let counters = &layer.budget.counters;
+                counters
+                    .total_elements
+                    .fetch_add(elements, Ordering::Relaxed);
+                counters
+                    .total_allocated_bytes
+                    .fetch_add(allocated, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    }
 }
 impl DecodeBudgetContext {
     /// Install this original context only for a synchronous physical operation.
@@ -623,6 +1159,65 @@ pub(crate) fn with_optional_decode_budget<R>(
 #[doc(hidden)]
 pub fn decode_limits_active() -> bool {
     budget_scope::with_active(|layers| !layers.is_empty())
+}
+/// Whether a canonical frame must preserve an enclosing decode or encode work charge.
+#[cfg(feature = "compression")]
+#[inline]
+pub(crate) fn frame_accounting_active() -> bool {
+    decode_limits_active() || encode_work::thread_accounting_active()
+}
+/// What this thread's active decode scopes still allow, as limits for one fresh budget.
+///
+/// Each member is the tightest across all active layers, and the cumulative members are
+/// what remains after each layer's charges so far. Work on other threads under a budget
+/// with these limits stays inside every layer; [`DecodeBudgetContext::charge_to_active`]
+/// then moves its charges to them. `None` when no scope is active.
+#[doc(hidden)]
+#[must_use]
+pub fn active_decode_limits_remaining() -> Option<DecodeLimits> {
+    let depth = DECODE_NESTING_DEPTH.with(Cell::get);
+    budget_scope::with_active(|layers| {
+        let mut remaining: Option<DecodeLimits> = None;
+        for layer in layers.iter() {
+            let limits = layer.budget.limits;
+            let counters = &layer.budget.counters;
+            let left = |limit: usize, charged: u64| {
+                limit.saturating_sub(usize::try_from(charged).unwrap_or(usize::MAX))
+            };
+            let elements = left(
+                limits.max_total_elements(),
+                counters.total_elements.load(Ordering::Relaxed),
+            );
+            let allocated = left(
+                limits.max_total_allocated_bytes(),
+                counters.total_allocated_bytes.load(Ordering::Relaxed),
+            );
+            let nesting = limits
+                .max_nesting_depth()
+                .saturating_sub(depth.saturating_sub(layer.base_depth));
+            remaining = Some(remaining.map_or(
+                DecodeLimits::new(
+                    limits.max_sequence_elements(),
+                    limits.max_field_bytes(),
+                    elements,
+                    allocated,
+                    nesting,
+                ),
+                |tightest| {
+                    DecodeLimits::new(
+                        tightest
+                            .max_sequence_elements()
+                            .min(limits.max_sequence_elements()),
+                        tightest.max_field_bytes().min(limits.max_field_bytes()),
+                        tightest.max_total_elements().min(elements),
+                        tightest.max_total_allocated_bytes().min(allocated),
+                        tightest.max_nesting_depth().min(nesting),
+                    )
+                },
+            ));
+        }
+        remaining
+    })
 }
 /// Check whether an original decoder error names a still-active resource ceiling.
 ///
@@ -687,11 +1282,16 @@ pub(crate) fn checked_decode_depth(additional_depth: usize) -> Result<usize, Err
     let depth = DECODE_NESTING_DEPTH
         .with(Cell::get)
         .checked_add(additional_depth)
-        .ok_or(Error::NestingDepthExceeded {
+        .ok_or_else(|| Error::NestingDepthExceeded {
             depth: usize::MAX,
             limit: usize::MAX,
             context: "decode budget",
         })?;
+    // Every layer admits a depth within the chain's ceiling; only a depth
+    // beyond it needs the ordered walk that names the refusing layer.
+    if depth <= budget_scope::tightest_limits().depth_ceiling {
+        return Ok(depth);
+    }
     budget_scope::with_active(|layers| {
         for (index, layer) in decode_attempt::layers_in_order(layers) {
             let relative_depth = depth.saturating_sub(layer.base_depth);
@@ -731,6 +1331,18 @@ impl Drop for DecodeDepthGuard {
     fn drop(&mut self) {
         DECODE_NESTING_DEPTH.with(|slot| slot.set(self.previous_depth));
     }
+}
+/// Run one schema-directed nested value decode under the original depth budgets.
+///
+/// Dynamic codecs use this scope for containers whose shape comes from an authenticated
+/// schema instead of a Rust type. It neither resets counters nor supplies allocation or
+/// schema authority. Ordinary typed field decoders already enter their own depth scope.
+///
+/// # Errors
+/// Returns the original enclosing depth refusal or the decoder's unchanged error.
+pub fn with_decode_depth_scope<T>(decode: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    let _depth = DecodeDepthGuard::enter()?;
+    decode()
 }
 /// Guard one nested encode or encoded-length operation.
 ///
@@ -830,6 +1442,14 @@ pub(crate) fn enforce_decode_sequence_length(length: u64) -> Result<(), Error> {
 }
 #[inline]
 pub(crate) fn check_decode_sequence_length(length: u64) -> Result<(), Error> {
+    if length <= budget_scope::tightest_limits().sequence_elements {
+        return Ok(());
+    }
+    refuse_decode_sequence_length(length)
+}
+/// Ordered layer walk for a sequence length beyond the chain's tightest limit.
+#[cold]
+fn refuse_decode_sequence_length(length: u64) -> Result<(), Error> {
     budget_scope::with_active(|layers| {
         for (index, layer) in decode_attempt::layers_in_order(layers) {
             let limit = limit_to_u64(layer.budget.limits.max_sequence_elements());
@@ -851,6 +1471,14 @@ pub(crate) fn enforce_decode_field_length(length: u64) -> Result<(), Error> {
 }
 #[inline]
 pub(crate) fn check_decode_field_length(length: u64) -> Result<(), Error> {
+    if length <= budget_scope::tightest_limits().field_bytes {
+        return Ok(());
+    }
+    refuse_decode_field_length(length)
+}
+/// Ordered layer walk for a field length beyond the chain's tightest limit.
+#[cold]
+fn refuse_decode_field_length(length: u64) -> Result<(), Error> {
     budget_scope::with_active(|layers| {
         for (index, layer) in decode_attempt::layers_in_order(layers) {
             let limit = limit_to_u64(layer.budget.limits.max_field_bytes());
@@ -899,6 +1527,9 @@ fn reserve_decode_allocation_units(units: usize) -> Result<(), Error> {
 }
 fn reserve_decode_allocation_u64(length: u64) -> Result<(), Error> {
     budget_scope::with_active(|layers| {
+        if layers.is_empty() {
+            return Ok(());
+        }
         for (index, layer) in decode_attempt::layers_in_order(layers) {
             let limit = limit_to_u64(layer.budget.limits.max_total_allocated_bytes());
             if let Err(attempted) =
@@ -915,37 +1546,29 @@ fn reserve_decode_allocation_u64(length: u64) -> Result<(), Error> {
     })
 }
 pub(crate) struct EncodeContextGuard {
-    prev_active: bool,
-    prev_compact_len_used: bool,
+    previous: EncodeContext,
 }
 impl EncodeContextGuard {
     pub(crate) fn enter() -> Self {
-        let prev_active = ENCODE_CONTEXT_ACTIVE.with(|cell| {
-            let prev = cell.get();
-            cell.set(true);
-            prev
+        let previous = ENCODE_CONTEXT.replace(EncodeContext {
+            active: true,
+            compact_len_used: false,
         });
-        let prev_compact_len_used = ENCODE_COMPACT_LEN_USED.with(|cell| {
-            let prev = cell.get();
-            cell.set(false);
-            prev
-        });
-        Self {
-            prev_active,
-            prev_compact_len_used,
-        }
+        Self { previous }
     }
 }
 impl Drop for EncodeContextGuard {
     fn drop(&mut self) {
-        ENCODE_CONTEXT_ACTIVE.with(|cell| cell.set(self.prev_active));
-        ENCODE_COMPACT_LEN_USED.with(|cell| cell.set(self.prev_compact_len_used));
+        ENCODE_CONTEXT.set(self.previous);
     }
 }
+#[inline]
 fn mark_compact_len_used_if_encoding() {
-    ENCODE_CONTEXT_ACTIVE.with(|active| {
-        if active.get() {
-            ENCODE_COMPACT_LEN_USED.with(|flag| flag.set(true));
+    ENCODE_CONTEXT.with(|context| {
+        let mut state = context.get();
+        if state.active && !state.compact_len_used {
+            state.compact_len_used = true;
+            context.set(state);
         }
     });
 }
@@ -956,16 +1579,20 @@ pub fn note_compact_len_emitted() {
     if crate::debug_trace_enabled() {
         eprintln!(
             "note_compact_len_emitted compact_len_used={}",
-            ENCODE_COMPACT_LEN_USED.with(|flag| flag.get())
+            ENCODE_CONTEXT.get().compact_len_used
         );
     }
 }
 pub(crate) fn compact_len_used() -> bool {
-    ENCODE_COMPACT_LEN_USED.with(|flag| flag.get())
+    ENCODE_CONTEXT.get().compact_len_used
 }
 #[inline]
 pub(crate) fn finalized_encode_flags(base_flags: u8, compact_len_used: bool) -> u8 {
-    debug_assert!(validate_header_flags(base_flags).is_ok());
+    debug_assert!(validate_layout_code(base_flags).is_ok());
+    if is_dense_layout_code(base_flags) {
+        // A dense header carries no flags; the code keeps naming the layout.
+        return DENSE_LAYOUT_CODE;
+    }
     if compact_len_used {
         base_flags | header_flags::COMPACT_LEN
     } else {
@@ -974,8 +1601,6 @@ pub(crate) fn finalized_encode_flags(base_flags: u8, compact_len_used: bool) -> 
 }
 // Thread-local payload context: base pointer, length, and optional schema hash.
 thread_local! {
-    static DECODE_PAYLOAD_CTX: RefCell<Option<PayloadCtxState>> = const { RefCell::new(None) };
-    static DECODE_ROOT_SPAN: RefCell<Option<(usize, usize)>> = const { RefCell::new(None) };
     static OWNED_VALUE_DECODE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 struct OwnedValueDecodeDepthGuard;
@@ -1003,51 +1628,20 @@ impl Drop for OwnedValueDecodeDepthGuard {
         });
     }
 }
-/// Record the root payload span for the current thread.
-pub fn set_decode_root(bytes: &[u8]) {
-    DECODE_ROOT_SPAN.with(|slot| *slot.borrow_mut() = Some((bytes.as_ptr() as usize, bytes.len())));
+/// Remove the payload context without restoring an outer one.
+///
+/// Clearing never exposes freed bytes: it only makes accessors report
+/// [`Error::MissingPayloadContext`] until a guard restores its predecessor.
+pub(crate) fn clear_payload_ctx() {
+    DECODE_PAYLOAD_CTX.set(None);
 }
-/// Clear the root payload span for the current thread.
-pub fn clear_decode_root() {
-    DECODE_ROOT_SPAN.with(|slot| *slot.borrow_mut() = None);
-}
-/// Fetch the currently recorded root payload span, if any.
-pub fn payload_root_span() -> Option<(usize, usize)> {
-    DECODE_ROOT_SPAN.with(|slot| *slot.borrow())
-}
-// Per-thread payload context (base pointer, length, and optional schema hash).
-fn set_payload_ctx_state(bytes: &[u8], schema: Option<[u8; 16]>, flags: Option<u8>) {
-    set_payload_ctx_state_with_len(bytes, bytes.len(), schema, flags);
-}
-fn set_payload_ctx_state_with_len(
-    bytes: &[u8],
-    len: usize,
-    schema: Option<[u8; 16]>,
-    flags: Option<u8>,
-) {
-    let len = len.min(bytes.len());
-    DECODE_PAYLOAD_CTX.with(|c| {
-        let flags_value = flags.unwrap_or(0);
-        *c.borrow_mut() = Some(PayloadCtxState {
-            base: bytes.as_ptr() as usize,
-            len,
-            schema,
-            max_access: 0,
-            flags: flags_value,
-            flags_active: flags.is_some(),
-        });
-    });
-}
-/// Set the current payload context for slice-based decoders.
-pub fn set_payload_ctx(bytes: &[u8]) {
-    set_payload_ctx_state(bytes, None, None);
-}
-/// Clear the payload context.
-pub fn clear_payload_ctx() {
-    DECODE_PAYLOAD_CTX.with(|c| *c.borrow_mut() = None);
-}
+/// Base address and length of the current thread's payload context, if any.
+///
+/// These are plain integers for diagnostics and state-restoration checks; they
+/// carry no borrow. Read payload bytes only through [`payload_slice`] and
+/// [`payload_range`], whose results are bounded by a marker's lifetime.
 pub fn payload_ctx() -> Option<(usize, usize)> {
-    payload_ctx_state().map(|state| (state.base, state.len))
+    payload_ctx_state().map(|state| (state.base.addr(), state.len))
 }
 fn payload_ctx_flags() -> Option<u8> {
     payload_ctx_state().and_then(|state| {
@@ -1067,21 +1661,15 @@ fn enter_field_codec_flags() -> Option<DecodeFlagsGuard> {
     Some(DecodeFlagsGuard::enter(flags))
 }
 
+#[inline]
 fn payload_ctx_state() -> Option<PayloadCtxState> {
-    DECODE_PAYLOAD_CTX.with(|c| c.borrow().clone())
-}
-fn payload_ctx_state_mut<R>(f: impl FnOnce(&mut PayloadCtxState) -> R) -> Option<R> {
-    DECODE_PAYLOAD_CTX.with(|c| {
-        let mut guard = c.borrow_mut();
-        guard.as_mut().map(f)
-    })
+    DECODE_PAYLOAD_CTX.get()
 }
 struct DecodeStateSnapshot {
     flags: u8,
     flags_active: bool,
     field_boundary: FieldDecodeBoundary,
     payload_ctx: Option<PayloadCtxState>,
-    root_span: Option<(usize, usize)>,
 }
 impl DecodeStateSnapshot {
     fn capture() -> Self {
@@ -1090,17 +1678,21 @@ impl DecodeStateSnapshot {
             flags_active: decode_flags_active(),
             field_boundary: FIELD_DECODE_BOUNDARY.with(Cell::get),
             payload_ctx: payload_ctx_state(),
-            root_span: payload_root_span(),
         }
     }
     fn restore(self) {
         set_decode_flags_raw(self.flags);
         set_decode_flags_active(self.flags_active);
         FIELD_DECODE_BOUNDARY.with(|slot| slot.set(self.field_boundary));
-        DECODE_PAYLOAD_CTX.with(|slot| *slot.borrow_mut() = self.payload_ctx);
-        DECODE_ROOT_SPAN.with(|slot| *slot.borrow_mut() = self.root_span);
+        // The captured context belongs to a guard that encloses this
+        // snapshot's scope, so its slice is still borrowed.
+        DECODE_PAYLOAD_CTX.set(self.payload_ctx);
     }
 }
+/// Run with fresh decoder state, restoring the caller's state on drop.
+///
+/// The guard is crate-private and dropped in LIFO order, so the payload context
+/// it restores is still borrowed by the guard that installed it.
 pub(crate) struct IsolatedDecodeGuard {
     snapshot: Option<DecodeStateSnapshot>,
 }
@@ -1108,7 +1700,6 @@ impl IsolatedDecodeGuard {
     pub(crate) fn enter() -> Self {
         let snapshot = DecodeStateSnapshot::capture();
         reset_decode_state();
-        clear_decode_root();
         FIELD_DECODE_BOUNDARY.with(|slot| slot.set(FieldDecodeBoundary::Canonical));
         Self {
             snapshot: Some(snapshot),
@@ -1126,20 +1717,7 @@ fn record_payload_access(ptr: *const u8, len: usize) {
     if len == 0 {
         return;
     }
-    payload_ctx_state_mut(|state| {
-        let base = state.base;
-        let ptr_us = ptr as usize;
-        if ptr_us < base {
-            return;
-        }
-        let rel = ptr_us - base;
-        let end = rel.saturating_add(len);
-        if end > state.len {
-            state.max_access = state.len;
-        } else if end > state.max_access {
-            state.max_access = end;
-        }
-    });
+    DECODE.with(|tls| tls.record_access(ptr, len));
 }
 pub(crate) fn payload_ctx_max_access() -> Option<usize> {
     payload_ctx_state().map(|state| state.max_access)
@@ -1161,37 +1739,94 @@ fn record_slice_access(bytes: &[u8], len: usize) {
 pub fn note_payload_access(bytes: &[u8], len: usize) {
     record_slice_access(bytes, len);
 }
-#[inline]
-fn payload_bytes_with_offset(ptr: *const u8) -> Result<(&'static [u8], usize), Error> {
-    let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-    let ptr_us = ptr as usize;
-    let base_end = base.checked_add(total).ok_or(Error::LengthMismatch)?;
-    if ptr_us >= base && ptr_us <= base_end {
-        let offset = ptr_us - base;
-        let payload = unsafe { core::slice::from_raw_parts(base as *const u8, total) };
-        return Ok((payload, offset));
-    }
-    Err(Error::LengthMismatch)
-}
-#[inline]
-pub fn payload_slice_from_ptr(ptr: *const u8) -> Result<&'static [u8], Error> {
-    let (payload, offset) = payload_bytes_with_offset(ptr)?;
-    Ok(&payload[offset..])
-}
-/// Return an exact, bounds-checked range from the active decode payload.
+/// Run `decode` with `bytes` installed as the payload context.
 ///
-/// Generated decoders use this instead of constructing slices directly from
-/// pointers supplied by an archived value.
-#[doc(hidden)]
+/// The context keeps the schema and layout flags already in force. Markers
+/// created from `bytes`, for example by [`archived_from_slice`], read through
+/// [`payload_slice`] and [`payload_range`] while `decode` runs. The previous
+/// context is restored when `decode` returns or unwinds.
+///
+/// Installation is closure-scoped on purpose: a context then never outlives
+/// the borrow of `bytes`. A guard value could, by being leaked with
+/// [`core::mem::forget`] or dropped out of order, and a stale context would let
+/// a marker in a later allocation read past that allocation's end.
+///
+/// ```
+/// use norito::core::{archived_from_slice, payload_slice, with_payload_ctx};
+///
+/// let bytes = 7_u32.to_le_bytes();
+/// let archived = archived_from_slice::<u32>(&bytes).unwrap();
+/// let tail = with_payload_ctx(&bytes, || payload_slice(archived.archived()));
+/// assert_eq!(tail.unwrap(), &bytes);
+/// ```
 #[inline]
-pub fn payload_range_from_ptr(ptr: *const u8, len: usize) -> Result<&'static [u8], Error> {
-    let (payload, offset) = payload_bytes_with_offset(ptr)?;
-    let end = offset.checked_add(len).ok_or(Error::LengthMismatch)?;
-    if end > payload.len() {
-        return Err(Error::LengthMismatch);
-    }
-    record_payload_access(ptr, len);
-    Ok(&payload[offset..end])
+pub fn with_payload_ctx<R>(bytes: &[u8], decode: impl FnOnce() -> R) -> R {
+    let _context = PayloadCtxGuard::enter(bytes);
+    decode()
+}
+/// [`with_payload_ctx`] with `flags` selected as the explicit layout while
+/// `decode` runs.
+#[inline]
+pub fn with_payload_ctx_flags<R>(bytes: &[u8], flags: u8, decode: impl FnOnce() -> R) -> R {
+    let _context = PayloadCtxGuard::enter_with_flags(bytes, flags);
+    decode()
+}
+/// [`with_payload_ctx`] carrying a typed header's frame `schema` and layout
+/// `flags`, as decoding a validated frame installs them.
+#[inline]
+pub fn with_payload_ctx_schema_and_flags<R>(
+    bytes: &[u8],
+    schema: [u8; 16],
+    flags: u8,
+    decode: impl FnOnce() -> R,
+) -> R {
+    let _context = PayloadCtxGuard::enter_with_schema_and_flags(bytes, schema, flags);
+    decode()
+}
+/// Borrow the active payload from `archived`'s position to its end.
+///
+/// The slice lives exactly as long as the marker. Markers are created only from
+/// borrowed bytes, and a marker inside the active context belongs to that
+/// context's allocation, so the bytes stay valid for the marker's lifetime
+/// (`norito.md`, "Payload context and borrowed bytes", states the full
+/// argument). A marker created
+/// from an empty slice yields an empty slice. The bytes are not recorded as
+/// read: decoders report consumption through [`note_payload_access`] or read
+/// through [`payload_range`].
+///
+/// # Errors
+///
+/// [`Error::MissingPayloadContext`] without an active context, and
+/// [`Error::LengthMismatch`] when the marker lies outside it.
+///
+/// A borrowed slice cannot outlive its buffer:
+///
+/// ```compile_fail
+/// let dangling: &'static [u8] = {
+///     let buffer = vec![1_u8, 2, 3];
+///     norito::core::with_payload_ctx(&buffer, || {
+///         let archived = norito::core::archived_from_slice::<u8>(&buffer).unwrap();
+///         norito::core::payload_slice(archived.archived()).unwrap()
+///     })
+/// };
+/// ```
+#[inline]
+pub fn payload_slice<T: ?Sized>(archived: &Archived<T>) -> Result<&[u8], Error> {
+    DECODE.with(|tls| tls.payload_from(archived))
+}
+/// Borrow exactly `len` bytes of the active payload at `archived` and record
+/// them as read.
+///
+/// The result has the marker's lifetime, as for [`payload_slice`]. A marker
+/// created from an empty slice yields only the empty range.
+///
+/// # Errors
+///
+/// [`Error::MissingPayloadContext`] without an active context, and
+/// [`Error::LengthMismatch`] when the range does not lie inside it.
+#[inline]
+pub fn payload_range<T: ?Sized>(archived: &Archived<T>, len: usize) -> Result<&[u8], Error> {
+    DECODE.with(|tls| tls.payload_range(archived, len))
 }
 #[inline]
 fn ensure_len_within_remaining(len: usize, remaining: usize) -> Result<(), Error> {
@@ -1238,29 +1873,6 @@ fn btreemap_entry_slices<'a>(
     record_slice_access(value_slice, value_slice.len());
     Ok((key_slice, value_slice))
 }
-/// Read a dynamic length header at a given pointer using the current payload context.
-/// Returns (value, bytes_consumed).
-fn read_len_dyn_at_ptr(ptr: *const u8) -> Result<(usize, usize), Error> {
-    let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-    let ptr_us = ptr as usize;
-    let base_end = base.checked_add(total).ok_or(Error::LengthMismatch)?;
-    if ptr_us < base || ptr_us >= base_end {
-        #[cfg(debug_assertions)]
-        if crate::debug_trace_enabled() {
-            eprintln!(
-                "read_len_dyn_at_ptr: ptr={ptr:?} base=0x{base:016x} total={total} base_end=0x{base_end:016x}"
-            );
-        }
-        return Err(Error::LengthMismatch);
-    }
-    let off = ptr_us - base;
-    debug_assert!(off <= total);
-    let head_slice = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-    let head = &head_slice[off..];
-    let (len, used) = read_len_dyn_slice(head)?;
-    record_payload_access(ptr, used);
-    Ok((len, used))
-}
 /// Allocate a raw buffer for `layout` without invoking the process-wide OOM handler.
 ///
 /// Returns a pair of `(ptr, needs_dealloc)` where `needs_dealloc` indicates whether
@@ -1287,7 +1899,7 @@ unsafe fn alloc_checked(layout: Layout) -> Result<(*mut u8, bool), Error> {
 fn reserve_decode_sequence_storage<T>(capacity: usize) -> Result<usize, Error> {
     let bytes = capacity
         .checked_mul(core::mem::size_of::<T>())
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     reserve_decode_allocation(bytes)?;
     Ok(bytes)
 }
@@ -1301,136 +1913,126 @@ fn try_decode_vec_with_capacity<T>(capacity: usize) -> Result<Vec<T>, Error> {
         })?;
     Ok(values)
 }
-/// RAII guard to set and restore the current payload context.
-pub struct PayloadCtxGuard {
-    prev: Option<PayloadCtxState>,
-    flags_guard: Option<DecodeFlagsGuard>,
+/// Installs a payload context for as long as it lives; crate-private.
+///
+/// The guard borrows its slice for `'a`, so it cannot outlive the bytes, and
+/// every use in this crate drops it in LIFO order and never leaks it. That is
+/// what keeps installed contexts live (see [`PayloadCtxState`]). Code outside
+/// the crate installs contexts through the closure-scoped
+/// [`with_payload_ctx`] family instead: a public guard could be leaked with
+/// [`core::mem::forget`] or dropped out of order, either of which would leave
+/// a context installed after its bytes were freed.
+pub(crate) struct PayloadCtxGuard<'a> {
+    frame: PayloadFrame,
+    _bytes: PhantomData<&'a [u8]>,
 }
-impl PayloadCtxGuard {
-    fn install(
-        bytes: &[u8],
-        logical_len: usize,
-        schema: Option<[u8; 16]>,
-        flags: Option<u8>,
+impl<'a> PayloadCtxGuard<'a> {
+    fn install(bytes: &'a [u8], schema: Option<[u8; 16]>, flags: Option<u8>) -> Self {
+        let frame = DECODE.with(|tls| tls.enter_payload(bytes, bytes.len(), schema, flags));
+        PayloadCtxGuard {
+            frame,
+            _bytes: PhantomData,
+        }
+    }
+    /// Install `bytes` with the schema and layout flags already in force.
+    pub(crate) fn enter(bytes: &'a [u8]) -> Self {
+        let frame = DECODE.with(|tls| tls.enter_inherited_payload(bytes, bytes.len()));
+        PayloadCtxGuard {
+            frame,
+            _bytes: PhantomData,
+        }
+    }
+    /// Install `bytes` with `flags` as the explicit layout selection.
+    pub(crate) fn enter_with_flags(bytes: &'a [u8], flags: u8) -> Self {
+        Self::install(bytes, None, Some(flags))
+    }
+    /// Install `bytes` with a typed header's schema and layout flags.
+    pub(crate) fn enter_with_schema_and_flags(
+        bytes: &'a [u8],
+        schema: [u8; 16],
+        flags: u8,
     ) -> Self {
-        let prev = payload_ctx_state();
-        set_payload_ctx_state_with_len(bytes, logical_len, schema, flags);
-        let flags_guard = flags
-            .filter(|flags| !decode_flags_active() || get_decode_flags() != *flags)
-            .map(DecodeFlagsGuard::enter);
-        PayloadCtxGuard { prev, flags_guard }
-    }
-
-    pub fn enter(bytes: &[u8]) -> Self {
-        let prev = payload_ctx_state();
-        let schema = prev.as_ref().and_then(|state| state.schema);
-        // An explicit decode guard is authoritative over a restored outer
-        // payload context. This matches `effective_decode_flags()` and avoids
-        // silently reverting nested field decoders to stale layout flags.
-        let flags = current_decode_flags_effective();
-        Self::install(bytes, bytes.len(), schema, flags)
-    }
-    /// Install a payload context with an explicit logical length while preserving
-    /// any active schema/flag state from the current decode context.
-    pub fn enter_with_len(bytes: &[u8], logical_len: usize) -> Self {
-        let prev = payload_ctx_state();
-        let schema = prev.as_ref().and_then(|state| state.schema);
-        let flags = current_decode_flags_effective();
-        Self::install(bytes, logical_len, schema, flags)
-    }
-    pub fn enter_with_schema(bytes: &[u8], schema: [u8; 16]) -> Self {
-        Self::install(bytes, bytes.len(), Some(schema), None)
-    }
-    pub fn enter_with_flags(bytes: &[u8], flags: u8) -> Self {
-        Self::install(bytes, bytes.len(), None, Some(flags))
-    }
-    pub fn enter_with_schema_and_flags(bytes: &[u8], schema: [u8; 16], flags: u8) -> Self {
-        Self::install(bytes, bytes.len(), Some(schema), Some(flags))
-    }
-    /// Install a payload context using `logical_len` bytes from `bytes` while tracking
-    /// decode flags.
-    pub fn enter_with_flags_len(bytes: &[u8], logical_len: usize, flags: u8) -> Self {
-        Self::install(bytes, logical_len, None, Some(flags))
+        Self::install(bytes, Some(schema), Some(flags))
     }
 }
-impl Drop for PayloadCtxGuard {
+impl Drop for PayloadCtxGuard<'_> {
     fn drop(&mut self) {
-        // Drop the decode flags guard first so the previous decode state is restored before
-        // we reconcile the payload context stack.
-        self.flags_guard.take();
-        DECODE_PAYLOAD_CTX.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let current = slot.take();
-            let restored = match (&self.prev, current) {
-                (Some(prev_state), Some(curr_state)) => {
-                    let mut merged = prev_state.clone();
-                    if curr_state.max_access > 0 {
-                        if curr_state.base == merged.base && curr_state.len == merged.len {
-                            if curr_state.max_access > merged.max_access {
-                                merged.max_access = curr_state.max_access;
-                            }
-                        } else if curr_state.base >= merged.base
-                            && curr_state.base < merged.base + merged.len
-                        {
-                            let rel = curr_state.base - merged.base;
-                            let end = rel.saturating_add(curr_state.max_access);
-                            if end > merged.max_access {
-                                merged.max_access = merged.len.min(end);
-                            }
-                        }
-                    }
-                    Some(merged)
-                }
-                (prev, _) => prev.clone(),
-            };
-            *slot = restored;
-        });
+        DECODE.with(|tls| tls.leave_payload(&self.frame));
     }
 }
 /// Set decode flags for the current thread.
 fn set_decode_flags_raw(flags: u8) {
-    DECODE_FLAGS.with(|c| c.set(sanitize_layout_flags(flags)));
+    DECODE_FLAGS.with(|cell| {
+        cell.set(DecodeFlags {
+            flags: sanitize_layout_code(flags),
+            ..cell.get()
+        });
+    });
 }
 fn set_decode_flags_active(active: bool) {
-    DECODE_FLAGS_ACTIVE.with(|c| c.set(active));
+    DECODE_FLAGS.with(|cell| {
+        cell.set(DecodeFlags {
+            active,
+            ..cell.get()
+        });
+    });
 }
 pub fn set_decode_flags(flags: u8) {
-    set_decode_flags_raw(flags);
-    set_decode_flags_active(true);
+    DECODE_FLAGS.set(DecodeFlags {
+        flags: sanitize_layout_code(flags),
+        active: true,
+    });
 }
 /// Get decode flags for the current thread.
 pub fn get_decode_flags() -> u8 {
-    DECODE_FLAGS.with(|c| c.get())
+    DECODE_FLAGS.get().flags
 }
 pub(crate) fn decode_flags_active() -> bool {
-    DECODE_FLAGS_ACTIVE.with(|c| c.get())
+    DECODE_FLAGS.get().active
 }
 /// RAII guard to restore previous decode flags.
 pub struct DecodeFlagsGuard {
-    prev_flags: u8,
-    prev_active: bool,
+    previous: DecodeFlags,
 }
 impl DecodeFlagsGuard {
     pub fn enter(flags: u8) -> Self {
-        let prev_flags = get_decode_flags();
-        let prev_active = decode_flags_active();
-        #[cfg(debug_assertions)]
-        if crate::debug_trace_enabled() {
-            eprintln!("DecodeFlagsGuard::enter flags=0x{flags:02x}");
-        }
-        set_decode_flags_raw(flags);
-        set_decode_flags_active(true);
-        Self {
-            prev_flags,
-            prev_active,
-        }
+        let previous = DECODE.with(|tls| tls.select_flags(flags));
+        Self { previous }
     }
 }
 impl Drop for DecodeFlagsGuard {
     fn drop(&mut self) {
-        set_decode_flags_raw(self.prev_flags);
-        set_decode_flags_active(self.prev_active);
+        DECODE_FLAGS.set(self.previous);
     }
+}
+/// RAII guard that selects a [`WireLayout`] for encoding and bare decoding.
+///
+/// Frame writers emit the selected layout's header; bare payload encoders and
+/// decoders use its length, count, tag and byte-array rules. The previous
+/// selection is restored on drop.
+pub struct WireLayoutGuard {
+    _flags: DecodeFlagsGuard,
+}
+impl WireLayoutGuard {
+    /// Select `layout` until the guard is dropped.
+    #[must_use]
+    pub fn enter(layout: WireLayout) -> Self {
+        Self {
+            _flags: DecodeFlagsGuard::enter(layout.code()),
+        }
+    }
+}
+/// The layout currently in force: an explicit selection, else the active
+/// payload's own, else the default compact layout.
+#[must_use]
+pub fn effective_layout() -> WireLayout {
+    WireLayout::from_code(effective_layout_flags())
+}
+/// Whether the dense layout is currently in force.
+#[inline]
+#[must_use]
+pub fn dense_layout_active() -> bool {
+    is_dense_layout_code(effective_layout_flags())
 }
 /// Convenience: reset both decode flags and payload context.
 ///
@@ -1442,14 +2044,23 @@ pub fn reset_decode_state() {
     set_decode_flags_active(false);
     clear_payload_ctx();
 }
-pub(crate) fn prepare_header_decode(flags: u8, require_match: bool) -> Result<(), Error> {
+/// Refuse header `flags` that differ from an explicit layout selection in force.
+fn check_active_header_flags(flags: u8) -> Result<(), Error> {
     if decode_flags_active() {
         let active_flags = get_decode_flags();
-        if require_match && active_flags != flags {
+        if active_flags != flags {
             return Err(Error::DecodeFlagsMismatch {
                 header_flags: flags,
                 active_flags,
             });
+        }
+    }
+    Ok(())
+}
+pub(crate) fn prepare_header_decode(flags: u8, require_match: bool) -> Result<(), Error> {
+    if decode_flags_active() {
+        if require_match {
+            check_active_header_flags(flags)?;
         }
         clear_payload_ctx();
         return Ok(());
@@ -1457,12 +2068,10 @@ pub(crate) fn prepare_header_decode(flags: u8, require_match: bool) -> Result<()
     reset_decode_state();
     Ok(())
 }
+#[inline]
 fn current_decode_flags_effective() -> Option<u8> {
-    if decode_flags_active() {
-        Some(get_decode_flags())
-    } else {
-        payload_ctx_flags()
-    }
+    // One thread-local access: counts, tags and lengths consult this per value.
+    DECODE.with(DecodeTls::effective_flags)
 }
 /// Return the currently effective decode flags, if any.
 ///
@@ -1472,7 +2081,7 @@ pub fn effective_decode_flags() -> Option<u8> {
     current_decode_flags_effective()
 }
 #[inline]
-fn effective_layout_flags() -> u8 {
+pub(crate) fn effective_layout_flags() -> u8 {
     current_decode_flags_effective().unwrap_or_else(default_encode_flags)
 }
 /// True if compact varint length encoding is enabled for the current decode.
@@ -1502,7 +2111,9 @@ impl SequenceSpan {
     #[doc(hidden)]
     #[inline]
     pub fn get<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Error> {
-        bytes.get(self.start..self.end).ok_or(Error::LengthMismatch)
+        bytes
+            .get(self.start..self.end)
+            .ok_or_else(|| Error::LengthMismatch)
     }
     /// Length of the planned element payload.
     #[doc(hidden)]
@@ -1533,7 +2144,8 @@ pub struct SequencePlan {
 /// input slice, and `used` is the total sequence payload length consumed from the front of `bytes`.
 #[doc(hidden)]
 pub fn plan_binary_sequence(bytes: &[u8], flags: u8) -> Result<SequencePlan, Error> {
-    validate_header_flags(flags)?;
+    validate_layout_code(flags)?;
+    require_context_layout(flags)?;
     let (count, _) = read_seq_len_slice(bytes)?;
     plan_binary_sequence_with_count(bytes, flags, count)
 }
@@ -1542,7 +2154,7 @@ fn plan_binary_sequence_with_count(
     flags: u8,
     count: usize,
 ) -> Result<SequencePlan, Error> {
-    validate_header_flags(flags)?;
+    validate_layout_code(flags)?;
     let plan = plan_binary_sequence_scalar_with_count(bytes, flags, count)?;
     note_payload_access(bytes, plan.used);
     Ok(plan)
@@ -1565,7 +2177,7 @@ fn validate_binary_sequence_reservation(
     flags: u8,
     count: usize,
 ) -> Result<(), Error> {
-    let (declared_count, offset) = inspect_seq_len_slice(bytes)?;
+    let (declared_count, offset) = inspect_seq_len_slice_with_flags(bytes, flags)?;
     if declared_count != count {
         return Err(Error::LengthMismatch);
     }
@@ -1576,10 +2188,10 @@ fn validate_binary_sequence_reservation(
     };
     let minimum_body = count
         .checked_mul(minimum_prefix)
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     let minimum_end = offset
         .checked_add(minimum_body)
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     if minimum_end > bytes.len() {
         return Err(Error::LengthMismatch);
     }
@@ -1611,10 +2223,10 @@ pub fn validate_current_map_reservation(bytes: &[u8], count: usize) -> Result<()
     let minimum_body = count
         .checked_mul(prefix)
         .and_then(|bytes| bytes.checked_mul(2))
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     let minimum_end = offset
         .checked_add(minimum_body)
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     if minimum_end > bytes.len() {
         return Err(Error::LengthMismatch);
     }
@@ -1641,8 +2253,77 @@ pub fn write_len_with_flags<W: Write>(
         writer.write_all(&value.to_le_bytes())
     }
 }
-/// Write a sequence length prefix (fixed u64).
+/// Write an enum discriminant: a little-endian `u32` in minor-0 layouts, a
+/// canonical varint in the dense layout.
+///
+/// # Errors
+/// Returns the destination's write error.
+pub fn write_enum_tag(writer: &mut Encoder<'_>, tag: u32) -> Result<(), Error> {
+    if dense_layout_active() {
+        let mut buf = [0u8; MAX_VARINT_BYTES];
+        let used = encode_varint(u64::from(tag), &mut buf);
+        writer.write_all(&buf[..used])?;
+        return Ok(());
+    }
+    tag.serialize(writer)
+}
+/// Number of bytes [`write_enum_tag`] writes for `tag` under the active layout.
+#[must_use]
+pub fn enum_tag_len(tag: u32) -> usize {
+    if dense_layout_active() {
+        varint_encoded_len(u64::from(tag))
+    } else {
+        4
+    }
+}
+/// Read an enum discriminant from the front of `bytes` under the active layout.
+///
+/// Returns the tag and the bytes it occupies.
+///
+/// # Errors
+/// Rejects truncation, a non-canonical varint and a dense tag above `u32::MAX`.
+pub fn read_enum_tag_from_slice(bytes: &[u8]) -> Result<(u32, usize), Error> {
+    if dense_layout_active() {
+        let (value, used) = decode_varint_from_slice(bytes)?;
+        let tag = u32::try_from(value).map_err(|_| invalid_enum_tag())?;
+        record_slice_access(bytes, used);
+        return Ok((tag, used));
+    }
+    let word = bytes.get(..4).ok_or_else(|| Error::LengthMismatch)?;
+    record_slice_access(bytes, 4);
+    Ok((u32::from_le_bytes([word[0], word[1], word[2], word[3]]), 4))
+}
+/// Read the enum discriminant at the start of `archived` inside the active
+/// payload context.
+///
+/// Generated decoders use this; the read is bounded by the active payload and
+/// recorded as accessed, exactly like [`payload_range`].
+///
+/// # Errors
+/// As [`read_enum_tag_from_slice`], plus a missing or exceeded payload context.
+#[doc(hidden)]
+pub fn read_enum_tag<T: ?Sized>(archived: &Archived<T>) -> Result<(u32, usize), Error> {
+    if dense_layout_active() {
+        let remaining = payload_slice(archived)?;
+        let (value, used) = decode_varint_from_slice(remaining)?;
+        let tag = u32::try_from(value).map_err(|_| invalid_enum_tag())?;
+        payload_range(archived, used)?;
+        return Ok((tag, used));
+    }
+    let word = payload_range(archived, 4)?;
+    Ok((u32::from_le_bytes([word[0], word[1], word[2], word[3]]), 4))
+}
+fn invalid_enum_tag() -> Error {
+    Error::Message("invalid enum discriminant".into())
+}
+/// Write a sequence count: a fixed `u64` in minor-0 layouts, a varint in the
+/// dense layout.
 pub fn write_seq_len<W: Write>(writer: &mut W, value: u64) -> std::io::Result<()> {
+    if dense_layout_active() {
+        let mut buf = [0u8; MAX_VARINT_BYTES];
+        let used = encode_varint(value, &mut buf);
+        return writer.write_all(&buf[..used]);
+    }
     writer.write_all(&value.to_le_bytes())
 }
 /// Append a length prefix honoring `COMPACT_LEN` to `out`.
@@ -1655,32 +2336,72 @@ pub fn write_len_to_vec(out: &mut Vec<u8>, value: u64) {
 #[doc(hidden)]
 pub fn write_len_to_vec_with_flags(out: &mut Vec<u8>, value: u64, flags: u8) {
     if compact_len_enabled_for_flags(flags) {
-        let mut buf = [0u8; MAX_VARINT_BYTES];
-        let used = encode_varint(value, &mut buf);
-        out.extend_from_slice(&buf[..used]);
+        write_varint_len_to_vec(out, value);
         note_compact_len_emitted();
     } else {
         out.extend_from_slice(&value.to_le_bytes());
     }
 }
-/// Count a value, then write its length prefix and serialize it directly.
+/// Length prefix that frames one child payload.
+#[derive(Clone, Copy)]
+pub(crate) enum LengthPrefix {
+    /// Compact varint or fixed `u64`, as the layout flags select.
+    Layout(u8),
+    /// Fixed little-endian `u64` regardless of the layout flags.
+    Fixed,
+}
+/// Write `value` as `[len][payload]` with the selected prefix encoding.
 ///
-/// The helper measures the actual payload before emitting its length. An output destination
-/// receives the checked payload directly, while a counting destination consumes the measured
-/// size without traversing the payload again. No field-sized staging buffer is retained.
+/// Buffer and counting destinations frame the child from the bytes it actually
+/// writes, in a single pass (see [`Encoder::write_framed_child`]). A streaming
+/// destination, an active exact-length scope and a bounded work or count scope
+/// instead measure the child, emit the length and constrain the payload write
+/// to it, which reports a serializer that changes between the two passes.
 ///
-/// A stateful second-pass mismatch returns [`Error::LengthMismatch`]. The prefix and an admitted
-/// payload prefix may already have been emitted, but a payload overrun cannot grow the destination
-/// beyond the declared length. Callers must discard the incomplete destination after any error.
+/// # Errors
+/// Returns measurement and write errors. Discard the destination after any error.
+fn write_framed_payload(
+    writer: &mut Encoder<'_>,
+    value: &dyn SerializePayload,
+    prefix: LengthPrefix,
+) -> Result<(), Error> {
+    // Measuring a child validates the layout it is measured under.
+    validate_layout_code(match prefix {
+        LengthPrefix::Layout(flags) => flags,
+        LengthPrefix::Fixed => effective_layout_flags(),
+    })?;
+    if writer.write_framed_child(value, prefix)? {
+        return Ok(());
+    }
+    let measured_len = writer.measure_child(value)?;
+    let length = u64::try_from(measured_len).map_err(|_| Error::LengthMismatch)?;
+    match prefix {
+        LengthPrefix::Layout(flags) => write_len_with_flags(writer, length, flags)?,
+        LengthPrefix::Fixed => writer.write_all(&length.to_le_bytes())?,
+    }
+    if writer.write_measured_immutable_child(value, measured_len)? {
+        return Ok(());
+    }
+    write_counted_payload(value, writer, measured_len)
+}
+/// Write a value's length prefix and payload.
+///
+/// The prefix follows the active layout and always equals the payload bytes
+/// emitted. No field-sized staging buffer is retained.
+///
+/// On error the prefix and a payload prefix may already have been emitted;
+/// callers must discard the incomplete destination. A streaming destination
+/// additionally returns [`Error::LengthMismatch`] when a stateful serializer
+/// changes between its measurement and its write.
 pub fn write_len_prefixed(
     writer: &mut Encoder<'_>,
     value: &dyn SerializePayload,
 ) -> Result<(), Error> {
-    let flags = effective_layout_flags();
-    let exact_len = encoded_payload_len(value)?;
-    let len = u64::try_from(exact_len).map_err(|_| Error::LengthMismatch)?;
-    write_len_with_flags(writer, len, flags)?;
-    write_counted_payload(value, writer, exact_len)
+    write_framed_payload(
+        writer,
+        value,
+        LengthPrefix::Layout(effective_layout_flags()),
+    )
 }
 /// Measure and write a payload with a fixed-width u64 length prefix.
 ///
@@ -1695,9 +2416,7 @@ pub fn write_fixed_len_prefixed(
     writer: &mut Encoder<'_>,
     value: &dyn SerializePayload,
 ) -> Result<(), Error> {
-    let length = encoded_payload_len(value)?;
-    writer.write_u64::<LittleEndian>(u64::try_from(length).map_err(|_| Error::LengthMismatch)?)?;
-    write_counted_payload(value, writer, length)
+    write_framed_payload(writer, value, LengthPrefix::Fixed)
 }
 /// Write a compact varint length prefix regardless of layout flags.
 pub fn write_varint_len<W: Write>(writer: &mut W, value: u64) -> std::io::Result<()> {
@@ -1706,7 +2425,12 @@ pub fn write_varint_len<W: Write>(writer: &mut W, value: u64) -> std::io::Result
     writer.write_all(&buf[..used])
 }
 /// Append a compact varint length prefix regardless of layout flags.
+#[inline]
 pub fn write_varint_len_to_vec(out: &mut Vec<u8>, value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
+    }
     let mut buf = [0u8; MAX_VARINT_BYTES];
     let used = encode_varint(value, &mut buf);
     out.extend_from_slice(&buf[..used]);
@@ -1716,13 +2440,7 @@ fn write_sequence_payload(
     value: &dyn SerializePayload,
     flags: u8,
 ) -> Result<(), Error> {
-    let encoded_len = encoded_payload_len(value)?;
-    write_len_with_flags(
-        writer,
-        u64::try_from(encoded_len).map_err(|_| Error::LengthMismatch)?,
-        flags,
-    )?;
-    write_counted_payload(value, writer, encoded_len)
+    write_framed_payload(writer, value, LengthPrefix::Layout(flags))
 }
 
 fn encode_seq_payloads<T, I>(writer: &mut Encoder<'_>, items: I) -> Result<(), Error>
@@ -1760,6 +2478,9 @@ where
         u64::try_from(len).map_err(|_| Error::LengthMismatch)?,
     )?;
     let flags = effective_layout_flags();
+    if is_dense_layout_code(flags) {
+        return write_dense_byte_elements::<T, _>(writer, iter, len);
+    }
     let mut framer = ByteElementFramer::new(flags)?;
     let mut count = 0usize;
     for item in iter {
@@ -1777,9 +2498,50 @@ where
         count += 1;
     }
     framer.flush(writer)?;
-    (count == len).then_some(()).ok_or(Error::LengthMismatch)
+    (count == len)
+        .then_some(())
+        .ok_or_else(|| Error::LengthMismatch)
 }
 
+/// Write the raw bytes of a dense one-byte element sequence after its count.
+///
+/// The iterator's reported length was already written as the count; its
+/// actual yields must match it.
+#[inline(never)]
+fn write_dense_byte_elements<T, I>(
+    writer: &mut Encoder<'_>,
+    iter: I,
+    len: usize,
+) -> Result<(), Error>
+where
+    T: SerializePayload,
+    I: Iterator,
+    I::Item: std::borrow::Borrow<T>,
+{
+    let mut block = [0_u8; BYTE_ELEMENT_RUN];
+    let mut pending = 0usize;
+    let mut count = 0usize;
+    for item in iter {
+        if count == len {
+            return Err(Error::LengthMismatch);
+        }
+        let value: &T = std::borrow::Borrow::borrow(&item);
+        let Some(&[byte]) = T::__norito_byte_elements(core::slice::from_ref(value)) else {
+            return Err(Error::LengthMismatch);
+        };
+        block[pending] = byte;
+        pending += 1;
+        if pending == BYTE_ELEMENT_RUN {
+            writer.write_all(&block)?;
+            pending = 0;
+        }
+        count += 1;
+    }
+    writer.write_all(&block[..pending])?;
+    (count == len)
+        .then_some(())
+        .ok_or_else(|| Error::LengthMismatch)
+}
 /// One-byte elements collected before [`ByteElementFramer`] frames them in one write.
 const BYTE_ELEMENT_RUN: usize = 256;
 
@@ -1827,45 +2589,119 @@ impl ByteElementFramer {
         }
         if !self.validated {
             // The per-element measurement validates the active layout first.
-            validate_header_flags(self.flags)?;
+            validate_layout_code(self.flags)?;
             self.validated = true;
         }
         let compact = compact_len_enabled_for_flags(self.flags);
         let pending = &self.pending[..self.len];
-        // Prepay the complete fixed-block initialization and framing copies.
+        // Prepay the complete fixed-block initialization and framing copies. The charge is
+        // that of the full fixed block whatever block the run is actually framed in.
         encode_work::charge((BYTE_ELEMENT_RUN + pending.len()) * Self::FIXED_STRIDE)?;
-        let mut block = [0_u8; BYTE_ELEMENT_RUN * Self::FIXED_STRIDE];
-        let framed = if compact {
-            // The compact length one is the single varint byte `0x01`.
-            for (element, &byte) in block.as_chunks_mut::<2>().0.iter_mut().zip(pending) {
-                element[0] = 1;
-                element[1] = byte;
-            }
-            pending.len() * 2
-        } else {
-            for (element, &byte) in block
-                .as_chunks_mut::<{ Self::FIXED_STRIDE }>()
-                .0
-                .iter_mut()
-                .zip(pending)
-            {
-                element[..Self::FIXED_PREFIX.len()].copy_from_slice(&Self::FIXED_PREFIX);
-                element[Self::FIXED_PREFIX.len()] = byte;
-            }
-            pending.len() * Self::FIXED_STRIDE
-        };
         if !writer.is_counting() {
             // A counting destination charges the framed bytes as they are written; a byte
             // destination is charged for each element's one-byte nested measurement.
             encode_writers::charge_counted_bytes(self.len)?;
         }
-        writer.write_all(&block[..framed])?;
+        write_framed_byte_run(writer, pending, compact)?;
         if compact {
             note_compact_len_emitted();
         }
         self.len = 0;
         Ok(())
     }
+}
+
+/// Bytes a counting destination is handed for a framed run: it reads only their number.
+static COUNTED_BYTE_RUN: [u8; BYTE_ELEMENT_RUN * ByteElementFramer::FIXED_STRIDE] =
+    [0; BYTE_ELEMENT_RUN * ByteElementFramer::FIXED_STRIDE];
+
+/// Write `[len = 1][byte]` for each byte of `run` in one destination write.
+///
+/// `run` holds at most [`BYTE_ELEMENT_RUN`] bytes. The written bytes and the single write are
+/// those of framing the run in one zeroed full-size block; only the block that is zeroed and
+/// filled is sized to the run, and a counting destination is given no framed bytes to read.
+fn write_framed_byte_run(
+    writer: &mut Encoder<'_>,
+    run: &[u8],
+    compact: bool,
+) -> std::io::Result<()> {
+    const STRIDE: usize = ByteElementFramer::FIXED_STRIDE;
+    if writer.is_counting() {
+        let stride = if compact { 2 } else { STRIDE };
+        let framed = COUNTED_BYTE_RUN
+            .get(..run.len() * stride)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        return writer.write_all(framed);
+    }
+    // Keys and digests are a few dozen bytes: zero only what such a run can fill.
+    match run.len() {
+        0..=40 => frame_byte_run::<{ 40 * STRIDE }>(writer, run, compact),
+        41..=128 => frame_byte_run::<{ 128 * STRIDE }>(writer, run, compact),
+        _ => frame_byte_run::<{ BYTE_ELEMENT_RUN * STRIDE }>(writer, run, compact),
+    }
+}
+
+#[inline]
+fn frame_byte_run<const BLOCK: usize>(
+    writer: &mut Encoder<'_>,
+    run: &[u8],
+    compact: bool,
+) -> std::io::Result<()> {
+    let mut block = [0_u8; BLOCK];
+    let stride = if compact {
+        2
+    } else {
+        ByteElementFramer::FIXED_STRIDE
+    };
+    // A run longer than its block is refused, never truncated.
+    let framed = block
+        .get_mut(..run.len() * stride)
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    if compact {
+        // The compact length one is the single varint byte `0x01`.
+        for (element, &byte) in framed.as_chunks_mut::<2>().0.iter_mut().zip(run) {
+            element[0] = 1;
+            element[1] = byte;
+        }
+    } else {
+        for (element, &byte) in framed
+            .as_chunks_mut::<{ ByteElementFramer::FIXED_STRIDE }>()
+            .0
+            .iter_mut()
+            .zip(run)
+        {
+            element[..ByteElementFramer::FIXED_PREFIX.len()]
+                .copy_from_slice(&ByteElementFramer::FIXED_PREFIX);
+            element[ByteElementFramer::FIXED_PREFIX.len()] = byte;
+        }
+    }
+    writer.write_all(framed)
+}
+
+/// Frame one-byte elements held in one slice, for a thread no bounded work or count scope
+/// charges.
+///
+/// [`ByteElementFramer`] then charges nothing, so copying each byte into its pending run only
+/// to frame it is skipped: the layout is validated before the first element, every run of
+/// [`BYTE_ELEMENT_RUN`] bytes is one destination write, and compact-length use is recorded
+/// after each run, exactly as the framer does.
+fn write_byte_element_slice(
+    writer: &mut Encoder<'_>,
+    bytes: &[u8],
+    flags: u8,
+) -> Result<(), Error> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    validate_layout_code(flags)?;
+    let compact = compact_len_enabled_for_flags(flags);
+    for run in bytes.chunks(BYTE_ELEMENT_RUN) {
+        write_framed_byte_run(writer, run, compact)?;
+        if compact {
+            note_compact_len_emitted();
+        }
+    }
+    Ok(())
 }
 
 /// Frame a fixed array of one-byte payloads (see [`ByteElementFramer`]).
@@ -1875,6 +2711,14 @@ fn write_byte_element_array(
     bytes: &[u8],
     flags: u8,
 ) -> Result<(), Error> {
+    if is_dense_layout_code(flags) {
+        // A dense `[u8; N]` is its raw bytes.
+        writer.write_all(bytes)?;
+        return Ok(());
+    }
+    if !encode_work::thread_accounting_active() {
+        return write_byte_element_slice(writer, bytes, flags);
+    }
     let mut framer = ByteElementFramer::new(flags)?;
     for &byte in bytes {
         framer.push(writer, byte)?;
@@ -1909,7 +2753,9 @@ where
         write_payload(item, writer, flags)?;
         count += 1;
     }
-    (count == len).then_some(()).ok_or(Error::LengthMismatch)
+    (count == len)
+        .then_some(())
+        .ok_or_else(|| Error::LengthMismatch)
 }
 fn encode_slice_payloads<T>(writer: &mut Encoder<'_>, slice: &[T]) -> Result<(), Error>
 where
@@ -1940,6 +2786,32 @@ where
 {
     encode_seq_payloads::<T, I>(writer, items)
 }
+/// Write an element sequence held in one slice.
+///
+/// The bytes, errors and charges are those of [`write_element_sequence`] over
+/// `items.iter()`. One-byte elements are framed from the slice itself when the layout frames
+/// each element and no bounded work or count scope charges this thread.
+///
+/// # Errors
+/// Returns serialization errors or a changed second-pass length. Discard the incomplete
+/// destination after any error.
+#[doc(hidden)]
+pub fn write_element_slice<T>(writer: &mut Encoder<'_>, items: &[T]) -> Result<(), Error>
+where
+    T: SerializePayload,
+{
+    if let Some(bytes) = T::__norito_byte_elements(items)
+        && !dense_layout_active()
+        && !encode_work::thread_accounting_active()
+    {
+        write_seq_len(
+            writer,
+            u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?,
+        )?;
+        return write_byte_element_slice(writer, bytes, effective_layout_flags());
+    }
+    encode_seq_payloads::<T, _>(writer, items.iter())
+}
 /// Canonical element-sequence sizing shared by immutable collection owners.
 /// Returns `None` when any original leaf has no representable length hint.
 #[doc(hidden)]
@@ -1948,7 +2820,8 @@ where
     T: SerializePayload + 'a,
     I: IntoIterator<Item = &'a T>,
 {
-    let mut total = 8usize;
+    let mut total = 0usize;
+    let mut count = 0usize;
     let flags = effective_layout_flags();
     for item in items {
         let elem_len = item
@@ -1956,8 +2829,9 @@ where
             .or_else(|| item.encoded_len_hint())?;
         total = total.checked_add(len_prefix_len_with_flags(elem_len, flags))?;
         total = total.checked_add(elem_len)?;
+        count = count.checked_add(1)?;
     }
-    Some(total)
+    total.checked_add(seq_len_prefix_len_with_flags(count, flags))
 }
 /// Exact canonical element-sequence sizing without staging a temporary byte Vec.
 /// Returns `None` when any original leaf has no representable exact length.
@@ -1967,14 +2841,16 @@ where
     T: SerializePayload + 'a,
     I: IntoIterator<Item = &'a T>,
 {
-    let mut total = 8usize;
+    let mut total = 0usize;
+    let mut count = 0usize;
     let flags = effective_layout_flags();
     for item in items {
         let elem_len = item.encoded_len_exact()?;
         total = total.checked_add(len_prefix_len_with_flags(elem_len, flags))?;
         total = total.checked_add(elem_len)?;
+        count = count.checked_add(1)?;
     }
-    Some(total)
+    total.checked_add(seq_len_prefix_len_with_flags(count, flags))
 }
 /// Canonical map sizing shared by exact immutable collection owners.
 #[doc(hidden)]
@@ -1984,7 +2860,8 @@ where
     V: SerializePayload + 'a,
     I: IntoIterator<Item = (&'a K, &'a V)>,
 {
-    let mut total = 8usize;
+    let mut total = 0usize;
+    let mut count = 0usize;
     let flags = effective_layout_flags();
     for (key, value) in entries {
         let key_len = key.encoded_len_exact().or_else(|| key.encoded_len_hint())?;
@@ -1995,8 +2872,9 @@ where
         total = total.checked_add(key_len)?;
         total = total.checked_add(len_prefix_len_with_flags(value_len, flags))?;
         total = total.checked_add(value_len)?;
+        count = count.checked_add(1)?;
     }
-    Some(total)
+    total.checked_add(seq_len_prefix_len_with_flags(count, flags))
 }
 /// Exact canonical map sizing without an owned staging collection.
 #[doc(hidden)]
@@ -2006,7 +2884,8 @@ where
     V: SerializePayload + 'a,
     I: IntoIterator<Item = (&'a K, &'a V)>,
 {
-    let mut total = 8usize;
+    let mut total = 0usize;
+    let mut count = 0usize;
     let flags = effective_layout_flags();
     for (key, value) in entries {
         let key_len = key.encoded_len_exact()?;
@@ -2015,8 +2894,9 @@ where
         total = total.checked_add(key_len)?;
         total = total.checked_add(len_prefix_len_with_flags(value_len, flags))?;
         total = total.checked_add(value_len)?;
+        count = count.checked_add(1)?;
     }
-    Some(total)
+    total.checked_add(seq_len_prefix_len_with_flags(count, flags))
 }
 /// Write the canonical map layout directly from borrowed entries in strict key order.
 ///
@@ -2050,18 +2930,14 @@ where
             return Err(Error::LengthMismatch);
         }
         for item in [key as &dyn SerializePayload, value as &dyn SerializePayload] {
-            let encoded_len = encoded_payload_len(item)?;
-            write_len_with_flags(
-                writer,
-                u64::try_from(encoded_len).map_err(|_| Error::LengthMismatch)?,
-                flags,
-            )?;
-            write_counted_payload(item, writer, encoded_len)?;
+            write_framed_payload(writer, item, LengthPrefix::Layout(flags))?;
         }
         previous = Some(key);
         count += 1;
     }
-    (count == len).then_some(()).ok_or(Error::LengthMismatch)
+    (count == len)
+        .then_some(())
+        .ok_or_else(|| Error::LengthMismatch)
 }
 /// Emit a length prefix honoring the `COMPACT_LEN` layout flag.
 ///
@@ -2112,7 +2988,7 @@ pub fn inspect_raw_len_from_slice_with_flags(
     bytes: &[u8],
     flags: u8,
 ) -> Result<(usize, usize), Error> {
-    validate_header_flags(flags)?;
+    validate_layout_code(flags)?;
     let (value, used) = read_raw_len_from_slice_with_flags(bytes, flags)?;
     let length = usize::try_from(value).map_err(|_| Error::LengthMismatch)?;
     Ok((length, used))
@@ -2182,68 +3058,55 @@ pub fn inspect_seq_len_slice(bytes: &[u8]) -> Result<(usize, usize), Error> {
 /// Returns the existing truncation error or rejects a count outside `usize`.
 #[doc(hidden)]
 pub fn inspect_raw_seq_len_slice(bytes: &[u8]) -> Result<(usize, usize), Error> {
-    let raw_len = read_raw_seq_len_slice(bytes)?;
-    Ok((len_u64_to_usize(raw_len)?, 8))
+    let (raw_len, used) = read_raw_seq_len_slice(bytes)?;
+    Ok((len_u64_to_usize(raw_len)?, used))
 }
 
-fn read_raw_seq_len_slice(bytes: &[u8]) -> Result<u64, Error> {
+/// Read one sequence count: a fixed little-endian `u64` in minor-0 layouts, a
+/// canonical varint in the dense layout. Returns the count and its width.
+fn read_raw_seq_len_slice(bytes: &[u8]) -> Result<(u64, usize), Error> {
+    read_raw_seq_len_slice_with_flags(bytes, effective_layout_flags())
+}
+/// [`read_raw_seq_len_slice`] under an explicit layout code.
+fn read_raw_seq_len_slice_with_flags(bytes: &[u8], flags: u8) -> Result<(u64, usize), Error> {
+    if is_dense_layout_code(flags) {
+        let (value, used) = decode_varint_from_slice(bytes)?;
+        record_slice_access(bytes, used);
+        return Ok((value, used));
+    }
     if bytes.len() < 8 {
         return Err(Error::LengthMismatch);
     }
     let mut len_bytes = [0u8; 8];
     len_bytes.copy_from_slice(&bytes[..8]);
     record_slice_access(bytes, 8);
-    Ok(u64::from_le_bytes(len_bytes))
+    Ok((u64::from_le_bytes(len_bytes), 8))
 }
 
 fn read_seq_len_slice_impl(bytes: &[u8], account: bool) -> Result<(usize, usize), Error> {
-    let raw_len = read_raw_seq_len_slice(bytes)?;
+    read_seq_len_slice_impl_with_flags(bytes, effective_layout_flags(), account)
+}
+/// Inspect a sequence count under an explicit layout code, like
+/// [`inspect_seq_len_slice`], for callers that already hold the layout.
+pub(crate) fn inspect_seq_len_slice_with_flags(
+    bytes: &[u8],
+    flags: u8,
+) -> Result<(usize, usize), Error> {
+    read_seq_len_slice_impl_with_flags(bytes, flags, false)
+}
+fn read_seq_len_slice_impl_with_flags(
+    bytes: &[u8],
+    flags: u8,
+    account: bool,
+) -> Result<(usize, usize), Error> {
+    let (raw_len, used) = read_raw_seq_len_slice_with_flags(bytes, flags)?;
     if account {
         enforce_decode_sequence_length(raw_len)?;
     } else {
         check_decode_sequence_length(raw_len)?;
     }
     let len = len_u64_to_usize(raw_len)?;
-    Ok((len, 8))
-}
-/// Pointer-based length read without relying on a global payload context.
-///
-/// # Safety
-/// `ptr` must be valid for reading up to the maximum header size
-/// (8 bytes for fixed `u64` length or up to 10 bytes for compact varint).
-/// Callers must ensure the pointer is within the validated payload.
-#[inline]
-pub unsafe fn read_len_ptr_unchecked(ptr: *const u8) -> (usize, usize) {
-    match unsafe { try_read_len_ptr_unchecked(ptr) } {
-        Ok(res) => res,
-        Err(err) => {
-            panic!("read_len_ptr_unchecked: invalid length header ({err:?})");
-        }
-    }
-}
-/// Fallible variant of [`read_len_ptr_unchecked`] that returns an error if a
-/// compact-varint length exceeds 10 bytes (malformed input).
-///
-/// # Safety
-/// Same as [`read_len_ptr_unchecked`].
-#[inline]
-pub unsafe fn try_read_len_ptr_unchecked(ptr: *const u8) -> Result<(usize, usize), Error> {
-    if use_compact_len() {
-        let (value, used) = unsafe { decode_varint_from_ptr(ptr)? };
-        record_payload_access(ptr, used);
-        enforce_decode_field_length(value)?;
-        let len = usize::try_from(value).map_err(|_| Error::LengthMismatch)?;
-        Ok((len, used))
-    } else {
-        let mut lb = [0u8; 8];
-        let header = unsafe { core::slice::from_raw_parts(ptr, 8) };
-        lb.copy_from_slice(header);
-        record_payload_access(ptr, 8);
-        let value = u64::from_le_bytes(lb);
-        enforce_decode_field_length(value)?;
-        let len = len_u64_to_usize(value)?;
-        Ok((len, 8))
-    }
+    Ok((len, used))
 }
 #[inline]
 fn encode_varint(mut value: u64, out: &mut [u8; MAX_VARINT_BYTES]) -> usize {
@@ -2263,71 +3126,45 @@ fn encode_varint(mut value: u64, out: &mut [u8; MAX_VARINT_BYTES]) -> usize {
     i
 }
 #[inline]
-fn varint_encoded_len(value: u64) -> usize {
-    let mut buf = [0u8; MAX_VARINT_BYTES];
-    encode_varint(value, &mut buf)
+const fn varint_encoded_len(value: u64) -> usize {
+    // Seven payload bits per byte; zero still occupies one byte.
+    let significant_bits = (u64::BITS - (value | 1).leading_zeros()) as usize;
+    significant_bits.div_ceil(7)
 }
 pub(crate) fn varint_encoded_len_u64(value: u64) -> usize {
     varint_encoded_len(value)
 }
 fn decode_varint_from_slice(bytes: &[u8]) -> Result<(u64, usize), Error> {
-    if bytes.is_empty() {
-        return Err(Error::LengthMismatch);
+    let (&first, rest) = bytes.split_first().ok_or(Error::LengthMismatch)?;
+    if first < 0x80 {
+        return Ok((u64::from(first), 1));
     }
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    for (idx, byte) in bytes.iter().copied().enumerate().take(MAX_VARINT_BYTES) {
-        let payload = (byte & 0x7f) as u64;
+    let mut result = u64::from(first & 0x7f);
+    for (idx, &byte) in rest.iter().take(MAX_VARINT_BYTES - 1).enumerate() {
+        let shift = 7 * (idx + 1);
+        let payload = u64::from(byte & 0x7f);
         if shift == 63 && payload > 1 {
             return Err(Error::LengthMismatch);
         }
         result |= payload << shift;
         if byte & 0x80 == 0 {
-            let used = idx + 1;
-            if used != varint_encoded_len(result) {
+            // A multi-byte encoding is minimal exactly when its highest group is nonzero.
+            if payload == 0 {
                 return Err(Error::LengthMismatch);
             }
-            return Ok((result, used));
-        }
-        shift += 7;
-        if shift >= 64 {
-            break;
+            return Ok((result, idx + 2));
         }
     }
     Err(Error::LengthMismatch)
 }
+/// Read the fixed `u64` sequence count at `archived` in the active payload and
+/// record it as read. Returns `(value, header_len)`.
 #[inline]
-unsafe fn decode_varint_from_ptr(ptr: *const u8) -> Result<(u64, usize), Error> {
-    let (payload, offset) = payload_bytes_with_offset(ptr)?;
-    let slice = &payload[offset..];
-    decode_varint_from_slice(slice)
-}
-/// Read a top-level sequence length header at a raw pointer (fixed u64).
-/// Returns (value, bytes consumed).
-///
-/// # Safety
-/// `ptr` must be valid for reading up to 10 bytes (varint) or 8 bytes (u64).
-#[inline]
-pub unsafe fn read_seq_len_ptr(ptr: *const u8) -> Result<(usize, usize), Error> {
-    let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-    let ptr_us = ptr as usize;
-    if ptr_us < base || ptr_us >= base + total {
-        return Err(Error::LengthMismatch);
-    }
-    let offset = ptr_us - base;
-    let payload = unsafe { core::slice::from_raw_parts(base as *const u8, total) };
-    let head = &payload[offset..];
+fn read_seq_len_at<A: ?Sized>(archived: &Archived<A>) -> Result<(usize, usize), Error> {
+    let head = payload_slice(archived)?;
     let (len, used) = read_seq_len_slice(head)?;
-    record_payload_access(ptr, used);
+    record_payload_access(head.as_ptr(), used);
     Ok((len, used))
-}
-/// Pointer-based helper for reading a length header within the current payload context.
-///
-/// # Safety
-/// `ptr` must point into the currently active payload (see [`set_payload_ctx`]).
-#[inline]
-pub unsafe fn read_len_dyn(ptr: *const u8) -> Result<(usize, usize), Error> {
-    read_len_dyn_at_ptr(ptr)
 }
 /// Safe decode-from-slice trait used by bounded decoders.
 pub trait DecodeFromSlice<'a>: Sized {
@@ -2347,13 +3184,13 @@ impl<'a> DecodeFromSlice<'a> for u8 {
 }
 impl<'a> DecodeFromSlice<'a> for i8 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let b = *bytes.first().ok_or(Error::LengthMismatch)? as i8;
+        let b = *bytes.first().ok_or_else(|| Error::LengthMismatch)? as i8;
         Ok((b, 1))
     }
 }
 impl<'a> DecodeFromSlice<'a> for bool {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let b = *bytes.first().ok_or(Error::LengthMismatch)?;
+        let b = *bytes.first().ok_or_else(|| Error::LengthMismatch)?;
         match b {
             0 => Ok((false, 1)),
             1 => Ok((true, 1)),
@@ -2430,21 +3267,21 @@ impl<'a> DecodeFromSlice<'a> for f64 {
 impl<'a> DecodeFromSlice<'a> for NonZeroU16 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
         let (v, used) = <u16 as DecodeFromSlice>::decode_from_slice(bytes)?;
-        let nz = NonZeroU16::new(v).ok_or(Error::InvalidNonZero)?;
+        let nz = NonZeroU16::new(v).ok_or_else(|| Error::InvalidNonZero)?;
         Ok((nz, used))
     }
 }
 impl<'a> DecodeFromSlice<'a> for NonZeroU32 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
         let (v, used) = <u32 as DecodeFromSlice>::decode_from_slice(bytes)?;
-        let nz = NonZeroU32::new(v).ok_or(Error::InvalidNonZero)?;
+        let nz = NonZeroU32::new(v).ok_or_else(|| Error::InvalidNonZero)?;
         Ok((nz, used))
     }
 }
 impl<'a> DecodeFromSlice<'a> for NonZeroU64 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
         let (v, used) = <u64 as DecodeFromSlice>::decode_from_slice(bytes)?;
-        let nz = NonZeroU64::new(v).ok_or(Error::InvalidNonZero)?;
+        let nz = NonZeroU64::new(v).ok_or_else(|| Error::InvalidNonZero)?;
         Ok((nz, used))
     }
 }
@@ -2456,7 +3293,9 @@ impl<'a> DecodeFromSlice<'a> for char {
         let mut b = [0u8; 4];
         b.copy_from_slice(&bytes[..4]);
         let v = u32::from_le_bytes(b);
-        let c = char::from_u32(v).ok_or_else(|| Error::Message("invalid char".into()))?;
+        let c = char::from_u32(v).ok_or_else(|| {
+            prepaid_validation_error("invalid char", || Error::Message("invalid char".into()))
+        })?;
         Ok((c, 4))
     }
 }
@@ -2529,7 +3368,16 @@ where
 fn decode_element_framed_byte_array<const N: usize>(
     bytes: &[u8],
 ) -> Result<([u8; N], usize), Error> {
-    if let Some(decoded) = byte_sequence::decode_canonical_byte_array::<N>(bytes)? {
+    let flags = effective_layout_flags();
+    if is_dense_layout_code(flags) {
+        // A dense `[u8; N]` is exactly its raw bytes.
+        let raw = bytes.get(..N).ok_or_else(|| Error::LengthMismatch)?;
+        let mut out = [0_u8; N];
+        out.copy_from_slice(raw);
+        record_slice_access(bytes, N);
+        return Ok((out, N));
+    }
+    if let Some(decoded) = byte_sequence::decode_canonical_byte_array::<N>(bytes, flags)? {
         return Ok(decoded);
     }
     decode_element_framed_byte_array_by_element::<N>(bytes)
@@ -2542,17 +3390,21 @@ fn decode_element_framed_byte_array_by_element<const N: usize>(
     let mut tmp = [0u8; N];
     let mut offset = 0usize;
     for slot in &mut tmp {
-        let remaining = bytes.get(offset..).ok_or(Error::LengthMismatch)?;
+        let remaining = bytes.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
         // Each byte is copied directly into the final stack array.
         // Its borrowed element prefix checks length without a heap charge.
         let (elem_len, elem_hdr) = inspect_len_from_slice(remaining)?;
-        offset = offset.checked_add(elem_hdr).ok_or(Error::LengthMismatch)?;
+        offset = offset
+            .checked_add(elem_hdr)
+            .ok_or_else(|| Error::LengthMismatch)?;
         if elem_len != 1 {
             return Err(Error::LengthMismatch);
         }
         let byte_pos = offset;
-        offset = offset.checked_add(elem_len).ok_or(Error::LengthMismatch)?;
-        let byte = *bytes.get(byte_pos).ok_or(Error::LengthMismatch)?;
+        offset = offset
+            .checked_add(elem_len)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        let byte = *bytes.get(byte_pos).ok_or_else(|| Error::LengthMismatch)?;
         *slot = byte;
     }
     record_slice_access(bytes, offset);
@@ -2570,14 +3422,20 @@ where
     // `Vec<u8>` is encoded as `len(u64)` + raw bytes for efficiency. Generic
     // sequence containers use `decode_element_sequence_from_slice_with`
     // instead so this storage optimization never changes their wire layout.
-    if core::any::type_name::<T>() == "u8" {
+    // The byte-element hooks identify `u8` through the type system. A type's
+    // printed name is neither unique nor stable, so it must never justify
+    // reinterpreting one vector as another.
+    if T::__norito_byte_elements(&[]).is_some() {
         let (len, offset) = read_seq_len_slice(bytes)?;
-        let end = offset.checked_add(len).ok_or(Error::LengthMismatch)?;
-        // SAFETY: we verified `T == u8` via `type_name`.
-        let slice = bytes.get(offset..end).ok_or(Error::LengthMismatch)?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        let slice = bytes
+            .get(offset..end)
+            .ok_or_else(|| Error::LengthMismatch)?;
         let mut raw = try_decode_vec_with_capacity::<u8>(len)?;
         raw.extend_from_slice(slice);
-        let out = unsafe { std::mem::transmute::<Vec<u8>, Vec<T>>(raw) };
+        let out = T::__norito_from_byte_elements(raw).map_err(|_| Error::LengthMismatch)?;
         record_slice_access(bytes, end);
         return Ok((out, end));
     }
@@ -2621,8 +3479,8 @@ where
 impl<'a> DecodeFromSlice<'a> for &'a [u8] {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
         let (len, hdr) = read_seq_len_slice(bytes)?;
-        let end = hdr.checked_add(len).ok_or(Error::LengthMismatch)?;
-        let data = bytes.get(hdr..end).ok_or(Error::LengthMismatch)?;
+        let end = hdr.checked_add(len).ok_or_else(|| Error::LengthMismatch)?;
+        let data = bytes.get(hdr..end).ok_or_else(|| Error::LengthMismatch)?;
         record_slice_access(data, len);
         Ok((data, end))
     }
@@ -2645,15 +3503,23 @@ impl<'a, T: DecodeFromSlice<'a> + 'static, const N: usize> DecodeFromSlice<'a> f
         }
         let mut offset = 0usize;
         let out = try_decode_array(|| {
-            let remaining = bytes.get(offset..).ok_or(Error::LengthMismatch)?;
+            let remaining = bytes.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
             // The fixed array is initialized directly in its final stack
             // storage; the element decoder accounts for any owned children.
             let (len, hdr) = inspect_len_from_slice(remaining)?;
-            offset = offset.checked_add(hdr).ok_or(Error::LengthMismatch)?;
-            let end = offset.checked_add(len).ok_or(Error::LengthMismatch)?;
-            let field = bytes.get(offset..end).ok_or(Error::LengthMismatch)?;
-            let start = offset.checked_sub(hdr).ok_or(Error::LengthMismatch)?;
-            let consumed = hdr.checked_add(len).ok_or(Error::LengthMismatch)?;
+            offset = offset
+                .checked_add(hdr)
+                .ok_or_else(|| Error::LengthMismatch)?;
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| Error::LengthMismatch)?;
+            let field = bytes
+                .get(offset..end)
+                .ok_or_else(|| Error::LengthMismatch)?;
+            let start = offset
+                .checked_sub(hdr)
+                .ok_or_else(|| Error::LengthMismatch)?;
+            let consumed = hdr.checked_add(len).ok_or_else(|| Error::LengthMismatch)?;
             record_slice_access(&bytes[start..], consumed);
             let _depth = DecodeDepthGuard::enter()?;
             let (val, used) = T::decode_from_slice(field)?;
@@ -2675,7 +3541,7 @@ where
         validate_current_sequence_reservation(bytes, len)?;
         let allocation_bytes = len
             .checked_mul(core::mem::size_of::<T>())
-            .ok_or(Error::LengthMismatch)?;
+            .ok_or_else(|| Error::LengthMismatch)?;
         reserve_decode_allocation(allocation_bytes)?;
         let mut deque = VecDeque::new();
         deque
@@ -2716,7 +3582,7 @@ where
         validate_current_sequence_reservation(bytes, len)?;
         let allocation_bytes = len
             .checked_mul(core::mem::size_of::<T>())
-            .ok_or(Error::LengthMismatch)?;
+            .ok_or_else(|| Error::LengthMismatch)?;
         reserve_decode_allocation(allocation_bytes)?;
         let mut heap = BinaryHeap::new();
         heap.try_reserve(len).map_err(|_| Error::AllocationFailed {
@@ -2790,8 +3656,12 @@ where
     let (len, mut offset) = read_seq_len_slice(bytes)?;
     for _ in 0..len {
         let (key_len, key_hdr) = read_len_dyn_slice(&bytes[offset..])?;
-        offset = offset.checked_add(key_hdr).ok_or(Error::LengthMismatch)?;
-        let key_end = offset.checked_add(key_len).ok_or(Error::LengthMismatch)?;
+        offset = offset
+            .checked_add(key_hdr)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        let key_end = offset
+            .checked_add(key_len)
+            .ok_or_else(|| Error::LengthMismatch)?;
         if key_end > bytes.len() {
             return Err(Error::LengthMismatch);
         }
@@ -2803,8 +3673,12 @@ where
         }
         offset = key_end;
         let (value_len, value_hdr) = read_len_dyn_slice(&bytes[offset..])?;
-        offset = offset.checked_add(value_hdr).ok_or(Error::LengthMismatch)?;
-        let value_end = offset.checked_add(value_len).ok_or(Error::LengthMismatch)?;
+        offset = offset
+            .checked_add(value_hdr)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        let value_end = offset
+            .checked_add(value_len)
+            .ok_or_else(|| Error::LengthMismatch)?;
         if value_end > bytes.len() {
             return Err(Error::LengthMismatch);
         }
@@ -2887,16 +3761,7 @@ where
         Self::try_deserialize(archived).expect("BTreeMap decode")
     }
     fn try_deserialize(archived: &'a Archived<BTreeMap<K, V>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
+        let bytes = payload_slice(archived)?;
         let (map, _used) = <BTreeMap<K, V> as DecodeFromSlice>::decode_from_slice(bytes)?;
         Ok(map)
     }
@@ -2912,7 +3777,7 @@ where
         let allocation_bytes = self
             .len()
             .checked_mul(core::mem::size_of::<(&K, &V)>())
-            .ok_or(Error::LengthMismatch)?;
+            .ok_or_else(|| Error::LengthMismatch)?;
         reserve_decode_allocation(allocation_bytes)?;
         entries
             .try_reserve_exact(self.len())
@@ -2940,16 +3805,7 @@ where
         Self::try_deserialize(archived).expect("HashMap decode")
     }
     fn try_deserialize(archived: &'a Archived<HashMap<K, V>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
+        let bytes = payload_slice(archived)?;
         let (map, _used) = <HashMap<K, V> as DecodeFromSlice>::decode_from_slice(bytes)?;
         Ok(map)
     }
@@ -2978,16 +3834,7 @@ where
         Self::try_deserialize(archived).expect("BTreeSet decode")
     }
     fn try_deserialize(archived: &'a Archived<BTreeSet<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
+        let bytes = payload_slice(archived)?;
         let (set, _used) = <BTreeSet<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
         Ok(set)
     }
@@ -3002,7 +3849,7 @@ where
         let allocation_bytes = self
             .len()
             .checked_mul(core::mem::size_of::<&T>())
-            .ok_or(Error::LengthMismatch)?;
+            .ok_or_else(|| Error::LengthMismatch)?;
         reserve_decode_allocation(allocation_bytes)?;
         items
             .try_reserve_exact(self.len())
@@ -3029,16 +3876,7 @@ where
         Self::try_deserialize(archived).expect("HashSet decode")
     }
     fn try_deserialize(archived: &'a Archived<HashSet<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
+        let bytes = payload_slice(archived)?;
         let (set, _used) = <HashSet<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
         Ok(set)
     }
@@ -3053,6 +3891,9 @@ where
         let (value, consumed) = decode_field_canonical::<T>(payload)?;
         if consumed != payload.len() {
             return Err(Error::LengthMismatch);
+        }
+        if prepaid_validation_active() {
+            return Ok((try_box_for_decode(value)?, used));
         }
         reserve_decode_box_allocation::<T>()?;
         Ok((Box::new(value), used))
@@ -3106,11 +3947,11 @@ macro_rules! impl_decode_tuple_from_slice {
             fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
                 let mut offset = 0usize;
                 $(
-                    let remaining = bytes.get(offset..).ok_or(Error::LengthMismatch)?;
+                    let remaining = bytes.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
                     let (len, hdr) = read_len_dyn_slice(remaining)?;
-                    offset = offset.checked_add(hdr).ok_or(Error::LengthMismatch)?;
-                    let end = offset.checked_add(len).ok_or(Error::LengthMismatch)?;
-                    let field = bytes.get(offset..end).ok_or(Error::LengthMismatch)?;
+                    offset = offset.checked_add(hdr).ok_or_else(|| Error::LengthMismatch)?;
+                    let end = offset.checked_add(len).ok_or_else(|| Error::LengthMismatch)?;
+                    let field = bytes.get(offset..end).ok_or_else(|| Error::LengthMismatch)?;
                     let _depth = DecodeDepthGuard::enter()?;
                     let ($var, used) = $name::decode_from_slice(field)?;
                     if used != len {
@@ -3141,7 +3982,9 @@ where
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
         let (payload, used) = prepared_option::option_payload_prefix(bytes, |_| {
-            Error::Message("invalid option tag".into())
+            prepaid_validation_error("invalid option tag", || {
+                Error::Message("invalid option tag".into())
+            })
         })?;
         let value = match payload {
             None => None,
@@ -3159,13 +4002,15 @@ where
 }
 impl<'a, T: DecodeFromSlice<'a>, E: DecodeFromSlice<'a>> DecodeFromSlice<'a> for Result<T, E> {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let tag = *bytes.first().ok_or(Error::LengthMismatch)?;
+        let tag = *bytes.first().ok_or_else(|| Error::LengthMismatch)?;
         record_slice_access(bytes, 1);
         match tag {
             0 => {
                 let (len, hdr) = read_len_dyn_slice(&bytes[1..])?;
                 let start = 1 + hdr;
-                let end = start.checked_add(len).ok_or(Error::LengthMismatch)?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| Error::LengthMismatch)?;
                 if end > bytes.len() {
                     return Err(Error::LengthMismatch);
                 }
@@ -3180,7 +4025,9 @@ impl<'a, T: DecodeFromSlice<'a>, E: DecodeFromSlice<'a>> DecodeFromSlice<'a> for
             1 => {
                 let (len, hdr) = read_len_dyn_slice(&bytes[1..])?;
                 let start = 1 + hdr;
-                let end = start.checked_add(len).ok_or(Error::LengthMismatch)?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| Error::LengthMismatch)?;
                 if end > bytes.len() {
                     return Err(Error::LengthMismatch);
                 }
@@ -3192,7 +4039,9 @@ impl<'a, T: DecodeFromSlice<'a>, E: DecodeFromSlice<'a>> DecodeFromSlice<'a> for
                 }
                 Ok((Err(err), end))
             }
-            _ => Err(Error::Message("invalid result tag".into())),
+            _ => Err(prepaid_validation_error("invalid result tag", || {
+                Error::Message("invalid result tag".into())
+            })),
         }
     }
 }
@@ -3219,6 +4068,10 @@ pub const V1_LAYOUT_FLAGS: u8 = 0;
 /// This stays `0` for v1. Header flags carry all active layout selections for a
 /// payload, including the compact-length default.
 pub const VERSION_MINOR: u8 = 0;
+/// Minor version that declares the dense layout ([`WireLayout::Dense`]).
+///
+/// A dense header carries flag byte `0x00` and no alignment padding.
+pub const VERSION_MINOR_DENSE: u8 = 1;
 /// Compression algorithm used for the payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
@@ -3549,9 +4402,11 @@ impl Error {
         required: usize,
         available: usize,
     ) -> Self {
-        Self::Message(format!(
-            "{context}: need {required} bytes at offset {offset}, but only {available} remain"
-        ))
+        prepaid_validation_error(context, || {
+            Self::Message(format!(
+                "{context}: need {required} bytes at offset {offset}, but only {available} remain"
+            ))
+        })
     }
     /// Construct an invalid tag error with contextual information.
     pub fn invalid_tag(context: &'static str, tag: u8) -> Self {
@@ -3634,6 +4489,26 @@ const fn payload_alignment_padding_for_align(align: usize) -> usize {
 pub(crate) fn payload_alignment_padding_for<T>() -> usize {
     payload_alignment_padding_for_align(archived_payload_align::<T>())
 }
+/// Padding between the header and the payload of a `T` frame in `layout`: the
+/// type's alignment padding for minor-0 frames, none for dense frames.
+///
+/// Code that sizes or slices frames by hand uses this instead of recomputing
+/// `Header::SIZE % align`, so dense frames are measured without padding.
+#[must_use]
+pub fn payload_padding_for_layout<T>(layout: WireLayout) -> usize {
+    payload_padding_for::<T>(layout.code())
+}
+/// Padding between the header and the payload of a `T` frame in the layout
+/// selected by `code`: the type's alignment padding for minor-0 frames, none
+/// for dense frames.
+#[inline]
+pub(crate) fn payload_padding_for<T>(code: u8) -> usize {
+    if is_dense_layout_code(code) {
+        0
+    } else {
+        payload_alignment_padding_for::<T>()
+    }
+}
 impl Default for Header {
     fn default() -> Self {
         Self::new([0; 16], 0, 0)
@@ -3656,9 +4531,56 @@ impl Header {
             flags: 0,
         }
     }
+    /// Create a header for a frame written in the layout selected by `code`.
+    ///
+    /// A minor-0 frame records `COMPACT_LEN` only when its payload emitted a
+    /// compact length. A dense frame always carries minor `1` and flags `0x00`.
+    pub(crate) fn for_layout_code(
+        schema: [u8; 16],
+        length: u64,
+        checksum: u64,
+        code: u8,
+        compact_len_used: bool,
+    ) -> Self {
+        let mut header = Self::new(schema, length, checksum);
+        if is_dense_layout_code(code) {
+            header.minor = VERSION_MINOR_DENSE;
+        } else {
+            header.flags = finalized_encode_flags(code, compact_len_used);
+        }
+        header
+    }
+    /// Apply an already finalized context layout code: the dense code selects
+    /// minor `1` with no flags, a minor-0 code is the flag byte itself.
+    pub(crate) fn set_layout_code(&mut self, code: u8) {
+        if is_dense_layout_code(code) {
+            self.minor = VERSION_MINOR_DENSE;
+            self.flags = 0;
+        } else {
+            self.minor = VERSION_MINOR;
+            self.flags = code;
+        }
+    }
+    /// The layout this header declares.
+    ///
+    /// [`Header::read`] admits only valid minor/flag pairs, so the result of a
+    /// read header is always one of the three layouts.
+    #[must_use]
+    pub fn layout(&self) -> WireLayout {
+        if self.minor == VERSION_MINOR_DENSE {
+            WireLayout::Dense
+        } else {
+            WireLayout::from_code(self.flags)
+        }
+    }
+    /// Context layout code of this header's layout (see [`WireLayout::code`]).
+    #[must_use]
+    pub fn layout_code(&self) -> u8 {
+        self.layout().code()
+    }
     /// Write the header to the given writer.
     fn write(&self, mut w: impl Write) -> Result<(), Error> {
-        validate_header_flags(self.flags)?;
+        WireLayout::from_header(self.minor, self.flags)?;
         w.write_all(&self.magic)?;
         w.write_all(&[self.major])?;
         w.write_all(&[self.minor])?;
@@ -3681,15 +4603,18 @@ impl Header {
         if magic != MAGIC {
             return Err(Error::InvalidMagic);
         }
-        let major = r.read_u8()?;
+        let mut byte = [0u8; 1];
+        r.read_exact(&mut byte)?;
+        let major = byte[0];
         if major != VERSION_MAJOR {
             return Err(Error::UnsupportedVersion {
                 found: major,
                 expected: VERSION_MAJOR,
             });
         }
-        let minor = r.read_u8()?;
-        if minor != VERSION_MINOR {
+        r.read_exact(&mut byte)?;
+        let minor = byte[0];
+        if minor != VERSION_MINOR && minor != VERSION_MINOR_DENSE {
             return Err(Error::UnsupportedMinorVersion {
                 found: minor,
                 supported: VERSION_MINOR,
@@ -3697,13 +4622,18 @@ impl Header {
         }
         let mut schema = [0u8; 16];
         r.read_exact(&mut schema)?;
-        let compression = Compression::from_u8(r.read_u8()?)?;
-        let length = r.read_u64::<LittleEndian>()?;
-        let checksum = r.read_u64::<LittleEndian>()?;
-        let mut pad = [0u8; 1];
-        r.read_exact(&mut pad)?;
-        let flags = pad[0];
-        validate_header_flags(flags)?;
+        r.read_exact(&mut byte)?;
+        let compression = Compression::from_u8(byte[0])?;
+        // Fixed stack buffers retain the header's field-by-field validation and
+        // short-read semantics without exposing a general byte-order API.
+        let mut word = [0u8; 8];
+        r.read_exact(&mut word)?;
+        let length = u64::from_le_bytes(word);
+        r.read_exact(&mut word)?;
+        let checksum = u64::from_le_bytes(word);
+        r.read_exact(&mut byte)?;
+        let flags = byte[0];
+        WireLayout::from_header(minor, flags)?;
         Ok(Self {
             magic,
             major,
@@ -3840,7 +4770,7 @@ pub fn serialize_to_writer_exact<W: Write>(
     result?;
     (exact.written_len() == expected_len)
         .then_some(())
-        .ok_or(Error::LengthMismatch)
+        .ok_or_else(|| Error::LengthMismatch)
 }
 // Call only after this codec path has measured this same value. The public
 // serialize_to_writer_exact seam deliberately always validates actual bytes:
@@ -3923,6 +4853,32 @@ pub trait DeserializePayload<'a>: Sized {
     fn __norito_from_byte_elements(bytes: Vec<u8>) -> Result<Vec<Self>, Vec<u8>> {
         Err(bytes)
     }
+
+    /// Codec-internal payload width of a fixed-width scalar.
+    ///
+    /// `Some(width)` declares that every canonical payload of this type is
+    /// exactly `width` bytes and that [`Self::__norito_scalar`] reconstructs it
+    /// from those bytes alone, exactly as [`Self::try_deserialize`] does and
+    /// without panicking. Field framing then decodes it in place instead of
+    /// installing a nested payload context. Only the codec's own scalars set
+    /// this; every other implementation must keep `None`.
+    #[doc(hidden)]
+    const __NORITO_SCALAR_WIDTH: Option<usize> = None;
+
+    /// Codec-internal reconstruction from exactly [`Self::__NORITO_SCALAR_WIDTH`] bytes.
+    #[doc(hidden)]
+    #[inline]
+    fn __norito_scalar(_payload: &[u8]) -> Result<Self, Error> {
+        Err(Error::LengthMismatch)
+    }
+}
+/// The exact bytes of a fixed-width scalar payload.
+#[inline]
+fn scalar_payload<const N: usize>(payload: &[u8]) -> Result<[u8; N], Error> {
+    match payload.first_chunk::<N>() {
+        Some(bytes) if payload.len() == N => Ok(*bytes),
+        _ => Err(Error::LengthMismatch),
+    }
 }
 /// Opaque address marker for the archived bytes of `T`.
 ///
@@ -3930,31 +4886,47 @@ pub trait DeserializePayload<'a>: Sized {
 /// be a valid in-memory Rust value (for example, before a fallible decoder validates a niche or
 /// enum tag). Decoders use this marker's address together with the active payload context; they
 /// must not treat the marker itself as a reconstructed `T`.
+///
+/// A marker exists only by reference, and only for borrowed bytes:
+/// [`Archived::start_of`] (behind [`archived_from_slice`], [`ArchivedFrame`] and
+/// [`ArchivedBox`]) places it at the first byte of a non-empty slice, and every
+/// empty slice maps to one shared dangling address that locates no bytes. The
+/// type has no public constructor and is neither `Clone` nor `Copy`, so safe
+/// code cannot conjure a marker at another address. [`payload_slice`] and
+/// [`payload_range`] rely on this to bound what they return by the marker's
+/// lifetime.
 #[repr(C)]
 pub struct Archived<T: ?Sized> {
     _marker: PhantomData<T>,
 }
+/// The one address shared by every marker taken from an empty slice.
 #[inline]
-fn empty_archived_ptr<T: ?Sized>() -> *const Archived<T> {
-    core::ptr::NonNull::<Archived<T>>::dangling().as_ptr()
+fn empty_marker_ptr() -> *const u8 {
+    core::ptr::NonNull::<u8>::dangling().as_ptr()
 }
+/// The marker of an empty slice.
 #[inline]
 pub(crate) fn empty_archived_marker<'a, T: ?Sized>() -> &'a Archived<T> {
-    // SAFETY: every `Archived<_>` is the same zero-sized, byte-aligned marker,
-    // so the non-null aligned dangling pointer is a valid ZST reference. The
-    // unconstrained lifetime is sound because no borrowed `T` is stored.
-    unsafe { &*empty_archived_ptr::<T>() }
+    // SAFETY: every `Archived<_>` is a zero-sized, byte-aligned marker, so the
+    // non-null dangling pointer is a valid reference to one. The marker
+    // borrows nothing, and the accessors map its address to empty slices only.
+    unsafe { &*empty_marker_ptr().cast::<Archived<T>>() }
 }
 /// Return the archived marker at the start of a borrowed payload span.
 ///
-/// Every `Archived<_>` is a zero-sized, byte-aligned marker, so the span's own
-/// address is valid for any length (including zero) and any alignment. No `T`
-/// is read through the marker; decoders still use the active payload context.
+/// A non-empty span yields a marker at its first byte, which lies inside the
+/// span's allocation. An empty span yields the shared empty marker instead of
+/// its own address: that address may be one past the end of a buffer and
+/// coincide with the first byte of an adjacent payload, whose bytes the marker
+/// does not borrow.
 #[inline]
 pub(crate) fn borrowed_archived_marker<T: ?Sized>(bytes: &[u8]) -> &Archived<T> {
-    // SAFETY: slice pointers are non-null, and a zero-sized, byte-aligned
-    // marker is dereferenceable at every non-null address. The marker borrows
-    // the span, so it cannot outlive the payload bytes.
+    if bytes.is_empty() {
+        return empty_archived_marker();
+    }
+    // SAFETY: a non-empty slice's pointer is non-null and in bounds, and a
+    // zero-sized, byte-aligned marker is dereferenceable there. The marker
+    // borrows the span, so it cannot outlive the payload bytes.
     unsafe { &*bytes.as_ptr().cast::<Archived<T>>() }
 }
 /// Decode one declared child span of a composite payload in place.
@@ -3989,8 +4961,7 @@ pub const fn archived_payload_align<T>() -> usize {
 fn try_read_archived_bytes<T: ?Sized, const N: usize>(
     archived: &Archived<T>,
 ) -> Result<[u8; N], Error> {
-    let ptr = core::ptr::from_ref(archived).cast::<u8>();
-    let payload = payload_range_from_ptr(ptr, N)?;
+    let payload = payload_range(archived, N)?;
     let mut bytes = [0_u8; N];
     bytes.copy_from_slice(payload);
     Ok(bytes)
@@ -4000,6 +4971,15 @@ fn read_archived_bytes<T: ?Sized, const N: usize>(archived: &Archived<T>) -> [u8
     try_read_archived_bytes(archived).expect("archived scalar footprint")
 }
 impl<T: ?Sized> Archived<T> {
+    /// The marker at the start of `bytes`, borrowing them.
+    ///
+    /// This validates nothing: decoders still read through the active payload
+    /// context, which must cover `bytes` while they run (see
+    /// [`with_payload_ctx`]). A marker for an empty slice locates no bytes.
+    #[inline]
+    pub fn start_of(bytes: &[u8]) -> &Archived<T> {
+        borrowed_archived_marker(bytes)
+    }
     /// Retag this archived-byte address for another decoder.
     ///
     /// Every `Archived<_>` is the same opaque zero-sized address marker, so this
@@ -4023,21 +5003,18 @@ pub struct ArchivedRef<'a, T: ?Sized> {
     _marker: PhantomData<&'a Archived<T>>,
 }
 impl<'a, T: ?Sized> ArchivedRef<'a, T> {
-    #[inline]
-    fn as_ref_impl(&self) -> &Archived<T> {
-        borrowed_archived_marker(self.bytes)
-    }
     /// Return the typed marker at the start of the archived payload.
     ///
-    /// The marker does not contain a `T`. Callers of [`archived_from_slice`] must install a payload
-    /// context for [`Self::bytes`] before invoking a decoder.
+    /// The marker does not contain a `T` and borrows [`Self::bytes`]. Decoders
+    /// read through it only while a payload context covers those bytes:
+    /// [`Self::try_deserialize`] installs one, or see [`with_payload_ctx`].
     #[inline]
-    pub fn archived(&self) -> &Archived<T> {
-        self.as_ref_impl()
+    pub fn archived(&self) -> &'a Archived<T> {
+        borrowed_archived_marker(self.bytes)
     }
     /// Underlying byte slice backing the archived value.
     #[inline]
-    pub fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &'a [u8] {
         self.bytes
     }
     /// Retag the payload-start marker for a different decoder.
@@ -4045,43 +5022,122 @@ impl<'a, T: ?Sized> ArchivedRef<'a, T> {
     /// This preserves only the marker address; it neither validates the bytes
     /// nor grants the target decoder access beyond [`Self::bytes`].
     #[inline]
-    pub fn cast<U>(&self) -> &Archived<U> {
+    pub fn cast<U>(&self) -> &'a Archived<U> {
         self.archived().cast::<U>()
     }
 }
-impl<'a, T: ?Sized> std::convert::AsRef<Archived<T>> for ArchivedRef<'a, T> {
+impl<'a, T: DeserializePayload<'a>> ArchivedRef<'a, T> {
+    /// Decode the value with [`Self::bytes`] installed as the payload context,
+    /// keeping the schema and layout flags already in force.
+    ///
+    /// # Errors
+    ///
+    /// Returns the decoder's validation or resource error.
     #[inline]
-    fn as_ref(&self) -> &Archived<T> {
-        self.as_ref_impl()
+    pub fn try_deserialize(&self) -> Result<T, Error> {
+        with_payload_ctx(self.bytes, || T::try_deserialize(self.archived()))
+    }
+    /// [`Self::try_deserialize`], panicking if the decoder rejects the bytes.
+    #[inline]
+    pub fn deserialize(&self) -> T {
+        with_payload_ctx(self.bytes, || T::deserialize(self.archived()))
     }
 }
-impl<'a, T: ?Sized> std::ops::Deref for ArchivedRef<'a, T> {
+impl<T: ?Sized> std::convert::AsRef<Archived<T>> for ArchivedRef<'_, T> {
+    #[inline]
+    fn as_ref(&self) -> &Archived<T> {
+        self.archived()
+    }
+}
+impl<T: ?Sized> std::ops::Deref for ArchivedRef<'_, T> {
     type Target = Archived<T>;
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.as_ref_impl()
+        self.archived()
     }
 }
-/// Owned archived payload.
+/// A validated typed frame borrowed from the input, returned by [`from_bytes`].
 ///
-/// This owns the payload bytes and keeps the archived marker valid for the
-/// lifetime of the wrapper. The byte-aligned marker needs no realignment copy.
+/// The header, checksum, schema and padding are checked; the payload is
+/// decoded by [`Self::try_deserialize`], which installs the frame's payload,
+/// schema and layout flags as the context only while the decoder runs. The
+/// handle deliberately does not dereference to [`Archived`]: decoding a marker
+/// outside such a context fails with [`Error::MissingPayloadContext`].
+pub struct ArchivedFrame<'a, T> {
+    payload: &'a [u8],
+    schema: [u8; 16],
+    flags: u8,
+    _marker: PhantomData<fn() -> T>,
+}
+impl<'a, T> ArchivedFrame<'a, T> {
+    /// The validated payload bytes after the header and its padding.
+    #[inline]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.payload
+    }
+    /// The header's layout flags.
+    #[inline]
+    pub fn flags(&self) -> u8 {
+        self.flags
+    }
+    /// The header's frame schema hash.
+    #[inline]
+    pub fn schema(&self) -> [u8; 16] {
+        self.schema
+    }
+    /// The marker at the start of the payload, for decoding inside
+    /// [`with_payload_ctx_schema_and_flags`] with [`Self::schema`] and
+    /// [`Self::flags`].
+    #[inline]
+    pub fn archived(&self) -> &'a Archived<T> {
+        borrowed_archived_marker(self.payload)
+    }
+}
+impl<'a, T: DeserializePayload<'a> + 'a> ArchivedFrame<'a, T> {
+    /// Decode the payload under the frame's schema and layout flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns the decoder's validation or resource error.
+    #[inline]
+    pub fn try_deserialize(&self) -> Result<T, Error> {
+        with_payload_ctx_schema_and_flags(self.payload, self.schema, self.flags, || {
+            T::try_deserialize(self.archived())
+        })
+    }
+    /// [`Self::try_deserialize`], panicking if the decoder rejects the payload.
+    #[inline]
+    pub fn deserialize(&self) -> T {
+        with_payload_ctx_schema_and_flags(self.payload, self.schema, self.flags, || {
+            T::deserialize(self.archived())
+        })
+    }
+}
+/// Owned archived payload, returned by [`from_compressed_bytes`].
+///
+/// This owns the decompressed payload bytes with their frame's schema and
+/// layout flags. Like [`ArchivedFrame`] it installs the payload context only
+/// while [`Self::try_deserialize`] runs and does not dereference to
+/// [`Archived`].
 pub struct ArchivedBox<T> {
     buffer: Vec<u8>,
-    _marker: PhantomData<Archived<T>>,
+    schema: [u8; 16],
+    flags: u8,
+    _marker: PhantomData<fn() -> T>,
 }
 impl<T> ArchivedBox<T> {
     #[inline]
-    pub(crate) fn from_payload(payload: Vec<u8>) -> Self {
+    pub(crate) fn from_payload(payload: Vec<u8>, schema: [u8; 16], flags: u8) -> Self {
         Self {
             buffer: payload,
+            schema,
+            flags,
             _marker: PhantomData,
         }
     }
-    /// Return the typed marker at the start of the owned archived payload.
-    ///
-    /// The marker does not contain a `T`. Decoding is valid only while a
-    /// payload context covering [`Self::bytes`] is active.
+    /// The marker at the start of the owned payload, for decoding inside
+    /// [`with_payload_ctx_schema_and_flags`] with [`Self::schema`] and
+    /// [`Self::flags`].
     #[inline]
     pub fn archived(&self) -> &Archived<T> {
         borrowed_archived_marker(&self.buffer)
@@ -4091,18 +5147,39 @@ impl<T> ArchivedBox<T> {
     pub fn bytes(&self) -> &[u8] {
         &self.buffer
     }
-}
-impl<T> std::convert::AsRef<Archived<T>> for ArchivedBox<T> {
+    /// The header's layout flags.
     #[inline]
-    fn as_ref(&self) -> &Archived<T> {
-        self.archived()
+    pub fn flags(&self) -> u8 {
+        self.flags
     }
-}
-impl<T> std::ops::Deref for ArchivedBox<T> {
-    type Target = Archived<T>;
+    /// The header's frame schema hash.
     #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.archived()
+    pub fn schema(&self) -> [u8; 16] {
+        self.schema
+    }
+    /// Decode the payload under the frame's schema and layout flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns the decoder's validation or resource error.
+    #[inline]
+    pub fn try_deserialize<'a>(&'a self) -> Result<T, Error>
+    where
+        T: DeserializePayload<'a>,
+    {
+        with_payload_ctx_schema_and_flags(&self.buffer, self.schema, self.flags, || {
+            T::try_deserialize(self.archived())
+        })
+    }
+    /// [`Self::try_deserialize`], panicking if the decoder rejects the payload.
+    #[inline]
+    pub fn deserialize<'a>(&'a self) -> T
+    where
+        T: DeserializePayload<'a>,
+    {
+        with_payload_ctx_schema_and_flags(&self.buffer, self.schema, self.flags, || {
+            T::deserialize(self.archived())
+        })
     }
 }
 /// Interpret `bytes` as an archived value and ensure the slice is large enough.
@@ -4193,10 +5270,10 @@ where
     T: DeserializePayload<'de> + 'de,
 {
     let _flags = enter_field_codec_flags();
-    let _payload = PayloadCtxGuard::enter_with_len(prepared.bytes(), prepared.logical_len());
+    let _payload = PayloadCtxGuard::enter(prepared.bytes());
     let _boundary = FieldDecodeBoundaryGuard::enter(FieldDecodeBoundary::Prefix);
     let value = T::try_deserialize(prepared.archived::<T>())?;
-    let used = payload_ctx_max_access().ok_or(Error::MissingPayloadContext)?;
+    let used = payload_ctx_max_access().ok_or_else(|| Error::MissingPayloadContext)?;
     if used > prepared.logical_len() {
         return Err(Error::LengthMismatch);
     }
@@ -4205,7 +5282,7 @@ where
 
 impl SerializePayload for u8 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&[*self])?;
+        writer.write_array(&[*self])?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4227,6 +5304,11 @@ impl<'a> DeserializePayload<'a> for u8 {
     fn try_deserialize(archived: &'a Archived<u8>) -> Result<Self, Error> {
         byte_sequence::read_byte_value(&try_read_archived_bytes::<_, 1>(archived)?)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(1);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        byte_sequence::read_byte_value(&scalar_payload::<1>(payload)?)
+    }
     #[inline]
     fn __norito_from_byte_elements(bytes: Vec<u8>) -> Result<Vec<Self>, Vec<u8>> {
         Ok(bytes)
@@ -4235,7 +5317,7 @@ impl<'a> DeserializePayload<'a> for u8 {
 
 impl SerializePayload for i8 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&[*self as u8])?;
+        writer.write_array(&[*self as u8])?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4253,11 +5335,16 @@ impl<'a> DeserializePayload<'a> for i8 {
     fn try_deserialize(archived: &'a Archived<i8>) -> Result<Self, Error> {
         try_read_archived_bytes(archived).map(i8::from_le_bytes)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(1);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        scalar_payload(payload).map(i8::from_le_bytes)
+    }
 }
 
 impl SerializePayload for u16 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_le_bytes())?;
+        writer.write_array(&self.to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4274,6 +5361,11 @@ impl<'a> DeserializePayload<'a> for u16 {
     }
     fn try_deserialize(archived: &'a Archived<u16>) -> Result<Self, Error> {
         try_read_archived_bytes(archived).map(u16::from_le_bytes)
+    }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(2);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        scalar_payload(payload).map(u16::from_le_bytes)
     }
 }
 
@@ -4298,13 +5390,19 @@ impl<'a> DeserializePayload<'a> for NonZeroU16 {
     fn try_deserialize(archived: &'a Archived<NonZeroU16>) -> Result<Self, Error> {
         let val_arch: &Archived<u16> = archived.cast();
         let value = <u16 as DeserializePayload>::try_deserialize(val_arch)?;
-        NonZeroU16::new(value).ok_or(Error::InvalidNonZero)
+        NonZeroU16::new(value).ok_or_else(|| Error::InvalidNonZero)
+    }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(2);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        let value = <u16 as DeserializePayload>::__norito_scalar(payload)?;
+        NonZeroU16::new(value).ok_or_else(|| Error::InvalidNonZero)
     }
 }
 
 impl SerializePayload for i16 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_le_bytes())?;
+        writer.write_array(&self.to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4322,11 +5420,16 @@ impl<'a> DeserializePayload<'a> for i16 {
     fn try_deserialize(archived: &'a Archived<i16>) -> Result<Self, Error> {
         try_read_archived_bytes(archived).map(i16::from_le_bytes)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(2);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        scalar_payload(payload).map(i16::from_le_bytes)
+    }
 }
 
 impl SerializePayload for u32 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_le_bytes())?;
+        writer.write_array(&self.to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4343,6 +5446,11 @@ impl<'a> DeserializePayload<'a> for u32 {
     }
     fn try_deserialize(archived: &'a Archived<u32>) -> Result<Self, Error> {
         try_read_archived_bytes(archived).map(u32::from_le_bytes)
+    }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(4);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        scalar_payload(payload).map(u32::from_le_bytes)
     }
 }
 
@@ -4367,13 +5475,19 @@ impl<'a> DeserializePayload<'a> for NonZeroU32 {
     fn try_deserialize(archived: &'a Archived<NonZeroU32>) -> Result<Self, Error> {
         let val_arch: &Archived<u32> = archived.cast();
         let value = <u32 as DeserializePayload>::try_deserialize(val_arch)?;
-        NonZeroU32::new(value).ok_or(Error::InvalidNonZero)
+        NonZeroU32::new(value).ok_or_else(|| Error::InvalidNonZero)
+    }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(4);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        let value = <u32 as DeserializePayload>::__norito_scalar(payload)?;
+        NonZeroU32::new(value).ok_or_else(|| Error::InvalidNonZero)
     }
 }
 
 impl SerializePayload for bool {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&[*self as u8])?;
+        writer.write_array(&[*self as u8])?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4389,17 +5503,29 @@ impl<'a> DeserializePayload<'a> for bool {
         Self::try_deserialize(archived).expect("invalid bool")
     }
     fn try_deserialize(archived: &'a Archived<bool>) -> Result<Self, Error> {
-        match <u8 as DeserializePayload>::try_deserialize(archived.cast())? {
-            0 => Ok(false),
-            1 => Ok(true),
-            tag => Err(Error::invalid_tag("bool", tag)),
-        }
+        bool_from_tag(<u8 as DeserializePayload>::try_deserialize(
+            archived.cast(),
+        )?)
+    }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(1);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        bool_from_tag(<u8 as DeserializePayload>::__norito_scalar(payload)?)
+    }
+}
+/// The canonical boolean for a wire tag; only `0` and `1` are values.
+#[inline]
+fn bool_from_tag(tag: u8) -> Result<bool, Error> {
+    match tag {
+        0 => Ok(false),
+        1 => Ok(true),
+        tag => Err(Error::invalid_tag("bool", tag)),
     }
 }
 
 impl SerializePayload for char {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&(*self as u32).to_le_bytes())?;
+        writer.write_array(&(*self as u32).to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4416,10 +5542,24 @@ impl<'a> DeserializePayload<'a> for char {
         char::from_u32(v).expect("invalid char")
     }
     fn try_deserialize(archived: &'a Archived<char>) -> Result<Self, Error> {
-        let value = <u32 as DeserializePayload>::try_deserialize(archived.cast())?;
-        char::from_u32(value)
-            .ok_or_else(|| Error::Message(format!("invalid Unicode scalar value {value:#x}")))
+        char_from_scalar(<u32 as DeserializePayload>::try_deserialize(
+            archived.cast(),
+        )?)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(4);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        char_from_scalar(<u32 as DeserializePayload>::__norito_scalar(payload)?)
+    }
+}
+/// The character for a wire value; surrogates and out-of-range values are rejected.
+#[inline]
+fn char_from_scalar(value: u32) -> Result<char, Error> {
+    char::from_u32(value).ok_or_else(|| {
+        prepaid_validation_error("invalid Unicode scalar value", || {
+            Error::Message(format!("invalid Unicode scalar value {value:#x}"))
+        })
+    })
 }
 
 impl SerializePayload for () {
@@ -4459,7 +5599,7 @@ impl<'a, T> DecodeFromSlice<'a> for PhantomData<T> {
 
 impl SerializePayload for i32 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_le_bytes())?;
+        writer.write_array(&self.to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4477,11 +5617,16 @@ impl<'a> DeserializePayload<'a> for i32 {
     fn try_deserialize(archived: &'a Archived<i32>) -> Result<Self, Error> {
         try_read_archived_bytes(archived).map(i32::from_le_bytes)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(4);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        scalar_payload(payload).map(i32::from_le_bytes)
+    }
 }
 
 impl SerializePayload for u64 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_le_bytes())?;
+        writer.write_array(&self.to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4498,6 +5643,11 @@ impl<'a> DeserializePayload<'a> for u64 {
     }
     fn try_deserialize(archived: &'a Archived<u64>) -> Result<Self, Error> {
         try_read_archived_bytes(archived).map(u64::from_le_bytes)
+    }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(8);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        scalar_payload(payload).map(u64::from_le_bytes)
     }
 }
 
@@ -4522,13 +5672,19 @@ impl<'a> DeserializePayload<'a> for NonZeroU64 {
     fn try_deserialize(archived: &'a Archived<NonZeroU64>) -> Result<Self, Error> {
         let val_arch: &Archived<u64> = archived.cast();
         let value = <u64 as DeserializePayload>::try_deserialize(val_arch)?;
-        NonZeroU64::new(value).ok_or(Error::InvalidNonZero)
+        NonZeroU64::new(value).ok_or_else(|| Error::InvalidNonZero)
+    }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(8);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        let value = <u64 as DeserializePayload>::__norito_scalar(payload)?;
+        NonZeroU64::new(value).ok_or_else(|| Error::InvalidNonZero)
     }
 }
 
 impl SerializePayload for i64 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_le_bytes())?;
+        writer.write_array(&self.to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4546,11 +5702,16 @@ impl<'a> DeserializePayload<'a> for i64 {
     fn try_deserialize(archived: &'a Archived<i64>) -> Result<Self, Error> {
         try_read_archived_bytes(archived).map(i64::from_le_bytes)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(8);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        scalar_payload(payload).map(i64::from_le_bytes)
+    }
 }
 
 impl SerializePayload for usize {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&(*self as u64).to_le_bytes())?;
+        writer.write_array(&(*self as u64).to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4569,11 +5730,17 @@ impl<'a> DeserializePayload<'a> for usize {
         let value = u64::from_le_bytes(try_read_archived_bytes(archived)?);
         usize::try_from(value).map_err(|_| Error::LengthMismatch)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(8);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        let value = u64::from_le_bytes(scalar_payload(payload)?);
+        usize::try_from(value).map_err(|_| Error::LengthMismatch)
+    }
 }
 
 impl SerializePayload for isize {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&(*self as i64).to_le_bytes())?;
+        writer.write_array(&(*self as i64).to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4592,11 +5759,17 @@ impl<'a> DeserializePayload<'a> for isize {
         let value = i64::from_le_bytes(try_read_archived_bytes(archived)?);
         isize::try_from(value).map_err(|_| Error::LengthMismatch)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(8);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        let value = i64::from_le_bytes(scalar_payload(payload)?);
+        isize::try_from(value).map_err(|_| Error::LengthMismatch)
+    }
 }
 
 impl SerializePayload for u128 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_le_bytes())?;
+        writer.write_array(&self.to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4614,11 +5787,16 @@ impl<'a> DeserializePayload<'a> for u128 {
     fn try_deserialize(archived: &'a Archived<u128>) -> Result<Self, Error> {
         try_read_archived_bytes(archived).map(u128::from_le_bytes)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(16);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        scalar_payload(payload).map(u128::from_le_bytes)
+    }
 }
 
 impl SerializePayload for i128 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_le_bytes())?;
+        writer.write_array(&self.to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4636,11 +5814,16 @@ impl<'a> DeserializePayload<'a> for i128 {
     fn try_deserialize(archived: &'a Archived<i128>) -> Result<Self, Error> {
         try_read_archived_bytes(archived).map(i128::from_le_bytes)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(16);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        scalar_payload(payload).map(i128::from_le_bytes)
+    }
 }
 
 impl SerializePayload for f32 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_bits().to_le_bytes())?;
+        writer.write_array(&self.to_bits().to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4658,11 +5841,16 @@ impl<'a> DeserializePayload<'a> for f32 {
     fn try_deserialize(archived: &'a Archived<f32>) -> Result<Self, Error> {
         <u32 as DeserializePayload>::try_deserialize(archived.cast()).map(Self::from_bits)
     }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(4);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        <u32 as DeserializePayload>::__norito_scalar(payload).map(Self::from_bits)
+    }
 }
 
 impl SerializePayload for f64 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_all(&self.to_bits().to_le_bytes())?;
+        writer.write_array(&self.to_bits().to_le_bytes())?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -4679,6 +5867,11 @@ impl<'a> DeserializePayload<'a> for f64 {
     }
     fn try_deserialize(archived: &'a Archived<f64>) -> Result<Self, Error> {
         <u64 as DeserializePayload>::try_deserialize(archived.cast()).map(Self::from_bits)
+    }
+    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(8);
+    #[inline]
+    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
+        <u64 as DeserializePayload>::__norito_scalar(payload).map(Self::from_bits)
     }
 }
 
@@ -4706,17 +5899,8 @@ impl<'a> DeserializePayload<'a> for String {
             .unwrap_or_else(|err| panic!("norito: invalid archived String: {err:?}"))
     }
     fn try_deserialize(archived: &'a Archived<String>) -> Result<Self, Error> {
-        let ptr = std::ptr::from_ref(archived).cast::<u8>();
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let ptr_us = ptr as usize;
-        let base_end = base.checked_add(total).ok_or(Error::LengthMismatch)?;
-        if ptr_us < base || ptr_us >= base_end {
-            return Err(Error::LengthMismatch);
-        }
-        // SAFETY: this is the original validated active payload. Its tail is
-        // borrowed only while constructing this owned String.
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let (value, _) = prepared_string::string_payload(&payload[ptr_us - base..], |body| {
+        let payload = payload_slice(archived)?;
+        let (value, _) = prepared_string::string_payload(payload, |body| {
             record_payload_access(body.as_ptr(), body.len());
         })?;
         try_copy_string_for_decode(value)
@@ -4745,23 +5929,13 @@ impl<'a> DeserializePayload<'a> for &'a str {
             .unwrap_or_else(|err| panic!("norito: invalid archived &str: {err:?}"))
     }
     fn try_deserialize(archived: &'a Archived<&'a str>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let ptr_us = ptr as usize;
-        if ptr_us < base || ptr_us >= base + total {
-            return Err(Error::LengthMismatch);
-        }
-        let (len, hdr) = read_len_dyn_at_ptr(ptr)?;
-        let off = (ptr_us - base) + hdr;
-        let end = off.checked_add(len).ok_or(Error::LengthMismatch)?;
-        if end > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        unsafe {
-            record_payload_access(payload.as_ptr().add(off), len);
-        }
-        let bytes = &payload[off..end];
+        // The text borrows the payload for the marker's lifetime `'a`.
+        let payload = payload_slice(archived)?;
+        let (len, hdr) = read_len_dyn_slice(payload)?;
+        record_payload_access(payload.as_ptr(), hdr);
+        let end = hdr.checked_add(len).ok_or_else(|| Error::LengthMismatch)?;
+        let bytes = payload.get(hdr..end).ok_or_else(|| Error::LengthMismatch)?;
+        record_payload_access(bytes.as_ptr(), len);
         std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
     }
 }
@@ -4777,9 +5951,11 @@ impl<'a> DecodeFromSlice<'a> for String {
 impl<'a> DecodeFromSlice<'a> for &'a str {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
         let (len, hdr) = read_len_dyn_slice(bytes)?;
-        let end = hdr.checked_add(len).ok_or(Error::LengthMismatch)?;
-        let data = bytes.get(hdr..end).ok_or(Error::LengthMismatch)?;
-        let s = std::str::from_utf8(data).map_err(|_| Error::Message("invalid utf8".into()))?;
+        let end = hdr.checked_add(len).ok_or_else(|| Error::LengthMismatch)?;
+        let data = bytes.get(hdr..end).ok_or_else(|| Error::LengthMismatch)?;
+        let s = std::str::from_utf8(data).map_err(|_| {
+            prepaid_validation_error("invalid utf8", || Error::Message("invalid utf8".into()))
+        })?;
         record_slice_access(bytes, end);
         Ok((s, end))
     }
@@ -4856,7 +6032,7 @@ where
         Self::try_deserialize(archived).expect("Box decode")
     }
     fn try_deserialize(archived: &'a Archived<Box<T>>) -> Result<Self, Error> {
-        let bytes = owned_bytes_from_ctx(archived)?;
+        let bytes = payload_slice(archived)?;
         let (value, _) = <Box<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
         Ok(value)
     }
@@ -4887,7 +6063,7 @@ where
         Self::try_deserialize(archived).expect("Rc decode")
     }
     fn try_deserialize(archived: &'a Archived<Rc<T>>) -> Result<Self, Error> {
-        let bytes = owned_bytes_from_ctx(archived)?;
+        let bytes = payload_slice(archived)?;
         let (value, _) = <Rc<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
         Ok(value)
     }
@@ -4918,7 +6094,7 @@ where
         Self::try_deserialize(archived).expect("Arc decode")
     }
     fn try_deserialize(archived: &'a Archived<Arc<T>>) -> Result<Self, Error> {
-        let bytes = owned_bytes_from_ctx(archived)?;
+        let bytes = payload_slice(archived)?;
         let (value, _) = <Arc<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
         Ok(value)
     }
@@ -4970,11 +6146,11 @@ impl<T: SerializePayload> SerializePayload for Option<T> {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
         match self {
             Some(value) => {
-                writer.write_all(&[1])?;
+                writer.write_array(&[1])?;
                 write_len_prefixed(writer, value)?;
             }
             None => {
-                writer.write_all(&[0])?;
+                writer.write_array(&[0])?;
             }
         }
         Ok(())
@@ -5009,7 +6185,7 @@ where
         }
     }
     fn try_deserialize(archived: &'a Archived<Option<T>>) -> Result<Self, Error> {
-        let bytes = payload_slice_from_ptr(core::ptr::from_ref(archived).cast::<u8>())?;
+        let bytes = payload_slice(archived)?;
         let (payload, used) = prepared_option::option_payload_prefix(bytes, |tag| {
             Error::invalid_tag("Option::try_deserialize", tag)
         })?;
@@ -5032,11 +6208,11 @@ impl<T: SerializePayload, E: SerializePayload> SerializePayload for Result<T, E>
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
         match self {
             Ok(value) => {
-                writer.write_all(&[0])?;
+                writer.write_array(&[0])?;
                 write_len_prefixed(writer, value)?;
             }
             Err(err) => {
-                writer.write_all(&[1])?;
+                writer.write_array(&[1])?;
                 write_len_prefixed(writer, err)?;
             }
         }
@@ -5078,15 +6254,19 @@ where
         }
     }
     fn try_deserialize(archived: &'a Archived<Result<T, E>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let payload = payload_slice_from_ptr(ptr)?;
-        let tag = *payload.first().ok_or(Error::LengthMismatch)?;
-        let (len, hdr) = read_len_dyn_slice(payload.get(1..).ok_or(Error::LengthMismatch)?)?;
-        let data_start = 1usize.checked_add(hdr).ok_or(Error::LengthMismatch)?;
-        let data_end = data_start.checked_add(len).ok_or(Error::LengthMismatch)?;
+        let payload = payload_slice(archived)?;
+        let tag = *payload.first().ok_or_else(|| Error::LengthMismatch)?;
+        let (len, hdr) =
+            read_len_dyn_slice(payload.get(1..).ok_or_else(|| Error::LengthMismatch)?)?;
+        let data_start = 1usize
+            .checked_add(hdr)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or_else(|| Error::LengthMismatch)?;
         let field = payload
             .get(data_start..data_end)
-            .ok_or(Error::LengthMismatch)?;
+            .ok_or_else(|| Error::LengthMismatch)?;
         match tag {
             0 => {
                 let _depth = DecodeDepthGuard::enter()?;
@@ -5108,18 +6288,15 @@ impl<T: SerializePayload, const N: usize> SerializePayload for [T; N] {
             return write_byte_element_array(writer, bytes, flags);
         }
         for item in self {
-            let encoded_len = encoded_payload_len(item)?;
-            write_len_with_flags(
-                writer,
-                u64::try_from(encoded_len).map_err(|_| Error::LengthMismatch)?,
-                flags,
-            )?;
-            write_counted_payload(item, writer, encoded_len)?;
+            write_framed_payload(writer, item, LengthPrefix::Layout(flags))?;
         }
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         let flags = effective_layout_flags();
+        if is_dense_layout_code(flags) && T::__norito_byte_elements(&[]).is_some() {
+            return Some(N);
+        }
         let mut total = 0usize;
         for item in self {
             let elem_len = item
@@ -5133,6 +6310,9 @@ impl<T: SerializePayload, const N: usize> SerializePayload for [T; N] {
     }
     fn encoded_len_exact(&self) -> Option<usize> {
         let flags = effective_layout_flags();
+        if is_dense_layout_code(flags) && T::__norito_byte_elements(&[]).is_some() {
+            return Some(N);
+        }
         let mut total = 0usize;
         for item in self {
             let elem_len = item.encoded_len_exact()?;
@@ -5155,18 +6335,9 @@ impl<'a, T: DeserializePayload<'a> + SerializePayload + 'static, const N: usize>
     }
     fn try_deserialize(archived: &'a Archived<[T; N]>) -> Result<Self, Error> {
         if TypeId::of::<T>() == TypeId::of::<u8>() {
-            let ptr = archived as *const _ as *const u8;
-            let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-            if ptr as usize > base + total {
-                return Err(Error::LengthMismatch);
-            }
-            let start = (ptr as usize)
-                .checked_sub(base)
-                .ok_or(Error::LengthMismatch)?;
-            let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-            let slice = &payload[start..];
+            let slice = payload_slice(archived)?;
             let (value_u8, used) = <[u8; N] as DecodeFromSlice>::decode_from_slice(slice)?;
-            record_payload_access(ptr, used);
+            record_payload_access(slice.as_ptr(), used);
             let mut arr = core::mem::MaybeUninit::<[T; N]>::uninit();
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -5177,24 +6348,21 @@ impl<'a, T: DeserializePayload<'a> + SerializePayload + 'static, const N: usize>
                 return Ok(arr.assume_init());
             }
         }
-        let ptr = archived as *const _ as *const u8;
         let mut offset = 0usize;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let start = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if start > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[start..];
+        let bytes = payload_slice(archived)?;
         let out = try_decode_array(|| {
-            let remaining = bytes.get(offset..).ok_or(Error::LengthMismatch)?;
+            let remaining = bytes.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
             // The prefix and element are borrowed in place; no copy is charged.
             let (elem_len, hdr) = inspect_len_from_slice(remaining)?;
-            offset = offset.checked_add(hdr).ok_or(Error::LengthMismatch)?;
-            let end = offset.checked_add(elem_len).ok_or(Error::LengthMismatch)?;
-            let field = bytes.get(offset..end).ok_or(Error::LengthMismatch)?;
+            offset = offset
+                .checked_add(hdr)
+                .ok_or_else(|| Error::LengthMismatch)?;
+            let end = offset
+                .checked_add(elem_len)
+                .ok_or_else(|| Error::LengthMismatch)?;
+            let field = bytes
+                .get(offset..end)
+                .ok_or_else(|| Error::LengthMismatch)?;
             let _depth = DecodeDepthGuard::enter()?;
             record_slice_access(field, elem_len);
             let _child = PayloadCtxGuard::enter(field);
@@ -5221,9 +6389,9 @@ impl<'a, T: DeserializePayload<'a> + SerializePayload + 'static, const N: usize>
 }
 pub mod stream {
     use super::{
-        Archived, Compression, DecodeFlagsGuard, DeserializePayload, Error, Header,
-        PayloadCtxGuard, archived_payload_align, archived_payload_size, empty_archived_ptr,
-        header_flags,
+        Compression, DecodeFlagsGuard, DeserializePayload, Error, Header, PayloadCtxGuard,
+        archived_payload_align, archived_payload_size, borrowed_archived_marker,
+        empty_archived_marker, header_flags,
     };
     use crate::guarded_try_deserialize;
     #[cfg(feature = "compression")]
@@ -5242,19 +6410,19 @@ pub mod stream {
         R: Read,
     {
         let header = Header::read(&mut reader)?;
-        super::prepare_header_decode(header.flags, false)?;
+        super::prepare_header_decode(header.layout_code(), false)?;
         if header.schema != expected_schema {
             return Err(Error::SchemaMismatch);
         }
         let payload_len = super::payload_len_to_usize(header.length)?;
-        let padding = match header.compression {
-            Compression::None => padding,
-            Compression::Zstd => 0,
+        let padding = match (header.compression, header.layout()) {
+            (Compression::None, super::WireLayout::Fixed | super::WireLayout::Compact) => padding,
+            (Compression::None, super::WireLayout::Dense) | (Compression::Zstd, _) => 0,
         };
         if padding != 0 {
             skip_padding(&mut reader, padding)?;
         }
-        let _flags = DecodeFlagsGuard::enter(header.flags);
+        let _flags = DecodeFlagsGuard::enter(header.layout_code());
         let limits = super::DecodeLimits::new(
             max_elements,
             usize::MAX,
@@ -5264,7 +6432,7 @@ pub mod stream {
         );
         super::with_decode_limits(limits, || {
             let mut payload = DigestingReader::new(PayloadStream::new(reader, header.compression)?);
-            let decoder = SeqLenDecoder::new(&mut payload, header.flags, payload_len)?;
+            let decoder = SeqLenDecoder::new(&mut payload, header.layout_code(), payload_len)?;
             Ok(decoder.total_len())
         })
     }
@@ -5282,28 +6450,28 @@ pub mod stream {
         F: FnMut(Acc, T) -> Acc,
     {
         let header = Header::read(&mut reader)?;
-        super::prepare_header_decode(header.flags, false)?;
+        super::prepare_header_decode(header.layout_code(), false)?;
         if header.schema != expected_schema {
             return Err(Error::SchemaMismatch);
         }
         let payload_len = super::payload_len_to_usize(header.length)?;
-        let padding = match header.compression {
-            Compression::None => padding,
-            Compression::Zstd => 0,
+        let padding = match (header.compression, header.layout()) {
+            (Compression::None, super::WireLayout::Fixed | super::WireLayout::Compact) => padding,
+            (Compression::None, super::WireLayout::Dense) | (Compression::Zstd, _) => 0,
         };
         if padding != 0 {
             skip_padding(&mut reader, padding)?;
         }
-        let _fg = DecodeFlagsGuard::enter(header.flags);
+        let _fg = DecodeFlagsGuard::enter(header.layout_code());
         let mut payload = DigestingReader::new(PayloadStream::new(reader, header.compression)?);
-        let mut len_decoder = SeqLenDecoder::new(&mut payload, header.flags, payload_len)?;
+        let mut len_decoder = SeqLenDecoder::new(&mut payload, header.layout_code(), payload_len)?;
         let mut acc = init(len_decoder.total_len())?;
         let mut scratch = AlignedScratch::new();
         let archived_align = archived_payload_align::<T>();
         while let Some(elem_len) = len_decoder.next_len(&mut payload)? {
             let available = payload_len
                 .checked_sub(payload.consumed)
-                .ok_or(Error::LengthMismatch)?;
+                .ok_or_else(|| Error::LengthMismatch)?;
             if elem_len > available {
                 return Err(Error::LengthMismatch);
             }
@@ -5313,7 +6481,7 @@ pub mod stream {
                     return Err(Error::LengthMismatch);
                 }
                 let _pg = PayloadCtxGuard::enter(&[]);
-                let archived = unsafe { &*empty_archived_ptr::<T>() };
+                let archived = empty_archived_marker::<T>();
                 let val = guarded_try_deserialize(|| {
                     <T as DeserializePayload>::try_deserialize(archived)
                 })?;
@@ -5325,7 +6493,7 @@ pub mod stream {
                     payload.read_exact_into(tmp_slice_mut)?;
                     let tmp_slice = std::slice::from_raw_parts(ptr as *const u8, elem_len);
                     let _pg = PayloadCtxGuard::enter(tmp_slice);
-                    let archived = &*(ptr as *const Archived<T>);
+                    let archived = borrowed_archived_marker::<T>(tmp_slice);
                     let val = guarded_try_deserialize(|| {
                         <T as DeserializePayload>::try_deserialize(archived)
                     })?;
@@ -5338,7 +6506,7 @@ pub mod stream {
         }
         let remaining_tail = payload_len
             .checked_sub(payload.consumed)
-            .ok_or(Error::LengthMismatch)?;
+            .ok_or_else(|| Error::LengthMismatch)?;
         len_decoder.finish(&mut payload, remaining_tail)?;
         let _ = payload.finalize(payload_len, header.checksum)?;
         Ok(acc)
@@ -5551,13 +6719,17 @@ pub mod stream {
             flags: u8,
             payload_len: usize,
         ) -> Result<Self, Error> {
-            super::validate_header_flags(flags)?;
-            let len = Self::read_u64_len(reader)?;
+            super::validate_layout_code(flags)?;
+            let len = if super::is_dense_layout_code(flags) {
+                reader.read_varint_u64().map_err(Self::map_unexpected_eof)?
+            } else {
+                Self::read_u64_len(reader)?
+            };
             super::enforce_decode_sequence_length(len)?;
             let total = u64_to_usize(len)?;
             let remaining_payload = payload_len
                 .checked_sub(reader.consumed())
-                .ok_or(Error::LengthMismatch)?;
+                .ok_or_else(|| Error::LengthMismatch)?;
             let prefix_bytes = if (flags & header_flags::COMPACT_LEN) != 0 {
                 1usize
             } else {
@@ -5565,7 +6737,7 @@ pub mod stream {
             };
             let minimum_headers = total
                 .checked_mul(prefix_bytes)
-                .ok_or(Error::LengthMismatch)?;
+                .ok_or_else(|| Error::LengthMismatch)?;
             if minimum_headers > remaining_payload {
                 return Err(Error::LengthMismatch);
             }
@@ -5635,16 +6807,7 @@ where
         Self::try_deserialize(archived).expect("norito: VecDeque decode failed")
     }
     fn try_deserialize(archived: &'a Archived<VecDeque<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
+        let bytes = payload_slice(archived)?;
         let (deque, _used) = <VecDeque<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
         Ok(deque)
     }
@@ -5670,16 +6833,7 @@ where
         Self::try_deserialize(archived).expect("norito: LinkedList decode failed")
     }
     fn try_deserialize(archived: &'a Archived<LinkedList<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
+        let bytes = payload_slice(archived)?;
         let (list, _used) = <LinkedList<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
         Ok(list)
     }
@@ -5708,26 +6862,31 @@ where
         Self::try_deserialize(archived).expect("BinaryHeap decode")
     }
     fn try_deserialize(archived: &'a Archived<BinaryHeap<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let payload = payload_slice_from_ptr(ptr)?;
-        let (len, hdr) = unsafe { read_seq_len_ptr(ptr) }?;
+        let payload = payload_slice(archived)?;
+        let (len, hdr) = read_seq_len_at(archived)?;
         ensure_len_within_remaining(len, payload.len().saturating_sub(hdr))?;
         validate_current_sequence_reservation(payload, len)?;
         let mut offset = hdr;
         let output_bytes = len
             .checked_mul(core::mem::size_of::<T>())
-            .ok_or(Error::LengthMismatch)?;
+            .ok_or_else(|| Error::LengthMismatch)?;
         reserve_decode_allocation(output_bytes)?;
         let mut out = BinaryHeap::new();
         out.try_reserve(len).map_err(|_| Error::AllocationFailed {
             bytes: limit_to_u64(output_bytes),
         })?;
         for _ in 0..len {
-            let remaining = payload.get(offset..).ok_or(Error::LengthMismatch)?;
+            let remaining = payload.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
             let (elem_len, hdr) = read_len_dyn_slice(remaining)?;
-            offset = offset.checked_add(hdr).ok_or(Error::LengthMismatch)?;
-            let end = offset.checked_add(elem_len).ok_or(Error::LengthMismatch)?;
-            let field = payload.get(offset..end).ok_or(Error::LengthMismatch)?;
+            offset = offset
+                .checked_add(hdr)
+                .ok_or_else(|| Error::LengthMismatch)?;
+            let end = offset
+                .checked_add(elem_len)
+                .ok_or_else(|| Error::LengthMismatch)?;
+            let field = payload
+                .get(offset..end)
+                .ok_or_else(|| Error::LengthMismatch)?;
             let _depth = DecodeDepthGuard::enter()?;
             // Each element is borrowed in place under its own exact context.
             out.push(decode_borrowed_child::<T>(field)?);
@@ -5748,33 +6907,32 @@ impl SerializePayload for &[u8] {
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        self.len().checked_add(8)
+        self.len().checked_add(seq_len_prefix_len(self.len()))
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        self.len().checked_add(8)
+        self.len().checked_add(seq_len_prefix_len(self.len()))
     }
 }
 
 impl<T: SerializePayload> SerializePayload for Vec<T> {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        if core::any::type_name::<T>() == "u8" {
-            // SAFETY: we verified `T == u8` via `type_name`.
-            let bytes =
-                unsafe { core::slice::from_raw_parts(self.as_ptr().cast::<u8>(), self.len()) };
+        // `Vec<u8>` is the raw-byte layout. The hook borrows the bytes through
+        // the type system instead of casting on the strength of a type name.
+        if let Some(bytes) = T::__norito_byte_elements(self) {
             return bytes.serialize(writer);
         }
         encode_slice_payloads(writer, self)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
-        if core::any::type_name::<T>() == "u8" {
-            return self.len().checked_add(8);
+        if T::__norito_byte_elements(&[]).is_some() {
+            return self.len().checked_add(seq_len_prefix_len(self.len()));
         }
         sequence_encoded_len_hint(self.iter())
     }
     fn encoded_len_exact(&self) -> Option<usize> {
-        if core::any::type_name::<T>() == "u8" {
-            return self.len().checked_add(8);
+        if T::__norito_byte_elements(&[]).is_some() {
+            return self.len().checked_add(seq_len_prefix_len(self.len()));
         }
         sequence_encoded_len_exact(self.iter())
     }
@@ -5788,14 +6946,7 @@ where
         Self::try_deserialize(archived).expect("Vec decode")
     }
     fn try_deserialize(archived: &'a Archived<Vec<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize).saturating_sub(base);
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
+        let bytes = payload_slice(archived)?;
         let (vec, _used) = decode_vec_from_slice_with::<T, _>(bytes, |_, _, _| Ok(None))?;
         Ok(vec)
     }
@@ -5860,15 +7011,14 @@ impl<'a, $( $name: DeserializePayload<'a> ),+> DeserializePayload<'a> for ( $( $
                     .unwrap_or_else(|err| panic!("norito: tuple decode failed: {err:?}"))
             }
             fn try_deserialize(archived: &'a Archived<( $( $name, )+ )>) -> Result<Self, Error> {
-                let ptr = archived as *const _ as *const u8;
-                let payload = payload_slice_from_ptr(ptr)?;
+                let payload = payload_slice(archived)?;
                 let mut offset = 0usize;
                 $(
-                    let remaining = payload.get(offset..).ok_or(Error::LengthMismatch)?;
+                    let remaining = payload.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
                     let (elem_len, hdr) = read_len_dyn_slice(remaining)?;
-                    offset = offset.checked_add(hdr).ok_or(Error::LengthMismatch)?;
-                    let end = offset.checked_add(elem_len).ok_or(Error::LengthMismatch)?;
-                    let field = payload.get(offset..end).ok_or(Error::LengthMismatch)?;
+                    offset = offset.checked_add(hdr).ok_or_else(|| Error::LengthMismatch)?;
+                    let end = offset.checked_add(elem_len).ok_or_else(|| Error::LengthMismatch)?;
+                    let field = payload.get(offset..end).ok_or_else(|| Error::LengthMismatch)?;
                     let _depth = DecodeDepthGuard::enter()?;
                     let $var = decode_borrowed_child::<$name>(field)?;
                     drop(_depth);
@@ -6002,7 +7152,7 @@ pub(crate) fn encode_bare_with_flags<T: SerializePayload>(
 ) -> Result<(Vec<u8>, u8), Error> {
     let encode_guard = EncodeContextGuard::enter();
     let base_flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
-    validate_header_flags(base_flags)?;
+    validate_layout_code(base_flags)?;
     let flags = base_flags;
     let mut sink = ByteSink::with_headroom(0, 0);
     {
@@ -6028,14 +7178,22 @@ pub(crate) fn encode_bare_with_flags<T: SerializePayload>(
 ///
 /// Returns the underlying serialization error.
 pub fn encoded_payload_len(value: &dyn SerializePayload) -> Result<usize, Error> {
+    encoded_payload_len_recording(value, None)
+}
+
+fn encoded_payload_len_recording(
+    value: &dyn SerializePayload,
+    lengths: Option<&mut encoder::ChildLengths>,
+) -> Result<usize, Error> {
     let _work = encode_work::ValueGuard::enter()?;
     let encode_guard = EncodeContextGuard::enter();
     let flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
-    validate_header_flags(flags)?;
+    validate_layout_code(flags)?;
     let mut counted = LengthCountingWriter::default();
     {
         let _guard = DecodeFlagsGuard::enter(flags);
         let mut encoder = Encoder::for_counting(&mut counted);
+        encoder.record_lengths(lengths);
         value.serialize(&mut encoder)?;
     }
     let payload_len = counted.finish()?;
@@ -6077,12 +7235,14 @@ pub fn encoded_frame_len_bounded<T: NoritoSerialize>(
     maximum: usize,
 ) -> Result<usize, Error> {
     let framing = Header::SIZE
-        .checked_add(payload_alignment_padding_for::<T>())
-        .ok_or(Error::LengthMismatch)?;
-    let payload_maximum = maximum.checked_sub(framing).ok_or(Error::LengthMismatch)?;
+        .checked_add(payload_padding_for::<T>(effective_layout_flags()))
+        .ok_or_else(|| Error::LengthMismatch)?;
+    let payload_maximum = maximum
+        .checked_sub(framing)
+        .ok_or_else(|| Error::LengthMismatch)?;
     framing
         .checked_add(encoded_payload_len_bounded(value, payload_maximum)?)
-        .ok_or(Error::LengthMismatch)
+        .ok_or_else(|| Error::LengthMismatch)
 }
 /// Return the exact framed length under the active layout without allocating an output buffer.
 ///
@@ -6095,13 +7255,13 @@ pub fn encoded_frame_len_bounded<T: NoritoSerialize>(
 /// length cannot be represented by `usize`.
 pub fn encoded_frame_len<T: NoritoSerialize>(value: &T) -> Result<usize, Error> {
     let framing = Header::SIZE
-        .checked_add(payload_alignment_padding_for::<T>())
-        .ok_or(Error::LengthMismatch)?;
+        .checked_add(payload_padding_for::<T>(effective_layout_flags()))
+        .ok_or_else(|| Error::LengthMismatch)?;
     // A framed child contributes header bytes even when its payload is empty.
     encode_writers::charge_counted_bytes(framing)?;
     framing
         .checked_add(encoded_payload_len(value)?)
-        .ok_or(Error::LengthMismatch)
+        .ok_or_else(|| Error::LengthMismatch)
 }
 include!("core/exact_byte_vec.rs");
 /// Serialize one canonical frame without allowing the output buffer to grow
@@ -6129,20 +7289,20 @@ pub fn to_bytes_bounded<T: NoritoSerialize>(
             max_bytes: max_frame_bytes,
         });
     }
-    let padding = payload_alignment_padding_for::<T>();
+    let padding = payload_padding_for::<T>(effective_layout_flags());
     let headroom = Header::SIZE
         .checked_add(padding)
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     let expected_payload_len = encoded_bytes
         .checked_sub(headroom)
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     let header_payload_len =
         u64::try_from(expected_payload_len).map_err(|_| Error::LengthMismatch)?;
     let mut out = exact_byte_vec_with_capacity(encoded_bytes)?;
     out.resize(headroom, 0);
     let encode_guard = EncodeContextGuard::enter();
     let base_flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
-    validate_header_flags(base_flags)?;
+    validate_layout_code(base_flags)?;
     let mut bounded = FixedCapacityVecWriter::new(&mut out, encoded_bytes);
     let serialize_result = {
         let _guard = DecodeFlagsGuard::enter(base_flags);
@@ -6161,13 +7321,13 @@ pub fn to_bytes_bounded<T: NoritoSerialize>(
     debug_assert_eq!(out.len() - headroom, expected_payload_len);
     let compact_len_used = compact_len_used();
     drop(encode_guard);
-    let final_flags = finalized_encode_flags(base_flags, compact_len_used);
-    let mut header = Header::new(
+    let header = Header::for_layout_code(
         crate::schema::identity::frame_hash::<T>(),
         header_payload_len,
         checksum,
+        base_flags,
+        compact_len_used,
     );
-    header.flags |= final_flags;
     {
         let mut header_slice = &mut out[..Header::SIZE];
         header.write(&mut header_slice)?;
@@ -6189,12 +7349,23 @@ pub fn to_bytes<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
 /// The output buffer will be overwritten with a Norito-framed payload containing
 /// the header, alignment padding, and archived bytes.
 pub fn to_bytes_in<T: NoritoSerialize>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {
+    to_bytes_in_with_prefix(value, out, &[])
+}
+
+pub(crate) fn to_bytes_in_with_prefix<T: NoritoSerialize>(
+    value: &T,
+    out: &mut Vec<u8>,
+    prefix: &[u8],
+) -> Result<(), Error> {
     let encode_guard = EncodeContextGuard::enter();
     let base_flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
-    validate_header_flags(base_flags)?;
+    validate_layout_code(base_flags)?;
     let flags = base_flags;
-    let padding = payload_alignment_padding_for::<T>();
-    let headroom = Header::SIZE + padding;
+    let padding = payload_padding_for::<T>(flags);
+    let headroom = prefix
+        .len()
+        .checked_add(Header::SIZE + padding)
+        .ok_or(Error::LengthMismatch)?;
     let mut sink = ByteSink::with_headroom_from(std::mem::take(out), 0, headroom);
     {
         let _guard = DecodeFlagsGuard::enter(flags);
@@ -6206,15 +7377,17 @@ pub fn to_bytes_in<T: NoritoSerialize>(value: &T, out: &mut Vec<u8>) -> Result<(
     let checksum = sink.checksum();
     let compact_len_used = compact_len_used();
     drop(encode_guard);
-    let final_flags = finalized_encode_flags(flags, compact_len_used);
-    let mut header = Header::new(
+    let header = Header::for_layout_code(
         crate::schema::identity::frame_hash::<T>(),
         payload_len,
         checksum,
+        flags,
+        compact_len_used,
     );
-    header.flags |= final_flags;
     {
-        let mut header_slice = &mut sink.buf[..Header::SIZE];
+        let (prefix_out, frame) = sink.buf.split_at_mut(prefix.len());
+        prefix_out.copy_from_slice(prefix);
+        let mut header_slice = &mut frame[..Header::SIZE];
         header.write(&mut header_slice)?;
     }
     *out = sink.into_inner();
@@ -6233,11 +7406,11 @@ where
     let start = writer.stream_position()?;
     let encode_guard = EncodeContextGuard::enter();
     let base_flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
-    validate_header_flags(base_flags)?;
+    validate_layout_code(base_flags)?;
     let flags = base_flags;
     let zero_header = [0u8; Header::SIZE];
     writer.write_all(&zero_header)?;
-    let mut padding = payload_alignment_padding_for::<T>();
+    let mut padding = payload_padding_for::<T>(flags);
     if padding != 0 {
         const ZEROS: [u8; 64] = [0; 64];
         while padding != 0 {
@@ -6256,14 +7429,14 @@ where
     let checksum = payload_writer.digest.sum64();
     let compact_len_used = compact_len_used();
     drop(encode_guard);
-    let final_flags = finalized_encode_flags(flags, compact_len_used);
     let end = payload_writer.inner.stream_position()?;
-    let mut header = Header::new(
+    let header = Header::for_layout_code(
         crate::schema::identity::frame_hash::<T>(),
         payload_len,
         checksum,
+        flags,
+        compact_len_used,
     );
-    header.flags |= final_flags;
     payload_writer.inner.seek(SeekFrom::Start(start))?;
     header.write(&mut payload_writer.inner)?;
     payload_writer.inner.seek(SeekFrom::Start(end))?;
@@ -6328,14 +7501,14 @@ const PAYLOAD_CHECKSUM_BLOCK: usize = 512;
 /// a dispatch and a table walk for every tiny write. CRC64 is a streaming checksum, so the
 /// result is identical to one pass over the concatenated bytes.
 pub(crate) struct PayloadChecksum {
-    digest: crc64fast::Digest,
+    digest: Crc64Digest,
     pending: [u8; PAYLOAD_CHECKSUM_BLOCK],
     filled: usize,
 }
 impl PayloadChecksum {
     pub(crate) fn new() -> Self {
         Self {
-            digest: crc64fast::Digest::new(),
+            digest: Crc64Digest::new(),
             pending: [0; PAYLOAD_CHECKSUM_BLOCK],
             filled: 0,
         }
@@ -6449,11 +7622,11 @@ pub fn frame_bare_with_header_flags<T: NoritoSerialize>(
     payload: &[u8],
     flags: u8,
 ) -> Result<Vec<u8>, Error> {
-    let padding = payload_alignment_padding_for::<T>();
+    let padding = payload_padding_for::<T>(flags);
     let frame_len = Header::SIZE
         .checked_add(padding)
         .and_then(|len| len.checked_add(payload.len()))
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     let mut out = Vec::with_capacity(frame_len);
     write_bare_frame_with_header_flags::<T, _>(&mut out, payload, flags)?;
     Ok(out)
@@ -6476,7 +7649,7 @@ where
         writer,
         payload,
         crate::schema::identity::frame_hash::<T>(),
-        payload_alignment_padding_for::<T>(),
+        payload_padding_for::<T>(flags),
         flags,
     )
 }
@@ -6491,8 +7664,10 @@ pub fn frame_current_payload_with_default_header<T: NoritoSerialize>() -> Result
         {
             return Err(Error::SchemaMismatch);
         }
-        // SAFETY: payload_ctx provides a valid slice for the active decode buffer
-        let bytes = unsafe { core::slice::from_raw_parts(state.base as *const u8, state.len) };
+        // SAFETY: an installed state describes a live, borrowed slice (see
+        // `PayloadCtxState`), and the bytes are copied into the new frame
+        // before this function returns.
+        let bytes = unsafe { core::slice::from_raw_parts(state.base, state.len) };
         let header_flags = if state.flags_active {
             state.flags
         } else if let Some(flags) = current_decode_flags_effective() {
@@ -6728,21 +7903,37 @@ pub fn compression_metrics_delta_json(
 /// Serialize an object and adaptively choose compression based on payload size
 /// and hardware availability.
 ///
-/// This API preserves determinism and on‑wire format stability: it only picks whether to apply zstd
-/// compression (and GPU offload when compiled and available) based on heuristics. The header
-/// encodes the chosen compression and layout flags exactly as in [`to_compressed_bytes`].
+/// Emit zstd only if its body is smaller than the plain payload plus frame padding.
+/// The header identifies the selected compression and payload layout.
 pub fn to_bytes_auto<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
+    encode_adaptive_frame(value, heuristics::compress_auto_with_padding)
+}
+
+/// Encode one independently readable storage record using the dense layout.
+///
+/// With compression enabled, try CPU zstd level 6 and keep it only if it
+/// shortens the frame. Each record carries its own schema, layout, length
+/// and checksum and is read directly by [`crate::decode_from_bytes`]. For
+/// trusted records whose expansion exceeds the default allocation budget,
+/// use [`crate::decode_from_bytes_with_limits`] with an explicit finite budget.
+/// Both readers enforce [`max_archive_len`] on the uncompressed payload.
+/// Use the model's canonical encoder when signing or producing protocol wire.
+pub fn to_storage_bytes<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
+    let _layout = DecodeFlagsGuard::enter(WireLayout::Dense.code());
+    encode_adaptive_frame(value, heuristics::compress_for_storage)
+}
+
+fn encode_adaptive_frame<T: NoritoSerialize>(
+    value: &T,
+    compress: impl FnOnce(Vec<u8>, usize) -> std::io::Result<(Compression, Vec<u8>)>,
+) -> Result<Vec<u8>, Error> {
     let (payload, flags) = encode_bare_with_flags(value)?;
     let checksum = crc64(&payload);
     let len = payload.len() as u64;
-    // Choose compression engine using heuristics module
     #[cfg(feature = "adaptive-telemetry")]
     let __t0 = std::time::Instant::now();
-    let (algorithm, body) = match heuristics::compress_auto(payload) {
-        Ok((Compression::None, p)) => (Compression::None, p),
-        Ok((Compression::Zstd, p)) => (Compression::Zstd, p),
-        Err(e) => return Err(e.into()),
-    };
+    let plain_padding = payload_padding_for::<T>(flags);
+    let (algorithm, body) = compress(payload, plain_padding)?;
     #[cfg(feature = "adaptive-telemetry")]
     let __ns = __t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
     #[cfg(not(feature = "adaptive-telemetry"))]
@@ -6754,14 +7945,14 @@ pub fn to_bytes_auto<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
         __ns,
     );
     let padding = if matches!(algorithm, Compression::None) {
-        payload_alignment_padding_for::<T>()
+        plain_padding
     } else {
         0
     };
     let mut out = Vec::with_capacity(Header::SIZE + padding + body.len());
     let mut header = Header::new(crate::schema::identity::frame_hash::<T>(), len, checksum);
     header.compression = algorithm;
-    header.flags |= flags;
+    header.set_layout_code(flags);
     header.write(&mut out)?;
     if padding != 0 {
         let len = out.len();
@@ -6815,14 +8006,14 @@ pub fn to_compressed_bytes<T: NoritoSerialize>(
         __ns,
     );
     let padding = if matches!(algorithm, Compression::None) {
-        payload_alignment_padding_for::<T>()
+        payload_padding_for::<T>(flags)
     } else {
         0
     };
     let mut out = Vec::with_capacity(Header::SIZE + padding + body.len());
     let mut header = Header::new(crate::schema::identity::frame_hash::<T>(), len, checksum);
     header.compression = algorithm;
-    header.flags |= flags;
+    header.set_layout_code(flags);
     header.write(&mut out)?;
     if padding != 0 {
         let len = out.len();
@@ -6848,14 +8039,15 @@ fn validate_zstd_stream(compressed: &[u8]) -> Result<(), Error> {
 /// If the `gpu-compression` feature is enabled, decompression runs on the GPU
 /// (CUDA or Metal depending on the target). Otherwise the CPU path is used.
 ///
-/// Returns an owning archive wrapper so the payload bytes remain valid for the
-/// lifetime of the returned value.
+/// Returns an owning archive wrapper whose [`ArchivedBox::try_deserialize`]
+/// decodes the payload under the frame's schema and layout flags. No payload
+/// context is installed until then.
 pub fn from_compressed_bytes<T: for<'de> NoritoDeserialize<'de>>(
     bytes: &[u8],
 ) -> Result<ArchivedBox<T>, Error> {
     let mut cursor = std::io::Cursor::new(bytes);
     let header = Header::read(&mut cursor)?;
-    prepare_header_decode(header.flags, true)?;
+    check_active_header_flags(header.layout_code())?;
     if header.schema != crate::schema::identity::frame_hash::<T>() {
         return Err(Error::SchemaMismatch);
     }
@@ -6863,7 +8055,7 @@ pub fn from_compressed_bytes<T: for<'de> NoritoDeserialize<'de>>(
     let compressed = &bytes[Header::SIZE..];
     let payload = match header.compression {
         Compression::None => {
-            let padding = payload_alignment_padding_for::<T>();
+            let padding = payload_padding_for::<T>(header.layout_code());
             let trimmed = payload_without_leading_padding_exact(compressed, payload_len, padding)?;
             trimmed.to_vec()
         }
@@ -6895,22 +8087,32 @@ pub fn from_compressed_bytes<T: for<'de> NoritoDeserialize<'de>>(
     if crc64(&payload) != header.checksum {
         return Err(Error::ChecksumMismatch);
     }
-    let archived = ArchivedBox::from_payload(payload);
-    // Provide payload ctx so pointer-based decoders can read lengths/offsets.
-    set_payload_ctx_state(archived.bytes(), Some(header.schema), Some(header.flags));
-    Ok(archived)
+    Ok(ArchivedBox::from_payload(
+        payload,
+        header.schema,
+        header.layout_code(),
+    ))
 }
-/// Obtain a reference to an archived value from bytes.
+/// Validate a typed frame borrowed from `bytes`.
 ///
 /// The function validates the frame header, checksum, schema hash, payload
-/// length, and exact alignment padding, then returns an opaque marker at the
-/// payload start without allocating. The input buffer's address does not affect
-/// acceptance. Type-specific payload bounds and structure are checked by the
-/// subsequent fallible [`DeserializePayload::try_deserialize`] call.
-pub fn from_bytes<'a, T: NoritoDeserialize<'a>>(bytes: &'a [u8]) -> Result<&'a Archived<T>, Error> {
+/// length, and exact alignment padding without allocating, and returns the
+/// borrowed payload as an [`ArchivedFrame`]. The input buffer's address does not
+/// affect acceptance. Type-specific payload bounds and structure are checked by
+/// [`ArchivedFrame::try_deserialize`], which installs the payload context only
+/// while it decodes.
+///
+/// # Errors
+///
+/// Returns a header, compression, schema, length, padding or checksum error,
+/// and [`Error::DecodeFlagsMismatch`] when an explicit layout selection in
+/// force differs from the header's flags.
+pub fn from_bytes<'a, T: NoritoDeserialize<'a>>(
+    bytes: &'a [u8],
+) -> Result<ArchivedFrame<'a, T>, Error> {
     let mut cursor = std::io::Cursor::new(bytes);
     let header = Header::read(&mut cursor)?;
-    prepare_header_decode(header.flags, true)?;
+    check_active_header_flags(header.layout_code())?;
     if header.compression != Compression::None {
         return Err(Error::unsupported_compression_with(
             header.compression as u8,
@@ -6923,15 +8125,17 @@ pub fn from_bytes<'a, T: NoritoDeserialize<'a>>(bytes: &'a [u8]) -> Result<&'a A
     let pos = cursor.position() as usize;
     let slice = &bytes[pos..];
     let payload_len = payload_len_to_usize(header.length)?;
-    let padding = payload_alignment_padding_for::<T>();
+    let padding = payload_padding_for::<T>(header.layout_code());
     let payload = payload_without_leading_padding_exact(slice, payload_len, padding)?;
     if crc64(payload) != header.checksum {
         return Err(Error::ChecksumMismatch);
     }
-    // The marker is byte-aligned and decoders read through the bounded payload
-    // context, so the input buffer's address never affects acceptance.
-    set_payload_ctx_state(payload, Some(header.schema), Some(header.flags));
-    Ok(borrowed_archived_marker(payload))
+    Ok(ArchivedFrame {
+        payload,
+        schema: header.schema,
+        flags: header.layout_code(),
+        _marker: PhantomData,
+    })
 }
 /// A validated view over an archived payload.
 ///
@@ -6981,7 +8185,7 @@ impl<'a> ArchiveView<'a> {
         if self.schema != crate::schema::identity::frame_hash::<T>() {
             return Err(Error::SchemaMismatch);
         }
-        if self.padding_len != payload_alignment_padding_for::<T>() {
+        if self.padding_len != payload_padding_for::<T>(self.flags) {
             return Err(Error::LengthMismatch);
         }
         with_decode_limits(crate::canonical_decode_limits(self.bytes.len()), || {
@@ -7000,7 +8204,7 @@ impl<'a> ArchiveView<'a> {
         if self.schema != crate::schema::identity::frame_hash::<T>() {
             return Err(Error::SchemaMismatch);
         }
-        if self.padding_len != payload_alignment_padding_for::<T>() {
+        if self.padding_len != payload_padding_for::<T>(self.flags) {
             return Err(Error::LengthMismatch);
         }
         with_decode_limits(crate::canonical_decode_limits(self.bytes.len()), || {
@@ -7026,7 +8230,7 @@ impl<'a> ArchiveView<'a> {
         if self.schema != crate::schema::identity::frame_hash::<T>() {
             return Err(Error::SchemaMismatch);
         }
-        if self.padding_len != payload_alignment_padding_for::<T>() {
+        if self.padding_len != payload_padding_for::<T>(self.flags) {
             return Err(Error::LengthMismatch);
         }
         with_decode_limits(crate::canonical_decode_limits(self.bytes.len()), || {
@@ -7059,7 +8263,13 @@ pub fn from_bytes_view<'a>(bytes: &'a [u8]) -> Result<ArchiveView<'a>, Error> {
     let pos = cursor.position() as usize;
     let slice = &bytes[pos..];
     let payload_len = payload_len_to_usize(header.length)?;
-    let payload = payload_without_leading_padding(slice, payload_len, MAX_HEADER_PADDING)?;
+    // A dense frame has no padding; a minor-0 frame read without its type may
+    // carry up to `MAX_HEADER_PADDING` zero bytes, checked by typed decoders.
+    let max_padding = match header.layout() {
+        WireLayout::Dense => 0,
+        WireLayout::Fixed | WireLayout::Compact => MAX_HEADER_PADDING,
+    };
+    let payload = payload_without_leading_padding(slice, payload_len, max_padding)?;
     let padding_len = slice.len() - payload.len();
     if crc64(payload) != header.checksum {
         return Err(Error::ChecksumMismatch);
@@ -7067,7 +8277,7 @@ pub fn from_bytes_view<'a>(bytes: &'a [u8]) -> Result<ArchiveView<'a>, Error> {
     Ok(ArchiveView {
         bytes: payload,
         padding_len,
-        flags: header.flags,
+        flags: header.layout_code(),
         schema: header.schema,
     })
 }
@@ -7090,7 +8300,7 @@ where
     if view.schema() != crate::schema::identity::frame_hash::<T>() {
         return Err(Error::SchemaMismatch);
     }
-    if view.padding_len != payload_alignment_padding_for::<T>() {
+    if view.padding_len != payload_padding_for::<T>(view.flags) {
         return Err(Error::LengthMismatch);
     }
     let payload_src = view.as_bytes();
@@ -7125,10 +8335,6 @@ enum FieldDecodeBoundary {
     Canonical,
     Prefix,
 }
-thread_local! {
-    static FIELD_DECODE_BOUNDARY: Cell<FieldDecodeBoundary> =
-        const { Cell::new(FieldDecodeBoundary::Canonical) };
-}
 struct FieldDecodeBoundaryGuard {
     previous: FieldDecodeBoundary,
 }
@@ -7145,18 +8351,35 @@ impl Drop for FieldDecodeBoundaryGuard {
 }
 trait ErasedFieldSlot {
     fn archived_size(&self) -> usize;
-    fn dangling_archived(&self) -> *const u8;
     fn type_name(&self) -> &'static str;
-    unsafe fn try_decode(&mut self, archived: *const u8) -> Result<(), Error>;
+    /// Decode the field payload `field`, under a context that covers it.
+    fn try_decode(&mut self, field: &[u8]) -> Result<(), Error>;
     fn canonical_match(&self, expected: &[u8], require_complete: bool) -> Result<usize, Error>;
+}
+/// Compare `value`'s payload, serialized under the active layout, with the
+/// start of `expected`, as serializing it into an [`ExactSliceWriter`] does.
+///
+/// Outside a bounded work or count scope each length-prefixed child is
+/// compared against the length the expected bytes declare instead of being
+/// measured first, so nesting does not multiply the work; the verdict is the
+/// same. Inside such a scope the measured path keeps its fixed charges.
+pub(crate) fn compare_payload<'e>(
+    value: &dyn SerializePayload,
+    expected: &'e [u8],
+) -> (Result<(), Error>, ExactSliceWriter<'e>) {
+    if encode_work::thread_accounting_active() {
+        let mut exact = ExactSliceWriter::new(expected);
+        let result = serialize_to_writer(value, &mut exact);
+        return (result, exact);
+    }
+    Encoder::compare_against(expected, |encoder| value.serialize(encoder))
 }
 fn match_canonical_payload(
     value: &dyn SerializePayload,
     expected: &[u8],
     require_complete: bool,
 ) -> Result<usize, Error> {
-    let mut exact = ExactSliceWriter::new(expected);
-    let encode_result = serialize_to_writer(value, &mut exact);
+    let (encode_result, exact) = compare_payload(value, expected);
     if exact.mismatched() {
         return Err(Error::LengthMismatch);
     }
@@ -7177,10 +8400,10 @@ impl<T> TypedFieldSlot<T> {
         self.take_value()
     }
     pub(crate) fn take_value(&mut self) -> Result<T, Error> {
-        self.value.take().ok_or(Error::LengthMismatch)
+        self.value.take().ok_or_else(|| Error::LengthMismatch)
     }
     pub(crate) fn value(&self) -> Result<&T, Error> {
-        self.value.as_ref().ok_or(Error::LengthMismatch)
+        self.value.as_ref().ok_or_else(|| Error::LengthMismatch)
     }
 }
 impl<T> ErasedFieldSlot for TypedFieldSlot<T>
@@ -7190,30 +8413,18 @@ where
     fn archived_size(&self) -> usize {
         archived_payload_size::<T>()
     }
-    fn dangling_archived(&self) -> *const u8 {
-        empty_archived_ptr::<T>().cast::<u8>()
-    }
     fn type_name(&self) -> &'static str {
         core::any::type_name::<T>()
     }
-    unsafe fn try_decode(&mut self, archived: *const u8) -> Result<(), Error> {
-        let archived = unsafe { &*archived.cast::<Archived<T>>() };
-        let value = T::try_deserialize(archived)?;
+    fn try_decode(&mut self, field: &[u8]) -> Result<(), Error> {
+        let value = T::try_deserialize(borrowed_archived_marker::<T>(field))?;
         self.value = Some(value);
         Ok(())
     }
     fn canonical_match(&self, expected: &[u8], require_complete: bool) -> Result<usize, Error> {
-        let value = self.value.as_ref().ok_or(Error::LengthMismatch)?;
+        let value = self.value.as_ref().ok_or_else(|| Error::LengthMismatch)?;
         match_canonical_payload(value, expected, require_complete)
     }
-}
-fn invoke_erased_field_decoder(
-    slot: &mut dyn ErasedFieldSlot,
-    archived: *const u8,
-) -> Result<(), Error> {
-    let type_name = slot.type_name();
-    let mut decode = || unsafe { slot.try_decode(archived) };
-    crate::guarded_try_deserialize_erased(type_name, &mut decode)
 }
 fn resolve_erased_field_used(
     boundary: FieldDecodeBoundary,
@@ -7251,63 +8462,231 @@ fn resolve_erased_field_used(
         }
     }
 }
+/// Thread state displaced while one field decodes, restored on return and unwind.
+struct FieldScope<'tls> {
+    tls: &'tls DecodeTls,
+    depth: usize,
+    flags: Option<DecodeFlags>,
+    boundary: Option<FieldDecodeBoundary>,
+}
+impl Drop for FieldScope<'_> {
+    fn drop(&mut self) {
+        if let Some(boundary) = self.boundary {
+            self.tls.boundary.set(boundary);
+        }
+        if let Some(flags) = self.flags {
+            self.tls.flags.set(flags);
+        }
+        self.tls.nesting_depth.set(self.depth);
+    }
+}
+/// The field's payload context, left before its consumption is resolved.
+///
+/// Like [`PayloadCtxGuard`], it is dropped inside [`DecodeTls::decode_field`],
+/// before the borrow of the field bytes it installed ends.
+struct FieldPayload<'tls> {
+    tls: &'tls DecodeTls,
+    frame: PayloadFrame,
+}
+impl Drop for FieldPayload<'_> {
+    fn drop(&mut self) {
+        self.tls.leave_payload(&self.frame);
+    }
+}
+/// Panic-suppression depth held while one field decoder runs.
+struct SuppressedPanics<'tls>(&'tls Cell<u32>);
+impl Drop for SuppressedPanics<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+impl DecodeTls {
+    /// Run a type-erased field decoder with the panic policy of
+    /// [`crate::guarded_try_deserialize`]. One non-generic body serves every
+    /// field type while keeping the concrete type name in diagnostics.
+    fn invoke_field_decoder(
+        &self,
+        slot: &mut dyn ErasedFieldSlot,
+        field: &[u8],
+    ) -> Result<(), Error> {
+        crate::install_decode_panic_hook();
+        self.panic_depth
+            .set(self.panic_depth.get().saturating_add(1));
+        let _suppressed = SuppressedPanics(&self.panic_depth);
+        let decode = std::panic::AssertUnwindSafe(|| slot.try_decode(field));
+        match std::panic::catch_unwind(decode) {
+            Ok(result) => result,
+            Err(panic) => Err(crate::suppressed_decode_panic(slot.type_name(), &*panic)),
+        }
+    }
+    /// Borrow the length-prefixed field at `offset` of `payload`.
+    ///
+    /// Framing borrows the original payload; it owns no body or alignment
+    /// buffer. Concrete child decoders charge the storage they construct.
+    fn take_length_prefixed_field<'a>(
+        &self,
+        payload: &'a [u8],
+        offset: usize,
+    ) -> Result<(&'a [u8], usize), Error> {
+        let Some(remaining) = payload.get(offset..) else {
+            return Err(Error::LengthMismatch);
+        };
+        let flags = self.effective_flags().unwrap_or_else(default_encode_flags);
+        let (length, header_len) = if compact_len_enabled_for_flags(flags) {
+            decode_varint_from_slice(remaining)?
+        } else {
+            let Some(prefix) = remaining.first_chunk::<8>() else {
+                return Err(Error::LengthMismatch);
+            };
+            (u64::from_le_bytes(*prefix), 8)
+        };
+        self.record_access(remaining.as_ptr(), header_len);
+        self.check_field_length(length)?;
+        let Ok(field_len) = usize::try_from(length) else {
+            return Err(Error::LengthMismatch);
+        };
+        let Some(data_start) = offset.checked_add(header_len) else {
+            return Err(Error::LengthMismatch);
+        };
+        let Some(data_end) = data_start.checked_add(field_len) else {
+            return Err(Error::LengthMismatch);
+        };
+        let Some(field) = payload.get(data_start..data_end) else {
+            return Err(Error::LengthMismatch);
+        };
+        Ok((field, data_end))
+    }
+    /// Admit the canonical field `bytes` of a `width`-byte scalar.
+    ///
+    /// These are the checks [`Self::decode_field`] makes before a scalar
+    /// reads its bytes, in the same order: the per-field ceiling, the nesting
+    /// level the field occupies and a body of at least `width` bytes. A
+    /// scalar neither recurses nor frames children, so the level is checked
+    /// without being entered and no nested context or layout is installed.
+    #[inline]
+    fn admit_scalar_field(
+        &self,
+        bytes: &[u8],
+        width: usize,
+        length_admitted: bool,
+    ) -> Result<(), Error> {
+        if !length_admitted {
+            self.check_field_length(
+                u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?,
+            )?;
+        }
+        match self.nesting_depth.get().checked_add(1) {
+            Some(depth) if depth <= self.tightest_limits().depth_ceiling => {}
+            // The ordered walk reports the refusing layer or the overflow.
+            _ => {
+                checked_decode_depth(1)?;
+            }
+        }
+        if bytes.len() < width {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(())
+    }
+    /// Settle a scalar field whose first `width` bytes were just decoded.
+    ///
+    /// The enclosing payload records those bytes as read. A field longer than
+    /// its scalar is not canonical; a value error, reported by the caller,
+    /// takes precedence over that, as it does in [`Self::decode_field`].
+    #[inline]
+    fn settle_scalar_field(&self, bytes: &[u8], width: usize, decoded: bool) -> Result<(), Error> {
+        if decoded && bytes.len() == width {
+            self.record_access(bytes.as_ptr(), width);
+            return Ok(());
+        }
+        self.absorb_nested_access(bytes.as_ptr(), bytes.len(), width);
+        if decoded {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(())
+    }
+    /// Decode one field payload through `slot`; see [`decode_field_erased`].
+    ///
+    /// `length_admitted` records that the caller already checked this exact
+    /// field length against the active per-field ceilings.
+    fn decode_field(
+        &self,
+        bytes: &[u8],
+        boundary: FieldDecodeBoundary,
+        slot: &mut dyn ErasedFieldSlot,
+        length_admitted: bool,
+    ) -> Result<usize, Error> {
+        if matches!(boundary, FieldDecodeBoundary::Canonical) && !length_admitted {
+            // The canonical field slice is borrowed. Check its wire-size ceiling
+            // here; concrete decoders charge only buffers and owned values they
+            // actually allocate.
+            self.check_field_length(
+                u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?,
+            )?;
+        }
+        let mut scope = FieldScope {
+            tls: self,
+            depth: self.enter_depth()?,
+            flags: None,
+            boundary: None,
+        };
+        if bytes.is_empty() {
+            if slot.archived_size() != 0 {
+                return Err(Error::LengthMismatch);
+            }
+            let _payload = FieldPayload {
+                tls: self,
+                frame: self.enter_inherited_payload(&[], 0),
+            };
+            self.invoke_field_decoder(slot, &[])?;
+            return Ok(0);
+        }
+        if !self.flags.get().active {
+            let flags = self.effective_flags().unwrap_or_else(default_encode_flags);
+            scope.flags = Some(self.select_flags(flags));
+        }
+        if crate::debug_trace_enabled() && matches!(boundary, FieldDecodeBoundary::Canonical) {
+            eprintln!(
+                "decode_field_canonical::<{}> len={}",
+                slot.type_name(),
+                bytes.len()
+            );
+        }
+        // `Archived<T>` is a byte-aligned marker and every decoder reads through
+        // the bounds-checked payload context, so the original field is borrowed in
+        // place at any address. No alignment copy is allocated or charged.
+        let payload = FieldPayload {
+            tls: self,
+            frame: self.enter_inherited_payload(bytes, bytes.len()),
+        };
+        scope.boundary = Some(self.boundary.replace(boundary));
+        self.invoke_field_decoder(slot, bytes)?;
+        let used_ctx = self.payload.get().map(|state| state.max_access);
+        drop(payload);
+        let used = resolve_erased_field_used(boundary, slot, bytes, used_ctx)?;
+        // Scalar decoders may not record an access at all. Record the resolved
+        // canonical consumption against the original field.
+        self.record_access(bytes.as_ptr(), used.min(bytes.len()));
+        Ok(used)
+    }
+}
 #[inline(never)]
 fn decode_field_erased(
     bytes: &[u8],
     boundary: FieldDecodeBoundary,
     slot: &mut dyn ErasedFieldSlot,
 ) -> Result<usize, Error> {
-    if matches!(boundary, FieldDecodeBoundary::Canonical) {
-        // The canonical field slice is borrowed. Check its wire-size ceiling
-        // here; concrete decoders charge only buffers and owned values they
-        // actually allocate.
-        check_decode_field_length(u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?)?;
-    }
-    let _depth = DecodeDepthGuard::enter()?;
-    if bytes.is_empty() {
-        if slot.archived_size() != 0 {
-            return Err(Error::LengthMismatch);
-        }
-        let _guard = PayloadCtxGuard::enter(&[]);
-        let dangling = slot.dangling_archived();
-        invoke_erased_field_decoder(slot, dangling)?;
-        return Ok(0);
-    }
-    struct RootGuard(bool);
-    impl Drop for RootGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                clear_decode_root();
-            }
-        }
-    }
-    let _root_guard = if payload_root_span().is_none() {
-        set_decode_root(bytes);
-        Some(RootGuard(true))
-    } else {
-        None
-    };
-    let _flags_guard = enter_field_codec_flags();
-    if crate::debug_trace_enabled() && matches!(boundary, FieldDecodeBoundary::Canonical) {
-        eprintln!(
-            "decode_field_canonical::<{}> len={}",
-            slot.type_name(),
-            bytes.len()
-        );
-    }
-    // `Archived<T>` is a byte-aligned marker and every decoder reads through
-    // the bounds-checked payload context, so the original field is borrowed in
-    // place at any address. No alignment copy is allocated or charged.
-    let payload_guard = PayloadCtxGuard::enter(bytes);
-    let _boundary_guard = FieldDecodeBoundaryGuard::enter(boundary);
-    invoke_erased_field_decoder(slot, bytes.as_ptr())?;
-    let used_ctx = payload_ctx_max_access();
-    drop(payload_guard);
-    let used = resolve_erased_field_used(boundary, slot, bytes, used_ctx)?;
-    // Scalar decoders may not record an access at all. Record the resolved
-    // canonical consumption against the original field.
-    note_payload_access(bytes, used);
-    Ok(used)
+    DECODE.with(|tls| tls.decode_field(bytes, boundary, slot, false))
+}
+/// Payload width of `T` when field framing may decode it as a fixed-width scalar.
+///
+/// Tracing reports every field through the general decoder, so it turns this off.
+#[inline]
+fn scalar_field_width<T>() -> Option<usize>
+where
+    T: for<'de> DeserializePayload<'de>,
+{
+    <T as DeserializePayload<'static>>::__NORITO_SCALAR_WIDTH
+        .filter(|_| !crate::debug_trace_enabled())
 }
 /// Decode into one caller-retained value slot, returning no large owned temporary through
 /// the framing and resource-scope stack. The slot owns cleanup on every failure or unwind.
@@ -7332,6 +8711,14 @@ pub fn decode_field_canonical<T>(bytes: &[u8]) -> Result<(T, usize), Error>
 where
     T: for<'de> crate::DeserializePayload<'de> + crate::SerializePayload,
 {
+    if let Some(width) = scalar_field_width::<T>() {
+        return DECODE.with(|tls| {
+            tls.admit_scalar_field(bytes, width, false)?;
+            let value = <T as DeserializePayload<'static>>::__norito_scalar(&bytes[..width]);
+            tls.settle_scalar_field(bytes, width, value.is_ok())?;
+            Ok((value?, bytes.len()))
+        });
+    }
     let mut slot = TypedFieldSlot::<T>::new();
     let used = decode_field_erased(bytes, FieldDecodeBoundary::Canonical, &mut slot)?;
     Ok((slot.into_value()?, used))
@@ -7349,86 +8736,159 @@ where
     let used = decode_field_erased(bytes, FieldDecodeBoundary::Prefix, &mut slot)?;
     Ok((slot.into_value()?, used))
 }
-/// Borrow `len` bytes at `offset` from the active payload context and return the next offset.
-#[inline(never)]
+/// Borrow `len` bytes at `offset` of the active payload from `archived`, with
+/// the next offset.
+#[inline]
 fn take_context_field(
-    ptr: *const u8,
+    archived: &Archived<()>,
     offset: usize,
     len: usize,
-) -> Result<(&'static [u8], usize), Error> {
-    let payload = payload_slice_from_ptr(ptr)?;
-    let end = offset.checked_add(len).ok_or(Error::LengthMismatch)?;
-    let field = payload.get(offset..end).ok_or(Error::LengthMismatch)?;
+) -> Result<(&[u8], usize), Error> {
+    let payload = payload_slice(archived)?;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| Error::LengthMismatch)?;
+    let field = payload
+        .get(offset..end)
+        .ok_or_else(|| Error::LengthMismatch)?;
     Ok((field, end))
 }
-#[inline(never)]
+#[inline]
 fn take_length_prefixed_context_field(
-    ptr: *const u8,
+    archived: &Archived<()>,
     offset: usize,
-) -> Result<(&'static [u8], usize), Error> {
-    take_length_prefixed_field(payload_slice_from_ptr(ptr)?, offset)
+) -> Result<(&[u8], usize), Error> {
+    DECODE.with(|tls| {
+        let payload = tls.payload_from(archived)?;
+        tls.take_length_prefixed_field(payload, offset)
+    })
 }
 fn take_length_prefixed_field(payload: &[u8], offset: usize) -> Result<(&[u8], usize), Error> {
-    let remaining = payload.get(offset..).ok_or(Error::LengthMismatch)?;
+    let remaining = payload.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
     // Framing borrows the original payload; it owns no body or alignment buffer.
     // Concrete child decoders charge the storage they actually construct.
     let (field_len, header_len) = inspect_len_from_slice(remaining)?;
     let data_start = offset
         .checked_add(header_len)
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     let data_end = data_start
         .checked_add(field_len)
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     let field = payload
         .get(data_start..data_end)
-        .ok_or(Error::LengthMismatch)?;
+        .ok_or_else(|| Error::LengthMismatch)?;
     Ok((field, data_end))
 }
-/// Decode one length-prefixed field relative to an active payload context.
+/// Decode one length-prefixed field at `offset` of the active payload from
+/// `archived`.
 ///
 /// This is a shared implementation detail for derive-generated decoders. It
 /// advances `offset` past the framing header and the canonically consumed
-/// field, while keeping all pointer/range validation in one non-generic path.
+/// field, while keeping all range validation in one path that is generic only
+/// in the field type.
 #[doc(hidden)]
-#[inline(never)]
-pub fn decode_context_field_canonical<T>(ptr: *const u8, offset: &mut usize) -> Result<T, Error>
+#[inline]
+pub fn decode_context_field_canonical<T>(
+    archived: &Archived<impl Sized>,
+    offset: &mut usize,
+) -> Result<T, Error>
 where
     T: for<'de> crate::DeserializePayload<'de> + crate::SerializePayload,
 {
-    let (field, next_offset) = take_length_prefixed_context_field(ptr, *offset)?;
+    decode_context_field_canonical_at(archived.cast(), offset)
+}
+#[inline(never)]
+fn decode_context_field_canonical_at<T>(
+    archived: &Archived<()>,
+    offset: &mut usize,
+) -> Result<T, Error>
+where
+    T: for<'de> crate::DeserializePayload<'de> + crate::SerializePayload,
+{
+    if let Some(width) = scalar_field_width::<T>() {
+        return DECODE.with(|tls| {
+            let payload = tls.payload_from(archived)?;
+            let (field, next_offset) = tls.take_length_prefixed_field(payload, *offset)?;
+            // Framing admitted this exact length against the per-field ceilings.
+            tls.admit_scalar_field(field, width, true)?;
+            let value = <T as DeserializePayload<'static>>::__norito_scalar(&field[..width]);
+            tls.settle_scalar_field(field, width, value.is_ok())?;
+            let value = value?;
+            *offset = next_offset;
+            Ok(value)
+        });
+    }
     // Retain one decoded owner here instead of propagating `(T, usize)` through
     // another generic return frame. Fixed arrays can make each such temporary
     // several KiB, accumulated at every nested record field in debug builds.
     let mut slot = TypedFieldSlot::<T>::new();
-    decode_field_canonical_into_slot(field, &mut slot)?;
-    *offset = next_offset;
+    decode_context_field_into(archived, offset, &mut slot)?;
     slot.into_value()
 }
-/// Copy one fixed-width byte-array field relative to an active payload context.
+/// Frame and canonically decode the field at `offset` into `slot`.
+///
+/// Framing, the per-field ceiling, the child's context and its exact
+/// consumption share one lookup of the thread's decoder state, and one
+/// non-generic body serves every field type.
+#[inline(never)]
+fn decode_context_field_into(
+    archived: &Archived<()>,
+    offset: &mut usize,
+    slot: &mut dyn ErasedFieldSlot,
+) -> Result<(), Error> {
+    DECODE.with(|tls| {
+        let payload = tls.payload_from(archived)?;
+        let (field, next_offset) = tls.take_length_prefixed_field(payload, *offset)?;
+        // Framing admitted this exact length against the per-field ceilings.
+        let used = tls.decode_field(field, FieldDecodeBoundary::Canonical, slot, true)?;
+        if used != field.len() {
+            return Err(Error::LengthMismatch);
+        }
+        *offset = next_offset;
+        Ok(())
+    })
+}
+/// Copy one fixed-width byte-array field at `offset` of the active payload from
+/// `archived`.
 ///
 /// The field has no length prefix; hand-written decoders use this for raw `[u8; N]` members.
 #[doc(hidden)]
-#[inline(never)]
+#[inline]
 pub fn decode_context_byte_array<const N: usize>(
-    ptr: *const u8,
+    archived: &Archived<impl Sized>,
     offset: &mut usize,
 ) -> Result<[u8; N], Error> {
-    let (field, next_offset) = take_context_field(ptr, *offset, N)?;
+    decode_context_byte_array_at(archived.cast(), offset)
+}
+#[inline(never)]
+fn decode_context_byte_array_at<const N: usize>(
+    archived: &Archived<()>,
+    offset: &mut usize,
+) -> Result<[u8; N], Error> {
+    let (field, next_offset) = take_context_field(archived, *offset, N)?;
     let mut value = [0; N];
     value.copy_from_slice(field);
     *offset = next_offset;
     Ok(value)
 }
-/// Copy one length-prefixed byte-array field relative to an active payload context.
+/// Copy one length-prefixed byte-array field at `offset` of the active payload
+/// from `archived`.
 ///
 /// The prefix follows the active `COMPACT_LEN` layout and must declare exactly `N` bytes.
 #[doc(hidden)]
-#[inline(never)]
+#[inline]
 pub fn decode_context_framed_byte_array<const N: usize>(
-    ptr: *const u8,
+    archived: &Archived<impl Sized>,
     offset: &mut usize,
 ) -> Result<[u8; N], Error> {
-    let (field, next_offset) = take_length_prefixed_context_field(ptr, *offset)?;
+    decode_context_framed_byte_array_at(archived.cast(), offset)
+}
+#[inline(never)]
+fn decode_context_framed_byte_array_at<const N: usize>(
+    archived: &Archived<()>,
+    offset: &mut usize,
+) -> Result<[u8; N], Error> {
+    let (field, next_offset) = take_length_prefixed_context_field(archived, *offset)?;
     if field.len() != N {
         return Err(Error::LengthMismatch);
     }
@@ -7437,22 +8897,28 @@ pub fn decode_context_framed_byte_array<const N: usize>(
     *offset = next_offset;
     Ok(value)
 }
-/// Finish a derive-generated field sequence at the active decode boundary.
+/// Finish a derive-generated field sequence that starts at `archived`, at the
+/// active decode boundary.
 ///
 /// Canonical field decodes must consume the complete payload. Prefix decodes may leave trailing
 /// bytes for the caller and report their exact offset.
 #[doc(hidden)]
+#[inline]
+pub fn finish_context_fields(archived: &Archived<impl Sized>, offset: usize) -> Result<(), Error> {
+    finish_context_fields_at(archived.cast(), offset)
+}
 #[inline(never)]
-pub fn finish_context_fields(ptr: *const u8, offset: usize) -> Result<(), Error> {
-    let payload = payload_slice_from_ptr(ptr)?;
-    let boundary = FIELD_DECODE_BOUNDARY.with(Cell::get);
-    if offset > payload.len()
-        || (boundary == FieldDecodeBoundary::Canonical && offset != payload.len())
-    {
-        return Err(Error::LengthMismatch);
-    }
-    note_payload_access(payload, offset);
-    Ok(())
+fn finish_context_fields_at(archived: &Archived<()>, offset: usize) -> Result<(), Error> {
+    DECODE.with(|tls| {
+        let payload = tls.payload_from(archived)?;
+        if offset > payload.len()
+            || (tls.boundary.get() == FieldDecodeBoundary::Canonical && offset != payload.len())
+        {
+            return Err(Error::LengthMismatch);
+        }
+        tls.record_access(payload.as_ptr(), offset);
+        Ok(())
+    })
 }
 /// Decode a field using its `DecodeFromSlice` implementation, ensuring full
 /// consumption without re-encoding for canonical byte checks.
@@ -7469,27 +8935,14 @@ where
     if bytes.is_empty() {
         if archived_payload_size::<T>() == 0 {
             let _guard = PayloadCtxGuard::enter(&[]);
-            let value = unsafe {
-                crate::guarded_try_deserialize(|| T::try_deserialize(&*empty_archived_ptr::<T>()))?
-            };
+            let value =
+                crate::guarded_try_deserialize(
+                    || T::try_deserialize(empty_archived_marker::<T>()),
+                )?;
             return Ok((value, 0));
         }
         return Err(Error::LengthMismatch);
     }
-    struct RootGuard(bool);
-    impl Drop for RootGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                clear_decode_root();
-            }
-        }
-    }
-    let _root_guard = if payload_root_span().is_none() {
-        set_decode_root(bytes);
-        Some(RootGuard(true))
-    } else {
-        None
-    };
     let _flags_guard = enter_field_codec_flags();
     let payload_guard = PayloadCtxGuard::enter(bytes);
     let (value, used) = <T as DecodeFromSlice>::decode_from_slice(bytes)?;

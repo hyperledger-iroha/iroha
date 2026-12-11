@@ -26,6 +26,11 @@ DEFAULT_CID_HOST_SUFFIX = "sorafs.taira.sora.org"
 DEFAULT_MON_HOST_SUFFIX = "mon.taira.sora.net"
 DEFAULT_CLIENT_MAX_BODY_SIZE = "1g"
 DEFAULT_UPSTREAM_KEEPALIVE = 64
+# Every server on the path to Torii admits a request head up to Torii's own limit
+# (`defaults::torii::transport::http::MAX_HEADER_BYTES`, 64 KiB). nginx's default
+# (`4 8k`) refuses any header line over 8 KiB, which a multisig `X-Iroha-Witness` with two
+# ML-DSA-65 signatures already exceeds and an SM2 `X-Iroha-Public-Key` can reach.
+TORII_LARGE_CLIENT_HEADER_BUFFERS = "4 64k"
 DEFAULT_UPSTREAM_FAIL_TIMEOUT = "5s"
 TAIRA_VALIDATOR_COUNT = 4
 ROSTER_TOP_LEVEL_KEYS = frozenset(
@@ -69,6 +74,9 @@ PUBLIC_TORII_CORS_ORIGINS = [
     "https://mibank.soramitsu.io",
     "https://explorer-bpng.soramitsu.io",
     "https://bokolo-explorer.soramitsu.io",
+    # SORA CARS on SoraFS: the gateway serves each release on its own CID host, so a
+    # repackaged release replaces this exact origin here and in the Taira Torii config.
+    "https://bafyr6ihjtvfsyx5nieck2hieoofa677c62drdrmhsoskvphpvpzstnjlf4.sorafs.taira.sora.org",
 ]
 PUBLIC_TORII_CORS_METHODS = "GET, POST, DELETE, OPTIONS"
 PUBLIC_TORII_CORS_HEADERS = (
@@ -76,7 +84,7 @@ PUBLIC_TORII_CORS_HEADERS = (
     "x-client-app, x-request-id, x-account-id, x-correlation-id, mcp-method, mcp-name, "
     "mcp-protocol-version, x-api-token, x-iroha-onboarding-token, "
     "x-iroha-account, x-iroha-signature, "
-    "x-iroha-timestamp-ms, x-iroha-nonce, x-iroha-witness"
+    "x-iroha-timestamp-ms, x-iroha-nonce, x-iroha-witness, x-iroha-public-key"
 )
 PUBLIC_TORII_CORS_EXPOSED_HEADERS = "etag, location, retry-after"
 PUBLIC_TORII_CORS_MAX_AGE = "3600"
@@ -593,6 +601,7 @@ def _render_soracloud_alias_server(
         "  http2 on;",
         f"  server_name {route.pretty_host};",
         f"  client_max_body_size {client_max_body_size};",
+        f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
         "",
         f"  ssl_certificate /etc/letsencrypt/live/{route.pretty_host}/fullchain.pem;",
         f"  ssl_certificate_key /etc/letsencrypt/live/{route.pretty_host}/privkey.pem;",
@@ -798,6 +807,7 @@ def _render_validator_server(
         "  http2 on;",
         f"  server_name {validator.validator_host};",
         f"  client_max_body_size {client_max_body_size};",
+        f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
         "",
         f"  ssl_certificate {certificate};",
         f"  ssl_certificate_key {certificate_key};",
@@ -910,7 +920,9 @@ def render_private_backend_listeners_conf(
     for index, validator in enumerate(validators):
         lines.extend([
             "server {", f"  listen {address}:{port_base + index};", "  server_name _;",
-            f"  client_max_body_size {client_max_body_size};", f"  allow {edge};", "  deny all;", "",
+            f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
+            f"  allow {edge};", "  deny all;", "",
             '  if ($http_x_real_ip = "") { return 400; }',
             '  if ($http_x_forwarded_for != $http_x_real_ip) { return 400; }',
             '  if ($http_x_forwarded_proto != "https") { return 400; }', "",
@@ -1138,6 +1150,7 @@ def render_edge_nginx_conf(
             "  http2 on;",
             f"  server_name {public_host};",
             f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
             "  # Stream signed transaction bodies without nginx temporary files.",
             "  proxy_request_buffering off;",
             "",
@@ -1185,6 +1198,7 @@ def render_edge_nginx_conf(
             "  http2 on;",
             f"  server_name {mon_host_suffix};",
             f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
             "",
             f"  ssl_certificate /etc/letsencrypt/live/{mon_host_suffix}/fullchain.pem;",
             f"  ssl_certificate_key /etc/letsencrypt/live/{mon_host_suffix}/privkey.pem;",
@@ -1226,6 +1240,7 @@ def render_edge_nginx_conf(
             "  http2 on;",
             f"  server_name *.{mon_host_suffix} {mon_host_pattern};",
             f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
             "",
             "  # Each pretty host receives an exact certificate at Soracloud alias bind time.",
             f"  # Do not use a wildcard certificate here: `*.{mon_host_suffix}` does not",
@@ -1256,6 +1271,7 @@ def render_edge_nginx_conf(
             "  http2 on;",
             f"  server_name *.{cid_host_suffix};",
             f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
             "",
             f"  ssl_certificate /etc/letsencrypt/live/{tls_lineage}/fullchain.pem;",
             f"  ssl_certificate_key /etc/letsencrypt/live/{tls_lineage}/privkey.pem;",

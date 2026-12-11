@@ -5,13 +5,17 @@
 mod block_hash_range;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 mod certificate_corruption_test_support;
+pub(crate) mod checkpoint_prefix;
 mod fastpq_artifact_store;
 pub(crate) mod history_checkpoints;
+mod journal_scan;
 mod lane_geometry;
 mod lane_storage;
 mod membership_storage;
 #[cfg(windows)]
 mod native_sidecar_transaction;
+mod runtime_boundary;
+mod sidecar_index_extents;
 use crate::telemetry::StateTelemetry;
 use crate::{
     block::CommittedBlock,
@@ -44,7 +48,7 @@ use iroha_data_model::{
     },
     kaigi::KaigiId,
     nexus::{LaneCatalog, LaneLifecycleParameterV1},
-    transaction::signed::{TransactionEntrypoint, TransactionResult},
+    transaction::signed::TransactionEntrypoint,
 };
 use iroha_file_mmap::ReadOnlyMmap;
 use iroha_futures::supervisor::{Child, OnShutdown, ShutdownSignal, spawn_os_thread_as_future};
@@ -130,6 +134,7 @@ const EVICTION_FILE_DIGEST_DOMAIN: &[u8] = b"iroha:kura:eviction-file:v1\0";
 
 include!("kura/storage_identity.rs");
 include!("kura/read_only_evidence.rs");
+include!("kura/stopped_replay_source.rs");
 include!("kura/bound_progress_and_retained_support.rs");
 #[cfg(windows)]
 include!("kura/windows_evidence.rs");
@@ -164,6 +169,8 @@ const MAX_DA_BLOCK_REWRITE_STAGE_ENTRIES: usize = 4_096;
 /// generic owned-value limit while retaining generous schema headroom.
 const RECOVERY_CONTROL_DECODE_DEPTH_V1: usize = 128;
 const EVICTED_BLOCK_START: u64 = u64::MAX;
+/// Explicit absent pre-checkpoint body, authorized only by the durable portable prefix.
+const CHECKPOINT_OMITTED_BLOCK_START: u64 = u64::MAX - 1;
 /// Build the conservative Norito budget at a recovery format's exact V1 wire cap.
 ///
 /// `decode_canonical_with_limits` also installs its payload-derived budget, so
@@ -182,9 +189,12 @@ fn recovery_control_decode_limits_v1(wire_limit: u64) -> Result<norito::DecodeLi
             .min(RECOVERY_CONTROL_DECODE_DEPTH_V1),
     ))
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 #[cfg(test)]
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("kura fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("kura fixture key generation should succeed")
 }
 #[cfg(test)]
 fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
@@ -249,6 +259,8 @@ pub struct Kura {
     membership_storage: membership_storage::MembershipStorage,
     /// Exact owner-published resident and physical resources; never consensus authority.
     resource_inventory: Arc<resource_inventory::Inventory>,
+    /// Bounded local handoff of signed DA candidates to the native proposer.
+    pub(crate) da_proposal_queue: crate::da::proposal_queue::ProposalQueue,
     /// Process-local identity shared with sealed lifecycle storage authority.
     instance_identity: Arc<KuraInstanceIdentityMarker>,
     /// Opened canonical store-root owner used to mint descriptor-relative WAL storage.
@@ -420,6 +432,8 @@ pub struct Kura {
     /// Last block of this chain that its predecessor release executed, when the chain adopted the
     /// live-upgrade foundation there (`state::upgrade_checkpoint`).
     upgrade_checkpoint: std::sync::OnceLock<crate::state::upgrade_checkpoint::UpgradeCheckpointV1>,
+    /// Highest history boundary this store has learned, loaded before snapshot selection.
+    runtime_history_boundary: Mutex<Option<crate::state::upgrade_checkpoint::UpgradeCheckpointV1>>,
 }
 #[derive(Debug)]
 struct KuraInstanceIdentityMarker;
@@ -527,30 +541,6 @@ impl Kura {
         }
         index
     }
-    fn build_transaction_entrypoint_index(block_data: &BlockData) -> TransactionEntrypointIndex {
-        let mut index = TransactionEntrypointIndex::complete_empty();
-        index.complete = false;
-        let Some(entries) = block_data.dense_entries() else {
-            return index;
-        };
-        for (offset, (expected_hash, block)) in entries.iter().enumerate() {
-            let Some(height) = NonZeroUsize::new(offset.saturating_add(1)) else {
-                continue;
-            };
-            if let Some(block) = block
-                .as_ref()
-                .filter(|block| block.hash() == *expected_hash)
-            {
-                Self::insert_transaction_entrypoint_heights(&mut index, height, block);
-            } else {
-                index.incomplete_heights.insert(height);
-            }
-        }
-        index.complete =
-            index.incomplete_heights.is_empty() && index.indexed_heights.len() == block_data.len();
-        index
-    }
-
     /// Publish only a complete, structurally validated Network projection. Physical
     /// canonical body/finality admission remains the caller's existing responsibility.
     fn insert_transaction_entrypoint_heights(
@@ -576,7 +566,7 @@ impl Kura {
         for (input_index, entrypoint) in block.network_entrypoints().enumerate() {
             let input_index = u32::try_from(input_index).expect("validated Network index range");
             let (_, output) = block
-                .network_output_at(input_index)
+                .network_execution_output_at(input_index)
                 .expect("validated complete Network output join");
             let hash = entrypoint.hash();
             let inserted = index
@@ -622,7 +612,7 @@ impl Kura {
                     .insert(height);
                 index.nested_associations.inserted(inserted);
             }
-            let status = output.result.is_ok();
+            let status = output.result().is_ok();
             let inserted = index
                 .inventories_by_height
                 .entry(height)
@@ -642,7 +632,7 @@ impl Kura {
                 block.hash(),
                 input_index,
                 entrypoint,
-                &output.result,
+                output.result(),
             ) {
                 Self::remove_transaction_entrypoint_height(index, height);
                 index.incomplete_heights.insert(height);
@@ -655,7 +645,7 @@ impl Kura {
 
     pub(crate) fn kaigi_signal_candidate_identity(
         entrypoint: &TransactionEntrypoint,
-        result: &TransactionResult,
+        result: iroha_data_model::block::execution_output::TransactionResultRef<'_>,
     ) -> Option<(KaigiId, AccountId)> {
         if result.as_ref().is_err() {
             return None;
@@ -710,7 +700,7 @@ impl Kura {
         block_hash: HashOf<BlockHeader>,
         network_input_index: u32,
         entrypoint: &TransactionEntrypoint,
-        result: &TransactionResult,
+        result: iroha_data_model::block::execution_output::TransactionResultRef<'_>,
     ) -> bool {
         let Some((call_id, authority)) = Self::kaigi_signal_candidate_identity(entrypoint, result)
         else {
@@ -1115,6 +1105,12 @@ impl Kura {
         self.temp_store_dir.is_some()
     }
 
+    /// The original stopped-store read owner keeps its exclusive root lock alive.
+    /// Emergency mode alone is insufficient for a fixture or an unowned store.
+    pub(crate) fn is_locked_read_only_source(&self) -> bool {
+        self.emergency_fast_startup_enabled() && self._store_root_lock_file.is_some()
+    }
+
     /// Initialize an authenticated Kura in an isolated temporary directory.
     ///
     /// This applies the same configured-catalog authentication as
@@ -1357,6 +1353,8 @@ impl Kura {
         let store_root = store_dir.clone();
         let store_root_lock_file =
             Self::acquire_store_root_lock(&store_dir, config.init_mode == InitMode::Strict)?;
+        // A retained fresh-store checkpoint intent must finish before canonical preflight.
+        checkpoint_prefix::recover(&store_root, config.init_mode == InitMode::Strict)?;
         #[cfg(all(unix, not(target_os = "espidf")))]
         let store_root_directory =
             Self::open_safety_wal_store_root_directory(&store_root, &store_root_lock_file)?;
@@ -1473,17 +1471,16 @@ impl Kura {
                 }
                 fast_preflight_height = Some(block_store.preflight_fast_durable_prefix()?);
                 block_store.open_fast_prevalidated_files_read_only()?;
+                let count = usize::try_from(fast_preflight_height.expect("just validated"))?;
+                block_store.verify_fast_checkpoint_prefix(count)?;
             }
             InitMode::Strict => {
                 block_store.recover_canonical_storage_stages()?;
-                if canonical_preflight
-                    .as_ref()
-                    .is_some_and(|preflight| preflight.requires_existing_files)
-                {
-                    block_store.require_existing_journal_bound_canonical_files()?;
-                }
-                block_store.read_commit_marker()?;
-                block_store.create_files_if_they_do_not_exist()?;
+                block_store.prepare_strict_journals(
+                    canonical_preflight
+                        .as_ref()
+                        .is_some_and(|preflight| preflight.requires_existing_files),
+                )?;
             }
         }
         if let Some(expected_height) = fast_preflight_height
@@ -1511,6 +1508,9 @@ impl Kura {
         }
 
         let block_count = usize::try_from(block_store.read_exact_durable_index_count()?)?;
+        if config.init_mode == InitMode::Strict {
+            block_store.reclaim_bootstrap_journals(&chain_validation.hashes);
+        }
         let block_data = if config.init_mode == InitMode::Fast {
             BlockData::deferred(block_count)
         } else {
@@ -1520,7 +1520,10 @@ impl Kura {
                 .collect()
         };
         let block_height_index = Self::build_block_height_index(&block_data);
-        let transaction_entrypoint_index = Self::build_transaction_entrypoint_index(&block_data);
+        // The body cache deliberately starts empty. Retain the structural projection
+        // from the original Strict audit instead of treating every restored height
+        // as unindexed. Fast startup supplies an explicitly incomplete projection.
+        let transaction_entrypoint_index = chain_validation.transaction_entrypoint_index;
         info!(
             mode = ?config.init_mode,
             block_count,
@@ -1537,6 +1540,7 @@ impl Kura {
             ),
             membership_storage,
             resource_inventory: Arc::clone(&resource_inventory),
+            da_proposal_queue: Default::default(),
             instance_identity: Arc::new(KuraInstanceIdentityMarker),
             #[cfg(any(windows, all(unix, not(target_os = "espidf"))))]
             store_root_directory,
@@ -1644,7 +1648,10 @@ impl Kura {
             total_disk_usage_scan_paused: AtomicBool::new(false),
             temp_store_dir: None,
             upgrade_checkpoint: std::sync::OnceLock::new(),
+            runtime_history_boundary: Mutex::new(None),
         });
+
+        kura.load_runtime_history_boundary()?;
 
         if config.init_mode == InitMode::Strict {
             kura.recover_journal_owned_lane_instances_on_startup()?;
@@ -1764,6 +1771,7 @@ impl Kura {
                 .expect("default transaction history budget fits supported platforms"),
             ),
             resource_inventory: Arc::clone(&resource_inventory),
+            da_proposal_queue: Default::default(),
             instance_identity: Arc::new(KuraInstanceIdentityMarker),
             #[cfg(any(windows, all(unix, not(target_os = "espidf"))))]
             store_root_directory,
@@ -1864,6 +1872,7 @@ impl Kura {
             total_disk_usage_scan_paused: AtomicBool::new(false),
             temp_store_dir: Some(temp_store_dir),
             upgrade_checkpoint: std::sync::OnceLock::new(),
+            runtime_history_boundary: Mutex::new(None),
         })
     }
     /// Attach a telemetry sink for storage and durable finality reporting.
@@ -1958,6 +1967,22 @@ impl Kura {
                 "original Kura directory custody is required for native context publication",
             ))
         }
+    }
+    /// Bind the DA queue writer to this instance's original Kura root.
+    pub(crate) fn da_proposal_root(&self) -> std::io::Result<iroha_fs::OwnerDirectory> {
+        #[cfg(any(windows, all(unix, not(target_os = "espidf"))))]
+        {
+            let root = &self.store_root_directory;
+            let owner = iroha_fs::OwnerDirectory::open(&root.canonical_path)?;
+            if owner.identity()? != iroha_fs::FileIdentity::of(&root.file)?
+                || !self.bound_storage_directory_unchanged(root)
+            {
+                return Err(std::io::Error::other("original Kura DA queue root changed"));
+            }
+            Ok(owner)
+        }
+        #[cfg(not(any(windows, all(unix, not(target_os = "espidf")))))]
+        Err(std::io::ErrorKind::Unsupported.into())
     }
     /// Original configured limit for each canonical native context projection.
     #[must_use]
@@ -2685,17 +2710,22 @@ impl Kura {
         })?;
         let canonical_root = std::fs::canonicalize(store_root)
             .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
-        let canonical_directory = std::fs::canonicalize(expected_directory)
-            .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
-        if canonical_directory != canonical_root.join(relative) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar directory contains a symlink or escapes the Kura root",
-                ),
-                expected_directory.to_path_buf(),
-            ));
-        }
+        let canonical_directory = if relative.as_os_str().is_empty() {
+            canonical_root
+        } else {
+            let canonical_directory = std::fs::canonicalize(expected_directory)
+                .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
+            if canonical_directory != canonical_root.join(relative) {
+                return Err(Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "sidecar directory contains a symlink or escapes the Kura root",
+                    ),
+                    expected_directory.to_path_buf(),
+                ));
+            }
+            canonical_directory
+        };
         let after = secure_file_metadata::from_path(expected_directory)
             .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
         if after.file_type().is_symlink()
@@ -2744,6 +2774,18 @@ impl Kura {
             ));
         }
         let directory = Self::canonical_sidecar_directory_for(store_root, expected_directory)?;
+        Self::regular_sidecar_metadata_in_directory(
+            path,
+            directory
+                .as_ref()
+                .map(|(path, metadata)| (path.as_path(), metadata)),
+        )
+    }
+    // The caller has already checked that the requested path is an immediate child.
+    fn regular_sidecar_metadata_in_directory(
+        path: &Path,
+        directory: Option<(&Path, &SecureMetadata)>,
+    ) -> Result<Option<StableSidecarMetadata>> {
         let metadata = match secure_file_metadata::from_path(path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -2772,7 +2814,7 @@ impl Kura {
         }
         let canonical_path =
             std::fs::canonicalize(path).map_err(|err| Error::IO(err, path.to_path_buf()))?;
-        if canonical_path.parent() != Some(canonical_directory.as_path()) {
+        if canonical_path.parent() != Some(canonical_directory) {
             return Err(Error::IO(
                 std::io::Error::new(
                     ErrorKind::InvalidData,
@@ -2784,15 +2826,8 @@ impl Kura {
         Ok(Some(StableSidecarMetadata {
             canonical_path,
             file: metadata,
-            directory: directory_metadata,
+            directory: directory_metadata.clone(),
         }))
-    }
-    fn regular_sidecar_metadata(
-        &self,
-        path: &Path,
-        expected_directory: &Path,
-    ) -> Result<Option<StableSidecarMetadata>> {
-        Self::regular_sidecar_metadata_for(&self.store_root, path, expected_directory)
     }
     fn open_bound_progress_file(
         namespace: &BoundProgressNamespace,
@@ -4637,22 +4672,84 @@ impl Kura {
         )
     }
 
-    // Both physical owners use this sole stable no-follow read and metadata walk.
-    // The allocator supplies exactly one initialized fixed extent before body I/O.
-    fn read_regular_sidecar_snapshot_into<F, A, B>(
+    /// For a marker directly inside the store, a full canonical walk of the leaf
+    /// checks every parent component as well. Use that observation only when the
+    /// *bytes* of the entire absolute pathname match, including on case-folding
+    /// volumes. The caller handles other spellings with the general namespace walk.
+    #[cfg(unix)]
+    fn observe_canonical_marker(
+        directory: &Path,
+        path: &Path,
+    ) -> Result<Option<StableSidecarMetadata>> {
+        use std::os::unix::fs::MetadataExt as _;
+        let before = match secure_file_metadata::from_path(directory) {
+            Ok(metadata) if metadata.is_dir() => metadata,
+            Ok(_) => {
+                return Err(Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "sidecar directory is not a direct directory",
+                    ),
+                    directory.to_owned(),
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::IO(error, directory.to_owned())),
+        };
+        // Report a parent's resolution failure at the directory, as the general
+        // walk does. Even a transient leaf error still fails this observation.
+        let leaf_error = |error| match std::fs::canonicalize(directory) {
+            Err(parent_error) => Error::IO(parent_error, directory.to_owned()),
+            Ok(_) => Error::IO(error, path.to_owned()),
+        };
+        let file = match secure_file_metadata::from_path(path) {
+            Ok(metadata) if metadata.is_file() && Self::sidecar_is_single_link(&metadata) => {
+                metadata
+            }
+            Ok(_) => {
+                return Err(leaf_error(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "sidecar path is not a single-link regular file",
+                )));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(leaf_error(error)),
+        };
+        // A file mounted on a different volume can have its own canonical
+        // mount spelling. Only infer the parent's spelling on the same volume.
+        if before.dev() != file.dev() {
+            return Ok(None);
+        }
+        let canonical_path = std::fs::canonicalize(path).map_err(leaf_error)?;
+        if canonical_path.as_os_str() != path.as_os_str() {
+            return Ok(None);
+        }
+        let current = secure_file_metadata::from_path(directory)
+            .map_err(|error| Error::IO(error, directory.to_owned()))?;
+        if !current.is_dir()
+            || current.file_type().is_symlink()
+            || !Self::sidecar_directory_binding_unchanged(&before, &current)
+        {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "commit marker directory changed during observation",
+                ),
+                directory.to_owned(),
+            ));
+        }
+        Ok(Some(StableSidecarMetadata {
+            canonical_path,
+            file,
+            directory: current,
+        }))
+    }
+
+    fn admit_regular_sidecar_metadata(
         store_root: &Path,
         path: &Path,
         expected_directory: &Path,
-        byte_limit: usize,
-        original: &mut Option<StableSidecarMetadata>,
-        after_admission: F,
-        allocate: A,
-    ) -> Result<Option<StableSidecarRead<B>>>
-    where
-        F: FnOnce(),
-        A: FnOnce(usize) -> Result<B>,
-        B: AsRef<[u8]> + AsMut<[u8]>,
-    {
+    ) -> Result<Option<StableSidecarMetadata>> {
         let directory_before =
             Self::canonical_sidecar_directory_for(store_root, expected_directory)?;
         let Some(metadata) =
@@ -4678,6 +4775,49 @@ impl Kura {
                 path.to_path_buf(),
             ));
         }
+        Ok(Some(metadata))
+    }
+
+    // Both physical owners use this sole stable no-follow read and metadata walk.
+    // The allocator supplies exactly one initialized fixed extent before body I/O.
+    fn read_regular_sidecar_snapshot_into<F, A, B>(
+        store_root: &Path,
+        path: &Path,
+        expected_directory: &Path,
+        byte_limit: usize,
+        original: &mut Option<StableSidecarMetadata>,
+        after_admission: F,
+        allocate: A,
+    ) -> Result<Option<StableSidecarRead<B>>>
+    where
+        F: FnOnce(),
+        A: FnOnce(usize) -> Result<B>,
+        B: AsRef<[u8]> + AsMut<[u8]>,
+    {
+        let observe_marker = || {
+            #[cfg(unix)]
+            if store_root.as_os_str() == expected_directory.as_os_str()
+                && path
+                    .parent()
+                    .is_some_and(|parent| parent.as_os_str() == expected_directory.as_os_str())
+                && path.file_name() == Some(std::ffi::OsStr::new(COUNT_FILE_NAME))
+                && path.is_absolute()
+            {
+                return Self::observe_canonical_marker(expected_directory, path);
+            }
+            Ok::<Option<StableSidecarMetadata>, Error>(None)
+        };
+        let metadata = match observe_marker()? {
+            Some(metadata) => metadata,
+            None => {
+                let Some(metadata) =
+                    Self::admit_regular_sidecar_metadata(store_root, path, expected_directory)?
+                else {
+                    return Ok(None);
+                };
+                metadata
+            }
+        };
         if metadata.file.len() > u64::try_from(byte_limit)? {
             return Err(Error::IO(
                 std::io::Error::new(
@@ -4746,14 +4886,16 @@ impl Kura {
         }
         let opened_after = secure_file_metadata::from_file(&file)
             .map_err(|err| Error::IO(err, path.to_path_buf()))?;
-        let path_after = Self::regular_sidecar_metadata_for(store_root, path, expected_directory)?;
+        let path_after = match observe_marker()? {
+            Some(metadata) => Some(metadata),
+            None => Self::regular_sidecar_metadata_for(store_root, path, expected_directory)?,
+        };
         if bytes.as_ref().len() > byte_limit
             || u64::try_from(bytes.as_ref().len())? != metadata.file.len()
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &opened_after)
-            || !path_after.as_ref().is_some_and(|after| {
-                Self::stable_sidecar_file_binding_unchanged(metadata, after)
-                    && Self::sidecar_metadata_same_object(&directory_before, &after.directory)
-            })
+            || !path_after
+                .as_ref()
+                .is_some_and(|after| Self::stable_sidecar_file_binding_unchanged(metadata, after))
         {
             return Err(Error::IO(
                 std::io::Error::new(
@@ -4848,6 +4990,10 @@ impl Kura {
             // Fast keeps only the durable count and reads exact hashes on demand. This avoids
             // startup I/O and RAM proportional to total chain height.
             hashes: Vec::new(),
+            transaction_entrypoint_index: TransactionEntrypointIndex {
+                complete: false,
+                ..TransactionEntrypointIndex::complete_empty()
+            },
         })
     }
     /// Audit every committed slot without repairing occupied native history.
@@ -4858,95 +5004,66 @@ impl Kura {
         if block_store.read_hashes_count()? != u64::try_from(block_index_count)? {
             return Err(Error::HashesFileHeightMismatch);
         }
-        let mut indices = vec![BlockIndex::default(); block_index_count];
-        block_store.read_block_indices(0, &mut indices)?;
         let hashes = block_store.read_block_hashes(0, block_index_count)?;
-        Self::validate_block_chain(block_store, &indices, Some(&hashes))
-    }
-    /// Validate committed canonical frame identities; corruption never authorizes pruning.
-    fn validate_block_chain(
-        block_store: &mut BlockStore,
-        block_indices: &[BlockIndex],
-        expected_hashes: Option<&[HashOf<BlockHeader>]>,
-    ) -> Result<ChainValidation, Error> {
-        if block_store.read_hashes_count()? != u64::try_from(block_indices.len())? {
+        let mut index = TransactionEntrypointIndex::complete_empty();
+        Self::validate_committed_block_prefix(block_store, &hashes, Some(&mut index))?;
+        if block_store.read_hashes_count()? != u64::try_from(block_index_count)? {
             return Err(Error::HashesFileHeightMismatch);
         }
-        Self::validate_committed_block_prefix(
-            block_store,
-            block_indices,
-            expected_hashes.ok_or(Error::HashesFileHeightMismatch)?,
-        )
+        Ok(ChainValidation {
+            hashes,
+            transaction_entrypoint_index: index,
+        })
     }
     /// Audit the durable prefix before reconciling any uncommitted journal suffix.
     fn validate_committed_block_prefix(
         block_store: &mut BlockStore,
-        block_indices: &[BlockIndex],
         expected: &[HashOf<BlockHeader>],
-    ) -> Result<ChainValidation, Error> {
-        if expected.len() != block_indices.len()
-            || block_store.read_hashes_count()? < u64::try_from(block_indices.len())?
-        {
+        mut transaction_entrypoint_index: Option<&mut TransactionEntrypointIndex>,
+    ) -> Result<()> {
+        if block_store.read_hashes_count()? < u64::try_from(expected.len())? {
             return Err(Error::HashesFileHeightMismatch);
         }
         let data_len = block_store.data_file_len()?;
+        block_store.verify_checkpoint_prefix(expected)?;
         let mut buffer = Vec::new();
         let mut previous = None;
-        for (position, slot) in block_indices.iter().enumerate() {
-            let height = u64::try_from(position)?
-                .checked_add(1)
-                .ok_or(Error::HashesFileHeightMismatch)?;
-            if slot.length == 0 || slot.length > STRICT_INIT_MAX_BLOCK_BYTES {
-                return Err(Error::CorruptedBlockLength {
-                    length: slot.length,
-                    limit: STRICT_INIT_MAX_BLOCK_BYTES,
-                });
-            }
-            if slot.is_evicted() {
-                let Some(bytes) = block_store.read_optional_da_cache(height)? else {
-                    // Missing availability grants no execution authority. The native
-                    // certified-chain reader must obtain and authenticate the actual frame.
-                    previous = Some(expected[position]);
-                    continue;
-                };
-                if u64::try_from(bytes.len())? != slot.length {
-                    return Err(Error::CanonicalBlockWireMismatch { height });
+        block_store.scan_index_prefix(
+            u64::try_from(expected.len())?,
+            |block_store, height, slot| {
+                let index_height = NonZeroUsize::new(usize::try_from(height)?)
+                    .ok_or(Error::HashesFileHeightMismatch)?;
+                let hash = expected[index_height.get() - 1];
+                let index = transaction_entrypoint_index.as_deref_mut();
+                if let Some(bytes) =
+                    block_store.read_committed_slot(height, slot, data_len, &mut buffer)?
+                {
+                    // The decoder compares the complete canonical encoding to these bytes as it
+                    // streams. Re-encoding here would allocate a second full frame per block.
+                    let block = decode_framed_signed_block(bytes).map_err(Error::CodecAttempt)?;
+                    if block.header().height().get() != height
+                        || block.hash() != hash
+                        || block.header().prev_block_hash() != previous
+                    {
+                        return Err(Error::CanonicalBlockWireMismatch { height });
+                    }
+                    // These locators are structural. Queries authenticate the original carrier
+                    // against its committed State cut before granting execution authority.
+                    if let Some(index) = index {
+                        Self::insert_transaction_entrypoint_heights(index, index_height, &block);
+                    }
+                } else if let Some(index) = index {
+                    index.incomplete_heights.insert(index_height);
                 }
-                buffer = bytes;
-            } else {
-                let end =
-                    slot.start
-                        .checked_add(slot.length)
-                        .ok_or(Error::CorruptedBlockRange {
-                            start: slot.start,
-                            length: slot.length,
-                            data_len,
-                        })?;
-                if end > data_len {
-                    return Err(Error::CorruptedBlockRange {
-                        start: slot.start,
-                        length: slot.length,
-                        data_len,
-                    });
-                }
-                let length = usize::try_from(slot.length)?;
-                buffer.try_reserve(length.saturating_sub(buffer.len()))?;
-                buffer.resize(length, 0);
-                block_store.read_block_data(slot.start, &mut buffer)?;
-            }
-            let block = decode_framed_signed_block(&buffer).map_err(Error::CodecAttempt)?;
-            if block.header().height().get() != height
-                || block.hash() != expected[position]
-                || block.header().prev_block_hash() != previous
-                || block.encode_wire()? != buffer
-            {
-                return Err(Error::CanonicalBlockWireMismatch { height });
-            }
-            previous = Some(expected[position]);
+                previous = Some(hash);
+                Ok(())
+            },
+        )?;
+        if let Some(index) = transaction_entrypoint_index {
+            index.complete = index.incomplete_heights.is_empty()
+                && index.indexed_heights.len() == expected.len();
         }
-        Ok(ChainValidation {
-            hashes: expected.to_vec(),
-        })
+        Ok(())
     }
     #[iroha_logger::log(skip_all)]
     fn receive_blocks_loop(&self, shutdown_signal: &ShutdownSignal) {
@@ -5504,6 +5621,9 @@ impl Kura {
                 }
             };
             let is_evicted = index.is_evicted();
+            if block_store.valid_checkpoint_omission(block_height.get() as u64, &index) {
+                return Ok(None);
+            }
             let BlockIndex { start, length } = index;
             if length > STRICT_INIT_MAX_BLOCK_BYTES {
                 drop(block_store);
@@ -5731,25 +5851,57 @@ impl Kura {
         &self,
         blocks_dir: &Path,
     ) -> Result<StableCanonicalBlockStoreMetadata> {
+        Self::canonical_block_store_metadata_with_observer(&self.store_root, blocks_dir, || {})
+    }
+    fn canonical_block_store_metadata_with_observer(
+        store_root: &Path,
+        blocks_dir: &Path,
+        before_recheck: impl FnOnce(),
+    ) -> Result<StableCanonicalBlockStoreMetadata> {
+        let missing = |path| {
+            Error::IO(
+                std::io::Error::new(ErrorKind::NotFound, "canonical block-store file is missing"),
+                path,
+            )
+        };
+        let changed = || {
+            Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "canonical block-store directory changed",
+                ),
+                blocks_dir.to_path_buf(),
+            )
+        };
+        let (canonical, original) = Self::canonical_sidecar_directory_for(store_root, blocks_dir)?
+            .ok_or_else(|| missing(blocks_dir.join(DATA_FILE_NAME)))?;
         let required = |name: &str| {
             let path = blocks_dir.join(name);
-            self.regular_sidecar_metadata(&path, blocks_dir)?
-                .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "canonical block-store file is missing",
-                        ),
-                        path,
-                    )
-                })
+            // Retain each leaf's own directory timestamps for the summary fingerprint.
+            // Publishing another sibling can change them while this directory stays bound.
+            let current = secure_file_metadata::from_path(blocks_dir)
+                .map_err(|error| Error::IO(error, blocks_dir.to_path_buf()))?;
+            if !Self::sidecar_directory_binding_unchanged(&original, &current) {
+                return Err(changed());
+            }
+            Self::regular_sidecar_metadata_in_directory(&path, Some((&canonical, &current)))?
+                .ok_or_else(|| missing(path))
         };
-        Ok(StableCanonicalBlockStoreMetadata {
+        let journals = StableCanonicalBlockStoreMetadata {
             data: required(DATA_FILE_NAME)?,
             index: required(INDEX_FILE_NAME)?,
             hashes: required(HASHES_FILE_NAME)?,
             commit_marker: required(COUNT_FILE_NAME)?,
-        })
+        };
+        before_recheck();
+        if !Self::canonical_sidecar_directory_for(store_root, blocks_dir)?.is_some_and(
+            |(path, current)| {
+                path == canonical && Self::sidecar_directory_binding_unchanged(&original, &current)
+            },
+        ) {
+            return Err(changed());
+        }
+        Ok(journals)
     }
     #[cfg(test)]
     pub(crate) fn canonical_body_bytes_read_for_test(&self) -> u64 {
@@ -6191,6 +6343,9 @@ impl Kura {
         used = used.saturating_add(Self::directory_tree_file_bytes(
             &self.store_root.join(fastpq_artifact_store::DIRECTORY),
         )?);
+        used = used.saturating_add(Self::directory_tree_file_bytes(
+            &self.store_root.join(checkpoint_prefix::DIRECTORY),
+        )?);
         for journal_name in [
             crate::query::index_status::QueryIndexJournal::JOURNAL_FILE,
             crate::query::projection_checkpoint_journal::QueryProjectionCheckpointJournal::JOURNAL_FILE,
@@ -6388,6 +6543,12 @@ impl Kura {
         let mut block_store = self.block_store.lock();
         let index_position = u64::try_from(height.get().saturating_sub(1))?;
         let index = block_store.read_block_index(index_position)?;
+        if index.is_checkpoint_omitted() {
+            return Err(Error::IO(
+                std::io::Error::new(ErrorKind::NotFound, "checkpoint omitted this block body"),
+                block_store.path_to_blockchain.clone(),
+            ));
+        }
         if index.is_evicted() {
             return block_store.read_da_block_bytes(u64::try_from(height.get())?, index.length);
         }
@@ -6802,19 +6963,35 @@ impl Kura {
     pub fn set_upgrade_checkpoint(
         &self,
         checkpoint: &crate::state::upgrade_checkpoint::UpgradeCheckpointV1,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
         let stored = usize::try_from(checkpoint.height)
             .ok()
             .and_then(NonZeroUsize::new)
             .and_then(|height| self.get_block_hash(height));
         if stored.is_some_and(|stored| stored != checkpoint.block_hash) {
-            return Err("the block stored at the upgrade checkpoint height has another hash");
+            return Err(
+                "the block stored at the upgrade checkpoint height has another hash".into(),
+            );
+        }
+        if self
+            .upgrade_checkpoint
+            .get()
+            .is_some_and(|recorded| recorded != checkpoint)
+        {
+            return Err("Kura already records a different upgrade checkpoint".into());
+        }
+        // A still-empty joining store retains configuration in memory until its
+        // canonical journal reaches the checkpoint; an existing chain remembers
+        // adoption durably even if the operator removes that configuration later.
+        if stored.is_some() {
+            self.record_history_boundary(checkpoint)
+                .map_err(|error| error.to_string())?;
         }
         let recorded = self.upgrade_checkpoint.get_or_init(|| *checkpoint);
         if recorded == checkpoint {
             Ok(())
         } else {
-            Err("Kura already records a different upgrade checkpoint")
+            Err("Kura already records a different upgrade checkpoint".into())
         }
     }
     /// The upgrade checkpoint of this chain, when it adopted the foundation from a predecessor
@@ -7085,6 +7262,9 @@ pub struct BlockIndex {
     pub length: u64,
 }
 impl BlockIndex {
+    fn is_checkpoint_omitted(&self) -> bool {
+        self.start == CHECKPOINT_OMITTED_BLOCK_START && self.length == 0
+    }
     fn is_evicted(&self) -> bool {
         self.start == EVICTED_BLOCK_START
     }
@@ -7098,20 +7278,12 @@ impl BlockIndex {
         out[core::mem::size_of::<u64>()..].copy_from_slice(&self.length.to_le_bytes());
         out
     }
-    fn read(
-        file: &mut std::fs::File,
-        buff: &mut [u8; core::mem::size_of::<u64>()],
-    ) -> std::io::Result<Self> {
-        fn read_u64(
-            file: &mut std::fs::File,
-            buff: &mut [u8; core::mem::size_of::<u64>()],
-        ) -> std::io::Result<u64> {
-            file.read_exact(buff).map(|()| u64::from_le_bytes(*buff))
+    fn from_bytes(bytes: &[u8; Self::SIZE_USIZE]) -> Self {
+        let (start, length) = bytes.split_at(8);
+        Self {
+            start: u64::from_le_bytes(start.try_into().expect("eight-byte offset")),
+            length: u64::from_le_bytes(length.try_into().expect("eight-byte length")),
         }
-        Ok(Self {
-            start: read_u64(file, buff)?,
-            length: read_u64(file, buff)?,
-        })
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -7490,6 +7662,7 @@ impl BlockStore {
             #[cfg(any(test, feature = "iroha-core-tests"))]
             body_read_calls: AtomicUsize::new(0),
             fast_prevalidated_count: None,
+            checkpoint_prefix: None,
             commit_marker_count: 0,
             commit_marker_pending: None,
             deferred_da_recovery_fault: None,
@@ -7736,6 +7909,9 @@ impl BlockStore {
         let mut previous_height = 0_u64;
         for entry in &stage.evicted {
             if entry.height <= 1
+                || self.checkpoint_prefix.as_ref().is_some_and(|proof| {
+                    entry.height <= proof.checkpoint().header().height().get().saturating_add(1)
+                })
                 || entry.height > stage.marker.count
                 || entry.height <= previous_height
                 || entry.wire_len == 0
@@ -7932,7 +8108,9 @@ impl BlockStore {
             let height = index_position.saturating_add(1);
             let index = self.read_block_index(index_position)?;
             if index.length > STRICT_INIT_MAX_BLOCK_BYTES
-                || (index.length == 0 && !index.is_evicted())
+                || (index.length == 0
+                    && !index.is_evicted()
+                    && !self.valid_checkpoint_omission(height, &index))
             {
                 return Err(self.invalid_eviction_compaction_stage(
                     "promoted eviction index contains an invalid block length",
@@ -8150,6 +8328,7 @@ impl BlockStore {
         if self.path_to_blockchain.as_os_str().is_empty() {
             return Ok(());
         }
+        self.verify_checkpoint_recovery_prefix()?;
         self.recover_eviction_compaction_stage()?;
         self.recover_da_block_rewrite_stage()
     }
@@ -8842,6 +9021,7 @@ impl BlockStore {
             )?;
             self.restore_old_da_block_rewrite_stage(&stage)?;
         } else if marker == stage.new_marker {
+            self.confirm_commit_marker(&marker)?;
             self.promote_new_da_block_rewrite_stage(&stage)?;
             self.commit_marker_count = stage.new_marker.count;
             self.commit_marker_pending = None;
@@ -9040,6 +9220,112 @@ impl BlockStore {
         let marker = self.commit_marker_for_count(count)?;
         self.write_commit_marker_value(&marker)
     }
+    fn sync_commit_marker_file(path: &Path, parent: &Path) -> Result<()> {
+        Self::sync_commit_marker_file_after(path, parent, None)
+    }
+    /// Make the published marker and its directory entry durable. `fresh` is the temporary
+    /// this writer created and synced, with its post-sync metadata, when the rename just
+    /// published it. The file barrier repeats only when the published object is not
+    /// provably that already-durable descriptor; the directory barrier always runs.
+    fn sync_commit_marker_file_after(
+        path: &Path,
+        parent: &Path,
+        fresh: Option<&(std::fs::File, SecureMetadata)>,
+    ) -> Result<()> {
+        let persisted = std::fs::OpenOptions::new()
+            .read(true)
+            // FlushFileBuffers requires write access on Windows, even after a synced rename.
+            .write(cfg!(windows))
+            .open(path)
+            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        if !fresh.is_some_and(|(temporary, synced)| {
+            Self::published_marker_is_synced_original(temporary, synced, &persisted)
+        }) {
+            #[cfg(test)]
+            COMMIT_MARKER_FILE_SYNCS.with(|count| count.set(count.get() + 1));
+            persisted
+                .sync_all()
+                .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        }
+        #[cfg(test)]
+        if FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| {
+            let count = remaining.get();
+            remaining.set(count.saturating_sub(1));
+            count > 0
+        }) {
+            return Err(Error::IO(
+                std::io::Error::other("injected commit-marker directory sync failure"),
+                parent.to_path_buf(),
+            ));
+        }
+        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+        Ok(())
+    }
+    /// Whether the published marker is the temporary this writer synced, without a data
+    /// change since: the same single-link object (device and inode) as the synced descriptor,
+    /// with that descriptor's post-sync length and modification time (a rename changes only
+    /// the change time), and the opened path equal to the renamed descriptor. Any other
+    /// object, a second link or an unreadable metadata value keeps the original file barrier.
+    #[cfg(unix)]
+    fn published_marker_is_synced_original(
+        temporary: &std::fs::File,
+        synced: &SecureMetadata,
+        persisted: &std::fs::File,
+    ) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let (Ok(renamed), Ok(opened)) = (
+            secure_file_metadata::from_file(temporary),
+            secure_file_metadata::from_file(persisted),
+        ) else {
+            return false;
+        };
+        Kura::sidecar_metadata_same_object(synced, &renamed)
+            && synced.nlink() == 1
+            && synced.len() == renamed.len()
+            && synced.mtime() == renamed.mtime()
+            && synced.mtime_nsec() == renamed.mtime_nsec()
+            && Kura::sidecar_file_metadata_unchanged(&renamed, &opened)
+    }
+    #[cfg(not(unix))]
+    fn published_marker_is_synced_original(
+        _temporary: &std::fs::File,
+        _synced: &SecureMetadata,
+        _persisted: &std::fs::File,
+    ) -> bool {
+        false
+    }
+
+    // A visible rename can precede a failed file or directory sync, even
+    // across a process restart. Confirm it before adopting a writable tip.
+    fn confirm_commit_marker(&mut self, expected: &BlockStoreCommitMarker) -> Result<()> {
+        let path = self.commit_marker_path();
+        let parent = path.parent().ok_or_else(|| {
+            Error::IO(
+                std::io::Error::new(ErrorKind::InvalidInput, "commit marker has no parent"),
+                path.clone(),
+            )
+        })?;
+        Self::sync_commit_marker_file(&path, parent)?;
+        if self.read_commit_marker()?.as_ref() != Some(expected) {
+            return Err(Error::IO(
+                std::io::Error::new(ErrorKind::InvalidData, "commit marker changed during sync"),
+                path,
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_synced_commit_marker(
+        &mut self,
+        expected: &BlockStoreCommitMarker,
+    ) -> Result<Option<BlockStoreCommitMarker>> {
+        let marker = self.read_commit_marker()?;
+        // §13.4 HC816 tests visibility without a confirmed sync.
+        if marker.as_ref() == Some(expected) && !cfg!(all(test, sumeragi_core_mutation = "HC816")) {
+            self.confirm_commit_marker(expected)?;
+        }
+        Ok(marker)
+    }
     fn write_commit_marker_value(&mut self, marker: &BlockStoreCommitMarker) -> Result<()> {
         let path = self.commit_marker_path();
         if path.as_os_str().is_empty() {
@@ -9095,7 +9381,9 @@ impl BlockStore {
             ));
         }
         let temporary_path = path.with_extension("norito.tmp");
-        match std::fs::OpenOptions::new()
+        // A temporary this call created and synced keeps its descriptor and post-sync
+        // metadata across the rename; a retried temporary of unknown durability has none.
+        let fresh = match std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary_path)
@@ -9106,6 +9394,11 @@ impl BlockStore {
                     .and_then(|()| temporary.flush())
                     .and_then(|()| temporary.sync_all())
                     .map_err(|error| Error::IO(error, temporary_path.clone()))?;
+                // Only Unix compares the retained descriptor; elsewhere it closes here.
+                secure_file_metadata::from_file(&temporary)
+                    .ok()
+                    .filter(|_| cfg!(unix))
+                    .map(|synced| (temporary, synced))
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let existing = Self::read_bounded_commit_marker_bytes(&temporary_path)?
@@ -9127,21 +9420,13 @@ impl BlockStore {
                         temporary_path,
                     ));
                 }
+                None
             }
             Err(error) => return Err(Error::IO(error, temporary_path)),
-        }
+        };
         self.maybe_fail_commit_marker_after_temp_sync(&temporary_path)?;
         std::fs::rename(&temporary_path, &path).map_err(|error| Error::IO(error, path.clone()))?;
-        let persisted = std::fs::OpenOptions::new()
-            .read(true)
-            // FlushFileBuffers requires write access on Windows, even after a synced rename.
-            .write(cfg!(windows))
-            .open(&path)
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        persisted
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+        Self::sync_commit_marker_file_after(&path, parent, fresh.as_ref())?;
         let readback = Self::read_bounded_commit_marker_bytes(&path)?.ok_or_else(|| {
             Error::IO(
                 std::io::Error::new(
@@ -9247,6 +9532,9 @@ impl BlockStore {
         while candidate > 0 {
             match self.read_block_index(candidate - 1) {
                 Ok(index) => {
+                    if self.valid_checkpoint_omission(candidate, &index) {
+                        break;
+                    }
                     if index.is_evicted() {
                         if index.length == 0
                             || index.length > STRICT_INIT_MAX_BLOCK_BYTES
@@ -9409,13 +9697,14 @@ impl BlockStore {
                     marker.count.saturating_sub(1) * BlockIndex::SIZE,
                 ))
                 .map_err(|error| Error::IO(error, index_path.clone()))?;
-            let mut buffer = [0_u8; core::mem::size_of::<u64>()];
-            let index = BlockIndex::read(&mut index_file, &mut buffer).map_err(|_| {
+            let mut buffer = [0; BlockIndex::SIZE_USIZE];
+            index_file.read_exact(&mut buffer).map_err(|_| {
                 invalid(
                     index_path.clone(),
                     "Kura fast init could not read the committed tip index",
                 )
             })?;
+            let index = BlockIndex::from_bytes(&buffer);
             if index.length == 0 || index.length > STRICT_INIT_MAX_BLOCK_BYTES {
                 return Err(invalid(
                     index_path,
@@ -9441,6 +9730,39 @@ impl BlockStore {
         self.commit_marker_pending = None;
         self.fast_prevalidated_count = Some(marker.count);
         Ok(marker.count)
+    }
+    /// Decide whether Strict opening has an unpublished tail to reconcile. When the
+    /// tip ends at EOF, the later audit proves all retained intervals end at or
+    /// before EOF. Their maximum end therefore equals EOF even for nonmonotone
+    /// offsets. The clean path can omit the pre-truncation audit and extent scan.
+    fn prepare_strict_journals(&mut self, require_existing_files: bool) -> Result<()> {
+        Kura::reject_retired_snapshot_tail(&self.path_to_blockchain)?;
+        self.drop_cached_handles();
+        let marker = self.read_commit_marker()?;
+        if require_existing_files || marker.as_ref().is_some_and(|marker| marker.count > 0) {
+            self.require_existing_journal_bound_canonical_files()?;
+        }
+        if let Some(marker) = marker
+            && marker.count > 0
+            && marker.count.checked_mul(BlockIndex::SIZE) == Some(self.index_file_len()?)
+            && marker.count.checked_mul(SIZE_OF_BLOCK_HASH) == Some(self.hashes_file_len()?)
+        {
+            let tip = self.read_block_index(marker.count - 1)?;
+            let temp = self.commit_marker_path().with_extension("norito.tmp");
+            if !tip.is_evicted()
+                && (1..=STRICT_INIT_MAX_BLOCK_BYTES).contains(&tip.length)
+                && tip.start.checked_add(tip.length) == Some(self.data_file_len()?)
+                && matches!(secure_file_metadata::from_path(&temp), Err(error) if error.kind() == ErrorKind::NotFound)
+            {
+                self.validate_commit_marker_tip(&marker, marker.count)?;
+                self.confirm_commit_marker(&marker)?;
+                self.commit_marker_count = marker.count;
+                return Ok(());
+            }
+        }
+        // Includes evicted tips, unpublished marker/byte suffixes and fresh stores.
+        // Audit the original frames before the recovery path changes any journal.
+        self.create_files_if_they_do_not_exist()
     }
     fn init_commit_marker(&mut self) -> Result<()> {
         if self.path_to_blockchain.as_os_str().is_empty() {
@@ -9468,10 +9790,9 @@ impl BlockStore {
             // that would trim another committed body. Check the original frame
             // and hash correspondence before changing any journal bytes.
             let count = usize::try_from(marker.count)?;
-            let mut indices = vec![BlockIndex::default(); count];
-            self.read_block_indices(0, &mut indices)?;
             let hashes = self.read_block_hashes(0, count)?;
-            Kura::validate_committed_block_prefix(self, &indices, &hashes)?;
+            Kura::validate_committed_block_prefix(self, &hashes, None)?;
+            self.confirm_commit_marker(marker)?;
         }
         let data_backed_count = self.data_backed_count(logical_count, hashes_count)?;
         if existing_marker.is_none()
@@ -9609,7 +9930,7 @@ impl BlockStore {
                 Ok(())
             }
             Err(publication_error) => {
-                let readback = match self.read_commit_marker() {
+                let readback = match self.read_synced_commit_marker(&expected_marker) {
                     Ok(readback) => readback,
                     Err(readback_error) => {
                         self.commit_marker_pending = None;
@@ -9782,24 +10103,86 @@ impl BlockStore {
         if block_count == 0 {
             return Ok(());
         }
-        let start_location = start_block_height * BlockIndex::SIZE;
-        let required = BlockIndex::SIZE * block_count as u64;
         let index_file = self.ensure_index_file()?;
         let file_len = index_file.try_io(|f| f.metadata().map(|meta| meta.len()))?;
-        if start_location + required > file_len {
-            return Err(Error::OutOfBoundsBlockRead {
-                start_block_height,
-                block_count,
-            });
-        }
+        let (start_location, _) = block_hash_range::checked_journal_read_range(
+            start_block_height,
+            block_count,
+            BlockIndex::SIZE,
+            file_len,
+        )?;
         index_file.try_io(|file| {
             file.seek(SeekFrom::Start(start_location))?;
-            let mut buffer = [0; 8];
-            for current in dest_buffer.iter_mut() {
-                *current = BlockIndex::read(file, &mut buffer)?;
-            }
-            Ok(())
+            let mut entries = dest_buffer.iter_mut();
+            journal_scan::read_records(file, block_count, |bytes| {
+                *entries.next().expect("one slot per record") = BlockIndex::from_bytes(bytes);
+                Ok(())
+            })
         })?;
+        Ok(())
+    }
+    /// Read the original frame for the Strict audit, honoring verified checkpoint
+    /// omissions and missing DA custody. A missing body cannot populate a locator.
+    fn read_committed_slot<'a>(
+        &mut self,
+        height: u64,
+        slot: &BlockIndex,
+        data_len: u64,
+        buffer: &'a mut Vec<u8>,
+    ) -> Result<Option<&'a [u8]>> {
+        if self.valid_checkpoint_omission(height, slot) {
+            return Ok(None);
+        }
+        if slot.length == 0 || slot.length > STRICT_INIT_MAX_BLOCK_BYTES {
+            return Err(Error::CorruptedBlockLength {
+                length: slot.length,
+                limit: STRICT_INIT_MAX_BLOCK_BYTES,
+            });
+        }
+        if slot.is_evicted() {
+            let Some(bytes) = self.read_optional_da_cache(height)? else {
+                return Ok(None);
+            };
+            if u64::try_from(bytes.len())? != slot.length {
+                return Err(Error::CanonicalBlockWireMismatch { height });
+            }
+            *buffer = bytes;
+        } else {
+            if slot
+                .start
+                .checked_add(slot.length)
+                .is_none_or(|end| end > data_len)
+            {
+                return Err(Error::CorruptedBlockRange {
+                    start: slot.start,
+                    length: slot.length,
+                    data_len,
+                });
+            }
+            let length = usize::try_from(slot.length)?;
+            buffer.try_reserve(length.saturating_sub(buffer.len()))?;
+            buffer.resize(length, 0);
+            self.read_block_data(slot.start, buffer)?;
+        }
+        Ok(Some(buffer))
+    }
+    /// Visit each one-based height in order, retaining only one index window.
+    fn scan_index_prefix(
+        &mut self,
+        count: u64,
+        mut visit: impl FnMut(&mut Self, u64, &BlockIndex) -> Result<()>,
+    ) -> Result<()> {
+        const WINDOW: usize = journal_scan::BATCH_BYTES / BlockIndex::SIZE_USIZE;
+        let mut indices = [BlockIndex::default(); WINDOW];
+        let mut position = 0;
+        while position < count {
+            let len = usize::try_from((count - position).min(WINDOW as u64))?;
+            self.read_block_indices(position, &mut indices[..len])?;
+            for slot in &indices[..len] {
+                position += 1;
+                visit(self, position, slot)?;
+            }
+        }
         Ok(())
     }
     /// Call `read_block_indices` with a buffer of one.
@@ -9976,11 +10359,8 @@ impl BlockStore {
             ));
         }
         if marker.count > 0 {
-            let actual_tip = self
-                .read_block_hashes(marker.count.saturating_sub(1), 1)?
-                .first()
-                .copied();
-            if actual_tip != marker.tip_hash {
+            let actual_tip = self.read_block_hash(marker.count - 1)?;
+            if Some(actual_tip) != marker.tip_hash {
                 return Err(Error::IO(
                     std::io::Error::new(
                         ErrorKind::InvalidData,
@@ -9991,6 +10371,19 @@ impl BlockStore {
             }
         }
         Ok(marker.count)
+    }
+    /// Read one zero-based journal slot. Callers that need a durable hash first
+    /// validate the commit marker under the same store guard. The positional
+    /// read is independent of the stream cursor used by range readers.
+    fn read_block_hash(&mut self, position: u64) -> Result<HashOf<BlockHeader>> {
+        let hashes = self.ensure_hashes_file()?;
+        let file_len = hashes.try_io(|file| file.metadata().map(|meta| meta.len()))?;
+        let (offset, _) = checked_block_hash_read_range(position, 1, file_len)?;
+        hashes.try_io(|file| {
+            let mut bytes = [0; Hash::LENGTH];
+            iroha_fs::read_exact_at(file, &mut bytes, offset)?;
+            journal_scan::decode_hash(bytes)
+        })
     }
     /// Read a series of block hashes from the block hashes file
     ///
@@ -10010,18 +10403,10 @@ impl BlockStore {
         hashes.try_reserve(block_count)?;
         hashes_file.try_io(|file| {
             file.seek(SeekFrom::Start(start_location))?;
-            for _ in 0..block_count {
-                let mut buffer = [0; Hash::LENGTH];
-                file.read_exact(&mut buffer)?;
-                if buffer[Hash::LENGTH - 1] & 1 == 0 {
-                    return Err(std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "block hash journal entry lacks the canonical marker bit",
-                    ));
-                }
-                hashes.push(HashOf::from_untyped_unchecked(Hash::prehashed(buffer)));
-            }
-            Ok(())
+            journal_scan::read_records(file, block_count, |buffer: &[u8; Hash::LENGTH]| {
+                hashes.push(journal_scan::decode_hash(*buffer)?);
+                Ok(())
+            })
         })?;
         Ok(hashes)
     }
@@ -10054,21 +10439,19 @@ impl BlockStore {
     }
     fn data_end_for_index_prefix(&mut self, count: u64) -> Result<u64> {
         let mut data_end = 0u64;
-        for index_pos in 0..count {
-            let index = self.read_block_index(index_pos)?;
-            if index.is_evicted() {
-                continue;
+        self.scan_index_prefix(count, |store, height, index| {
+            if !index.is_evicted() && !store.valid_checkpoint_omission(height, index) {
+                let Some(end) = index.start.checked_add(index.length) else {
+                    return Err(Error::CorruptedBlockRange {
+                        start: index.start,
+                        length: index.length,
+                        data_len: store.data_file_len()?,
+                    });
+                };
+                data_end = data_end.max(end);
             }
-            let end = index
-                .start
-                .checked_add(index.length)
-                .ok_or(Error::CorruptedBlockRange {
-                    start: index.start,
-                    length: index.length,
-                    data_len: self.data_file_len()?,
-                })?;
-            data_end = data_end.max(end);
-        }
+            Ok(())
+        })?;
         Ok(data_end)
     }
     fn truncate_data_to_index(&mut self, count: u64) -> Result<()> {
@@ -10473,7 +10856,7 @@ impl BlockStore {
             let mut idx = start_height.saturating_sub(1);
             loop {
                 let entry = self.read_block_index(idx)?;
-                if !entry.is_evicted() {
+                if !entry.is_evicted() && !self.valid_checkpoint_omission(idx + 1, &entry) {
                     break entry.start.checked_add(entry.length).ok_or(
                         Error::CorruptedBlockRange {
                             start: entry.start,
@@ -10677,7 +11060,7 @@ impl BlockStore {
                 self.write_commit_marker_value(&stage.new_marker)
             })();
             if let Err(publication_error) = publication_result {
-                let marker = match self.read_commit_marker() {
+                let marker = match self.read_synced_commit_marker(&stage.new_marker) {
                     Ok(marker) => marker,
                     Err(marker_error) => {
                         self.commit_marker_pending = None;

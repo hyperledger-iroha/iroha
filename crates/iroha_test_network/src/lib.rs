@@ -17,7 +17,8 @@ pub use disposable_rotation_ceremony::{
     DisposableGenesisConfigSeat, DisposableGenesisDkgOutput, DisposablePendingCustodyInput,
     DisposablePreparedBeaconCustody, DisposableRetainedBeaconCredential,
     DisposableRotationDkgOutput, DisposableRotationProofInput, DisposableRotationSeatOutput,
-    GenesisDkgRunConfig, prepare_disposable_pending_custody, run_disposable_genesis_dkg,
+    GenesisDkgRunConfig, prepare_disposable_pending_custody,
+    reserve_disposable_ceremony_descriptors, run_disposable_genesis_dkg,
     run_disposable_genesis_dkg_from_configs, run_disposable_rotation_dkg,
 };
 mod development_process;
@@ -42,7 +43,6 @@ pub use config::chain_id;
 pub use config::genesis_participant_committee_key_instructions;
 use core::{fmt, future::Future, time::Duration};
 pub use dedicated_read::read_on_dedicated_thread;
-use fslock::LockFile;
 use fslock_ports::AllocatedPort;
 use futures::{prelude::*, stream::FuturesUnordered};
 use iroha::data_model::sumeragi::SumeragiStatus;
@@ -104,6 +104,7 @@ use iroha_model_base::topology::LaneId;
 use iroha_model_base::topology::{
     MAX_VALIDATORS_PER_HEIGHT, MIN_VALIDATORS_PER_HEIGHT, is_valid_committee_size,
 };
+use iroha_primitives::nonzero;
 use iroha_primitives::{
     addr::{SocketAddr, socket_addr},
     json::Json,
@@ -114,7 +115,6 @@ use iroha_test_samples::{
     SAMPLE_GENESIS_ACCOUNT_KEYPAIR,
 };
 use iroha_torii_shared::status::Status;
-use nonzero_ext::nonzero;
 use norito::json::{self, Value as JsonValue};
 pub use private_settlement_route_control::{
     PrivateSettlementRouteControl, PrivateSettlementRouteControlAck,
@@ -190,11 +190,14 @@ pub use crate::config::genesis as genesis_factory;
 /// normalizes and pre-executes the block under that fully merged configuration
 /// before publishing identical prepared bytes to every peer. The returned block
 /// is not prepared genesis on its own.
+/// `staking_policy` is the caller's complete original monetary policy; validator
+/// registration plans must use its asset and custody accounts.
 pub fn unexecuted_genesis_factory_with_post_topology(
     extra_transactions: Vec<Vec<InstructionBox>>,
     post_topology_transactions: Vec<Vec<InstructionBox>>,
     topology: UniqueVec<PeerId>,
     topology_entries: Vec<GenesisTopologyEntry>,
+    staking_policy: PublicLaneStakingPolicy,
 ) -> GenesisBlock {
     crate::config::genesis_unexecuted_with_keypair_and_post_topology(
         extra_transactions,
@@ -202,7 +205,7 @@ pub fn unexecuted_genesis_factory_with_post_topology(
         topology,
         topology_entries,
         SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
-        config::default_test_network_staking_policy(),
+        staking_policy,
     )
 }
 
@@ -503,8 +506,10 @@ const LOCALNET_BLOCK_CADENCE: Duration = Duration::from_millis(333);
 // Sumeragi default, used only when the builder is explicitly told to keep it.
 const DEFAULT_BLOCK_CADENCE: Duration =
     Duration::from_millis(iroha_config::parameters::defaults::sumeragi::BLOCK_CADENCE_MS);
-// Allow generous shutdowns in multi-peer tests; peers may need to flush logs and close streams.
+// Leave time inside the outer join deadline to reap the child and finish its log tasks.
 const PEER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const PEER_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(18);
+const PEER_FORCED_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const STORAGE_LISTING_LIMIT: usize = 8;
 const SNAPSHOT_MESSAGE_SNIPPET_MAX_CHARS: usize = 512;
@@ -1359,6 +1364,17 @@ fn lock_path(cache_dir: &Path, pkg: &str, profile: &str) -> PathBuf {
 fn global_build_lock_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("cargo-build.lock")
 }
+/// Open, creating if needed, an advisory lock file that serializes child builds.
+///
+/// [`fs::File::lock`] takes the exclusive lock; it is released by [`fs::File::unlock`] or
+/// when the handle is dropped. Nothing is written to the file.
+fn open_build_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+    options.open(path)
+}
 fn is_rustc_metadata_mismatch(output: &str) -> bool {
     // Top-level builds occasionally trip over stale/corrupted `target` artifacts (e.g. after
     // toolchain upgrades or interrupted builds). Cleaning the target dir and retrying once is a
@@ -1928,7 +1944,7 @@ fn ensure_binary_fresh(
         .wrap_err_with(|| eyre!("Failed to prepare build cache directory {cache_dir:?}"))?;
     let stamp_path = stamp_path(&cache_dir, pkg, profile);
     let lock_path = lock_path(&cache_dir, pkg, profile);
-    let mut lock = LockFile::open(&lock_path)
+    let lock = open_build_lock_file(&lock_path)
         .wrap_err_with(|| eyre!("Failed to open build lock at {lock_path:?}"))?;
     lock.lock()
         .wrap_err_with(|| eyre!("Failed to acquire build lock for {pkg}"))?;
@@ -1955,7 +1971,7 @@ fn ensure_binary_fresh(
     if needs_build {
         tracing::info!(%name, %pkg, %profile, "building `{name}` for tests");
         let build_lock_path = global_build_lock_path(&cache_dir);
-        let mut build_lock = LockFile::open(&build_lock_path)
+        let build_lock = open_build_lock_file(&build_lock_path)
             .wrap_err_with(|| eyre!("Failed to open build lock at {build_lock_path:?}"))?;
         build_lock
             .lock()
@@ -2851,6 +2867,29 @@ impl Network {
     /// Path to the temporary directory holding configs and logs for this network.
     pub fn env_dir(&self) -> &Path {
         &self.env.dir
+    }
+    /// Bind a late peer's clients to this network's immutable genesis identity.
+    ///
+    /// The peer must have been built in this network's environment and must not
+    /// already be attached. This copies the original client deadline policy;
+    /// each peer retains its own endpoint and operator key. It does not register,
+    /// start, or add the peer to any validator roster.
+    ///
+    /// # Errors
+    /// Returns an error for a foreign environment or an already attached peer.
+    pub fn attach_peer_client_context(&self, peer: &NetworkPeer) -> Result<()> {
+        color_eyre::eyre::ensure!(
+            peer.dir.parent() == Some(self.env.dir.as_path()),
+            "late peer must belong to this network's environment"
+        );
+        let identity = self.peers[0]
+            .client_config
+            .get()
+            .expect("built network must have its signed genesis client identity")
+            .clone();
+        peer.client_config
+            .set(identity)
+            .map_err(|_| eyre!("late peer client context is already attached"))
     }
     #[cfg(test)]
     fn consensus_bootstrap_profile(&self) -> ConsensusBootstrapProfile {
@@ -4409,7 +4448,8 @@ async fn drain_log_lines<R, F>(
         error!(?err, log = label, "flushing log file failed");
     }
     if let Some(notify) = ready_notify {
-        notify.notify_waiters();
+        // The sole exit monitor can start waiting after EOF; retain its completion permit.
+        notify.notify_one();
     }
 }
 /// Bounded recipe for adding signed, non-voting P2P observers to a test network.
@@ -7971,7 +8011,7 @@ pub enum PeerLifecycleEvent {
     ServerStarted,
     /// Process terminated
     Terminated { status: ExitStatus },
-    /// Process was killed
+    /// Forced termination was requested successfully on the original child.
     Killed,
     /// Caught a related pipeline event
     BlockApplied { height: u64 },
@@ -7986,6 +8026,9 @@ struct PeerStartContext {
     kura_store_dir_key: String,
     kura_store_dir: PathBuf,
     kura_store_dir_value: String,
+    /// Whether the daemon was started with `--sora`, which the configuration loader also
+    /// receives.
+    sora_profile: bool,
 }
 fn parameter_origin_to_string(origin: &ParameterOrigin) -> String {
     match origin {
@@ -8185,13 +8228,35 @@ impl NetworkPeer {
         genesis: Option<&GenesisBlock>,
     ) -> Result<()> {
         let genesis = PreparedPeerGenesis::prepare_optional(genesis).await?;
-        self.start_prepared(config_layers, genesis.as_ref()).await
+        self.start_prepared(config_layers, genesis.as_ref(), None)
+            .await
+    }
+
+    /// Restart this stopped development seat with an independently built daemon on its retained ports.
+    /// The ordinary peer, provider broker and local consensus-custody startup rules still apply.
+    ///
+    /// # Errors
+    /// A release invocation, fresh or running seat, invalid executable or process startup fails.
+    pub async fn restart_with_development_daemon<T: AsRef<Table>>(
+        &self,
+        config_layers: impl Iterator<Item = T>,
+        daemon: &Path,
+    ) -> Result<()> {
+        if self.is_running() || self.runs_count.load(Ordering::Relaxed) == 0 {
+            return Err(eyre!(
+                "a comparison daemon requires a stopped, previously started seat"
+            ));
+        }
+        let program = resolve_development_binary(daemon)?;
+        self.start_prepared(config_layers, None, Some(program))
+            .await
     }
 
     async fn start_prepared<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
         genesis: Option<&PreparedPeerGenesis>,
+        comparison: Option<ResolvedProgram>,
     ) -> Result<()> {
         let storage_layers: Vec<Table> =
             config_layers.map(|layer| layer.as_ref().clone()).collect();
@@ -8227,6 +8292,7 @@ impl NetworkPeer {
             *probe = PeerStartupProbe::default();
         }
         let config_layers: Vec<Table> = storage_layers;
+        let use_sora_profile = config_requires_sora_profile(&config_layers);
         let config_path = self
             .write_run_config(
                 config_layers.iter().map(Cow::Borrowed),
@@ -8256,13 +8322,17 @@ impl NetworkPeer {
                 kura_store_dir_key: storage_dir_key,
                 kura_store_dir: storage_dir.clone(),
                 kura_store_dir_value: storage_dir_value,
+                sora_profile: use_sora_profile,
             });
         }
-        let use_sora_profile = config_requires_sora_profile(&config_layers);
-        let irohad = self.program.resolve_async().await?;
-        let irohad =
-            revalidate_release_prebuilt_binary(self.program.release_prebuilt_binary(), &irohad)?
-                .unwrap_or(irohad);
+        let explicit_comparison = comparison.is_some();
+        let irohad = if let Some(program) = comparison {
+            program
+        } else {
+            let program = self.program.resolve_async().await?;
+            revalidate_release_prebuilt_binary(self.program.release_prebuilt_binary(), &program)?
+                .unwrap_or(program)
+        };
         #[cfg(unix)]
         let broker_child = self
             .spawn_disposable_runtime_provider_broker(run_num)
@@ -8322,7 +8392,11 @@ impl NetworkPeer {
         };
         let mut child = match make_irohad_command(&irohad)?.spawn_async() {
             Ok(child) => child,
-            Err(err) if err.kind() == ErrorKind::NotFound && !irohad.is_release() => {
+            Err(err)
+                if err.kind() == ErrorKind::NotFound
+                    && !irohad.is_release()
+                    && !explicit_comparison =>
+            {
                 warn!(
                     binary = %irohad.diagnostic_path()?.display(),
                     "cached `iroha3d` path vanished before spawn; rebuilding and retrying once"
@@ -8399,7 +8473,7 @@ impl NetworkPeer {
                     Ok(file) => file,
                     Err(err) => {
                         error!(?err, ?log_path, "failed to create stderr log file");
-                        stderr_log_ready.notify_waiters();
+                        stderr_log_ready.notify_one();
                         return;
                     }
                 };
@@ -8844,24 +8918,8 @@ impl NetworkPeer {
         };
         if timeout(PEER_SHUTDOWN_TIMEOUT, join_all).await.is_err() {
             warn!("timed out waiting for peer tasks; aborting remaining tasks");
-            if let Some(pid) = run.pid.filter(|pid| *pid > 0) {
-                #[cfg(target_family = "unix")]
-                {
-                    use nix::{sys::signal, unistd::Pid};
-                    if let Err(err) =
-                        signal::kill(Pid::from_raw(pid as i32), signal::Signal::SIGKILL)
-                    {
-                        warn!(pid, error = %err, "failed to force-kill hung peer process");
-                    }
-                }
-                #[cfg(not(target_family = "unix"))]
-                {
-                    warn!(
-                        pid,
-                        "unable to force-kill hung peer process on this platform"
-                    );
-                }
-            }
+            // A log task can outlive a reaped child. Aborting the monitor drops the
+            // original kill-on-drop child and leaves any subsequently reused PID alone.
             run.tasks.abort_all();
             let drain_aborted = async {
                 while let Some(res) = run.tasks.join_next().await {
@@ -8931,7 +8989,7 @@ impl NetworkPeer {
     ) -> Result<()> {
         let mut events = self.events();
         let has_genesis = genesis.is_some();
-        self.start_prepared(config_layers, genesis).await?;
+        self.start_prepared(config_layers, genesis, None).await?;
         let context = self
             .startup_context_summary()
             .unwrap_or_else(|| "<startup context not initialized>".to_string());
@@ -9140,6 +9198,16 @@ impl NetworkPeer {
     pub fn torii_url(&self) -> String {
         format!("http://{}", self.api_address())
     }
+    /// Configuration file of this peer's latest start and whether that start passed
+    /// `--sora`, so a test can load the configuration the daemon loaded. `None` before
+    /// the first start.
+    pub fn latest_start_config(&self) -> Option<(PathBuf, bool)> {
+        self.start_context.lock().ok().and_then(|context| {
+            context
+                .as_ref()
+                .map(|context| (context.config_path.clone(), context.sora_profile))
+        })
+    }
     /// Path to this peer's Kura store directory.
     ///
     /// By default tests configure Kura with `store_dir = "./storage"` relative to the peer run dir.
@@ -9268,6 +9336,13 @@ impl NetworkPeer {
         let status_timeout = policy.status_timeout;
         let request_timeout = policy.request_timeout;
         let ttl = policy.ttl;
+        // The client key is derived from the private key the caller holds; it
+        // must be the account's single key (`AccountId::new(key) == account`,
+        // `specs/account_id_commitment.md` section 6.2).
+        let public_key = PublicKey::from(account_private_key.clone());
+        account_id
+            .bind_signer_key(&public_key)
+            .expect("client account must be the single key of its private key");
         let config = ConfigReader::new()
             .without_env()
             .with_toml_source(TomlSource::inline(
@@ -9278,10 +9353,7 @@ impl NetworkPeer {
                         ["account", "chain_discriminant"],
                         i64::from(identity.chain_discriminant),
                     )
-                    .write(
-                        ["account", "public_key"],
-                        account_id.expect_single_signatory().to_string(),
-                    )
+                    .write(["account", "public_key"], public_key.to_string())
                     .write(
                         ["account", "private_key"],
                         ExposedPrivateKey(account_private_key.clone()).to_string(),
@@ -9386,6 +9458,12 @@ impl NetworkPeer {
             .lock()
             .ok()
             .and_then(|probe| probe.last_status.as_ref().map(|snapshot| snapshot.peers))
+    }
+    /// Run identifier carried by the live stderr stream of this peer.
+    /// Directory entries alone do not establish ownership of a current run.
+    pub fn live_log_run(&self) -> Option<usize> {
+        let live = self.stderr_live.lock().ok()?;
+        live.run_id.filter(|_| self.is_running())
     }
     /// Path to the most recent stdout log file for this peer run, if any.
     pub fn latest_stdout_log_path(&self) -> Option<PathBuf> {
@@ -9730,6 +9808,58 @@ impl PartialEq for NetworkPeer {
         self.key_pair.eq(&other.key_pair)
     }
 }
+/// Adjectives for generated peer names: lowercase ASCII words without separators.
+const PEER_NAME_ADJECTIVES: [&str; 100] = [
+    "able", "agile", "amber", "ample", "azure", "balmy", "bold", "brave", "breezy", "bright",
+    "brisk", "calm", "candid", "cheery", "civic", "clear", "clever", "cosmic", "crisp", "curious",
+    "dapper", "daring", "deft", "eager", "early", "earnest", "easy", "elated", "epic", "even",
+    "fair", "fancy", "fast", "fearless", "fluent", "frank", "free", "fresh", "gentle", "glad",
+    "golden", "grand", "happy", "hardy", "hearty", "honest", "humble", "ideal", "jolly", "jovial",
+    "keen", "kind", "lively", "loyal", "lucid", "lucky", "merry", "mellow", "mighty", "modest",
+    "neat", "nimble", "noble", "open", "patient", "peppy", "placid", "plucky", "polite", "proud",
+    "quick", "quiet", "radiant", "rapid", "ready", "regal", "robust", "rosy", "rugged", "sage",
+    "serene", "sharp", "shiny", "silent", "sleek", "smart", "snug", "solid", "spry", "stable",
+    "steady", "sturdy", "sunny", "swift", "tidy", "tranquil", "trusty", "vivid", "warm", "witty",
+];
+/// Nouns for generated peer names: lowercase ASCII words without separators.
+const PEER_NAME_NOUNS: [&str; 100] = [
+    "acorn", "alpaca", "anchor", "badger", "beacon", "beaver", "bison", "breeze", "brook",
+    "canyon", "cedar", "comet", "condor", "coral", "cougar", "coyote", "crane", "creek", "cricket",
+    "dolphin", "dune", "eagle", "ember", "falcon", "fern", "finch", "fjord", "forest", "fox",
+    "gazelle", "geyser", "glacier", "grove", "harbor", "hawk", "heron", "hill", "ibis", "island",
+    "jaguar", "kestrel", "koala", "lagoon", "lark", "lemur", "lily", "lynx", "maple", "meadow",
+    "meteor", "mink", "moose", "nebula", "newt", "oak", "ocelot", "orca", "osprey", "otter", "owl",
+    "panda", "pebble", "pelican", "pine", "plover", "pond", "puffin", "quail", "quasar", "raven",
+    "reef", "ridge", "river", "robin", "salmon", "sparrow", "spruce", "stork", "summit", "swan",
+    "thrush", "tiger", "trout", "tulip", "tundra", "valley", "violet", "walrus", "willow", "wolf",
+    "wombat", "wren", "yak", "zebra", "orchid", "aspen", "birch", "cobra", "delta", "egret",
+];
+/// Number of distinct adjective/noun peer names.
+const PEER_NAME_PAIRS: usize = PEER_NAME_ADJECTIVES.len() * PEER_NAME_NOUNS.len();
+/// Step between consecutive peer names; coprime with [`PEER_NAME_PAIRS`] so the sequence
+/// visits every pair before repeating.
+const PEER_NAME_STRIDE: usize = 7_919;
+/// Two-word peer name, such as `brisk_otter`, used for logs and the peer directory.
+///
+/// Names follow one per-process sequence that starts at a random pair and visits every
+/// adjective/noun pair once before repeating, so peers created by one process (and therefore
+/// inside one network directory) receive distinct names.
+fn generate_peer_name() -> String {
+    static NEXT_PEER_NAME: std::sync::LazyLock<std::sync::atomic::AtomicUsize> =
+        std::sync::LazyLock::new(|| {
+            std::sync::atomic::AtomicUsize::new(rand::random_range(0..PEER_NAME_PAIRS))
+        });
+    peer_name(NEXT_PEER_NAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+/// Peer name at position `index` of the [`generate_peer_name`] sequence.
+fn peer_name(index: usize) -> String {
+    let pair = (index % PEER_NAME_PAIRS) * PEER_NAME_STRIDE % PEER_NAME_PAIRS;
+    format!(
+        "{}_{}",
+        PEER_NAME_ADJECTIVES[pair / PEER_NAME_NOUNS.len()],
+        PEER_NAME_NOUNS[pair % PEER_NAME_NOUNS.len()]
+    )
+}
 pub struct NetworkPeerBuilder {
     mnemonic: String,
     seed: Option<Vec<u8>>,
@@ -9740,10 +9870,9 @@ impl NetworkPeerBuilder {
     #[allow(clippy::new_without_default)] // has side effects
     pub fn new() -> Self {
         Self {
-            // `petname` may occasionally yield multi-word parts or stray newline characters.
-            // Replace all whitespace with underscores to conform to `Name` restrictions.
-            mnemonic: petname::petname(2, "_")
-                .unwrap()
+            // Peer names become directory names and must conform to `Name` restrictions;
+            // replace any whitespace with underscores.
+            mnemonic: generate_peer_name()
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join("_"),
@@ -10066,9 +10195,6 @@ impl PeerExit {
     async fn shutdown_or_kill(&mut self) -> Result<ExitStatus> {
         #[cfg(unix)]
         use nix::{sys::signal, unistd::Pid};
-        const TIMEOUT: Duration = Duration::from_secs(5);
-        #[cfg(unix)]
-        const QUIT_GRACE: Duration = Duration::from_secs(1);
         self.is_normal_shutdown_started
             .store(true, Ordering::Relaxed);
         if let Some(status) = self
@@ -10090,11 +10216,16 @@ impl PeerExit {
         #[cfg(unix)]
         {
             self.span.in_scope(|| info!("sending SIGTERM"));
-            signal::kill(
+            let sent = signal::kill(
                 Pid::from_raw(self.child.id().expect("checked child id above") as i32),
                 signal::Signal::SIGTERM,
-            )
-            .wrap_err("failed to send SIGTERM")?;
+            );
+            if let Some(status) = self
+                .observe_term_race(sent, PEER_GRACEFUL_EXIT_TIMEOUT)
+                .await?
+            {
+                return Ok(status);
+            }
         }
         #[cfg(windows)]
         {
@@ -10106,36 +10237,65 @@ impl PeerExit {
                 .in_scope(|| info!("closing original peer input for graceful shutdown"));
             drop(input);
         }
-        if let Ok(status) = timeout(TIMEOUT, self.child.wait()).await {
+        if let Ok(status) = timeout(PEER_GRACEFUL_EXIT_TIMEOUT, self.child.wait()).await {
             self.span.in_scope(|| info!("exited gracefully"));
             return status.wrap_err("wait failure");
         };
-        // If graceful shutdown stalls, attempt to capture a backtrace (where supported).
-        #[cfg(target_family = "unix")]
-        if let Some(pid) = self.child.id() {
-            if let Err(err) = signal::kill(Pid::from_raw(pid as i32), signal::Signal::SIGQUIT)
-                .map_err(Report::from)
-            {
-                self.span
-                    .in_scope(|| warn!(?err, pid, "failed to send SIGQUIT before killing"));
-            } else {
-                self.span
-                    .in_scope(|| debug!(pid, "sent SIGQUIT to peer for diagnostics"));
-                if let Ok(status) = timeout(QUIT_GRACE, self.child.wait()).await {
-                    self.span.in_scope(|| info!("exited after SIGQUIT"));
-                    return status.wrap_err("wait failure");
-                }
-            }
+        // A validator may hold signing material. Escalate on the original handle
+        // without requesting a diagnostic core dump.
+        if let Some(status) = self
+            .child
+            .try_wait()
+            .wrap_err("poll before forced shutdown")?
+        {
+            return Ok(status);
         }
         self.span
-            .in_scope(|| warn!("process didn't terminate after {TIMEOUT:?}, killing"));
-        timeout(TIMEOUT, async move {
-            self.child.kill().await.expect("not a recoverable failure");
-            self.child.wait().await
-        })
-        .await
-        .wrap_err("child did not terminate after forced shutdown")?
-        .wrap_err("wait failure")
+            .in_scope(|| warn!("peer exceeded its graceful shutdown deadline, killing"));
+        let sent = self.child.start_kill();
+        self.observe_forced_shutdown(sent).await
+    }
+
+    #[cfg(unix)]
+    async fn observe_term_race(
+        &mut self,
+        sent: nix::Result<()>,
+        deadline: Duration,
+    ) -> Result<Option<ExitStatus>> {
+        match sent {
+            // The original can exit between try_wait and TERM. Only its own
+            // bounded wait (including release revalidation) can supply a status.
+            Err(nix::errno::Errno::ESRCH) => timeout(deadline, self.child.wait())
+                .await
+                .wrap_err("original peer was not observed terminal after SIGTERM returned ESRCH")?
+                .wrap_err("wait after SIGTERM returned ESRCH")
+                .map(Some),
+            other => other.wrap_err("failed to send SIGTERM").map(|()| None),
+        }
+    }
+
+    async fn observe_forced_shutdown(&mut self, sent: std::io::Result<()>) -> Result<ExitStatus> {
+        match sent {
+            Ok(()) => {
+                // On Windows the root may already have exited successfully while
+                // another member of its Job needed forced termination.
+                let _ = self.events.send(PeerLifecycleEvent::Killed);
+            }
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(nix::libc::ESRCH) => {}
+            Err(error) => {
+                if let Some(status) = self.child.try_wait().wrap_err_with(|| {
+                    format!("failed to observe original peer after termination failed: {error}")
+                })? {
+                    return Ok(status);
+                }
+                return Err(error).wrap_err("failed to terminate original peer");
+            }
+        }
+        timeout(PEER_FORCED_EXIT_TIMEOUT, self.child.wait())
+            .await
+            .wrap_err("child did not terminate after forced shutdown")?
+            .wrap_err("wait failure")
     }
     fn dump_last_stderr(&self) {
         let guard = self
@@ -10307,6 +10467,11 @@ mod tests {
     fn lock_env_guard(mutex: &'static AsyncMutex<()>) -> AsyncMutexGuard<'static, ()> {
         mutex.blocking_lock()
     }
+    /// Hold the network permit environment unchanged, for example while spawning a child
+    /// test process that must inherit this process's own permit settings.
+    pub(crate) fn lock_network_permit_env() -> AsyncMutexGuard<'static, ()> {
+        lock_env_guard(&NETWORK_PERMIT_ENV_GUARD)
+    }
     async fn lock_env_guard_async(mutex: &'static AsyncMutex<()>) -> AsyncMutexGuard<'static, ()> {
         mutex.lock().await
     }
@@ -10320,6 +10485,36 @@ mod tests {
             eprintln!("skipping {test_name}: environment denies binding TCP sockets on 127.0.0.1");
             true
         }
+    }
+    #[tokio::test]
+    async fn stderr_completion_survives_exit_monitor_starting_after_eof() {
+        use futures::FutureExt as _;
+
+        let directory = tempdir().expect("temporary stderr directory");
+        let path = directory.path().join("stderr.log");
+        let file = File::create(&path).await.expect("stderr file");
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer
+            .write_all(b"startup rejected\n")
+            .await
+            .expect("stderr line");
+        drop(writer);
+        let (_fatal_tx, fatal_rx) = watch::channel(false);
+        let ready = Arc::new(Notify::new());
+        drain_log_lines(
+            reader,
+            file,
+            fatal_rx,
+            Arc::new(AtomicBool::new(true)),
+            |_| {},
+            Some(Arc::clone(&ready)),
+            "stderr",
+        )
+        .await;
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"startup rejected\n");
+        // Child exit may be observed after EOF: completion must already be ready
+        // when the sole exit monitor first polls, without waiting for its deadline.
+        assert!(ready.notified().now_or_never().is_some());
     }
     fn set_env_var<K, V>(key: K, value: V)
     where
@@ -11745,10 +11940,15 @@ mod tests {
                 kura_store_dir_key: "kura.store_dir".to_string(),
                 kura_store_dir: custom_storage_dir.clone(),
                 kura_store_dir_value: custom_storage_dir.display().to_string(),
+                sora_profile: true,
             });
         }
         assert!(peer.has_committed_block(1));
         assert!(!peer.has_committed_block(2));
+        assert_eq!(
+            peer.latest_start_config(),
+            Some((peer.dir.join("run-1-config.toml"), true))
+        );
     }
     #[test]
     fn detect_block_height_ignores_uncommitted_lane_pipeline_index() {
@@ -15293,6 +15493,60 @@ mod tests {
         assert!(builder.mnemonic.chars().all(|c| !c.is_whitespace()));
     }
     #[test]
+    fn peer_name_words_are_unique_lowercase_ascii() {
+        for words in [PEER_NAME_ADJECTIVES, PEER_NAME_NOUNS] {
+            let unique: HashSet<&str> = words.iter().copied().collect();
+            assert_eq!(unique.len(), words.len(), "peer-name words must be unique");
+            for word in words {
+                assert!(
+                    !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase()),
+                    "peer-name word {word:?} must be lowercase ASCII letters"
+                );
+            }
+        }
+    }
+    #[test]
+    fn peer_name_sequence_visits_every_pair_before_repeating() {
+        let mut seen = HashSet::new();
+        for index in 0..PEER_NAME_PAIRS {
+            let name = peer_name(index);
+            let (adjective, noun) = name.split_once('_').expect("two words joined by `_`");
+            assert!(PEER_NAME_ADJECTIVES.contains(&adjective), "{name}");
+            assert!(PEER_NAME_NOUNS.contains(&noun), "{name}");
+            assert!(seen.insert(name), "peer name repeated at index {index}");
+        }
+        assert_eq!(peer_name(PEER_NAME_PAIRS), peer_name(0));
+    }
+    #[test]
+    fn generated_peer_names_are_distinct_two_word_names() {
+        let first = generate_peer_name();
+        let second = generate_peer_name();
+        assert_ne!(first, second);
+        for name in [first, second] {
+            let (adjective, noun) = name.split_once('_').expect("two words joined by `_`");
+            assert!(PEER_NAME_ADJECTIVES.contains(&adjective), "{name}");
+            assert!(PEER_NAME_NOUNS.contains(&noun), "{name}");
+        }
+    }
+    #[test]
+    fn build_lock_file_is_exclusive_until_unlocked_or_dropped() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cargo-build.lock");
+        let holder = open_build_lock_file(&path).unwrap();
+        holder.lock().unwrap();
+        let contender = open_build_lock_file(&path).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        holder.unlock().unwrap();
+        contender.try_lock().unwrap();
+        drop(contender);
+        let reopened = open_build_lock_file(&path).unwrap();
+        reopened.try_lock().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    }
+    #[test]
     fn checked_key_pair_from_seed_uses_checked_derivation() {
         assert_eq!(
             checked_key_pair_from_seed(vec![1; 32], Algorithm::Ed25519).algorithm(),
@@ -15869,7 +16123,7 @@ mod tests {
     fn program_spec_irohad_includes_features_from_env() {
         let _guard = lock_env_guard(&PROGRAM_BIN_ENV_GUARD);
         let old_env = env::var(super::PROGRAM_IROHAD_FEATURES_ENV).ok();
-        set_env_var(super::PROGRAM_IROHAD_FEATURES_ENV, "zk-stark");
+        set_env_var(super::PROGRAM_IROHAD_FEATURES_ENV, "fastpq-gpu");
         let spec = Program::Irohad.spec();
         let args: Vec<String> = spec
             .build_args
@@ -15877,7 +16131,7 @@ mod tests {
             .map(|arg| arg.to_string_lossy().to_string())
             .collect();
         assert!(args.contains(&"--features".to_string()));
-        assert!(args.contains(&"zk-stark".to_string()));
+        assert!(args.contains(&"fastpq-gpu".to_string()));
         if let Some(v) = old_env {
             set_env_var(super::PROGRAM_IROHAD_FEATURES_ENV, v);
         } else {
@@ -15982,7 +16236,7 @@ mod tests {
         assert_eq!(config.account, *BOB_ID);
         assert_eq!(
             config.key_pair.public_key(),
-            BOB_ID.expect_single_signatory()
+            iroha_test_samples::BOB_KEYPAIR.public_key()
         );
         assert_eq!(config.operator_key_pair.as_ref(), Some(&peer.key_pair));
         assert_eq!(config.network_id, network.network_id());
@@ -16010,6 +16264,14 @@ mod tests {
         );
         assert_eq!(blocking.client().network_id(), client.network_id());
         assert_eq!(blocking.client().endpoint(), client.endpoint());
+    }
+    #[test]
+    #[should_panic(expected = "client account must be the single key of its private key")]
+    fn peer_async_client_factory_refuses_a_key_that_is_not_the_account_key() {
+        let network = build_with_isolated_permit(NetworkBuilder::new().with_peers(4));
+        let peer = &network.peers()[0];
+        let foreign = iroha_test_samples::ALICE_KEYPAIR.private_key().clone();
+        let _ = peer.async_client_for(&BOB_ID, foreign);
     }
     #[test]
     fn http_start_gate_requires_http_source() {
@@ -16135,6 +16397,7 @@ mod tests {
                         Vec::new(),
                         topology,
                         pops,
+                        config::default_test_network_staking_policy(),
                     )
                 },
             ));
@@ -16158,6 +16421,7 @@ mod tests {
             Vec::new(),
             recorded,
             recorded_pops,
+            config::default_test_network_staking_policy(),
         );
         assert!(
             !expected.0.has_results(),
@@ -16199,6 +16463,7 @@ mod tests {
                     Vec::new(),
                     topology,
                     pops,
+                    config::default_test_network_staking_policy(),
                 )
             });
         let network = build_with_isolated_permit(builder);
@@ -16291,6 +16556,7 @@ mod tests {
                         vec![registrations],
                         topology,
                         pops,
+                        config::default_test_network_staking_policy(),
                     )
                 },
             );
@@ -16519,6 +16785,24 @@ mod tests {
     }
     include!("lib/kura_restart_storage_test.rs");
     #[test]
+    fn live_log_run_uses_stream_identity_and_requires_a_running_peer() -> Result<()> {
+        let root = tempdir()?;
+        let env = Environment {
+            dir: root.path().to_path_buf(),
+        };
+        let peer = NetworkPeer::builder().build(&env);
+        fs::write(peer.dir.join("run-99-stderr.log"), b"foreign")?;
+        assert_eq!(peer.live_log_run(), None);
+        peer.stderr_live.lock().unwrap().reset(2);
+        assert_eq!(peer.live_log_run(), None);
+        peer.is_running.store(true, Ordering::Relaxed);
+        assert_eq!(peer.live_log_run(), Some(2));
+        peer.is_running.store(false, Ordering::Relaxed);
+        assert_eq!(peer.live_log_run(), None);
+        Ok(())
+    }
+
+    #[test]
     fn restart_genesis_file_reuses_latest_run_genesis_when_available() -> Result<()> {
         let root = tempdir()?;
         let env = Environment {
@@ -16546,7 +16830,14 @@ mod tests {
         assert_eq!(peer.restart_genesis_file(false), Some(later_genesis_path));
         Ok(())
     }
-    fn parse_peer_run_config(path: &Path) -> Result<iroha_config::parameters::actual::Root> {
+    /// The genesis anchor of a peer run config, resolved exactly as the node resolves it.
+    ///
+    /// The resolved config stays in this frame: an unoptimized async caller would keep one
+    /// stack slot per inline config temporary, which overflows the ordinary 2 MiB stack.
+    #[inline(never)]
+    fn peer_run_config_expected_hash(
+        path: &Path,
+    ) -> Result<iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>> {
         let reader = ConfigReader::new()
             .with_env(MockEnv::default())
             .read_toml_with_extends(path)
@@ -16554,8 +16845,10 @@ mod tests {
         let user = reader
             .read_and_complete::<iroha_config::parameters::user::Root>()
             .map_err(|error| eyre!("complete peer run config {}: {error:?}", path.display()))?;
-        user.parse()
-            .map_err(|error| eyre!("parse peer run config {}: {error:?}", path.display()))
+        let actual = user
+            .parse()
+            .map_err(|error| eyre!("parse peer run config {}: {error:?}", path.display()))?;
+        Ok(actual.genesis.expected_hash)
     }
     #[tokio::test(flavor = "current_thread")]
     async fn shared_genesis_preparation_precedes_all_peer_configs_and_keeps_async_progress()
@@ -16652,9 +16945,7 @@ mod tests {
             .write_run_config(layers.iter().map(Cow::Borrowed), None, None, 0)
             .await?;
         assert_eq!(
-            parse_peer_run_config(&no_local_genesis_config)?
-                .genesis
-                .expected_hash,
+            peer_run_config_expected_hash(&no_local_genesis_config)?,
             expected_hash,
             "a first start without a local artifact must still receive the operator anchor"
         );
@@ -16668,9 +16959,7 @@ mod tests {
             )
             .await?;
         assert_eq!(
-            parse_peer_run_config(&bootstrap_config)?
-                .genesis
-                .expected_hash,
+            peer_run_config_expected_hash(&bootstrap_config)?,
             expected_hash
         );
         let genesis_path = peer
@@ -16688,9 +16977,7 @@ mod tests {
             )
             .await?;
         assert_eq!(
-            parse_peer_run_config(&restart_config)?
-                .genesis
-                .expected_hash,
+            peer_run_config_expected_hash(&restart_config)?,
             expected_hash,
             "restart must reuse the independently provisioned anchor"
         );

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from array import array
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,6 +17,8 @@ from iroha_python.crypto import (
     GOST_3410_2012_512_PARAMSET_A_ALGORITHM,
     GOST_3410_2012_512_PARAMSET_B_ALGORITHM,
     ML_DSA_ALGORITHM,
+    ML_DSA_87_ALGORITHM,
+    AIGIS_SIG2_SM3_ALGORITHM,
     PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES,
     PRIVACY_COMPILED_PROFILE_CATALOG_VALIDATION_STATUS_V1,
     PRIVACY_REQUIRED_BRIDGE_ABI_VERSION,
@@ -53,6 +56,8 @@ EXPECTED_ALGORITHMS = (
     BLS_NORMAL_ALGORITHM,
     BLS_SMALL_ALGORITHM,
     SM2_ALGORITHM,
+    ML_DSA_87_ALGORITHM,
+    AIGIS_SIG2_SM3_ALGORITHM,
 )
 
 
@@ -446,6 +451,28 @@ def test_asset_definition_id_rejects_invalid_domain_or_name(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         crypto_module.AssetDefinitionId.from_domain_and_name(domain_id, name)
+
+
+def test_aigis_signs_and_verifies_the_pqmagic_reference_fixture() -> None:
+    fixture = Path(__file__).resolve().parents[3] / "crates/iroha_aigis/tests/fixtures/empty-context.bin"
+    raw = fixture.read_bytes()
+    public_key, signature = raw[:1312], raw[1312:]
+    message = b"Iroha Aigis-Sig2 SM3"
+    keypair = CryptoKeyPair.from_private_key(AIGIS_SIG2_SM3_ALGORITHM, bytes(range(32)))
+    assert keypair.public_key == public_key
+    assert keypair.sign(message) == signature
+    assert keypair.verify(message, signature)
+    assert not keypair.verify(b"", signature)
+
+
+def test_default_key_generation_uses_mldsa65() -> None:
+    seed = bytes(range(32))
+    expected = derive_keypair_from_seed(seed, ML_DSA_ALGORITHM)
+    assert derive_keypair_from_seed(seed).public_key == expected.public_key
+    assert CryptoKeyPair.from_seed(seed).public_key == expected.public_key
+    for keypair in (generate_keypair(), CryptoKeyPair.generate()):
+        assert keypair.algorithm == ML_DSA_ALGORITHM
+        assert keypair.verify(seed, keypair.sign(seed))
 
 
 def test_all_supported_algorithms_sign_verify_and_roundtrip_keys() -> None:

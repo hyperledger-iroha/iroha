@@ -71,7 +71,7 @@ fn validator_registry_retains_exact_authority_after_source_removal() {
     let governance = GovernanceCatalog::default();
     let validator = iroha_test_samples::ALICE_ID.clone();
     let binding = ManifestValidatorBinding {
-        peer_id: PeerId::new(validator.expect_single_signatory().clone()),
+        peer_id: PeerId::new(iroha_test_samples::ALICE_KEYPAIR.public_key().clone()),
         validator,
         torii_url: Some("https://validator.example".to_owned()),
     };

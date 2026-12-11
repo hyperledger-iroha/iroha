@@ -824,15 +824,12 @@ impl ModerationStrictTransactionIngressV1 for ToriiModerationStrictTransactionIn
             transaction,
             &self.telemetry,
         )
-        .map_err(|error| match error {
-            crate::Error::AcceptTransaction(
-                iroha_core::tx::AcceptTransactionFail::NetworkTimeUnhealthy { .. }
-                | iroha_core::tx::AcceptTransactionFail::TransactionInTheFuture { .. },
-            ) => ModerationStrictIngressFailureV1::Unavailable,
-            crate::Error::AcceptTransaction(_) => {
+        .map_err(|error| {
+            if super::forwarded_refusal_is_final(&error) {
                 ModerationStrictIngressFailureV1::PermanentRejection
+            } else {
+                ModerationStrictIngressFailureV1::Unavailable
             }
-            _ => ModerationStrictIngressFailureV1::Unavailable,
         })?;
         let routing_plan = self
             .queue
@@ -2123,13 +2120,19 @@ mod tests {
                         .and_then(|builder| builder.try_sign(self.key_pair.private_key()))
                         .map_err(|_| ModerationSigningFailureV1::Refused)
                 }
+                // The witness stays the authority's own key, so the forged
+                // signature reaches the adapter's verification.
                 FixedSignerBehavior::Forged(forgery_key) => {
-                    Ok(TransactionBuilder::from_payload(payload)
+                    TransactionBuilder::from_payload(payload)
                         .map_err(|_| ModerationSigningFailureV1::Refused)?
-                        .build_with_signature(Signature::new(
-                            forgery_key.private_key(),
-                            b"not-the-transaction-payload",
-                        )))
+                        .try_build_with_signature(
+                            Signature::new(
+                                forgery_key.private_key(),
+                                b"not-the-transaction-payload",
+                            ),
+                            self.key_pair.public_key(),
+                        )
+                        .map_err(|_| ModerationSigningFailureV1::Refused)
                 }
             };
             if let Some(qualification) = self

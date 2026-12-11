@@ -1,28 +1,27 @@
 //! Native bond-servicing kernel records.
 //!
 //! A bond is an ordinary scale-0 fungible asset definition whose identifier is
-//! also the bond identifier. [`BondRecord`] stores the immutable registered
-//! [`BondTerms`] (including the fully materialised schedule) and the mutable
-//! [`BondState`] (lifecycle and cash-flow accounting). Every
+//! also the bond identifier. [`crate::bond::BondRecord`] stores the immutable registered
+//! [`crate::bond::BondTerms`] (including the fully materialised schedule) and the mutable
+//! [`crate::bond::BondState`] (lifecycle and cash-flow accounting). Every
 //! legally material cash-flow operation is a native instruction in
 //! [`crate::isi::bond`]; see `specs/finance/bond_ops.md` for the normative
 //! contract.
 //!
 //! Record-date entitlements live outside the record, one
-//! [`BondEntitlement`] per holder and cash flow, so a record stays small however
+//! [`crate::bond::BondEntitlement`] per holder and cash flow, so a record stays small however
 //! widely the bond is held.
 //!
-//! All arithmetic is exact decimal arithmetic on [`Quantity`]; no floating point
+//! All arithmetic is exact decimal arithmetic on [`iroha_primitives::numeric::Quantity`]; no floating point
 //! is used. Validation that depends only on the terms lives here so that SDKs and
 //! Core share one implementation.
-use iroha_crypto::derive_non_signing_ed25519_public_key;
 use iroha_primitives::numeric::{Numeric, NumericSpec, Quantity, RoundingMode};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 
 use crate::{
     DeriveJsonDeserialize, DeriveJsonSerialize,
-    account::AccountId,
+    account::{AccountId, protocol_domains},
     asset::{AssetDefinitionId, AssetId},
     escrow::EscrowId,
 };
@@ -51,22 +50,17 @@ pub const BOND_BDT_VERSION_MAX_LEN: usize = 32;
 pub const BOND_BPS_DENOMINATOR: u32 = 10_000;
 /// Coupon frequencies (payments per year) admitted by the regular fixed-rate rule.
 pub const BOND_COUPON_FREQUENCIES: [u8; 5] = [0, 1, 2, 4, 12];
-/// Domain separator for the deterministic key-less bond vault account.
-pub const BOND_VAULT_ACCOUNT_DOMAIN_V1: &[u8] = b"iroha:bond:vault:v1";
-
 /// Derive the deterministic key-less vault account that holds funded payment assets of `bond`.
 ///
-/// The vault public key is the non-signing Ed25519 point
-/// `derive_non_signing_ed25519_public_key("iroha:bond:vault:v1", [bond.aid_bytes])`,
-/// so no private key exists and nobody can sign for the vault. The derivation
-/// is network independent: the bond identifier alone fixes its vault.
+/// The vault is the protocol account of
+/// [`crate::account::protocol_domains::BOND_VAULT`] (`iroha:bond:vault:v1`) over
+/// `[bond.aid_bytes]`, so no private key exists and nobody can sign for the
+/// vault. The derivation is network independent: the bond identifier alone
+/// fixes its vault.
 #[must_use]
 pub fn bond_vault_account_id(bond: &BondId) -> AccountId {
     let aid_bytes = bond.aid_bytes();
-    AccountId::new(derive_non_signing_ed25519_public_key(
-        BOND_VAULT_ACCOUNT_DOMAIN_V1,
-        &[aid_bytes.as_slice()],
-    ))
+    AccountId::protocol(protocol_domains::BOND_VAULT, &[aid_bytes.as_slice()])
 }
 
 /// Day-count convention label recorded with the terms.

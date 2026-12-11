@@ -13,7 +13,10 @@ use iroha::client::{
     AccountTransactionDraft, Client, FeeQuoteRequest, TransactionDispatchOutcomeUnknownError,
     TransactionWaitOptions,
 };
-use iroha_config::base::read::ConfigReader;
+use iroha_config::{
+    base::toml::TomlSource,
+    node_config::{NodeConfigReader, open_node_config_source},
+};
 use iroha_core::{
     beacon::{
         AdaptiveGlobalThresholdBeaconDkgCryptoV1, GlobalThresholdBeaconDkgSnapshotV1,
@@ -360,11 +363,15 @@ fn open_input(path: &Path, private: bool, bound: u64) -> Result<File> {
 }
 
 fn read_input(path: &Path, private: bool) -> Result<Zeroizing<Vec<u8>>> {
-    let mut file = open_input(path, private, FILE_BOUND)?;
+    read_input_bounded(path, private, FILE_BOUND)
+}
+
+fn read_input_bounded(path: &Path, private: bool, bound: u64) -> Result<Zeroizing<Vec<u8>>> {
+    let mut file = open_input(path, private, bound)?;
     let before = file.metadata()?;
     let mut bytes = Zeroizing::new(Vec::new());
     std::io::Read::by_ref(&mut file)
-        .take(FILE_BOUND + 1)
+        .take(bound + 1)
         .read_to_end(&mut bytes)?;
     unchanged(path, &file, &before)?;
     ensure!(
@@ -403,17 +410,21 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn native_config(path: &Path, binding: &Binding) -> Result<iroha_config::parameters::actual::Root> {
     let _guard = ChainDiscriminantGuard::enter(binding.chain_discriminant);
-    let file = open_input(path, true, 1024 * 1024)?;
-    let before = file.metadata()?;
-    let native: iroha_config::parameters::actual::Root = ConfigReader::new()
-        .without_env()
-        .read_toml_with_extends(path)
-        .map_err(|_| eyre!("cannot read selected native config"))?
-        .read_and_complete::<iroha_config::parameters::user::Root>()
-        .map_err(|_| eyre!("cannot decode selected native config"))?
+    let bytes = read_input_bounded(path, true, 1024 * 1024)?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| eyre!("selected native config is not UTF8"))?;
+    let table = toml::from_str(text).map_err(|_| eyre!("cannot decode selected native config"))?;
+    let source = TomlSource::new_sensitive(path.to_path_buf(), table, |table| {
+        for (_, value) in table.iter_mut() {
+            scrub_table(value);
+        }
+    });
+    let (user, _) = open_node_config_source(source, Default::default())
+        .and_then(NodeConfigReader::read)
+        .map_err(|_| eyre!("cannot decode selected native config"))?;
+    let native = user
         .parse()
         .map_err(|_| eyre!("cannot validate selected native config"))?;
-    unchanged(path, &file, &before)?;
     ensure!(
         native.common.chain == binding.chain_id
             && native.genesis.expected_hash == binding.network_id.into_genesis_hash()
@@ -808,9 +819,22 @@ async fn submit_once(
         FeePaymentIntent::authority(Vec::new(), None),
         Metadata::default(),
     ))?;
-    let quote = account
-        .quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })
-        .await?;
+    // Torii may close an idle connection while a DKG seat verifies the preceding journal.
+    // Repeat only this unsigned read. The transaction below is still signed and sent once.
+    let mut retries = 2;
+    let quote = loop {
+        match account
+            .quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })
+            .await
+        {
+            Ok(quote) => break quote,
+            Err(_) if retries > 0 && Instant::now() < deadline => {
+                retries -= 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     ensure!(
         quote.observation.next_block_height == expected_height
             && payload
@@ -1714,6 +1738,18 @@ mod tests {
         drop(file);
         let error = daemon_digest(&nonexecutable).expect_err("executable permission required");
         assert!(error.to_string().contains("daemon is not executable"));
+    }
+
+    #[test]
+    fn selected_config_read_enforces_its_own_size_limit() {
+        let root = tempfile::tempdir().expect("private input directory");
+        let path = root.path().canonicalize().unwrap().join("validator.toml");
+        write_new(&path, b"configuration").expect("private bounded input");
+        assert_eq!(
+            &**read_input_bounded(&path, true, 13).unwrap(),
+            b"configuration"
+        );
+        assert!(read_input_bounded(&path, true, 12).is_err());
     }
 
     #[test]

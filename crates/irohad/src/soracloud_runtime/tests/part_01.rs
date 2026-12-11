@@ -1,6 +1,6 @@
 fn canonical_inrou_test_peer_id() -> &'static str {
     static PEER_ID: OnceLock<String> = OnceLock::new();
-    PEER_ID.get_or_init(|| ALICE_ID.expect_single_signatory().to_string())
+    PEER_ID.get_or_init(|| iroha_test_samples::ALICE_KEYPAIR.public_key().to_string())
 }
 
 fn assert_eyre_error_contains(error: &eyre::Report, expected: &str) {
@@ -528,7 +528,7 @@ fn run_low_gas_soracloud_syscall(
     request_payload: &[u8],
 ) -> Result<VMError> {
     let mut code = Vec::new();
-    code.extend_from_slice(&ivm::encoding::wide::encode_syscallx(syscall).to_le_bytes());
+    code.extend_from_slice(&ivm::encoding::wide::encode_scall(syscall).to_le_bytes());
     code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
     // SCALLX consumes five gas. The single remaining unit is deliberately
     // below the header-derived request quote, so dispatch must trap before
@@ -578,20 +578,20 @@ fn soracloud_ivm_host_rejects_the_state_backed_axt_surface() -> Result<()> {
         assert!(!host.allows_syscall(ivm::SyscallPolicy::AbiV1, syscall));
         let mut vm = IVM::new(u64::MAX);
         assert!(matches!(
-            host.prepare_syscall(syscall, &vm),
-            Err(VMError::UnknownSyscall(actual)) if actual == syscall
+            host.prepare_syscall(syscall, vm.syscall_quote()),
+            Err(VMError::Trap(VmTrap::UnknownSyscall(actual))) if actual == syscall
         ));
         assert!(matches!(
             host.syscall(syscall, &mut vm),
-            Err(VMError::UnknownSyscall(actual)) if actual == syscall
+            Err(VMError::Trap(VmTrap::UnknownSyscall(actual))) if actual == syscall
         ));
         let mut code = Vec::new();
-        code.extend_from_slice(&ivm::encoding::wide::encode_syscallx(syscall).to_le_bytes());
+        code.extend_from_slice(&ivm::encoding::wide::encode_scall(syscall).to_le_bytes());
         code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
         vm.load_code(&code)?;
         assert!(matches!(
             vm.run_with_host(&mut host),
-            Err(VMError::UnknownSyscall(actual)) if actual == syscall
+            Err(VMError::Trap(VmTrap::UnknownSyscall(actual))) if actual == syscall
         ));
     }
     Ok(())
@@ -671,7 +671,7 @@ fn soracloud_public_input_spills_to_heap_from_heap_backed_name() -> Result<()> {
     .with_public_inputs(BTreeMap::from([(input_name.clone(), response_tlv)]));
     let mut code = Vec::new();
     code.extend_from_slice(
-        &ivm::encoding::wide::encode_syscallx(ivm_syscalls::SYSCALL_GET_PUBLIC_INPUT).to_le_bytes(),
+        &ivm::encoding::wide::encode_scall(ivm_syscalls::SYSCALL_GET_PUBLIC_INPUT).to_le_bytes(),
     );
     code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
     let mut vm = IVM::new(u64::MAX);
@@ -951,14 +951,74 @@ fn portable_vm_bundle_block_stage_verifies_and_pads_before_replacement() -> Resu
             .all(|byte| *byte == 0)
     );
     fs::write(&cache_path, b"substituted-bundle")?;
-    let _ = stage_portable_vm_bundle_block_device(
+    let error = stage_portable_vm_bundle_block_device(
         &materialization_dir,
         &cache_path,
         expected_hash,
         u64::MAX,
     )
     .expect_err("substituted bundle must fail before replacing the verified block device");
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains(&cache_path.display().to_string()));
+    assert!(diagnostic.contains(&expected_hash.to_string()));
+    assert!(diagnostic.contains(&Hash::new(b"substituted-bundle").to_string()));
     assert_eq!(fs::read(staged)?, staged_bytes);
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn portable_vm_bundle_block_stage_preserves_sector_and_stream_boundaries() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let materialization_dir = secure_test_inrou_disk_directory(&temp_dir)?;
+    let cache_path = temp_dir.path().join("bundle.tgz");
+    let sector = INROU_PORTABLE_BLOCK_SECTOR_BYTES;
+    for length in [sector - 1, sector, sector + 1, 128 * 1024 + 17] {
+        let payload: Vec<u8> = (0..length).map(|offset| (offset % 251) as u8).collect();
+        fs::write(&cache_path, &payload)?;
+        let (staged, exact_bytes) = stage_portable_vm_bundle_block_device(
+            &materialization_dir,
+            &cache_path,
+            Hash::new(&payload),
+            length as u64,
+        )?;
+        assert_eq!(exact_bytes, length as u64);
+        let block = fs::read(staged)?;
+        assert_eq!(block.len(), length.next_multiple_of(sector));
+        assert_eq!(&block[..length], &payload);
+        assert!(block[length..].iter().all(|&byte| byte == 0));
+    }
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn portable_vm_bundle_block_stage_failure_preserves_published_file() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let materialization_dir = secure_test_inrou_disk_directory(&temp_dir)?;
+    let cache_path = temp_dir.path().join("bundle.tgz");
+    let published = materialization_dir
+        .path()
+        .join(INROU_PORTABLE_BUNDLE_BLOCK_MEMBER);
+    fs::write(&published, b"previous block")?;
+    let payload = vec![42; 128 * 1024 + 1];
+    let mut padded = payload.clone();
+    padded.resize(
+        payload
+            .len()
+            .next_multiple_of(INROU_PORTABLE_BLOCK_SECTOR_BYTES),
+        0,
+    );
+    for (bytes, hash, limit) in [
+        (&[][..], Hash::new([]), u64::MAX),
+        (&payload[..], Hash::new(&payload), payload.len() as u64 - 1),
+        (&payload[..], Hash::new(&padded), u64::MAX),
+    ] {
+        fs::write(&cache_path, bytes)?;
+        let _rejected =
+            stage_portable_vm_bundle_block_device(&materialization_dir, &cache_path, hash, limit)
+                .expect_err("a rejected input must not replace the published block");
+        assert_eq!(fs::read(&published)?, b"previous block");
+        assert_eq!(fs::read_dir(materialization_dir.path())?.count(), 2);
+    }
     Ok(())
 }
 #[cfg(unix)]
@@ -1530,7 +1590,8 @@ async fn queued_runtime_submission_requires_the_committed_crypto_policy() -> Res
     transaction.apply();
     block.commit_world_overlay_for_testing()?;
 
-    let signer = Arc::new(Signer(KeyPair::random()));
+    let key_pair = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)?;
+    let signer = Arc::new(Signer(key_pair));
     let submission = iroha_config::parameters::actual::SoracloudRuntimeSubmission {
         signer: Some(
             iroha_config::parameters::actual::SoracloudRuntimeMutationSignerBinding {
@@ -2573,12 +2634,13 @@ fn soracloud_entrypoint(name: &str, entry_pc: u64) -> ivm::EmbeddedEntrypointDes
 fn soracloud_contract_artifact_with_functions(
     functions: Vec<(ivm::EmbeddedEntrypointDescriptor, Vec<u32>)>,
 ) -> Vec<u8> {
+    // The Soracloud runtime prepares ABI V1 artifacts on the frozen baseline engine: baseline
+    // header (with a positive cycle limit), baseline CNTR ABI hash and baseline encodings.
     let metadata = ivm::ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 0,
+        max_cycles: 100_000,
         abi_version: 1,
     };
     let mut entrypoints = Vec::new();
@@ -2620,19 +2682,21 @@ fn soracloud_contract_artifact_with_functions(
         enum_types: Vec::new(),
         states: Vec::new(),
     };
-    let mut bytes = metadata.encode();
+    let mut bytes = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
     bytes.extend_from_slice(&contract_interface.encode_section());
     for word in code_words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
     bytes
 }
+/// Unit return in the frozen baseline encoding the Soracloud runtime prepares.
 fn soracloud_unit_return_words() -> Vec<u32> {
-    use ivm::{encoding::wide as enc, instruction::wide};
+    use ivm::baseline::{encoding::wide as enc, instruction::wide};
     vec![
         enc::encode_store(wide::memory::STORE64, 12, 0, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 10, 12, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 11, 0, 1),
+        // The baseline protected return is the register form of `JALR`.
         enc::encode_rr(wide::control::JALR, 0, 1, 0),
     ]
 }
@@ -2681,8 +2745,9 @@ fn soracloud_typed_entrypoint(
     entrypoint.return_schema = Some(result);
     entrypoint
 }
+/// Echo one argument in the frozen baseline encoding the Soracloud runtime prepares.
 fn soracloud_echo_return_words(argument_index: u8) -> Vec<u32> {
-    use ivm::{encoding::wide as enc, instruction::wide};
+    use ivm::baseline::{encoding::wide as enc, instruction::wide};
     vec![
         enc::encode_load(
             wide::memory::LOAD64,
@@ -2693,6 +2758,7 @@ fn soracloud_echo_return_words(argument_index: u8) -> Vec<u32> {
         enc::encode_store(wide::memory::STORE64, 12, 5, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 10, 12, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 11, 0, 1),
+        // The baseline protected return is the register form of `JALR`.
         enc::encode_rr(wide::control::JALR, 0, 1, 0),
     ]
 }
@@ -2755,7 +2821,12 @@ fn soracloud_echo_vm(
         soracloud_typed_entrypoint("echo", &[("_request_body", kind)], soracloud_leaf(kind)),
         soracloud_echo_return_words(0),
     )]);
-    let contract = prepare_contract(Arc::from(artifact))?;
+    let contract = {
+        let artifact: std::sync::Arc<[u8]> = Arc::from(artifact);
+        let profile = ivm::IvmProfileId::declared(&artifact)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        ivm::prepare_contract_for_profile(artifact, profile)
+    }?;
     let mut vm = IVM::new(u64::MAX);
     vm.load_prepared(&contract)?;
     let (arguments, output_kind) = prepare_soracloud_invocation(

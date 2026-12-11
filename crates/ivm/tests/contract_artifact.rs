@@ -12,6 +12,7 @@ use iroha_data_model::{
     },
     trigger::{TriggerId, action::Repeats},
 };
+use ivm_abi::error::VmTrap;
 fn time_trigger(id: &str, namespace: Option<&str>, entrypoint: &str) -> TriggerDescriptor {
     TriggerDescriptor {
         id: TriggerId::new(id.parse().expect("trigger id")),
@@ -89,9 +90,9 @@ fn callable_frame_bytes(code: &[u32], entry_pc: u64) -> u32 {
             if wide::opcode(word) == wide::arithmetic::ADDI
                 && wide::rd(word) == 31
                 && wide::rs1(word) == 31
-                && wide::imm8(word) < 0 =>
+                && wide::imm14(word) < 0 =>
         {
-            u32::from(wide::imm8(word).unsigned_abs())
+            u32::from(wide::imm14(word).unsigned_abs())
         }
         _ => 0,
     }
@@ -155,7 +156,7 @@ fn callable_descriptors(
     for (index, word) in code.iter().copied().enumerate() {
         let offset = match wide::opcode(word) {
             wide::control::JALS => i64::from(wide::imm24(word)),
-            wide::control::JAL if wide::rd(word) == 1 => i64::from(wide::imm16(word)),
+            wide::control::JAL if wide::rd(word) == 1 => i64::from(wide::jal_offset(word)),
             _ => continue,
         };
         if let Some(target) = (index as u64 * 4).checked_add_signed(offset * 4) {
@@ -180,8 +181,12 @@ fn contract_artifact_with_mode_and_code(
         version_major: 1,
         version_minor: 1,
         mode,
-        vector_length: 0,
-        max_cycles: 0,
+        // The header carries a trace bound exactly when it selects ZK mode.
+        max_cycles: if mode & ivm::ivm_mode::ZK != 0 {
+            1_000
+        } else {
+            0
+        },
         abi_version,
     };
     let interface = ivm::EmbeddedContractInterfaceV1 {
@@ -190,7 +195,7 @@ fn contract_artifact_with_mode_and_code(
         callables: callable_descriptors(&entrypoints, code),
         seiyaku_name: "TestContract".to_owned(),
         compiler_fingerprint: "ivm-tests".to_owned(),
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        abi_hash: ivm::IvmProfileId::C10_ABI_V1.abi_hash(),
         features_bitmap,
         access_set_hints,
         kotoba: Vec::new(),
@@ -218,7 +223,6 @@ fn contract_artifact_with_error_messages(
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     };
@@ -228,7 +232,7 @@ fn contract_artifact_with_error_messages(
         callables: vec![common::unit_callable(0)],
         seiyaku_name: "TestContract".to_owned(),
         compiler_fingerprint: "ivm-tests".to_owned(),
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        abi_hash: ivm::IvmProfileId::C10_ABI_V1.abi_hash(),
         features_bitmap: 0,
         access_set_hints: None,
         kotoba: Vec::new(),
@@ -256,7 +260,6 @@ fn contract_artifact_with_access_hints_and_states(
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     };
@@ -266,7 +269,7 @@ fn contract_artifact_with_access_hints_and_states(
         callables: vec![common::unit_callable(0)],
         seiyaku_name: "TestContract".to_owned(),
         compiler_fingerprint: "ivm-tests".to_owned(),
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        abi_hash: ivm::IvmProfileId::C10_ABI_V1.abi_hash(),
         features_bitmap: 0,
         access_set_hints,
         kotoba: Vec::new(),
@@ -288,7 +291,6 @@ fn contract_artifact_with_seiyaku_name(seiyaku_name: &str) -> Vec<u8> {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     };
@@ -298,7 +300,7 @@ fn contract_artifact_with_seiyaku_name(seiyaku_name: &str) -> Vec<u8> {
         callables: vec![common::unit_callable(0)],
         seiyaku_name: seiyaku_name.to_owned(),
         compiler_fingerprint: "ivm-tests".to_owned(),
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        abi_hash: ivm::IvmProfileId::C10_ABI_V1.abi_hash(),
         features_bitmap: 0,
         access_set_hints: None,
         kotoba: Vec::new(),
@@ -320,8 +322,12 @@ fn contract_artifact_with_execution_features(mode: u8, features_bitmap: u64) -> 
         version_major: 1,
         version_minor: 1,
         mode,
-        vector_length: 0,
-        max_cycles: 0,
+        // A ZK header must declare its trace bound; ordinary headers carry none.
+        max_cycles: if mode & ivm::ivm_mode::ZK != 0 {
+            1_000
+        } else {
+            0
+        },
         abi_version: 1,
     };
     let interface = ivm::EmbeddedContractInterfaceV1 {
@@ -330,7 +336,7 @@ fn contract_artifact_with_execution_features(mode: u8, features_bitmap: u64) -> 
         callables: vec![common::unit_callable(0)],
         seiyaku_name: "FeatureBinding".to_owned(),
         compiler_fingerprint: "ivm-tests".to_owned(),
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        abi_hash: ivm::IvmProfileId::C10_ABI_V1.abi_hash(),
         features_bitmap,
         access_set_hints: None,
         kotoba: Vec::new(),
@@ -390,7 +396,7 @@ fn verifier_rejects_mismatched_or_oversized_exact_boundary_schemas() {
         }],
     });
     let argument_code = [
-        ivm::encoding::wide::encode_syscallx(ivm::syscalls::SYSCALL_DECODE_ARGUMENT_RECORD),
+        ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_DECODE_ARGUMENT_RECORD),
         ivm::encoding::wide::encode_halt(),
     ];
     let artifact = contract_artifact_with_code(1, vec![argument_mismatch], None, &argument_code);
@@ -417,7 +423,7 @@ fn verifier_rejects_mismatched_or_oversized_exact_boundary_schemas() {
     let artifact = contract_artifact(1, vec![oversized]);
     assert!(matches!(
         ivm::ProgramMetadata::parse(&artifact),
-        Err(ivm::VMError::InvalidMetadata)
+        Err(ivm::VMError::Trap(VmTrap::InvalidMetadata))
     ));
     let error = ivm::verify_contract_artifact(&artifact)
         .expect_err("return schema beyond the 256-node boundary must fail closed");
@@ -535,7 +541,7 @@ fn compiler_embeds_exact_nested_return_schema_in_cntr_and_manifest() {
             }
         }
     "#;
-    let (artifact, manifest) = kotodama_lang::compiler::Compiler::new()
+    let (artifact, manifest) = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source_with_manifest(source)
         .expect("compile nested return schema");
     let parsed = ivm::ProgramMetadata::parse(&artifact).expect("parse compiled artifact");
@@ -630,7 +636,7 @@ fn compiler_emits_self_describing_contract_artifact() {
             }
         }
     "#;
-    let (bytes, manifest) = kotodama_lang::compiler::Compiler::new()
+    let (bytes, manifest) = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("compile contract");
     let parsed = ivm::ProgramMetadata::parse(&bytes).expect("parse artifact");
@@ -649,33 +655,25 @@ fn compiler_emits_self_describing_contract_artifact() {
 }
 #[test]
 fn verifier_binds_feature_bitmap_to_execution_capabilities_not_host_hardware() {
-    for (mode, feature, label) in [
-        (ivm::ivm_mode::ZK, ivm::CONTRACT_FEATURE_BIT_ZK, "ZK"),
-        (
-            ivm::ivm_mode::VECTOR,
-            ivm::CONTRACT_FEATURE_BIT_VECTOR,
-            "VECTOR",
-        ),
-    ] {
-        let artifact = contract_artifact_with_execution_features(mode, feature);
-        let verified = ivm::verify_contract_artifact(&artifact)
-            .unwrap_or_else(|error| panic!("matching {label} capability must verify: {error}"));
-        assert_eq!(verified.manifest.features_bitmap, Some(feature));
-        let missing = contract_artifact_with_execution_features(mode, 0);
-        let error = ivm::verify_contract_artifact(&missing)
-            .expect_err("execution-header capability must be mirrored in CNTR");
-        assert!(
-            error.to_string().contains(label),
-            "unexpected missing-{label} error: {error}"
-        );
-        let forged = contract_artifact_with_execution_features(0, feature);
-        let error = ivm::verify_contract_artifact(&forged)
-            .expect_err("CNTR cannot invent an execution capability");
-        assert!(
-            error.to_string().contains(label),
-            "unexpected forged-{label} error: {error}"
-        );
-    }
+    let (mode, feature, label) = (ivm::ivm_mode::ZK, ivm::CONTRACT_FEATURE_BIT_ZK, "ZK");
+    let artifact = contract_artifact_with_execution_features(mode, feature);
+    let verified = ivm::verify_contract_artifact(&artifact)
+        .unwrap_or_else(|error| panic!("matching {label} capability must verify: {error}"));
+    assert_eq!(verified.manifest.features_bitmap, Some(feature));
+    let missing = contract_artifact_with_execution_features(mode, 0);
+    let error = ivm::verify_contract_artifact(&missing)
+        .expect_err("execution-header capability must be mirrored in CNTR");
+    assert!(
+        error.to_string().contains(label),
+        "unexpected missing-{label} error: {error}"
+    );
+    let forged = contract_artifact_with_execution_features(0, feature);
+    let error = ivm::verify_contract_artifact(&forged)
+        .expect_err("CNTR cannot invent an execution capability");
+    assert!(
+        error.to_string().contains(label),
+        "unexpected forged-{label} error: {error}"
+    );
     let hardware_like_bit = 1_u64 << 63;
     let error = ivm::verify_contract_artifact(&contract_artifact_with_execution_features(
         0,
@@ -693,7 +691,7 @@ fn contract_code_hash_binds_every_byte_of_compiled_deployable_image() {
             }
         }
     "#;
-    let bytes = kotodama_lang::compiler::Compiler::new()
+    let bytes = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(source)
         .expect("compile contract with CNTR, indexed literal, and code");
     let parsed = ivm::ProgramMetadata::parse(&bytes).expect("parse compiled artifact");
@@ -723,11 +721,12 @@ fn sdk_code_readback_fixture_is_reproducible_and_admitted() {
     let source = include_str!("../../iroha/tests/fixtures/contract_code_readback/code_readback.ko");
     let artifact =
         include_bytes!("../../iroha/tests/fixtures/contract_code_readback/code_readback.to");
+    // The SDK fixture is a default (baseline) build admitted under the interface profile.
     let rebuilt = kotodama_lang::compiler::Compiler::new()
         .compile_source(source)
         .expect("reproduce the checked-in SDK contract artifact");
     assert_eq!(rebuilt.as_slice(), artifact);
-    let admitted = ivm::verify_contract_artifact(artifact)
+    let admitted = ivm::verify_contract_artifact_for_policy(artifact, ivm::SyscallPolicy::AbiV1)
         .expect("admit the actual checked-in SDK contract artifact");
     assert_eq!(admitted.metadata.abi_version, 1);
     assert_eq!(
@@ -750,12 +749,25 @@ fn sdk_code_readback_fixture_is_reproducible_and_admitted() {
 }
 #[test]
 fn verified_code_hash_binds_execution_header() {
-    let original = contract_artifact(1, vec![entrypoint("main", EntryPointKind::Kotoage, 0)]);
+    let original = contract_artifact_with_mode_and_code(
+        1,
+        ivm::ivm_mode::ZK,
+        ivm::CONTRACT_FEATURE_BIT_ZK,
+        vec![entrypoint("main", EntryPointKind::Kotoage, 0)],
+        None,
+        &[ivm::encoding::wide::encode_ri(
+            ivm::instruction::wide::control::JALR,
+            0,
+            1,
+            0,
+        )],
+    );
     let original_verified =
         ivm::verify_contract_artifact(&original).expect("verify original artifact");
     let original_hash = original_verified.code_hash;
     let mut changed_cycles = original.clone();
-    changed_cycles[8..16].copy_from_slice(&1_u64.to_le_bytes());
+    changed_cycles[ivm::HEADER_BUDGET_OFFSET..ivm::HEADER_ABI_VERSION_OFFSET]
+        .copy_from_slice(&1_u64.to_le_bytes());
     let changed_cycles_verified = ivm::verify_contract_artifact(&changed_cycles)
         .expect("verify artifact with changed max_cycles");
     assert_ne!(changed_cycles_verified.code_hash, original_hash);
@@ -765,12 +777,6 @@ fn verified_code_hash_binds_execution_header() {
             .same_signed_content(&original_verified.manifest),
         "manifest signatures must bind max_cycles"
     );
-    let mut changed_vector_length = original;
-    changed_vector_length[7] = 1;
-    let changed_vector_hash = ivm::verify_contract_artifact(&changed_vector_length)
-        .expect("verify artifact with changed vector length")
-        .code_hash;
-    assert_ne!(changed_vector_hash, original_hash);
 }
 #[test]
 fn signed_manifest_rejects_every_execution_header_mutation() {
@@ -856,16 +862,14 @@ fn signed_manifest_rejects_every_execution_header_mutation() {
     let mut mode = original.clone();
     mode[6] = ivm::ivm_mode::ZK;
     mutations.push(("mode", mode));
-    let mut vector_length = original.clone();
-    vector_length[7] = 1;
-    mutations.push(("vector_length", vector_length));
     let mut max_cycles = original.clone();
-    max_cycles[8..16].copy_from_slice(&1_u64.to_le_bytes());
+    max_cycles[ivm::HEADER_BUDGET_OFFSET..ivm::HEADER_ABI_VERSION_OFFSET]
+        .copy_from_slice(&1_u64.to_le_bytes());
     mutations.push(("max_cycles", max_cycles));
     let mut abi_version = original.clone();
-    abi_version[16] = 0;
+    abi_version[ivm::HEADER_ABI_VERSION_OFFSET] = 0;
     mutations.push(("abi_version", abi_version));
-    for index in 17..ivm::HEADER_SIZE {
+    for index in ivm::HEADER_ABI_HASH_OFFSET..ivm::HEADER_SIZE {
         let mut abi_hash = original.clone();
         abi_hash[index] ^= 0xff;
         mutations.push(("abi_hash", abi_hash));
@@ -918,7 +922,7 @@ fn public_entrypoint_descriptor_targets_authenticated_callable() {
             }
         }
     "#;
-    let bytes = kotodama_lang::compiler::Compiler::new()
+    let bytes = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(src)
         .expect("compile contract");
     let parsed = ivm::ProgramMetadata::parse(&bytes).expect("parse artifact");
@@ -950,7 +954,7 @@ seiyaku ContractArtifactFixture { permission Entry;
 
 }
 "#;
-    let bytes = kotodama_lang::compiler::Compiler::new()
+    let bytes = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(src)
         .expect("compile artifact");
     let parsed = ivm::ProgramMetadata::parse(&bytes).expect("parse artifact");
@@ -970,7 +974,10 @@ seiyaku ContractArtifactFixture { permission Entry;
     );
     let mut vm = ivm::IVM::new(u64::MAX);
     vm.load_program(&bytes).expect("load artifact");
-    assert!(matches!(vm.run(), Err(ivm::VMError::DecodeError)));
+    assert!(matches!(
+        vm.run(),
+        Err(ivm::VMError::Trap(VmTrap::DecodeError))
+    ));
     assert!(
         vm.call_result_word_count().is_err(),
         "unselected root cannot complete"
@@ -988,7 +995,6 @@ fn verify_rejects_missing_cntr() {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     }
@@ -1003,7 +1009,6 @@ fn verify_rejects_malformed_cntr() {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     }
@@ -1034,38 +1039,19 @@ fn verify_rejects_embedded_debug_metadata() {
 }
 #[test]
 fn verify_rejects_undefined_opcodes_before_execution() {
-    let bytes = contract_artifact_with_code(
-        1,
-        vec![entrypoint("main", EntryPointKind::Kotoage, 0)],
-        None,
-        &[0xff00_0000, ivm::encoding::wide::encode_halt()],
-    );
-    let error = ivm::verify_contract_artifact(&bytes)
-        .expect_err("undefined opcode must fail shared artifact admission");
-    assert_eq!(
-        error.to_string(),
-        "invalid contract artifact: invalid opcode 0xff at pc 0"
-    );
-}
-#[test]
-fn verify_rejects_noncanonical_poseidon6_encodings_before_execution() {
-    use ivm::instruction::wide;
-
-    for malformed in [
-        ivm::encoding::wide::encode_rr(wide::crypto::POSEIDON6, 9, 10, 1),
-        ivm::encoding::wide::encode_rr(wide::crypto::POSEIDON6, 9, 251, 0),
-    ] {
+    // 0xff was never assigned; 0x47 (JR) and 0x83 (POSEIDON6) left the instruction set.
+    for opcode in [0xff_u8, 0x47, 0x83] {
         let bytes = contract_artifact_with_code(
             1,
             vec![entrypoint("main", EntryPointKind::Kotoage, 0)],
             None,
-            &[malformed, ivm::encoding::wide::encode_halt()],
+            &[u32::from(opcode) << 24, ivm::encoding::wide::encode_halt()],
         );
         let error = ivm::verify_contract_artifact(&bytes)
-            .expect_err("noncanonical POSEIDON6 encoding must fail shared artifact admission");
+            .expect_err("undefined opcode must fail shared artifact admission");
         assert_eq!(
             error.to_string(),
-            "invalid contract artifact: noncanonical POSEIDON6 encoding at pc 0"
+            format!("invalid contract artifact: invalid opcode 0x{opcode:02x} at pc 0")
         );
     }
 }
@@ -1130,11 +1116,6 @@ fn verify_rejects_unexecutable_control_flow_even_when_unreachable() {
     use ivm::instruction::wide;
     let invalid_control_flow = [
         (
-            "indirect jump",
-            ivm::encoding::wide::encode_rr(wide::control::JR, 2, 0, 0),
-            "unverifiable indirect control flow",
-        ),
-        (
             "indirect call",
             ivm::encoding::wide::encode_rr(wide::control::JALR, 1, 2, 0),
             "unverifiable indirect control flow",
@@ -1163,10 +1144,7 @@ fn verify_rejects_unexecutable_control_flow_even_when_unreachable() {
 #[test]
 fn verify_rejects_disallowed_syscalls_before_execution() {
     let disallowed_number = 0x54;
-    let disallowed = ivm::encoding::wide::encode_sys(
-        ivm::instruction::wide::system::SCALL,
-        u8::try_from(disallowed_number).expect("unassigned syscall fits SCALL immediate"),
-    );
+    let disallowed = ivm::encoding::wide::encode_scall(disallowed_number);
     assert!(!ivm::syscalls::is_syscall_allowed(
         ivm::SyscallPolicy::AbiV1,
         disallowed_number
@@ -1183,10 +1161,7 @@ fn verify_rejects_disallowed_syscalls_before_execution() {
 }
 #[test]
 fn verify_rejects_private_input_syscall_without_zk_mode() {
-    let private_input = ivm::encoding::wide::encode_sys(
-        ivm::instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT as u8,
-    );
+    let private_input = ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT);
     let bytes = contract_artifact_with_code(
         1,
         vec![entrypoint("main", EntryPointKind::Kotoage, 0)],
@@ -1202,11 +1177,7 @@ fn verify_rejects_private_input_syscall_without_zk_mode() {
 }
 #[test]
 fn prepared_contract_derives_transitive_private_input_requirement_from_bytecode() {
-    use ivm::instruction::wide;
-    let private_input = ivm::encoding::wide::encode_sys(
-        wide::system::SCALL,
-        ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT as u8,
-    );
+    let private_input = ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT);
     let mut code = unit_caller_with_helper(true, &[private_input]);
     let plain_pc = (code.len() * 4) as u64;
     code.extend_from_slice(&common::unit_return_words());
@@ -1236,11 +1207,7 @@ fn prepared_contract_derives_transitive_private_input_requirement_from_bytecode(
 }
 #[test]
 fn verify_derives_transitive_view_effects_from_bytecode() {
-    use ivm::instruction::wide;
-    let state_write = ivm::encoding::wide::encode_sys(
-        wide::system::SCALL,
-        ivm::syscalls::SYSCALL_STATE_SET as u8,
-    );
+    let state_write = ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_STATE_SET);
     for (encoding, long_call) in [("JAL", false), ("JALS", true)] {
         let code = unit_caller_with_helper(long_call, &[state_write]);
         let malicious_view = contract_artifact_with_code(
@@ -1272,10 +1239,7 @@ fn strict_return_integrity_traps_view_return_address_poisoning_before_the_write(
         // canonical return form to try to enter the hidden state-write block.
         ivm::encoding::wide::encode_ri(wide::arithmetic::ADDI, 1, 2, 0),
         ivm::encoding::wide::encode_rr(wide::control::JALR, 0, 1, 0),
-        ivm::encoding::wide::encode_sys(
-            wide::system::SCALL,
-            ivm::syscalls::SYSCALL_STATE_SET as u8,
-        ),
+        ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_STATE_SET),
         ivm::encoding::wide::encode_halt(),
     ];
     let malicious_view = contract_artifact_with_code(
@@ -1300,7 +1264,10 @@ fn strict_return_integrity_traps_view_return_address_poisoning_before_the_write(
     let error = vm
         .run()
         .expect_err("a poisoned canonical return must trap before the write");
-    assert!(matches!(error, ivm::VMError::AssertionFailed));
+    assert!(matches!(
+        error,
+        ivm::VMError::Trap(VmTrap::ControlFlowViolation)
+    ));
     assert_eq!(vm.pc(), entry_pc + 4, "the hidden write was not reached");
 }
 #[test]
@@ -1332,26 +1299,23 @@ fn strict_outer_return_cannot_redirect_to_an_in_code_halt() {
     assert!(matches!(
         vm.run()
             .expect_err("outer return must remain bound to the end of code"),
-        ivm::VMError::AssertionFailed
+        ivm::VMError::Trap(VmTrap::ControlFlowViolation)
     ));
     assert_eq!(vm.pc(), entry_pc + 4);
 }
 #[test]
 fn verify_allows_read_only_helper_beside_a_mutating_entrypoint() {
-    use ivm::instruction::wide;
     let mut code = unit_caller_with_helper(
         true,
-        &[ivm::encoding::wide::encode_sys(
-            wide::system::SCALL,
-            ivm::syscalls::SYSCALL_STATE_GET as u8,
+        &[ivm::encoding::wide::encode_scall(
+            ivm::syscalls::SYSCALL_STATE_GET,
         )],
     );
     let mut inspect = entrypoint("inspect", EntryPointKind::View, 0);
     inspect.read_keys = vec!["state:*".to_owned()];
     let mutate_pc = (code.len() * 4) as u64;
-    code.push(ivm::encoding::wide::encode_sys(
-        wide::system::SCALL,
-        ivm::syscalls::SYSCALL_STATE_SET as u8,
+    code.push(ivm::encoding::wide::encode_scall(
+        ivm::syscalls::SYSCALL_STATE_SET,
     ));
     code.extend_from_slice(&common::unit_return_words());
     let mut mutate = entrypoint("mutate", EntryPointKind::Kotoage, mutate_pc);
@@ -1363,7 +1327,7 @@ fn verify_allows_read_only_helper_beside_a_mutating_entrypoint() {
 }
 #[test]
 fn strict_return_integrity_allows_nested_direct_calls_for_raw_and_prepared_loads() {
-    let bytes = kotodama_lang::compiler::Compiler::new().compile_source(
+    let bytes = kotodama_lang::compiler::Compiler::new_c10().compile_source(
         "seiyaku Calls { fn leaf() -> bool { true } fn middle() -> bool { leaf() } view fn main() authorize(anyone) -> bool { middle() } }"
     ).expect("compile nested table calls");
     let prepared =
@@ -1458,12 +1422,10 @@ fn verifier_does_not_confuse_an_ordinary_branch_loop_with_recursion() {
 }
 #[test]
 fn verify_view_can_call_a_read_only_helper_when_the_artifact_has_no_writes() {
-    use ivm::instruction::wide;
     let code = unit_caller_with_helper(
         true,
-        &[ivm::encoding::wide::encode_sys(
-            wide::system::SCALL,
-            ivm::syscalls::SYSCALL_STATE_GET as u8,
+        &[ivm::encoding::wide::encode_scall(
+            ivm::syscalls::SYSCALL_STATE_GET,
         )],
     );
     let mut inspect = entrypoint("inspect", EntryPointKind::View, 0);
@@ -1478,10 +1440,7 @@ fn verify_view_effect_analysis_follows_both_branch_arms() {
     let code = [
         ivm::encoding::wide::encode_branch(wide::control::BEQ, 0, 0, 2),
         ivm::encoding::wide::encode_halt(),
-        ivm::encoding::wide::encode_sys(
-            wide::system::SCALL,
-            ivm::syscalls::SYSCALL_STATE_SET as u8,
-        ),
+        ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_STATE_SET),
         ivm::encoding::wide::encode_halt(),
     ];
     let bytes = contract_artifact_with_code(
@@ -1500,18 +1459,14 @@ fn verify_view_effect_analysis_follows_both_branch_arms() {
 }
 #[test]
 fn verify_view_effect_analysis_decodes_scall_and_system_writes() {
-    use ivm::instruction::wide;
     let encodings = [
         (
             "high-bit SCALL",
-            ivm::encoding::wide::encode_sys(
-                wide::system::SCALL,
-                ivm::syscalls::SYSCALL_SORACLOUD_EMIT_STATE_MUTATION as u8,
-            ),
+            ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SORACLOUD_EMIT_STATE_MUTATION),
         ),
         (
             "extended SYSTEM",
-            ivm::encoding::wide::encode_syscallx(ivm::syscalls::SYSCALL_STATE_SET),
+            ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_STATE_SET),
         ),
     ];
     for (encoding, write) in encodings {
@@ -1533,11 +1488,7 @@ fn verify_view_effect_analysis_decodes_scall_and_system_writes() {
 }
 #[test]
 fn verify_view_effect_analysis_ignores_unreachable_write_code() {
-    use ivm::instruction::wide;
-    let state_write = ivm::encoding::wide::encode_sys(
-        wide::system::SCALL,
-        ivm::syscalls::SYSCALL_STATE_SET as u8,
-    );
+    let state_write = ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_STATE_SET);
     let bytes = contract_artifact_with_code(
         1,
         vec![entrypoint("inspect", EntryPointKind::View, 0)],
@@ -1555,25 +1506,20 @@ fn verify_view_effect_analysis_ignores_unreachable_write_code() {
 #[test]
 fn verify_rejects_unverifiable_indirect_entrypoint_control_flow() {
     use ivm::instruction::wide;
-    let indirect_jumps = [
-        ivm::encoding::wide::encode_rr(wide::control::JALR, 0, 2, 0),
-        ivm::encoding::wide::encode_rr(wide::control::JR, 2, 0, 0),
-    ];
-    for indirect in indirect_jumps {
-        let bytes = contract_artifact_with_code(
-            1,
-            vec![entrypoint("main", EntryPointKind::Kotoage, 0)],
-            None,
-            &[indirect],
-        );
-        let error = ivm::verify_contract_artifact(&bytes)
-            .expect_err("indirect entrypoint control flow cannot be admitted from CNTR claims");
-        assert!(
-            error
-                .to_string()
-                .contains("unverifiable indirect control flow")
-        );
-    }
+    let indirect = ivm::encoding::wide::encode_rr(wide::control::JALR, 0, 2, 0);
+    let bytes = contract_artifact_with_code(
+        1,
+        vec![entrypoint("main", EntryPointKind::Kotoage, 0)],
+        None,
+        &[indirect],
+    );
+    let error = ivm::verify_contract_artifact(&bytes)
+        .expect_err("indirect entrypoint control flow cannot be admitted from CNTR claims");
+    assert!(
+        error
+            .to_string()
+            .contains("unverifiable indirect control flow")
+    );
 }
 #[test]
 fn verify_rejects_helper_hidden_access_classes_under_reported_by_cntr() {
@@ -1593,7 +1539,7 @@ fn verify_rejects_helper_hidden_access_classes_under_reported_by_cntr() {
         let code = [
             ivm::encoding::wide::encode_offset24(wide::control::JALS, 2),
             ivm::encoding::wide::encode_halt(),
-            ivm::encoding::wide::encode_syscallx(syscall),
+            ivm::encoding::wide::encode_scall(syscall),
             ivm::encoding::wide::encode_rr(wide::control::JALR, 0, 1, 0),
         ];
         let mut forged = entrypoint("mutate", EntryPointKind::Kotoage, 0);

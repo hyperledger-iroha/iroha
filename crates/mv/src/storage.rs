@@ -33,8 +33,11 @@ mod acquisition;
 pub use acquisition::BlockAcquisitionSlot;
 #[path = "storage/capture.rs"]
 mod capture;
+#[path = "storage/suspension.rs"]
+mod suspension;
 pub use capture::BlockCaptureSlot;
 pub use physical::PublicationRetirement;
+pub use suspension::{BlockResumptionSlot, BlockSuspensionSlot, SuspendedBlock};
 
 /// An original physical map writer joined to its release notification.
 type MapWriter<'a, K, V, M> = ReleaseGuard<'a, BptreeMapWriteTxn<'a, K, V, M>>;
@@ -929,13 +932,17 @@ mod block {
             }
         }
         /// Retain both original parent roots, refusing generation exhaustion.
+        ///
+        /// Both checkpoints open at their first edit. A transaction that never
+        /// edits this storage saves no root and advances no generation, so applying
+        /// or dropping it only updates the block's metadata.
         pub fn try_transaction(
             &mut self,
         ) -> Result<Transaction<'_, K, V>, concread::bptree::PlanningError> {
             self.assert_operable();
             let OriginalWriters { revert, blocks } = self.writers.as_mut();
-            let blocks = blocks.checkpoint()?;
-            let revert = revert.checkpoint()?;
+            let blocks = blocks.deferred_checkpoint()?;
+            let revert = revert.deferred_checkpoint()?;
             Ok(Transaction {
                 blocks: Some(blocks),
                 revert: Some(revert),
@@ -1248,14 +1255,23 @@ mod block {
             // Every destructor runs while rollback is available or aggregate
             // failure remains armed. Neither retained apply transfers nor
             // updating parent metadata runs user destruction.
-            self.blocks
-                .as_ref()
-                .expect("live transaction current root")
-                .len();
-            self.revert
-                .as_ref()
-                .expect("live transaction undo root")
-                .len();
+            let current = self.blocks.as_ref().expect("live transaction current root");
+            current.len();
+            let undo = self.revert.as_ref().expect("live transaction undo root");
+            undo.len();
+            if current.is_unopened() && undo.is_unopened() && self.touched.untracked().is_empty() {
+                // Neither checkpoint was opened, so no edit, touch key or displaced
+                // buffer exists: nothing moves and no destructor can run. Record the
+                // applied child exactly as the general path does, which leaves the
+                // parent armed when the count is exhausted.
+                let Some(applied) = self.parent_applied_transactions.checked_add(1) else {
+                    self.parent_failure.as_mut().expect("original parent").arm();
+                    panic!("applied transaction count exceeds the finite block domain");
+                };
+                *self.parent_dirty = self.dirty;
+                *self.parent_applied_transactions = applied;
+                return;
+            }
             // Arm the aggregate before any touched-key destructor can unwind.
             // Both rollback guards still retain the original parent roots.
             self.parent_failure.as_mut().expect("original parent").arm();
@@ -1382,6 +1398,19 @@ mod admitted_transaction;
 mod tests {
     use super::*;
     use std::{collections::BTreeMap, ops::Bound};
+    #[test]
+    fn thread_local_values_are_storable() {
+        // `Key`/`Value` carry no thread-safety bound; the maps' own `Send`/`Sync`
+        // impls keep a storage of thread-local values on its thread instead.
+        use std::rc::Rc;
+        let storage = Storage::<u64, Rc<u64>>::new();
+        {
+            let mut block = storage.block();
+            block.insert(1, Rc::new(7));
+            block.commit();
+        }
+        assert_eq!(storage.view().get(&1).map(|value| **value), Some(7));
+    }
     #[test]
     fn get() {
         let storage = Storage::<u64, u64>::new();
@@ -2099,6 +2128,92 @@ mod quantity_write_observation_tests {
             observation.is_err(),
             "original MV failure owner remains armed"
         );
+    }
+
+    #[test]
+    fn untouched_child_reads_the_parent_and_applies_or_aborts_without_changes() {
+        let storage = Storage::from_iter([(1_u64, 10_u64), (2, 20)]);
+        let mut block = storage.block();
+        block.insert(3, 30);
+        for apply in [false, true] {
+            let child = block.transaction();
+            assert_eq!(child.get(&1), Some(&10));
+            assert_eq!(child.get(&3), Some(&30));
+            assert_eq!(child.get_before_transaction(&3), Some(&30));
+            assert_eq!(child.get_before_block(&3), None);
+            assert_eq!(child.get_before_block(&1), Some(&10));
+            assert_eq!(child.touched_entries().len(), 0);
+            assert_eq!(
+                child.changed_keys_in_block().copied().collect::<Vec<_>>(),
+                [3]
+            );
+            assert_eq!(
+                child.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                [(1, 10), (2, 20), (3, 30)]
+            );
+            assert_eq!(child.iter_before_block().count(), 2);
+            assert_eq!(child.view().get(&2), Some(&20));
+            assert_eq!(child.len(), 3);
+            if apply {
+                child.apply();
+            } else {
+                drop(child);
+            }
+        }
+        assert_eq!(block.write_observation(), (true, 1));
+        assert!(block.is_dirty());
+        assert_eq!(block.revert_map().len(), 1);
+        block.commit();
+        let view = storage.view();
+        assert_eq!(
+            view.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+            [(1, 10), (2, 20), (3, 30)]
+        );
+    }
+
+    #[test]
+    fn first_child_edit_retains_the_transaction_preimage_and_rollback_restores_it() {
+        for apply in [false, true] {
+            let storage = Storage::from_iter([(1_u64, 10_u64), (2, 20)]);
+            let mut block = storage.block();
+            let mut child = block.transaction();
+            assert_eq!(child.get(&2), Some(&20));
+            assert!(child.get_mut(&9).is_none());
+            *child.get_mut(&1).unwrap() = 11;
+            assert_eq!(child.get_before_transaction(&1), Some(&10));
+            assert_eq!(child.insert(4, 40), None);
+            assert_eq!(child.remove(2), Some(20));
+            assert_eq!(child.remove(8), None);
+            let touched: Vec<_> = child
+                .touched_entries()
+                .map(|entry| (*entry.key, entry.before.copied(), entry.after.copied()))
+                .collect();
+            assert_eq!(
+                touched,
+                [
+                    (1, Some(10), Some(11)),
+                    (2, Some(20), None),
+                    (4, None, Some(40)),
+                    (8, None, None)
+                ]
+            );
+            if apply {
+                child.apply();
+                assert_eq!(block.write_observation(), (false, 1));
+                assert!(block.is_dirty());
+                assert_eq!(block.get_before_block(&1), Some(&10));
+                assert_eq!(block.get(&1), Some(&11));
+                assert_eq!(block.get(&2), None);
+            } else {
+                drop(child);
+                assert_eq!(block.write_observation(), (false, 0));
+                assert!(!block.is_dirty());
+                assert_eq!(block.revert_map().len(), 0);
+                assert_eq!(block.get(&1), Some(&10));
+                assert_eq!(block.get(&2), Some(&20));
+                assert_eq!(block.get(&4), None);
+            }
+        }
     }
 }
 

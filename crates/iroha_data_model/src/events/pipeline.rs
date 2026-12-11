@@ -10,7 +10,7 @@ use iroha_macro::FromVariant;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-use std::{boxed::Box, format, num::NonZeroU64, string::String, vec::Vec};
+use std::{boxed::Box, num::NonZeroU64, string::String};
 #[model]
 mod model {
     use super::*;
@@ -257,7 +257,7 @@ impl_json_via_norito_bytes!(
 mod getter_tests {
     use super::*;
     use iroha_crypto::Hash;
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     #[test]
     fn transaction_event_filter_block_height_getter_works() {
         let h = HashOf::from_untyped_unchecked(Hash::prehashed([0u8; Hash::LENGTH]));
@@ -363,8 +363,11 @@ impl TransactionEventFilter {
 }
 #[cfg(feature = "transparent_api")]
 impl BlockEventFilter {
-    fn field_matches<T: Eq>(filter: Option<&T>, event: &T) -> bool {
-        filter.is_none_or(|field| field == event)
+    /// Apply the shared block predicate, including the rejected-status wildcard.
+    pub(crate) fn matches_event(&self, event: &BlockEvent) -> bool {
+        self.height
+            .is_none_or(|height| height == event.header.height)
+            && Self::status_matches(self.status.as_ref(), event.status)
     }
 }
 #[cfg(feature = "transparent_api")]
@@ -374,15 +377,7 @@ impl super::EventFilter for PipelineEventFilterBox {
     #[inline]
     fn matches(&self, event: &PipelineEventBox) -> bool {
         match (self, event) {
-            (Self::Block(block_filter), PipelineEventBox::Block(block_event)) => [
-                BlockEventFilter::field_matches(
-                    block_filter.height.as_ref(),
-                    &block_event.header.height,
-                ),
-                BlockEventFilter::status_matches(block_filter.status.as_ref(), block_event.status),
-            ]
-            .into_iter()
-            .all(core::convert::identity),
+            (Self::Block(filter), PipelineEventBox::Block(event)) => filter.matches_event(event),
             (
                 Self::Transaction(transaction_filter),
                 PipelineEventBox::Transaction(transaction_event),
@@ -428,7 +423,7 @@ mod tests {
     use super::{super::EventFilter, *};
     use crate::{ValidationFail, transaction::error::TransactionRejectionReason::*};
     use iroha_crypto::Hash;
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use std::vec::Vec;
     impl BlockHeader {
         fn dummy(height: NonZeroU64) -> Self {

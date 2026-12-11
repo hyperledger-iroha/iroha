@@ -6,9 +6,7 @@
 //! - An attestation guard that enforces dataspace/committee/signer/expiry rules and verifies signatures.
 //! - A small in-memory retention store for attestation history (indexed per dataspace and epoch) to
 //!   support audit replay and evidence retrieval.
-use iroha_crypto::{
-    Algorithm, HashOf, Signature, ed25519_parse_signature, mldsa65_parse_signature,
-};
+use iroha_crypto::{Algorithm, HashOf, Signature, ed25519_parse_signature, mldsa_parse_signature};
 use iroha_data_model::jurisdiction::{
     JdgAttestation, JdgCommitteeId, JdgSdnKeyRecord, JdgSdnPolicy, JdgSdnRegistry,
     JdgSdnRegistryError, JdgSdnValidationError, JdgSignatureScheme,
@@ -599,7 +597,9 @@ impl JdgAttestationGuard {
                     )?;
                     let signature = match signer.try_algorithm() {
                         Ok(Algorithm::Ed25519) => ed25519_parse_signature(raw_sig),
-                        Ok(Algorithm::MlDsa) => mldsa65_parse_signature(raw_sig),
+                        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
+                            mldsa_parse_signature(suite, raw_sig)
+                        }
                         _ => Signature::try_from_bytes(raw_sig).map_err(Into::into),
                     }
                     .map_err(|_| JdgAttestationGuardError::SignatureInvalid { index: sig_idx })?;
@@ -1539,14 +1539,17 @@ mod tests {
         let guard = JdgAttestationGuard::new(schedule, None, 4096, 4, simple_signature_schemes());
         let mut attestation =
             signed_attestation_for_committee(&committee, &signers, &[0], dataspace, 2, 8, 0);
-        attestation.signer_set[0] = checked_random_keypair().public_key().clone();
+        // An outsider of the committee's own algorithm: only membership may refuse it.
+        attestation.signer_set[0] = checked_random_keypair_with_algorithm(Algorithm::Ed25519)
+            .public_key()
+            .clone();
         let err = guard
             .validate(&attestation, dataspace, 3)
             .expect_err("signer must be rejected");
-        assert!(matches!(
-            err,
-            JdgAttestationGuardError::UnknownSigner { .. }
-        ));
+        assert!(
+            matches!(err, JdgAttestationGuardError::UnknownSigner { .. }),
+            "{err:?}"
+        );
     }
     #[test]
     fn attestation_guard_rejects_all_zero_simple_threshold_signature_material() {

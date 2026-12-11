@@ -47,6 +47,8 @@ pub enum ResolvedSymbolKind {
     Trigger,
     /// An explicitly declared authorization permission.
     Permission,
+    /// A seiyaku-level invariant.
+    Invariant,
 }
 /// Resolved declaration retained before semantic typing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +77,8 @@ pub enum ResolvedBindingKind {
     Iterator,
     /// List-comprehension item declaration.
     Comprehension,
+    /// Specification quantifier variable.
+    Quantifier,
 }
 /// One parameter or local declaration with a stable lexical identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -557,6 +561,7 @@ fn symbol_kind(kind: DeclarationKind) -> Option<ResolvedSymbolKind> {
         DeclarationKind::Const => ResolvedSymbolKind::Const,
         DeclarationKind::Trigger => ResolvedSymbolKind::Trigger,
         DeclarationKind::Permission => ResolvedSymbolKind::Permission,
+        DeclarationKind::Invariant => ResolvedSymbolKind::Invariant,
         DeclarationKind::Parameter => return None,
     })
 }
@@ -1043,6 +1048,7 @@ mod tests {
                 BindingFactKind::Comprehension => {
                     assert_eq!(owner.kind, AstNodeKind::ListComprehension)
                 }
+                BindingFactKind::Quantifier => assert_eq!(owner.kind, AstNodeKind::Expression),
             }
         }
         assert_eq!(repeated_ranges.len(), 5);
@@ -1688,6 +1694,7 @@ fn declaration_keyword(kind: DeclarationKind, text: Option<&str>) -> String {
         DeclarationKind::Const => Some("const"),
         DeclarationKind::Trigger => Some("trigger"),
         DeclarationKind::Permission => Some("permission"),
+        DeclarationKind::Invariant => Some("invariant"),
         DeclarationKind::Parameter => Some("parameter"),
         DeclarationKind::Function | DeclarationKind::SourceUnit => None,
     };
@@ -1727,6 +1734,7 @@ fn local_collision_diagnostic(
         ResolvedBindingKind::Pattern => "pattern binding",
         ResolvedBindingKind::Iterator => "loop binding",
         ResolvedBindingKind::Comprehension => "comprehension binding",
+        ResolvedBindingKind::Quantifier => "quantified variable",
     };
     if reserved {
         return Diagnostic::error(
@@ -1908,6 +1916,7 @@ impl<'a> HirLowerer<'a> {
             ResolvedBindingKind::Pattern => Some(BindingFactKind::Pattern),
             ResolvedBindingKind::Iterator => Some(BindingFactKind::Iterator),
             ResolvedBindingKind::Comprehension => Some(BindingFactKind::Comprehension),
+            ResolvedBindingKind::Quantifier => Some(BindingFactKind::Quantifier),
         }
     }
     fn consume_binding_fact(
@@ -1961,6 +1970,7 @@ impl<'a> HirLowerer<'a> {
                 matches!(node.kind, AstNodeKind::Statement | AstNodeKind::Expression)
             }
             BindingFactKind::Comprehension => node.kind == AstNodeKind::ListComprehension,
+            BindingFactKind::Quantifier => node.kind == AstNodeKind::Expression,
         });
         let valid_name_node = name_node.is_some_and(|node| {
             node.kind == AstNodeKind::Name
@@ -2256,6 +2266,11 @@ impl<'a> HirLowerer<'a> {
                     if let Some(current) = function.ret_ty.take() {
                         function.ret_ty = Some(self.wrap_type(current, scope));
                     }
+                    for expression in function.spec.expressions_mut() {
+                        let current =
+                            std::mem::replace(expression, Expr::IntLiteral(BigInt::zero()));
+                        *expression = self.wrap_expr(current, scope, &visible);
+                    }
                     self.wrap_block(&mut function.body, scope, &mut visible);
                 }
                 Item::Struct(definition) | Item::Event(definition) => {
@@ -2296,6 +2311,13 @@ impl<'a> HirLowerer<'a> {
                             std::mem::replace(&mut entry.value, Expr::IntLiteral(BigInt::zero()));
                         entry.value = self.wrap_expr(current, root, &root_visible);
                     }
+                }
+                Item::Invariant(declaration) => {
+                    let current = std::mem::replace(
+                        &mut declaration.condition,
+                        Expr::IntLiteral(BigInt::zero()),
+                    );
+                    declaration.condition = self.wrap_expr(current, root, &root_visible);
                 }
                 Item::Enum(_) => {}
             }
@@ -2428,6 +2450,7 @@ fn empty_failing_bodies(
             .iter()
             .filter_map(Statement::source)
             .chain(function.body.tail.as_deref().and_then(Expr::source))
+            .chain(function.spec.expressions().filter_map(Expr::source))
             .map(|range| range.range)
             .collect::<Vec<_>>()
     };
@@ -2503,6 +2526,9 @@ fn empty_failing_bodies(
                 },
             );
             crate::ast::drop_block_iterative(body);
+            for expression in std::mem::take(&mut function.spec).into_expressions() {
+                crate::ast::drop_expression_iterative(expression);
+            }
         }
     }
     Ok((ast, emptied))
@@ -2629,6 +2655,7 @@ fn resolve_with_imports_and_externals_inner(
             }
             DeclarationKind::SourceUnit
             | DeclarationKind::Trigger
+            | DeclarationKind::Invariant
             | DeclarationKind::Permission => {}
             DeclarationKind::Parameter => unreachable!("parameters were handled above"),
         }
@@ -2705,7 +2732,11 @@ fn resolve_with_imports_and_externals_inner(
                     );
                 }
             }
-            Item::Function(_) | Item::Const(_) | Item::State(_) | Item::Trigger(_) => {}
+            Item::Function(_)
+            | Item::Const(_)
+            | Item::State(_)
+            | Item::Trigger(_)
+            | Item::Invariant(_) => {}
         }
     }
     let mut types = Vec::with_capacity(ast.facts.type_uses.len());

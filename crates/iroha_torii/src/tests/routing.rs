@@ -101,7 +101,7 @@ mod tests {
             })
             .collect();
         nexus.lane_catalog =
-            iroha_data_model::nexus::LaneCatalog::new(nonzero_ext::nonzero!(4u32), lanes)
+            iroha_data_model::nexus::LaneCatalog::new(iroha_primitives::nonzero!(4u32), lanes)
                 .expect("status lane catalog");
         nexus.configured_lane_catalog = nexus.lane_catalog.clone();
         nexus.configured_dataspace_catalog = nexus.dataspace_catalog.clone();
@@ -1159,6 +1159,48 @@ mod tests {
             .await;
         }
 
+        #[test]
+        fn finality_attestation_queued_latest_observes_driver_shutdown_at_worker_start() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut fixture = ReadinessNode::start();
+                    let app = Arc::clone(&fixture.app);
+                    let initial_permits = app.query_heavy_inflight.available_permits();
+                    let (entered, running) = tokio::sync::oneshot::channel();
+                    let (release, parked) = std::sync::mpsc::channel::<()>();
+                    let blocker = tokio::task::spawn_blocking(move || {
+                        entered.send(()).unwrap();
+                        let _ = parked.recv();
+                    });
+                    running.await.unwrap();
+                    let pending = assert_selector_failure(
+                        &app,
+                        "latest",
+                        1,
+                        [0x3C; 32],
+                        Reason::RestartRequired,
+                    );
+                    let stop_after_admission = async {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                            while app.query_heavy_inflight.available_permits() == initial_permits {
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .expect("latest reached the admitted worker queue");
+                        fixture.stop();
+                        assert!(app.sumeragi.as_ref().unwrap().restart_required());
+                        drop(release);
+                    };
+                    tokio::join!(pending, stop_after_admission);
+                    blocker.await.unwrap();
+                });
+        }
+
         #[tokio::test]
         async fn finality_attestation_handler_distinguishes_absent_driver_and_foreign_signer() {
             let app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
@@ -1293,7 +1335,7 @@ mod tests {
 #[cfg(feature = "profiling")]
 pub mod profiling {
     use super::*;
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use pprof::protos::Message;
     use std::num::{NonZeroU16, NonZeroU64};
     /// Query params used to configure profile gathering

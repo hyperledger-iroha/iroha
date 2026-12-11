@@ -397,14 +397,25 @@ pub fn validate_account_transaction_envelope_v1(payload: &TransactionPayload) ->
 
 /// The first-release native profile has one Ed25519 account and no algorithm fallback.
 pub fn validate_native_signatory_v1(authority: &AccountId) -> Result<(), Error> {
-    if authority
-        .try_signatory()
-        .and_then(|key| key.try_algorithm().ok())
-        != Some(Algorithm::Ed25519)
-    {
+    if authority.single_key_algorithm() != Ok(Algorithm::Ed25519) {
         return Err(Error::Transaction);
     }
     Ok(())
+}
+
+/// The signer key of a native signed transaction: its single-key authority witness after steps
+/// W1 to W4 (`specs/account_id_commitment.md` sections 5.2 and 5.3). No key is read from the
+/// authority ID or from an unchecked witness.
+pub(crate) fn native_signer_key(
+    signed: &SignedTransaction,
+) -> Result<iroha_crypto::PublicKey, Error> {
+    let bound = signed
+        .bound_authority_witness()
+        .map_err(|_| Error::Transaction)?;
+    bound
+        .view()
+        .single_public_key()
+        .map_err(|_| Error::Transaction)
 }
 
 /// Retain the exact native External frame without cloning the borrowed signed graph.
@@ -412,21 +423,49 @@ pub fn validate_native_signatory_v1(authority: &AccountId) -> Result<(), Error> 
 pub fn native_signed_transaction_frame_attempt_v1(
     signed: &SignedTransaction,
 ) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
+    native_signed_transaction_frame_within_attempt_v1(
+        signed,
+        FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1,
+    )
+}
+
+/// The same sole native profile, canonical replay and outer signature for an owner whose reviewed
+/// instruction has its own larger structural bound. `max_bytes` bounds the complete External
+/// frame and the work spent on it; like the default ceiling, it grants no authority.
+pub(crate) fn native_signed_transaction_frame_within_attempt_v1(
+    signed: &SignedTransaction,
+    max_bytes: usize,
+) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
     validate_native_signed_profile_v1(signed)?;
-    let frame = bounded_frame_attempt(signed)?;
+    let frame = bounded_frame_attempt(signed, max_bytes)?;
     let owned = norito::decode_canonical::<SignedTransaction>(&frame)
         .map_err(native_codec_attempt_error)?;
-    native_signed_entry_frame_v1(&TransactionEntrypoint::External(owned))
+    native_signed_entry_frame_within_v1(&TransactionEntrypoint::External(owned), max_bytes)
 }
 
 fn validate_native_signed_profile_v1(
     signed: &SignedTransaction,
 ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
-    validate_native_signatory_v1(signed.authority())?;
+    // The signed profile's algorithm is the bound single key's (`specs/account_id_commitment.md`
+    // sections 5.2 and 5.3): steps W1 to W4 and W2b (no bundle on a single-key authority) run
+    // first, so neither the ID's algorithm nor the unsigned bundle's presence is read. An
+    // unsigned payload has no witness; `validate_native_signatory_v1` reads its ID instead.
+    // The borrowed referenced keys refuse a multisig without allocating its member list
+    // (review round 3A, A5).
+    if !matches!(
+        signed
+            .bound_authority_witness()
+            .and_then(|bound| bound.referenced_keys()),
+        Ok(iroha_data_model::transaction::ReferencedKeys::Single {
+            algorithm: Algorithm::Ed25519,
+            ..
+        })
+    ) {
+        return Err(Error::Transaction.into());
+    }
     if signed.network_id().is_none()
         || signed.time_to_live().is_none()
         || signed.attachments().is_some()
-        || signed.multisig_signatures().is_some()
         || signed.payload().validate_fee_payment_intent().is_err()
     {
         return Err(Error::Transaction.into());
@@ -440,18 +479,22 @@ fn validate_native_signed_profile_v1(
 pub fn native_signed_entry_frame_v1(
     entry: &TransactionEntrypoint,
 ) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
+    native_signed_entry_frame_within_v1(entry, FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1)
+}
+
+fn native_signed_entry_frame_within_v1(
+    entry: &TransactionEntrypoint,
+    max_bytes: usize,
+) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
     let TransactionEntrypoint::External(signed) = entry else {
         return Err(Error::Transaction.into());
     };
     validate_native_signed_profile_v1(signed)?;
-    let bytes = bounded_frame_attempt(entry)?;
+    let bytes = bounded_frame_attempt(entry, max_bytes)?;
     let hash = HashOf::try_new(signed.payload()).map_err(native_codec_attempt_error)?;
     iroha_crypto::verify_signature_borrowed(
         &signed.signature().0,
-        signed
-            .authority()
-            .try_signatory()
-            .ok_or(Error::Transaction)?,
+        &native_signer_key(signed)?,
         hash.as_ref(),
     )
     .map_err(|_| Error::Transaction)?;
@@ -469,15 +512,17 @@ pub fn bounded_entry(entry: &TransactionEntrypoint) -> Result<Vec<u8>, Error> {
 }
 
 fn bounded_frame<T: norito::NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
-    bounded_frame_attempt(value).map_err(|_| Error::Transaction)
+    bounded_frame_attempt(value, FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1)
+        .map_err(|_| Error::Transaction)
 }
 
 fn bounded_frame_attempt<T: norito::NoritoSerialize>(
     value: &T,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, crate::execution_attempt::ExecutionAttemptError<Error>> {
     let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
     let length = norito::core::encoded_frame_len(value).map_err(native_codec_attempt_error)?;
-    if length > FINAL_PROMOTION_NATIVE_TRANSACTION_MAX_BYTES_V1 {
+    if length > max_bytes {
         return Err(Error::Transaction.into());
     }
     norito::core::to_bytes_bounded(value, length).map_err(|error| {

@@ -1,5 +1,26 @@
 // Token issuance regressions.
 
+#[test]
+fn signer_unavailability_labels_only_the_shared_gateway_refusals() {
+    use StreamTokenIssuerError as Error;
+    for (error, reason) in [
+        (Error::RuntimeSignerUnavailable, "runtime_unavailable"),
+        (Error::SignerEvidenceInvalid, "evidence_invalid"),
+        (Error::SignerStateChanged, "state_changed"),
+        (Error::SignerFinalityUnavailable, "finality_unavailable"),
+        (Error::SignerClockRollback, "clock_rollback"),
+    ] {
+        assert_eq!(signer_unavailability_reason(&error), Some(reason));
+    }
+    for error in [
+        Error::RuntimeSignerRefused,
+        Error::BeforeProviderTipAdvanced,
+        Error::IssuanceQuotaStateUnavailable,
+    ] {
+        assert_eq!(signer_unavailability_reason(&error), None);
+    }
+}
+
 #[tokio::test]
 async fn storage_token_issues_signed_response() {
     let context = token_test_context();
@@ -85,6 +106,7 @@ async fn storage_token_runtime_signer_failures_are_payload_free_and_fail_closed(
             "gateway-runtime-signer-test",
         );
         let request = StreamTokenRequestDto {
+            paid_readback: None,
             manifest_id_hex: context.manifest_id_hex,
             provider_id_hex: context.provider_id_hex,
             ttl_secs: None,
@@ -188,6 +210,7 @@ async fn storage_token_rejects_provider_mismatch_and_unsafe_overrides() {
         headers
     };
     let request = |provider_id_hex: String, overrides: TokenOverrides| StreamTokenRequestDto {
+        paid_readback: None,
         manifest_id_hex: context.manifest_id_hex.clone(),
         provider_id_hex,
         ttl_secs: overrides.ttl_secs,
@@ -410,6 +433,7 @@ async fn storage_token_returns_not_found_when_disabled() {
     insert_static_api_test_header(&mut headers, HEADER_SORA_NONCE, "nonce-disabled");
     insert_static_api_test_header(&mut headers, HEADER_SORA_CLIENT, "gateway-disabled");
     let request = StreamTokenRequestDto {
+        paid_readback: None,
         manifest_id_hex,
         provider_id_hex: hex::encode([0xEF; 32]),
         ttl_secs: None,
@@ -431,6 +455,7 @@ async fn storage_token_requires_client_header() {
     let mut headers = HeaderMap::new();
     insert_static_api_test_header(&mut headers, HEADER_SORA_NONCE, "nonce-test");
     let request = StreamTokenRequestDto {
+        paid_readback: None,
         manifest_id_hex: manifest_id,
         provider_id_hex: hex::encode([0x55; 32]),
         ttl_secs: None,
@@ -456,6 +481,7 @@ async fn storage_token_emits_expected_headers() {
     insert_static_api_test_header(&mut headers, HEADER_SORA_CLIENT, "gateway-alpha");
 
     let request = StreamTokenRequestDto {
+        paid_readback: None,
         manifest_id_hex: manifest_id,
         provider_id_hex: hex::encode([0x66; 32]),
         ttl_secs: Some(900),

@@ -44,6 +44,25 @@ use super::{
 pub(super) const PROFILE: KagemushaWalletKeyProfileV1 =
     KagemushaWalletKeyProfileV1::SecureElementOrTee;
 
+/// Relative filenames of the two canonical completion copies for host-simulator fault injection.
+#[must_use]
+#[cfg(all(not(test), feature = "kagemusha-simulator"))]
+pub fn completion_copy_paths(
+    slot: &KagemushaWalletSlotIdV1,
+    operation: &[u8; 32],
+) -> [std::path::PathBuf; 2] {
+    use super::layout::{
+        KagemushaWalletCopyV1, kagemusha_wallet_completion_dir_v1,
+        kagemusha_wallet_completion_name_v1,
+    };
+    let directory: std::path::PathBuf = kagemusha_wallet_completion_dir_v1(slot)
+        .components()
+        .iter()
+        .collect();
+    KagemushaWalletCopyV1::BOTH
+        .map(|copy| directory.join(kagemusha_wallet_completion_name_v1(operation, copy).as_str()))
+}
+
 /// Simulated store sharing state with the returned simulator handle.
 pub(super) type SimStoreV1 = KagemushaWalletDurableStoreV1<KagemushaWalletSimFsV1>;
 
@@ -505,6 +524,8 @@ pub(super) struct FakeStateV1 {
     pub(super) lock_after_generation: bool,
     /// Simulated readback failure after an actual successful key-generation return.
     pub(super) generation_readback_unavailable: bool,
+    /// The key store answers key probes but not the question about a key's generation binding.
+    pub(super) binding_unavailable: bool,
     /// Actual returned public key and exact request; never populated from a probe.
     pub(super) generation_originals: BTreeMap<
         KagemushaWalletSlotIdV1,
@@ -553,7 +574,7 @@ pub(super) struct FakeStateV1 {
 }
 
 /// Fake platform: software P-256 keys with randomized signatures, an in-memory keychain and
-/// injectable unavailability. Clones share state; [`Self::fork`] copies it.
+/// injectable unavailability. Clones share state. A fork copies it.
 #[derive(Debug, Clone)]
 pub struct FakePlatformV1 {
     state: Arc<Mutex<FakeStateV1>>,
@@ -583,6 +604,7 @@ impl FakePlatformV1 {
                 generate_unavailable: None,
                 lock_after_generation: false,
                 generation_readback_unavailable: false,
+                binding_unavailable: false,
                 generation_originals: BTreeMap::new(),
                 sign_unavailable: false,
                 anchor_read_unavailable: false,
@@ -736,6 +758,27 @@ impl KagemushaWalletPlatformV1 for FakePlatformV1 {
                 .enumerate_override
                 .clone()
                 .unwrap_or_else(|| Ok(state.keys.keys().copied().collect()))
+        })
+    }
+
+    fn key_generation_binding(
+        &self,
+        slot: &KagemushaWalletSlotIdV1,
+    ) -> Result<Option<KagemushaWalletKeyGenerationRequestV1>, KagemushaWalletUnavailableV1> {
+        self.with(|state| {
+            if state.probe_unavailable || state.binding_unavailable {
+                return Err(KagemushaWalletUnavailableV1::Locked);
+            }
+            // As the Apple key label: only a key that an actual generation returned records
+            // the request it was generated for. A key placed by a fixture records none.
+            Ok(
+                match (state.keys.get(slot), state.generation_originals.get(slot)) {
+                    (Some(key), Some((request, public))) if public_key(key) == *public => {
+                        Some(*request)
+                    }
+                    _ => None,
+                },
+            )
         })
     }
 

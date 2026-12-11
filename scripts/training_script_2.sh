@@ -1122,7 +1122,7 @@ for run in $(seq 1 "$RUNS"); do
 
   clients_dir="$run_dir/clients"
   if [[ "$reuse_existing_run" == true ]]; then
-    if [[ ! -f "$clients_dir/sig1.toml" ]] || [[ ! -f "$clients_dir/sig2.toml" ]] || [[ ! -f "$clients_dir/sig3.toml" ]] || [[ ! -f "$clients_dir/multisig.toml" ]]; then
+    if [[ ! -f "$clients_dir/sig1.toml" ]] || [[ ! -f "$clients_dir/sig2.toml" ]] || [[ ! -f "$clients_dir/sig3.toml" ]]; then
       echo "[run $run] existing run dir is missing generated client configs under $clients_dir" >&2
       stop_localnet "$run_dir"
       cleanup_run_dir=""
@@ -1187,7 +1187,6 @@ for run in $(seq 1 "$RUNS"); do
   sig1_cfg="$clients_dir/sig1.toml"
   sig2_cfg="$clients_dir/sig2.toml"
   sig3_cfg="$clients_dir/sig3.toml"
-  multisig_cfg="$clients_dir/multisig.toml"
   if ! sig1_pub="$(read_public_key "$sig1_cfg")"; then
     echo "[run $run] failed to read sig1 public key" >&2
     multisig_ok=false
@@ -1198,10 +1197,6 @@ for run in $(seq 1 "$RUNS"); do
   fi
   if ! sig3_pub="$(read_public_key "$sig3_cfg")"; then
     echo "[run $run] failed to read sig3 public key" >&2
-    multisig_ok=false
-  fi
-  if ! multisig_pub="$(read_public_key "$multisig_cfg")"; then
-    echo "[run $run] failed to read multisig public key" >&2
     multisig_ok=false
   fi
   sig1_account="$(public_key_to_i105 "$sig1_pub")"
@@ -1217,12 +1212,10 @@ for run in $(seq 1 "$RUNS"); do
     fi
   done
 
-  multisig_seed_account="$(public_key_to_i105 "$multisig_pub")"
   multisig_spec_json="$(build_multisig_spec_json 3 120000 "$sig1_account" "$sig2_account" "$sig3_account")"
 
   if ! retry_cmd_allow_existing "$reuse_existing_run" "multisig register" 3 2 \
       "$IROHA_BIN" --config "$client_cfg" ledger multisig register \
-      --account "$multisig_seed_account" \
       --signatories "$sig1_account" "$sig2_account" "$sig3_account" \
       --weights 1 1 1 \
       --quorum 3 \

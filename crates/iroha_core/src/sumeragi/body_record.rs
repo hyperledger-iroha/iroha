@@ -3,8 +3,8 @@
 //! Decoding grants no availability authority. Only the protocol restoration worker can recover
 //! opaque custody from the mandatory original signature table and the independently chosen source.
 
-use super::durable_record_codec::{BytesRef, FieldRef, FixedWriter};
-use std::fmt;
+use super::durable_record_codec::{BytesRef, FieldRef};
+use std::{fmt, io::Cursor};
 
 use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedBufferError};
 use iroha_sumeragi::{
@@ -153,10 +153,21 @@ impl PreparedBodyWrite {
             if bytes.capacity() != length {
                 return Err(BodyWriteError::Encoding(norito::Error::LengthMismatch));
             }
-            bytes.truncate(0);
-            norito::core::write_canonical_to_writer(&borrowed, &mut FixedWriter(bytes))
+            // Initialize only the missing part of this original backing. A fixed-slice cursor
+            // lets Norito backpatch the header and checksum the immutable body just once.
+            const ZEROS: [u8; 4096] = [0; 4096];
+            while bytes.as_slice().len() < length {
+                let count = ZEROS.len().min(length - bytes.as_slice().len());
+                bytes
+                    .append(&ZEROS[..count])
+                    .map_err(|error| BodyWriteError::Encoding(error.into()))?;
+            }
+            let mut cursor = Cursor::new(bytes.as_mut_slice());
+            let _canonical =
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::core::to_writer_seek(&mut cursor, &borrowed)
                 .map_err(BodyWriteError::Encoding)?;
-            if bytes.as_slice().len() != length {
+            if usize::try_from(cursor.position()) != Ok(length) {
                 return Err(BodyWriteError::Encoding(norito::Error::LengthMismatch));
             }
             self.complete = true;

@@ -17,7 +17,7 @@ use iroha_data_model::{
     account::AccountId,
     asset::AssetDefinitionId,
     block::BlockHeader,
-    nexus::{PrivateSettlementCapsulePaddingV1, PrivateSettlementProofIntentV1},
+    nexus::PrivateSettlementProofIntentV1,
     parameter::system::ConsensusMode,
     sumeragi_finality::{MAX_SIGNED_GENESIS_BYTES_V1, SignedGenesisPinsV1},
 };
@@ -54,7 +54,6 @@ struct RequestFile {
     schema: Hash,
     minimum_context_time_ms: u64,
     endpoints: Vec<Vec<String>>,
-    padding: PrivateSettlementCapsulePaddingV1,
     retention_height: u64,
     max_carrier_bytes: u64,
     max_artifact_bytes: u64,
@@ -282,7 +281,6 @@ impl RequestFile {
             self.schema,
             self.minimum_context_time_ms,
             endpoints,
-            self.padding,
             self.retention_height,
             self.max_carrier_bytes,
             usize::try_from(self.max_artifact_bytes)

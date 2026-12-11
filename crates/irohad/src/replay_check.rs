@@ -10,8 +10,12 @@
 //! (the snapshot directory is only read), or empty to re-execute signed genesis, and never below
 //! the configured upgrade checkpoint. Every later block is re-executed and its execution result
 //! compared with the stored certificate ([`iroha_core::sumeragi::node::replay_check`]). The
-//! tiered-state backend stays detached and no runtime-only secret is opened. Progress goes to
-//! standard error; standard output ends with the one-line JSON report.
+//! tiered-state backend stays detached and runtime-provider credentials are never opened.
+//! Ordinary configuration parsing still reads its configured node key files; replay uses only
+//! their public identities. Progress goes to standard error; standard output ends with the
+//! one-line JSON report. A matched nonempty replay also observes the unchanged native SoraFS
+//! activation inventory on its final State; this optional diagnostic never changes the replay
+//! verdict and grants no qualification, governance approval or activation authority.
 
 use super::*;
 use iroha_allocation::AllocationBudget;
@@ -23,6 +27,19 @@ use iroha_core::{
 };
 use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::num::NonZeroUsize;
+
+mod suffix_inventory;
+pub use suffix_inventory::KagemushaSuffixRowInventoryV1;
+mod sorafs_authority_inspect;
+pub use sorafs_authority_inspect::run_sorafs_authority_inspection;
+mod ironwood_replay_export;
+pub use ironwood_replay_export::run_ironwood_replay_export;
+mod world_payout_export;
+pub use world_payout_export::run_world_payout_export;
+mod runtime_checkpoint_receive;
+pub(crate) use runtime_checkpoint_receive::run_runtime_checkpoint_receive;
+mod runtime_floor_attestation;
+pub(crate) use runtime_floor_attestation::run_runtime_floor_attestation;
 
 /// `start.source` of a replay that re-executed signed genesis first.
 pub const START_GENESIS: &str = "genesis";
@@ -36,6 +53,8 @@ pub const OUTCOME_MATCHED: &str = "matched";
 pub const OUTCOME_DIVERGED: &str = "diverged";
 /// `outcome` when the store no longer holds a block body the replay needs.
 pub const OUTCOME_MISSING_HISTORY: &str = "missing_history";
+/// `outcome` when the store holds no blocks: nothing was replayed, so nothing is qualified.
+pub const OUTCOME_EMPTY: &str = "empty";
 
 /// Blocks between progress lines on standard error.
 const PROGRESS_INTERVAL: u64 = 128;
@@ -68,6 +87,54 @@ pub struct ReplayDivergenceV1 {
     pub differing_components: Vec<String>,
 }
 
+/// Observation of the exact native SoraFS activation inventory at a matched replay cut.
+///
+/// This diagnostic grants no governance approval, qualification or activation authority.
+/// A clear inventory is only one existing activation precondition, observed on this copy.
+#[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+pub struct ReplaySorafsAuthorityInventoryV1 {
+    /// Height of the same final State view used for the inventory scan.
+    pub height: u64,
+    /// Exact current selection identity as lowercase hexadecimal.
+    pub selection_id: String,
+    /// Whether the unchanged native activation-inventory validator returned success.
+    pub inventory_clear: bool,
+    /// Original native validator failure, or `None` when the inventory is clear.
+    pub failure_reason: Option<String>,
+}
+
+/// Observe only a complete match, using one stable view of the original replay State.
+/// Local inability to obtain that view or identity leaves the diagnostic unavailable;
+/// it must never change the already-completed replay outcome or its exit semantics.
+fn inventory_after_matched_replay(
+    tip_height: u64,
+    report: &ReplayCheckReport,
+    state: &State,
+) -> Result<Option<ReplaySorafsAuthorityInventoryV1>, String> {
+    if !matches!(report.outcome, ReplayCheckOutcome::Matched) || tip_height == 0 {
+        return Ok(None);
+    }
+    let view = state.try_view_once().map_err(|error| error.to_string())?;
+    let height = u64::try_from(view.height()).map_err(|error| error.to_string())?;
+    if height != report.replayed_to || height != tip_height {
+        return Err("matched replay and final State do not name the same durable tip".into());
+    }
+    let selection_id = view
+        .world()
+        .runtime_selection()
+        .id()
+        .map_err(|error| error.to_string())?;
+    let failure_reason =
+        iroha_core::runtime::validate_sorafs_authority_activation_inventory(view.world()).err();
+    Ok(Some(ReplaySorafsAuthorityInventoryV1 {
+        height,
+        selection_id: hex::encode(selection_id.0),
+        inventory_clear: failure_reason.is_none(),
+        failure_reason,
+    }))
+}
+
 /// Result printed by `iroha3d --check-replay`.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -79,12 +146,19 @@ pub struct ReplayCheckReportV1 {
     /// Height of the State after the last block this build reproduced; the start height when it
     /// reproduced none.
     pub replayed_to: u64,
-    /// [`OUTCOME_MATCHED`], [`OUTCOME_DIVERGED`] or [`OUTCOME_MISSING_HISTORY`].
+    /// [`OUTCOME_MATCHED`], [`OUTCOME_DIVERGED`], [`OUTCOME_MISSING_HISTORY`] or
+    /// [`OUTCOME_EMPTY`].
     pub outcome: String,
     /// The first divergence, when `outcome` is [`OUTCOME_DIVERGED`].
     pub divergence: Option<ReplayDivergenceV1>,
     /// The first height without a stored body, when `outcome` is [`OUTCOME_MISSING_HISTORY`].
     pub missing_height: Option<u64>,
+    /// Count/hash-only held-suffix inventory of the fully authenticated final State.
+    /// Absent unless every retained block was reproduced through the durable tip.
+    pub kagemusha_suffix_rows: Option<KagemushaSuffixRowInventoryV1>,
+    /// Optional native inventory observation from the same final State, only after a matched
+    /// nonempty replay. This grants no qualification, governance approval or activation authority.
+    pub sorafs_authority_inventory: Option<ReplaySorafsAuthorityInventoryV1>,
 }
 
 impl ReplayCheckReportV1 {
@@ -94,8 +168,8 @@ impl ReplayCheckReportV1 {
         self.outcome == OUTCOME_MATCHED
     }
 
-    /// The report of a check that replayed nothing, with `missing_height` when the store lacks
-    /// the history the replay needs to start.
+    /// The report of a check that replayed nothing: the store lacks the history the replay needs
+    /// to start (`missing_height`), or holds no blocks at all. Neither qualifies the build.
     fn unstarted(tip_height: u64, missing_height: Option<u64>) -> Self {
         Self {
             tip_height,
@@ -107,11 +181,13 @@ impl ReplayCheckReportV1 {
             outcome: if missing_height.is_some() {
                 OUTCOME_MISSING_HISTORY
             } else {
-                OUTCOME_MATCHED
+                OUTCOME_EMPTY
             }
             .to_owned(),
             divergence: None,
             missing_height,
+            kagemusha_suffix_rows: None,
+            sorafs_authority_inventory: None,
         }
     }
 
@@ -152,6 +228,8 @@ impl ReplayCheckReportV1 {
             outcome: outcome.to_owned(),
             divergence,
             missing_height,
+            kagemusha_suffix_rows: None,
+            sorafs_authority_inventory: None,
         }
     }
 
@@ -166,6 +244,9 @@ impl ReplayCheckReportV1 {
                 "the store holds no body at height {height}; blocks up to height {} reproduce their certified results",
                 self.replayed_to
             ),
+            (None, None) if self.outcome == OUTCOME_EMPTY => {
+                "the store holds no blocks, so nothing was replayed; check the configured Kura store directory".to_owned()
+            }
             (None, None) => format!("replay check outcome `{}`", self.outcome),
         }
     }
@@ -183,6 +264,85 @@ fn failure(message: impl Into<String>) -> Report<MainError> {
 /// trust anchor, the replay State cannot be built, or a block fails to replay for a reason other
 /// than a different result. A different result or missing history is reported, not an error.
 pub fn check_replay(config: &Config) -> ReportResult<ReplayCheckReportV1, MainError> {
+    check_replay_then(config, |_| Ok(()))
+}
+
+/// Export a retained checkpoint from the exact matched offline replay into a fresh store pair.
+///
+/// # Errors
+/// Replay, retained checkpoint validation, original prefix acquisition or private output fails.
+/// No validator key signs the package; joining nodes must authenticate its complete State.
+pub fn run_runtime_checkpoint_export(
+    config: &Config,
+    height: u64,
+    output: &Path,
+    config_path: Option<&Path>,
+) -> ReportResult<(), MainError> {
+    let output = sorafs_authority_inspect::output_destination(config, output, config_path)
+        .map_err(failure)?;
+    let mut exported = None;
+    let report = check_replay_with_owner(config, |_matched, state| {
+        let output = sorafs_authority_inspect::output_destination(config, &output, config_path)
+            .map_err(failure)?;
+        let verification_key = config
+            .snapshot
+            .verification_public_key
+            .as_ref()
+            .unwrap_or_else(|| config.common.key_pair.public_key());
+        exported = Some(
+            iroha_core::snapshot::transfer::export_checkpoint(
+                Arc::clone(state),
+                &config.snapshot,
+                &config.kura,
+                verification_key,
+                height,
+                &output,
+            )
+            .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?,
+        );
+        Ok(())
+    })?;
+    if !report.is_ok() {
+        return Err(failure(report.failure_summary()));
+    }
+    let manifest =
+        exported.ok_or_else(|| failure("checkpoint export requires nonempty matched replay"))?;
+    println!(
+        "{}",
+        norito::json::to_json(&manifest).map_err(|error| failure(error.to_string()))?
+    );
+    Ok(())
+}
+
+/// Keep the authenticated temporary State alive for a finite nonpublishing continuation.
+/// The ordinary replay report and restore/replay corridor are unchanged.
+fn check_replay_then(
+    config: &Config,
+    on_matched: impl FnOnce(&State) -> ReportResult<(), MainError>,
+) -> ReportResult<ReplayCheckReportV1, MainError> {
+    check_replay_with_matched(config, |matched| on_matched(matched.state))
+}
+
+/// A borrowed continuation of the actual replay, never reconstructed from a report DTO.
+/// Its State and copied Kura remain owned by `check_replay_with_matched` until it returns.
+struct MatchedReplay<'a> {
+    state: &'a State,
+    report: &'a ReplayCheckReport,
+    tip_height: u64,
+    genesis_hash: iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>,
+}
+
+fn check_replay_with_matched(
+    config: &Config,
+    on_matched: impl FnOnce(MatchedReplay<'_>) -> ReportResult<(), MainError>,
+) -> ReportResult<ReplayCheckReportV1, MainError> {
+    check_replay_with_owner(config, |matched, _state| on_matched(matched))
+}
+
+fn check_replay_with_owner(
+    config: &Config,
+    on_matched: impl FnOnce(MatchedReplay<'_>, &Arc<State>) -> ReportResult<(), MainError>,
+) -> ReportResult<ReplayCheckReportV1, MainError> {
     let store_root = config.kura.store_dir.resolve_relative_path();
     match std::fs::symlink_metadata(&store_root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -281,9 +441,9 @@ pub fn check_replay(config: &Config) -> ReportResult<ReplayCheckReportV1, MainEr
     ) {
         Ok(state) => (state, true),
         Err(error) => {
-            if let Some(checkpoint) = &checkpoint {
+            if let Some(checkpoint) = copy.history_boundary() {
                 return Err(Report::new(error).change_context(MainError::CheckReplay).attach(format!(
-                        "blocks up to the upgrade checkpoint at height {} are the previous release's history and are never re-executed; replay needs a snapshot of this release above the checkpoint",
+                        "blocks up to the runtime history boundary at height {} are never re-executed; replay needs an authenticated snapshot at or above the boundary",
                         checkpoint.height
                     )));
             }
@@ -310,9 +470,9 @@ pub fn check_replay(config: &Config) -> ReportResult<ReplayCheckReportV1, MainEr
         height => eprintln!("check-replay: starting from the snapshot at height {height}"),
     }
     let started = Instant::now();
-    let report = replay_check::check_replay(
+    let core_report = replay_check::check_replay(
         ReplayCheckInputs {
-            state,
+            state: Arc::clone(&state),
             source_lanes: copy.store_root().join("lanes"),
             genesis_account: AccountId::new(config.genesis.public_key.clone()),
             consensus_mode,
@@ -327,7 +487,337 @@ pub fn check_replay(config: &Config) -> ReportResult<ReplayCheckReportV1, MainEr
         },
     )
     .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
-    Ok(ReplayCheckReportV1::from_core(tip_height, &report))
+    let authority_inventory = inventory_after_matched_replay(tip_height, &core_report, &state);
+    let mut report = ReplayCheckReportV1::from_core(tip_height, &core_report);
+    match authority_inventory {
+        Ok(observation) => report.sorafs_authority_inventory = observation,
+        Err(reason) => {
+            eprintln!("check-replay: SoraFS inventory observation unavailable: {reason}")
+        }
+    }
+    if report.is_ok() && report.replayed_to == tip_height {
+        report.kagemusha_suffix_rows = Some(suffix_inventory::capture(&state, tip_height)?);
+        on_matched(
+            MatchedReplay {
+                state: &state,
+                report: &core_report,
+                tip_height,
+                genesis_hash: genesis.hash(),
+            },
+            &state,
+        )?;
+    }
+    Ok(report)
+}
+
+/// Replay evidence plus one discarded signed repair transaction execution.
+#[derive(Debug, JsonSerialize)]
+struct RepairRehearsalReportV1 {
+    replay: ReplayCheckReportV1,
+    rehearsal: Option<iroha_core::state::SorafsRepairRehearsalReport>,
+}
+
+/// Run finite authenticated replay followed by actual repair transaction rehearsal.
+///
+/// # Errors
+/// Refuses incomplete historical replay, invalid/oversized signed input, resource refusal,
+/// or a rejected repair. No runtime signer, consensus engine or publication path is opened.
+pub fn run_check_repair_rehearsal(
+    config: &Config,
+    signed_path: &std::path::Path,
+    execution_time_ms: u64,
+) -> ReportResult<(), MainError> {
+    use std::io::Read;
+    let mut rehearsal = None;
+    let replay = check_replay_then(config, |state| {
+        let max_bytes = state
+            .view()
+            .world()
+            .parameters()
+            .transaction()
+            .max_tx_bytes()
+            .get();
+        let mut file = std::fs::File::open(signed_path)
+            .map_err(|error| failure(format!("cannot open signed repair input: {error}")))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| failure(error.to_string()))?;
+        if !metadata.is_file() || metadata.len() > max_bytes {
+            return Err(failure(
+                "signed repair input exceeds the committed transaction byte limit",
+            ));
+        }
+        let capacity = usize::try_from(metadata.len())
+            .ok()
+            .and_then(|len| len.checked_add(1))
+            .ok_or_else(|| failure("signed repair input size overflows this host"))?;
+        let budget = state.ivm_execution_budget();
+        let _charge = budget
+            .try_reserve_bytes(capacity)
+            .map_err(|error| failure(format!("signed repair input allocation refused: {error}")))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(capacity)
+            .map_err(|error| failure(error.to_string()))?;
+        file.by_ref()
+            .take(capacity as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| failure(error.to_string()))?;
+        if bytes.len() as u64 != metadata.len() {
+            return Err(failure("signed repair input changed while being read"));
+        }
+        let signed = norito::decode_canonical(&bytes)
+            .map_err(|error| failure(format!("invalid canonical signed repair input: {error}")))?;
+        rehearsal = Some(
+            state
+                .rehearse_sorafs_repair(signed, execution_time_ms)
+                .map_err(failure)?,
+        );
+        Ok(())
+    })?;
+    let report = RepairRehearsalReportV1 { replay, rehearsal };
+    println!(
+        "{}",
+        norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?
+    );
+    if report.replay.is_ok()
+        && report
+            .rehearsal
+            .as_ref()
+            .is_some_and(|r| r.applied_in_discarded_overlay && !r.state_published)
+    {
+        Ok(())
+    } else {
+        Err(failure(
+            "repair transaction rehearsal did not qualify; inspect the actual replay/output result",
+        ))
+    }
+}
+
+/// Replay evidence plus one discarded, keyless Time and Ironwood activation.
+#[derive(Debug, JsonSerialize)]
+struct ActivationRehearsalReportV1 {
+    replay: ReplayCheckReportV1,
+    rehearsal: Option<iroha_core::state::TairaActivationRehearsalReport>,
+}
+
+/// Run finite authenticated replay followed by a discarded activation on the temporary State.
+///
+/// # Errors
+/// Refuses incomplete historical replay, an invalid pool file, or a selection other than the exact
+/// repaired one, and fails when the change set does not activate. An optional sponsor input must
+/// be bounded and must produce its exact native before/after results after nonempty matched replay.
+pub fn run_check_activation_rehearsal(
+    config: &Config,
+    pool_path: &std::path::Path,
+    sponsor_path: Option<&std::path::Path>,
+) -> ReportResult<(), MainError> {
+    let sponsor = sponsor_path.map(read_sponsor_stage_input).transpose()?;
+    const MAX_POOL_BYTES: u64 = 64 * 1024;
+    let metadata = std::fs::metadata(pool_path)
+        .map_err(|error| failure(format!("cannot read the pool file: {error}")))?;
+    if !metadata.is_file() || metadata.len() > MAX_POOL_BYTES {
+        return Err(failure("the pool file is not a small regular file"));
+    }
+    let bytes = std::fs::read(pool_path)
+        .map_err(|error| failure(format!("cannot read the pool file: {error}")))?;
+    let pool: iroha_data_model::privacy::PrivacyIronwoodPoolBootstrapV1 =
+        norito::json::from_slice(&bytes)
+            .map_err(|error| failure(format!("invalid pool file: {error}")))?;
+    let mut rehearsal = None;
+    let replay = check_replay_with_matched(config, |matched| {
+        if sponsor.is_some() {
+            require_sponsor_stage_replay(&ReplayCheckReportV1::from_core(
+                matched.tip_height,
+                matched.report,
+            ))?;
+        }
+        rehearsal = Some(
+            matched
+                .state
+                .rehearse_taira_activation_with_sponsor_stage(pool, sponsor.as_deref())
+                .map_err(failure)?,
+        );
+        Ok(())
+    })?;
+    if sponsor.is_some() {
+        require_sponsor_stage_replay(&replay)?;
+    }
+    let report = ActivationRehearsalReportV1 { replay, rehearsal };
+    println!(
+        "{}",
+        norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?
+    );
+    if report.replay.is_ok()
+        && report
+            .rehearsal
+            .as_ref()
+            .is_some_and(|r| r.activated && !r.state_published)
+    {
+        Ok(())
+    } else {
+        Err(failure(
+            "the activation rehearsal did not activate; inspect the report",
+        ))
+    }
+}
+
+/// Replay evidence plus one discarded, keyless rehearsal of the two keyed State steps.
+#[derive(Debug, JsonSerialize)]
+struct KeyedStateRehearsalReportV1 {
+    replay: ReplayCheckReportV1,
+    rehearsal: Option<iroha_core::state::TairaKeyedStateRehearsalReport>,
+}
+
+/// Run finite authenticated replay followed by the discarded keyed State steps on the temporary
+/// State.
+///
+/// # Errors
+/// Refuses incomplete historical replay or a selection that is neither Taira's Time and Ironwood
+/// selection nor its kernel adoption, and fails when the overlay does not reach the keyed profile
+/// or cannot capture it twice with the same root.
+pub fn run_check_keyed_state_rehearsal(config: &Config) -> ReportResult<(), MainError> {
+    let mut rehearsal = None;
+    let replay = check_replay_with_matched(config, |matched| {
+        rehearsal = Some(
+            matched
+                .state
+                .rehearse_taira_keyed_state()
+                .map_err(failure)?,
+        );
+        Ok(())
+    })?;
+    let report = KeyedStateRehearsalReportV1 { replay, rehearsal };
+    println!(
+        "{}",
+        norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?
+    );
+    if report.replay.is_ok()
+        && report.rehearsal.as_ref().is_some_and(|rehearsal| {
+            rehearsal.keyed_selected
+                && !rehearsal.state_published
+                && rehearsal
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.second_capture_matches)
+        })
+    {
+        Ok(())
+    } else {
+        Err(failure(
+            "the keyed State rehearsal did not reach and capture the keyed profile; inspect the \
+             report",
+        ))
+    }
+}
+
+fn read_sponsor_stage_input(path: &Path) -> ReportResult<Vec<u8>, MainError> {
+    use std::io::Read as _;
+    const MAX_BYTES: u64 = 65_536;
+    let file = std::fs::File::open(path)
+        .map_err(|error| failure(format!("cannot open sponsor input: {error}")))?;
+    if !file
+        .metadata()
+        .map_err(|error| failure(error.to_string()))?
+        .is_file()
+    {
+        return Err(failure("sponsor input must name a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| failure(error.to_string()))?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
+        return Err(failure("sponsor input exceeds the finite input bound"));
+    }
+    Ok(bytes)
+}
+
+fn require_sponsor_stage_replay(replay: &ReplayCheckReportV1) -> ReportResult<(), MainError> {
+    if !replay.is_ok()
+        || replay.start.height >= replay.tip_height
+        || replay.replayed_to != replay.tip_height
+    {
+        return Err(failure(
+            "sponsor stage diagnostic needs a nonempty matched replay through the original tip",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod sponsor_stage_tests {
+    use super::*;
+
+    #[test]
+    fn sponsor_input_retains_exact_bounded_file_and_refuses_other_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("stage.json");
+        assert!(read_sponsor_stage_input(&input).is_err());
+        assert!(read_sponsor_stage_input(root.path()).is_err());
+        for size in [0, 1, 65_536, 65_537] {
+            let original = vec![b'x'; size];
+            std::fs::write(&input, &original).unwrap();
+            let result = read_sponsor_stage_input(&input);
+            if size == 0 || size > 65_536 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), original);
+            }
+            assert_eq!(std::fs::read(&input).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn sponsor_comparison_requires_nonempty_matched_replay_through_the_tip() {
+        let valid = ReplayCheckReportV1::from_core(
+            9,
+            &ReplayCheckReport {
+                start: ReplayCheckStart::Snapshot(8),
+                replayed_to: 9,
+                outcome: ReplayCheckOutcome::Matched,
+            },
+        );
+        require_sponsor_stage_replay(&valid).unwrap();
+        let mut changed = valid.clone();
+        changed.start.height = 9;
+        assert!(require_sponsor_stage_replay(&changed).is_err());
+        changed = valid.clone();
+        changed.replayed_to = 8;
+        assert!(require_sponsor_stage_replay(&changed).is_err());
+        changed = valid;
+        changed.outcome = OUTCOME_DIVERGED.into();
+        assert!(require_sponsor_stage_replay(&changed).is_err());
+        assert!(require_sponsor_stage_replay(&ReplayCheckReportV1::unstarted(0, None)).is_err());
+    }
+
+    #[test]
+    fn activation_entrypoint_never_runs_sponsor_stage_without_authenticated_replay() {
+        use iroha_data_model::{
+            asset::{AssetBalanceScope, AssetDefinitionId},
+            privacy::{PrivacyIronwoodPoolBootstrapV1, PrivacyPoolIdV1},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let config = tests::store_config(root.path());
+        let pool = PrivacyIronwoodPoolBootstrapV1::new(
+            PrivacyPoolIdV1::new([0x41; 32]),
+            "66owaQmAQMuHxPzxUN3bqZ6FJfDa"
+                .parse::<AssetDefinitionId>()
+                .unwrap(),
+            AssetBalanceScope::Global,
+            iroha_test_samples::ALICE_ID.clone(),
+        )
+        .unwrap();
+        let pool_path = root.path().join("pool.json");
+        std::fs::write(&pool_path, norito::json::to_vec(&pool).unwrap()).unwrap();
+        let stage = root.path().join("stage.json");
+        std::fs::write(&stage, b"{}").unwrap();
+        let before = tests::tree(root.path());
+        let error = run_check_activation_rehearsal(&config, &pool_path, Some(&stage)).unwrap_err();
+        assert!(format!("{error:?}").contains("nonempty matched replay"));
+        assert_eq!(tests::tree(root.path()), before);
+        assert!(!root.path().join("kura").exists());
+    }
 }
 
 /// Run `--check-replay`: print the report as Norito JSON and fail unless every block matched.
@@ -379,6 +869,19 @@ fn empty_state(
         &config.nexus.configured_lane_catalog,
     )
     .change_context(MainError::CheckReplay)?;
+    state_configuration_template(config, kura, budget, genesis, network_id)
+}
+
+/// Allocate only the configuration source used by exact checkpoint restoration.
+/// This template never executes genesis or becomes a replay destination. An ordinary empty
+/// startup must first pass `empty_state`'s durable-boundary preflight above.
+fn state_configuration_template(
+    config: &Config,
+    kura: &Arc<Kura>,
+    budget: &AllocationBudget,
+    genesis: &SignedBlock,
+    network_id: NetworkId,
+) -> ReportResult<Box<State>, MainError> {
     let key = config.genesis.public_key.clone();
     let mut world = World::try_with_execution_budget(
         [genesis_domain(key.clone())],
@@ -480,6 +983,14 @@ fn configure_state(
     }
     apply_state_runtime_config_before_snapshot_auth(state, config)
         .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
+    if from_snapshot {
+        let compliance = load_lane_compliance_for_startup_replay(&config.nexus)
+            .change_context(MainError::CheckReplay)?;
+        state
+            .prepare_restored_replay_configuration(config.nexus.clone(), lane_manifests, compliance)
+            .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
+        return Ok(());
+    }
     let policies =
         install_lane_policies_for_startup_replay(state, config.nexus.clone(), lane_manifests)
             .change_context(MainError::CheckReplay)?;

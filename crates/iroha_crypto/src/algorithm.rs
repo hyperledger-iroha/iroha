@@ -6,7 +6,7 @@ use iroha_schema::{IntoSchema, TypeId};
 use norito::json::{
     self, JsonDeserialize as NoritoJsonDeserialize, JsonSerialize as NoritoJsonSerialize,
 };
-use norito::{Decode, Encode, core as norito_core};
+use norito::{Decode, Encode};
 use std::string::String;
 /// String algorithm representation
 pub const ED_25519: &str = "ed25519";
@@ -14,6 +14,10 @@ pub const ED_25519: &str = "ed25519";
 pub const SECP_256_K1: &str = "secp256k1";
 /// String algorithm representation
 pub const ML_DSA: &str = "ml-dsa";
+/// FIPS 204 ML-DSA-87 algorithm name.
+pub const ML_DSA_87: &str = "ml-dsa-87";
+/// PQMagic Aigis-Sig parameter set 2 with SM3 and the empty context.
+pub const AIGIS_SIG2_SM3: &str = "aigis-sig2-sm3";
 
 /// String algorithm representation
 pub const GOST_34_10_2012_256_A: &str = "gost3410-2012-256-paramset-a";
@@ -57,11 +61,11 @@ pub const SM2: &str = "sm2";
     TypeId,
     norito::NoritoSchema,
 )]
+#[norito(decode_from_slice)]
 #[norito_schema(name = "iroha_crypto::algorithm::Algorithm")]
 #[repr(u8)]
 pub enum Algorithm {
     /// Ed25519 digital signature scheme
-    #[default]
     Ed25519 = 0,
     /// ECDSA over secp256k1
     Secp256k1 = 1,
@@ -71,7 +75,8 @@ pub enum Algorithm {
 
     /// BLS12-381 (small) scheme
     BlsSmall = 3,
-    /// ML‑DSA (Dilithium) post-quantum signature scheme
+    /// FIPS 204 ML-DSA-65, the default signature scheme for new signing keys.
+    #[default]
     MlDsa = 4,
 
     /// GOST R 34.10-2012 with the `CryptoPro` 256-bit parameter set A (RFC 4357).
@@ -91,6 +96,10 @@ pub enum Algorithm {
 
     /// SM2 signature scheme (GM/T 0003-2012)
     Sm2 = 10,
+    /// FIPS 204 ML-DSA-87 signature scheme.
+    MlDsa87 = 11,
+    /// Chinese Aigis-Sig parameter set 2 using SM3.
+    AigisSig2Sm3 = 12,
 }
 impl Algorithm {
     /// Every canonical first-release algorithm, ordered by its published wire tag.
@@ -108,6 +117,8 @@ impl Algorithm {
         Self::Gost3410_2012_512ParamSetA,
         Self::Gost3410_2012_512ParamSetB,
         Self::Sm2,
+        Self::MlDsa87,
+        Self::AigisSig2Sm3,
     ];
 
     /// Maps the algorithm to its static string representation
@@ -116,6 +127,8 @@ impl Algorithm {
             Self::Ed25519 => ED_25519,
             Self::Secp256k1 => SECP_256_K1,
             Self::MlDsa => ML_DSA,
+            Self::MlDsa87 => ML_DSA_87,
+            Self::AigisSig2Sm3 => AIGIS_SIG2_SM3,
             Self::Gost3410_2012_256ParamSetA => GOST_34_10_2012_256_A,
             Self::Gost3410_2012_256ParamSetB => GOST_34_10_2012_256_B,
             Self::Gost3410_2012_256ParamSetC => GOST_34_10_2012_256_C,
@@ -137,7 +150,9 @@ impl Algorithm {
             | Self::Gost3410_2012_256ParamSetB
             | Self::Gost3410_2012_256ParamSetC
             | Self::Sm2 => 64,
-            Self::MlDsa => 3_309,
+            Self::MlDsa => crate::ML_DSA_65_SIGNATURE_BYTES,
+            Self::MlDsa87 => crate::ML_DSA_87_SIGNATURE_BYTES,
+            Self::AigisSig2Sm3 => crate::AIGIS_SIG2_SIGNATURE_BYTES,
             Self::Gost3410_2012_512ParamSetA | Self::Gost3410_2012_512ParamSetB => 128,
             Self::BlsNormal => 96,
             Self::BlsSmall => 48,
@@ -156,6 +171,8 @@ impl FromStr for Algorithm {
             ED_25519 => Ok(Algorithm::Ed25519),
             SECP_256_K1 => Ok(Algorithm::Secp256k1),
             ML_DSA => Ok(Algorithm::MlDsa),
+            ML_DSA_87 => Ok(Algorithm::MlDsa87),
+            AIGIS_SIG2_SM3 => Ok(Algorithm::AigisSig2Sm3),
 
             GOST_34_10_2012_256_A => Ok(Algorithm::Gost3410_2012_256ParamSetA),
 
@@ -199,6 +216,8 @@ impl TryFrom<u8> for Algorithm {
             3 => Ok(Algorithm::BlsSmall),
 
             10 => Ok(Algorithm::Sm2),
+            11 => Ok(Algorithm::MlDsa87),
+            12 => Ok(Algorithm::AigisSig2Sm3),
             _ => Err(()),
         }
     }
@@ -252,17 +271,11 @@ impl IntoSchema for Algorithm {
         }
 
         push_variant("Sm2", Algorithm::Sm2 as u32);
+        push_variant("MlDsa87", Algorithm::MlDsa87 as u32);
+        push_variant("AigisSig2Sm3", Algorithm::AigisSig2Sm3 as u32);
         map.insert::<Self>(iroha_schema::Metadata::Enum(iroha_schema::EnumMeta {
             variants,
         }));
-    }
-}
-impl<'a> norito_core::DecodeFromSlice<'a> for Algorithm {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito_core::Error> {
-        let (raw, used) = <u8 as norito_core::DecodeFromSlice>::decode_from_slice(bytes)?;
-        let algorithm = Algorithm::try_from(raw)
-            .map_err(|()| norito_core::Error::invalid_tag("Algorithm::try_from", raw))?;
-        Ok((algorithm, used))
     }
 }
 impl NoritoJsonSerialize for Algorithm {
@@ -301,6 +314,8 @@ mod tests {
             "gost3410-2012-512-paramset-a",
             "gost3410-2012-512-paramset-b",
             "sm2",
+            "ml-dsa-87",
+            "aigis-sig2-sm3",
         ];
         assert_eq!(Algorithm::ALL.len(), published.len());
         for (tag, (&algorithm, name)) in Algorithm::ALL.iter().zip(published).enumerate() {
@@ -320,7 +335,7 @@ mod tests {
             assert_eq!(json, format!("\"{name}\""));
             assert_eq!(json::from_str::<Algorithm>(&json).unwrap(), algorithm);
         }
-        for tag in 11..=u8::MAX {
+        for tag in 13..=u8::MAX {
             assert_eq!(Algorithm::try_from(tag), Err(()));
         }
         let mut map = iroha_schema::MetaMap::new();
@@ -328,19 +343,67 @@ mod tests {
         let Some(iroha_schema::Metadata::Enum(schema)) = map.get::<Algorithm>() else {
             panic!("canonical enum schema")
         };
-        assert_eq!(schema.variants.len(), 11);
+        assert_eq!(schema.variants.len(), published.len());
         for (tag, variant) in schema.variants.iter().enumerate() {
             assert_eq!(variant.discriminant as usize, tag);
             assert_eq!(variant.tag, format!("{:?}", Algorithm::ALL[tag]));
             assert!(variant.ty.is_none());
         }
     }
+    /// The slice decoder reads the derived enum tag: every library slice entry
+    /// point decodes the derived codec's bytes as the derived decoder does,
+    /// and refuses a tag whose upper bytes are non-zero and a one-byte tag.
+    #[test]
+    fn slice_decoder_reads_the_derived_enum_tag() {
+        use norito::core::{DecodeFromSlice, WireLayout};
+
+        for &algorithm in Algorithm::ALL {
+            let tag = u32::from(algorithm as u8);
+            let bare = norito::codec::encode_adaptive(&algorithm);
+            assert_eq!(bare, tag.to_le_bytes(), "a four-byte little-endian tag");
+            assert_eq!(
+                <Algorithm as DecodeFromSlice>::decode_from_slice(&bare).unwrap(),
+                (algorithm, bare.len())
+            );
+            assert_eq!(
+                norito::codec::decode_exact_from_slice::<Algorithm>(&bare).unwrap(),
+                algorithm
+            );
+            let framed = norito::to_bytes(&algorithm).unwrap();
+            assert_eq!(
+                norito::core::decode_from_bytes::<Algorithm>(&framed).unwrap(),
+                algorithm
+            );
+            let pair = (algorithm, 7_u8);
+            let pair_bytes = norito::codec::encode_adaptive(&pair);
+            assert_eq!(
+                norito::codec::decode_exact_from_slice::<(Algorithm, u8)>(&pair_bytes).unwrap(),
+                pair
+            );
+            for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                let bytes = norito::codec::encode_bare_with_layout(&algorithm, layout).unwrap();
+                assert_eq!(
+                    norito::codec::decode_bare_with_layout::<Algorithm>(&bytes, layout).unwrap(),
+                    algorithm
+                );
+            }
+        }
+        for tag in [0x0000_0100_u32, 0x0001_0000, 0x0100_0000, 0xFFFF_FF00] {
+            let bytes = tag.to_le_bytes();
+            assert!(norito::codec::decode_adaptive::<Algorithm>(&bytes).is_err());
+            assert!(<Algorithm as DecodeFromSlice>::decode_from_slice(&bytes).is_err());
+            assert!(norito::codec::decode_exact_from_slice::<Algorithm>(&bytes).is_err());
+        }
+        assert!(norito::codec::decode_exact_from_slice::<Algorithm>(&[0]).is_err());
+    }
     #[test]
     fn conversions_are_consistent() {
-        let mut cases = Vec::new();
-        cases.push((Algorithm::Ed25519, ED_25519, 0u8));
-        cases.push((Algorithm::Secp256k1, SECP_256_K1, 1u8));
-        cases.push((Algorithm::MlDsa, ML_DSA, 4u8));
+        let mut cases = vec![
+            (Algorithm::Ed25519, ED_25519, 0u8),
+            (Algorithm::Secp256k1, SECP_256_K1, 1u8),
+            (Algorithm::MlDsa, ML_DSA, 4u8),
+            (Algorithm::MlDsa87, ML_DSA_87, 11u8),
+        ];
 
         cases.extend_from_slice(&[
             (
@@ -386,6 +449,8 @@ mod tests {
         assert_eq!(Algorithm::Ed25519.signature_payload_len(), 64);
         assert_eq!(Algorithm::Secp256k1.signature_payload_len(), 64);
         assert_eq!(Algorithm::MlDsa.signature_payload_len(), 3_309);
+        assert_eq!(Algorithm::MlDsa87.signature_payload_len(), 4_627);
+        assert_eq!(Algorithm::AigisSig2Sm3.signature_payload_len(), 2_445);
 
         {
             assert_eq!(

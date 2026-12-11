@@ -36,7 +36,15 @@ fn fixture_with_policy(
     fee_asset: Option<iroha_data_model::asset::AssetDefinitionId>,
     configure: impl FnOnce(&mut crate::pipeline_validity_policy::PipelineValidityPolicyV1),
 ) -> State {
-    let mut state = state(row_bytes);
+    fixture_with_state(state(row_bytes), callback_bytes, fee_asset, configure)
+}
+
+fn fixture_with_state(
+    mut state: State,
+    callback_bytes: Option<usize>,
+    fee_asset: Option<iroha_data_model::asset::AssetDefinitionId>,
+    configure: impl FnOnce(&mut crate::pipeline_validity_policy::PipelineValidityPolicyV1),
+) -> State {
     let mut expected_policy = *state.world.parameters.view().get().pipeline_policy();
     configure(&mut expected_policy);
     expected_policy
@@ -679,6 +687,9 @@ mod effects;
 #[path = "output_network_quarantine_tests.rs"]
 mod quarantine;
 
+#[path = "output_network_ballot_tests.rs"]
+mod ballots;
+
 #[test]
 fn frozen_fraud_admission_refuses_before_business_work_and_permission_preserves_execution() {
     for missing_assessment_permitted in [false, true] {
@@ -914,12 +925,11 @@ fn local_refusal_after_native_work_restores_direct_transaction_and_witness() {
     let state = fixture(65_536, None);
     let id: TriggerId = "direct_deferred_callback".parse().unwrap();
     let key: Name = "deferred_native_write".parse().unwrap();
-    let mut program = ivm::ProgramMetadata {
-        max_cycles: 100,
-        ..Default::default()
-    }
-    .encode();
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
+        ..ivm::ProgramMetadata::default()
+    });
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     {
         let (mut setup, _setup_recording) = output_fixture_setup(&state);
         let mut tx = setup.transaction_for_callback_testing();
@@ -1024,3 +1034,6 @@ mod nexus_receipts;
 
 #[path = "output_contract_event_tests.rs"]
 mod contract_events;
+
+#[path = "output_lifecycle_tests.rs"]
+mod lifecycle;

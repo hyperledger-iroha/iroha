@@ -9,12 +9,14 @@ use ivm::{
     pointer_abi::PointerType,
     syscalls,
 };
+use ivm_abi::error::{VmDeferral, VmTrap};
 use ivm_abi::private_input::PrivateInputRecordV1;
 use std::{any::Any, cell::Cell};
 fn meta_with_mode(mode: u8) -> ProgramMetadata {
     ProgramMetadata {
         mode,
-        max_cycles: 2,
+        // Only a ZK header carries a trace bound.
+        max_cycles: if mode & ivm::ivm_mode::ZK != 0 { 2 } else { 0 },
         ..ProgramMetadata::default()
     }
 }
@@ -40,10 +42,7 @@ fn private_store_then(target: u32) -> Vec<u8> {
     ])
 }
 fn scall(number: u32) -> u32 {
-    encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(number).expect("test syscall fits compact SCALL"),
-    )
+    encoding::wide::encode_scall(number)
 }
 fn int_private_host(values: &[u64]) -> DefaultHost {
     let records = values
@@ -124,7 +123,7 @@ fn branch_on_private_fails() {
     vm.set_register(2, 5);
     vm.registers.set_tag(2, false);
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::PrivacyViolation)));
+    assert!(matches!(res, Err(VMError::Trap(VmTrap::PrivacyViolation))));
 }
 #[test]
 fn escrow_and_merkle_host_boundaries_reject_private_secondary_arguments() {
@@ -140,7 +139,7 @@ fn escrow_and_merkle_host_boundaries_reject_private_secondary_arguments() {
         vm.set_register(private_register, 7);
         vm.registers.set_tag(private_register, true);
         assert!(
-            matches!(vm.run(), Err(VMError::PrivacyViolation)),
+            matches!(vm.run(), Err(VMError::Trap(VmTrap::PrivacyViolation))),
             "syscall {syscall:#x} accepted private r{private_register} across the public host boundary"
         );
     }
@@ -158,67 +157,61 @@ fn load_private_address_fails() {
     vm.set_register(1, Memory::HEAP_START);
     vm.registers.set_tag(1, true);
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::PrivacyViolation)));
+    assert!(matches!(res, Err(VMError::Trap(VmTrap::PrivacyViolation))));
 }
 #[test]
-fn wide_shift_mismatched_tags_fails() {
+fn wide_shift_with_mixed_tags_produces_a_private_result() {
     let mut vm = IVM::new(u64::MAX);
-    vm.load_program(&raw_zk_program(&[encoding::wide::encode_rr(
-        instruction::wide::arithmetic::SLL,
-        3,
-        1,
-        2,
-    )]))
+    vm.load_program(&raw_zk_program(&[
+        encoding::wide::encode_rr(instruction::wide::arithmetic::SLL, 3, 1, 2),
+        encoding::wide::encode_halt(),
+    ]))
     .expect("load private shift fixture");
     vm.set_register(1, 1);
     vm.set_register(2, 2);
     vm.registers.set_tag(1, true);
     vm.registers.set_tag(2, false);
-    let err = vm.run();
-    assert!(matches!(err, Err(VMError::PrivacyViolation)));
+    vm.run().expect("mixed-tag shifts join their tags");
+    assert_eq!(vm.register(3), 4);
+    assert!(vm.registers.tag(3));
 }
 #[test]
-fn sha256block_private_address_fails() {
-    let mut program = meta_with_mode(ivm::ivm_mode::ZK | ivm::ivm_mode::VECTOR).encode();
-    let sha = encoding::wide::encode_rr(instruction::wide::crypto::SHA256BLOCK, 0, 1, 0);
-    program.extend_from_slice(&sha.to_le_bytes());
-    program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut vm = IVM::new(10_000);
-    vm.load_program(&program).unwrap();
-    vm.set_register(1, Memory::HEAP_START);
-    vm.registers.set_tag(1, true);
-    let err = vm.run().unwrap_err();
-    assert!(matches!(err, VMError::PrivacyViolation));
-}
-#[test]
-fn sha3block_private_address_fails() {
-    let mut program = meta_with_mode(ivm::ivm_mode::ZK).encode();
-    let sha3 = encoding::wide::encode_rr(instruction::wide::crypto::SHA3BLOCK, 4, 10, 11);
-    program.extend_from_slice(&sha3.to_le_bytes());
-    program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut vm = IVM::new(10_000);
-    vm.load_program(&program).unwrap();
-    vm.set_register(10, Memory::HEAP_START);
-    vm.set_register(11, Memory::HEAP_START);
-    vm.set_register(4, Memory::HEAP_START);
-    vm.registers.set_tag(10, true);
-    let err = vm.run().unwrap_err();
-    assert!(matches!(err, VMError::PrivacyViolation));
-}
-#[test]
-fn wide_add_mismatched_tags_fails() {
-    let mut program = meta_with_mode(ivm::ivm_mode::ZK).encode();
-    let add = encoding::wide::encode_rr(instruction::wide::arithmetic::ADD, 3, 1, 2);
-    program.extend_from_slice(&add.to_le_bytes());
-    program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut vm = IVM::new(10_000);
-    vm.load_program(&program).unwrap();
-    vm.set_register(1, 10);
-    vm.set_register(2, 20);
-    vm.registers.set_tag(1, true);
-    vm.registers.set_tag(2, false);
-    let err = vm.run().unwrap_err();
-    assert!(matches!(err, VMError::PrivacyViolation));
+fn wide_binary_operations_join_operand_tags() {
+    use instruction::wide::arithmetic as a;
+    for opcode in [
+        a::ADD,
+        a::SUB,
+        a::MUL,
+        a::SLT,
+        a::SEQ,
+        a::MIN,
+        a::MAX,
+        a::MEAN,
+        a::GCD,
+    ] {
+        for (left_private, right_private) in [(true, false), (false, true), (false, false)] {
+            // Multi-cycle MEAN and GCD need more than the default two-cycle bound.
+            let mut metadata = meta_with_mode(ivm::ivm_mode::ZK);
+            metadata.max_cycles = 16;
+            let mut program = metadata.encode();
+            let word = encoding::wide::encode_rr(opcode, 3, 1, 2);
+            program.extend_from_slice(&word.to_le_bytes());
+            program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
+            let mut vm = IVM::new(10_000);
+            vm.load_program(&program).unwrap();
+            vm.set_register(1, 10);
+            vm.set_register(2, 20);
+            vm.registers.set_tag(1, left_private);
+            vm.registers.set_tag(2, right_private);
+            vm.run()
+                .unwrap_or_else(|error| panic!("opcode {opcode:#04x}: {error}"));
+            assert_eq!(
+                vm.registers.tag(3),
+                left_private || right_private,
+                "opcode {opcode:#04x} must join operand tags"
+            );
+        }
+    }
 }
 #[test]
 fn wide_add_propagates_secret_tag() {
@@ -258,7 +251,7 @@ fn value_dependent_arithmetic_traps_reject_private_operands_before_reading_value
             vm.registers.set_tag(1, true);
             vm.registers.set_tag(2, true);
             assert!(
-                matches!(vm.run(), Err(VMError::PrivacyViolation)),
+                matches!(vm.run(), Err(VMError::Trap(VmTrap::PrivacyViolation))),
                 "opcode {opcode:#x} exposed a private value-dependent outcome for {numerator}/{denominator}"
             );
             let remaining = vm.remaining_gas();
@@ -280,48 +273,10 @@ fn value_dependent_arithmetic_traps_reject_private_operands_before_reading_value
         vm.load_program(&program).expect("load private abs fixture");
         vm.set_register(1, value);
         vm.registers.set_tag(1, true);
-        assert!(matches!(vm.run(), Err(VMError::PrivacyViolation)));
-    }
-}
-#[test]
-fn zk_assertions_reject_private_predicates_independent_of_truth_value() {
-    for word in [
-        encoding::wide::encode_rr(instruction::wide::zk::ASSERT, 0, 1, 0),
-        encoding::wide::encode_ri(instruction::wide::zk::ASSERT_RANGE, 0, 1, 1),
-    ] {
-        let mut expected_remaining = None;
-        for value in [0_u64, 1] {
-            let mut vm = IVM::new(10_000);
-            vm.load_program(&raw_zk_program(&[word]))
-                .expect("load private assertion fixture");
-            vm.set_register(1, value);
-            vm.registers.set_tag(1, true);
-            assert!(matches!(vm.run(), Err(VMError::PrivacyViolation)));
-            let remaining = vm.remaining_gas();
-            if let Some(expected) = expected_remaining {
-                assert_eq!(remaining, expected, "private assertion leaked through gas");
-            } else {
-                expected_remaining = Some(remaining);
-            }
-        }
-    }
-    let mut expected_remaining = None;
-    for (left, right) in [(7_u64, 7_u64), (7, 8)] {
-        let word = encoding::wide::encode_rr(instruction::wide::zk::ASSERT_EQ, 0, 1, 2);
-        let mut vm = IVM::new(10_000);
-        vm.load_program(&raw_zk_program(&[word]))
-            .expect("load private equality assertion fixture");
-        vm.set_register(1, left);
-        vm.set_register(2, right);
-        vm.registers.set_tag(1, true);
-        vm.registers.set_tag(2, true);
-        assert!(matches!(vm.run(), Err(VMError::PrivacyViolation)));
-        let remaining = vm.remaining_gas();
-        if let Some(expected) = expected_remaining {
-            assert_eq!(remaining, expected, "private equality leaked through gas");
-        } else {
-            expected_remaining = Some(remaining);
-        }
+        assert!(matches!(
+            vm.run(),
+            Err(VMError::Trap(VmTrap::PrivacyViolation))
+        ));
     }
 }
 #[test]
@@ -350,7 +305,7 @@ fn wide_cmov_secret_condition_fails() {
     vm.set_register(2, 1);
     vm.registers.set_tag(2, true);
     let err = vm.run().unwrap_err();
-    assert!(matches!(err, VMError::PrivacyViolation));
+    assert!(matches!(err, VMError::Trap(VmTrap::PrivacyViolation)));
 }
 #[test]
 fn wide_jal_clears_tag() {
@@ -375,48 +330,7 @@ fn wide_jalr_secret_target_fails() {
     vm.set_register(1, 0);
     vm.registers.set_tag(1, true);
     let err = vm.run().unwrap_err();
-    assert!(matches!(err, VMError::PrivacyViolation));
-}
-#[test]
-fn wide_aesenc_mismatched_tags_fails() {
-    let mut program = meta_with_mode(ivm::ivm_mode::ZK | ivm::ivm_mode::VECTOR).encode();
-    let aes = encoding::wide::encode_rr(instruction::wide::crypto::AESENC, 20, 10, 12);
-    program.extend_from_slice(&aes.to_le_bytes());
-    program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut vm = IVM::new(10_000);
-    vm.load_program(&program).unwrap();
-    vm.set_register(10, 0);
-    vm.set_register(11, 0);
-    vm.set_register(12, 0);
-    vm.set_register(13, 0);
-    vm.registers.set_tag(10, true);
-    vm.registers.set_tag(11, true);
-    vm.registers.set_tag(12, false);
-    vm.registers.set_tag(13, false);
-    let err = vm.run().unwrap_err();
-    assert!(matches!(err, VMError::PrivacyViolation));
-}
-#[test]
-fn wide_aesdec_propagates_tag() {
-    let mut program = meta_with_mode(ivm::ivm_mode::ZK | ivm::ivm_mode::VECTOR).encode();
-    let aes = encoding::wide::encode_rr(instruction::wide::crypto::AESDEC, 20, 10, 12);
-    program.extend_from_slice(&aes.to_le_bytes());
-    program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut vm = IVM::new(10_000);
-    vm.load_program(&program).unwrap();
-    vm.set_register(10, 0);
-    vm.set_register(11, 0);
-    vm.set_register(12, 0);
-    vm.set_register(13, 0);
-    vm.registers.set_tag(10, true);
-    vm.registers.set_tag(11, true);
-    vm.registers.set_tag(12, true);
-    vm.registers.set_tag(13, true);
-    vm.registers.set_tag(20, false);
-    vm.registers.set_tag(21, false);
-    vm.run().unwrap();
-    assert!(vm.registers.tag(20));
-    assert!(vm.registers.tag(21));
+    assert!(matches!(err, VMError::Trap(VmTrap::PrivacyViolation)));
 }
 #[test]
 fn private_input_syscall_marks_result_private() {
@@ -434,11 +348,7 @@ fn private_input_syscall_marks_result_private() {
 }
 #[test]
 fn private_input_syscall_requires_zk_execution_mode() {
-    let mut program = ProgramMetadata {
-        max_cycles: 32,
-        ..ProgramMetadata::default()
-    }
-    .encode();
+    let mut program = ProgramMetadata::default().encode();
     program.extend_from_slice(&scall(syscalls::SYSCALL_GET_PRIVATE_INPUT).to_le_bytes());
     program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let mut vm = IVM::new(10_000);
@@ -448,7 +358,7 @@ fn private_input_syscall_requires_zk_execution_mode() {
     let error = vm
         .run()
         .expect_err("non-ZK execution must not consume private input");
-    assert!(matches!(error, VMError::PrivacyViolation));
+    assert!(matches!(error, VMError::Trap(VmTrap::PrivacyViolation)));
     assert_eq!(vm.register(10), 0);
     assert!(!vm.registers.tag(10));
 }
@@ -456,31 +366,47 @@ fn private_input_syscall_requires_zk_execution_mode() {
 fn successful_hosts_cannot_declassify_unwritten_output_registers() {
     struct PartialOutputHost;
     impl IVMHost for PartialOutputHost {
-        fn prepare_syscall(&self, number: u32, vm: &IVM) -> Result<u64, VMError> {
+        fn prepare_syscall(
+            &self,
+            number: u32,
+            vm: ivm::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
             match number {
                 syscalls::SYSCALL_CURRENT_TIME_MS => {
-                    assert_eq!(vm.register(10), 0);
-                    assert!(!vm.registers.tag(10));
+                    assert_eq!(vm.public_register(10)?, 0);
+                    vm.ensure_public_register(10)?;
                 }
                 syscalls::SYSCALL_VERIFY_PROOF => {
-                    assert_eq!(vm.register(10), 123, "declared input must be preserved");
-                    assert!(!vm.registers.tag(10));
-                    assert_eq!(vm.register(11), 0, "output-only r11 must be sanitized");
-                    assert!(!vm.registers.tag(11));
+                    assert_eq!(
+                        vm.public_register(10)?,
+                        123,
+                        "declared input must be preserved"
+                    );
+                    vm.ensure_public_register(10)?;
+                    assert_eq!(
+                        vm.public_register(11)?,
+                        0,
+                        "output-only r11 must be sanitized"
+                    );
+                    vm.ensure_public_register(11)?;
                 }
                 _ => panic!("unexpected syscall {number:#x}"),
             }
             Ok(0)
         }
-        fn syscall(&mut self, number: u32, vm: &mut IVM) -> Result<u64, VMError> {
+        fn syscall(
+            &mut self,
+            number: u32,
+            vm: &mut dyn ivm::host::SyscallContext,
+        ) -> Result<u64, VMError> {
             if number == syscalls::SYSCALL_CURRENT_TIME_MS {
-                assert_eq!(vm.register(10), 0);
-                assert!(!vm.registers.tag(10));
+                assert_eq!(vm.public_register(10)?, 0);
+                vm.quote().ensure_public_register(10)?;
             }
             if number == syscalls::SYSCALL_VERIFY_PROOF {
-                assert_eq!(vm.register(11), 0);
-                assert!(!vm.registers.tag(11));
-                vm.set_register(10, 1);
+                assert_eq!(vm.public_register(11)?, 0);
+                vm.quote().ensure_public_register(11)?;
+                vm.write_register(10, 1)?;
             }
             Ok(0)
         }
@@ -521,12 +447,20 @@ fn successful_hosts_cannot_declassify_unwritten_output_registers() {
 fn output_sanitization_restores_registers_when_prepare_or_quote_fails() {
     struct PrepareFailureHost;
     impl IVMHost for PrepareFailureHost {
-        fn prepare_syscall(&self, _number: u32, vm: &IVM) -> Result<u64, VMError> {
-            assert_eq!(vm.register(10), 0);
-            assert!(!vm.registers.tag(10));
-            Err(VMError::DecodeError)
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            vm: ivm::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
+            assert_eq!(vm.public_register(10)?, 0);
+            vm.ensure_public_register(10)?;
+            Err(VMError::Trap(VmTrap::DecodeError))
         }
-        fn syscall(&mut self, _number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
+        fn syscall(
+            &mut self,
+            _number: u32,
+            _vm: &mut dyn ivm::host::SyscallContext,
+        ) -> Result<u64, VMError> {
             panic!("failed preparation must not execute the host")
         }
         fn as_any(&mut self) -> &mut dyn Any
@@ -538,12 +472,20 @@ fn output_sanitization_restores_registers_when_prepare_or_quote_fails() {
     }
     struct UnaffordableHost;
     impl IVMHost for UnaffordableHost {
-        fn prepare_syscall(&self, _number: u32, vm: &IVM) -> Result<u64, VMError> {
-            assert_eq!(vm.register(10), 0);
-            assert!(!vm.registers.tag(10));
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            vm: ivm::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
+            assert_eq!(vm.public_register(10)?, 0);
+            vm.ensure_public_register(10)?;
             Ok(1_000_000)
         }
-        fn syscall(&mut self, _number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
+        fn syscall(
+            &mut self,
+            _number: u32,
+            _vm: &mut dyn ivm::host::SyscallContext,
+        ) -> Result<u64, VMError> {
             panic!("unaffordable quote must not execute the host")
         }
         fn as_any(&mut self) -> &mut dyn Any
@@ -562,25 +504,37 @@ fn output_sanitization_restores_registers_when_prepare_or_quote_fails() {
         vm.registers.set_tag(10, true);
         assert!(matches!(
             (vm.run(), expected),
-            (Err(VMError::DecodeError), VMError::DecodeError)
-                | (Err(VMError::OutOfGas), VMError::OutOfGas)
+            (
+                Err(VMError::Trap(VmTrap::DecodeError)),
+                VMError::Trap(VmTrap::DecodeError)
+            ) | (
+                Err(VMError::Trap(VmTrap::OutOfGas)),
+                VMError::Trap(VmTrap::OutOfGas)
+            )
         ));
         assert_eq!(vm.register(10), 0x00C0_FFEE);
         assert!(vm.registers.tag(10));
     }
-    assert_restored(PrepareFailureHost, VMError::DecodeError);
-    assert_restored(UnaffordableHost, VMError::OutOfGas);
+    assert_restored(PrepareFailureHost, VMError::Trap(VmTrap::DecodeError));
+    assert_restored(UnaffordableHost, VMError::Trap(VmTrap::OutOfGas));
 }
 #[test]
-fn host_cannot_return_a_private_tag_through_an_ordinary_public_output() {
-    struct PrivateOutputHost;
-    impl IVMHost for PrivateOutputHost {
-        fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, VMError> {
+fn public_host_result_is_sanitized_by_the_declared_output_boundary() {
+    struct PublicOutputHost;
+    impl IVMHost for PublicOutputHost {
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            _vm: ivm::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
             Ok(0)
         }
-        fn syscall(&mut self, _number: u32, vm: &mut IVM) -> Result<u64, VMError> {
-            vm.set_register(10, 7);
-            vm.registers.set_tag(10, true);
+        fn syscall(
+            &mut self,
+            _number: u32,
+            vm: &mut dyn ivm::host::SyscallContext,
+        ) -> Result<u64, VMError> {
+            vm.write_register(10, 7)?;
             Ok(0)
         }
         fn as_any(&mut self) -> &mut dyn Any
@@ -592,10 +546,14 @@ fn host_cannot_return_a_private_tag_through_an_ordinary_public_output() {
     }
     let mut vm = IVM::new(10_000);
     vm.load_program(&raw_zk_program(&[scall(syscalls::SYSCALL_CURRENT_TIME_MS)]))
-        .expect("load private host-output fixture");
-    vm.set_host(PrivateOutputHost);
-    assert!(matches!(vm.run(), Err(VMError::PrivacyViolation)));
-    assert!(vm.registers.tag(10), "the VM must not launder the host tag");
+        .expect("load public host-output fixture");
+    vm.set_host(PublicOutputHost);
+    vm.set_register(10, 999);
+    vm.registers.set_tag(10, true);
+    vm.run()
+        .expect("the declared output replaces the unread private register");
+    assert_eq!(vm.register(10), 7);
+    assert!(!vm.registers.tag(10));
 }
 #[test]
 fn private_input_cannot_flow_directly_to_public_syscall_sinks() {
@@ -611,7 +569,10 @@ fn private_input_cannot_flow_directly_to_public_syscall_sinks() {
         let error = vm
             .run()
             .expect_err("private public-sink argument must trap");
-        assert!(matches!(error, VMError::PrivacyViolation), "sink {sink:#x}");
+        assert!(
+            matches!(error, VMError::Trap(VmTrap::PrivacyViolation)),
+            "sink {sink:#x}"
+        );
     }
 }
 #[test]
@@ -653,7 +614,7 @@ fn compiled_secret_commitment_executes_end_to_end() {
     let artifact = kotodama_lang::compiler::Compiler::new_with_options(
         kotodama_lang::compiler::CompilerOptions {
             force_zk: true,
-            ..kotodama_lang::compiler::CompilerOptions::default()
+            ..kotodama_lang::compiler::CompilerOptions::c10()
         },
     )
     .compile_source(source)
@@ -699,7 +660,7 @@ fn typed_int_decimal_and_quantity_commitments_execute_and_bind_nominal_kind() {
         kotodama_lang::compiler::Compiler::new_with_options(
             kotodama_lang::compiler::CompilerOptions {
                 force_zk: true,
-                ..kotodama_lang::compiler::CompilerOptions::default()
+                ..kotodama_lang::compiler::CompilerOptions::c10()
             },
         )
         .compile_source(&source)
@@ -760,7 +721,10 @@ fn typed_int_decimal_and_quantity_commitments_execute_and_bind_nominal_kind() {
         .load_program(&decimal_artifact)
         .expect("load decimal commitment artifact");
     common::select_kotodama_entrypoint(&mut wrong_kind, &decimal_artifact, "commitment");
-    assert!(matches!(wrong_kind.run(), Err(VMError::NoritoInvalid)));
+    assert!(matches!(
+        wrong_kind.run(),
+        Err(VMError::Trap(VmTrap::NoritoInvalid))
+    ));
     assert_eq!(
         wrong_kind.alloc_heap(1).expect("probe untouched heap"),
         Memory::HEAP_START + ivm_abi::call::CALL_WORD_BYTES_V1 as u64,
@@ -768,132 +732,13 @@ fn typed_int_decimal_and_quantity_commitments_execute_and_bind_nominal_kind() {
     );
 }
 #[test]
-fn poseidon_opcodes_never_declassify_private_operands() {
-    fn program_fetching_private_operands(operands: &[u8], word: u32) -> Vec<u8> {
-        let mut words = Vec::with_capacity(operands.len() * 4 + 1);
-        for (index, register) in operands.iter().copied().enumerate() {
-            words.push(encoding::wide::encode_ri(
-                instruction::wide::arithmetic::ADDI,
-                10,
-                0,
-                i8::try_from(index).expect("small private-input index"),
-            ));
-            words.push(encoding::wide::encode_ri(
-                instruction::wide::arithmetic::ADDI,
-                11,
-                0,
-                0,
-            ));
-            words.push(scall(syscalls::SYSCALL_GET_PRIVATE_INPUT));
-            words.push(encoding::wide::encode_ri(
-                instruction::wide::arithmetic::ADDI,
-                register,
-                10,
-                0,
-            ));
-        }
-        words.push(word);
-        raw_zk_program(&words)
-    }
-    for (label, word, operands) in [
-        (
-            "POSEIDON2",
-            encoding::wide::encode_rr(instruction::wide::crypto::POSEIDON2, 3, 1, 2),
-            vec![1, 2],
-        ),
-        (
-            "POSEIDON6",
-            encoding::wide::encode_poseidon6(3, 20),
-            (20..26).collect(),
-        ),
-    ] {
-        let program = program_fetching_private_operands(&operands, word);
-        let mut all_private = IVM::new(100_000);
-        all_private.set_host(int_private_host(&vec![7; operands.len()]));
-        all_private.load_program(&program).unwrap();
-        assert!(
-            matches!(all_private.run(), Err(VMError::PrivacyViolation)),
-            "{label} accepted all-private operands"
-        );
-        if operands.len() > 1 {
-            let mixed_program = program_fetching_private_operands(&operands[..1], word);
-            let mut mixed = IVM::new(100_000);
-            mixed.set_host(int_private_host(&[11]));
-            mixed.load_program(&mixed_program).unwrap();
-            for (offset, register) in operands.iter().copied().enumerate().skip(1) {
-                mixed.set_register(
-                    usize::from(register),
-                    11 + u64::try_from(offset).expect("small operand index"),
-                );
-            }
-            assert!(
-                matches!(mixed.run(), Err(VMError::PrivacyViolation)),
-                "{label} accepted mixed-visibility operands"
-            );
-        }
-    }
-}
-#[test]
-fn zk_field_operations_propagate_private_tags_and_reject_mixed_visibility() {
-    for opcode in [
-        instruction::wide::zk::FADD,
-        instruction::wide::zk::FSUB,
-        instruction::wide::zk::FMUL,
-    ] {
-        let program = raw_zk_program(&[encoding::wide::encode_rr(opcode, 3, 1, 2)]);
-        let mut private_vm = IVM::new(10_000);
-        private_vm.load_program(&program).unwrap();
-        private_vm.set_register(1, 7);
-        private_vm.set_register(2, 11);
-        private_vm.registers.set_tag(1, true);
-        private_vm.registers.set_tag(2, true);
-        private_vm
-            .run()
-            .unwrap_or_else(|error| panic!("private field opcode {opcode:#x} failed: {error}"));
-        assert!(
-            private_vm.registers.tag(3),
-            "field opcode {opcode:#x} laundered a private result"
-        );
-        let mut mixed_vm = IVM::new(10_000);
-        mixed_vm.load_program(&program).unwrap();
-        mixed_vm.set_register(1, 7);
-        mixed_vm.set_register(2, 11);
-        mixed_vm.registers.set_tag(1, true);
-        let error = mixed_vm.run().expect_err("mixed field operands must trap");
-        assert!(matches!(error, VMError::PrivacyViolation));
-    }
-}
-#[test]
-fn zk_field_inverse_rejects_private_operand_independent_of_invertibility() {
-    let mut expected_remaining = None;
-    for value in [0_u64, 7] {
-        let program = raw_zk_program(&[encoding::wide::encode_rr(
-            instruction::wide::zk::FINV,
-            3,
-            1,
-            0,
-        )]);
-        let mut vm = IVM::new(10_000);
-        vm.load_program(&program).unwrap();
-        vm.set_register(1, value);
-        vm.registers.set_tag(1, true);
-        assert!(matches!(vm.run(), Err(VMError::PrivacyViolation)));
-        let remaining = vm.remaining_gas();
-        if let Some(expected) = expected_remaining {
-            assert_eq!(remaining, expected, "private inverse leaked through gas");
-        } else {
-            expected_remaining = Some(remaining);
-        }
-    }
-}
-#[test]
-fn zk_field_results_cannot_reach_public_syscall_sinks() {
+fn derived_private_results_cannot_reach_public_syscall_sinks() {
     let program = raw_zk_program(&[
         encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 10, 0, 0),
         scall(syscalls::SYSCALL_GET_PRIVATE_INPUT),
         encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 1, 10, 0),
         encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 2, 10, 0),
-        encoding::wide::encode_rr(instruction::wide::zk::FADD, 10, 1, 2),
+        encoding::wide::encode_rr(instruction::wide::arithmetic::ADD, 10, 1, 2),
         scall(syscalls::SYSCALL_DEBUG_PRINT),
     ]);
     let mut vm = IVM::new(10_000);
@@ -901,8 +746,8 @@ fn zk_field_results_cannot_reach_public_syscall_sinks() {
     vm.load_program(&program).unwrap();
     let error = vm
         .run()
-        .expect_err("field-derived secret must not reach a public syscall");
-    assert!(matches!(error, VMError::PrivacyViolation));
+        .expect_err("arithmetic-derived secret must not reach a public syscall");
+    assert!(matches!(error, VMError::Trap(VmTrap::PrivacyViolation)));
 }
 #[test]
 fn private_stack_spill_cannot_launder_a_syscall_argument() {
@@ -920,7 +765,7 @@ fn private_stack_spill_cannot_launder_a_syscall_argument() {
     let error = vm
         .run()
         .expect_err("a stack roundtrip must preserve the private tag");
-    assert!(matches!(error, VMError::PrivacyViolation));
+    assert!(matches!(error, VMError::Trap(VmTrap::PrivacyViolation)));
     assert!(vm.registers.tag(10));
 }
 #[test]
@@ -949,40 +794,11 @@ fn private_stack_envelope_cannot_be_published_through_a_public_pointer() {
     let error = vm
         .run()
         .expect_err("private envelope bytes must not cross the public host boundary");
-    assert!(matches!(error, VMError::PrivacyViolation));
+    assert!(matches!(error, VMError::Trap(VmTrap::PrivacyViolation)));
     assert!(
         !vm.registers.tag(10),
         "the pointer register itself is public"
     );
-}
-#[test]
-fn signature_opcodes_reject_private_tlv_header_payload_and_checksum_bytes() {
-    for opcode in [
-        instruction::wide::crypto::ED25519BATCHVERIFY,
-        instruction::wide::crypto::ED25519VERIFY,
-        instruction::wide::crypto::ECDSAVERIFY,
-        instruction::wide::crypto::DILITHIUMVERIFY,
-    ] {
-        for private_offset in [0_u64, 7, 7 + 32] {
-            let program = private_store_then(encoding::wide::encode_rr(opcode, 3, 1, 2));
-            let mut vm = IVM::new(100_000);
-            vm.load_program(&program)
-                .expect("load signature privacy fixture");
-            let pointer = Memory::STACK_START;
-            let envelope = blob_tlv(&[0_u8; 32]);
-            vm.store_bytes(pointer, &envelope)
-                .expect("seed public signature TLV");
-            mark_one_private_stack_byte(&mut vm, pointer + private_offset);
-            for register in [1, 2, 3] {
-                vm.set_register(register, pointer);
-                vm.registers.set_tag(register, false);
-            }
-            assert!(
-                matches!(vm.run(), Err(VMError::PrivacyViolation)),
-                "signature opcode {opcode:#x} converted private TLV bytes at offset {private_offset} into a public verification result"
-            );
-        }
-    }
 }
 #[test]
 fn megabyte_public_tlv_privacy_preflight_checks_ranges_before_gas_debit() {
@@ -991,11 +807,19 @@ fn megabyte_public_tlv_privacy_preflight_checks_ranges_before_gas_debit() {
         calls: Cell<u32>,
     }
     impl IVMHost for ExpensivePrepareHost {
-        fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, VMError> {
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            _vm: ivm::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
             self.prepares.set(self.prepares.get() + 1);
             Ok(1_000_000)
         }
-        fn syscall(&mut self, _number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
+        fn syscall(
+            &mut self,
+            _number: u32,
+            _vm: &mut dyn ivm::host::SyscallContext,
+        ) -> Result<u64, VMError> {
             self.calls.set(self.calls.get() + 1);
             Ok(1_000_000)
         }
@@ -1041,26 +865,38 @@ fn megabyte_public_tlv_privacy_preflight_checks_ranges_before_gas_debit() {
         )
     };
     let (public_result, public_prepares, public_calls, envelope_len, public_gas) = run(None);
-    assert!(matches!(public_result, Err(VMError::OutOfGas)));
+    assert!(matches!(
+        public_result,
+        Err(VMError::Trap(VmTrap::OutOfGas))
+    ));
     assert_eq!(public_prepares, 1);
     assert_eq!(public_calls, 0);
     let (unrelated_result, unrelated_prepares, unrelated_calls, _, unrelated_gas) =
         run(Some(envelope_len));
-    assert!(matches!(unrelated_result, Err(VMError::OutOfGas)));
+    assert!(matches!(
+        unrelated_result,
+        Err(VMError::Trap(VmTrap::OutOfGas))
+    ));
     assert_eq!(unrelated_prepares, 1);
     assert_eq!(unrelated_calls, 0);
     assert_eq!(unrelated_gas, public_gas);
     let overlapping_offset = 7 + 512 * 1024;
     let (overlap_result, overlap_prepares, overlap_calls, _, overlap_gas) =
         run(Some(overlapping_offset));
-    assert!(matches!(overlap_result, Err(VMError::PrivacyViolation)));
+    assert!(matches!(
+        overlap_result,
+        Err(VMError::Trap(VmTrap::PrivacyViolation))
+    ));
     assert_eq!(overlap_prepares, 0);
     assert_eq!(overlap_calls, 0);
     assert_eq!(overlap_gas, public_gas);
     for boundary_offset in [0, envelope_len - 1] {
         let (boundary_result, boundary_prepares, boundary_calls, _, boundary_gas) =
             run(Some(boundary_offset));
-        assert!(matches!(boundary_result, Err(VMError::PrivacyViolation)));
+        assert!(matches!(
+            boundary_result,
+            Err(VMError::Trap(VmTrap::PrivacyViolation))
+        ));
         assert_eq!(boundary_prepares, 0);
         assert_eq!(boundary_calls, 0);
         assert_eq!(boundary_gas, public_gas);
@@ -1085,7 +921,7 @@ fn private_store_outside_the_stack_is_rejected() {
         let error = vm
             .run()
             .expect_err("private stores outside the stack must trap");
-        assert!(matches!(error, VMError::PrivacyViolation));
+        assert!(matches!(error, VMError::Trap(VmTrap::PrivacyViolation)));
     }
 }
 #[test]
@@ -1093,7 +929,7 @@ fn partial_public_overwrite_does_not_declassify_a_private_stack_word() {
     let mut vm = vm_with_private_stack_word();
     vm.store_u32(Memory::STACK_START, 0).unwrap();
     let error = vm.run().expect_err("mixed-visibility words must trap");
-    assert!(matches!(error, VMError::PrivacyViolation));
+    assert!(matches!(error, VMError::Trap(VmTrap::PrivacyViolation)));
 }
 #[test]
 fn complete_public_overwrite_clears_private_stack_range() {
@@ -1107,7 +943,7 @@ fn complete_public_overwrite_clears_private_stack_range() {
 #[test]
 fn execution_summary_preserves_private_stack_ranges() {
     let mut vm = vm_with_private_stack_word();
-    let _summary = vm.execution_summary();
+    let _summary = vm.execution_summary().unwrap();
     vm.run()
         .expect("execution summary must not discard privacy metadata");
     assert_eq!(vm.register(3), 0xCAFE_BABE_DEAD_BEEF);
@@ -1229,9 +1065,9 @@ fn non_zk_run_rejects_injected_private_register_state() {
 
     assert!(matches!(
         vm.run(),
-        Err(VMError::ExecutionDeferred(
+        Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
             ivm::error::ExecutionDeferral::LocalInvariantViolation
-        ))
+        )))
     ));
     assert!(vm.last_diagnostic().is_none());
 }
@@ -1255,6 +1091,6 @@ fn runtime_template_restores_private_stack_tags_with_their_bytes() {
     assert!(vm.registers.tag(3));
     assert!(matches!(
         vm.ensure_public_register(3),
-        Err(VMError::PrivacyViolation)
+        Err(VMError::Trap(VmTrap::PrivacyViolation))
     ));
 }

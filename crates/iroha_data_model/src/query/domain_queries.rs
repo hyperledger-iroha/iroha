@@ -2,7 +2,7 @@ pub mod role {
     //! Role-related query definitions.
     //!
     //! Queries related to [`crate::role`].
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     // prelude not needed here; keep imports minimal
     use derive_more::Display;
     // Bring required IDs into scope for queries! items
@@ -47,7 +47,7 @@ pub mod permission {
     //!
     //! Queries related to [`crate::permission`].
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::string::String;
     // Bring required IDs into scope for queries! items
     use crate::AccountId;
     queries! {
@@ -81,7 +81,7 @@ pub mod account {
     //! Queries related to [`crate::account`].
     use derive_more::Display;
     use norito::codec::{Decode, Encode};
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     // Bring required IDs into scope for queries! items
     use crate::prelude::AssetDefinitionId;
     /// API-facing record describing one alias bound to an account.
@@ -259,7 +259,7 @@ pub mod asset {
     //! Queries related to [`crate::asset`].
     #![allow(clippy::missing_inline_in_public_items)]
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     // Bring required IDs into scope for queries! items
     use crate::{AccountId, AssetId, asset::AssetDefinitionId};
     queries! {
@@ -738,7 +738,7 @@ pub mod nft {
     //! Queries related to [`crate::nft`].
     use crate::{AccountId, NftId};
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     queries! {
         /// [`FindNftById`] finds one `Nft` by its canonical identifier.
         #[derive(Display)]
@@ -786,7 +786,7 @@ pub mod rwa {
     //!
     //! Queries related to [`crate::rwa`].
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     queries! {
         /// [`FindRwas`] finds all registered RWA lots.
         #[derive(Copy, Display)]
@@ -806,7 +806,7 @@ pub mod domain {
     #![allow(clippy::missing_inline_in_public_items)]
     use crate::AccountId;
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     queries! {
         /// [`FindDomainById`] Iroha Query finds a `Domain` by its identifier.
         #[derive(Display)]
@@ -890,11 +890,9 @@ pub mod endorsement {
     }
 }
 pub mod peer {
-    //! Peer-related query definitions.
-    //!
-    //! Queries related to [`crate::peer`].
+    //! Queries for trusted peers identified by [`iroha_model_base::peer::PeerId`].
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     queries! {
         /// [`FindPeers`] Iroha Query finds all trusted peers presented.
         #[derive(Copy, Display)]
@@ -912,7 +910,7 @@ pub mod executor {
     //!
     //! Queries related to [`crate::executor`].
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     queries! {
         /// [`FindExecutorDataModel`] Iroha Query finds the data model of the current executor.
         #[derive(Copy, Display)]
@@ -976,7 +974,7 @@ pub mod proof {
     //!
     //! Queries related to zero-knowledge proofs and records.
     use derive_more::Display;
-    use std::{format, string::String, vec::Vec};
+    use std::{string::String, vec::Vec};
     queries! {
         /// Find a proof verification record by its identifier.
         #[derive(Display)]

@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::ram_lfe::{
-    HiddenRamFheInstruction as Op, HiddenRamFheProgram, RamLfeError, RamLfeInitialMemoryV1,
-    RamLfeReferenceInputV1, clearing::cleared_cells, ram_lfe_reference_execute_v1,
-    ram_lfe_reference_normalize_v1,
+    HiddenRamFheInstruction as Op, HiddenRamFheProgram, RamLfeBgvNonlinearPlanV1, RamLfeError,
+    RamLfeInitialMemoryV1, RamLfeReferenceInputV1, clearing::cleared_cells,
+    ram_lfe_reference_execute_v1, ram_lfe_reference_normalize_v1,
 };
 use iroha_fhe::bgv::{BgvParameters, BgvProfile, SlotLinearBudget, cost::CostModel};
 use std::cell::Cell;
@@ -186,9 +186,9 @@ fn scalar(
 #[test]
 fn fixed_refresh_geometry_support_and_all_public_stage_indices() {
     assert_eq!(SHAPE.class(), RamLfeClassV1::Refresh);
-    assert_eq!(SHAPE.private_payload_bytes(), 850_110);
-    assert_eq!(SHAPE.maximum_layer_payload_bytes(), 5_232);
-    assert_eq!(SHAPE.projection_payload_bytes(), 106_496);
+    assert_eq!(SHAPE.private_payload_bytes(), 543_870);
+    assert_eq!(SHAPE.maximum_layer_payload_bytes(), 2_616);
+    assert_eq!(SHAPE.projection_payload_bytes(), 53_248);
     assert_eq!(SHAPE.preparation_scratch_bytes(), 2_052);
     let mut cells = 0;
     let mut metadata = 0;
@@ -224,7 +224,12 @@ fn fixed_refresh_geometry_support_and_all_public_stage_indices() {
     }
     let bytes = SHAPE.projection_layout_metadata_bytes::<4>().unwrap();
     let projection = SHAPE.projection_layout::<4>(bytes).unwrap();
-    assert_eq!(cells * 4 + projection.coefficient_count() * 4, 1_962_112);
+    let retained = (cells + projection.coefficient_count()) * size_of::<u16>();
+    assert_eq!(retained, 981_056);
+    assert_eq!(
+        RamLfeBgvNonlinearPlanV1::matrix_payload_bytes(SHAPE),
+        retained
+    );
     assert_eq!(metadata + bytes, 5_098_896);
     for row in 64..128 {
         assert!(projection.row_segments(row).unwrap().is_empty());
@@ -285,13 +290,12 @@ fn mixed_refreshes_preserve_copied_lanes_aliases_early_outputs_and_dead_gates() 
     );
     for gate in 0..normal.gate_count() {
         for operand in 0..3 {
+            let row = compiler.operand(gate, operand);
+            assert_eq!(row.len(), RAM_LFE_V1_NORMAL_BASE_COLUMNS + gate);
             if let Some(form) = normal.gate_operand(gate, operand) {
-                assert_eq!(&compiler.operand(gate, operand)[..form.len()], form);
-                assert!(
-                    compiler.operand(gate, operand)[form.len()..]
-                        .iter()
-                        .all(|&x| x == 0)
-                );
+                assert_eq!(row, form);
+            } else {
+                assert!(row.iter().all(|&x| x == 0));
             }
         }
     }
@@ -619,14 +623,20 @@ fn exact_stage_support_and_class_preflight_precede_private_rows() {
     let (_, empty) = compile(&tape([Op::Output(0)]));
     empty.prepare_layer(stage(0, MODES[0]), &initial).unwrap();
     assert_eq!(tests::WRITES.with(Cell::get), private_trace);
-    let mut corrupted = RamLfeBgvNonlinearCompilerV1::from_normal_form(&normal, bytes).unwrap();
-    corrupted.private[97] = 1; // Future/current target is outside initial operand support.
-    assert!(matches!(
-        corrupted.prepare_layer(stage(0, MODES[0]), &initial),
-        Err(RamLfeBgvNonlinearCompileErrorV1::Routing(
-            SlotLinearError::OutsideSupport { .. }
-        ))
-    ));
+    // The compact operand excludes its own target. The public support check
+    // independently refuses an emitted Initial row that sets that target.
+    assert_eq!(compiler.operand(0, 0).len(), RAM_LFE_V1_NORMAL_BASE_COLUMNS);
+    let bad = SlotLinearMap::prepare_rows(&initial, |row, values| {
+        compiler.fill_refresh_row(0, MODES[0], row, values);
+        if row == 0 {
+            values[0] = 1;
+        }
+        Ok(())
+    });
+    assert_eq!(
+        bad.unwrap_err(),
+        SlotLinearError::OutsideSupport { row: 0, column: 0 }
+    );
     let last = plan(stage(318, MODES[2]));
     compiler.prepare_layer(stage(318, MODES[2]), &last).unwrap();
     let profile =

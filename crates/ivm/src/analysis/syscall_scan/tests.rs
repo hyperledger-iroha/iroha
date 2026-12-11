@@ -1,17 +1,18 @@
 //! Classifiers preserve executable order and the canonical decoder boundary.
 
 use super::*;
-use crate::{encoding::wide as enc, instruction::wide};
+use crate::encoding::wide as enc;
+use crate::error::VmTrap;
 
 #[test]
 fn borrowed_scan_preserves_repeated_full_width_ids_and_sorted_first_selection() {
     let mut bytes = ProgramMetadata::default().encode();
     for word in [
-        enc::encode_syscallx(0x00ff_ffff),
+        enc::encode_scall(0x00ff_ffff),
         enc::encode_halt(),
-        enc::encode_sys(wide::system::SCALL, 17),
-        enc::encode_syscallx(256),
-        enc::encode_sys(wide::system::SCALL, 17),
+        enc::encode_scall(17),
+        enc::encode_scall(256),
+        enc::encode_scall(17),
     ] {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
@@ -30,15 +31,15 @@ fn borrowed_scan_preserves_repeated_full_width_ids_and_sorted_first_selection() 
     bytes.pop();
     assert!(matches!(
         program_syscall_numbers(&bytes),
-        Err(ProgramAnalysisError::Decode(
-            crate::VMError::MemoryAccessViolation { .. }
-        ))
+        Err(ProgramAnalysisError::Decode(crate::VMError::Trap(
+            VmTrap::MemoryAccessViolation { .. }
+        )))
     ));
 }
 
 #[test]
 fn prepared_scan_matches_original_artifact_and_keeps_canonical_metadata_refusal() {
-    let bytes = kotodama_lang::compiler::Compiler::new()
+    let bytes = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source("seiyaku SyscallScan { view fn main() authorize(anyone) -> bool { true } }")
         .unwrap();
     let prepared = crate::prepare_contract(std::sync::Arc::from(bytes.as_slice())).unwrap();

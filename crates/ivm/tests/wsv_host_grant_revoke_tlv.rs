@@ -7,6 +7,7 @@ use ivm::{
     mock_wsv::{AccountId, AssetDefinitionId, MockWorldStateView, PermissionToken, WsvHost},
     syscalls,
 };
+use ivm_abi::error::VmTrap;
 fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     let payload = PointerType::from_u16(type_id)
         .map(|pty| common::payload_for_type(pty, payload))
@@ -70,7 +71,7 @@ fn grant_revoke_permission_with_tlv() {
         .expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + subj.len() as u64 + 8);
-    let prog_grant = assemble_syscalls(&[syscalls::SYSCALL_GRANT_PERMISSION as u8]);
+    let prog_grant = assemble_syscalls(&[syscalls::SYSCALL_GRANT_PERMISSION]);
     vm.load_program(&prog_grant).unwrap();
     vm.run().expect("grant permission failed");
     // Step 2: verify balance with granted permission via TLVs for alice & asset
@@ -85,7 +86,7 @@ fn grant_revoke_permission_with_tlv() {
         .expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + acc.len() as u64 + 8);
-    let prog_bal = assemble_syscalls(&[syscalls::SYSCALL_GET_ACCOUNT_BALANCE as u8]);
+    let prog_bal = assemble_syscalls(&[syscalls::SYSCALL_GET_ACCOUNT_BALANCE]);
     vm.load_program(&prog_bal).unwrap();
     vm.run().expect("balance after grant failed");
     let tlv = vm.validate_tlv(vm.register(10)).expect("balance tlv");
@@ -106,7 +107,7 @@ fn grant_revoke_permission_with_tlv() {
         .expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + subj.len() as u64 + 8);
-    let prog_revoke = assemble_syscalls(&[syscalls::SYSCALL_REVOKE_PERMISSION as u8]);
+    let prog_revoke = assemble_syscalls(&[syscalls::SYSCALL_REVOKE_PERMISSION]);
     vm.load_program(&prog_revoke).unwrap();
     vm.run().expect("revoke permission failed");
     // Step 4: balance call should now fail (no permission)
@@ -122,5 +123,8 @@ fn grant_revoke_permission_with_tlv() {
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + acc.len() as u64 + 8);
     vm.load_program(&prog_bal).unwrap();
-    assert!(matches!(vm.run(), Err(ivm::VMError::PermissionDenied)));
+    assert!(matches!(
+        vm.run(),
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+    ));
 }

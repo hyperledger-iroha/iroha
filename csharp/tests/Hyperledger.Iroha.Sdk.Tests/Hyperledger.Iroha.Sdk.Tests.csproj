@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <None Include="../../../fixtures/account/address_vectors.json" Link="Fixtures/address_vectors.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../fixtures/account/id_commitment_vectors.json" Link="Fixtures/id_commitment_vectors.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/torii/list_query/vectors.json" Link="Fixtures/torii/list_query/vectors.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/queries/contract_artifact_query_v1.json" Link="Fixtures/contract_artifact_query_v1.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/queries/typed_transaction_v1.json" Link="Fixtures/typed_transaction_v1.json" CopyToOutputDirectory="PreserveNewest" />
@@ -35,6 +36,8 @@
     <None Include="../../../fixtures/norito_rpc/transaction_fixtures.manifest.json" Link="Fixtures/norito_rpc/transaction_fixtures.manifest.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/norito_rpc/transaction_payloads.json" Link="Fixtures/norito_rpc/transaction_payloads.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/norito_rpc/*.norito" Link="Fixtures/norito_rpc/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../fixtures/norito_rpc/transaction_fixtures.dense.json" Link="Fixtures/norito_rpc/transaction_fixtures.dense.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../fixtures/norito_dense/vectors.json" Link="Fixtures/norito_dense/vectors.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/kotodama/durable_builtin_shapes_v1.json" Link="Fixtures/kotodama/durable_builtin_shapes_v1.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/kotodama/entrypoint_argument_record_v1.json" Link="Fixtures/kotodama/entrypoint_argument_record_v1.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/kotodama/nominal_errors_v1.json" Link="Fixtures/kotodama/nominal_errors_v1.json" CopyToOutputDirectory="PreserveNewest" />

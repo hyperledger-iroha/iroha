@@ -706,7 +706,7 @@ fn actual_sequence_rejects_second_pass_growth_even_when_leaf_suppresses_error() 
             }];
             let mut actual = Vec::new();
             assert!(matches!(
-                serialize_to_buffer(&value, &mut actual),
+                serialize_to_writer(&value, &mut actual),
                 Err(Error::LengthMismatch)
             ));
             let mut expected = 1_u64.to_le_bytes().to_vec();
@@ -723,6 +723,30 @@ fn actual_sequence_rejects_second_pass_growth_even_when_leaf_suppresses_error() 
 }
 
 #[test]
+fn buffer_sequence_frames_the_bytes_a_stateful_leaf_actually_wrote() {
+    for flags in [0, header_flags::COMPACT_LEN] {
+        for (first, second) in [(&[1_u8][..], &[1_u8, 2][..]), (&[1, 2][..], &[1][..])] {
+            let _layout = DecodeFlagsGuard::enter(flags);
+            let calls = Cell::new(0);
+            let value = vec![Changes {
+                calls: &calls,
+                first,
+                second,
+                suppress: false,
+            }];
+            let mut actual = Vec::new();
+            serialize_to_buffer(&value, &mut actual).unwrap();
+            // One visit: there is no second pass for the length to disagree with.
+            assert_eq!(calls.get(), 1);
+            let mut expected = 1_u64.to_le_bytes().to_vec();
+            write_len_with_flags(&mut expected, first.len() as u64, flags).unwrap();
+            expected.extend_from_slice(first);
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
 fn actual_sequence_rejects_second_pass_shrink() {
     for flags in [0, header_flags::COMPACT_LEN] {
         let _layout = DecodeFlagsGuard::enter(flags);
@@ -734,7 +758,7 @@ fn actual_sequence_rejects_second_pass_shrink() {
             suppress: false,
         }];
         assert!(matches!(
-            serialize_to_buffer(&value, &mut Vec::new()),
+            serialize_to_writer(&value, &mut Vec::new()),
             Err(Error::LengthMismatch)
         ));
         assert_eq!(calls.get(), 2);
@@ -776,5 +800,318 @@ fn actual_nested_frame_still_rejects_same_length_checksum_drift() {
             Err(Error::ChecksumMismatch)
         ));
         assert_eq!(value.calls.get(), 4);
+    }
+}
+
+#[test]
+fn immutable_stream_reuses_nested_lengths_and_splits_overfull_plans() {
+    struct Nested<'a> {
+        depth: usize,
+        visits: &'a Cell<usize>,
+    }
+    impl SerializePayload for Nested<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            if self.depth == 0 {
+                self.visits.set(self.visits.get() + 1);
+                return writer.write_all(&[7; 129]).map_err(Error::from);
+            }
+            let child = Nested {
+                depth: self.depth - 1,
+                visits: self.visits,
+            };
+            if self.depth.is_multiple_of(2) {
+                write_fixed_len_prefixed(writer, &child)
+            } else {
+                write_len_prefixed(writer, &child)
+            }
+        }
+    }
+    for flags in [0, header_flags::COMPACT_LEN, default_encode_flags()] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        let visits = Cell::new(0);
+        let nested = Nested {
+            depth: 10,
+            visits: &visits,
+        };
+        let mut expected = Vec::new();
+        nested.serialize(&mut Encoder::new(&mut expected)).unwrap();
+        assert_eq!(visits.replace(0), 11);
+        let mut actual = Vec::new();
+        Encoder::new(&mut actual)
+            .write_immutable_payload(&nested)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(visits.replace(0), 2);
+        let mut scoped = Vec::new();
+        with_decode_limits_scope(crate::canonical_decode_limits(1024), || {
+            Encoder::new(&mut scoped)
+                .write_immutable_payload(&nested)
+                .unwrap();
+        });
+        assert_eq!(scoped, expected);
+        assert_eq!(visits.get(), 11);
+        for count in [0, 1, 127, 128, 129, 2048] {
+            let rows = vec![vec![vec![1u16, 2, 3]; count], vec![vec![], vec![4]]];
+            let mut expected = Vec::new();
+            serialize_to_buffer(&rows, &mut expected).unwrap();
+            let mut actual = Vec::new();
+            Encoder::new(&mut actual)
+                .write_immutable_payload(&rows)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+/// A small measured field reaches the stream in a single write, including embedded
+/// frame headers and both widths of a compact prefix.
+#[test]
+fn immutable_stream_stages_only_fields_within_the_stack_scratch() {
+    struct Parts<'a>(&'a [u8]);
+    impl SerializePayload for Parts<'_> {
+        fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+            for chunk in self.0.chunks(7) {
+                encoder.write_all(chunk)?;
+            }
+            Ok(())
+        }
+    }
+    struct Row<'a>(Parts<'a>);
+    impl SerializePayload for Row<'_> {
+        fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+            write_frame_with_prefix(&42_u64, encoder, |out, len| {
+                write_len_header(out, len as u64).map_err(Error::from)
+            })?;
+            write_len_prefixed(encoder, &self.0)
+        }
+    }
+    struct Field<'a>(Row<'a>);
+    impl SerializePayload for Field<'_> {
+        fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+            write_fixed_len_prefixed(encoder, &self.0)
+        }
+    }
+    #[derive(Default)]
+    struct Sink {
+        sizes: Vec<usize>,
+        bytes: Vec<u8>,
+    }
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.sizes.push(bytes.len());
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for flags in [0, header_flags::COMPACT_LEN] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        // A field of exactly the scratch size is one write. A longer one
+        // continues directly to the destination in its original chunks.
+        struct Chunks<'a>(Parts<'a>);
+        impl SerializePayload for Chunks<'_> {
+            fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+                write_len_prefixed(encoder, &self.0)
+            }
+        }
+        for size in [2048, 2049] {
+            let bytes = vec![0x31; size];
+            let field = Chunks(Parts(&bytes));
+            let mut expected = Vec::new();
+            serialize_to_buffer(&field, &mut expected).unwrap();
+            let mut sink = Sink::default();
+            Encoder::new(&mut sink)
+                .write_immutable_payload(&field)
+                .unwrap();
+            assert_eq!(sink.bytes, expected);
+            assert_eq!(sink.sizes.contains(&size), size == 2048);
+        }
+        for size in [0, 127, 128, 1900, 2048, 2049, 4096] {
+            let bytes = vec![0xa7; size];
+            let field = Field(Row(Parts(&bytes)));
+            let mut expected = Vec::new();
+            serialize_to_buffer(&field, &mut expected).unwrap();
+            let mut sink = Sink::default();
+            Encoder::new(&mut sink)
+                .write_immutable_payload(&field)
+                .unwrap();
+            assert_eq!(sink.bytes, expected);
+            if size <= 1900 {
+                assert_eq!(sink.sizes, [8, expected.len() - 8]);
+            } else {
+                assert!(sink.sizes.len() > 2);
+            }
+        }
+    }
+}
+
+/// Equal total lengths do not excuse shifted child boundaries. The original
+/// sticky overrun also survives a serializer swallowing the child error.
+#[test]
+fn immutable_stream_rejects_compensating_child_size_changes() {
+    struct Switch(Cell<bool>);
+    impl SerializePayload for Switch {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            let (left, right) = if self.0.replace(true) {
+                (&b"ab"[..], &b"c"[..])
+            } else {
+                (&b"a"[..], &b"bc"[..])
+            };
+            let _ignored = write_len_prefixed(writer, &Bytes(left));
+            let _ignored = write_len_prefixed(writer, &Bytes(right));
+            Ok(())
+        }
+    }
+    struct Parent(Switch);
+    impl SerializePayload for Parent {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            let _ignored = write_len_prefixed(writer, &self.0);
+            Ok(())
+        }
+    }
+    let mut emitted = Vec::new();
+    let result =
+        Encoder::new(&mut emitted).write_immutable_payload(&Parent(Switch(Cell::new(false))));
+    assert!(matches!(result, Err(Error::LengthMismatch)));
+}
+
+/// A full table still holds the length of the wide branch at its start.
+#[test]
+fn immutable_stream_keeps_measured_ancestors_of_a_wide_branch() {
+    struct Wide<'a>(&'a Cell<usize>);
+    impl SerializePayload for Wide<'_> {
+        fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+            self.0.set(self.0.get() + 1);
+            for _ in 0..256 {
+                write_len_prefixed(encoder, &Bytes(b"payload"))?;
+            }
+            Ok(())
+        }
+    }
+    struct Parent<'a>(&'a Wide<'a>);
+    impl SerializePayload for Parent<'_> {
+        fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(encoder, self.0)
+        }
+    }
+    struct Root<'a>(Parent<'a>);
+    impl SerializePayload for Root<'_> {
+        fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(encoder, &self.0)
+        }
+    }
+    let visits = Cell::new(0);
+    let wide = Wide(&visits);
+    let source = Root(Parent(&wide));
+    let mut expected = Vec::new();
+    serialize_to_buffer(&source, &mut expected).unwrap();
+    visits.set(0);
+    let mut actual = Vec::new();
+    Encoder::new(&mut actual)
+        .write_immutable_payload(&source)
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        visits.get(),
+        2,
+        "measure the wide branch once and emit it once"
+    );
+}
+
+#[test]
+fn immutable_stream_enforces_measured_children_and_destination_errors() {
+    struct Changed(Cell<bool>);
+    impl SerializePayload for Changed {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(
+                writer,
+                &Bytes(if self.0.replace(true) { b"long" } else { b"x" }),
+            )
+        }
+    }
+    struct Parent<T>(T);
+    impl<T: SerializePayload> SerializePayload for Parent<T> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(writer, &self.0)
+        }
+    }
+    assert!(matches!(
+        Encoder::new(&mut Vec::new()).write_immutable_payload(&Parent(Changed(Cell::new(false)))),
+        Err(Error::LengthMismatch)
+    ));
+    let mut destination = Destination::default();
+    destination.steps.extend([Step::Accept(1), Step::Error]);
+    let result = Encoder::new(&mut destination).write_immutable_payload(&Parent(Bytes(b"payload")));
+    assert!(result.is_err());
+    assert_eq!(destination.bytes.len(), 1);
+}
+
+#[test]
+fn immutable_stream_keeps_exact_bounds_and_original_metered_charges() {
+    let rows = vec![vec![1_u16, 2, 3], vec![4, 5]];
+    let run = |reuse| {
+        let mut out = Vec::new();
+        let mut budget = EncodeWorkBudget::new(1_000_000, 1_000_000);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 1_000_000,
+            max_byte_visits: 1_000_000,
+            max_operations: 1_000_000,
+            max_depth: 128,
+        };
+        with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(limits, || {
+                let mut encoder = Encoder::new(&mut out);
+                if reuse {
+                    encoder.write_immutable_payload(&rows)
+                } else {
+                    rows.serialize(&mut encoder)
+                }
+            })
+        })
+        .unwrap()
+        .unwrap();
+        assert!(budget.remaining_byte_visits() < 1_000_000);
+        (
+            out,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    assert_eq!(run(true), run(false));
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out);
+    assert!(matches!(
+        encoder.with_exact_length(0, |writer| writer.write_immutable_payload(&rows)),
+        Err(Error::LengthMismatch)
+    ));
+    assert!(encoder.write_all(b"after").is_err());
+    assert!(out.is_empty());
+}
+
+#[test]
+fn immutable_field_scratch_backpatches_after_the_preorder_table_is_full() {
+    struct FieldRows(Vec<Vec<u8>>);
+    impl SerializePayload for FieldRows {
+        fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+            write_fixed_len_prefixed(encoder, &self.0)
+        }
+    }
+
+    // Several empty elements exhaust the length table before the final wide
+    // compact prefix. Its final width must fit in the already measured field.
+    let mut rows = vec![Vec::new(); 140];
+    rows.push(vec![0x5f; 150]);
+    let value = FieldRows(rows);
+    for flags in [0, header_flags::COMPACT_LEN] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        let mut expected = Vec::new();
+        serialize_to_buffer(&value, &mut expected).unwrap();
+        let mut actual = Vec::new();
+        Encoder::new(&mut actual)
+            .write_immutable_payload(&value)
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 }

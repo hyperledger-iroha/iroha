@@ -98,9 +98,10 @@ struct PendingKey {
 impl PendingKey {
     fn verify(self, proof: &[u8], index: usize) -> Result<Credential, CommitteeAdmissionError> {
         let Self { key, charge } = self;
-        // The moved key is owned inside this uncached, allocation-free relation.
-        // It is destroyed there if unwinding occurs, before the caller's charge.
-        match BlsNormalPopVerifiedKey::from_owned_uncached(key, proof) {
+        // The moved key is owned inside this allocation-free relation, which reuses only an
+        // exact (key, proof) relation already verified in this process and otherwise runs the
+        // uncached verifier. It is destroyed there if unwinding occurs, before the caller's charge.
+        match BlsNormalPopVerifiedKey::from_owned_retained(key, proof) {
             Ok(verified) => Ok(Credential { verified, charge }),
             Err((key, error)) => {
                 drop(key);

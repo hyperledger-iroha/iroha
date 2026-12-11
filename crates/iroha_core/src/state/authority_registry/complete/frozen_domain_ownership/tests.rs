@@ -19,7 +19,7 @@ use crate::{
     },
 };
 use iroha_data_model::{block::BlockHeader, prelude::Registrable};
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 use mv::{
     BlockRetirement as _,
     storage::{Storage, StorageReadOnly},
@@ -310,7 +310,7 @@ fn exact_storage_key_owner_relation_has_no_account_or_embedded_id_predicate() {
 
 #[test]
 fn malformed_typed_owner_equality_is_allocation_free_in_both_original_images() {
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let owner = AccountId::new(key);
     for previous in [false, true] {

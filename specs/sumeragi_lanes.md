@@ -61,7 +61,10 @@ Why this shape:
   (`SumeragiLanePolicy`): freshness bound, merge bound, stall window, the chain parameters pinned
   into new lanes, the fixed lanes with their committees, explicit routes and the autoscale
   settings. Without it the chain has lane `0` only. `SetParameter` validates it (structure,
-  pinned parameters, every fixed member's BLS-normal key and proof of possession).
+  pinned parameters, every fixed member's BLS-normal key and proof of possession). Fixed committees
+  must be strictly ascending by peer identity, and fixed and elastic committee sizes must be
+  `3f + 1` for `1 <= f <= 10`; invalid input is rejected before the committed policy is
+  installed, without reordering the signed input.
 - `A` — freshness bound: the policy's `anchor_freshness` (default 16), **pinned into each
   incarnation** at creation, so a policy change never alters an existing lane's rules.
 
@@ -368,6 +371,10 @@ recomputes the floor from the lane blocks; a different declaration makes the blo
    Parent-service QC and signer custody retain the checked original proposal-header identity
    across this expansion. They still require the same admitted QC allocation, allocation pool
    and native parent cut; expanded execution roots cannot replace that source identity.
+   Native schedule continuation custody is prepared after authenticated expansion and before
+   World acquisition, against the exact expanded execution header and the same State generation.
+   Rollback retains that graph for the original attempt; retries reauthenticate the original
+   proposal and recheck the expanded header, root, pulse and pristine schedule before lending it.
    Each transaction retains its complete `TransactionEntrypoint`: `External`, sealed
    commitment or sealed reveal. A merged transaction is dropped — no effect, no fee, not in
    the executed block — when `route(tx, state before h)` (§5.1) is not the lane that carried it
@@ -418,8 +425,13 @@ effect; its transactions stay in the nodes' queues (§5.3) and are proposed agai
   check nothing about lane signatures beyond their own nodes' lane commits, which are the core's
   commits under the pinned committee.
 - A Byzantine `G` leader can only choose *how much* of each lane to merge (not reorder or alter
-  it); honest leaders merge everything available, so every certified, fresh lane block is merged
-  within one honest `G` leader's turn.
+  it). The builder respects both the per-lane merge limit and the remaining global input
+  capacity. Given a stable rotation of `L` active lanes, a target `d` native heights ahead
+  is reached within `d × L` committed global heights if the winning proposal follows the
+  rotating builder at each needed first slot, each next certified frame is then readable
+  and fits the full budget, and the per-height consensus assumptions hold. A locked
+  re-proposal retains its original merge section. The [Lean proofs and assumptions](../formal/lean/README.md#public-multilane-consensus)
+  cover certified range agreement, ordered replay and this conditional frontier bound.
 
 ### 4.5 Storage and sync
 

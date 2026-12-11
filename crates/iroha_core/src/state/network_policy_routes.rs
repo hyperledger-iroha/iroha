@@ -7,7 +7,9 @@
 //! Routing failures are bounded transaction outcomes, while missing/foreign source custody
 //! invalidates the carrier. Stateless signature/network validation still precedes these outcomes.
 //! Sealed reveals bind the outer ordinal/hash and inner signed hash. Commitments keep their
-//! protocol-only validator. Authenticated genesis alone retains in-progress bootstrap routing.
+//! protocol-only validator. A signerless anonymous ballot has the global chain's native route
+//! and no physical policy: its proof authorizes it and its board decides it.
+//! Authenticated genesis alone retains in-progress bootstrap routing.
 
 use super::*;
 use crate::{
@@ -33,6 +35,8 @@ enum PolicyProjection {
     Signed(Result<PhysicalExecutionPolicyRoute, PhysicalPolicyRouteRejection>),
     Genesis(SumeragiRootScope),
     SealedCommitment,
+    /// A signerless ballot: no signed source and no physical policy capability.
+    AnonymousBallot,
 }
 
 /// A source-bound capability. Only the pristine owner (or explicit component test scope)
@@ -88,6 +92,52 @@ impl GenesisExecutionScope {
 }
 
 impl CapturedNetworkPolicyRoute {
+    /// Capture one authenticated external input on the pristine disposable rehearsal owner.
+    /// This grants transaction policy custody only, never a carrier or publication authority.
+    pub(in crate::state) fn for_repair_rehearsal(
+        state: &StateBlock<'_>,
+        accepted: &AcceptedTransaction<'_>,
+    ) -> Result<(RoutingDecision, Self), ExecutionAttemptError<String>> {
+        if state.start_of_block_effects_applied || state._curr_block.is_genesis() {
+            return Err("repair routing requires the pristine successor overlay".into());
+        }
+        let Some(signed) = accepted.external() else {
+            return Err("repair rehearsal requires an external signed input".into());
+        };
+        let height = state._curr_block.height().get();
+        let ledger_time_ms = state
+            .native_execution_tip()
+            .ok_or("repair rehearsal requires an authenticated native parent")?
+            .creation_time_ms();
+        let root_scope = crate::sumeragi::lanes::routing::read_routing_root_scope(&state.world)
+            .map_err(ExecutionAttemptError::Deferred)?
+            .ok_or("repair rehearsal has no immutable root scope")?;
+        let policy = crate::sumeragi::lanes::lane_policy(&state.world)
+            .map_err(ExecutionAttemptError::Deferred)?;
+        let native = crate::sumeragi::lanes::routing::RoutingInputs {
+            root_scope: Some(root_scope),
+            policy: policy.as_ref(),
+            lanes: state.world.sumeragi_lanes(),
+            dataspaces: &state.nexus.dataspace_catalog,
+            world: &state.world,
+            ledger_time_ms,
+        }
+        .execution_route(accepted, height)
+        .map_err(ExecutionAttemptError::Deferred)?
+        .ok_or("repair source has no exact active native lane")?;
+        let projection = signed_projection(state, accepted, native, height, ledger_time_ms)
+            .map_err(ExecutionAttemptError::Deferred)?;
+        Ok((
+            native,
+            Self {
+                native,
+                signed_hash: Some(signed.hash()),
+                projection,
+                candidate_testing: None,
+            },
+        ))
+    }
+
     /// Bind the signed genesis route to the separately authenticated original input.
     pub(crate) fn genesis_execution_scope(
         self,
@@ -179,10 +229,9 @@ impl CapturedNetworkPolicyRoute {
         state: &StateTransaction<'_, '_>,
         native: RoutingDecision,
     ) -> Result<Self, ExecutionDeferred> {
-        if matches!(tx.entrypoint(), TransactionEntrypoint::AnonymousBallot(_)) {
-            return Err(crate::tx::anonymous_ballot_unavailable());
-        }
-        let projection = if tx.external().is_some() {
+        let projection = if matches!(tx.entrypoint(), TransactionEntrypoint::AnonymousBallot(_)) {
+            PolicyProjection::AnonymousBallot
+        } else if tx.external().is_some() {
             let resolved = PhysicalExecutionPolicyRoute::resolve(
                 &state.nexus,
                 &state.world,
@@ -208,6 +257,31 @@ impl CapturedNetworkPolicyRoute {
     }
 }
 
+/// Shared physical policy resolution for production carriers and disposable diagnostics.
+fn signed_projection(
+    state: &StateBlock<'_>,
+    accepted: &AcceptedTransaction<'_>,
+    native: RoutingDecision,
+    height: u64,
+    ledger_time_ms: u64,
+) -> Result<PolicyProjection, ExecutionDeferred> {
+    let resolved = PhysicalExecutionPolicyRoute::resolve(
+        &state.nexus,
+        &state.world,
+        accepted,
+        height.saturating_sub(1),
+        ledger_time_ms,
+    )
+    .and_then(|route| route.require_dataspace(native).map_err(Into::into));
+    Ok(PolicyProjection::Signed(match resolved {
+        Ok(route) => Ok(route),
+        Err(ExecutionAttemptError::Rejected(error)) => Err(error),
+        Err(ExecutionAttemptError::Deferred(reason)) => {
+            return Err(reason);
+        }
+    }))
+}
+
 fn policy_rejection(message: impl Into<String>) -> TransactionRejectionReason {
     TransactionRejectionReason::Validation(iroha_data_model::ValidationFail::NotPermitted(
         message.into(),
@@ -231,7 +305,9 @@ struct SourceRow {
 /// Fixed backing remains charged while output/transaction owners coexist with these rows.
 /// No row owns a String, Vec, reconstructed World, or second authority snapshot.
 pub(super) struct CapturedNetworkPolicyRoutes {
-    carrier: HashOf<BlockHeader>,
+    // Retain the exact consensus preimage once. Both admission and execution
+    // check it for each input without serializing the same header again.
+    carrier: BlockHeader,
     rows: ChargedBuffer<SourceRow>,
     candidate_testing: Option<AuthenticatedParliamentCandidateTestingV1>,
     invalid_context: Option<&'static str>,
@@ -253,7 +329,7 @@ impl CapturedNetworkPolicyRoutes {
                 }
             })?;
         Ok(Self {
-            carrier: source.hash(),
+            carrier: source.header(),
             rows,
             candidate_testing: None,
             invalid_context: None,
@@ -286,7 +362,7 @@ impl CapturedNetworkPolicyRoutes {
         state: &StateBlock<'_>,
         source: &SignedBlock,
     ) -> Result<(), ExecutionAttemptError<&'static str>> {
-        if self.carrier != source.hash()
+        if self.carrier != source.header()
             || state._curr_block != source.header()
             || !self.rows.as_slice().is_empty()
         {
@@ -310,12 +386,13 @@ impl CapturedNetworkPolicyRoutes {
         };
         // Use the same committed ledger time as RoutingSnapshot::of, including replacement
         // owners whose history has already been rewound to the actual predecessor.
+        // A portable checkpoint parent lends its authenticated clock, not its omitted body.
         let ledger_time_ms = state
-            .latest_block()
+            .latest_block_creation_time()
             .map_err(|error| {
                 error.map_rejection(|_| "Network parent history is unavailable or invalid")
             })?
-            .and_then(|block| u64::try_from(block.header().creation_time().as_millis()).ok())
+            .and_then(|time| u64::try_from(time.as_millis()).ok())
             .unwrap_or(0);
         let (root_scope, candidate_testing) = if genesis {
             // A height-one header alone is not genesis authority. Reuse the canonical
@@ -346,11 +423,6 @@ impl CapturedNetworkPolicyRoutes {
             ledger_time_ms,
         };
         for (index, input) in source.network_entrypoints().enumerate() {
-            if matches!(input, TransactionEntrypoint::AnonymousBallot(_)) {
-                return Err(ExecutionAttemptError::Deferred(
-                    crate::tx::anonymous_ballot_unavailable(),
-                ));
-            }
             let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(input));
             let native = if genesis {
                 RoutingDecision::new(
@@ -383,21 +455,12 @@ impl CapturedNetworkPolicyRoutes {
                 }
                 PolicyProjection::Genesis(root_scope)
             } else if accepted.external().is_some() {
-                let resolved = PhysicalExecutionPolicyRoute::resolve(
-                    &state.nexus,
-                    &state.world,
-                    &accepted,
-                    height.saturating_sub(1),
-                    ledger_time_ms,
-                )
-                .and_then(|route| route.require_dataspace(native).map_err(Into::into));
-                PolicyProjection::Signed(match resolved {
-                    Ok(route) => Ok(route),
-                    Err(ExecutionAttemptError::Rejected(error)) => Err(error),
-                    Err(ExecutionAttemptError::Deferred(reason)) => {
-                        return Err(ExecutionAttemptError::Deferred(reason));
-                    }
-                })
+                signed_projection(state, &accepted, native, height, ledger_time_ms)
+                    .map_err(ExecutionAttemptError::Deferred)?
+            } else if matches!(input, TransactionEntrypoint::AnonymousBallot(_)) {
+                // Its route is lane zero of a root that installs the anonymous family; any
+                // other root gave it none above, which invalidates the carrier.
+                PolicyProjection::AnonymousBallot
             } else {
                 PolicyProjection::SealedCommitment
             };
@@ -424,7 +487,7 @@ impl CapturedNetworkPolicyRoutes {
         if let Some(error) = self.invalid_context {
             return Err(error);
         }
-        if source.hash() != self.carrier
+        if source.header() != self.carrier
             || source.network_entrypoint_count() != self.rows.as_slice().len()
         {
             return Err("physical policy owner belongs to another carrier");
@@ -452,9 +515,9 @@ impl CapturedNetworkPolicyRoutes {
         }
         let candidate_testing = self.candidate_testing.filter(|selection| {
             matches!(row.route.projection, PolicyProjection::Genesis(_))
-                && selection.network_id() == NetworkId::from_genesis_hash(self.carrier)
                 && selection.source_position().0 == index
                 && selection.source_entrypoint_hash() == row.entrypoint
+                && selection.network_id() == NetworkId::from_genesis_hash(self.carrier.hash())
         });
         let route = CapturedNetworkPolicyRoute {
             native: row.route.native,

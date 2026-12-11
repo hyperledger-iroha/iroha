@@ -15,12 +15,7 @@ from norito.header import COMPACT_LEN
 
 from .address import (
     AccountAddress,
-    AddressClass,
-    AddressHeader,
-    ControllerPayload,
     CurveId,
-    MultisigControllerPayload,
-    MultisigMember,
     asset_definition_id_from_bytes,
     asset_definition_id_to_bytes,
 )
@@ -280,6 +275,11 @@ _PRECONDITIONS = (
     StakingMonetarySlashV1,
 )
 _DECISIONS = ("genesis", "activate", "retain", "retain_and_cancel")
+# A position here is the `iroha_crypto::Algorithm` wire tag
+# (crates/iroha_crypto/src/algorithm.rs): `_key_encode` writes it and `_key_decode`
+# reads it, so new algorithms are appended. Accounts are written, read and ordered
+# through the account-ID owner (`iroha_torii_client._account_id`), whose table
+# holds the same tags.
 _ALGORITHMS = (
     "ed25519",
     "secp256k1",
@@ -292,6 +292,8 @@ _ALGORITHMS = (
     "gost3410-2012-512-paramset-a",
     "gost3410-2012-512-paramset-b",
     "sm2",
+    "ml-dsa-87",
+    "aigis-sig2-sm3",
 )
 _CURVES = tuple(CurveId.from_algorithm(name) for name in _ALGORITHMS)
 _SCHEMAS = {
@@ -456,15 +458,19 @@ def _same_asset(left, right):
 
 
 def _account_order(text):
-    controller = AccountAddress.from_i105(text).controller
-    if isinstance(controller, ControllerPayload):
-        return (0, (_CURVES.index(controller.curve), controller.public_key))
+    # The owner is imported on first use: importing this SDK must not load the Torii
+    # client package.
+    from iroha_torii_client._account_id import AccountKey, account_curve_wire_tag, read_account_controller
+
+    controller = read_account_controller(AccountAddress.from_i105(text).canonical_bytes())
+    if isinstance(controller, AccountKey):
+        return (0, (account_curve_wire_tag(controller.curve), controller.public_key))
     return (
         1,
         controller.version,
         controller.threshold,
         tuple(
-            (_CURVES.index(member.curve), member.public_key, member.weight)
+            (account_curve_wire_tag(member.curve), member.public_key, member.weight)
             for member in controller.members
         ),
     )
@@ -582,53 +588,16 @@ def _key_decode(payload):
 
 
 def _account_encode(text):
-    controller = AccountAddress.from_i105(text).controller
-    if isinstance(controller, ControllerPayload):
-        return _uint(0, 32) + _record(
-            [_key_encode(_ALGORITHMS[_CURVES.index(controller.curve)], controller.public_key)]
-        )
-    members = [
-        _record(
-            [
-                _key_encode(_ALGORITHMS[_CURVES.index(member.curve)], member.public_key),
-                _uint(member.weight, 16),
-            ]
-        )
-        for member in controller.members
-    ]
-    policy = _record(
-        [
-            _uint(controller.version, 8),
-            _uint(controller.threshold, 16),
-            _uint(len(members), 64) + _record(members),
-        ]
-    )
-    return _uint(1, 32) + _record([policy])
+    # The Rust owner admitted the whole account, keys included, when it parsed it.
+    from iroha_torii_client._account_id import encode_account_id_norito
+
+    return encode_account_id_norito(AccountAddress.from_i105(text).canonical_bytes())
 
 
 def _account_decode(payload):
-    tag, body = _variant(payload)
-    (part,) = _parts(body, 1)
-    if tag == 0:
-        algorithm, key = parse_public_key_multihash(_key_decode(part))
-        controller = ControllerPayload.single_key(key, algorithm)
-        class_ = AddressClass.SINGLE_KEY
-    elif tag == 1:
-        version, threshold, member_bytes = _parts(part, 3)
-        members = []
-        for item in _vector(member_bytes, 65535):
-            key, weight = _parts(item, 2)
-            algorithm, raw = parse_public_key_multihash(_key_decode(key))
-            members.append(
-                MultisigMember(CurveId.from_algorithm(algorithm), raw, _decode("u16", weight))
-            )
-        controller = MultisigControllerPayload(
-            _decode("u8", version), _decode("u16", threshold), tuple(members)
-        )
-        class_ = AddressClass.MULTI_SIG
-    else:
-        raise ValueError("unknown account controller")
-    return AccountAddress(AddressHeader.new(0, class_, 1), controller).to_i105()
+    from iroha_torii_client._account_id import decode_account_id_norito
+
+    return AccountAddress.from_canonical_bytes(decode_account_id_norito(payload)).to_i105()
 
 
 def _encode(kind, value):
@@ -824,8 +793,8 @@ def encode_staking_preparation_frame_v1(
 
 
 def decode_staking_preparation_frame_v1(kind, frame: bytes):
-    """Reject alternate schema/layout/padding, truncation and oversized observations."""
-    from norito.header import NoritoHeader
+    """Decode a canonical V1 preparation, raising UnsupportedVersionError for other layouts."""
+    from norito.header import NoritoHeader, WireLayout
 
     if kind not in _PREPARATION_FRAMES:
         raise TypeError("expected preparation request or response type")
@@ -834,7 +803,10 @@ def decode_staking_preparation_frame_v1(kind, frame: bytes):
     if len(frame) > _PREPARATION_FRAMES[kind][1]:
         raise ValueError("staking preparation exceeds its frame bound")
     header, payload = NoritoHeader.decode(
-        frame, expected_schema_hash=_preparation_schema(kind), expected_flags=COMPACT_LEN
+        frame,
+        expected_layout=WireLayout.CURRENT,
+        expected_schema_hash=_preparation_schema(kind),
+        expected_flags=COMPACT_LEN,
     )
     if header.compression != 0 or len(frame) != 40 + header.payload_length:
         raise ValueError("preparation requires the exact uncompressed frame")

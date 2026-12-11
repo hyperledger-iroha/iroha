@@ -4,7 +4,7 @@
 //! surface deterministic diffs instead of silent codec drift.
 use hex_literal::hex;
 use iroha_data_model::block::BlockHeader;
-use nonzero_ext::nonzero;
+use iroha_primitives::nonzero;
 use norito::codec::{DecodeAll, Encode};
 #[test]
 fn block_header_roundtrip() {
@@ -20,7 +20,7 @@ fn block_header_golden_bytes() {
     // The default policy is pinned against Core's compiled ZK/SCCP inputs.
     // The current layout includes the execution-context and beacon commitment slots.
     let expected: &[u8] = &hex!(
-        "0801000000000000000100010001000100010001000839300000000000000800000000000000005201500100010001000601040100000042014001640105015001fb01590127011d011001c001b2018d0191011d014a013101660192018801ce013f01eb01a7015601370179011a012e01de011d0129011f010601000100"
+        "080100000000000000010001000100010001000100083930000000000000080000000000000000520150010001000100060104010000004201400157012001150171011101780192014f01aa01830115014901a6017301ad01450125013a01ce015301b2012a015801cd01ac015801c9011a01e201450136017901000100"
     );
     assert_eq!(bytes.as_slice(), expected);
     let mut cursor = expected;

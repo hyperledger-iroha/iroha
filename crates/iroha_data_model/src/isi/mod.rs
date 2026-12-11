@@ -93,6 +93,8 @@ macro_rules! impl_aos_decode_from_slice {
 }
 pub(crate) use impl_aos_decode_from_slice;
 
+/// Explicit threshold administration of independently founded child roots.
+pub mod child_runtime;
 /// Consensus key lifecycle instructions.
 pub mod consensus_keys;
 /// Domain endorsement management instructions.
@@ -101,6 +103,13 @@ pub mod endorsement;
 pub mod governance;
 /// Ministry agenda intake instructions.
 pub mod ministry;
+pub mod runtime_carrier;
+/// Typed one-time SoraFS successor repair instruction.
+pub mod sorafs_repair;
+pub mod taira_activation;
+pub mod taira_keyed_state;
+pub mod taira_parliament_bootstrap;
+pub mod taira_read_scope;
 /// Canonical registered instruction storage.
 ///
 /// Ordinary instructions own their trait object. Native AMX proof instructions can instead
@@ -222,13 +231,25 @@ macro_rules! impl_direct_instruction_box {
     };
 }
 // Allow direct boxing of standalone instructions that are not part of a grouped enum.
+impl_direct_instruction_box!(
+    crate::ivm_c10::RegisterSmartContractCodeC10V1,
+    crate::ivm_c10::RegisterTriggerC10V1,
+);
 impl_direct_instruction_box!(crate::isi::zk::VerifyProof);
 impl_direct_instruction_box!(crate::isi::kagemusha_wallet::KagemushaWalletLedgerV1);
+impl_direct_instruction_box!(
+    crate::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1,
+    crate::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1,
+    crate::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1,
+);
 impl_direct_instruction_box!(crate::isi::zk::PruneProofs);
 impl_direct_instruction_box!(crate::isi::privacy::SchedulePrivacyConsensusPolicyUpdateV1);
 impl_direct_instruction_box!(crate::isi::privacy::SchedulePrivacyProtocolLimitsUpdateV1);
 impl_direct_instruction_box!(crate::isi::privacy::PublishPrivacyRootV1);
 impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyOrchardPoolV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyIronwoodPoolV1);
+impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyIronwoodProofV1);
+impl_direct_instruction_box!(crate::isi::privacy::SchedulePrivacyIronwoodLimitsUpdateV1);
 impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyProofManagedPoolV1);
 impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyPgcAccountsV1);
 impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyZkAmsRegistryV1);
@@ -259,6 +280,13 @@ impl_direct_instruction_box!(
 );
 impl_direct_instruction_box!(crate::isi::private_settlement::AbortAtomicPrivateSettlementV1);
 impl_direct_instruction_box!(crate::isi::private_settlement::FinalizeAtomicPrivateSettlementV1);
+impl_direct_instruction_box!(
+    crate::isi::private_swap::RegisterPrivateSwapPoolV1,
+    crate::isi::private_swap::UpdatePrivateSwapPoolV1,
+    crate::isi::private_swap::RegisterPricedSettlementPrepareV1,
+    crate::isi::private_swap::RecordPricedSettlementCommitV1,
+    crate::isi::private_swap::ReleaseExpiredPricedSettlementV1,
+);
 impl_direct_instruction_box!(crate::isi::bridge::SubmitBridgeProof);
 impl_direct_instruction_box!(crate::isi::bridge::RecordBridgeReceipt);
 impl_direct_instruction_box!(crate::isi::asset_alias::SetAssetDefinitionAlias);
@@ -281,6 +309,22 @@ impl_direct_instruction_box!(crate::isi::asset_fi_context::AssertAssetFiTransfer
 
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::BindRetailIdentityV1);
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::RetailMonetaryMovementV1);
+impl_direct_instruction_box!(crate::isi::account_signing_key::SetAccountSigningKeyV1);
+impl_direct_instruction_box!(
+    crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
+    crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
+    crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1,
+    crate::governance::anonymous_ballot::RegisterParliamentCredentialV1,
+);
+impl_direct_instruction_box!(
+    crate::isi::runtime_obligation::RegisterContractRuntimeObligationV1,
+    crate::isi::runtime_obligation::RegisterRuntimeObligationV1,
+    crate::isi::runtime_obligation::CompleteRuntimeObligationV1,
+    crate::isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1,
+    crate::isi::runtime_boundary::RaiseRuntimeStartupFloorV1,
+    crate::isi::runtime_deferred::RegisterCurrentBindingTriggerV1,
+    crate::isi::runtime_deferred::ProposeCurrentBindingMultisigV1,
+);
 impl_direct_instruction_box!(
     crate::isi::game_partition::InstallGamePartitionV1,
     crate::isi::game_partition::RegisterGamePartitionPeerV1,
@@ -288,6 +332,14 @@ impl_direct_instruction_box!(
     crate::isi::game_partition::AdvanceGameUnitV1,
     crate::isi::game_partition::ExportGameUnitV1,
     crate::isi::game_partition::ImportGameUnitV1,
+    crate::isi::game_partition::ReserveGameUnitImportV1,
+    crate::isi::game_partition::RequestGameUnitExportV1,
+    crate::isi::runtime_retirement::RetireRuntimeDefinitionV1,
+    crate::isi::game_partition::ExportReservedGameUnitV1,
+    crate::isi::game_partition::ImportReservedGameUnitV1,
+    crate::isi::game_partition::AcknowledgeGameUnitImportV1,
+    crate::isi::game_partition::CancelGameUnitExportRequestV1,
+    crate::isi::game_partition::CancelReservedGameUnitImportV1,
 );
 impl_direct_instruction_box!(
     crate::isi::sumeragi_amx::RegisterAmxDataspaceV1,
@@ -403,6 +455,16 @@ impl_direct_instruction_box!(crate::isi::soracloud::ApplySoracloudOrderedMailbox
 // Allow direct boxing of runtime upgrade instructions
 impl_direct_instruction_box!(crate::isi::runtime_upgrade::AttestRuntimeSupportV1);
 impl_direct_instruction_box!(crate::isi::runtime_upgrade::ContainRuntimeV1);
+impl_direct_instruction_box!(crate::isi::sorafs_repair::ApplySorafsRepairV1);
+impl_direct_instruction_box!(crate::isi::taira_activation::ScheduleTairaTimeIronwoodV1);
+impl_direct_instruction_box!(crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1);
+impl_direct_instruction_box!(crate::isi::taira_read_scope::ScheduleTairaReadScopeV1);
+impl_direct_instruction_box!(
+    crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1
+);
+impl_direct_instruction_box!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1);
+impl_direct_instruction_box!(crate::isi::child_runtime::AttestChildRuntimeSupportV1);
+impl_direct_instruction_box!(crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1);
 // Allow direct boxing of verifying-keys registry instructions
 impl_direct_instruction_box!(crate::isi::verifying_keys::RegisterVerifyingKey);
 impl_direct_instruction_box!(crate::isi::verifying_keys::UpdateVerifyingKey);
@@ -655,6 +717,10 @@ impl_direct_instruction_box!(crate::isi::governance::ProposeRuntimeUpgradePropos
 impl_direct_instruction_box!(crate::isi::governance::ProposeEndorsedRuntimeUpgradeProposal);
 impl_direct_instruction_box!(crate::isi::governance::ProposeSccpRouteGovernance);
 impl_direct_instruction_box!(crate::isi::governance::ProposeSorafsProviderGovernance);
+impl_direct_instruction_box!(crate::isi::sorafs_authority::ProposeSorafsAuthorityGovernanceV1);
+impl_direct_instruction_box!(
+    crate::isi::sorafs_authority::CreateSorafsAuthorityParliamentAttemptV1
+);
 impl_direct_instruction_box!(crate::isi::governance::ProposeValidationFeePolicy);
 impl_direct_instruction_box!(crate::isi::governance::ProposeValidationFeePayoutLifecycle);
 impl_direct_instruction_box!(crate::isi::governance::CreateParliamentGovernanceAttemptV1);
@@ -792,6 +858,9 @@ where
         writer: &mut norito::core::Encoder<'_>,
         wire_id: &str,
     ) -> Result<(), norito::core::Error> {
+        if norito::core::dense_layout_active() {
+            return write_dense_instruction_pair(writer, wire_id, self);
+        }
         norito::core::write_frame_with_prefix(self, writer, |writer, frame_len| {
             write_instruction_pair_prefix(writer, wire_id, frame_len)
         })
@@ -835,7 +904,7 @@ fn write_instruction_pair_prefix<W: std::io::Write>(
         flags,
     )?;
     std::io::Write::write_all(&mut writer, name.as_bytes())?;
-    let payload_len = core::mem::size_of::<u64>()
+    let payload_len = norito::core::seq_len_prefix_len_with_flags(framed_payload_len, flags)
         .checked_add(framed_payload_len)
         .ok_or(norito::core::Error::LengthMismatch)?;
     norito::core::write_len_with_flags(
@@ -848,6 +917,41 @@ fn write_instruction_pair_prefix<W: std::io::Write>(
         u64::try_from(framed_payload_len).map_err(|_| norito::core::Error::LengthMismatch)?,
     )?;
     Ok(())
+}
+/// Write the dense instruction envelope: the pair `(wire_id, payload)` in the dense layout, where
+/// `payload` is the instruction's bare dense payload with no nested Norito header.
+///
+/// Each field keeps its dense length prefix, and the payload is a byte vector whose count is the
+/// payload length (`norito.md`, "Dense layout"). The type is identified by the wire ID alone.
+pub(crate) fn write_dense_instruction_pair(
+    writer: &mut norito::core::Encoder<'_>,
+    wire_id: &str,
+    payload: &dyn norito::core::SerializePayload,
+) -> Result<(), norito::core::Error> {
+    norito::core::write_len_prefixed(writer, &wire_id)?;
+    norito::core::write_len_prefixed(writer, &DensePairPayload(payload))
+}
+/// The payload field of a dense instruction pair: a byte vector holding the bare payload.
+///
+/// In the dense layout a byte vector's count and a per-value length prefix are the same varint,
+/// so this frames the payload once, in a single pass on buffers.
+struct DensePairPayload<'a>(&'a dyn norito::core::SerializePayload);
+impl norito::core::SerializePayload for DensePairPayload<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
+        norito::core::write_len_prefixed(writer, self.0)
+    }
+}
+/// Decode the bare dense payload of a registered instruction: exactly `input`, canonically.
+fn decode_dense_instruction_payload<T>(input: &[u8]) -> Result<InstructionBox, norito::Error>
+where
+    T: Instruction + 'static + norito::NoritoSerialize,
+    for<'a> T: norito::NoritoDeserialize<'a>,
+{
+    let (instruction, used) = norito::core::decode_field_canonical::<T>(input)?;
+    if used != input.len() {
+        return Err(instruction_canonical_framing_error());
+    }
+    Ok(InstructionBox::from_boxed(Box::new(instruction)))
 }
 struct ExactInstructionFrameWriter<'a, W: std::io::Write + ?Sized> {
     inner: &'a mut W,
@@ -952,6 +1056,82 @@ pub fn framed_instruction_payload(instr: &InstructionBox) -> Option<(&str, Vec<u
     write_result.ok()?;
     complete.then_some((entry.wire_id, payload))
 }
+/// Encode one instruction into its wire ID and exact envelope payload in an explicit layout.
+///
+/// [`norito::core::WireLayout::Compact`] returns the Norito frame of
+/// [`framed_instruction_payload`]; [`norito::core::WireLayout::Dense`] returns the bare dense
+/// payload a dense envelope carries, with no nested header (`norito.md`, "Dense layout"). An
+/// opaque envelope returns its payload only in the layout it was decoded from, because its bytes
+/// are never interpreted.
+///
+/// `None` means an unregistered instruction type, the fixed layout (no envelope is framed with
+/// fixed-width lengths) or a payload that cannot be encoded.
+#[must_use]
+pub fn instruction_payload_with_layout(
+    instr: &InstructionBox,
+    layout: norito::core::WireLayout,
+) -> Option<(&str, Vec<u8>)> {
+    match layout {
+        norito::core::WireLayout::Fixed => None,
+        norito::core::WireLayout::Compact => {
+            if instr.as_opaque().is_some_and(OpaqueInstructionV1::is_dense) {
+                return None;
+            }
+            let _current = norito::core::WireLayoutGuard::enter(layout);
+            framed_instruction_payload(instr)
+        }
+        norito::core::WireLayout::Dense => {
+            if let Some(opaque) = instr.as_opaque() {
+                return opaque
+                    .is_dense()
+                    .then(|| (opaque.wire_id(), opaque.frame().to_vec()));
+            }
+            let wire_id = instruction_wire_id(instr)?;
+            let pair = norito::codec::encode_bare_with_layout(instr, layout).ok()?;
+            let _dense = norito::core::WireLayoutGuard::enter(layout);
+            let (name, payload, used) = decode_instruction_pair_fields_from_slice(&pair).ok()?;
+            (name == wire_id && used == pair.len()).then(|| (wire_id, payload.to_vec()))
+        }
+    }
+}
+/// Strictly decode one registered instruction from its wire ID and envelope payload in an
+/// explicit layout.
+///
+/// [`norito::core::WireLayout::Compact`] decodes a Norito frame exactly as
+/// [`decode_instruction_from_pair`]; [`norito::core::WireLayout::Dense`] decodes the bare dense
+/// payload of a dense envelope, which must be consumed exactly. Unlike
+/// [`decode_instruction_envelope`], this never yields an [`OpaqueInstructionV1`]: it is the typed
+/// decoder for clients and tools, and the layout is the caller's selection, never inferred from
+/// the bytes.
+///
+/// # Errors
+/// Returns `norito::Error` for an unregistered wire ID, the fixed layout, or a payload that is
+/// not the instruction's payload in `layout`.
+pub fn decode_instruction_with_layout(
+    wire_id: &str,
+    payload: &[u8],
+    layout: norito::core::WireLayout,
+) -> Result<InstructionBox, norito::Error> {
+    match layout {
+        norito::core::WireLayout::Fixed => Err(norito::Error::UnsupportedFeature(
+            "instruction envelopes are not framed in the fixed layout",
+        )),
+        norito::core::WireLayout::Compact => decode_instruction_from_pair(wire_id, payload),
+        norito::core::WireLayout::Dense => {
+            let entry = {
+                let registry = instruction_registry();
+                registry.entry_for_wire_id(wire_id).copied()
+            }
+            .ok_or_else(|| {
+                norito::Error::Message("unknown instruction wire identifier".to_owned())
+            })?;
+            let _dense = norito::core::WireLayoutGuard::enter(layout);
+            norito::with_decode_limits(norito::canonical_decode_limits(payload.len()), || {
+                (entry.dense_ctor)(payload)
+            })
+        }
+    }
+}
 /// The static registry wire ID and exact frame of a registered instruction; `None` for an opaque
 /// envelope, which has no registry entry.
 #[cfg(test)]
@@ -963,6 +1143,10 @@ fn encoded_instruction_pair_payload(instr: &InstructionBox) -> Option<(&'static 
     Some((wire_id, frame))
 }
 fn encoded_instruction_pair_len(instr: &InstructionBox) -> Option<usize> {
+    if norito::core::dense_layout_active() {
+        // A dense pair carries the bare payload; the writer measures it.
+        return None;
+    }
     if let Some(opaque) = instr.as_opaque() {
         return encoded_instruction_tuple_len(opaque.wire_id(), opaque.frame().len());
     }
@@ -973,6 +1157,9 @@ fn encoded_instruction_pair_len(instr: &InstructionBox) -> Option<usize> {
     encoded_instruction_tuple_len(entry.wire_id, framed_payload_len)
 }
 fn encoded_instruction_pair_hint(instr: &InstructionBox) -> Option<usize> {
+    if norito::core::dense_layout_active() {
+        return None;
+    }
     if let Some(opaque) = instr.as_opaque() {
         return encoded_instruction_tuple_len(opaque.wire_id(), opaque.frame().len());
     }
@@ -990,7 +1177,8 @@ fn encoded_instruction_tuple_len(name: &str, framed_payload_len: usize) -> Optio
     let flags = instruction_tuple_flags();
     let name_len =
         norito::core::len_prefix_len_with_flags(name.len(), flags).checked_add(name.len())?;
-    let payload_vec_len = core::mem::size_of::<u64>().checked_add(framed_payload_len)?;
+    let payload_vec_len = norito::core::seq_len_prefix_len_with_flags(framed_payload_len, flags)
+        .checked_add(framed_payload_len)?;
     tuple_field_len_with_flags(name_len, flags)?
         .checked_add(tuple_field_len_with_flags(payload_vec_len, flags)?)
 }
@@ -1042,8 +1230,7 @@ impl<'a> norito::core::DeserializePayload<'a> for InstructionBox {
             let hash = payload.map_or([0; 32], |bytes| iroha_crypto::Hash::new(bytes).into());
             InstructionBox::from(transparent::InvalidInstruction::new(name, hash, message))
         };
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
-        let bytes = match norito::core::payload_slice_from_ptr(ptr) {
+        let bytes = match norito::core::payload_slice(archived) {
             Ok(bytes) => bytes,
             Err(error) => return invalid("<norito>", None, error),
         };
@@ -1060,8 +1247,7 @@ impl<'a> norito::core::DeserializePayload<'a> for InstructionBox {
     fn try_deserialize(
         archived: &'a norito::core::Archived<InstructionBox>,
     ) -> Result<Self, norito::core::Error> {
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
-        let bytes = norito::core::payload_slice_from_ptr(ptr)?;
+        let bytes = norito::core::payload_slice(archived)?;
         // This is the sole canonical pair decoder. A refusal terminates this
         // attempt; retrying would spend the caller's remaining admission twice.
         let (instruction, used) =
@@ -1390,6 +1576,9 @@ pub fn decode_instruction_from_pair(
     wire_id: &str,
     payload: &[u8],
 ) -> Result<InstructionBox, norito::Error> {
+    if lifecycle_instruction_validation_active() {
+        return registry::decode_lifecycle_frame(wire_id, payload);
+    }
     let entry = {
         let registry = instruction_registry();
         registry.entry_for_wire_id(wire_id).copied()
@@ -1415,6 +1604,10 @@ pub fn decode_instruction_from_pair(
 /// Every [`InstructionBox`] decoder uses this, so a block decodes alike on every release whatever
 /// instructions it carries; execution refuses an envelope whose interface is not active.
 ///
+/// Inside the trigger lifecycle scanner's validation scope a nested instruction takes the same
+/// canonical lifecycle decoder as a top-level one ([`decode_instruction_from_pair`]): its frame
+/// is charged to the scanner's cumulative allowance and an unregistered wire ID is refused.
+///
 /// # Errors
 /// - a wire ID that is not well formed: malformed envelope framing on every release;
 /// - a registered, non-tolerant wire ID whose frame fails to decode;
@@ -1424,14 +1617,22 @@ pub fn decode_instruction_envelope(
     wire_id: &str,
     frame: &[u8],
 ) -> Result<InstructionBox, norito::Error> {
+    if lifecycle_instruction_validation_active() {
+        return registry::decode_lifecycle_frame(wire_id, frame);
+    }
     let entry = {
         let registry = instruction_registry();
         registry.entry_for_wire_id(wire_id).copied()
     };
+    let dense = norito::core::dense_layout_active();
     let Some(entry) = entry else {
-        return OpaqueInstructionV1::decode_owned(wire_id, frame).map(InstructionBox::from);
+        return OpaqueInstructionV1::decode_owned(wire_id, frame, dense).map(InstructionBox::from);
     };
     let decode = || {
+        if dense {
+            // A dense envelope carries the bare payload in the enclosing layout.
+            return (entry.dense_ctor)(frame);
+        }
         let header_flags = framed_instruction_payload_header_flags(frame)?;
         InstructionRegistry::decode_entry(&entry, header_flags, frame)
     };
@@ -1452,7 +1653,9 @@ pub fn decode_instruction_envelope(
         {
             Err(attempt.into_error())
         }
-        Err(_) => OpaqueInstructionV1::decode_owned(wire_id, frame).map(InstructionBox::from),
+        Err(_) => {
+            OpaqueInstructionV1::decode_owned(wire_id, frame, dense).map(InstructionBox::from)
+        }
     }
 }
 fn framed_instruction_payload_header_flags(payload: &[u8]) -> Result<u8, norito::Error> {
@@ -1587,6 +1790,8 @@ impl From<RegistryEntry> for InstructionEncodingEntry {
 struct RegistryEntry {
     type_name: &'static str,
     ctor: InstructionConstructor,
+    /// Decoder of the bare payload a dense envelope carries.
+    dense_ctor: fn(&[u8]) -> Result<InstructionBox, norito::Error>,
     wire_id: &'static str,
     frame: fn(&[u8], u8) -> Result<Vec<u8>, norito::core::Error>,
     frame_len: fn(usize) -> Option<usize>,
@@ -1687,7 +1892,8 @@ impl InstructionRegistry {
         tolerant: bool,
     ) -> Self
     where
-        T: norito::NoritoSerialize + 'static,
+        T: Instruction + norito::NoritoSerialize + 'static,
+        for<'a> T: norito::NoritoDeserialize<'a>,
     {
         fn frame<T: norito::NoritoSerialize>(
             payload: &[u8],
@@ -1698,6 +1904,7 @@ impl InstructionRegistry {
         let entry = RegistryEntry {
             type_name: std::any::type_name::<T>(),
             ctor,
+            dense_ctor: decode_dense_instruction_payload::<T>,
             wire_id,
             frame: frame::<T>,
             frame_len: framed_instruction_payload_len_for::<T>,
@@ -1908,6 +2115,28 @@ macro_rules! instruction_registry_with_ids {
         registry
     }};
 }
+// Semantic validator policy is private to the data-model scanner. The public
+// Norito prepaid capability only routes allocation and diagnostics; it cannot
+// substitute the installed instruction registry or normalize Action evidence.
+thread_local! {
+    static LIFECYCLE_INSTRUCTION_VALIDATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn lifecycle_instruction_validation_active() -> bool {
+    LIFECYCLE_INSTRUCTION_VALIDATION.get()
+}
+
+pub(crate) fn with_lifecycle_instruction_validation<T>(validate: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LIFECYCLE_INSTRUCTION_VALIDATION.set(self.0);
+        }
+    }
+    let _guard = Guard(LIFECYCLE_INSTRUCTION_VALIDATION.replace(true));
+    validate()
+}
+
 static INSTRUCTION_REGISTRY: OnceLock<RwLock<Arc<InstructionRegistry>>> = OnceLock::new();
 #[cfg(test)]
 thread_local! {
@@ -2126,6 +2355,8 @@ macro_rules! enum_type {
 }
 /// Native account controller replacement and social recovery instructions.
 pub mod account_recovery;
+/// Off-chain signing key install, rotation and revocation.
+pub mod account_signing_key;
 /// Declarative alias setup and explicit alias lifecycle instructions.
 pub mod alias_setup;
 /// Asset-definition alias binding instructions.
@@ -2175,6 +2406,8 @@ pub mod privacy;
 pub mod private_dataspace;
 /// Atomic private cross-dataspace settlement carrier instructions.
 pub mod private_settlement;
+/// Private swap and priced private-settlement carrier instructions.
+pub mod private_swap;
 /// Generic RAM-LFE program-policy instructions.
 pub mod ram_lfe;
 /// Registration-related instructions (accounts, assets, domains, etc.).
@@ -2187,6 +2420,12 @@ mod registry_install;
 /// Repo settlement instructions.
 pub mod repo;
 pub mod retail_daily_limit;
+/// Ratification of a root's adoption anchor and raising of its startup floor.
+pub mod runtime_boundary;
+/// Explicit current-binding consent for new deferred execution occurrences.
+pub mod runtime_deferred;
+/// Kernel registration and completion of obligations.
+pub mod runtime_obligation;
 /// Runtime upgrade instructions and payloads.
 pub mod runtime_upgrade;
 /// Real-world asset lot instructions.
@@ -2205,6 +2444,8 @@ pub mod soracloud;
 pub mod soradns;
 /// `SoraFS` pin registry instructions.
 pub mod sorafs;
+/// Parliament-governed nondelegable SoraFS authorities.
+pub mod sorafs_authority;
 /// Space Directory manifest instructions.
 pub mod space_directory;
 /// Public lane staking instructions.
@@ -2252,6 +2493,8 @@ pub mod game;
 pub mod game_partition;
 /// Generic native NFT sales.
 pub mod nft_market;
+/// Permanent definition-code exclusion and certified floor receipts.
+pub mod runtime_retirement;
 pub use game::*;
 pub use zk::*;
 isi_box! {
@@ -2428,7 +2671,7 @@ pub mod error {
     use iroha_data_model_derive::model;
     use iroha_schema::IntoSchema;
     use norito::codec::{Decode, Encode};
-    use std::{boxed::Box, fmt::Debug, format, string::String, vec::Vec};
+    use std::{boxed::Box, fmt::Debug, format, string::String};
     #[model]
     mod model {
         use super::*;
@@ -3214,5 +3457,167 @@ mod checked_container_cleanup_tests {
             expected: 7_u64,
             actual: 9_u64,
         });
+    }
+}
+
+// These explicit transient validators share the sole built-in inventory. They
+// run only inside the lifecycle scanner's prepaid scope, never as fallback
+// decoders for ordinary instruction admission.
+fn validate_instruction_frame_for_lifecycle<T>(
+    frame: &[u8],
+    limits: norito::core::EncodeWorkLimits,
+) -> Result<(), norito::Error>
+where
+    T: Instruction + norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+{
+    norito::core::with_bounded_encode_work(limits, || {
+        let payload =
+            norito::canonical_frame_payload::<T>(frame, norito::core::default_encode_flags())?;
+        let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        let (value, used) = norito::core::decode_field_canonical::<T>(payload)?;
+        if used != payload.len() {
+            return Err(norito::Error::LengthMismatch);
+        }
+        norito::codec::verify_exact_payload(&value, payload)
+    })
+    .map_err(|error| match error {
+        norito::core::BoundedEncodeWorkError::Codec(error) => error,
+        norito::core::BoundedEncodeWorkError::Refused(_) => norito::Error::InvalidValue {
+            context: "instruction canonical comparison work limit",
+        },
+    })
+}
+
+fn decode_instruction_frame_for_lifecycle<T>(frame: &[u8]) -> Result<InstructionBox, norito::Error>
+where
+    T: Instruction + norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+{
+    crate::block::execution_output::charge_typed_nested_frame(frame.len(), true)?;
+    let payload =
+        norito::canonical_frame_payload::<T>(frame, norito::core::default_encode_flags())?;
+    let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let (value, used) = norito::core::decode_field_canonical::<T>(payload)?;
+    if used != payload.len() {
+        return Err(norito::Error::LengthMismatch);
+    }
+    Ok(InstructionBox::from_boxed(
+        norito::core::try_box_for_decode(value)?,
+    ))
+}
+
+#[cfg(test)]
+mod lifecycle_registry_identity_tests {
+    use super::*;
+    use iroha_allocation::AllocationBudget;
+
+    struct RegistryGuard(Option<Arc<InstructionRegistry>>);
+    impl RegistryGuard {
+        fn install(registry: InstructionRegistry) -> Self {
+            Self(INSTRUCTION_REGISTRY_OVERRIDE.with(|cell| cell.replace(Some(Arc::new(registry)))))
+        }
+    }
+    impl Drop for RegistryGuard {
+        fn drop(&mut self) {
+            INSTRUCTION_REGISTRY_OVERRIDE.with(|cell| {
+                cell.replace(self.0.take());
+            });
+        }
+    }
+
+    fn bounded_frame(
+        value: &InstructionBox,
+    ) -> Result<Vec<u8>, norito::core::BoundedEncodeWorkError> {
+        // InstructionBox's root frame intentionally projects to a generic
+        // tuple identity. The production hash encloses instruction payloads in
+        // its audited vector frame; this standalone regression supplies the
+        // equally audited exact tuple descriptor, without weakening the generic
+        // bounded-source refusal or changing type alignment.
+        const FRAME: &str = "(alloc::string::String, alloc::vec::Vec<u8>)";
+        assert_eq!(
+            <InstructionBox as norito::NoritoSchema>::frame_name(),
+            FRAME
+        );
+        let pool = AllocationBudget::new(1_000_000);
+        let reservation = pool.try_reserve_bytes(500_000).unwrap();
+        let context = norito::core::DecodeBudgetContext::try_new_owned(
+            norito::core::DecodeLimits::new(100_000, 100_000, 100_000, 500_000, 64),
+            &pool,
+        )
+        .unwrap();
+        let mut result = None;
+        norito::core::with_prepaid_validation(&reservation, &context, || {
+            result = Some(norito::core::with_bounded_encode_work(
+                norito::core::EncodeWorkLimits {
+                    max_frame_bytes: 100_000,
+                    max_byte_visits: 1_000_000,
+                    max_operations: 100_000,
+                    max_depth: 64,
+                },
+                || {
+                    let mut bytes = Vec::new();
+                    norito::core::write_canonical_payload_with_identity::<InstructionBox, _, _>(
+                        value, &mut bytes, FRAME,
+                    )?;
+                    Ok(bytes)
+                },
+            ));
+            Ok(())
+        })
+        .unwrap();
+        result.unwrap()
+    }
+
+    #[test]
+    fn lifecycle_hash_encoding_uses_the_installed_registry_in_prepaid_mode() {
+        let _registry = RegistryGuard::install(
+            InstructionRegistry::new().register_with_id::<Log>("test.installed.log"),
+        );
+        let value = InstructionBox::from(Log::new(Level::INFO, "installed identity".into()));
+        let ordinary = norito::encode_canonical(&value).unwrap();
+        let bounded = bounded_frame(&value).unwrap();
+        assert_eq!(ordinary, bounded);
+        assert!(
+            bounded
+                .windows(b"test.installed.log".len())
+                .any(|bytes| bytes == b"test.installed.log")
+        );
+    }
+
+    #[test]
+    fn lifecycle_prepaid_encoding_respects_intentionally_missing_registry_entries() {
+        let _registry = RegistryGuard::install(InstructionRegistry::new());
+        let value = InstructionBox::from(Log::new(Level::INFO, "not installed".into()));
+        assert!(norito::encode_canonical(&value).is_err());
+        assert!(bounded_frame(&value).is_err());
+    }
+
+    #[test]
+    fn lifecycle_semantic_validator_scope_is_private_nested_and_unwind_safe() {
+        assert!(!lifecycle_instruction_validation_active());
+        with_lifecycle_instruction_validation(|| {
+            assert!(lifecycle_instruction_validation_active());
+            with_lifecycle_instruction_validation(|| {
+                assert!(lifecycle_instruction_validation_active())
+            });
+            assert!(lifecycle_instruction_validation_active());
+        });
+        assert!(!lifecycle_instruction_validation_active());
+        let result = std::panic::catch_unwind(|| {
+            with_lifecycle_instruction_validation(|| panic!("validator unwind"))
+        });
+        assert!(result.is_err());
+        assert!(!lifecycle_instruction_validation_active());
+        let pool = AllocationBudget::new(1024);
+        let reservation = pool.try_reserve_bytes(256).unwrap();
+        let context = norito::core::DecodeBudgetContext::try_new_owned(
+            norito::core::DecodeLimits::new(32, 256, 32, 256, 8),
+            &pool,
+        )
+        .unwrap();
+        norito::core::with_prepaid_validation(&reservation, &context, || {
+            assert!(!lifecycle_instruction_validation_active());
+            Ok(())
+        })
+        .unwrap();
     }
 }

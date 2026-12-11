@@ -6,8 +6,8 @@ final class TransferPayloadTests: XCTestCase {
     func testUnsignedTransferPayloadMatchesNativeSignedWireWithoutMemo() throws {
         XCTAssertTrue(NoritoNativeBridge.shared.supportsTransactions(using: .ed25519))
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 0x2a, count: 32))
-        let account = try AccountId.make(publicKey: keypair.publicKey)
-        let destination = try AccountId.make(publicKey: Keypair(privateKeyBytes: Data(repeating: 0x2b, count: 32)).publicKey)
+        let account = try AccountId.make(publicKey: keypair.publicKey, algorithm: "ed25519")
+        let destination = try AccountId.make(publicKey: Keypair(privateKeyBytes: Data(repeating: 0x2b, count: 32)).publicKey, algorithm: "ed25519")
         let network = try NetworkId(bytes: Data(repeating: 0x31, count: 32))
         let sdk = IrohaSDK(baseURL: URL(string: "https://native-transfer.example")!)
         let time: UInt64 = 1_760_000_000_000
@@ -44,7 +44,7 @@ final class TransferPayloadTests: XCTestCase {
     func testTransferMemoIsPreservedByQuotationSerializationAndNativeSignatureDecoding() throws {
         XCTAssertTrue(NoritoNativeBridge.shared.supportsTransactions(using: .ed25519))
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 0x2a, count: 32))
-        let account = try AccountId.make(publicKey: keypair.publicKey)
+        let account = try AccountId.make(publicKey: keypair.publicKey, algorithm: "ed25519")
         let network = try NetworkId(bytes: Data(repeating: 0x31, count: 32))
         let sdk = IrohaSDK(baseURL: URL(string: "https://native-transfer.example")!)
         let time: UInt64 = 1_760_000_000_000
@@ -82,8 +82,8 @@ extension TransferPayloadTests {
     func testUnsignedPayloadJSONScopesAuthorityAndSponsorToTheSelectedChain() throws {
         let key = try Keypair(privateKeyBytes: Data(repeating: 0x41, count: 32))
         let otherKey = try Keypair(privateKeyBytes: Data(repeating: 0x42, count: 32))
-        let address = try AccountAddress.fromI105(AccountId.make(publicKey: key.publicKey))
-        let otherAddress = try AccountAddress.fromI105(AccountId.make(publicKey: otherKey.publicKey))
+        let address = try AccountAddress.fromI105(AccountId.make(publicKey: key.publicKey, algorithm: "ed25519"))
+        let otherAddress = try AccountAddress.fromI105(AccountId.make(publicKey: otherKey.publicKey, algorithm: "ed25519"))
         let authority = try address.toI105(networkPrefix: 369)
         let destination = try otherAddress.toI105(networkPrefix: 369)
         let fee = FeePaymentIntent.sponsor(programId: try FeeSponsorProgramId(sponsor: destination, name: "wallet"),
@@ -115,7 +115,7 @@ extension TransferPayloadTests {
 
     func testUnsignedPayloadJSONRestoresNativeScopeAfterFailureAndThrownOuterOperation() throws {
         let key = try Keypair(privateKeyBytes: Data(repeating: 0x41, count: 32))
-        let account = try AccountId.make(publicKey: key.publicKey)
+        let account = try AccountId.make(publicKey: key.publicKey, algorithm: "ed25519")
         let address = try AccountAddress.fromI105(account)
         let sdk = IrohaSDK(baseURL: URL(string: "https://native-transfer.example")!)
         let envelope = try sdk.buildSignedTransfer(transfer: TransferRequest(

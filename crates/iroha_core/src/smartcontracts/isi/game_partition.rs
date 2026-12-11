@@ -13,6 +13,11 @@ use iroha_data_model::{
 };
 use mv::storage::StorageReadOnly;
 
+mod captured;
+mod captured_proofs;
+pub mod unit_step;
+pub use captured_proofs::*;
+
 fn invalid(s: impl Into<String>) -> Error {
     Error::InvariantViolation(s.into().into())
 }
@@ -34,7 +39,7 @@ fn require_governance(
     authority: &AccountId,
 ) -> Result<(), Error> {
     if state.genesis_execution_scope.is_some() && state._curr_block.is_genesis()
-        || governance(&state.world, authority)
+        || governance(state.world(), authority)
     {
         Ok(())
     } else {
@@ -73,6 +78,7 @@ fn write(
     partition: GamePartitionStateV1,
 ) -> Result<(), Error> {
     partition.validate().map_err(invalid)?;
+    crate::runtime::native_game_capture::check_partition_capacity(state.world(), &partition)?;
     state
         .world
         .game_partitions
@@ -125,7 +131,7 @@ impl Execute for InstallGamePartitionV1 {
         state: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         require_governance(state, authority)?;
-        if self.kernel_hash != ivm::game_unit_step::kernel_hash() {
+        if self.kernel_hash != unit_step::kernel_hash() {
             return Err(invalid("unapproved game partition kernel"));
         }
         if state.world.game_partitions.get(&self.world_id).is_some()
@@ -239,15 +245,20 @@ impl Execute for AdvanceGameUnitV1 {
         authority: &AccountId,
         state: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
+        crate::runtime::native_game_capture::ensure_unlocked(
+            state.world(),
+            self.world_id,
+            self.unit_id,
+        )?;
         let mut p = read(state, &self.world_id)?;
         let i = owned_index(&p, self.unit_id, authority)?;
-        if p.kernel_hash != ivm::game_unit_step::kernel_hash() || p.units[i].work_remaining == 0 {
+        if p.kernel_hash != unit_step::kernel_hash() || p.units[i].work_remaining == 0 {
             return Err(invalid(
                 "game kernel mismatch or advance allowance exhausted",
             ));
         }
         let unit = &mut p.units[i];
-        let next = ivm::game_unit_step::step_unit(ivm::game_unit_step::UnitStepInput {
+        let next = unit_step::step_unit(unit_step::UnitStepInput {
             hp: unit.hp,
             x: unit.x,
         })
@@ -299,6 +310,13 @@ impl Execute for ExportGameUnitV1 {
         authority: &AccountId,
         state: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
+        if crate::runtime::native_game_capture::enabled(state.world.runtime_selection.canonical())
+            .map_err(invalid)?
+        {
+            return Err(invalid(
+                "selected native game exports require a certified destination reservation",
+            ));
+        }
         let (p, record) = export_candidate(
             read(state, &self.world_id)?,
             self.unit_id,
@@ -323,6 +341,10 @@ fn proof_encoding_error(error: norito::core::DecodeAttemptError) -> AmxError {
         AmxError::Resource(error)
     }
 }
+#[expect(
+    clippy::suspicious_operation_groupings,
+    reason = "an import's `destination` is the root admitting it, which must be this partition's `local_instance`"
+)]
 fn check_import(p: &GamePartitionStateV1, proof: &GameUnitImportProofV1) -> Result<bool, AmxError> {
     let record = &proof.record;
     if record.world_id != p.world_id
@@ -411,6 +433,13 @@ impl Execute for ImportGameUnitV1 {
         _authority: &AccountId,
         state: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
+        if crate::runtime::native_game_capture::enabled(state.world.runtime_selection.canonical())
+            .map_err(invalid)?
+        {
+            return Err(invalid(
+                "selected native game imports require their original reservation",
+            ));
+        }
         let p = read(state, &self.proof.record.world_id)?;
         let is_new = check_import(&p, &self.proof).map_err(|e| {
             if let Some(resource) = crate::sumeragi::amx::classified_decode_refusal(&e) {

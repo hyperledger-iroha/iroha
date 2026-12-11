@@ -525,6 +525,15 @@ mod tests {
             ("relay", DEFAULT_RELAY_CAPABILITIES.as_slice()),
         ] {
             let caps = parse_capabilities(vector).expect("default capabilities parse");
+            let kem = caps
+                .iter()
+                .find(|cap| cap.ty == CAPABILITY_PQKEM)
+                .expect("default capabilities advertise a KEM");
+            assert!(kem.required, "{label} requires ML-KEM");
+            assert_eq!(
+                kem.value,
+                [MlKemSuite::MlKem768.kem_id(), CAPABILITY_REQUIRED_FLAG]
+            );
             let suite_cap = caps
                 .iter()
                 .find(|cap| cap.ty == CAPABILITY_SUITE_LIST)
@@ -2869,6 +2878,10 @@ mod tests {
         let relay_keys = checked_random_keypair();
         let (client_hello, client_state) =
             build_client_hello(&params, &mut rng_client).expect("client hello");
+        assert_eq!(
+            inspect_client_hello(&client_hello).unwrap().kem_id(),
+            MlKemSuite::MlKem768.kem_id()
+        );
         let (relay_hello, relay_secrets) =
             process_client_hello(&client_hello, &params, &relay_keys, &mut rng_relay)
                 .expect("relay hello");

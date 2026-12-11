@@ -1,11 +1,69 @@
 // Test body included from the parent module to keep its production source budget bounded.
 use super::*;
 use iroha_primitives::numeric_abi::IntValueV1;
+use ivm_abi::error::{VmDeferral, VmTrap};
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+/// The default caller's I105 literal under the SORA discriminant, which the
+/// tests write into Kotodama sources and parse back;
+/// `default_caller_is_the_retired_literal_account` ties it to
+/// `default_caller_account`.
+///
+/// TODO(account-id cutover): the literal is in the retired layout; the pin
+/// regenerates with the fixtures of section 9.1.
+const DEFAULT_CALLER: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+
+#[test]
+fn hex_lower_preserves_empty_all_bytes_and_large_payloads() {
+    assert_eq!(hex_lower(&[]), "");
+    assert_eq!(
+        hex_lower(&[0, 1, 15, 16, 127, 128, 254, 255]),
+        "00010f107f80feff"
+    );
+    let bytes: Vec<u8> = (0..=u8::MAX).collect();
+    let expected = concat!(
+        "000102030405060708090a0b0c0d0e0f",
+        "101112131415161718191a1b1c1d1e1f",
+        "202122232425262728292a2b2c2d2e2f",
+        "303132333435363738393a3b3c3d3e3f",
+        "404142434445464748494a4b4c4d4e4f",
+        "505152535455565758595a5b5c5d5e5f",
+        "606162636465666768696a6b6c6d6e6f",
+        "707172737475767778797a7b7c7d7e7f",
+        "808182838485868788898a8b8c8d8e8f",
+        "909192939495969798999a9b9c9d9e9f",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+        "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+        "d0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+        "e0e1e2e3e4e5e6e7e8e9eaebecedeeef",
+        "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+    );
+    assert_eq!(hex_lower(&bytes), expected);
+    assert_eq!(hex_lower(&bytes.repeat(256)), expected.repeat(256));
+    assert_eq!(hex_lower(&[7; 32]), "07".repeat(32));
+    assert_eq!(hex_lower(&[9; 32]), "09".repeat(32));
+}
+
+#[test]
+fn state_cursor_hex_rendering_preserves_short_and_abbreviated_boundaries() {
+    assert_eq!(render_state_cursor(&[]), "StateCursor(0x)");
+    assert_eq!(
+        render_state_cursor(&[0, 1, 15, 16, 127, 128, 254, 255]),
+        "StateCursor(0x00010f107f80feff)"
+    );
+    assert_eq!(
+        render_state_cursor(&[0xab; 16]),
+        "StateCursor(0xabababababababababababababababab)"
+    );
+    assert_eq!(
+        render_state_cursor(&[0xab; 17]),
+        "StateCursor(0xabababababababab… /* 17 bytes */)"
+    );
+}
 /// Fixture environment with no constants and the default chain discriminant.
 fn fixture_environment() -> FixtureEnvironment<'static> {
     static NO_CONSTS: std::sync::LazyLock<HashMap<String, Expr>> =
@@ -97,6 +155,7 @@ fn test_function(name: &str, fixture: Option<&str>) -> Item {
             statements: Vec::new(),
             tail: None,
         },
+        spec: kotodama_lang::ast::FunctionSpec::default(),
         modifiers: kotodama_lang::ast::FunctionModifiers {
             is_test: true,
             test_fixture: fixture.map(str::to_string),
@@ -241,7 +300,12 @@ fn compiler_owned_test_callables_preserve_artifact_verification() {
     );
     let interface = compiled.suite.program.prepared().contract_interface();
     for test in &compiled.tests {
-        let parsed = ProgramMetadata::parse(suite_program).unwrap();
+        let parsed = ivm::ProgramMetadata::parse_for_profile(
+            suite_program,
+            ivm::IvmProfileId::declared(suite_program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .unwrap();
         let relative = test.pc - parsed.prefix_len() as u64;
         let callable = interface
             .callables
@@ -254,8 +318,13 @@ fn compiler_owned_test_callables_preserve_artifact_verification() {
     let mut vm = IVM::new(u64::MAX);
     vm.load_koto_test_harness(&compiled.suite.program)
         .expect("authenticated test artifact loads");
-    let error =
-        ivm::prepare_contract(Arc::from(suite_program)).expect_err("test image cannot deploy");
+    let error = {
+        let artifact: std::sync::Arc<[u8]> = Arc::from(suite_program);
+        let profile = ivm::IvmProfileId::declared(&artifact)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        ivm::prepare_contract_for_profile(artifact, profile)
+    }
+    .expect_err("test image cannot deploy");
     assert!(error.to_string().contains("missing required CNTR section"));
     let mut invalid_interface = interface.clone();
     invalid_interface.callables[0].frame_bytes |= 1;
@@ -299,15 +368,16 @@ fn test_runner_uses_exact_taira_chain_discriminant() {
         ),
     );
     let suite = discover_suite(&target).expect("discover Taira literal suite");
-    let compiled = compile_suite_for_chain(&suite, false, 369)
+    let compiled = compile_suite_for_chain(&suite, false, 369, ivm::IvmProfileId::BASELINE_ABI_V1)
         .expect("compile exact Taira literal under discriminant 369");
     let results = execute_suite_for_chain(&compiled, TraceMode::Off, 2, 369)
         .expect("execute exact Taira literal suite");
     assert!(results.iter().all(|result| result.passed));
-    let mismatch = match compile_suite_for_chain(&suite, false, 753) {
-        Ok(_) => panic!("Taira literal must fail under Sora discriminant 753"),
-        Err(error) => error,
-    };
+    let mismatch =
+        match compile_suite_for_chain(&suite, false, 753, ivm::IvmProfileId::BASELINE_ABI_V1) {
+            Ok(_) => panic!("Taira literal must fail under Sora discriminant 753"),
+            Err(error) => error,
+        };
     assert!(
         mismatch
             .to_string()
@@ -315,8 +385,14 @@ fn test_runner_uses_exact_taira_chain_discriminant() {
     );
 }
 #[test]
-fn zk_test_option_marks_both_test_and_runtime_artifacts() {
-    let target_source = "seiyaku ZkTest { hajimari() {} #[test] fn smoke() {} }";
+fn zk_test_option_honors_the_harness_and_runtime_header_bounds() {
+    let target_source = r#"誓約 ZkTest {
+        view fn answer() authorize(anyone) -> int { 42 }
+        #[test] fn smoke() {
+            let value = test::invoke_kotoage(言挙げ: "answer", arguments: {});
+            test::assert_eq(actual: value, expected: 42);
+        }
+    }"#;
     let target_program = parser::parse(target_source).expect("parse ZK test target");
     let suite = DiscoveredSuite {
         artifacts: Vec::new(),
@@ -337,18 +413,31 @@ fn zk_test_option_marks_both_test_and_runtime_artifacts() {
         fixture_sites: HashMap::new(),
         fixture_consts: HashMap::new(),
     };
-    let compiled = compile_suite(&suite, true).expect("compile ZK test suite");
-    for artifact in [
-        compiled.suite.program.prepared().artifact(),
-        compiled
-            .runtime
-            .as_ref()
-            .expect("lifecycle target has a runtime artifact")
-            .program
-            .artifact(),
+    for profile in [
+        ivm::IvmProfileId::BASELINE_ABI_V1,
+        ivm::IvmProfileId::C10_ABI_V1,
     ] {
-        let metadata = ProgramMetadata::parse(artifact).expect("parse compiled metadata");
-        assert_ne!(metadata.metadata.mode & ivm::ivm_mode::ZK, 0);
+        let compiled = compile_suite_for_chain(
+            &suite,
+            true,
+            iroha_data_model::account::address::chain_discriminant(),
+            profile,
+        )
+        .unwrap();
+        let (harness, runtime) = (
+            compiled.suite.program.prepared().artifact(),
+            compiled.runtime.as_ref().unwrap().program.artifact(),
+        );
+        let bound = |artifact: &[u8]| {
+            let parsed = ivm::ProgramMetadata::parse_for_profile(artifact, profile).unwrap();
+            assert_ne!(parsed.metadata.mode & ivm::ivm_mode::ZK, 0);
+            assert!(parsed.metadata.max_cycles > 0);
+            parsed.metadata.max_cycles
+        };
+        let results = execute_suite(&compiled, TraceMode::Off, 1).unwrap();
+        assert!(results[0].passed, "{profile:?}: {:?}", results[0].failure);
+        assert_eq!(results[0].harness_cycles, bound(harness));
+        assert_eq!(results[0].calls[0].cycles, bound(runtime));
     }
 }
 #[test]
@@ -441,6 +530,7 @@ fn structured_request_validation_is_stage_tagged() {
 #[test]
 fn structured_filter_order_is_independent_of_discovery_order() {
     let request = KotoTestRunRequestV1 {
+        host_profile: ivm::IvmProfileId::BASELINE_ABI_V1,
         target: PathBuf::from("demo.ko"),
         filter: Some("case".to_owned()),
         exact: false,
@@ -543,11 +633,18 @@ fn structured_module_graph_executes_exact_dependency_and_ignores_ambient_tests()
         discover_declared_test_names_v1(&target).expect("declared names"),
         ["dependency_is_exact"]
     );
-    let report =
-        run_tests_structured_with_modules_v1(&KotoTestRunRequestV1::new(&target, 753), &modules)
+    for profile in [
+        ivm::IvmProfileId::BASELINE_ABI_V1,
+        ivm::IvmProfileId::C10_ABI_V1,
+        ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE,
+    ] {
+        let mut request = KotoTestRunRequestV1::new(&target, 753);
+        request.host_profile = profile;
+        let report = run_tests_structured_with_modules_v1(&request, &modules)
             .expect("run exact module graph");
-    assert_eq!(report.cases.len(), 1);
-    assert!(report.is_success());
+        assert_eq!(report.cases.len(), 1);
+        assert!(report.is_success(), "{profile:?}");
+    }
 }
 #[test]
 fn structured_source_root_is_bound_and_never_reopened_from_the_target_path() {
@@ -944,14 +1041,14 @@ fn execute_suite_supports_native_contract_flow_helpers() {
                 }}
                 "#,
                 actor_account = actor_account,
-                seed_hex = hex::encode(actor_seed),
+                seed_hex = hex_lower(&actor_seed),
             ),
         );
     let suite = discover_suite(&test_path).expect("discover suite");
     let compiled = compile_suite(&suite, false).expect("compile suite");
     let mut host = build_host_for_fixture(&compiled, Some("actors")).expect("build host");
     let mut vm = IVM::new(u64::MAX);
-    vm.set_trace_mode(TraceMode::PcOnly);
+    host.configure_trace(&mut vm, TraceMode::PcOnly);
     let put_blob = |vm: &mut IVM, reg: usize, value: &str| {
         let ptr = vm
             .alloc_input_tlv(&make_tlv(PointerType::Blob, value.as_bytes()))
@@ -1599,7 +1696,7 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
                 }}
                 "#,
                 actor_account = actor_account,
-                seed_hex = hex::encode(actor_seed),
+                seed_hex = hex_lower(&actor_seed),
             ),
         );
     let suite = discover_suite(&test_path).expect("discover suite");
@@ -1622,8 +1719,12 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
         compiled.suite.report.artifact_hash, runtime.report.artifact_hash,
         "test-suite and runtime projections must retain distinct artifact identities"
     );
-    let suite_metadata = ProgramMetadata::parse(compiled.suite.program.prepared().artifact())
-        .expect("parse generic test-suite metadata");
+    let suite_metadata = ivm::ProgramMetadata::parse_for_profile(
+        compiled.suite.program.prepared().artifact(),
+        ivm::IvmProfileId::declared(compiled.suite.program.prepared().artifact())
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("parse generic test-suite metadata");
     assert_eq!(
         (
             suite_metadata.metadata.version_major,
@@ -1632,8 +1733,12 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
         (1, 1),
         "the compiler-owned test suite must remain a generic IVM 1.1 image"
     );
-    let runtime_metadata = ProgramMetadata::parse(runtime.program.artifact())
-        .expect("parse deployable runtime metadata");
+    let runtime_metadata = ivm::ProgramMetadata::parse_for_profile(
+        runtime.program.artifact(),
+        ivm::IvmProfileId::declared(runtime.program.artifact())
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("parse deployable runtime metadata");
     assert_eq!(
         (
             runtime_metadata.metadata.version_major,
@@ -1642,11 +1747,20 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
         (1, 1),
         "nested contract calls must use a separately compiled deployable artifact"
     );
-    ivm::prepare_contract(std::sync::Arc::from(runtime.program.artifact()))
-        .expect("the nested runtime artifact must satisfy production admission");
-    let production_error = ivm::prepare_contract(std::sync::Arc::from(
-        compiled.suite.program.prepared().artifact(),
-    ))
+    {
+        let artifact: std::sync::Arc<[u8]> = std::sync::Arc::from(runtime.program.artifact());
+        let profile = ivm::IvmProfileId::declared(&artifact)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        ivm::prepare_contract_for_profile(artifact, profile)
+    }
+    .expect("the nested runtime artifact must satisfy production admission");
+    let production_error = {
+        let artifact: std::sync::Arc<[u8]> =
+            std::sync::Arc::from(compiled.suite.program.prepared().artifact());
+        let profile = ivm::IvmProfileId::declared(&artifact)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        ivm::prepare_contract_for_profile(artifact, profile)
+    }
     .expect_err("production admission must reject the generic IVM 1.1 test harness");
     assert!(
         production_error
@@ -1719,6 +1833,7 @@ fn finalize_suite_rejects_program_without_tests() {
                 statements: Vec::new(),
                 tail: None,
             },
+            spec: kotodama_lang::ast::FunctionSpec::default(),
             modifiers: kotodama_lang::ast::FunctionModifiers::default(),
             location: kotodama_lang::ast::SourceLocation { line: 1, column: 1 },
         })],
@@ -2076,7 +2191,7 @@ fn apply_fixture_action_registers_actor_seed() {
             args: vec![
                 Expr::String("seller".to_string()),
                 Expr::String(actor_account.clone()),
-                Expr::String(format!("0x{}", hex::encode(actor_seed))),
+                Expr::String(format!("0x{}", hex_lower(&actor_seed))),
             ],
         },
         &mut host,
@@ -2101,7 +2216,13 @@ fn fixture_permission_grant_is_address_and_declaration_scoped() {
     let artifact = kotodama_lang::compiler::Compiler::new()
         .compile_source("seiyaku Grants { permission Apply; permission Other; kotoage fn apply() authorize(Apply) {} }")
         .expect("compile permission declarations");
-    let program = ivm::prepare_contract(Arc::from(artifact)).expect("prepare contract");
+    let program = {
+        let artifact: std::sync::Arc<[u8]> = Arc::from(artifact);
+        let profile = ivm::IvmProfileId::declared(&artifact)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        ivm::prepare_contract_for_profile(artifact, profile)
+    }
+    .expect("prepare contract");
     let mut host = KotoTestHost::new(
         WsvHost::new_with_subject(MockWorldStateView::default(), caller),
         Some(program),
@@ -2456,11 +2577,11 @@ fn transfer_control_effects_require_exact_subject_asset_domain_and_dataspace_sco
         matches!(
             (
                 &(call_availability(&mut host)),
-                &(ivm::VMError::PermissionDenied)
+                &(ivm::VMError::Trap(VmTrap::PermissionDenied))
             ),
             (
-                Err(ivm::VMError::PermissionDenied),
-                ivm::VMError::PermissionDenied
+                Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                ivm::VMError::Trap(VmTrap::PermissionDenied)
             )
         ),
         "an app grant and a wrong-account subject grant must not authorize the effect"
@@ -2877,7 +2998,7 @@ fn vm_errors_classify_into_distinct_failure_kinds_without_debug_formatting() {
         (Trap::AssertionFailed, FailureKind::Assertion),
         (Trap::InvalidOpcode, FailureKind::Trap),
     ] {
-        let failure = classify_vm_error(&ivm::VMError::DecodeError, Some(trap));
+        let failure = classify_vm_error(&ivm::VMError::Trap(VmTrap::DecodeError), Some(trap));
         assert_eq!(failure.kind, kind, "{trap:?}");
         assert!(
             !failure.render().contains("DecodeError"),
@@ -2886,14 +3007,14 @@ fn vm_errors_classify_into_distinct_failure_kinds_without_debug_formatting() {
         );
     }
     let descriptor = ivm_abi::error_types::list_error_type();
-    let abort = ivm::VMError::ContractAbort {
+    let abort = ivm::VMError::Trap(VmTrap::ContractAbort {
         contract: "Vault".into(),
         name: descriptor.variants[0].name.clone(),
         message: None,
         error_type: descriptor.identity.clone(),
         schema_hash: descriptor.schema_hash(),
         code: descriptor.variants[0].code,
-    };
+    });
     let failure = classify_vm_error(&abort, Some(Trap::ContractAbort));
     assert_eq!(failure.kind, FailureKind::Rejected);
     assert!(failure.message.contains(&format!(
@@ -3185,11 +3306,14 @@ fn invocation_alias_decoding_preserves_read_deferral_before_test_failure() {
         let occupied = budget.reserved_bytes();
         budget.set_limit_bytes(occupied);
         let refusal = vm.memory.load_u8(ivm::Memory::INPUT_START).unwrap_err();
-        assert!(matches!(refusal, ivm::VMError::AllocationDeferred(_)));
+        assert!(matches!(
+            refusal,
+            ivm::VMError::Deferred(VmDeferral::AllocationDeferred(_))
+        ));
         assert!(match (host.invoke_entrypoint(&mut vm, false), refusal) {
             (
-                Err(ivm::VMError::AllocationDeferred(actual)),
-                ivm::VMError::AllocationDeferred(expected),
+                Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(actual))),
+                ivm::VMError::Deferred(VmDeferral::AllocationDeferred(expected)),
             ) => actual == expected,
             _ => false,
         });
@@ -3202,11 +3326,11 @@ fn invocation_alias_decoding_preserves_read_deferral_before_test_failure() {
             assert!(matches!(
                 (
                     &(host.invoke_entrypoint(&mut vm, false)),
-                    &(ivm::VMError::AssertionFailed)
+                    &(ivm::VMError::Trap(VmTrap::AssertionFailed))
                 ),
                 (
-                    Err(ivm::VMError::AssertionFailed),
-                    ivm::VMError::AssertionFailed
+                    Err(ivm::VMError::Trap(VmTrap::AssertionFailed)),
+                    ivm::VMError::Trap(VmTrap::AssertionFailed)
                 )
             ));
             assert!(host.last_test_error().unwrap().contains("unknown actor"));
@@ -3910,7 +4034,7 @@ fn misspelt_fixtures_and_actions_suggest_the_declared_name_at_their_site() {
 fn numeric_faults_name_their_numeric_error_variant() {
     use ivm_abi::numeric::NumericFaultV1;
     let failure = classify_vm_error(
-        &ivm::VMError::NumericFault(NumericFaultV1::RepeatingDecimal),
+        &ivm::VMError::Trap(VmTrap::NumericFault(NumericFaultV1::RepeatingDecimal)),
         Some(ivm_abi::error::VmTrapKind::NumericFault),
     );
     assert_eq!(failure.kind, FailureKind::NumericFault);
@@ -3932,6 +4056,13 @@ fn numeric_faults_name_their_numeric_error_variant() {
             "no Rust debug formatting: {rendered}"
         );
     }
+    assert_eq!(NumericFaultV1::from_tag(14), None);
+    let overflow = register_integer_overflow_failure();
+    assert!(
+        overflow.message.contains("ABI fault 14") && overflow.render().contains("toolchain defect"),
+        "{}",
+        overflow.render()
+    );
 }
 #[test]
 fn typed_argument_errors_pair_undeclared_keys_with_parameters() {
@@ -4041,6 +4172,33 @@ fn coverage_and_trace_attribute_runtime_and_test_steps_separately() {
 "#,
     );
     let suite = discover_suite(&path).expect("discover");
+    for (profile, harness_profile) in [
+        (
+            ivm::IvmProfileId::BASELINE_ABI_V1,
+            ivm::IvmProfileId::BASELINE_ABI_V1,
+        ),
+        (ivm::IvmProfileId::C10_ABI_V1, ivm::IvmProfileId::C10_ABI_V1),
+        (
+            ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE,
+            ivm::IvmProfileId::C10_ABI_V1,
+        ),
+    ] {
+        let compiled = compile_suite_for_chain(
+            &suite,
+            false,
+            iroha_data_model::account::address::chain_discriminant(),
+            profile,
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.suite.program.prepared().profile_id(),
+            harness_profile
+        );
+        assert_eq!(
+            compiled.runtime.as_ref().unwrap().program.profile_id(),
+            profile
+        );
+    }
     let compiled = compile_suite(&suite, false).expect("compile");
     let results = execute_suite(&compiled, TraceMode::PcOnly, 1).expect("execute");
     let report = render_coverage_report(&compiled, &results);
@@ -4463,6 +4621,43 @@ seiyaku Lists {
 }
 
 #[test]
+fn durable_list_reads_and_writes_are_snapshots() {
+    // Reads in one block and a read after a write must not share the handle of another read or
+    // of the written list.
+    let temp = TestTempDir::new();
+    let path = temp.write("durable_lists.ko", r#"
+seiyaku Lists {
+    state List<int, 4> saved;
+    hajimari() { saved = []; }
+    fixture active { actor("app"); grant_seiyaku_lifecycle_permission("app", "hajimari"); }
+    kotoage fn compute() authorize(anyone) -> (int, int, int, int) {
+        let List<int, 4> items = [5];
+        saved = items;
+        let copy = saved;
+        var changed = items;
+        changed.push(6);
+        let first = saved;
+        let second = saved;
+        var grown = first;
+        grown.push(7);
+        (copy.len(), second.len(), saved.len(), grown.len())
+    }
+    #[test(fixture = "active")]
+    fn snapshots() {
+        test::invoke_kotoage_as(actor: "app", kotoage: "hajimari", arguments: {});
+        let observed = test::invoke_kotoage(kotoage: "compute", arguments: {});
+        test::assert_eq(actual: observed, expected: (1, 1, 1, 2));
+    }
+}
+"#);
+    let suite = discover_suite(&path).expect("discover durable lists");
+    let compiled = compile_suite(&suite, false).expect("compile durable lists");
+    let results = execute_suite(&compiled, TraceMode::Off, 1).expect("run durable lists");
+    assert_eq!(results.len(), 1);
+    assert!(results[0].passed, "{:?}", results[0].failure);
+}
+
+#[test]
 fn list_boundary_widening_copies_outer_storage_and_preserves_nested_handles() {
     let temp = TestTempDir::new();
     let path = temp.write("list_widening.ko", r#"
@@ -4592,8 +4787,10 @@ module CallerTests {{
     let mut control = iroha_data_model::smart_contract::ContractLifecycleControlV1::direct(actor);
     control.active_code_hash = Some(child.report.artifact_hash);
     control.retained_code_hash = control.active_code_hash;
+    let child_profile = ivm::IvmProfileId::declared(&child.artifact)
+        .expect("the imported child declares an implemented profile");
     host.inner
-        .install_contract_fixture(address, child.artifact, control, None)
+        .install_contract_fixture_for_profile(address, child.artifact, control, None, child_profile)
         .expect("install Pool fixture");
     let mut vm = IVM::new(u64::MAX);
     vm.load_koto_test_harness(&compiled.suite.program).unwrap();
@@ -4822,5 +5019,28 @@ fn numeric_conversion_modes_preserve_faults_and_recoverable_results() {
     assert_eq!(
         fault.site.code_hash,
         compiled.runtime.as_ref().unwrap().report.artifact_hash
+    );
+}
+
+/// The default caller is the account the driver parsed from the literal
+/// [`DEFAULT_CALLER`] before it was built from its key, whatever chain
+/// discriminant the request runs under.
+#[test]
+fn default_caller_is_the_retired_literal_account() {
+    assert_eq!(
+        DEFAULT_CALLER,
+        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+    );
+    let expected = {
+        let _sora = ChainDiscriminantGuard::enter(753);
+        AccountId::parse_encoded(DEFAULT_CALLER).unwrap()
+    };
+    for discriminant in [753, 0x0171] {
+        let _chain = ChainDiscriminantGuard::enter(discriminant);
+        assert_eq!(default_caller_account().unwrap(), expected);
+    }
+    assert_eq!(
+        expected.to_i105_for_discriminant(753).unwrap(),
+        DEFAULT_CALLER
     );
 }

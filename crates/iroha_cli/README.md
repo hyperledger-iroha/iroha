@@ -14,6 +14,25 @@ always includes its runtime dependencies; its optional flags control bridge
 commands, visual offline codecs and test hooks. The executable owns the `cli`
 and `dev-tools` target-selection flags.
 
+`iroha ops runtime child-admin` provides `prepare`, `sign`, and `assemble` without
+a client configuration or network access. They consume explicit JSON review files
+for the child administrator State and exact plan, and bind the complete child root,
+policy, next nonce and certified-height validity. `prepare` supports `schedule`,
+`cancel` and `rotate`; `sign` reads an explicit runtime-only administrator key file;
+`assemble` verifies every signature and the reviewed threshold. The State file is
+unauthenticated review input: obtain it through an independently verified committed
+State export, not by inventing administrators. No node State-fetch helper is supplied.
+
+`child-admin submit --state <PATH> --certificate <PATH> --at-height <HEIGHT>` checks
+the complete certificate against that review input and the configured child network
+and native instance, then uses the ordinary fee-paying signed submission path.
+`--emit-instructions` emits its sole instruction; `--stdin-instructions` is forbidden.
+Core checks the actual committed authority, current nonce and execution height.
+Keep private key files outside the repository; only the public signature is printed.
+Universal root proposals continue through `runtime upgrade propose`; child changes
+require the certificate workflow. See the source contract in
+[`specs/runtime/child_admin_v1.md`](../../specs/runtime/child_admin_v1.md).
+
 ## Installation
 
 **Requirements:** install
@@ -38,6 +57,14 @@ on each native host to exercise these custody contracts.
 
 See [Install Iroha 3](https://docs.iroha.tech/get-started/install-iroha.html) for
 the current installation instructions.
+
+## Pinned account aliases
+
+For an alias pinned to a governed account, use
+`iroha -c /path/to/client.toml -o json app alias resolve --alias treasury@bank.paynet --rekey-from-account-id '<canonical-I105>'`.
+The signed read accepts only the unchanged account or a proven native rekey
+descendant. Alias reassignment and a response omitting the requested anchor
+fail closed. `--dry-run` validates inputs without contacting the ledger.
 
 ## Selective transaction evidence
 
@@ -275,6 +302,7 @@ Local SoraFS compilation and packaging run without client configuration:
 iroha app sorafs toolkit compile --source contract.ko \
   --bytecode-out artifacts/contract.to --json-out artifacts/contract.json
 iroha app sorafs toolkit pack artifacts/contract.to \
+  --pin-retention-epoch "$SORAFS_RETENTION_EPOCH" --pin-min-replicas 3 \
   --car-out artifacts/contract.car --manifest-out artifacts/contract.manifest.to
 ```
 
@@ -330,6 +358,10 @@ http_witness_file = "/run/iroha/canonical-request-witness.json"
 load the witness through a bounded, change-detecting reader and validate its
 schema, account, exact network request hash, and signer set before sending it.
 Configured relative paths resolve from the directory containing the client TOML file.
+
+Agent deployment and renewal use `--lease-blocks`. Lease status reports
+`lease_started_height`, `lease_expires_height`, and `lease_remaining_blocks`;
+control-plane action sequences are separate counters and do not advance leases.
 
 ### Fixed-schedule transaction collection
 
@@ -1003,6 +1035,12 @@ use `iroha explorer accounts`, `domains`, `asset-definitions`, `assets`, `nfts`,
 `instructions-latest`. All accept shared list flags (`--filter`, `--select`,
 `--limit`, `--cursor`, `--all`); history and Explorer feeds reject sorting,
 totals and aggregates.
+
+`iroha trigger completed list` reads the operator-signed trigger completion
+history (`GET /v1/triggers/completed`) with the same list flags. `--id`,
+`--outcome`, `--from-height` and `--to-height` are shorthand conjuncts for
+`trigger_id`, `outcome` and `block_height` filters. A page may be short or empty
+and still print a `next_cursor`; `--all` follows every continuation.
 
 ### Dataspace verification routes
 

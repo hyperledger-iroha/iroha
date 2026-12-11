@@ -4,7 +4,7 @@ use iroha_crypto::{Algorithm, KeyPair, PublicKey};
 use iroha_primitives::const_vec::ConstVec;
 use norito::core::{
     DecodeFlagsGuard, DecodeFromSlice, DecodeLimits, DeserializePayload, Encoder, Error,
-    PayloadCtxGuard, SerializePayload, header_flags, with_decode_limits_measured,
+    SerializePayload, header_flags, with_decode_limits_measured, with_payload_ctx_flags,
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -85,6 +85,9 @@ fn algorithms() -> &'static [Algorithm] {
         Algorithm::Ed25519,
         Algorithm::Secp256k1,
         Algorithm::MlDsa,
+        Algorithm::MlDsa87,
+        #[cfg(feature = "pqc")]
+        Algorithm::AigisSig2Sm3,
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal,
         #[cfg(feature = "bls")]
@@ -105,8 +108,17 @@ fn algorithms() -> &'static [Algorithm] {
 }
 fn key(algorithm: Algorithm) -> PublicKey {
     #[cfg(not(feature = "pqc"))]
+    if algorithm == Algorithm::MlDsa87 {
+        return PublicKey::from_bytes(algorithm, &[0x5b; 2592]).unwrap();
+    }
+    #[cfg(not(feature = "pqc"))]
     if algorithm == Algorithm::MlDsa {
         return PublicKey::from_bytes(algorithm, &[0x5b; 1952]).unwrap();
+    }
+    #[cfg(not(feature = "pqc"))]
+    if algorithm == Algorithm::AigisSig2Sm3 {
+        let bytes = [0x5b; iroha_crypto::AIGIS_SIG2_PUBLIC_KEY_BYTES];
+        return PublicKey::from_bytes(algorithm, &bytes).unwrap();
     }
     KeyPair::try_from_seed(vec![0x5b; 32], algorithm)
         .unwrap()
@@ -151,7 +163,14 @@ fn invalid_payloads(algorithm: Algorithm, payload: &[u8]) -> Vec<Vec<u8>> {
             );
             cases.push(vec![0xff; 33]);
         }
-        Algorithm::MlDsa => {}
+        Algorithm::MlDsa | Algorithm::MlDsa87 => {}
+        Algorithm::AigisSig2Sm3 => {
+            // Every byte after the seed is a coefficient, at most 236.
+            let mut coefficient_over_bound = payload.to_vec();
+            *coefficient_over_bound.last_mut().unwrap() = 237;
+            cases.push(coefficient_over_bound);
+            cases.push(vec![0xff; payload.len()]);
+        }
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal | Algorithm::BlsSmall => {
             let mut identity = vec![0; payload.len()];
@@ -207,9 +226,10 @@ fn binary(bytes: &[u8], flags: u8) -> Vec<u8> {
     output
 }
 fn archived(bytes: &[u8], flags: u8) -> Result<PublicKey, Error> {
-    let _payload = PayloadCtxGuard::enter_with_flags(bytes, flags);
-    let view = norito::core::archived_from_slice::<u8>(bytes)?;
-    PublicKey::try_deserialize(view.archived().cast::<PublicKey>())
+    with_payload_ctx_flags(bytes, flags, || {
+        let view = norito::core::archived_from_slice::<u8>(bytes)?;
+        PublicKey::try_deserialize(view.archived().cast::<PublicKey>())
+    })
 }
 fn fixed_key_error(result: &Result<PublicKey, Error>) {
     assert!(matches!(
@@ -431,11 +451,21 @@ fn fresh_thread_byte_sequence_relations_allocate_zero() {
 fn arbitrary_decoder_hook_has_separate_cold_process_custody() {
     const CHILD: &str = "IROHA_TEST_PUBLIC_KEY_HOOK_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let (cold, cold_calls) = observe(|| norito::core::decode_field_canonical::<u8>(&[0x41]));
-        assert_eq!(cold.unwrap(), (0x41, 1));
+        // A fixed-width scalar field is decoded in place. No arbitrary decoder
+        // runs for it, so even a cold process installs no panic hook.
+        let (scalar, scalar_calls) =
+            observe(|| norito::core::decode_field_canonical::<u8>(&[0x41]));
+        assert_eq!(scalar.unwrap(), (0x41, 1));
+        assert_eq!(scalar_calls, 0);
+        // Any other field type runs an arbitrary decoder under the hook, whose
+        // process-lived box is the single cold allocation.
+        let (cold, cold_calls) =
+            observe(|| norito::core::decode_field_canonical::<Option<u8>>(&[0]));
+        assert_eq!(cold.unwrap(), (None, 1));
         assert_eq!(cold_calls, 1);
-        let (warm, warm_calls) = observe(|| norito::core::decode_field_canonical::<u8>(&[0x41]));
-        assert_eq!(warm.unwrap(), (0x41, 1));
+        let (warm, warm_calls) =
+            observe(|| norito::core::decode_field_canonical::<Option<u8>>(&[0]));
+        assert_eq!(warm.unwrap(), (None, 1));
         assert_eq!(warm_calls, 0);
         return;
     }

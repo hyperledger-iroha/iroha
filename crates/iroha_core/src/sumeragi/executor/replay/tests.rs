@@ -358,7 +358,7 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
             .store_root()
             .join("replay-retirement-hidden-native-contexts");
         let mut sources = None;
-        let result = worker.commit_with(&block, &qc, |overlay| {
+        let result = worker.commit_with(&block, &qc, |overlay, fees| {
             // Earlier validation is complete. These observations cover the
             // original State publication and its exact retained retirement.
             let original_sources = state.replay_retirement_sources_for_test();
@@ -373,7 +373,7 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
             }
             sources = Some(original_sources);
             assert!(matches!(
-                overlay.try_publish(),
+                overlay.try_publish_with_queue_fees(fees),
                 crate::state::StatePublicationOutcome::Published
             ));
             match case {

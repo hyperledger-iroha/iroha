@@ -1111,4 +1111,54 @@ mod tests {
         cst_snapshot(output.tree.root(), &source, 0, &mut snapshot);
         assert_eq!(snapshot, include_str!("fixtures/expression_recovery.snap"),);
     }
+    #[test]
+    fn specifications_are_structural_lossless_nodes() {
+        let text = r#"seiyaku Specified {
+        permission P; error enum E { Bad = 1 }
+        state int n; // state
+        invariant held ( n >= 0 , ) ; // invariant
+        #[verified]
+        kotoage fn run(int a) authorize(P) -> int
+            // why
+            requires(a > 0, E::Bad)
+            ensures( result == old(n) /* entry */ + a )
+        {
+            for i in range(3) invariant(i >= 0) invariant(forall(int x: x == x)) { prove(i < 3); }
+            n = n + a;
+            return n;
+        }
+    }"#;
+        let source = SourceFile::new(SourceId(0), "specified.ko", text);
+        let output = parse(&source, FrontendBudget::v1());
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+        assert_eq!(output.tree.text(&source), text);
+        for (kind, expected) in [
+            (SyntaxKind::InvariantItem, 1),
+            (SyntaxKind::Attribute, 1),
+            (SyntaxKind::RequiresClause, 1),
+            (SyntaxKind::EnsuresClause, 1),
+            (SyntaxKind::LoopInvariant, 2),
+            (SyntaxKind::QuantifiedExpr, 1),
+            (SyntaxKind::ProveStmt, 1),
+            (SyntaxKind::ForStmt, 1),
+        ] {
+            assert_eq!(count_nodes(output.tree.root(), kind), expected, "{kind:?}");
+        }
+        assert!(output.tree.tokens().iter().all(|token| !token.is_missing()));
+    }
+    #[test]
+    fn broken_specifications_recover_losslessly() {
+        for text in [
+            "seiyaku S { fn f() requires( { } fn g() {} }",
+            "seiyaku S { fn f() ensures(forall(int : true)) {} fn g() {} }",
+            "seiyaku S { invariant i(; fn g() {} }",
+            "seiyaku S { fn f() { prove(; } fn g() {} }",
+            "seiyaku S { fn f() { for i in range(2) invariant( {} } fn g() {} }",
+        ] {
+            let source = SourceFile::new(SourceId(0), "broken.ko", text);
+            let output = parse(&source, FrontendBudget::v1());
+            assert!(!output.is_ok(), "{text}");
+            assert_eq!(output.tree.text(&source), text);
+        }
+    }
 }

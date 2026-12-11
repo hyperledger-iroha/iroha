@@ -61,6 +61,7 @@ This document contains the help content for the `kagami` command-line program.
 * [`kagami advanced codec norito-to-json`↴](#kagami-advanced-codec-norito-to-json)
 * [`kagami advanced codec json-to-norito`↴](#kagami-advanced-codec-json-to-norito)
 * [`kagami advanced kura`↴](#kagami-advanced-kura)
+* [`kagami advanced kura checkpoint`↴](#kagami-advanced-kura-checkpoint)
 * [`kagami advanced kura beacon-history`↴](#kagami-advanced-kura-beacon-history)
 * [`kagami advanced kura print`↴](#kagami-advanced-kura-print)
 * [`kagami advanced kura finality`↴](#kagami-advanced-kura-finality)
@@ -290,9 +291,9 @@ Generate a developer network bundle without starting validators
 
   Default value: `00000000-0000-0000-0000-000000000000`
 * `--chain-discriminant <PREFIX>` — Account-address chain prefix written into genesis and client/peer configs
-* `--perf-profile <PROFILE>` — Apply a localnet performance profile (10k TPS / 1s finality presets)
+* `--perf-profile <PROFILE>` — Sign the selected throughput profile into the generated developer genesis
 
-  Possible values: `10k-permissioned`, `10k-npos`
+  Possible values: `10k-permissioned`, `10k-npos`, `20k-transfers`
 
 * `--bind-host <HOST>` — Host to bind P2P and Torii listeners to (host/IP only, no port)
 
@@ -314,7 +315,7 @@ Generate a developer network bundle without starting validators
 
   Default value: `false`
 * `--asset-definition-id <ASSET_DEFINITION_ID>` — Register additional asset definition IDs owned by the generated client signer. Repeat the flag to register more than one asset definition. A localnet reserve is minted to the generated client signer for each requested asset definition
-* `--block-cadence-ms <MILLISECONDS>` — Override the immutable signed block cadence in milliseconds. Leave unset to use the one-second localnet cadence
+* `--block-cadence-ms <MILLISECONDS>` — Override the immutable signed block cadence in milliseconds. Defaults to 100 ms with a throughput profile, or one second without a profile
 * `--consensus-mode <MODE>` — Consensus mode to emit in genesis/configs. Defaults to `permissioned`; perf profiles select their own mode
 
   Possible values: `permissioned`, `npos`
@@ -733,7 +734,7 @@ Generate validator-only Docker Compose from a prepared bundle or explicit dev se
    For more details on healthcheck configuration in Docker Compose files, see: <https://docs.docker.com/compose/compose-file/compose-file-v3/#healthcheck>
 * `-c`, `--config-dir <DIR>` — Authoritative prepared validator/genesis bundle, or development manifest directory.
 
-   Normal mode requires `genesis.json`, `peer0.toml` through `peerN.toml`, `genesis.signed.nrt`, `genesis.public_key`, and `genesis.expected_hash`. Kagami validates their canonical wire, signer, semantic manifest binding, exact hash, validator roster, and PoPs together. With `--seed`, only `genesis.json` is read and runtime artifact paths are supplied explicitly through the generated manifest's `IROHA_GENESIS_*_FILE` variables. Development mode additionally requires per-node `IROHA_PEER<N>_CONFIG_FILE` mount sources at Compose startup. These existing owner-0600 TOML files contain ordinary validator configuration; private inputs must be readable as their owner by the image daemon UID.
+   Normal mode requires `genesis.json`, `peer0.toml` through `peerN.toml`, `genesis.signed.nrt`, `genesis.public_key`, and `genesis.expected_hash`. Kagami validates their canonical wire, signer, semantic manifest binding, exact hash, validator roster, and PoPs together. A peer config that sets `data_dir` (as `kagami localnet generate` writes) is rendered for its container: the node data directory is mounted at `/var/lib/iroha`, its keys stay the owner-only files of `secrets/` and its state stays in `state/`. With `--seed`, only `genesis.json` is read and runtime artifact paths are supplied explicitly through the generated manifest's `IROHA_GENESIS_*_FILE` variables. Development mode additionally requires per-node `IROHA_PEER<N>_CONFIG_FILE` mount sources at Compose startup. These existing owner-0600 TOML files contain ordinary validator configuration; private inputs must be readable as their owner by the image daemon UID.
 * `--peer-config <FILE>` — Optional TOML file describing peer names and port mappings. Only available with deterministic development `--seed` mode.
 
    The file must contain an array named `peers`, for example:
@@ -852,9 +853,9 @@ Generate cryptographic key pairs and optional validator Proofs-of-Possession
 
 * `-a`, `--algorithm <ALGORITHM>` — An algorithm to use for the key-pair generation
 
-  Default value: `ed25519`
+  Default value: `ml-dsa`
 
-  Possible values: `ed25519`, `secp256k1`, `ml-dsa`, `gost3410-2012-256-paramset-a`, `gost3410-2012-256-paramset-b`, `gost3410-2012-256-paramset-c`, `gost3410-2012-512-paramset-a`, `gost3410-2012-512-paramset-b`, `bls_normal`, `bls_small`
+  Possible values: `ed25519`, `secp256k1`, `ml-dsa`, `ml-dsa-87`, `aigis-sig2-sm3`, `gost3410-2012-256-paramset-a`, `gost3410-2012-256-paramset-b`, `gost3410-2012-256-paramset-c`, `gost3410-2012-512-paramset-a`, `gost3410-2012-512-paramset-b`, `bls_normal`, `bls_small`
 
 * `--seed-hex <HEX>` — A 32-byte secret key-generation seed encoded as 64 hexadecimal characters.
 
@@ -1244,11 +1245,32 @@ Commands related to block inspection
 
 ###### **Subcommands:**
 
+* `checkpoint` — Verify a copied Global ledger from a pinned genesis and export its checkpoint
 * `beacon-history` — Project bounded typed public beacon candidates, with explicit coverage limits
 * `print` — Print contents of a certain length of the blocks
 * `finality` — Verify a locally anchored retained prefix and export its exact finality proof
 * `pack-native-contexts` — Rewrite a stopped node's canonical native context records in packed form
 * `sidecar` — Print the pipeline recovery sidecar JSON for a given height
+
+
+
+## `kagami advanced kura checkpoint`
+
+Verify a copied Global ledger from a pinned genesis and export its checkpoint
+
+**Usage:** `kagami advanced kura checkpoint --chain-id <CHAIN_ID> --network-id <NETWORK_ID> --height <HEIGHT> --max-read-bytes <MAX_READ_BYTES> --output-dir <OUTPUT_DIR> <PATH_TO_BLOCK_STORE>`
+
+###### **Arguments:**
+
+* `<PATH_TO_BLOCK_STORE>` — Exact copied lane directory containing the canonical block journals
+
+###### **Options:**
+
+* `--chain-id <CHAIN_ID>` — Independently selected chain label, not a value discovered in the journal
+* `--network-id <NETWORK_ID>` — Independently authenticated signed-genesis network identity
+* `-H`, `--height <HEIGHT>` — Verify every height from genesis through this exact height (2..=1000000)
+* `--max-read-bytes <MAX_READ_BYTES>` — Explicit cumulative wire-byte budget, at most 64 GiB; each frame is <=32 MiB
+* `--output-dir <OUTPUT_DIR>` — New child directory outside the store; its existing parent must be owner-private
 
 
 
@@ -1359,12 +1381,3 @@ Generate the schema used for code generation in Iroha SDKs
 ###### **Options:**
 
 * `--genesis-out <GENESIS_OUT>` — Optional path to output genesis schema
-
-
-
-<hr/>
-
-<small><i>
-    This document was generated automatically by
-    <a href="https://crates.io/crates/clap-markdown"><code>clap-markdown</code></a>.
-</i></small>

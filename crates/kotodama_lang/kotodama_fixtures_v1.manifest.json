@@ -2,11 +2,11 @@
   "fixtures": [
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 41106,
+      "content_sha256": "70f5bd254be605e5b8b190badb6d5b7c8413572b8812afe9ac129f29114f7712",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1060,
       "ordinal": 1,
       "owner_function": "canonical_dlmm_dead_operands_measure_actual_frame_and_byte_savings",
       "owner_is_test": true,
@@ -15,11 +15,11 @@
     },
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 41106,
+      "content_sha256": "70f5bd254be605e5b8b190badb6d5b7c8413572b8812afe9ac129f29114f7712",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1060,
       "ordinal": 2,
       "owner_function": "canonical_dlmm_literal_folding_measures_same_compiler_artifacts_and_public_metadata",
       "owner_is_test": true,
@@ -28,11 +28,11 @@
     },
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 41106,
+      "content_sha256": "70f5bd254be605e5b8b190badb6d5b7c8413572b8812afe9ac129f29114f7712",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1060,
       "ordinal": 3,
       "owner_function": "canonical_dlmm_borrowed_numeric_operands_measure_material_byte_reduction",
       "owner_is_test": true,
@@ -54,11 +54,11 @@
     },
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 41106,
+      "content_sha256": "70f5bd254be605e5b8b190badb6d5b7c8413572b8812afe9ac129f29114f7712",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1060,
       "ordinal": 5,
       "owner_function": "canonical_dlmm_rematerialization_measures_same_compiler_artifacts_and_metadata",
       "owner_is_test": true,
@@ -67,11 +67,11 @@
     },
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 41106,
+      "content_sha256": "70f5bd254be605e5b8b190badb6d5b7c8413572b8812afe9ac129f29114f7712",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1060,
       "ordinal": 6,
       "owner_function": "canonical_dlmm_borrowed_state_operands_measure_material_byte_reduction",
       "owner_is_test": true,
@@ -99,7 +99,7 @@
       "include_path": "compiler/fixtures/v1/c002.ko",
       "newline_count": 4,
       "ordinal": 8,
-      "owner_function": "selected_max_cycles_is_embedded_in_artifact",
+      "owner_function": "selected_zk_trace_bound_is_embedded_only_in_zk_artifacts",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -691,29 +691,29 @@
     },
     {
       "asset": "crates/kotodama_lang/src/compiler/fixtures/v1/c040.ko",
-      "byte_len": 202,
-      "content_sha256": "86b0398de12c156fca76077ddc12fae20790d84b495a1f9b0221a3756246a7f3",
+      "byte_len": 337,
+      "content_sha256": "97602be991789844f7c7ae807c39b5b10505ad2fedcc7989df2d3316fe80108b",
       "ends_with_lf": true,
       "include_path": "compiler/fixtures/v1/c040.ko",
-      "newline_count": 8,
+      "newline_count": 11,
       "ordinal": 54,
       "owner_function": "lifecycle_builtins_reject_invalid_arguments",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
-      "starts_with_lf": true
+      "starts_with_lf": false
     },
     {
       "asset": "crates/kotodama_lang/src/compiler/fixtures/v1/c041.ko",
-      "byte_len": 200,
-      "content_sha256": "6811f26b93eafd1c85d10cba99ebe0e4b8c63451b7b76095f6fd7381096ee42a",
+      "byte_len": 335,
+      "content_sha256": "e36b23887b1ac4f068fc6350e399cc03017be6881d206ee76ad2cb8ee3e83d43",
       "ends_with_lf": true,
       "include_path": "compiler/fixtures/v1/c041.ko",
-      "newline_count": 8,
+      "newline_count": 11,
       "ordinal": 55,
       "owner_function": "lifecycle_builtins_reject_invalid_arguments",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
-      "starts_with_lf": true
+      "starts_with_lf": false
     },
     {
       "asset": "crates/kotodama_lang/src/compiler/fixtures/v1/c042.ko",
@@ -2049,7 +2049,7 @@
       "include_path": "compiler/fixtures/v1/c146.ko",
       "newline_count": 10,
       "ordinal": 158,
-      "owner_function": "native_json_construction_emits_one_extended_build_syscall",
+      "owner_function": "native_json_construction_emits_one_build_syscall",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -2465,7 +2465,7 @@
       "include_path": "compiler/fixtures/v1/c177.ko",
       "newline_count": 21,
       "ordinal": 190,
-      "owner_function": "test_mode_helpers_emit_private_scallx_syscalls",
+      "owner_function": "test_mode_helpers_emit_private_scall_syscalls",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -2478,7 +2478,7 @@
       "include_path": "compiler/fixtures/v1/c178.ko",
       "newline_count": 8,
       "ordinal": 191,
-      "owner_function": "decimal_operators_use_extended_nominal_syscalls",
+      "owner_function": "decimal_operators_use_nominal_numeric_syscalls",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -2517,7 +2517,7 @@
       "include_path": "compiler/fixtures/v1/c181.ko",
       "newline_count": 10,
       "ordinal": 194,
-      "owner_function": "quantity_div_round_uses_one_extended_nominal_syscall",
+      "owner_function": "quantity_div_round_uses_one_nominal_syscall",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -2647,7 +2647,7 @@
       "include_path": "compiler/fixtures/v1/c191.ko",
       "newline_count": 16,
       "ordinal": 204,
-      "owner_function": "structured_branches_use_two_words_and_fuse_signed_comparisons",
+      "owner_function": "structured_branches_reach_near_targets_directly_and_fuse_signed_comparisons",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -2660,7 +2660,7 @@
       "include_path": "compiler/fixtures/v1/c192.ko",
       "newline_count": 4,
       "ordinal": 205,
-      "owner_function": "valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words",
+      "owner_function": "many_diamonds_and_bounded_backedges_use_direct_conditionals",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -2673,7 +2673,7 @@
       "include_path": "compiler/fixtures/v1/c193.ko",
       "newline_count": 14,
       "ordinal": 206,
-      "owner_function": "valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words",
+      "owner_function": "many_diamonds_and_bounded_backedges_use_direct_conditionals",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -4107,9 +4107,22 @@
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/ir_tail_tests.rs",
       "starts_with_lf": true
+    },
+    {
+      "asset": "crates/kotodama_lang/src/ir/test_sources/durable_list_reads_are_not_cached_1.ko",
+      "byte_len": 510,
+      "content_sha256": "d18846af06dde1f14190dbf210beda7ea31a7c796c41aef6aaf3244b56c54da2",
+      "ends_with_lf": true,
+      "include_path": "ir/test_sources/durable_list_reads_are_not_cached_1.ko",
+      "newline_count": 19,
+      "ordinal": 2,
+      "owner_function": "durable_list_reads_are_not_cached",
+      "owner_is_test": true,
+      "owner_source": "crates/kotodama_lang/src/ir_tail_tests.rs",
+      "starts_with_lf": false
     }
   ],
-  "fixtures_sha256": "4f81302e67d72e8809fc25dc066340aff849fc8ff0f364f981decb2e4533a305",
+  "fixtures_sha256": "f6226aa31394ba3e836b5b415a61128a84a3e712a9c2142eb63ceea0f57e91fd",
   "format": "iroha.kotodama.test-sources",
   "schema_version": 1,
   "source_files": [
@@ -4160,16 +4173,20 @@
           "crates/kotodama_lang/src/compiler/controlled_asset_lock_tests.rs"
         ],
         [
-          "uid_holding_quote_tests",
-          "crates/kotodama_lang/src/compiler/uid_holding_quote_tests.rs"
-        ],
-        [
           "fi_link_revision_tests",
           "crates/kotodama_lang/src/compiler/fi_link_revision_tests.rs"
         ],
         [
           "same_uid_tests",
           "crates/kotodama_lang/src/compiler/same_uid_tests.rs"
+        ],
+        [
+          "uid_holding_quote_tests",
+          "crates/kotodama_lang/src/compiler/uid_holding_quote_tests.rs"
+        ],
+        [
+          "x509_pending_action_tests",
+          "crates/kotodama_lang/src/compiler/x509_pending_action_tests.rs"
         ],
         [
           "fi_waterfall",
@@ -4208,12 +4225,11 @@
         "instruction_access_hints_reject_direct_concrete_instruction_frames",
         "codegen_rejects_noncanonical_or_invalid_literal_axt_touch_manifests",
         "shared_host_requests_drive_canonical_roots_and_tally_access_hints",
-        "default_max_cycles_matches_pipeline_bound",
+        "default_zk_trace_bound_matches_pipeline_bound",
         "expression_and_named_call_sugar_emit_identical_executable_bytecode",
         "source_metadata_changes_sidecars_but_not_lowered_ir_or_artifact_bytes",
         "compiler_api_rejects_bare_fragments_and_implicit_main",
-        "selected_max_cycles_is_embedded_in_artifact",
-        "zero_max_cycles_is_rejected_before_artifact_generation",
+        "selected_zk_trace_bound_is_embedded_only_in_zk_artifacts",
         "loop_phi_lowering_is_deterministic",
         "emit_addi_zero_uses_addi_copy",
         "emit_addi_combines_a_small_immediate_with_the_initial_copy",
@@ -4221,7 +4237,8 @@
         "emit_store64_uses_bounded_indexed_offset",
         "stack_slot_offsets_do_not_truncate_large_offsets",
         "stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes",
-        "indexed_literal_fixup_is_one_word",
+        "scalar_literals_load_exact_signed_bytes_on_both_engines",
+        "indexed_literal_loads_follow_first_use_before_constructor_only_keys",
         "far_jump_fixup_uses_one_word_signed24_transfer",
         "trampoline_jump_is_always_non_linking_and_range_checked",
         "near_call_fixup_is_one_word_jal",
@@ -4254,6 +4271,8 @@
         "encode_load64_rejects_out_of_range_offset",
         "encode_store64_rejects_out_of_range_offset",
         "encode_branch_rejects_unaligned_offsets",
+        "encode_branch_reaches_the_complete_signed_14_bit_word_range",
+        "encode_jal_reaches_the_complete_signed_19_bit_word_range",
         "encode_jal_rejects_unaligned_offsets",
         "emit_load64_requires_scratch_when_rd_equals_base",
         "emit_store64_requires_distinct_scratch",
@@ -4270,6 +4289,10 @@
         "controlled_lock_effects_are_unavailable_to_views",
         "controlled_lock_open_captures_typed_account_result",
         "controlled_lock_open_result_rejects_wrong_nominal_and_scalar_types",
+        "fi_link_revision_read_is_available_to_views_and_effectful_entrypoints",
+        "fi_link_revision_rejects_wrong_types_missing_fi_and_scalar_substitution",
+        "same_uid_read_compiles_in_views_and_effectful_entrypoints",
+        "same_uid_rejects_wrong_operand_types_missing_identity_and_nonboolean_result",
         "typed_uid_quote_compiles_as_one_native_read",
         "uid_quote_is_pure_for_views_but_has_native_ledger_read_access",
         "uid_quote_manifest_has_exact_nominal_six_field_product",
@@ -4278,10 +4301,11 @@
         "uid_quote_rejects_missing_incoming_by_exact_label",
         "uid_quote_does_not_expose_identity_roster_or_transfer_authority",
         "uid_quote_source_type_rendering_roundtrips_exact_nominal_type",
-        "fi_link_revision_read_is_available_to_views_and_effectful_entrypoints",
-        "fi_link_revision_rejects_wrong_types_missing_fi_and_scalar_substitution",
-        "same_uid_read_compiles_in_views_and_effectful_entrypoints",
-        "same_uid_rejects_wrong_operand_types_missing_identity_and_nonboolean_result",
+        "x509_queue_has_result_bearing_ir_and_nominal_internal_call_schemas",
+        "pending_action_cannot_be_forged_observed_encoded_or_persisted",
+        "x509_queue_rejects_wrong_types_views_and_internal_spelling",
+        "pending_action_internal_products_preserve_nominal_identity_without_public_encoding",
+        "pending_action_local_sum_and_list_helpers_preserve_nominal_types",
         "native_escrow_builtins_emit_escrow_syscalls",
         "native_escrow_builtins_report_literal_access_hints",
         "escrow_builtins_reject_invalid_arguments",
@@ -4371,14 +4395,11 @@
         "account_id_invalid_alias_shaped_literal_compiles_for_runtime_resolution",
         "account_id_invalid_domain_qualified_alias_shaped_literal_compiles_for_runtime_resolution",
         "account_id_invalid_non_alias_literal_fails_compile_time_encoding",
-        "detect_vector_usage_includes_vector_gated_crypto_ops",
-        "detect_zk_usage_includes_zk_ops",
         "require_exports_nominal_error_type_and_uses_contract_abort_syscall",
         "assert_compiles_without_zk_mode_and_uses_abort_syscall",
         "assert_eq_compiles_without_zk_mode_and_uses_abort_syscall",
         "source_meta_cannot_override_build_configuration",
         "production_rejects_test_only_assertions",
-        "vector_length_is_compiler_owned",
         "manifest_access_set_hints_from_state_only_contract",
         "zero_arg_public_entrypoint_retains_scalar_state_hints",
         "whole_program_dce_excludes_dead_private_dynamic_access_hints",
@@ -4394,7 +4415,7 @@
         "manifest_compilation_rejects_raw_call_contract",
         "compile_native_json_object_with_exact_int_and_pointer_values",
         "native_json_accepts_returned_state_cursors",
-        "native_json_construction_emits_one_extended_build_syscall",
+        "native_json_construction_emits_one_build_syscall",
         "manifest_access_set_hints_include_register_trigger_from_json",
         "manifest_access_set_hints_include_nft_set_metadata_literal",
         "manifest_access_set_hints_include_coarse_key_for_dynamic_nft_set_metadata",
@@ -4453,9 +4474,10 @@
         "source_string_pointer_encoding_keeps_hex_prefix_literal",
         "state_codegen_rejects_legacy_name_literal_carrier",
         "entry_spills_use_stack_frame",
-        "json_string_and_bool_getters_emit_their_extended_syscalls",
+        "json_string_and_bool_getters_emit_their_registry_syscalls",
         "ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls",
         "every_builtin_codegen_matches_its_registry_operation_syscalls",
+        "message_entries_preserve_order_and_reuse_owned_strings",
         "declared_authorization_inventory_is_authenticated_in_artifact_and_manifest",
         "scoped_permission_grants_emit_canonical_name_pointer_operations",
         "ordinary_enums_keep_distinct_public_call_json_and_durable_state_schemas",
@@ -4470,15 +4492,18 @@
         "each_native_settlement_lowers_both_dynamic_revisions_as_checked_u64",
         "each_settlement_accepts_full_u64_and_refuses_overflowing_literals",
         "each_settlement_is_effectful_and_keeps_revision_types_nominal",
+        "runtime_obligation_named_host_requires_explicit_policy_and_binds_artifact_manifest",
+        "target_profile_is_the_engine_profile_of_the_host_policy",
+        "baseline_target_header_and_contract_interface_follow_the_anchor",
         "production_mode_rejects_test_functions_instead_of_stripping_them",
         "test_and_production_entrypoints_use_the_same_argument_boundary",
         "production_rejects_tests_before_resolving_test_only_helpers",
-        "test_mode_helpers_emit_private_scallx_syscalls",
+        "test_mode_helpers_emit_private_scall_syscalls",
         "implicit_first_release_prelude_helpers_fail_closed",
-        "decimal_operators_use_extended_nominal_syscalls",
+        "decimal_operators_use_nominal_numeric_syscalls",
         "every_typed_query_page_compiles_with_a_structural_public_schema",
         "ordinary_struct_entrypoint_names_come_from_the_exact_abi_schema",
-        "quantity_div_round_uses_one_extended_nominal_syscall",
+        "quantity_div_round_uses_one_nominal_syscall",
         "manifest_state_descriptors_use_canonical_type_names",
         "compiler_enforces_the_exact_runtime_state_schema_node_limit",
         "used_state_reports_the_exact_runtime_schema_limit_before_lowering",
@@ -4490,14 +4515,15 @@
         "whole_program_dce_removes_unused_private_code_and_extra_dispatch_wrappers",
         "whole_program_dce_preserves_lifecycle_trigger_helpers_and_cntr_targets",
         "split_spill_cluster_reloads_once_and_reuses_a_real_register",
-        "structured_branches_use_two_words_and_fuse_signed_comparisons",
+        "structured_branches_reach_near_targets_directly_and_fuse_signed_comparisons",
         "compact_branch_layout_splits_merge_heavy_and_backward_edges",
-        "valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words",
+        "compact_branch_layout_handles_nonfirst_entries_and_single_block_returns",
+        "many_diamonds_and_bounded_backedges_use_direct_conditionals",
         "compile_report_excludes_dead_and_unreachable_instructions",
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "c5ff9fe75ad7c2c5b7d02aa9c2d4bdd6dd0233f1a9a49dd36f1f2d2391599628"
+      "test_names_sha256": "a4880d8cb145a308add8864374760518b9d9c860e3f3022397e5c26cc9968b9f"
     },
     {
       "external_fixtures": [],
@@ -4517,6 +4543,7 @@
       "test_names": [
         "trigger_metadata_integer_domain_is_exact_through_u128",
         "typed_aggregate_traits_are_spawn_free_for_flat_width",
+        "tuple_projections_share_the_parent_schema_and_its_secret_classification",
         "semantic_type_and_expression_traits_are_iterative_at_the_depth_boundary",
         "public_semantic_apis_handoff_from_a_small_caller",
         "large_shared_struct_references_and_expression_checks_reuse_one_canonical_dag",
@@ -4575,6 +4602,7 @@
         "sum_error_bridges_preserve_nominal_types_and_private_helper_names",
         "public_parameters_reject_keyword_fields_before_abi_lowering",
         "permission_grants_require_a_declared_instance_name",
+        "asset_registration_requires_an_explicit_typed_owning_domain",
         "asset_registration_takes_compile_time_spec_and_mintability",
         "signature_scheme_arguments_fold_to_host_codes",
         "nominal_argument_errors_point_at_the_argument_with_type_specific_help",
@@ -4670,7 +4698,6 @@
         "immutable_field_assignment_is_rejected",
         "info_accepts_int",
         "view_entrypoints_accept_diagnostic_logging",
-        "vector_length_control_is_not_a_source_builtin",
         "trigger_event_accepts_no_args",
         "public_entrypoints_reject_trigger_event",
         "trigger_callbacks_accept_trigger_event_payload_helpers",
@@ -4785,7 +4812,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "c7bf9e09fd31c0e089fe0d8aeb63bfe802292eb7fc3b61ccf0f191a1626c2203"
+      "test_names_sha256": "621b834330c60fa9a26aa8bf2ca8eb90fbd4072c77de705b1ba1d7668999a0ef"
     },
     {
       "external_fixtures": [],
@@ -4861,7 +4888,6 @@
         "mixed_value_and_divergent_function_tails_have_no_reachable_unit_return",
         "lower_pointer_constructors_to_datarefs",
         "lower_bytes_literal_to_dataref",
-        "source_cannot_lower_setvl_builtin",
         "lower_trigger_event_builtin",
         "lower_resolve_account_alias_builtin",
         "lower_resolve_account_alias_builtin_uses_string_literal",
@@ -4886,6 +4912,7 @@
         "lower_bytes_equality_uses_pointer_eq",
         "lower_get_unwrap_or_on_state_map_reads_without_writing",
         "lower_get_or_insert_writes_the_default_only_on_absence",
+        "a_labelled_default_is_as_lazy_as_a_positional_one",
         "transfer_without_dataspace_passes_a_null_scope_word",
         "signature_scheme_values_pass_their_host_scheme_code",
         "scalar_state_map_get_reuses_presence_blob",
@@ -4908,10 +4935,11 @@
         "exact_decimal_constants_fold_and_invalid_arithmetic_is_diagnosed",
         "native_event_lowering_captures_each_field_once_before_emission",
         "rounded_numeric_division_is_constant_folded_or_one_numeric_round_instruction",
-        "wrapping_builtins_have_distinct_ir"
+        "wrapping_builtins_have_distinct_ir",
+        "durable_list_reads_are_not_cached"
       ],
-      "test_names_sha256": "1d3a1883ac6de1e768761a2573cc6b965ee533d83641582fb9ed14ac0b9e81be"
+      "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "31251385d73ef23e2abea2044664830b727c983b422b791c5442eef4e6964691"
+  "test_inventory_sha256": "bef91af74f1a9be47ee28a49db7d18811ee7ee0291468ba8bd7bea18ee2f09ff"
 }

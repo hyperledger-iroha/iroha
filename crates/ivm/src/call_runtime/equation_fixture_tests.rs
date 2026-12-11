@@ -4,6 +4,7 @@
 //! instruction trace or proof. A separate complete native run checks the image.
 
 use super::*;
+use crate::error::VmTrap;
 use crate::{
     ProgramMetadata, call_frame::native_equation_fixture_tests::observe, host::DefaultHost,
 };
@@ -21,7 +22,7 @@ fn runtime_capture() -> Value {
     // Both real private calls execute in the complete native run. The repeated
     // helper retains its authenticated callable and exercises a child frame;
     // runtime view roots cannot be invoked through the private call boundary.
-    let code = Compiler::new().compile_source(
+    let code = Compiler::new_c10().compile_source(
         "seiyaku NativeFrameCapture { fn leaf(bool value) -> bool { value } view fn main() authorize(anyone) -> bool { leaf(value: leaf(value: true)) } }"
     ).unwrap();
     let metadata = ProgramMetadata::parse(&code).unwrap();
@@ -84,12 +85,18 @@ fn runtime_capture() -> Value {
         "result_words": (child_callable.result_word_count().unwrap() as u64)});
     vm.registers.set(10, child_result);
     vm.registers.set(11, 1);
-    assert!(matches!(vm.finish_call(), Err(VMError::AssertionFailed)));
+    assert!(matches!(
+        vm.finish_call(),
+        Err(VMError::Trap(VmTrap::ControlFlowViolation))
+    ));
     vm.store_u64(child_result, 1).unwrap();
     vm.registers.set(31, parent_start + 8);
     let before_wrong_sp = observe(&vm.memory, child_result & !15);
     let gas_before_wrong_sp = vm.remaining_gas();
-    assert!(matches!(vm.finish_call(), Err(VMError::AssertionFailed)));
+    assert!(matches!(
+        vm.finish_call(),
+        Err(VMError::Trap(VmTrap::ControlFlowViolation))
+    ));
     let gas_after_wrong_sp = vm.remaining_gas();
     assert!(
         gas_after_wrong_sp < gas_before_wrong_sp,

@@ -10,10 +10,8 @@ pub mod execution_proofs;
 #[cfg(test)]
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 mod ivm_test_support;
-/// Typed Exact12 dispatch registry: verification, effect class and delivery per role.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod privacy_dispatch;
-/// Native transparent privacy protocol engines.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod privacy_engines;
 /// Deterministic compiled manifests for executable privacy engines.
@@ -22,7 +20,6 @@ pub mod privacy_profiles;
 /// Durable records produced by verified first-release privacy actions.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod privacy_state;
-/// Exhaustive native proof verification and verified-effect derivation.
 #[doc(hidden)]
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod privacy_verifier;
@@ -35,3 +32,8 @@ pub(crate) mod json_macros {
 #[cfg(test)]
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 mod test_support;
+
+/// Operator-local Ironwood preparation authenticated by a certified World.
+pub mod ironwood_replay;
+/// Typed Ironwood payment context from generic keyed State lookups.
+pub mod ironwood_state_rows;

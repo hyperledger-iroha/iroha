@@ -11,6 +11,7 @@ use ivm::{
     mock_wsv::{AccountId, AssetDefinitionId, MockWorldStateView, PermissionToken, WsvHost},
     syscalls,
 };
+use ivm_abi::error::VmTrap;
 use std::str::FromStr;
 fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(7 + payload.len() + 32);
@@ -93,10 +94,13 @@ fn test_balance_syscall_permission() {
         .expect("allocate asset definition id");
     vm.set_register(10, account_ptr);
     vm.set_register(11, asset_ptr);
-    let prog = assemble_syscalls(&[syscalls::SYSCALL_GET_ACCOUNT_BALANCE as u8]);
+    let prog = assemble_syscalls(&[syscalls::SYSCALL_GET_ACCOUNT_BALANCE]);
     vm.load_program(&prog).unwrap();
     let result = vm.run();
-    assert!(matches!(result, Err(VMError::PermissionDenied)));
+    assert!(matches!(
+        result,
+        Err(VMError::Trap(VmTrap::PermissionDenied))
+    ));
     // Grant permission and retry using a fresh WSV instance
     let mut wsv2 = MockWorldStateView::with_balances(&[(
         (alice.clone(), asset.clone()),
@@ -161,10 +165,13 @@ fn test_transfer_syscall_permission() {
     // Every definition modeled by the fixture host has Global policy, so the
     // transfer names the global bucket with a null scope.
     vm.set_register(14, 0);
-    let prog = assemble_syscalls(&[syscalls::SYSCALL_TRANSFER_ASSET_SCOPED as u8]);
+    let prog = assemble_syscalls(&[syscalls::SYSCALL_TRANSFER_ASSET_SCOPED]);
     vm.load_program(&prog).unwrap();
     let result = vm.run();
-    assert!(matches!(result, Err(VMError::PermissionDenied)));
+    assert!(matches!(
+        result,
+        Err(VMError::Trap(VmTrap::PermissionDenied))
+    ));
     let mut wsv2 = MockWorldStateView::with_balances(&[
         ((alice.clone(), asset.clone()), Quantity::from(50_u64)),
         ((bob.clone(), asset.clone()), Quantity::zero()),
@@ -179,7 +186,10 @@ fn test_transfer_syscall_permission() {
         .expect("alloc dataspace tlv");
     vm.set_register(14, dataspace_ptr);
     vm.load_program(&prog).unwrap();
-    assert!(matches!(vm.run(), Err(VMError::PermissionDenied)));
+    assert!(matches!(
+        vm.run(),
+        Err(VMError::Trap(VmTrap::PermissionDenied))
+    ));
     vm.set_register(14, 0);
     vm.load_program(&prog).unwrap();
     vm.run().expect("transfer syscall failed");
@@ -217,10 +227,13 @@ fn test_mint_syscall_permission() {
     let amount_tlv = make_quantity_tlv(20_u64);
     let amount_ptr = vm.alloc_input_tlv(&amount_tlv).expect("alloc amount tlv");
     vm.set_register(12, amount_ptr); // amount
-    let prog = assemble_syscalls(&[syscalls::SYSCALL_MINT_ASSET as u8]);
+    let prog = assemble_syscalls(&[syscalls::SYSCALL_MINT_ASSET]);
     vm.load_program(&prog).unwrap();
     let result = vm.run();
-    assert!(matches!(result, Err(VMError::PermissionDenied)));
+    assert!(matches!(
+        result,
+        Err(VMError::Trap(VmTrap::PermissionDenied))
+    ));
     let mut wsv2 =
         MockWorldStateView::with_balances(&[((bob.clone(), asset.clone()), Quantity::zero())]);
     wsv2.grant_permission(&bob, PermissionToken::MintAsset(asset.clone()));

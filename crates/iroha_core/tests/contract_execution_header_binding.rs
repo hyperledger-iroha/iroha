@@ -15,8 +15,8 @@ use iroha_data_model::{
     prelude::*,
 };
 use iroha_model_base::domain::DomainId;
+use iroha_primitives::nonzero;
 use mv::storage::StorageReadOnly;
-use nonzero_ext::nonzero;
 fn assert_manifest_signature_error(error: &InstructionExecutionError, field: &str) {
     const EXPECTED: &str = "manifest signature verification failed";
     match error {
@@ -35,14 +35,18 @@ fn assert_manifest_signature_error(error: &InstructionExecutionError, field: &st
         "{field} mutation returned the wrong provenance error source"
     );
 }
+/// The signed contract fixture.
+///
+/// Contract registration is a live ABI V1 path, which admits only baseline artifacts: the
+/// 49-byte baseline header with a positive cycle bound and the baseline instruction encodings.
 fn contract_artifact() -> Vec<u8> {
+    use ivm_abi::baseline::{
+        encoding::wide,
+        instruction::wide::{arithmetic, control, memory},
+    };
     let metadata = ivm::ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        vector_length: 0,
-        max_cycles: 4,
-        abi_version: 1,
+        max_cycles: 1_000,
+        ..ivm::ProgramMetadata::default()
     };
     let interface = ivm::EmbeddedContractInterfaceV1 {
         events: Vec::new(),
@@ -81,22 +85,29 @@ fn contract_artifact() -> Vec<u8> {
         error_types: Vec::new(),
         states: Vec::new(),
     };
-    let mut artifact = metadata.encode();
+    let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
     artifact.extend_from_slice(&interface.encode_section());
     for instruction in [
-        ivm::encoding::wide::encode_store(ivm::instruction::wide::memory::STORE64, 12, 0, 0),
-        ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 10, 12, 0),
-        ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 11, 0, 1),
-        ivm::encoding::wide::encode_rr(ivm::instruction::wide::control::JALR, 0, 1, 0),
+        wide::encode_store(memory::STORE64, 12, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+        // The baseline protected return is the register form of `JALR`.
+        wide::encode_rr(control::JALR, 0, 1, 0),
     ] {
         artifact.extend_from_slice(&instruction.to_le_bytes());
     }
-    ivm::verify_contract_artifact(&artifact).expect("valid contract fixture");
+    ivm::verify_contract_artifact_with_declared_profile(&artifact).expect("valid contract fixture");
     artifact
 }
+/// Mutations of the baseline fixed header: every magic and ABI-hash byte and one value of each
+/// scalar field, in header order.
 fn execution_header_mutations(original: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    use ivm_abi::baseline::{
+        HEADER_ABI_HASH_OFFSET, HEADER_ABI_VERSION_OFFSET, HEADER_BUDGET_OFFSET, HEADER_SIZE,
+        HEADER_VECTOR_LENGTH_OFFSET,
+    };
     assert!(
-        original.len() >= ivm::HEADER_SIZE,
+        original.len() >= HEADER_SIZE,
         "fixture must contain the fixed IVM header"
     );
     let mut mutations = Vec::new();
@@ -112,18 +123,19 @@ fn execution_header_mutations(original: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     version_minor[5] = 0;
     mutations.push(("version_minor", version_minor));
     let mut mode = original.to_vec();
-    mode[6] = ivm::ivm_mode::ZK;
+    mode[6] = ivm_abi::baseline::mode::ZK;
     mutations.push(("mode", mode));
     let mut vector_length = original.to_vec();
-    vector_length[7] = 1;
+    vector_length[HEADER_VECTOR_LENGTH_OFFSET] = 8;
     mutations.push(("vector_length", vector_length));
     let mut max_cycles = original.to_vec();
-    max_cycles[8..16].copy_from_slice(&2_u64.to_le_bytes());
+    max_cycles[HEADER_BUDGET_OFFSET..HEADER_ABI_VERSION_OFFSET]
+        .copy_from_slice(&2_u64.to_le_bytes());
     mutations.push(("max_cycles", max_cycles));
     let mut abi_version = original.to_vec();
-    abi_version[16] = 0;
+    abi_version[HEADER_ABI_VERSION_OFFSET] = 0;
     mutations.push(("abi_version", abi_version));
-    for index in 17..ivm::HEADER_SIZE {
+    for index in HEADER_ABI_HASH_OFFSET..HEADER_SIZE {
         let mut abi_hash = original.to_vec();
         abi_hash[index] ^= 0xff;
         mutations.push(("abi_hash", abi_hash));
@@ -162,7 +174,8 @@ fn signed_and_registered_contract_rejects_every_execution_header_mutation() {
         .execute(&authority, &mut transaction)
         .expect("grant contract lifecycle authority");
     let original = contract_artifact();
-    let verified = ivm::verify_contract_artifact(&original).expect("verify original artifact");
+    let verified = ivm::verify_contract_artifact_with_declared_profile(&original)
+        .expect("verify original artifact");
     let original_hash = verified.code_hash;
     let signed_manifest = verified
         .manifest
@@ -198,7 +211,8 @@ fn signed_and_registered_contract_rejects_every_execution_header_mutation() {
     let mutations = execution_header_mutations(&original);
     assert_eq!(
         mutations.len(),
-        ivm::METADATA_MAGIC.len() + 6 + ivm::HEADER_SIZE - 17,
+        ivm::METADATA_MAGIC.len() + 6 + ivm_abi::baseline::HEADER_SIZE
+            - ivm_abi::baseline::HEADER_ABI_HASH_OFFSET,
         "cover every fixed-header field and every physical ABI-digest byte"
     );
     for (field, mutated) in mutations {
@@ -232,7 +246,9 @@ fn signed_and_registered_contract_rejects_every_execution_header_mutation() {
             Some(original.as_slice()),
             "{field} mutation changed registered bytecode"
         );
-        let Ok(mut mutated_verified) = ivm::verify_contract_artifact(&mutated) else {
+        let Ok(mut mutated_verified) =
+            ivm::verify_contract_artifact_with_declared_profile(&mutated)
+        else {
             // Invalid field values are rejected while registering the bytecode,
             // before a forged manifest can reach provenance verification.
             continue;

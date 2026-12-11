@@ -12,6 +12,17 @@ use iroha_torii_shared::bridge_attestation::{
     FinalityAttestationFailure, FinalityAttestationFailureReason as Reason,
 };
 
+/// A startup refusal bypasses proof egress. All completed proof attempts pass through it.
+pub(crate) enum Observation {
+    /// The local driver cannot currently produce an attestation.
+    StartupFailure(crate::AxResponse),
+    /// The proof response and any retained authority to recheck before release.
+    Prepared(
+        crate::AxResponse,
+        Option<iroha_core::sumeragi::finality::AttestationRelease>,
+    ),
+}
+
 /// Reject restart or contradictory status before deciding whether consensus is uninitialized.
 pub fn startup_failure(restart_required: bool, status: Option<&SumeragiStatus>) -> Option<Reason> {
     if restart_required || status.is_some_and(iroha_data_model::sumeragi::SumeragiStatus::is_halted)
@@ -74,6 +85,13 @@ pub fn failure_response(
     >,
     format: crate::utils::ResponseFormat,
 ) -> crate::AxResponse {
+    iroha_logger::debug!(
+        reason = reason.as_str(),
+        height,
+        applied_height = ?tip_mismatch.as_ref().map(|progress| progress.applied_height),
+        status_height = ?tip_mismatch.as_ref().map(|progress| progress.status_height),
+        "bridge finality attestation refused"
+    );
     let failure = FinalityAttestationFailure {
         challenge,
         height,
@@ -90,6 +108,7 @@ pub fn failure_response(
     };
     *response.status_mut() = axum::http::StatusCode::from_u16(reason.http_status_code())
         .expect("closed failure statuses are valid HTTP");
+    response.extensions_mut().insert(reason);
     crate::protect_bridge_finality_attestation_response(&mut response);
     response
 }
@@ -160,6 +179,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(response.status().as_u16(), reason.http_status_code());
+                assert_eq!(response.extensions().get::<Reason>(), Some(&reason));
                 let expected_content_type =
                     if matches!(format, crate::utils::ResponseFormat::Norito) {
                         "application/x-norito"

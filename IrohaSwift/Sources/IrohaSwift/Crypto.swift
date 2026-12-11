@@ -13,6 +13,8 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
     case gost2012_512A = 8
     case gost2012_512B = 9
     case sm2 = 10
+    case mlDsa87 = 11
+    case aigisSig2Sm3 = 12
 
     public var noritoDiscriminant: UInt8 { rawValue }
 
@@ -41,6 +43,10 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
             return "bls_small"
         case .mlDsa:
             return "ml-dsa"
+        case .mlDsa87:
+            return "ml-dsa-87"
+        case .aigisSig2Sm3:
+            return "aigis-sig2-sm3"
         case .gost2012_256A:
             return "gost3410-2012-256-paramset-a"
         case .gost2012_256B:
@@ -54,6 +60,34 @@ public enum SigningAlgorithm: UInt8, CaseIterable, Sendable {
         case .sm2:
             return "sm2"
         }
+    }
+}
+
+/// Aigis-Sig parameter set 2 with SM3 and the empty Iroha signing context.
+public enum AigisSig2Sm3 {
+    /// Size of the raw private key-generation seed.
+    public static let seedLength = 32
+    /// Size of the canonical public-key payload.
+    public static let publicKeyLength = 1_312
+    /// Size of the detached signature.
+    public static let signatureLength = 2_445
+
+    static func isValidPublicKey(_ bytes: Data) -> Bool {
+        let coefficients = bytes.dropFirst(seedLength)
+        return bytes.count == publicKeyLength
+            && coefficients.allSatisfy { $0 <= 236 }
+            && coefficients.contains { $0 != 0 }
+    }
+
+    /// Verify a detached signature with the authenticated native implementation.
+    public static func verify(publicKey: Data, message: Data, signature: Data) throws -> Bool {
+        guard isValidPublicKey(publicKey), signature.count == signatureLength else { return false }
+        guard let valid = NoritoNativeBridge.shared.verifyDetached(
+            algorithm: .aigisSig2Sm3, publicKey: publicKey, message: message, signature: signature
+        ) else {
+            throw SigningKeyError.unsupportedAlgorithm(SigningAlgorithm.aigisSig2Sm3.wireName)
+        }
+        return valid
     }
 }
 
@@ -578,13 +612,16 @@ public struct SigningKey {
                                     metadata: metadata)
     }
 
-    /// Wrap an ML-DSA-65 keypair for Iroha protocol signing.
+    /// Wrap an ML-DSA-65 or ML-DSA-87 keypair for Iroha protocol signing.
     public static func mldsa(_ keypair: MlDsaKeypair,
                              metadata: SigningMetadata = SigningMetadata()) throws -> SigningKey {
-        guard keypair.suite == .mlDsa65 else {
-            throw MlDsaError.unsupportedProtocolSuite
+        let algorithm: SigningAlgorithm
+        switch keypair.suite {
+        case .mlDsa65: algorithm = .mlDsa
+        case .mlDsa87: algorithm = .mlDsa87
+        case .mlDsa44: throw MlDsaError.unsupportedProtocolSuite
         }
-        let signingKey = try nativeSigningKey(algorithm: .mlDsa,
+        let signingKey = try nativeSigningKey(algorithm: algorithm,
                                               privateKey: keypair.secretKey,
                                               metadata: metadata)
         guard try signingKey.publicKey() == keypair.publicKey else {
@@ -709,6 +746,10 @@ private enum MultihashPrivateKey {
             return .blsSmall
         case 0x130b:
             return .mlDsa
+        case 0x1319:
+            return .mlDsa87
+        case 0x300012:
+            return .aigisSig2Sm3
         case 0x130c:
             return .gost2012_256A
         case 0x130d:
@@ -762,7 +803,7 @@ public struct Keypair {
     /// - Throws: `AccountAddressError` if conversion fails
     @available(macOS 10.15, iOS 13.0, *)
     public func accountId(networkPrefix: UInt16 = AccountId.defaultNetworkPrefix) throws -> String {
-        try AccountId.makeI105(publicKey: publicKey, networkPrefix: networkPrefix)
+        try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519", networkPrefix: networkPrefix)
     }
 }
 
@@ -770,14 +811,14 @@ public enum AccountId {
     /// Default network prefix for i105 encoding (Iroha mainnet).
     public static let defaultNetworkPrefix: UInt16 = 0x02F1
 
-    /// Build the I105 account id literal of an Ed25519 `publicKey` on the
+    /// Build the I105 account id literal of a single-key `publicKey` on the
     /// default network prefix.
     ///
-    /// - Throws: `AccountAddressError` when the key is not a valid Ed25519
+    /// - Throws: `AccountAddressError` when the key is not a valid
     ///   public key. Use `makeI105(publicKey:algorithm:distid:networkPrefix:)`
     ///   for other algorithms or networks.
-    public static func make(publicKey: Data) throws -> String {
-        try makeI105(publicKey: publicKey)
+    public static func make(publicKey: Data, algorithm: String = SigningAlgorithm.mlDsa.wireName) throws -> String {
+        try makeI105(publicKey: publicKey, algorithm: algorithm)
     }
 
     /// Build i105 format account ID string required by Torii API.
@@ -787,14 +828,14 @@ public enum AccountId {
     ///
     /// - Parameters:
     ///   - publicKey: Public key bytes (32 bytes for ed25519, 33 for secp256k1, 65-byte SEC1 for SM2)
-    ///   - algorithm: Signing algorithm, defaults to "ed25519"
+    ///   - algorithm: Signing algorithm, defaults to ML-DSA-65
     ///   - distid: SM2 distinguishing identifier. Defaults to the bridge's SM2 default when omitted.
     ///   - networkPrefix: Network prefix for i105 encoding (defaults to Iroha mainnet)
     /// - Returns: Account ID in format `<i105>`
     /// - Throws: `AccountAddressError` if conversion fails
     public static func makeI105(
         publicKey: Data,
-        algorithm: String = "ed25519",
+        algorithm: String = SigningAlgorithm.mlDsa.wireName,
         distid: String? = nil,
         networkPrefix: UInt16 = defaultNetworkPrefix
     ) throws -> String {
@@ -1049,7 +1090,7 @@ public enum MlDsaError: Error, LocalizedError, Sendable {
         case .invalidSignatureLength:
             return "ML-DSA signatures must match the suite's signature length."
         case .unsupportedProtocolSuite:
-            return "Iroha protocol signing requires ML-DSA-65."
+            return "Iroha protocol signing requires ML-DSA-65 or ML-DSA-87."
         case .inconsistentKeypair:
             return "The ML-DSA public key does not match the supplied secret key."
         case .generateFailed:

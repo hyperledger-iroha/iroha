@@ -1,6 +1,11 @@
 //! Account controller policies (single key and multisignature).
 #![allow(clippy::useless_let_if_seq)]
-use super::curve::CurveId;
+use super::{
+    AccountId,
+    commitment::{AccountIdBytes, CommitmentInputError},
+    curve::CurveId,
+    witness::AuthorityWitnessRef,
+};
 use blake2::{
     Blake2bMac,
     digest::{Mac, consts::U32},
@@ -71,6 +76,32 @@ impl AccountController {
             Self::Single(_) => None,
             Self::Multisig(policy) => Some(policy),
         }
+    }
+    /// The account this controller controls.
+    ///
+    /// TODO(account-id cutover): returns the commitment ID of
+    /// [`Self::commitment_id_bytes`]. Until then the ID embeds a copy of the
+    /// controller, as `AccountId::new` and `AccountId::new_multisig` build it.
+    #[must_use]
+    pub fn account_id(&self) -> AccountId {
+        AccountId::from_embedded_controller(self.clone())
+    }
+    /// The 50-byte commitment ID of this controller
+    /// (`specs/account_id_commitment.md` sections 2 and 3), computed over its
+    /// key bytes without decoding them.
+    ///
+    /// TODO(account-id cutover): merges into [`Self::account_id`]. Until then
+    /// nothing on the wire or in state uses these bytes, and no `AccountId`
+    /// equals them: check that a controller controls an account with
+    /// `AccountId::is_bound_to` (`authority.is_bound_to(&controller)`), never
+    /// by comparing these bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitmentInputError::MalformedKey`] when a stored key cannot expose
+    /// its algorithm and payload.
+    pub fn commitment_id_bytes(&self) -> Result<AccountIdBytes, CommitmentInputError> {
+        AuthorityWitnessRef::try_from_controller(self)?.commitment_id_bytes()
     }
     /// Visit the exact nested allocation layouts made by an admitted clone.
     ///
@@ -167,6 +198,15 @@ pub struct MultisigPolicy {
     threshold: u16,
     members: Vec<MultisigMember>,
 }
+
+// Policy member order is defined by algorithm name and key bytes. PublicKey::Ord
+// uses the numeric algorithm tag, which has a different order for mixed policies.
+fn policy_key(key: &PublicKey) -> Result<(&'static str, &[u8]), MultisigPolicyError> {
+    key.borrowed_parts()
+        .map(|(algorithm, bytes)| (algorithm.as_static_str(), bytes))
+        .map_err(|_| MultisigPolicyError::MalformedPublicKey)
+}
+
 impl MultisigPolicy {
     /// Current policy version for newly created policies.
     pub const CURRENT_VERSION: u8 = 1;
@@ -178,24 +218,12 @@ impl MultisigPolicy {
     pub fn new(threshold: u16, members: Vec<MultisigMember>) -> Result<Self, MultisigPolicyError> {
         let mut members = members;
         for member in &members {
-            member
-                .public_key()
-                .try_to_bytes()
-                .map_err(|_| MultisigPolicyError::MalformedPublicKey)?;
+            policy_key(member.public_key())?;
         }
         members.sort_unstable_by(|left, right| {
-            let (left_algorithm, left_payload) = left
-                .public_key()
-                .try_to_bytes()
-                .expect("validated member key");
-            let (right_algorithm, right_payload) = right
-                .public_key()
-                .try_to_bytes()
-                .expect("validated member key");
-            left_algorithm
-                .as_static_str()
-                .cmp(right_algorithm.as_static_str())
-                .then_with(|| left_payload.cmp(right_payload))
+            policy_key(left.public_key())
+                .expect("validated member key")
+                .cmp(&policy_key(right.public_key()).expect("validated member key"))
         });
         Self::from_serialized(Self::CURRENT_VERSION, threshold, members)
     }
@@ -250,48 +278,17 @@ impl MultisigPolicy {
         threshold: u16,
         members: impl ExactSizeIterator<Item = (&'a PublicKey, u16)>,
     ) -> Result<(), MultisigPolicyError> {
-        if version != Self::CURRENT_VERSION {
-            return Err(MultisigPolicyError::UnsupportedVersion(version));
-        }
-        if members.len() == 0 {
-            return Err(MultisigPolicyError::EmptyMembers);
-        }
-        if members.len() > usize::from(u16::MAX) {
-            return Err(MultisigPolicyError::TooManyMembers(members.len()));
-        }
-        if threshold == 0 {
-            return Err(MultisigPolicyError::ZeroThreshold);
-        }
-        let mut total_weight = 0u32;
+        let mut validation = CanonicalPolicyValidation::new(version, threshold, members.len())?;
         let mut previous: Option<(&'static str, &'a [u8])> = None;
         for (key, weight) in members {
-            if weight == 0 {
-                return Err(MultisigPolicyError::MemberWeightZero);
-            }
-            let (algorithm, payload) = key
-                .try_to_bytes()
-                .map_err(|_| MultisigPolicyError::MalformedPublicKey)?;
-            let current = (algorithm.as_static_str(), payload);
-            if let Some(previous) = previous {
-                match previous.cmp(&current) {
-                    core::cmp::Ordering::Equal => return Err(MultisigPolicyError::DuplicateMember),
-                    core::cmp::Ordering::Greater => {
-                        return Err(MultisigPolicyError::NonCanonicalMemberOrder);
-                    }
-                    core::cmp::Ordering::Less => {}
-                }
-            }
-            previous = Some(current);
-            // At most u16::MAX members each contribute at most u16::MAX.
-            total_weight += u32::from(weight);
+            validation.member(weight, || {
+                let current = policy_key(key)?;
+                let order = previous.map(|previous| previous.cmp(&current));
+                previous = Some(current);
+                Ok(order)
+            })?;
         }
-        if u32::from(threshold) > total_weight {
-            return Err(MultisigPolicyError::ThresholdExceedsTotal {
-                threshold,
-                total_weight,
-            });
-        }
-        Ok(())
+        validation.finish()
     }
     /// Policy version.
     #[must_use]
@@ -307,6 +304,17 @@ impl MultisigPolicy {
     #[must_use]
     pub fn members(&self) -> &[MultisigMember] {
         &self.members
+    }
+    /// Index of `signer` in the canonical member vector, if it is a member.
+    pub(crate) fn member_index(&self, signer: &PublicKey) -> Option<usize> {
+        let key = policy_key(signer).ok()?;
+        self.members
+            .binary_search_by(|member| {
+                policy_key(member.public_key())
+                    .expect("validated member key")
+                    .cmp(&key)
+            })
+            .ok()
     }
     /// Clone the canonical member vector with one exact, fallible allocation.
     ///
@@ -630,6 +638,65 @@ fn cbor_write_len(buffer: &mut Vec<u8>, major: u8, len: usize) {
         }
     }
 }
+/// Shared serialized-policy relation, independent of member storage ownership.
+/// The key callback preserves weight-before-key validation in the ordinary constructor.
+pub(crate) struct CanonicalPolicyValidation {
+    threshold: u16,
+    total_weight: u32,
+}
+impl CanonicalPolicyValidation {
+    pub(crate) fn new(
+        version: u8,
+        threshold: u16,
+        count: usize,
+    ) -> Result<Self, MultisigPolicyError> {
+        if version != MultisigPolicy::CURRENT_VERSION {
+            return Err(MultisigPolicyError::UnsupportedVersion(version));
+        }
+        if count == 0 {
+            return Err(MultisigPolicyError::EmptyMembers);
+        }
+        if count > usize::from(u16::MAX) {
+            return Err(MultisigPolicyError::TooManyMembers(count));
+        }
+        if threshold == 0 {
+            return Err(MultisigPolicyError::ZeroThreshold);
+        }
+        Ok(Self {
+            threshold,
+            total_weight: 0,
+        })
+    }
+    pub(crate) fn member(
+        &mut self,
+        weight: u16,
+        compare_key: impl FnOnce() -> Result<Option<core::cmp::Ordering>, MultisigPolicyError>,
+    ) -> Result<(), MultisigPolicyError> {
+        if weight == 0 {
+            return Err(MultisigPolicyError::MemberWeightZero);
+        }
+        match compare_key()? {
+            Some(core::cmp::Ordering::Equal) => return Err(MultisigPolicyError::DuplicateMember),
+            Some(core::cmp::Ordering::Greater) => {
+                return Err(MultisigPolicyError::NonCanonicalMemberOrder);
+            }
+            _ => {}
+        }
+        // The caller's exact sequence count was admitted by `new`; each member is u16.
+        self.total_weight += u32::from(weight);
+        Ok(())
+    }
+    pub(crate) fn finish(self) -> Result<(), MultisigPolicyError> {
+        if u32::from(self.threshold) > self.total_weight {
+            return Err(MultisigPolicyError::ThresholdExceedsTotal {
+                threshold: self.threshold,
+                total_weight: self.total_weight,
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,6 +791,85 @@ mod tests {
         assert_eq!(policy.threshold(), 2);
         assert_eq!(policy.total_weight(), 3);
         assert_eq!(policy.version(), MultisigPolicy::CURRENT_VERSION);
+    }
+    #[test]
+    fn multisig_member_index_matches_linear_lookup_in_mixed_policy() {
+        let algorithms = [
+            Algorithm::Secp256k1,
+            Algorithm::Ed25519,
+            #[cfg(feature = "bls")]
+            Algorithm::BlsNormal,
+            Algorithm::Ed25519,
+        ];
+        let members = algorithms
+            .into_iter()
+            .enumerate()
+            .map(|(index, algorithm)| {
+                let signer = checked_random_keypair_with_algorithm(algorithm);
+                MultisigMember::new(
+                    signer.public_key().clone(),
+                    u16::try_from(index + 1).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let policy = MultisigPolicy::new(3, members).unwrap();
+        let unknown = checked_random_public_key();
+        let mut discarded = unknown.clone();
+        discarded.zeroize_for_confidential_discard();
+        for signer in policy
+            .members()
+            .iter()
+            .map(MultisigMember::public_key)
+            .chain([&unknown, &discarded])
+        {
+            let expected = policy
+                .members()
+                .iter()
+                .find(|member| member.public_key() == signer)
+                .map(MultisigMember::weight);
+            assert_eq!(
+                policy
+                    .member_index(signer)
+                    .map(|index| policy.members()[index].weight()),
+                expected
+            );
+            let expected_index = policy
+                .members()
+                .iter()
+                .position(|member| member.public_key() == signer);
+            assert_eq!(policy.member_index(signer), expected_index);
+        }
+    }
+    #[test]
+    fn controller_account_id_and_commitment() {
+        // Vectors V1 and V5 of `specs/account_id_commitment.md` section 10.
+        let key = |text: &str| {
+            PublicKey::from_bytes(Algorithm::Ed25519, &hex::decode(text).unwrap()).unwrap()
+        };
+        let test1 = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let test2 = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+        let test3 = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+        let single = AccountController::single(key(test1));
+        assert_eq!(single.account_id(), AccountId::new(key(test1)));
+        assert_eq!(
+            hex::encode(single.commitment_id_bytes().unwrap()),
+            "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10"
+        );
+        let members = [test1, test2, test3].map(|text| MultisigMember::new(key(text), 1).unwrap());
+        let policy = MultisigPolicy::new(2, members.to_vec()).unwrap();
+        let multisig = AccountController::multisig(policy.clone());
+        assert_eq!(multisig.account_id(), AccountId::new_multisig(policy));
+        assert_eq!(
+            hex::encode(multisig.commitment_id_bytes().unwrap()),
+            "0c00b291ae61e5412a137f0f10381d4fb2e2c7c42357d7148425d204c390042ce0d4d67682b13a50d03649f1ff5a86b7cc92"
+        );
+        let mut wiped = single;
+        wiped.zeroize_for_confidential_discard();
+        assert_eq!(
+            wiped.commitment_id_bytes(),
+            Err(CommitmentInputError::MalformedKey)
+        );
     }
     #[test]
     fn multisig_member_confidential_discard_is_idempotent() {

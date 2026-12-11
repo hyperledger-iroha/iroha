@@ -1,27 +1,66 @@
 # Sumeragi Localnet Throughput Harness
 
-This document defines the 7-peer localnet throughput regression and the
-1-second finality SLOs used during the first release. It covers the Kagami
-perf profiles, deterministic load recipe, and the artifacts produced by the
-integration harness.
+The seven-validator `Log` regression measures approved transactions and consensus
+latency. The four-validator payment benchmark measures successful, independently
+signed asset transfers through authenticated finality against the 20,000 TPS
+and one-second p95 targets. Both have explicit Kagami localnet profiles.
 
 ## Perf Profiles (Kagami Localnet)
 
-Use the dedicated profiles to sign a 1s block cadence and throughput bounds
-into genesis while generating bounded peer configs:
+For a new four-validator permissioned transfer benchmark, generate a localnet with
+`kagami localnet generate --peers 4 --perf-profile 20k-transfers --out-dir ./transfer-localnet`.
+Genesis signs a 100 ms cadence and all three capacity limits. The block count and
+FASTPQ source policy each allow 2,048 independently signed network inputs. The
+execution-output policy allows one registered pipeline trigger per event, including
+the final block event. It retains 512 time invocations, 64 native-maintenance
+entries, 64 mandatory obligations and the bootstrap per-entry source limits.
+The resulting nominal capacity is 20,480 inputs per second. At the 20,000 TPS
+target, even full blocks must average 102.4 ms or less between commits. The
+payment gate measures the observed rate and time to authenticated results.
+At a 100 ms commit interval each block must average 2,000 successful payments,
+or 97.66% of the 2,048 available slots. An explicit `--block-cadence-ms`
+changes the nominal rate.
 
-- Permissioned: `kagami localnet generate --perf-profile 10k-permissioned`
-- NPoS: `kagami localnet generate --perf-profile 10k-npos`
+For a fresh proposal the native proposer estimates how many optional queue inputs
+fit the execution-time hint in Sumeragi §9.1. It times complete speculative
+executions of queue-only blocks and uses the longest observation since its last
+fresh selection. When a block takes longer than the hint, the next estimate is
+its input count multiplied by the ratio of the hint to its elapsed time. A
+block that fills the estimate within budget allows the proposer to probe upward.
+Mandatory merged inputs take priority. The estimate affects local packing only.
+Every validator still executes and validates each received block under the
+committed limits. Benchmark results should report actual signed block sizes
+alongside elapsed service time and the number of superseded proposals.
+If even one input takes longer than the hint, the fresh optional input count
+can stay at one. Per-block preparation and publication then recur for every
+payment. Report steady-window completions together with the number of payments
+scheduled in those windows that reached authenticated finality by the drain.
 
-These profiles sign `block_cadence_ms = 1_000`, consensus mode, NPoS election
-context where applicable, and the on-chain block limit of 10,000 transactions.
-Peer configs retain the bounded runtime proposal cap of
-`sumeragi.block.max_transactions = 256`, a 4 MiB localnet P2P frame cap, and
-shorter transaction-gossip cadence (`transaction_gossip_period_ms = 100`,
-`transaction_gossip_resend_ticks = 1`). No local collector, RBC, DA, or
-pacemaker switch participates in the profile.
+The `10k-permissioned` and `10k-npos` presets use the same reservation formula
+with 1,024 signed inputs per 100 ms, for a nominal 10,240 inputs per second.
+Both benchmark envelopes fit within the proposer's 4,096-candidate queue scan.
+Transaction gossip can select 500 queue entries per poll. Kagami and the
+payment harness both take the 20k profile's setting from
+`benchmark_paid_transfer_gossip`. It fits the five batches of a full block
+into half the 100 ms cadence, leaving equal headroom for repair, so it polls
+every 10 ms and resends after 10 polls. That is 50,000 candidate slots per
+second before frame caps, retries and fanout. The 10k profiles poll every
+33 ms (three batches) and resend after four polls. Resends wait at least
+100 ms and target selection reshuffles every 100 ms. These limits describe
+queue selection; neither the timer nor the candidate slots measure remote
+queue acceptance. Successful relay also depends on usable frame bytes, peer
+backpressure and the share of new entries in each batch. An earlier pilot
+measured a 23.77 ms median interval between empty dispatches at a 20 ms
+setting, so the delivered poll rate can fall short of the configured one.
+The payment harness submits through one asynchronous stream per validator
+with up to 100 requests of 51 transfers in flight per validator.
+The seven-validator `Log` harness uses this 10k profile and measures approved
+transactions. The four-validator transfer harness below measures authenticated
+payments and reconciles fee receipts and balances. The ordinary localnet
+continues to use its bootstrap FASTPQ allowance of 11 inputs and a one-second
+default cadence. FASTPQ and execution-output capacity are immutable after genesis.
 
-## 1s Finality SLO Thresholds
+## Seven-validator consensus thresholds
 
 Targets are evaluated during the steady-state window. View-change and
 backpressure rates are per-peer maxima.
@@ -38,8 +77,8 @@ Override via environment variables:
 
 ## Measurement Windows
 
-- Warmup blocks: 10 (default)
-- Steady-state blocks: 30 (default)
+- Warmup blocks: 100 (default)
+- Steady-state blocks: 300 (default)
 - Stall timeout (no height advance): 60s
 - Sample interval: 2s
 
@@ -57,10 +96,8 @@ Defaults used by the integration test:
 - Submit batch: 512 (`IROHA_THROUGHPUT_SUBMIT_BATCH`)
 - Submit parallelism: 128 (`IROHA_THROUGHPUT_PARALLELISM`)
 - Queue soft limit: 20_000 (`IROHA_THROUGHPUT_QUEUE_SOFT_LIMIT`)
-- On-chain block max transactions: 10_000
-- Runtime proposal cap: 256
-- Localnet P2P frame cap: 4 MiB
-- Signed block cadence: 1000 ms
+- Signed block and FASTPQ source limits: 1,024 inputs
+- Signed block cadence: 100 ms
 
 ## Required Telemetry/Status Fields
 
@@ -178,3 +215,302 @@ Results
 - Queue saturation fraction:
 - Notes:
 ```
+
+## Transfer digest work
+
+For an admitted single native Ed25519 payment, the executor can prepare the
+canonical FASTPQ digest before applying balances. The sender, recipient, asset
+definition, amount and execution call hash determine that digest. The pipeline
+pool hashes packed words first. State then applies balances, fees and triggers
+in the original execution order. Execution and sealing each
+compare the complete packed preimage before using the prepared digest. A miss
+takes the ordinary CPU path. Sealing also compares the supplied digest against
+the computed value and rejects a mismatch.
+
+For the one-unit fixture the preimage occupies 30 packed words and costs 16
+rate-two Poseidon permutations. In a worker batch of `g` payments sharing the
+first 24 words, the common 12 permutations run once. Each payment then runs
+four permutations for its own suffix and padding. This gives `12 + 4g`
+permutations for an isolated group. Within each sorted worker batch, complete
+rate-two blocks shared by different payer/payee pairs also reuse their prefix
+state. A transfer with no reusable prefix takes all 16 permutations. The CPU implementation
+uses the sparse partial-round factorization of the selected BN254 permutation.
+The independent reference vectors cover the published constants and hash
+outputs. [Poseidon, supplementary material B](https://eprint.iacr.org/2019/458)
+
+The quantity journal reserves physical parent backing before applying each
+child. With sufficient headroom it doubles capacity, so 2,048 distinct payments
+need 12 parent allocations. When the larger allocation is refused, it requests
+the exact capacity required. Publishing one child inserts its row at the
+sorted position. The resulting key order and complete effect commitments are
+independent of allocation size. The optional tape counts the standalone frames
+of newly appended effects and retains the measured byte total of its immutable
+prefix. It measures the full statement separately.
+
+Fee admission and fee charging each read the committed root scope once during
+their respective fee calculations. Each reuses that scope while borrowing the
+same World. The fee calculation checks the typed currency against the signed
+NPoS XOR identity, or the protocol default on a global root without NPoS.
+Private roots check the fee definition's ownership and the debit's data space.
+Balance and supply checks borrow the numeric specification and total quantity
+from the stored definition. These checks avoid copying display metadata or
+resolving an alias for each movement and fee burn.
+
+## Authenticated ordinary asset transfer gate
+
+`native_payment_network::transfer_throughput` starts four permissioned validators using
+signed benchmark block parameters. Before setup and again before starting the clock,
+it polls each validator’s `/status/peers` until all four report three live remote
+P2P connections. It records each count again at teardown. A connectivity timeout
+occurs before the measured workload. Every offer is an independently signed
+`Transfer::asset_quantity` paying one unit of the fee asset. The two release cases
+cycle 128 disjoint funded payer/payee pairs or use the same 128 payers with one
+shared payee. Genesis funds these accounts in four groups. Its signed funding policy
+allows up to 64 implicit account creations per transaction. A paid setup transaction
+restores ordinary account admission before measurement. The driver authenticates
+its outcome and checks the restored policy on every validator before taking its
+balance and supply snapshots. Each validator's local disk budget is 16 KiB per
+scheduled transfer with a 1 GiB minimum. Its ordinary 35% Kura share allows
+about 5,734 bytes per input. A certified 2,048-payment successor added
+3,580,402 bytes to Kura, about 1,749 per input. Each case
+precomputes the ordered input manifest and emits its SHA-256 commitment before
+dispatch. HTTP batching preserves the individual signatures.
+
+The schedule offers 20,400 transfers/s for 5 seconds of warmup and six consecutive
+5-second measurement windows. Each window requires at least 100,000 authenticated
+successful completions. The p95 for arrivals scheduled in the measurement windows
+must be at most one second. Its clock starts at the original schedule time, including
+any submitter delay, and stops after observing and authenticating the result.
+This accounts for slow requests that delay later submissions.
+[Gil Tene's explanation of scheduled-arrival latency](https://github.com/giltene/wrk2#readme)
+
+A single observer checks each successor against independently pinned signed genesis,
+matches each original signed carrier to its network output and verifies its paid
+fee. It counts each offer once. The drain allows 30 seconds to reconcile outstanding
+offers and contributes zero completions to the six windows. Missing offers, duplicate
+execution, rejected receipts, and invalid proofs fail the gate. The report gives the
+per-window counts of transfers dispatched, acknowledged in full HTTP batches,
+acknowledged individually in partial batches, and authenticated successfully.
+The partial count includes each HTTP 202 matched to its signed hash by the client.
+Each stage uses its own observed clock. The report
+also includes steady TPS, p95 and unresolved offers by scheduled arrival window.
+After a failed run, each validator reports its final queue depth, retained bytes,
+configured limits and saturation flags when operator diagnostics are available.
+The p95 rank uses every steady arrival. It is unavailable if fewer than 95% of
+those offers have authenticated successes by the deadline. Unresolved warmup
+offers also fail the run. Per-block observations include
+signed block creation time, elapsed observation time, input count, executed wire
+bytes, proof fetch time, verifier time and the time to match exact signed inputs
+and fee outcomes. After timing ends, the
+gate reconciles all payer and recipient balances against their starting snapshots
+and checks the burned fee supply on all four validators. Failed runs record each
+validator’s terminal consensus status or status-read error before shutdown.
+
+When more than one height is ready, the observer fetches and prepares up to
+four consecutive candidates concurrently. A single ready height proceeds
+immediately on the calling thread. Preparation checks the exact canonical
+frame, execution commitments and candidate certificate. The observer admits
+each height in order against the independently selected root, parent, schedule
+and payload availability. A gap, failed check or expired original request
+leaves that height unpublished. Later candidates in the batch are discarded.
+
+Per-block timings separate HTTP fetch, independent preparation, waiting for
+earlier heights, ordered admission and signed outcome matching. The reported
+verification time adds preparation and admission. These times can overlap
+across heights. The completion clock still runs through ordered authentication
+and matching. For a single serial stage handling 2,048 payments per block,
+20,000 payments/s allows 102.4 ms per block on average.
+
+After strict decoding the portable reader can reuse unchanged fields of that
+exact immutable frame to derive the certificate-free hash and proposal. A
+merged proposal still reconstructs its original inputs and header. Both native
+append and the portable reader check all proposal and output commitments
+before reusing the input root with the observed leaf count. Enclosing codec
+budgets retain their original traversals and refusal order.
+
+When building the native execution commitment, State checks the complete
+output seal and returns its original finality header with an immutable borrow
+of the measured block. The seal check validates the proposal and every output
+Merkle leaf and cached node. The commitment builder rejects certificates and
+reuses both checks on that same borrow. Standalone commitments and calls under
+codec limits validate the tree and stream the full frame.
+
+Before certificate attachment, the executor measures the certificate-free frame
+against the State output seal and witness. It moves that same execution through
+certificate attachment into an immutable shared block. Kura can reuse the
+measurement for that allocation when it checks the certified result preimage.
+An independently staged block takes the ordinary wire validation path. A
+successful fresh store records the checked identity on the staging slot while
+it still holds the exact immutable block. Publication can use it when verifying
+the State output seal and witness. Authorization keeps the shared block handle
+through metadata finalization. A replacement graph, a missing measurement, an
+active codec budget or an archive limit close to the measured length takes the
+ordinary validation path. State still checks the durable header, certificate,
+proposal, output tree and World delta before publication.
+
+When reserving, opening or sealing the ordinary output plan, State validates the
+proposal header against its actual entrypoints and auxiliary payloads. It can
+use that checked header root on the same borrow at the input-root comparison.
+Active codec scopes still charge the separate input traversal.
+
+Run `cargo bench -p iroha_data_model --bench chain_wire -- chain_wire/block_identity`
+to compare the original and revised hash traversals. The benchmark checks both
+identities against materialized canonical bytes before timing. It uses a
+checked-in history block by default. Set the benchmark-only
+`IROHA_BENCH_SIGNED_BLOCK` to the absolute path of a captured signed transfer
+block to measure a particular workload. Report block size and input count
+alongside these component measurements.
+
+For single submissions and ordered queue batches, State prepares the reader
+notification records before taking the lane lifecycle lock. It acquires the
+current view, validates routing and admits work under that lock. A busy view
+releases the lock and delivers pending notifications before retrying. Only a
+stable view can consume the submitted inputs. On success, rejection or unwind,
+reader notifications run after the lock is released.
+
+Queue admission tracks live charges by payer or sponsor asset, budget window
+and spend lease. It checks each new charge against a fresh capacity quote.
+Ordinary fees use the sum for that resource. If a decimal sum can approach
+the signed mantissa limit when aligned to the maximum scale, the queue checks
+the original holds in transaction-hash order. Releasing a hold retires its
+charges from all three indexes. Publishing a new state generation releases
+the exact certified fee holds under the admission fence. This prevents charging
+a newly visible debited balance for those same pending fees during archival.
+
+After genesis, ordered block execution can reuse decoded routing scope while the handshake
+metadata bytes match. The first read of new bytes and reads under an active
+codec budget run the original metadata decoder and validation.
+
+Run the small functional trial with a matching local daemon and test binary.
+For an intermediate comparison use `disjoint_pairs_diagnostic` and
+`shared_recipient_diagnostic`. Both use 128 payers, the same six windows
+and the one-second p95 limit. Each offers 204/s and requires 200/s, one
+percent of the qualification rates. Passing these diagnostics leaves the
+20,000 TPS target unverified.
+
+These diagnostic runs enable JSON logging for the driver audit. The
+`shared_recipient_full_load_phase_diagnostic` test enables the same audit
+at the shared-recipient qualification load. For each validator, join locally
+verified custody, durable votes, the queued commit certificate and the applied
+block by instance, height and the full proposal hash. Each completed worker
+call records its outcome and elapsed microseconds for execution, preparation,
+Kura append or State publication. Include retries when attributing the elapsed
+time. The gaps between calls can include scheduling, peer messages and durable
+votes. A height can have multiple candidates across views.
+
+To replay the timings, pass the directory containing each peer's
+`run-*-stdout.log` to `python3 scripts/sumeragi_transfer_phases.py <network-dir>`.
+The output retains peer identity, retries and incomplete candidates. The
+authenticated-height line in the client log includes the candidate's
+`core_hash` for joining validator timings to the paid-transfer count.
+
+The release qualification cases use the same commands with `--release` on both builds
+and `disjoint_pairs_20000_committed_tps` or `shared_recipient_20000_committed_tps`
+in place of `four_validator_transfer_throughput_smoke`.
+
+```bash
+cargo iroha-fast -- build -p irohad --bin iroha3d --bin iroha_test_runtime_provider_broker \
+  --features test-network-disposable-broker
+TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" \
+  TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER="$PWD/target/debug/iroha_test_runtime_provider_broker" \
+  IROHA_TEST_SKIP_BUILD=1 \
+  cargo iroha-fast -- test -p integration_tests --test core_api \
+  native_payment_network::transfer_throughput::four_validator_transfer_throughput_smoke \
+  -- --exact --ignored --nocapture
+```
+
+Use both executables from `target/release` for a release run. Both submitters
+and verifier need enough CPU on the shared host to keep up. A missed target here
+measures observed client-to-authenticated-result performance of that entire setup.
+
+## In-process pipeline benchmark
+
+`integration_tests/examples/transfer_pipeline_bench.rs` measures the CPU one validator spends
+in each phase of a block of independently signed, fee-paying transfers, and the serial
+throughput ceiling that implies. It runs one validator's Core path in a single process on
+`CertifiedTestChain`. There is no network, gossip, vote exchange or Core round. CPU time is
+therefore comparable across host load; wall time is not.
+
+The original signed genesis carries the `20k-transfers` block parameters (2,048 network inputs,
+100 ms cadence) and the paid benchmark's root fee policy: a base fee of one unit of the
+canonical fee asset, burned, with zero byte, instruction and gas rates. It registers and funds
+128 payer/payee pairs derived from the seeds `transfer_throughput.rs` uses. The `disjoint`
+workload has payer *i* pay payee *i*; the `shared` workload has all 128 payers pay payee 0.
+Each block holds N signed `Transfer::asset_quantity` of one principal unit, each with a
+one-unit Nexus fee limit. Payers rotate round-robin with increasing nonces. N defaults to
+1, 64, 512 and 2,048, and every size runs for both workloads.
+
+For every block the benchmark runs these phases in order:
+
+| Phase | Work |
+| --- | --- |
+| `qc_probe` | The fixture's three BLS Commit signatures and aggregation for this height, over placeholder hashes. A measurement aid, subtracted from `prepare`. |
+| `admission` | `AcceptedTransaction::accept_with_time_source` for each input: signature, limits and clock. Ingress work, reported but outside V and D. |
+| `assemble` | The production payload assembler (`payload::assemble`) over the accepted inputs. The node's proposer additionally selects from the Queue, rechecks progress, captures the payload lease and reuses the worker's funded parent source. |
+| `availability` | `author_proposal`: payload encoding and native RS16 availability authoring. |
+| `execute` | The `StateExecutor` thread executes the available body: pre-execution block validation, then the input loop. |
+| `prepare` | Commit certificate (fixture-signed) and certified preparation on the worker. |
+| `append` | Durable Kura append on the calling thread. |
+| `prepare_repeat` | The cached preparation that `publish` repeats. A measurement aid. |
+| `publish` | State publication on the worker, then the fixture's canonical-history receipt readback. |
+| `async_tail` | CPU of other threads after publication until every thread is idle. The calling thread's polling is excluded. |
+| `readback` | A second `committed(height)`, timing the diagnostic receipt readback alone. |
+
+Derived values: `prepare_net = prepare − qc_probe`; `publish_worker = publish − readback`
+(approximate, because the second read can find warmer caches);
+`V = assemble + availability + execute + qc_probe` (build start to certificate on one
+validator, without network or vote latency); `D = prepare_net + append + publish_worker +
+async_tail` (post-certificate preparation, durable append, publication and background work);
+`block_path = V + D`. The serial ceiling is N divided by the `block_path` process CPU. The
+summary also gives the ceiling with execution at its 50 µs/transfer budget (102.4 ms for 2,048
+inputs). Admission is reported separately because ingress runs off the block path.
+
+Each phase reports wall time, calling-thread CPU (`CLOCK_THREAD_CPUTIME_ID`), process CPU
+(`CLOCK_PROCESS_CPUTIME_ID`) and, on macOS, per-thread CPU from Mach `thread_info`, grouped by
+thread name. Process CPU includes every thread in the process, so a phase's process CPU is an
+upper bound for its own work. Execution, preparation and publication run on the executor
+thread; append and readback run on the calling thread. Other platforms report wall time only.
+Each phase also reports the process's major and minor page faults. Each block records the
+host's swap in use, free memory percentage and load. A block with at least 100 major faults
+is flagged `PAGING`: on a swapping host, page-ins inflate CPU time as well as wall time.
+
+After timing, the benchmark checks every block independently and panics on any mismatch:
+every signed input appears exactly once and its signature verifies; every output succeeded
+with a fee receipt for the input hash, height, fee asset, one unit, the payer's account and a
+burn; the canonical-history readback has identical wire bytes, core hash and result; every
+payer and payee balance, the fee supply after burns and the principal supply match an
+independent ledger.
+
+Build in release together with `iroha3d`, so feature unification matches the node:
+
+```bash
+cargo build --release -p irohad --bin iroha3d -p integration_tests --example transfer_pipeline_bench
+target/release/examples/transfer_pipeline_bench --json bench.jsonl
+```
+
+Output is a table per block and a `JSON {...}` line per block (`"kind":"block"`), then a
+summary table and a `"kind":"summary"` line. The summary gives the median per phase, size
+and workload, least-squares fixed (ms per block) and marginal (µs per transfer) costs, V, D and
+the ceilings. `--json PATH` appends the JSON lines to a file. `--help` lists the other flags.
+No environment variable affects the result.
+
+`--sample-dir DIR` runs `/usr/bin/sample` at a 10 ms interval during each selected phase of
+the 2,048-input blocks and writes one call graph per phase. Sampling suspends the process, so
+sampled runs are for attribution only. `scripts/transfer_pipeline_profile.py DIR` drops idle
+stacks and attributes the remaining leaf samples to the deepest matching pipeline frame (fee
+charging, transfer execution, quantity capture, events, Kura, ...) and to the leaf's mechanism
+(allocation, copying, hashing, curve arithmetic, Norito, B-tree, ...). It also lists the top
+self and inclusive frames. Inclusive shares overlap and do not predict the saving from removing
+a frame.
+
+`scripts/transfer_pipeline_ab.py --a BIN_A --b BIN_B [--pairs 7] [-- ARGS]` runs two prebuilt
+benchmark binaries alternately, A then B and B then A, for at least seven pairs. For each
+phase it reports the median and mean paired difference of the per-run median process CPU, the
+relative change, how many pairs favoured each binary and the exact two-sided sign-test
+p-value. Each run executes under `/usr/bin/time -l`. The report records its page faults and
+swaps, together with the host's load, swap in use and free memory percentage before and after
+the run. A run with at least 1,000 page faults is flagged `PAGING`.
+
+The benchmark does not measure ingress, gossip, queue selection, vote exchange, peer
+validation of a received block, or the network's finality. It bounds what one validator's
+serial block path permits. A four-validator run still decides qualification.

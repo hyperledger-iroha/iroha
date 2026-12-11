@@ -45,6 +45,8 @@ SELF_TESTS=(
   --self-test-retired-wallet-reviewed-execute-request-id
   --self-test-bad-wallet-review-jni-request-id
   --self-test-bad-wallet-observe-selector
+  --self-test-bad-spartan-account-signature-length
+  --self-test-bad-transaction-layout-selector
   --self-test-bad-wallet-account-original-length
   --self-test-bad-wallet-account-display-prefix
   --self-test-retired-offline-cash-header-symbol
@@ -117,11 +119,12 @@ retail_model = Path(sys.argv[5]).read_text(encoding="utf-8")
 rust += "\n" + Path(sys.argv[6]).read_text(encoding="utf-8")
 jni_path = Path(sys.argv[7])
 rust += "\n" + (jni_path.parent / "privacy_construction.rs").read_text(encoding="utf-8")
+rust += "\n" + (jni_path.parent / "transaction_layout.rs").read_text(encoding="utf-8")
 wallet_exports_path = jni_path.parent / "kagemusha_wallet_ffi/exports.rs"
 rust += "\n" + wallet_exports_path.read_text(encoding="utf-8")
 wallet_load_path = jni_path.parent / "kagemusha_wallet_load_original.rs"
 rust += "\n" + wallet_load_path.read_text(encoding="utf-8")
-for relative in ("review.rs", "exchange.rs", "installed/exports.rs", "observation.rs"):
+for relative in ("review.rs", "exchange.rs", "installed/exports.rs", "observation.rs", "suffix.rs", "spartan.rs", "spartan/direct_time.rs", "spartan/settlement.rs"):
     rust += "\n" + (jni_path.parent / "kagemusha_wallet_ffi" / relative).read_text(encoding="utf-8")
 native_sources = [jni_path, *sorted(
     source for source in jni_path.parent.rglob("*.rs") if source != jni_path
@@ -167,6 +170,11 @@ DETACHED_EXPORTS = {
     "connect_norito_detached_transaction_scaffold_finalize_ed25519_v1",
     "connect_norito_detached_transaction_scaffold_inspect_v1",
 }
+TRANSACTION_LAYOUT_EXPORTS = {
+    "connect_norito_decode_signed_transaction_json_v1",
+    "connect_norito_sign_transaction_payload_v1",
+    "connect_norito_transcode_instruction_v1",
+}
 RETAIL_EXPORTS = {
     "connect_norito_retail_fee_intent_hash_v1",
     "connect_norito_retail_fee_assessment_marker_v1",
@@ -176,9 +184,27 @@ PRIVATE_SETTLEMENT_EXPORTS = {
     "connect_norito_private_settlement_committee_proof_response_verify_v1",
     "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
     "connect_norito_private_settlement_audit_approval_response_verify_v1",
+    "connect_norito_private_settlement_audit_approval_signature_domain_v1",
 }
 KAGEMUSHA_WALLET_EXPORTS = {
     "connect_norito_kagemusha_wallet_revision_v1",
+    "connect_norito_kagemusha_spartan_install_v1",
+    "connect_norito_kagemusha_spartan_begin_account_v1",
+    "connect_norito_kagemusha_spartan_authorize_account_v1",
+    "connect_norito_kagemusha_spartan_prepare_v1",
+    "connect_norito_kagemusha_spartan_credit_status_v1",
+    "connect_norito_kagemusha_spartan_epoch_v1",
+    "connect_norito_kagemusha_spartan_activation_settlement_v1",
+    "connect_norito_kagemusha_spartan_prepare_ledger_load_v1",
+    "connect_norito_kagemusha_spartan_unload_settlement_v1",
+    "connect_norito_kagemusha_spartan_issue_open_request_v1",
+    "connect_norito_kagemusha_spartan_install_blacklist_v1",
+    "connect_norito_kagemusha_spartan_confirm_v1",
+    "connect_norito_kagemusha_spartan_time_v1",
+    "connect_norito_kagemusha_spartan_execute_v1",
+    "connect_norito_kagemusha_spartan_output_v1",
+    "connect_norito_kagemusha_spartan_verify_payment_v1",
+    "connect_norito_kagemusha_spartan_discard_v1",
     "connect_norito_kagemusha_wallet_open_begin_v1",
     "connect_norito_kagemusha_wallet_open_finish_v1",
     "connect_norito_kagemusha_wallet_open_cancel_v1",
@@ -197,6 +223,14 @@ KAGEMUSHA_WALLET_EXPORTS = {
     "connect_norito_kagemusha_wallet_snapshot_v1",
     "connect_norito_kagemusha_wallet_review_v1",
     "connect_norito_kagemusha_wallet_execute_reviewed_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_status_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_prepare_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_resume_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_execute_reviewed_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_instruction_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_attempt_outcome_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_ingest_finality_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_signed_wire_v1",
     "connect_norito_kagemusha_wallet_discard_review_v1",
     "connect_norito_kagemusha_wallet_installation_begin_v1",
     "connect_norito_kagemusha_wallet_installation_register_v1",
@@ -210,7 +244,7 @@ KAGEMUSHA_WALLET_EXPORTS = {
 }
 KAGEMUSHA_WALLET_JNI_EXPORTS = {
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_" + method
-    for method in ("revision", "openBegin", "openFinish", "openCancel", "close", "activity", "beginExchange", "endExchange", "call", "setup", "enrollment", "enrollmentRefusal", "execute", "review", "executeReviewed", "discardReview", "snapshot")
+    for method in ("revision", "openBegin", "openFinish", "openCancel", "close", "activity", "beginExchange", "endExchange", "call", "setup", "enrollment", "enrollmentRefusal", "execute", "review", "executeReviewed", "discardReview", "snapshot", "suffixUnloadStatus", "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload", "suffixUnloadInstruction", "suffixUnloadAttemptOutcome", "suffixUnloadIngestFinality", "suffixUnloadSignedWire")
 } | {
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_beginInstallation",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_registerInstallation",
@@ -360,6 +394,7 @@ def canonical_rust_type(value: str) -> str:
         "WalletEnrollmentItem": "connect_norito_kagemusha_wallet_enrollment_item_v1",
         "WalletOpenRequest": "connect_norito_kagemusha_wallet_open_request_v1",
         "WalletReviewRequest": "connect_norito_kagemusha_wallet_review_request_v1",
+        "WalletSuffixUnloadRequest": "connect_norito_kagemusha_wallet_suffix_unload_request_v1",
         "WalletRuntimeOriginals": "connect_norito_kagemusha_wallet_runtime_originals_v1",
         "WalletInstallationAttempt": "connect_norito_kagemusha_wallet_installation_attempt_v1",
         "WalletEnrollmentRequest": "connect_norito_kagemusha_wallet_enrollment_request_v1",
@@ -509,6 +544,50 @@ for method, expected in (
     if actual != expected:
         raise SystemExit(f"request-bound review JNI {method} signature mismatch")
 
+# Suffix issuance adds a distinct request; the ordinary request and result remain exact.
+suffix_fields = (
+    ("request_id32", "*const u8", "const uint8_t *"),
+    ("amount", "WalletU128", "connect_norito_kagemusha_wallet_u128_v1"),
+    ("charge_quote", "*const u8", "const uint8_t *"),
+    ("charge_quote_length", "usize", "size_t"),
+    ("charge_certificates", "*const u8", "const uint8_t *"),
+    ("charge_certificates_length", "usize", "size_t"),
+    ("charge_beneficiary", "*const u8", "const uint8_t *"),
+    ("charge_beneficiary_length", "usize", "size_t"),
+)
+suffix_rust = re.search(r"pub\s+struct\s+WalletSuffixUnloadRequest\s*\{([^}]+)\}", rust, re.S)
+suffix_c = re.search(
+    r"typedef\s+struct(?:\s+connect_norito_kagemusha_wallet_suffix_unload_request_v1)?\s*\{([^}]+)\}\s*connect_norito_kagemusha_wallet_suffix_unload_request_v1\s*;",
+    header, re.S,
+)
+for language, declaration, expected in (
+    ("Rust", suffix_rust, "".join(f"pub {name}: {kind}," for name, kind, _ in suffix_fields)),
+    ("C", suffix_c, "".join(f"{kind} {name};" for name, _, kind in suffix_fields)),
+):
+    body = re.sub(r"/\*.*?\*/|//[^\n]*", "", declaration.group(1), flags=re.S) if declaration else ""
+    if re.sub(r"\s+", "", body) != re.sub(r"\s+", "", expected):
+        raise SystemExit(f"{language} suffix Unload request layout mismatch")
+
+suffix_stage_jni = ["handle:jlong", "request_id:JByteArray<'_>", "ordinal_low:jlong", "ordinal_high:jlong"]
+for method, expected in (
+    ("suffixUnloadStatus", ["handle:jlong"]),
+    ("suffixUnloadPrepare", ["handle:jlong", "exchange_id:jlong", "request_id:JByteArray<'_>",
+        "amount_low:jlong", "amount_high:jlong", "quote:JByteArray<'_>",
+        "certificates:JByteArray<'_>", "beneficiary:JByteArray<'_>"]),
+    ("suffixUnloadResume", ["handle:jlong", "exchange_id:jlong", "request_id:JByteArray<'_>"]),
+    ("executeReviewedSuffixUnload", ["handle:jlong", "exchange_id:jlong", "token:jlong"]),
+    ("suffixUnloadInstruction", suffix_stage_jni),
+    ("suffixUnloadSignedWire", suffix_stage_jni + ["attempt_index:jlong"]),
+    ("suffixUnloadAttemptOutcome", suffix_stage_jni + ["signed_wire:JByteArray<'_>"]),
+    ("suffixUnloadIngestFinality", ["handle:jlong", "exchange_id:jlong", "request_id:JByteArray<'_>",
+        "ordinal_low:jlong", "ordinal_high:jlong", "signed_wire:JByteArray<'_>", "finality:JByteArray<'_>"]),
+):
+    name = "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_" + method
+    declaration = re.search(rf"fn\s+{name}\s*\((.*?)\)\s*->\s*jobject", native_rust, re.S)
+    actual = [re.sub(r"\s+", "", value) for value in split_parameters(declaration.group(1))[2:]] if declaration else []
+    if actual != expected:
+        raise SystemExit(f"suffix Unload JNI {method} signature mismatch")
+
 # The wallet has one current ABI; every other KAGEMUSHA C export is retired.
 native_c_exports = set(re.findall(
     r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(',
@@ -519,6 +598,13 @@ exact("Rust KAGEMUSHA wallet", KAGEMUSHA_WALLET_EXPORTS, {
 })
 exact("C KAGEMUSHA wallet", KAGEMUSHA_WALLET_EXPORTS, header_exports("connect_norito_kagemusha_"))
 native_jni_exports = set(re.findall(r"\b(Java_[A-Za-z0-9_]*)\s*\(", native_rust))
+spartan_prefix = "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_"
+exact("Spartan JNI wallet", {
+    spartan_prefix + method for method in (
+        "install", "prepare", "execute", "output", "verifyPayment", "discard",
+        "beginAccount", "authorizeAccount", "installBlacklist", "creditStatus", "epoch", "activationSettlement", "unloadSettlement", "issueOpenRequest", "time", "confirm",
+    )
+}, {name for name in native_jni_exports if name.startswith(spartan_prefix)})
 exact("current JNI wallet", KAGEMUSHA_WALLET_JNI_EXPORTS,
       native_jni_exports & KAGEMUSHA_WALLET_JNI_EXPORTS)
 exact("current JNI Load original DATA", KAGEMUSHA_LOAD_ORIGINAL_JNI_EXPORTS,
@@ -602,10 +688,23 @@ for name in sorted(rust_transaction_signers):
     ]:
         raise SystemExit(f"C signer {name} fee/private-key argument ordering drift")
 
+def transaction_layout_exports(exports) -> set[str]:
+    return {
+        name
+        for name in exports
+        if name.startswith(("connect_norito_transcode_instruction", "connect_norito_sign_transaction_payload"))
+        or name.startswith("connect_norito_decode_signed_transaction_json")
+    }
+
+
+exact("Rust transaction layout", TRANSACTION_LAYOUT_EXPORTS, transaction_layout_exports(rust_exports("connect_norito_")))
+exact("C transaction layout", TRANSACTION_LAYOUT_EXPORTS, transaction_layout_exports(header_exports("connect_norito_")))
+
 require_signature_parity(
     PRIVACY_EXPORTS
     | SORAFS_REFERENCE_EXPORTS
     | DETACHED_EXPORTS
+    | TRANSACTION_LAYOUT_EXPORTS
     | RETAIL_EXPORTS
     | PRIVATE_SETTLEMENT_EXPORTS
     | KAGEMUSHA_WALLET_EXPORTS
@@ -640,8 +739,23 @@ for rust_name, value, header_name in (
         "-506",
         "CONNECT_NORITO_ERR_RETAIL_FEE_ASSESSMENT",
     ),
+    ("ERR_WIRE_LAYOUT", "-515", "CONNECT_NORITO_ERR_WIRE_LAYOUT"),
+    ("ERR_INSTRUCTION_UNREGISTERED", "-516", "CONNECT_NORITO_ERR_INSTRUCTION_UNREGISTERED"),
+    ("ERR_INSTRUCTION_PAYLOAD", "-517", "CONNECT_NORITO_ERR_INSTRUCTION_PAYLOAD"),
+    ("ERR_TRANSACTION_ARCHIVE", "-518", "CONNECT_NORITO_ERR_TRANSACTION_ARCHIVE"),
 ):
     require(rf"const\s+{rust_name}\s*:\s*c_int\s*=\s*{value}\s*;", rust, rust_name)
+    require(rf"#define\s+{header_name}\s+{value}(?:\s|$)", header, header_name)
+
+# Explicit layout and archive selectors: one C name per Rust selector, never inferred.
+for rust_name, value, header_name in (
+    ("LAYOUT_CURRENT", "0", "CONNECT_NORITO_LAYOUT_CURRENT"),
+    ("LAYOUT_DENSE", "1", "CONNECT_NORITO_LAYOUT_DENSE"),
+    ("FORMAT_VERSIONED", "0", "CONNECT_NORITO_TX_FORMAT_VERSIONED"),
+    ("FORMAT_BARE", "1", "CONNECT_NORITO_TX_FORMAT_BARE"),
+    ("FORMAT_FRAMED", "2", "CONNECT_NORITO_TX_FORMAT_FRAMED"),
+):
+    require(rf"const\s+{rust_name}\s*:\s*c_uchar\s*=\s*{value}\s*;", rust, rust_name)
     require(rf"#define\s+{header_name}\s+{value}(?:\s|$)", header, header_name)
 
 for name, expected in {
@@ -706,7 +820,7 @@ print(
     "[connect-norito-header] ABI 33 synchronized: "
     f"{len(PRIVACY_EXPORTS)} privacy, "
     f"{len(SORAFS_REFERENCE_EXPORTS)} SoraFS, {len(DETACHED_EXPORTS)} detached, "
-    f"{len(RETAIL_EXPORTS)} retail-fee, "
+    f"{len(TRANSACTION_LAYOUT_EXPORTS)} transaction-layout, {len(RETAIL_EXPORTS)} retail-fee, "
     f"{len(PRIVATE_SETTLEMENT_EXPORTS)} private-settlement, "
     f"{len(KAGEMUSHA_WALLET_EXPORTS)} KAGEMUSHA wallet, "
     f"and {len(TRANSACTION_SIGNER_EXPORTS)} transaction-signer exports"
@@ -779,6 +893,7 @@ make_negative_workspace() {
   cp "${RUST_LIB}" "${tmp}/lib.rs"
   cp "${PRIVATE_SETTLEMENT_RUST}" "${tmp}/private_settlement_ffi.rs"
   cp "${PLATFORM_JNI_RUST}" "${tmp}/platform_jni.rs"
+  cp "${ROOT_DIR}/crates/connect_norito_bridge/src/transaction_layout.rs" "${tmp}/transaction_layout.rs"
   cp "${ROOT_DIR}/crates/connect_norito_bridge/src/privacy_construction.rs" "${tmp}/privacy_construction.rs"
   cp -R "${PLATFORM_JNI_RUST%.rs}" "${tmp}/platform_jni"
   cp "${ROOT_DIR}/crates/connect_norito_bridge/src/kagemusha_wallet_ffi.rs" "${tmp}/kagemusha_wallet_ffi.rs"
@@ -842,6 +957,16 @@ if [[ "${MODE}" == --self-test-* ]]; then
   expected_diagnostic=""
 
   case "${MODE}" in
+    --self-test-bad-spartan-account-signature-length)
+      replace_regex_once "${tmp}/kagemusha_wallet_ffi/spartan.rs" \
+        '(fn connect_norito_kagemusha_spartan_authorize_account_v1\(.*?length: )usize' '\1u32'
+      expected_diagnostic="Rust/C FFI signature mismatch for connect_norito_kagemusha_spartan_authorize_account_v1"
+      ;;
+    --self-test-bad-transaction-layout-selector)
+      replace_regex_once "${tmp}/transaction_layout.rs" \
+        '(fn connect_norito_transcode_instruction_v1\(.*?from_layout: )c_uchar' '\1c_ulong'
+      expected_diagnostic="Rust/C FFI signature mismatch for connect_norito_transcode_instruction_v1"
+      ;;
     --self-test-bad-wallet-observe-selector)
       replace_regex_once "${tmp}/kagemusha_wallet_ffi/observation.rs" \
         '(fn connect_norito_kagemusha_wallet_observe_v1\(.*?selector: )u32' '\1u64'
@@ -999,9 +1124,9 @@ if [[ "${MODE}" == --self-test-* ]]; then
       expected_diagnostic="Rust request-bound review layout mismatch"
       ;;
     --self-test-retired-wallet-reviewed-execute-request-id)
-      replace_once "${tmp_header}" \
-        'uint64_t token, connect_norito_kagemusha_wallet_result_v1 *out);' \
-        'uint64_t token, const uint8_t *request_id32, connect_norito_kagemusha_wallet_result_v1 *out);'
+      replace_regex_once "${tmp_header}" \
+        '(connect_norito_kagemusha_wallet_execute_reviewed_v1\(.*?uint64_t token, )' \
+        '\1const uint8_t *request_id32, '
       expected_diagnostic="retired execute-time reviewed request ID or parameter drift"
       ;;
     --self-test-bad-wallet-review-jni-request-id)

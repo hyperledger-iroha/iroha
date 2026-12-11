@@ -9,6 +9,7 @@ use ivm::{
     EmbeddedContractInterfaceV1, EmbeddedEntrypointDescriptor, EmbeddedStateDescriptor,
     EmbeddedStateType, IVM, IVMHost, PointerType, ProgramMetadata, VMError, syscalls,
 };
+use ivm_abi::error::VmTrap;
 use std::convert::TryFrom;
 fn make_tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(7 + payload.len() + 32);
@@ -24,9 +25,31 @@ fn make_tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
 fn preload_input(vm: &mut IVM, _offset: u64, blob: &[u8]) -> u64 {
     vm.alloc_input_tlv(blob).expect("allocate input TLV")
 }
+/// Canonical durable-state record of one declared `Bytes` map key carrying a Blob pointer.
+fn bytes_key_record(payload: &[u8]) -> Vec<u8> {
+    use ivm::state_value::{
+        StateValueAtomV1, StateValueRecordV1, state_value_schema_for_embedded_type_v1,
+        state_value_schema_hash_v1,
+    };
+    let schema = state_value_schema_for_embedded_type_v1(&EmbeddedStateType::Bytes)
+        .expect("Bytes is a declarable map key type");
+    let schema_payload = norito::encode_canonical(&schema).expect("encode key schema");
+    let record = StateValueRecordV1 {
+        schema_hash: state_value_schema_hash_v1(&schema_payload),
+        atoms: vec![StateValueAtomV1::Pointer(make_tlv(
+            PointerType::Blob,
+            payload,
+        ))],
+    };
+    norito::encode_canonical(&record).expect("encode canonical key record")
+}
 fn load_metadata(vm: &mut IVM) {
-    vm.load_program(&ProgramMetadata::default().encode())
-        .expect("load metadata");
+    vm.load_program_for_profile(
+        &ProgramMetadata::default().encode(),
+        ivm::IvmProfileId::declared(&ProgramMetadata::default().encode())
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("load metadata");
     assert_eq!(vm.abi_version(), 1, "default metadata should set ABI v1");
     assert!(
         ivm::syscalls::is_syscall_allowed(vm.syscall_policy(), syscalls::SYSCALL_JSON_ENCODE),
@@ -34,6 +57,10 @@ fn load_metadata(vm: &mut IVM) {
     );
 }
 fn load_state_map_metadata(vm: &mut IVM, name: &str, key: EmbeddedStateType) {
+    use ivm_abi::baseline::{
+        encoding::wide,
+        instruction::wide::{arithmetic, control, memory},
+    };
     let interface = EmbeddedContractInterfaceV1 {
         events: Vec::new(),
         enum_types: Vec::new(),
@@ -77,17 +104,24 @@ fn load_state_map_metadata(vm: &mut IVM, name: &str, key: EmbeddedStateType) {
         error_messages: Vec::new(),
         error_types: Vec::new(),
     };
-    let mut artifact = ProgramMetadata::default().encode();
+    // The CNTR binds the ABI V1 (baseline) surface hash, so the contract is a baseline artifact:
+    // the 49-byte baseline header with a positive cycle bound and the baseline encodings.
+    let mut artifact = ProgramMetadata {
+        max_cycles: 1_000,
+        ..ProgramMetadata::default()
+    }
+    .encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
     artifact.extend_from_slice(&interface.encode_section());
     for instruction in [
-        ivm::encoding::wide::encode_store(ivm::instruction::wide::memory::STORE64, 12, 0, 0),
-        ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 10, 12, 0),
-        ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 11, 0, 1),
-        ivm::encoding::wide::encode_rr(ivm::instruction::wide::control::JALR, 0, 1, 0),
+        wide::encode_store(memory::STORE64, 12, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+        // The baseline protected return is the register form of `JALR`.
+        wide::encode_rr(control::JALR, 0, 1, 0),
     ] {
         artifact.extend_from_slice(&instruction.to_le_bytes());
     }
-    vm.load_program(&artifact)
+    vm.load_program_for_profile(&artifact, ivm::IvmProfileId::BASELINE_ABI_V1)
         .expect("load schema-bound StateMap metadata");
 }
 #[test]
@@ -192,7 +226,7 @@ fn production_schema_host_rejects_unknown_and_malformed_inputs_for_canonical_sys
     vm.set_register(11, json_ptr);
     assert!(matches!(
         host.syscall(syscalls::SYSCALL_SCHEMA_ENCODE, &mut vm),
-        Err(VMError::NoritoInvalid)
+        Err(VMError::Trap(VmTrap::NoritoInvalid))
     ));
     assert_eq!(vm.register(10), schema_ptr);
     assert_eq!(vm.register(11), json_ptr);
@@ -211,7 +245,7 @@ fn production_schema_host_rejects_unknown_and_malformed_inputs_for_canonical_sys
         vm.set_register(11, bytes_ptr);
         assert!(matches!(
             host.syscall(syscalls::SYSCALL_SCHEMA_DECODE, &mut vm),
-            Err(VMError::NoritoInvalid)
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
         assert_eq!(vm.register(10), schema_ptr);
         assert_eq!(vm.register(11), bytes_ptr);
@@ -244,7 +278,8 @@ fn build_path_key_norito_appends_canonical_key_bytes() {
         let base: Name = "kv".parse().unwrap();
         let base_bytes = norito::to_bytes(&base).expect("encode base name");
         let base_ptr = preload_input(&mut vm, 0, &make_tlv(PointerType::Name, &base_bytes));
-        let key = make_tlv(PointerType::Blob, &payload);
+        // A map key is the canonical durable record of its declared CNTR key type.
+        let key = bytes_key_record(&payload);
         let key_ptr = preload_input(&mut vm, 256, &make_tlv(PointerType::NoritoBytes, &key));
         vm.set_register(10, base_ptr);
         vm.set_register(11, key_ptr);

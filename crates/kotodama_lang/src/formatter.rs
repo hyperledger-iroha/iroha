@@ -158,7 +158,8 @@ enum Role {
     GenericClose,
     /// `{` of the given layout family.
     Brace(BraceKind),
-    /// `(` of a call argument list or fixture action; may break one item per line.
+    /// `(` of a call argument list, specification clause or fixture action; may break one item
+    /// per line.
     BreakableParen,
     /// `(` of a declaration's parameter list; breaks before anything else in the header.
     ParamParen,
@@ -173,6 +174,11 @@ enum Role {
     AttributeEnd,
     /// `}` ending a declaration item.
     ItemBlockEnd,
+    /// First token of a `requires`, `ensures` or loop `invariant` clause, which starts a line one
+    /// level below its signature or loop header.
+    ClauseStart,
+    /// `)` ending a specification clause.
+    ClauseEnd,
 }
 /// Formatter-relevant syntax roles keyed by token start offset.
 #[derive(Default)]
@@ -188,6 +194,10 @@ struct SyntaxRoles {
     trigger_bodies: BTreeSet<u32>,
     /// Opening parentheses of fixture actions.
     fixture_actions: BTreeSet<u32>,
+    /// First tokens of specification clauses.
+    clause_starts: BTreeSet<u32>,
+    /// Closing parentheses of specification clauses.
+    clause_ends: BTreeSet<u32>,
 }
 impl SyntaxRoles {
     fn collect(root: &GreenNode) -> Self {
@@ -217,6 +227,26 @@ impl SyntaxRoles {
                 roles.braces.insert(start, kind);
             }
             match node.kind {
+                SyntaxKind::RequiresClause
+                | SyntaxKind::EnsuresClause
+                | SyntaxKind::LoopInvariant => {
+                    if let Some(start) = direct(SyntaxKind::Ident) {
+                        roles.clause_starts.insert(start);
+                    }
+                    if let Some(start) = direct(SyntaxKind::LParen) {
+                        roles.breakable_parens.insert(start);
+                    }
+                    if let Some(end) =
+                        last_significant_token(node).filter(|end| end.kind == SyntaxKind::RParen)
+                    {
+                        roles.clause_ends.insert(end.range.start);
+                    }
+                }
+                SyntaxKind::ProveStmt | SyntaxKind::InvariantItem => {
+                    if let Some(start) = direct(SyntaxKind::LParen) {
+                        roles.breakable_parens.insert(start);
+                    }
+                }
                 SyntaxKind::ArgumentList => {
                     if let Some(start) = direct(SyntaxKind::LParen) {
                         roles.breakable_parens.insert(start);
@@ -398,6 +428,8 @@ fn prepare_tokens<'source>(
             SyntaxKind::Hash if roles.attribute_starts.contains(&start) => Role::AttributeStart,
             SyntaxKind::RBracket if roles.attribute_ends.contains(&start) => Role::AttributeEnd,
             SyntaxKind::RBrace if roles.item_ends.contains(&start) => Role::ItemBlockEnd,
+            SyntaxKind::Ident if roles.clause_starts.contains(&start) => Role::ClauseStart,
+            SyntaxKind::RParen if roles.clause_ends.contains(&start) => Role::ClauseEnd,
             SyntaxKind::Less if in_type(start) && previous_kind == Some(SyntaxKind::Ident) => {
                 open_generics = open_generics.saturating_add(1);
                 Role::GenericOpen
@@ -966,6 +998,8 @@ struct Printer<'tokens, 'source> {
     line_comment_open: bool,
     /// Statements and list members currently being printed, innermost last.
     regions: Vec<Region>,
+    /// Group depth of each signature or loop header whose clauses are being printed.
+    clauses: Vec<usize>,
     overflowed: bool,
 }
 /// One statement, condition or list member that starts a line.
@@ -1045,12 +1079,14 @@ impl<'tokens, 'source> Printer<'tokens, 'source> {
             group_start: false,
             line_comment_open: false,
             regions: Vec::new(),
+            clauses: Vec::new(),
             overflowed: false,
         }
     }
     fn print(mut self) -> Option<String> {
         for index in 0..self.tokens.len() {
             let token = self.tokens[index];
+            self.enter_clauses(index);
             self.enter_token(index);
             match (token.kind, token.role) {
                 (
@@ -1085,6 +1121,32 @@ impl<'tokens, 'source> Printer<'tokens, 'source> {
             self.push_raw("\n");
         }
         (!self.overflowed).then_some(self.output)
+    }
+    /// Lay out specification clauses: one per line, indented one level below the signature or loop
+    /// header, followed by the body brace on its own line.
+    fn enter_clauses(&mut self, index: usize) {
+        let token = self.tokens[index];
+        let depth = self.groups.len();
+        let open = self.clauses.last() == Some(&depth);
+        let clause = token.role == Role::ClauseStart;
+        // A comment on its own line above the first clause belongs to the clauses.
+        let leading_comment = !open
+            && token.is_comment()
+            && token.newlines_before != 0
+            && self
+                .next_significant(index)
+                .is_some_and(|next| self.tokens[next].role == Role::ClauseStart);
+        if clause || leading_comment {
+            if !open {
+                self.clauses.push(depth);
+                self.indent = self.indent.saturating_add(1);
+            }
+            self.pending_newlines = self.pending_newlines.max(1);
+        } else if open && token.role == Role::Brace(BraceKind::Block) {
+            self.clauses.pop();
+            self.indent = self.indent.saturating_sub(1);
+            self.pending_newlines = self.pending_newlines.max(1);
+        }
     }
     /// Track statement regions: finish those ending here, start one at a new line, and apply a
     /// continuation break before this token when its region requires one.
@@ -1196,6 +1258,10 @@ impl<'tokens, 'source> Printer<'tokens, 'source> {
             let token = &self.tokens[index];
             match (token.kind, token.role) {
                 (SyntaxKind::Semicolon | SyntaxKind::Comma, _) if depth == 0 => {
+                    end = index;
+                    break;
+                }
+                (_, Role::ClauseStart) if depth == 0 && index != start => {
                     end = index;
                     break;
                 }
@@ -1449,7 +1515,20 @@ impl<'tokens, 'source> Printer<'tokens, 'source> {
         if token.newlines_before >= 2 {
             count = 2;
         }
-        if closer || self.group_start || self.last_role == Role::AttributeEnd {
+        // Clauses form one block with their signature and body brace: no blank lines between them.
+        let in_clauses = self.clauses.last() == Some(&self.groups.len());
+        let clause_body = token.role == Role::Brace(BraceKind::Block)
+            && self.tokens[..index]
+                .iter()
+                .rev()
+                .find(|token| !token.is_comment())
+                .is_some_and(|token| token.role == Role::ClauseEnd);
+        if closer
+            || self.group_start
+            || self.last_role == Role::AttributeEnd
+            || in_clauses
+            || clause_body
+        {
             count = 1;
         }
         self.pending_newlines = 0;
@@ -1836,6 +1915,10 @@ impl<'tokens, 'source> Printer<'tokens, 'source> {
                 return false;
             }
         }
+        // Nothing follows a clause on its line.
+        if self.tokens[close].role == Role::ClauseEnd {
+            return true;
+        }
         // A declaration head keeps measuring through its return type and `authorize(...)`, so the
         // parameter list is the first thing to break.
         let header = self.tokens[open].role == Role::ParamParen;
@@ -1843,7 +1926,10 @@ impl<'tokens, 'source> Printer<'tokens, 'source> {
         let region = self.regions.last();
         for index in close.saturating_add(1)..self.tokens.len() {
             let token = &self.tokens[index];
-            if depth == 0 && region.is_some_and(|region| region.break_level(index).is_some()) {
+            if depth == 0
+                && (token.role == Role::ClauseStart
+                    || region.is_some_and(|region| region.break_level(index).is_some()))
+            {
                 break;
             }
             if token.is_comment() {
@@ -2043,7 +2129,7 @@ impl<'printer, 'tokens, 'source> Projection<'printer, 'tokens, 'source> {
             (printer.indent.saturating_mul(INDENT.len()), 0)
         } else {
             (
-                current_line.chars().count(),
+                crate::display_width::end_column(0, current_line),
                 current_line
                     .chars()
                     .rev()
@@ -2072,7 +2158,7 @@ impl<'printer, 'tokens, 'source> Projection<'printer, 'tokens, 'source> {
     }
     fn write(&mut self, text: &str) {
         self.token_start.get_or_insert(self.column);
-        self.column = self.column.saturating_add(text.chars().count());
+        self.column = crate::display_width::end_column(self.column, text);
         self.last_char = text.chars().last().or(self.last_char);
         self.trailing_spaces = text
             .chars()

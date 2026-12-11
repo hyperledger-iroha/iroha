@@ -54,6 +54,7 @@ fn exact_network_governance_ballot_tool(
     let mut tool = iroha_gov_post_tool_with_fields(name, description, path_template, &fields);
     let schema = tool
         .input_schema
+        .source_mut()
         .as_object_mut()
         .expect("governance ballot MCP schema is an object");
     schema.insert("required".to_owned(), norito::json!(["body", "headers"]));

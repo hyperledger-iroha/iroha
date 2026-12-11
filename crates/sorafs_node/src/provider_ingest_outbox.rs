@@ -70,6 +70,10 @@ const PROVIDER_INGEST_SEALED_CHECKPOINT_REVISION_DOMAIN_V1: &[u8] =
 pub const PROVIDER_INGEST_SEALED_CHECKPOINT_RECORD_MAX_OVERHEAD_BYTES_V1: u64 = 1_024;
 const PROVIDER_INGEST_CHECKPOINT_REQUEST_CAPACITY_V1: usize = 1;
 const PROVIDER_INGEST_CHECKPOINT_OPERATION_TIMEOUT_MAX_MS_V1: u64 = 24 * 60 * 60 * 1_000;
+/// Poll interval while no admitted source holds an assigned payload yet.
+///
+/// Bounded by the configured retry delays; the finalized order deadline ends the wait.
+const PROVIDER_INGEST_SOURCE_UNAVAILABLE_DEFER_MS_V1: u64 = 30_000;
 const MAX_CHUNKER_HANDLE_BYTES_V1: usize = 128;
 const MAX_MANIFEST_ID_BYTES_V1: usize = 128;
 static PROVIDER_INGEST_PROCESS_LOCKS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
@@ -2368,6 +2372,52 @@ impl ProviderIngestOutbox {
             })),
         })
     }
+    /// Revalidate the exact preopened owner before the node consumes it. No checkpoint
+    /// is reopened and no new writer or authority is substituted during this handoff.
+    pub(crate) fn revalidate_startup_binding(
+        &self,
+        path: &Path,
+        policy: ProviderIngestOutboxPolicyV1,
+        binding: &ProviderIngestCheckpointProviderBindingV1,
+    ) -> Result<(), ProviderIngestOutboxError> {
+        let absolute = crate::absolute_local_checkpoint_path(path)
+            .map_err(|error| ProviderIngestOutboxError::Checkpoint(error.to_string()))?;
+        crate::reject_unsafe_checkpoint_ancestors(&absolute)
+            .map_err(|error| ProviderIngestOutboxError::Checkpoint(error.to_string()))?;
+        let parent = absolute
+            .parent()
+            .ok_or(ProviderIngestOutboxError::InvalidCheckpoint)?;
+        let name = absolute
+            .file_name()
+            .ok_or(ProviderIngestOutboxError::InvalidCheckpoint)?;
+        let canonical = fs::canonicalize(parent)
+            .map_err(|error| ProviderIngestOutboxError::Checkpoint(error.to_string()))?
+            .join(name);
+        if self.path.as_deref().map(|path| path.as_path()) != Some(canonical.as_path())
+            || self.policy != policy
+            || self
+                .checkpoint_authority
+                .as_ref()
+                .map(|authority| &authority.binding)
+                != Some(binding)
+        {
+            return Err(ProviderIngestOutboxError::InvalidCheckpointProviderBinding);
+        }
+        // lock_state checks the retained writer lock and reads back the same sealed head.
+        drop(self.lock_state()?);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_state_for_testing(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+            && self
+                .writer_lock
+                .as_ref()
+                .zip(other.writer_lock.as_ref())
+                .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
+    }
+
     /// Return the validated policy.
     #[must_use]
     pub const fn policy(&self) -> ProviderIngestOutboxPolicyV1 {
@@ -2721,6 +2771,45 @@ impl ProviderIngestOutbox {
         candidate.active[position].state = StoredProviderIngestStateV1::RetryScheduled {
             next_attempt_at_ms,
             failure_class,
+        };
+        self.persist_candidate(&mut state, candidate)?;
+        Ok(ProviderIngestRetryOutcomeV1::RetryScheduled {
+            attempts,
+            next_attempt_at_ms,
+        })
+    }
+    /// Persist "no admitted source holds this payload yet" without consuming the retry budget.
+    ///
+    /// A newly assigned order has no reachable source until its publisher finishes staging the
+    /// payload on one assigned provider and that provider completes. Charging each poll against
+    /// the bounded budget dead-letters every assigned provider within minutes of any multi-gigabyte
+    /// publication. Each deferral preserves the number of actual failures, including zero for
+    /// a new job, and records the next bounded poll. The finalized order deadline still applies.
+    pub fn defer_source_unavailable(
+        &self,
+        claim: &ProviderIngestSourceClaimV1,
+        now_ms: u64,
+        observed_finalized_cursor: ProviderIngestFinalizedCursorV1,
+    ) -> Result<ProviderIngestRetryOutcomeV1, ProviderIngestOutboxError> {
+        observed_finalized_cursor.validate()?;
+        let mut state = self.lock_state()?;
+        let mut candidate = state.checkpoint.clone();
+        let position = active_position(&candidate, claim.job_id)?;
+        validate_cursor_after_admission(
+            &candidate.active[position].authorization,
+            observed_finalized_cursor,
+        )?;
+        validate_live_claim(&candidate.active[position], claim, now_ms)?;
+        let attempts = candidate.active[position].source_attempts;
+        let delay = PROVIDER_INGEST_SOURCE_UNAVAILABLE_DEFER_MS_V1
+            .max(self.policy.retry_base_delay_ms)
+            .min(self.policy.retry_max_delay_ms);
+        let next_attempt_at_ms = now_ms
+            .checked_add(delay)
+            .ok_or(ProviderIngestOutboxError::TimestampOverflow)?;
+        candidate.active[position].state = StoredProviderIngestStateV1::RetryScheduled {
+            next_attempt_at_ms,
+            failure_class: ProviderIngestFailureClassV1::SourceUnavailable,
         };
         self.persist_candidate(&mut state, candidate)?;
         Ok(ProviderIngestRetryOutcomeV1::RetryScheduled {
@@ -4525,6 +4614,28 @@ impl ProviderIngestOutbox {
         validate_checkpoint_count_snapshot(&state.checkpoint, state.aggregate_counts, self.policy)?;
         Ok(state.aggregate_counts)
     }
+    /// Return the exact immutable admission cursor of every non-terminal job.
+    ///
+    /// A job's current-source checks require its immutable admission anchor to stay resolvable
+    /// in the finalized archive, so archive retention must not move its floor past these. Terminal
+    /// jobs no longer read that anchor.
+    pub fn active_admission_cursors(
+        &self,
+    ) -> Result<Vec<ProviderIngestFinalizedCursorV1>, ProviderIngestOutboxError> {
+        let state = self.lock_state()?;
+        let mut heights = Vec::new();
+        heights
+            .try_reserve_exact(state.checkpoint.active.len())
+            .map_err(|_| ProviderIngestOutboxError::StateUnavailable)?;
+        heights.extend(
+            state
+                .checkpoint
+                .active
+                .iter()
+                .map(|entry| entry.authorization.admission_finalized_cursor),
+        );
+        Ok(heights)
+    }
     /// Return the exact cloned finalized authorization retained for one job.
     ///
     /// This accessor exposes no lease or signer material and returns the same
@@ -5939,7 +6050,9 @@ fn validate_active_state(
             next_attempt_at_ms,
             failure_class,
         } => {
-            if entry.source_attempts == 0
+            // A job can wait for its first admitted source before any fetch has failed.
+            if (entry.source_attempts == 0
+                && *failure_class != ProviderIngestFailureClassV1::SourceUnavailable)
                 || *next_attempt_at_ms == 0
                 || !failure_class.is_source_retryable()
             {
@@ -7516,6 +7629,64 @@ mod tests {
             Err(ProviderIngestOutboxError::InvalidPolicy)
         );
     }
+
+    #[test]
+    fn sealed_restart_preserves_pending_exact_admission_cursor_and_hash() {
+        let directory = tempdir().expect("checkpoint directory");
+        let runtime = Arc::new(TestCheckpointRuntime::new(0x78));
+        let outbox = open_sealed_with_deadline(&directory, Arc::clone(&runtime)).unwrap();
+        let pending = authorization(0x51, 7);
+        outbox.enqueue(pending.clone()).unwrap();
+        outbox.enqueue(authorization(0x51, 8)).unwrap();
+        assert_eq!(
+            outbox.active_admission_cursors().unwrap(),
+            [pending.admission_finalized_cursor()]
+        );
+        drop(outbox);
+        let restored = reopen_sealed_after_worker_release(&directory, runtime).unwrap();
+        assert_eq!(
+            restored.active_admission_cursors().unwrap(),
+            [pending.admission_finalized_cursor()]
+        );
+        assert_eq!(restored.authorization(pending.job_id()).unwrap(), pending);
+    }
+    #[test]
+    fn active_admission_cursors_list_each_active_jobs_first_admission() {
+        let outbox = ProviderIngestOutbox::in_memory(policy()).expect("outbox");
+        assert_eq!(
+            outbox.active_admission_cursors().unwrap(),
+            Vec::<ProviderIngestFinalizedCursorV1>::new()
+        );
+        let first = authorization(0x51, 7);
+        let second = authorization(0x52, 9);
+        outbox.enqueue(first.clone()).expect("first enqueue");
+        outbox.enqueue(second.clone()).expect("second enqueue");
+        // Seeing the same job at a later head does not move its immutable admission anchor.
+        outbox
+            .enqueue(authorization(0x51, 8))
+            .expect("head-advance replay");
+        let mut heights = outbox.active_admission_cursors().unwrap();
+        heights.sort_unstable_by_key(|cursor| cursor.height);
+        assert_eq!(heights, [cursor(7), cursor(9)]);
+        outbox
+            .observe_finalized_snapshot(cursor(10), 1_000)
+            .expect("the cancelling head is observed");
+        outbox
+            .cancel(
+                first.job_id(),
+                cancellation_evidence(
+                    &first,
+                    ProviderIngestCancellationReasonV1::ManifestRetired,
+                    10,
+                ),
+            )
+            .expect("cancel the first job");
+        assert_eq!(
+            outbox.active_admission_cursors().unwrap(),
+            [cursor(9)],
+            "a terminal job no longer pins its admission anchor"
+        );
+    }
     #[test]
     fn stable_job_identity_excludes_advancing_admission_cursor() {
         let outbox = ProviderIngestOutbox::in_memory(policy()).expect("outbox");
@@ -7580,6 +7751,73 @@ mod tests {
         outbox
             .mark_local_stored(&second, 111, manifest_id(&authorization))
             .unwrap();
+    }
+    #[test]
+    fn waiting_for_source_preserves_the_only_failure_attempt_across_restart() {
+        let directory = tempdir().unwrap();
+        let path = checkpoint_path(&directory);
+        let policy = ProviderIngestOutboxPolicyV1 {
+            max_attempts: 1,
+            ..policy()
+        };
+        let authorization = authorization(0x54, 7);
+        let job = authorization.job_id();
+        let next_poll = 101 + policy.retry_max_delay_ms;
+        {
+            let outbox = ProviderIngestOutbox::open(&path, policy).unwrap();
+            outbox.enqueue(authorization).unwrap();
+            let claim = outbox.claim_source(job, owner(1), 100, cursor(7)).unwrap();
+            assert_eq!(
+                outbox
+                    .defer_source_unavailable(&claim, 101, cursor(7))
+                    .unwrap(),
+                ProviderIngestRetryOutcomeV1::RetryScheduled {
+                    attempts: 0,
+                    next_attempt_at_ms: next_poll,
+                }
+            );
+            let mut invalid = outbox.lock_state().unwrap().checkpoint.clone();
+            invalid.active[0].state = StoredProviderIngestStateV1::RetryScheduled {
+                next_attempt_at_ms: next_poll,
+                failure_class: ProviderIngestFailureClassV1::SourceRejected,
+            };
+            assert_eq!(
+                validate_checkpoint(&invalid, policy),
+                Err(ProviderIngestOutboxError::InvalidCheckpoint)
+            );
+        }
+        let outbox = ProviderIngestOutbox::open(&path, policy).unwrap();
+        assert!(matches!(
+            outbox.status(job).unwrap().state,
+            ProviderIngestDeliveryStateV1::RetryScheduled {
+                attempts: 0,
+                next_attempt_at_ms,
+                failure_class: ProviderIngestFailureClassV1::SourceUnavailable,
+            } if next_attempt_at_ms == next_poll
+        ));
+        let claim = outbox
+            .claim_source(job, owner(2), next_poll, cursor(8))
+            .unwrap();
+        assert_eq!(
+            outbox
+                .schedule_source_retry(
+                    &claim,
+                    next_poll + 1,
+                    cursor(8),
+                    ProviderIngestFailureClassV1::SourceRejected,
+                )
+                .unwrap(),
+            ProviderIngestRetryOutcomeV1::DeadLettered
+        );
+        assert!(matches!(
+            outbox.status(job).unwrap().state,
+            ProviderIngestDeliveryStateV1::DeadLetter {
+                attempts: 1,
+                reason: ProviderIngestDeadLetterReasonV1::RetryExhausted,
+                last_failure_class: ProviderIngestFailureClassV1::SourceRejected,
+                ..
+            }
+        ));
     }
     #[test]
     fn claim_next_source_is_sequence_ordered_and_single_flight() {

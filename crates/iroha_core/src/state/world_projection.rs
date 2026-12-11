@@ -178,7 +178,7 @@ impl WorldDeltaBuilder {
         Ok(())
     }
 
-    fn append_cell_with<V: Value, C: Send + Sync + 'static>(
+    fn append_cell_with<V: mv::CellValue, C: Send + Sync + 'static>(
         &mut self,
         name: &'static str,
         cell: &CellField<'_, V, C>,
@@ -304,7 +304,10 @@ impl WorldBlock<'_> {
         Ok(identities)
     }
 
-    fn project_world<P: WorldProjection>(&self, builder: &mut P) -> Result<(), P::Error> {
+    pub(in crate::state) fn project_world<P: WorldProjection>(
+        &self,
+        builder: &mut P,
+    ) -> Result<(), P::Error> {
         with_world_overlay_fields!(append_world_fields, self, builder);
         Ok(())
     }

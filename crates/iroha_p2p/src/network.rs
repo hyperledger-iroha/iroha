@@ -803,6 +803,52 @@ pub fn materialized_signed_data_frame_len_for_test<T: Pload>(
     crate::peer::materialized_data_message_wire_len(relay).map_err(Error::NoritoCodec)
 }
 
+/// Encode a one-hop unsigned record with the same encoder as the TCP credit stream.
+///
+/// # Errors
+/// Returns the receive-credit encoder's error if serialization fails.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn link_record_for_test<T: Pload>(
+    origin: PeerId,
+    target: Option<PeerId>,
+    payload: T,
+) -> Result<Vec<u8>, Error> {
+    let relay = RelayMessage::new_link(
+        origin,
+        target.map_or(RelayTarget::Broadcast, RelayTarget::Direct),
+        1,
+        payload,
+    );
+    let mut plaintext = Vec::new();
+    crate::peer::receive_credit_encode(&relay, &mut plaintext)?;
+    Ok(plaintext)
+}
+
+/// Encode an origin-authenticated receive-credit record for conformance with other implementations.
+///
+/// The original signer and the ingress verifier share the production relay commitment.
+/// The caller supplies its test key and passes the resulting bytes to a local evidence reader.
+///
+/// # Errors
+/// Returns the production signer, verifier or receive-credit encoder error.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn signed_link_record_for_test<T: Pload>(
+    origin: &KeyPair,
+    target: Option<PeerId>,
+    payload: T,
+) -> Result<Vec<u8>, Error> {
+    let relay = RelayMessage::try_new(
+        origin,
+        target.map_or(RelayTarget::Broadcast, RelayTarget::Direct),
+        1,
+        payload,
+    )?;
+    relay.verify_origin_signature()?;
+    let mut plaintext = Vec::new();
+    crate::peer::receive_credit_encode(&relay, &mut plaintext)?;
+    Ok(plaintext)
+}
+
 /// Decode a genuinely signed relay under its production inbound payload limits.
 ///
 /// This exercises the owned relay and payload graph without starting a peer.
@@ -6353,8 +6399,6 @@ pub struct ConfiguredPeerBatch {
 // NOTE: safety/high/low network queues are bounded by configuration. The
 // authoritative-consensus safety channel is independent so auxiliary control
 // traffic cannot consume its admission capacity.
-#[derive(derive_more::Debug)]
-#[debug("core::any::type_name::<Self>()")]
 pub struct NetworkBaseHandle<T: Pload, E: Enc> {
     /// Sender to subscribe for messages received form other peers in the network
     subscribe_to_peers_messages_sender: mpsc::Sender<Subscriber<T>>,
@@ -6422,6 +6466,11 @@ pub struct NetworkBaseHandle<T: Pload, E: Enc> {
     subscriber_queue_cap: core::num::NonZeroUsize,
     /// Encryptor used by the network
     _encryptor: core::marker::PhantomData<E>,
+}
+impl<T: Pload, E: Enc> core::fmt::Debug for NetworkBaseHandle<T, E> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("core::any::type_name::<Self>()")
+    }
 }
 impl<T: Pload, E: Enc> Clone for NetworkBaseHandle<T, E> {
     fn clone(&self) -> Self {
@@ -6993,6 +7042,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc + Sync> NetworkBaseHandle<
     /// # Errors
     /// Returns an error for invalid frame/queue geometry, listener binding or
     /// transport setup failures, and incompatible handshake configuration.
+    /// TCP listener preparation errors include both configured endpoints and their origins.
     #[log(skip(identity_keys, shutdown_signal))]
     #[expect(
         clippy::large_types_passed_by_value,
@@ -7843,7 +7893,23 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc + Sync> NetworkBaseHandle<
             Arc::clone(&preauth_capacity),
             shutdown_signal.clone(),
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            Error::BindListener { error, .. } => Error::BindListener {
+                listen_addr: format!(
+                    "{} ({})",
+                    listen_addr.value(),
+                    listen_addr.clone().into_attachment()
+                ),
+                public_address: format!(
+                    "{} ({})",
+                    public_address.value(),
+                    public_address.clone().into_attachment()
+                ),
+                error,
+            },
+            error => error,
+        })?;
         listener_tasks.push(task);
         let accept_params = AcceptThrottleParams::new(
             AcceptRate {
@@ -9202,7 +9268,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc + Sync> NetworkBaseHandle<
             ValidatorDialControlUpdate::Topology(update),
         );
     }
-    /// Send [`UpdatePeerCapabilities`] message on network actor.
+    /// Send an [`UpdatePeerCapabilities`](crate::UpdatePeerCapabilities) message to the network actor.
     pub fn update_peer_capabilities(&self, capabilities: message::UpdatePeerCapabilities) {
         send_control_update(
             &self.update_peer_capabilities_sender,
@@ -10638,7 +10704,7 @@ mod accept_stream_tests {
         let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
             .expect("create QUIC client endpoint");
         let mut crypto = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("test TLS provider")
@@ -10818,7 +10884,7 @@ mod accept_stream_tests {
         ) -> std::io::Result<()> {
             let tcp = tokio::net::TcpStream::connect(addr).await?;
             let mut client_cfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(std::io::Error::other)?
@@ -10960,31 +11026,45 @@ mod accept_stream_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn start_provides_bind_listener_context_on_failure() {
         use iroha_primitives::addr::socket_addr;
+
+        // Occupy an ephemeral port so the bind failure does not depend on privileges.
+        let blocker = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("TCP blocker bind failed: {error:?}"),
+        };
+        let blocked_addr: iroha_primitives::addr::SocketAddr =
+            blocker.local_addr().expect("blocked TCP address").into();
+        let endpoint = blocked_addr.to_string();
         let key_pair = test_node_key_pair();
         let mut cfg = base_cfg();
-        cfg.address = iroha_config_base::WithOrigin::inline(socket_addr!(127.0.0.1:1));
-        cfg.public_address = iroha_config_base::WithOrigin::inline(socket_addr!(127.0.0.1:1));
+        cfg.address = iroha_config_base::WithOrigin::new(
+            blocked_addr,
+            iroha_config_base::ParameterOrigin::custom("test listen configuration".to_owned()),
+        );
+        cfg.public_address = iroha_config_base::WithOrigin::new(
+            socket_addr!(192.0.2.1:1337),
+            iroha_config_base::ParameterOrigin::custom("test public configuration".to_owned()),
+        );
         let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
         let result = start_test_network(key_pair, cfg, shutdown).await;
         match result {
             Err(Error::BindListener {
                 listen_addr,
                 public_address,
-                ..
+                error,
             }) => {
-                assert!(
-                    listen_addr.contains("127.0.0.1:1"),
-                    "listen address should mention configured endpoint; got {listen_addr}"
+                assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+                assert_eq!(
+                    listen_addr,
+                    format!("{endpoint} (config origin: test listen configuration)")
                 );
-                assert!(
-                    public_address.contains("127.0.0.1:1"),
-                    "public address should mention configured endpoint; got {public_address}"
+                assert_eq!(
+                    public_address,
+                    "192.0.2.1:1337 (config origin: test public configuration)"
                 );
             }
-            Err(Error::Io(_)) => {
-                // Likely running in a sandbox that forbids sockets; skip.
-            }
-            Ok(_) => panic!("expected bind failure due to privileged port"),
+            Ok(_) => panic!("expected bind failure for occupied TCP port"),
             Err(e) => panic!("unexpected error: {e:?}"),
         }
     }
@@ -11148,7 +11228,7 @@ mod accept_stream_tests {
             }
         };
         let mut crypto = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("test TLS provider")
@@ -11467,7 +11547,7 @@ where
     let transport_binding = crate::transport::certificate_fingerprint(cert_der.as_ref());
     let priv_key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
     let mut tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(std::io::Error::other)?
@@ -11984,7 +12064,7 @@ where
     )
     .clone_key();
     let mut server_cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(std::io::Error::other)?
@@ -11993,7 +12073,13 @@ where
     .map_err(|e| std::io::Error::other(format!("tls config: {e}")))?;
     server_cfg.alpn_protocols = vec![crate::transport::P2P_ALPN.to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
-    let listener = prepare_tcp_listener(addr, prebound_listener).await?;
+    let listener = prepare_tcp_listener(addr, prebound_listener)
+        .await
+        .map_err(|error| Error::BindListener {
+            listen_addr: addr.to_string(),
+            public_address: public_address.to_string(),
+            error: Arc::new(error),
+        })?;
     let id_alloc = NEXT_TLS_CONN_ID.get_or_init(|| std::sync::atomic::AtomicU64::new(1 << 59));
     let task = tokio::spawn(async move {
         let mut children = tokio::task::JoinSet::new();

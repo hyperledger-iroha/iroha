@@ -658,10 +658,16 @@ The version-3 phase tags are `0 Entry`, `1 PointerHeader`,
 `8 OutputSerialization`. Every tag names work that a production numeric path
 can actually reach; V1 has no reserved or quote-only staged phases.
 
-Every ABI V1 numeric syscall number requires the wide `SYSTEM`/`SCALLX`
-instruction. Executing that instruction costs 5 gas before syscall admission
-or staged dispatch. That opcode cost is part of total VM gas, but is
-deliberately outside the numeric staged-call formula below. Therefore:
+Both ABI V1 engines carry the full numeric syscall number in bits 23–0.
+The baseline engine uses `SYSTEM` (opcode `0x62`) because the numeric identifiers
+exceed the 8-bit range of its `SCALL`. The C10 engine uses `SCALL` (opcode
+`0x60`). For example, `INT_FROM_I64` (`0x010100`) has instruction word
+`0x62010100` on baseline and `0x60010100` on C10.
+[IVM baseline and C10 profiles](runtime/ivm_baseline_and_c10_profiles.md)
+
+Each engine debits 5 gas for the instruction before syscall admission or
+staged dispatch. Total VM gas includes that charge separately from numeric
+staging.
 
 ```text
 total_vm_gas_for_one_numeric_call = 5 + completed_numeric_stage_gas
@@ -687,7 +693,7 @@ recoverable arithmetic fault has no output charge. The operational state
 machine is:
 
 ```text
-execute_numeric_scallx(call):
+execute_numeric_scall(call):
     debit 5                         # ordinary VM instruction gas
     staged_debit(Entry, 384)
     initialize the staged context and validate syscall privacy
@@ -771,7 +777,7 @@ framing/authentication/publication pipelines. A failing
 numeric syscall with an invalid zero pointer separately measures the entry,
 dispatch/control, and seven-byte pointer-header boundary without performing
 payload work. Its calibration denominator is the staged `384 + 7` gas; the
-generic five-gas `SCALLX` instruction charge is asserted against the VM's total
+five-gas syscall instruction charge is asserted against the VM's total
 consumption but excluded from that denominator, so it cannot hide an
 underpriced numeric entry phase. For each supported
 baseline hardware tier, maintainers compare median time per declared work cell

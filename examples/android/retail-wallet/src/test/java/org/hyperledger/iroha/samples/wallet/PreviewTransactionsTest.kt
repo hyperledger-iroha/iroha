@@ -20,7 +20,7 @@ class PreviewTransactionsTest {
         val signed = PreviewTransactions.sign(signer, "example", "offline preview")
         val decoded = NoritoJavaCodecAdapter(AccountAddress.DEFAULT_I105_DISCRIMINANT)
             .decodeTransaction(signed.encodedPayload())
-        assertEquals(AccountAddress.fromAccount(signer.publicKey().copyOfRange(12, 44), "ed25519")
+        assertEquals(AccountAddress.fromAccount(signer.publicKey(), "ed25519")
             .toI105Default(), decoded.authority)
         assertTrue(decoded.networkId.bytes().contentEquals(ByteArray(32).also { it[31] = 1 }))
         assertTrue(decoded.executable is Executable.Instructions)
@@ -31,9 +31,10 @@ class PreviewTransactionsTest {
 
     @Test
     fun `preview refuses an ambiguous signer key encoding`() {
+        // An SPKI-wrapped key (44 bytes) is not the raw key the account is derived from.
         val signer = object : Signer {
             override fun algorithm() = "Ed25519"
-            override fun publicKey() = ByteArray(32)
+            override fun publicKey() = ByteArray(44)
             override fun sign(message: ByteArray): ByteArray = error("invalid signer must not sign")
         }
         assertFailsWith<IllegalArgumentException> { PreviewTransactions.sign(signer, "example", "preview") }

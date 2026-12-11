@@ -16,6 +16,8 @@ This guide describes transparent Native AMX/AXT. The governed, default-off
 notes, auditor-only capsule decryption, exact four-validator committees, and a
 dedicated release-evidence contract; see `private_settlement.md`.
 
+The native AMX Lean proofs cover agreement across participant roots, decision expiry, retention of decision authority through committee handoffs and conditional settlement. They include an execution where a permanent destination-policy veto keeps a committed leg in escrow. [Theorems and progress assumptions](../formal/lean/README.md#native-amx)
+
 The proposed exact-consent `SettleAtomic` batch, its complete movement receipts,
 and the matched confidential/transparent benchmark contract are specified in
 [`native_atomic_settlement.md`](native_atomic_settlement.md). Native compilation
@@ -403,9 +405,9 @@ alongside `koto check` when publishing UAIDs so the generated R/W summary is
 captured in the validation evidence bundle.
 
 The durable-state control-flow proof is conservative around indirect branches:
-every reachable `JR` or `JALR` makes the exact-access analysis incomplete except
+every reachable `JALR` makes the exact-access analysis incomplete except
 the canonical protected return `JALR x0, x1, 0`. Prepared execution authenticates
-that one terminal edge with strict return-stack integrity. A `JR`, non-zero link
+that one terminal edge with strict return-stack integrity. A non-zero link
 register, different source register, or non-zero immediate remains an
 unauthenticated computed edge and cannot support an exact scheduler access set.
 

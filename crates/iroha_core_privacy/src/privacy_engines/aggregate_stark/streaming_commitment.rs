@@ -31,8 +31,8 @@ pub(super) fn payload_bound_v1() -> Result<usize, AggregateStarkErrorV1> {
         .ok_or(AggregateStarkErrorV1::InvalidLayout)
 }
 
-/// Initial pairs alone need reconstructed original finalizers and serialized
-/// scratch. Selected replay keeps the original scalar bound above.
+/// Initial pairs alone add the fixed paired construction and finalization
+/// workspace per tile row. Selected replay keeps the original scalar bound above.
 pub(super) fn initial_payload_bound_v1() -> Result<usize, AggregateStarkErrorV1> {
     let scalar = payload_bound_v1()?;
     TILE_ROWS
@@ -83,6 +83,7 @@ pub(super) fn first_error_v1(
 }
 
 /// Reduce one complete aligned tile and append precisely its subtree root.
+#[cfg(test)]
 pub(super) fn append_tile_v1(
     accumulator: &mut StreamingMerkleAccumulatorV1,
     nodes: &mut [PrivacyOuterDigestV1],
@@ -207,6 +208,7 @@ pub(super) fn append_retained_subtrees_v1(
 }
 
 /// Tree input remains in exact order; all excess and short streams still fail.
+#[cfg(test)]
 pub(super) fn append_leaves_v1(
     accumulator: &mut StreamingMerkleAccumulatorV1,
     mut leaves: impl Iterator<Item = Result<PrivacyOuterDigestV1, AggregateStarkErrorV1>>,

@@ -55,8 +55,14 @@ fn axt_ordered_transaction_set_retains_authorization_proofs() {
         unreachable!()
     };
     let signer = KeyPair::from_seed(vec![64; 32], Algorithm::Ed25519);
+    let policy = crate::account::MultisigPolicy::new(
+        1,
+        vec![crate::account::MultisigMember::new(signer.public_key().clone(), 1).unwrap()],
+    )
+    .unwrap();
     let signatures = crate::transaction::signed::MultisigSignatures::from_signers(
         transaction.payload(),
+        &policy,
         [signer.private_key()],
     )
     .expect("additional authorization proof");

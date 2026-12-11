@@ -112,6 +112,23 @@ fn account_admission_preserves_discriminants_and_rejects_malformed_controllers()
 }
 
 #[test]
+fn account_public_key_admission_reports_the_address_error_codes() {
+    let key_pair = KeyPair::try_from_seed(vec![0x31; 32], Algorithm::Ed25519).expect("seed");
+    let (_, key) = key_pair.public_key().to_bytes();
+    account_public_key_admit(0x01, &key).expect("an Ed25519 key is admitted");
+    for (curve_id, bytes, code) in [
+        (0xFF, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+        (0x01, vec![0_u8; 32], "ERR_INVALID_PUBLIC_KEY: "),
+    ] {
+        let error = account_public_key_admit(curve_id, &bytes).unwrap_err();
+        assert_eq!(error.kind(), CodecErrorKind::InvalidArgument);
+        assert!(error.to_string().starts_with(code), "{error}");
+    }
+    assert!(account_public_key_admit(0x01, &key[..31]).is_err());
+    assert!(account_public_key_admit(0x01, &[]).is_err());
+}
+
+#[test]
 fn instruction_frames_and_archives_preserve_existing_golden_bytes() {
     let _network = ChainDiscriminantGuard::enter(FIXTURE_NETWORK_PREFIX);
     for source in [
@@ -1694,5 +1711,93 @@ fn artifact_registry_instructions_bind_full_width_dataspace_without_hash_only_al
                 .insert("dataspace_id".into(), malformed);
             assert_strict_rejection(&object([(name.as_str(), invalid)]));
         }
+    }
+}
+
+#[test]
+fn dense_instruction_frames_and_archives_roundtrip_with_explicit_layout() {
+    use norito::core::WireLayout;
+    let source = text(&object([("CancelAssetLock", cancel_payload())]));
+    for layout in [WireLayout::Compact, WireLayout::Dense] {
+        let frame =
+            encode_instruction_frame_with_layout(&source, FIXTURE_NETWORK_PREFIX, layout).unwrap();
+        let archive =
+            encode_instruction_archive_with_layout(&source, FIXTURE_NETWORK_PREFIX, layout)
+                .unwrap();
+        let frame_json =
+            decode_instruction_frame_with_layout(&frame, FIXTURE_NETWORK_PREFIX, layout).unwrap();
+        let archive_json =
+            decode_instruction_archive_with_layout(&archive, FIXTURE_NETWORK_PREFIX, layout)
+                .unwrap();
+        assert_eq!(frame_json, archive_json);
+        assert_eq!(
+            encode_instruction_frame_with_layout(&frame_json, FIXTURE_NETWORK_PREFIX, layout)
+                .unwrap(),
+            frame
+        );
+        assert_eq!(
+            encode_instruction_archive_with_layout(&archive_json, FIXTURE_NETWORK_PREFIX, layout)
+                .unwrap(),
+            archive
+        );
+        let opposite = if layout == WireLayout::Dense {
+            WireLayout::Compact
+        } else {
+            WireLayout::Dense
+        };
+        assert!(
+            decode_instruction_frame_with_layout(&frame, FIXTURE_NETWORK_PREFIX, opposite).is_err()
+        );
+        assert!(
+            decode_instruction_archive_with_layout(&archive, FIXTURE_NETWORK_PREFIX, opposite)
+                .is_err()
+        );
+        assert!(
+            decode_instruction_archive_with_layout(
+                &archive[..archive.len() - 1],
+                FIXTURE_NETWORK_PREFIX,
+                layout
+            )
+            .is_err()
+        );
+        let mut trailing = archive;
+        trailing.push(0);
+        assert!(
+            decode_instruction_archive_with_layout(&trailing, FIXTURE_NETWORK_PREFIX, layout)
+                .is_err()
+        );
+        let mut unknown_minor = frame;
+        unknown_minor[5] = 2;
+        assert!(
+            decode_instruction_frame_with_layout(&unknown_minor, FIXTURE_NETWORK_PREFIX, layout)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn explicit_layout_archives_restore_the_callers_dense_scope() {
+    let input = text(&object([("CancelAssetLock", cancel_payload())]));
+    let _outer = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Dense);
+    for layout in [
+        norito::core::WireLayout::Compact,
+        norito::core::WireLayout::Dense,
+    ] {
+        let archive =
+            encode_instruction_archive_with_layout(&input, FIXTURE_NETWORK_PREFIX, layout)
+                .expect("typed archive");
+        decode_instruction_archive_with_layout(&archive, FIXTURE_NETWORK_PREFIX, layout)
+            .expect("typed decode");
+        assert_eq!(
+            norito::core::effective_layout(),
+            norito::core::WireLayout::Dense
+        );
+        assert!(
+            decode_instruction_archive_with_layout(&[1], FIXTURE_NETWORK_PREFIX, layout).is_err()
+        );
+        assert_eq!(
+            norito::core::effective_layout(),
+            norito::core::WireLayout::Dense
+        );
     }
 }

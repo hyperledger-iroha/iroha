@@ -11,6 +11,10 @@ Purpose:
 Prerequisites:
   Python 3.11+. No third party Python packages are required.
 
+  To check populated native payments, install the same-revision offline decoder
+  with ``cargo install --locked --path crates/iroha_torii --features iso-native-payment-verifier --bin iroha-verify-iso-native-payment``
+  and place it on PATH.
+
 Safety:
   The verifier is read-only. It never contacts Torii, rail gateways, or notary
   services and never deletes receipt/source files.
@@ -32,6 +36,16 @@ import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .iso_notary_payment import PAYMENT_KEYS, verify_payment_context, verify_payment_sources
+else:
+    try:
+        from iso_notary_payment import PAYMENT_KEYS, verify_payment_context, verify_payment_sources
+    except ModuleNotFoundError as error:
+        if error.name != "iso_notary_payment":
+            raise
+        from scripts.iso_notary_payment import PAYMENT_KEYS, verify_payment_context, verify_payment_sources
 
 
 ANCHOR_DIGEST_FIELD = "anchor_sha256"
@@ -377,7 +391,7 @@ PERSISTED_RECORD_KEYS = {
     "status_history",
     PERSISTED_RECORD_DIGEST_FIELD,
 }
-PERSISTED_CONTEXT_KEYS = {
+PERSISTED_CONTEXT_TEXT_KEYS = {
     "ledger_id",
     "source_account_id",
     "source_account_address",
@@ -406,6 +420,7 @@ PERSISTED_CONTEXT_KEYS = {
     "plan_execution_order",
     "plan_atomicity",
 }
+PERSISTED_CONTEXT_KEYS = PERSISTED_CONTEXT_TEXT_KEYS | PAYMENT_KEYS
 PERSISTED_METADATA_KEYS = {
     "profile_id",
     "message_type",
@@ -1502,7 +1517,7 @@ def _verify_persisted_context(value: Any, label: str) -> None:
     if type(value) is not dict:
         raise ReceiptError(f"{label} must be an object")
     _require_exact_keys(value, PERSISTED_CONTEXT_KEYS, label)
-    _verify_optional_clean_string_fields(value, PERSISTED_CONTEXT_KEYS, label)
+    _verify_optional_clean_string_fields(value, PERSISTED_CONTEXT_TEXT_KEYS, label)
 
 
 def _verify_persisted_metadata(
@@ -1587,7 +1602,7 @@ def _verify_persisted_record_source(
     index_record: dict[str, Any],
     path: Path,
     label: str,
-) -> None:
+) -> dict[str, Any]:
     value = _load_json(
         path,
         max_bytes=MAX_PERSISTED_RECORD_JSON_BYTES,
@@ -1631,12 +1646,16 @@ def _verify_persisted_record_source(
     )
     for offset, code in enumerate(change_reason_codes):
         _require_nonsecret_clean_string(code, f"{label}.change_reason_codes[{offset}]")
-    _verify_persisted_context(value.get("context"), f"{label}.context")
     _verify_persisted_metadata(
         value.get("metadata"),
         f"{label}.metadata",
         index_record,
     )
+    _verify_persisted_context(value["context"], f"{label}.context")
+    try:
+        verify_payment_context(value, f"{label}.context", _require_nonsecret_clean_string)
+    except ValueError as error:
+        raise ReceiptError(str(error)) from error
     _verify_persisted_parties(
         value.get("parties"),
         f"{label}.parties",
@@ -1671,8 +1690,16 @@ def _verify_persisted_record_source(
         raise ReceiptError(f"{label}.pacs002_code does not match persisted state")
     if last_status != value.get("state") or last_code != derived_code:
         raise ReceiptError(f"{label}.status_history does not end with current status")
-    if last_updated_at_ms != updated_at_ms:
-        raise ReceiptError(f"{label}.status_history does not end at current updated_at_ms")
+    last_entry = history[-1]
+    if (
+        last_entry["detail"] != value["detail"]
+        or last_entry["reason_code"] != value["rejection_reason_code"]
+    ):
+        raise ReceiptError(f"{label}.status_history does not end with the current detail and reason")
+    # Updating the payment context can advance the record without a status transition.
+    if last_updated_at_ms > updated_at_ms:
+        raise ReceiptError(f"{label}.status_history extends beyond the record updated_at_ms")
+    return value
 
 
 def _require_https(
@@ -2015,19 +2042,19 @@ def _verify_persisted_record_sources(
         f"{label}.store_dir/{RECORDS_DIR}",
         display_path=False,
     )
-    for offset, record in enumerate(records):
-        if type(record) is not dict:
-            raise ReceiptError(f"{label}.records[{offset}] must be an object")
-        record_path = messages_dir / record["filename"]
-        if not _path_exists(record_path, f"{label}.records[{offset}].source"):
+
+    def read_source(row: dict[str, Any], source_label: str) -> dict[str, Any] | None:
+        path = messages_dir / row["filename"]
+        if not _path_exists(path, source_label):
             if require_source_files:
                 raise ReceiptError(f"{label} references missing audit record")
-            continue
-        _verify_persisted_record_source(
-            record,
-            record_path,
-            f"{label}.records[{offset}].source",
-        )
+            return None
+        return _verify_persisted_record_source(row, path, source_label)
+
+    try:
+        verify_payment_sources(records, label, read_source)
+    except ValueError as error:
+        raise ReceiptError(str(error)) from error
 
 
 def _anchor_export_dir_for_convention(

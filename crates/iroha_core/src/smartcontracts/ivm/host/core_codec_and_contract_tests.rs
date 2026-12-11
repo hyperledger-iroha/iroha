@@ -56,9 +56,12 @@ fn host_codec_bytes_hash_gas_and_lengths_ignore_ambient_layout() {
     assert!(matches!(
         (
             &(CoreHost::decode_name_payload(&alternate_name)),
-            &(ivm::VMError::DecodeError)
+            &(ivm::VMError::Trap(VmTrap::DecodeError))
         ),
-        (Err(ivm::VMError::DecodeError), ivm::VMError::DecodeError)
+        (
+            Err(ivm::VMError::Trap(VmTrap::DecodeError)),
+            ivm::VMError::Trap(VmTrap::DecodeError)
+        )
     ));
     assert_eq!(
         decode_canonical_norito::<StatePath>(&canonical_path)
@@ -193,16 +196,11 @@ fn authenticated_test_probe_result(vm: &IVM) -> u64 {
     // The probe snapshots the syscall's r10 before returning its separate Unit table.
     vm.register(17)
 }
-fn build_authenticated_test_contract_program(
-    code: &[u8],
-    vector_length: u8,
-    zk_mode: bool,
-) -> Vec<u8> {
-    build_authenticated_test_contract_program_with_states(code, vector_length, zk_mode, Vec::new())
+fn build_authenticated_test_contract_program(code: &[u8], zk_mode: bool) -> Vec<u8> {
+    build_authenticated_test_contract_program_with_states(code, zk_mode, Vec::new())
 }
 fn build_authenticated_test_contract_program_with_states(
     code: &[u8],
-    vector_length: u8,
     zk_mode: bool,
     states: Vec<ivm::EmbeddedStateDescriptor>,
 ) -> Vec<u8> {
@@ -230,7 +228,9 @@ fn build_authenticated_test_contract_program_with_states(
         }],
         seiyaku_name: "CoreHostHarness".to_owned(),
         compiler_fingerprint: "iroha-core-host-tests".to_owned(),
-        abi_hash: ivm_sys::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        // The harness probes are C10 programs (`ProgramMetadata::encode`, C10 encoders), so the
+        // interface binds C10's ABI V1 surface hash.
+        abi_hash: ivm_sys::compute_c10_abi_hash(ivm::SyscallPolicy::AbiV1),
         features_bitmap: if zk_mode {
             ivm::CONTRACT_FEATURE_BIT_ZK
         } else {
@@ -263,8 +263,8 @@ fn build_authenticated_test_contract_program_with_states(
         version_major: 1,
         version_minor: 1,
         mode: if zk_mode { ivm::ivm_mode::ZK } else { 0 },
-        vector_length,
-        max_cycles: 1_000_000,
+        // `max_cycles` is the ZK trace bound: zero exactly for a non-ZK header.
+        max_cycles: if zk_mode { 1_000_000 } else { 0 },
         abi_version: 1,
     }
     .encode();
@@ -273,6 +273,60 @@ fn build_authenticated_test_contract_program_with_states(
     // syscall operands in r14-r16; fixture bytecode copies them only after the VM
     // establishes authenticated root tables and saves their result descriptor.
     for instruction in authenticated_test_probe_prologue() {
+        program.extend_from_slice(&instruction.to_le_bytes());
+    }
+    program.extend_from_slice(code);
+    for instruction in [
+        wide::encode_ri(arithmetic::ADDI, 17, 10, 0),
+        wide::encode_load(memory::LOAD64, 25, 31, 0),
+        wide::encode_load(memory::LOAD64, 1, 31, 8),
+        wide::encode_store(memory::STORE64, 25, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 10, 25, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+        wide::encode_ri(arithmetic::ADDI, 31, 31, 16),
+        wide::encode_ri(control::JALR, 0, 1, 0),
+    ] {
+        program.extend_from_slice(&instruction.to_le_bytes());
+    }
+    program
+}
+/// The harness probe as a baseline-engine contract, for fixtures that a live path admits or calls
+/// (ABI V1 roots resolve the baseline engine). `code` is baseline-encoded.
+fn build_authenticated_baseline_test_contract_program(code: &[u8], zk_mode: bool) -> Vec<u8> {
+    use ivm_abi::baseline::{
+        encoding::wide,
+        instruction::wide::{arithmetic, control, memory},
+    };
+
+    assert!(code.len().is_multiple_of(4));
+    assert!(
+        code.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|word| u32::from_le_bytes(*word) != wide::encode_halt())
+    );
+    let parsed = crate::ivm_test_support::parse_declared(
+        &build_authenticated_test_contract_program(&[], zk_mode),
+    )
+    .expect("C10 harness probe");
+    let mut contract_interface = parsed
+        .contract_interface
+        .expect("the harness probe declares its interface");
+    contract_interface.abi_hash = ivm_sys::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        mode: if zk_mode { ivm::ivm_mode::ZK } else { 0 },
+        max_cycles: 1_000_000,
+        ..ivm::ProgramMetadata::default()
+    });
+    program.extend_from_slice(&contract_interface.encode_section());
+    for instruction in [
+        wide::encode_ri(arithmetic::ADDI, 31, 31, -16),
+        wide::encode_store(memory::STORE64, 31, 12, 0),
+        wide::encode_store(memory::STORE64, 31, 1, 8),
+        wide::encode_ri(arithmetic::ADDI, 10, 14, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 15, 0),
+        wide::encode_ri(arithmetic::ADDI, 12, 16, 0),
+    ] {
         program.extend_from_slice(&instruction.to_le_bytes());
     }
     program.extend_from_slice(code);
@@ -293,8 +347,14 @@ fn build_authenticated_test_contract_program_with_states(
 #[test]
 fn authenticated_test_probe_completes_unit_and_preserves_syscall_observation() {
     let mut vm = IVM::new(10_000);
-    vm.load_program(&build_authenticated_test_contract_program(&[], 0, false))
-        .expect("authenticated probe fixture");
+    vm.load_program_for_profile(
+        &build_authenticated_test_contract_program(&[], false),
+        crate::ivm_test_support::declared_profile(&build_authenticated_test_contract_program(
+            &[],
+            false,
+        )),
+    )
+    .expect("authenticated probe fixture");
     vm.set_register(14, 42);
     vm.run().expect("probe completes protected return");
     assert_eq!(authenticated_test_probe_result(&vm), 42);
@@ -307,24 +367,31 @@ fn authenticated_test_probe_setup_gas_matches_real_root_and_staging_work() {
         fn as_any(&mut self) -> &mut dyn std::any::Any {
             self
         }
-        fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, ivm::VMError> {
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            _vm: ivm::host::SyscallQuote<'_>,
+        ) -> Result<u64, ivm::VMError> {
             Ok(0)
         }
-        fn syscall(&mut self, _number: u32, vm: &mut IVM) -> Result<u64, ivm::VMError> {
-            self.0 = Some(vm.remaining_gas());
+        fn syscall(
+            &mut self,
+            _number: u32,
+            vm: &mut dyn ivm::host::SyscallContext,
+        ) -> Result<u64, ivm::VMError> {
+            self.0 = Some(vm.quote().remaining_gas());
             Ok(0)
         }
     }
-    let instruction = ivm::encoding::wide::encode_sys(
-        ivm::instruction::wide::system::SCALL,
-        u8::try_from(ivm_sys::SYSCALL_DEBUG_PRINT).expect("syscall fits byte"),
-    );
+    let instruction = ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_DEBUG_PRINT);
     let mut vm = IVM::new(10_000);
-    vm.load_program(&build_authenticated_test_contract_program(
-        &instruction.to_le_bytes(),
-        0,
-        false,
-    ))
+    vm.load_program_for_profile(
+        &build_authenticated_test_contract_program(&instruction.to_le_bytes(), false),
+        crate::ivm_test_support::declared_profile(&build_authenticated_test_contract_program(
+            &instruction.to_le_bytes(),
+            false,
+        )),
+    )
     .expect("authenticated probe fixture");
     let mut host = ObserveGas(None);
     vm.run_with_host(&mut host)
@@ -379,6 +446,12 @@ fn contract_subject_sysvar_returns_bound_subject_and_fails_outside_contract_scop
     )
     .expect("derive contract address");
     let subject = contract_address.subject_id();
+    let mut wsv = ivm::mock_wsv::WsvHost::new_with_subject(
+        ivm::mock_wsv::MockWorldStateView::new(),
+        authority.clone(),
+    );
+    wsv.bind_contract_runtime_context(authority.clone(), contract_address.clone(), "main".into())
+        .expect("bind the same deployed contract in both hosts");
     let mut host = CoreHost::new(authority.clone());
     host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
         contract_address,
@@ -386,7 +459,37 @@ fn contract_subject_sysvar_returns_bound_subject_and_fails_outside_contract_scop
         contract_alias: None,
         entrypoint: "main".to_owned(),
     }));
+    let syscall = ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT;
+    let expected_gas = 16 + norito::encode_canonical(&subject).unwrap().len() as u64;
+    for remaining in [expected_gas - 1, expected_gas, 100_000] {
+        let mut vm = IVM::new(remaining);
+        vm.set_gas_limit(remaining);
+        let prepared = host.prepare_syscall(syscall, vm.syscall_quote()).unwrap();
+        assert_eq!(prepared, expected_gas);
+        assert_eq!(
+            wsv.prepare_syscall(syscall, vm.syscall_quote()).unwrap(),
+            prepared
+        );
+        if remaining >= prepared {
+            let mut other = IVM::new(remaining);
+            assert_eq!(host.syscall(syscall, &mut vm).unwrap(), expected_gas);
+            assert_eq!(wsv.syscall(syscall, &mut other).unwrap(), expected_gas);
+            assert_eq!(
+                vm.validate_tlv(vm.register(10)).unwrap().payload,
+                other.validate_tlv(other.register(10)).unwrap().payload
+            );
+        }
+    }
+    wsv.clear_contract_runtime_context(authority.clone());
     let mut vm = IVM::new(100_000);
+    assert!(matches!(
+        wsv.prepare_syscall(syscall, vm.syscall_quote()),
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+    ));
+    assert!(matches!(
+        wsv.syscall(syscall, &mut vm),
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+    ));
     host.syscall(ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT, &mut vm)
         .expect("read contract subject");
     let observed: AccountId =
@@ -397,11 +500,11 @@ fn contract_subject_sysvar_returns_bound_subject_and_fails_outside_contract_scop
     assert!(matches!(
         (
             &(host.syscall(ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT, &mut vm)),
-            &(ivm::VMError::PermissionDenied)
+            &(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ),
         (
-            Err(ivm::VMError::PermissionDenied),
-            ivm::VMError::PermissionDenied
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+            ivm::VMError::Trap(VmTrap::PermissionDenied)
         )
     ));
 }
@@ -955,7 +1058,7 @@ fn install_contract_artifact_with_interface_and_lifecycle(
     let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
     sanitize_test_contract_artifact_wildcards(&mut code);
     rewrite_test_contract_interface(&mut code, customize_interface);
-    let mut manifest = ivm::verify_contract_artifact(&code)
+    let mut manifest = ivm::verify_contract_artifact_with_declared_profile(&code)
         .expect("test contract artifact must verify after wildcard sanitization")
         .manifest;
     let next_height = u64::try_from((state.view().height() + 1).max(2))
@@ -1144,7 +1247,7 @@ seiyaku ProtectedPages { permission ReadState; permission WriteState;
         let error = result.expect_err("cursor possession cannot grant ReadState");
         assert!(matches!(
             error.as_unmetered(),
-            ivm::VMError::PermissionDenied
+            VmErrorRef::Trap(VmTrap::PermissionDenied)
         ));
         assert_eq!(
             vm.register(10),
@@ -1203,7 +1306,11 @@ seiyaku GrantPolicy {
     ] {
         for declaration in ["Admin", "Shared", "Typo"] {
             let mut vm = ivm::IVM::new(1_000_000);
-            vm.load_program(&artifact).unwrap();
+            vm.load_program_for_profile(
+                &artifact,
+                crate::ivm_test_support::declared_profile(&artifact),
+            )
+            .unwrap();
             let mut host = CoreHost::new(ALICE_ID.clone());
             bind_test_contract_runtime(&mut host, 911);
             let address = host
@@ -1220,10 +1327,10 @@ seiyaku GrantPolicy {
             let result = host.syscall(syscall, &mut vm);
             if declaration != "Admin" {
                 assert!(matches!(
-                    (&(result), &(ivm::VMError::PermissionDenied)),
+                    (&(result), &(ivm::VMError::Trap(VmTrap::PermissionDenied))),
                     (
-                        Err(ivm::VMError::PermissionDenied),
-                        ivm::VMError::PermissionDenied
+                        Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                        ivm::VMError::Trap(VmTrap::PermissionDenied)
                     )
                 ));
                 assert!(host.queued.is_empty());

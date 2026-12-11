@@ -1,13 +1,13 @@
 //! Adversarial signature, key, numeric, and confidential-input admission tests.
 use super::*;
-use once_cell::sync::OnceCell;
 use pyo3::{
     Python,
     types::{PyBytes, PyDict},
 };
 use sorafs_manifest::ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1;
+use std::sync::OnceLock;
 fn ensure_python() {
-    static INIT: OnceCell<()> = OnceCell::new();
+    static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
         Python::initialize();
     });
@@ -198,6 +198,9 @@ fn parse_wallet_signature_rejects_malformed_ed25519_r_before_storage() {
         fields
             .set_item("signature", PyBytes::new(py, signature.payload()))
             .expect("set valid wallet signature");
+        fields
+            .set_item("algorithm", Algorithm::Ed25519.as_static_str())
+            .expect("set wallet signature algorithm");
         parse_wallet_signature(&fields).expect("valid wallet signature parses");
         for (label, replacement_r) in [
             ("small-order", SMALL_ORDER_R),

@@ -3,7 +3,7 @@
 //! Every typed syscall, canonical operand validation and failure mode remains present.
 //! Only this emitter's own unconditional numeric setup establishes public-zero facts.
 //! Facts belong to one emitted basic block and are invalidated by actual physical writes,
-//! literal relocations, calls, control flow and all unrecognized instructions/syscalls.
+//! calls, control flow and all unrecognized instructions/syscalls.
 use super::*;
 
 #[cfg(test)]
@@ -30,12 +30,14 @@ fn retain_original() -> bool {
 }
 /// Knowledge about r12–r14 in the current physical emission prefix only.
 pub(super) struct Block {
+    isa: Isa,
     cursor: usize,
     zero: u8,
 }
 impl Block {
-    pub(super) fn new(start: usize) -> Self {
+    pub(super) fn new(isa: Isa, start: usize) -> Self {
         Self {
+            isa,
             cursor: start,
             zero: 0,
         }
@@ -46,17 +48,17 @@ impl Block {
         }
     }
     fn observe_word(&mut self, word: u32) {
-        use instruction::wide::{arithmetic as a, memory as m, system as s};
+        use instruction::wide::{arithmetic as a, memory as m};
         let opcode = instruction::wide::opcode(word);
         match opcode {
             a::ADDI => {
-                // Nonliteral NOPs may be patched into calls/branches later. No
+                // Reserved NOPs may be patched into calls/branches later. No
                 // physical knowledge survives such an unresolved relocation.
                 if word == encode_nop() {
                     self.zero = 0;
                     return;
                 }
-                let destination = instruction::wide::rd(word);
+                let destination = self.isa.rd(word);
                 self.clear_written(destination);
                 // Even an exact ADDI from public r0 is only a scanned write:
                 // internal conditional branches may skip it. Establish facts
@@ -105,55 +107,26 @@ impl Block {
             | a::MEAN
             | m::LOAD64
             | m::LDLIT
-            | m::LDI64 => self.clear_written(instruction::wide::rd(word)),
+            | m::LDI64 => self.clear_written(self.isa.rd(word)),
             m::STORE64 => {} // Stores do not write a scalar register.
-            s::SCALL | s::SYSTEM => {
-                let number = if opcode == s::SCALL {
-                    word & 0xff
-                } else {
-                    word & 0x00ff_ffff
-                };
+            _ => match self.isa.syscall_number(word) {
                 // These exact sole-kernel operations write only r10/r11 (the
                 // comparisons only r10), including recoverable arithmetic faults.
                 // No other host syscall is inferred to preserve r12–r14.
-                if !preserves_inputs(number) {
-                    self.zero = 0;
-                }
-            }
-            _ => self.zero = 0,
+                Some(number) if preserves_inputs(number) => {}
+                _ => self.zero = 0,
+            },
         }
     }
-    fn observe(&mut self, code: &[u8], fixups: &LiteralFixups) {
+    fn observe(&mut self, code: &[u8]) {
         assert!(self.cursor.is_multiple_of(4) && code.len().is_multiple_of(4));
-        let literals = fixups.borrow();
-        let cursor = self.cursor;
-        // emit_literal_load appends a fixup at the current code.len() only;
-        // the original emitter never truncates/reorders code or fixups before
-        // this block finishes. Locate this prefix's first pending relocation
-        // in logarithmic time, then visit only newly emitted fixups.
-        let first = literals.partition_point(|(at, _, _)| *at < cursor);
-        debug_assert!(literals.get(first).is_none_or(|(at, _, _)| *at >= cursor));
-        let mut pending = literals[first..].iter().peekable();
-        for at in (self.cursor..code.len()).step_by(4) {
-            if let Some((offset, destination, _)) = pending.peek().copied()
-                && *offset == at
-            {
-                // The current NOP will become LDLIT/LDI64 at its authenticated
-                // exact destination. It can clobber an allocatable r12–r14.
-                self.clear_written(usize::from(*destination));
-                pending.next();
-            } else {
-                self.observe_word(u32::from_le_bytes(code[at..at + 4].try_into().unwrap()));
-            }
+        for word in code[self.cursor..].as_chunks::<4>().0 {
+            self.observe_word(u32::from_le_bytes(*word));
         }
         self.cursor = code.len();
     }
-    pub(super) fn emit_trap_inputs(
-        &mut self,
-        code: &mut Vec<u8>,
-        fixups: &LiteralFixups,
-    ) -> Result<(), String> {
-        self.observe(code, fixups);
+    pub(super) fn emit_trap_inputs(&mut self, code: &mut Vec<u8>) -> Result<(), String> {
+        self.observe(code);
         // This point follows complete straight-line NumericBinary operand staging.
         // Earlier inline branch targets end within their original IR instruction;
         // incoming SSA block edges target the block start, which starts unknown.
@@ -162,7 +135,7 @@ impl Block {
         for register in 12..=14 {
             let mask = 1 << (register - 12);
             if retain_original() || self.zero & mask == 0 {
-                push_word(code, encode_addi(register, 0, 0)?);
+                push_word(code, self.isa.encode_addi(register, 0, 0)?);
             }
             self.zero |= mask;
         }

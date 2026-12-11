@@ -67,6 +67,155 @@ fn bench_encode(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(feature = "bench-internal")]
+fn bench_aos_string_rows(c: &mut Criterion) {
+    use norito::aos;
+    use std::hint::black_box;
+
+    let mut group = c.benchmark_group("aos_string_rows");
+    for n in [8, 64, 1024] {
+        let mut owned = make_rows(n);
+        for (_, name, _) in owned.iter_mut().step_by(8) {
+            *name = "東京".repeat(22);
+        }
+        let rows: Vec<_> = owned
+            .iter()
+            .map(|(id, name, flag)| (*id, name.as_str(), *flag))
+            .collect();
+        let rows_with_value: Vec<_> = rows
+            .iter()
+            .map(|&(id, name, flag)| (id, name, id as u32, flag))
+            .collect();
+        let bytes: Vec<_> = rows
+            .iter()
+            .map(|&(id, name, flag)| (id, name.as_bytes(), flag))
+            .collect();
+        let bytes_with_value: Vec<_> = rows_with_value
+            .iter()
+            .map(|&(id, name, value, flag)| (id, name.as_bytes(), value, flag))
+            .collect();
+        let body = aos::encode_rows_u64_str_bool(&rows);
+        let body_with_value = aos::encode_rows_u64_str_u32_bool(&rows_with_value);
+
+        group.throughput(criterion::Throughput::Elements(n as u64));
+        group.bench_function(BenchmarkId::new("str_encode", n), |b| {
+            b.iter(|| aos::encode_rows_u64_str_bool(black_box(&rows)))
+        });
+        group.bench_function(BenchmarkId::new("str_decode", n), |b| {
+            b.iter(|| aos::decode_rows_u64_str_bool(black_box(&body)).unwrap())
+        });
+        group.bench_function(BenchmarkId::new("bytes_encode", n), |b| {
+            b.iter(|| aos::encode_rows_u64_bytes_bool(black_box(&bytes)))
+        });
+        group.bench_function(BenchmarkId::new("bytes_decode", n), |b| {
+            b.iter(|| aos::decode_rows_u64_bytes_bool(black_box(&body)).unwrap())
+        });
+        group.bench_function(BenchmarkId::new("str_u32_encode", n), |b| {
+            b.iter(|| aos::encode_rows_u64_str_u32_bool(black_box(&rows_with_value)))
+        });
+        group.bench_function(BenchmarkId::new("str_u32_decode", n), |b| {
+            b.iter(|| aos::decode_rows_u64_str_u32_bool(black_box(&body_with_value)).unwrap())
+        });
+        group.bench_function(BenchmarkId::new("bytes_u32_encode", n), |b| {
+            b.iter(|| aos::encode_rows_u64_bytes_u32_bool(black_box(&bytes_with_value)))
+        });
+        group.bench_function(BenchmarkId::new("bytes_u32_decode", n), |b| {
+            b.iter(|| aos::decode_rows_u64_bytes_u32_bool(black_box(&body_with_value)).unwrap())
+        });
+    }
+    group.finish();
+}
+#[cfg(feature = "bench-internal")]
+fn bench_adaptive_encode(c: &mut Criterion) {
+    let mut group = c.benchmark_group("adaptive_u64_str_bool");
+    let n = 1024;
+    group.throughput(criterion::Throughput::Elements(n as u64));
+    for (case, wide_ids) in [
+        ("short_status", true),
+        ("half_distinct", true),
+        ("mixed_width", false),
+        ("long_repeated", false),
+        ("unique", false),
+        ("unique", true),
+    ] {
+        let labels: Vec<_> = (0..n)
+            .map(|i| match case {
+                "short_status" => ["open", "closed", "held", "paid"][i % 4].to_owned(),
+                "half_distinct" => format!("institution-account-label-{:04}", i % (n / 2)),
+                "mixed_width" if i % 4 == 0 => format!("institution-account-reference-{i:04}"),
+                "mixed_width" => "x".to_owned(),
+                "long_repeated" => format!("institution-account-label-{:04}", i % 4),
+                _ => format!("institution-account-label-{i:04}"),
+            })
+            .collect();
+        let rows: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let id = if wide_ids {
+                    [0, u64::MAX][i % 2]
+                } else {
+                    i as u64
+                };
+                (id, name.as_str(), i % 3 == 0)
+            })
+            .collect();
+        let id_distribution = if wide_ids { "wide" } else { "sequential" };
+        let bytes = ncb::encode_ncb_u64_str_bool(&rows).len();
+        eprintln!("NCB {id_distribution}/{case}: {bytes} bytes for {n} rows");
+        group.bench_with_input(BenchmarkId::new(id_distribution, case), &rows, |b, rows| {
+            b.iter(|| ncb::encode_ncb_u64_str_bool(std::hint::black_box(rows)))
+        });
+    }
+    group.finish();
+}
+#[cfg(feature = "bench-internal")]
+fn bench_four_column_byte_rows(c: &mut Criterion) {
+    use std::hint::black_box;
+
+    let mut group = c.benchmark_group("four_column_byte_rows");
+    let fields: Vec<_> = (0..1024)
+        .map(|i| [i as u8, (i >> 8) as u8, 0, 0xff])
+        .collect();
+    group.throughput(criterion::Throughput::Elements(fields.len() as u64));
+    for (case, wide_ids, wide_values) in [
+        ("nearby", false, false),
+        ("wide_ids", true, false),
+        ("wide_ids_and_values", true, true),
+    ] {
+        let rows: Vec<_> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                let id = if wide_ids {
+                    [0, u64::MAX][i % 2]
+                } else {
+                    i as u64
+                };
+                let value = if wide_values {
+                    [0, u32::MAX][i % 2]
+                } else {
+                    i as u32
+                };
+                (id, field.as_slice(), value, i % 3 == 1)
+            })
+            .collect();
+        let adaptive = ncb::encode_rows_u64_bytes_u32_bool_adaptive(&rows);
+        eprintln!(
+            "four-column bytes {case}: {} bytes, adaptive tag {}",
+            adaptive.len(),
+            adaptive[0]
+        );
+        group.bench_function(BenchmarkId::new("adaptive", case), |b| {
+            b.iter(|| ncb::encode_rows_u64_bytes_u32_bool_adaptive(black_box(&rows)))
+        });
+        group.bench_function(BenchmarkId::new("ncb", case), |b| {
+            b.iter(|| ncb::encode_ncb_u64_bytes_u32_bool(black_box(&rows)))
+        });
+    }
+    group.finish();
+}
+
+#[cfg(feature = "bench-internal")]
 fn bench_decode(c: &mut Criterion) {
     let mut group = c.benchmark_group("decode_u64_str_bool");
     for &n in &[1usize, 8, 64, 512, 4096] {
@@ -168,37 +317,6 @@ fn bench_decode(c: &mut Criterion) {
                     let mut sum = 0usize;
                     for s in view.iter_names_flag_true_popcount() {
                         sum = sum.wrapping_add(s.len());
-                    }
-                    std::hint::black_box(sum)
-                })
-            },
-        );
-        // Filtered scans: compare dense-iterator over flag==true vs row-wise filter
-        group.bench_with_input(
-            BenchmarkId::new("NCB_offsets_names_flagtrue_dense", n),
-            &n,
-            |b, &_n| {
-                b.iter(|| {
-                    let view = ncb::view_ncb_u64_str_bool(&ncb_bytes_offsets).unwrap();
-                    let mut sum = 0usize;
-                    for s in view.iter_names_flag_true() {
-                        sum = sum.wrapping_add(s.len());
-                    }
-                    std::hint::black_box(sum)
-                })
-            },
-        );
-        group.bench_with_input(
-            BenchmarkId::new("NCB_offsets_names_flagtrue_rowwise", n),
-            &n,
-            |b, &_n| {
-                b.iter(|| {
-                    let view = ncb::view_ncb_u64_str_bool(&ncb_bytes_offsets).unwrap();
-                    let mut sum = 0usize;
-                    for i in 0..view.len() {
-                        if view.flag(i) {
-                            sum = sum.wrapping_add(view.name(i).unwrap().len());
-                        }
                     }
                     std::hint::black_box(sum)
                 })
@@ -353,7 +471,14 @@ fn bench_decode(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(feature = "bench-internal")]
-criterion_group!(benches, bench_encode, bench_decode);
+criterion_group!(
+    benches,
+    bench_encode,
+    bench_decode,
+    bench_adaptive_encode,
+    bench_aos_string_rows,
+    bench_four_column_byte_rows
+);
 #[cfg(feature = "bench-internal")]
 criterion_main!(benches);
 #[cfg(not(feature = "bench-internal"))]

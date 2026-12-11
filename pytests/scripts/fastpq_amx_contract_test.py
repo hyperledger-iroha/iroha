@@ -1,0 +1,105 @@
+"""Tests for FASTPQ and AMX model coverage and reviewed Rust item checks."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def contract(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    return importlib.import_module("fastpq_amx_contract")
+
+
+def test_every_model_matches_reviewed_rust(contract):
+    assert contract.reviewed_sources() == json.loads(contract.MANIFEST.read_text(encoding="utf-8"))
+
+
+def test_mutation_and_reachability_checks(contract, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(contract, "LEAN", tmp_path)
+    manifest = tmp_path / "pins.json"
+    monkeypatch.setattr(contract, "MANIFEST", manifest)
+    monkeypatch.setattr(importlib.import_module("isi_catalog"), "ROOT", tmp_path)
+    (tmp_path / "Fastpq").mkdir()
+    (tmp_path / "Fastpq.lean").write_text("import Fastpq.Fold\n", encoding="utf-8")
+    (tmp_path / "Amx.lean").write_text("", encoding="utf-8")
+    model = tmp_path / "Fastpq/Fold.lean"
+    model.write_text("-- Rust: fold.rs::fn fold(\n", encoding="utf-8")
+    source = tmp_path / "fold.rs"
+    source.write_text("fn fold() { check() }\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["contract", "--refresh"])
+    assert contract.main() == 0
+    reviewed = manifest.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["contract"])
+    assert contract.main() == 0
+    source.write_text("fn fold() { skip() }\n", encoding="utf-8")
+    assert contract.main() == 1
+    assert "Fastpq.Fold: Rust source changed" in capsys.readouterr().err
+    assert manifest.read_bytes() == reviewed
+    model.write_text("", encoding="utf-8")
+    assert contract.main() == 1
+    assert "missing Rust anchors" in capsys.readouterr().err
+    (tmp_path / "Fastpq.lean").write_text("", encoding="utf-8")
+    assert contract.main() == 1
+    assert "unimported modules: Fastpq.Fold" in capsys.readouterr().err
+
+
+def test_public_replay_reports_specific_coverage_and_value_gaps(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    replay = importlib.import_module("fastpq_public_replay")
+    rows = ["public", "committed"] + [str(i) for i in range(512)]
+    zero_cells = ["0"] * 49
+    for case in range(2):
+        rows.append(f"smt {case} accepted")
+        rows.extend(" ".join([str(i)] + zero_cells) for i in range(704))
+    rows.extend(f"smt {i} rejected" for i in range(2, 8))
+    original = "\n".join(rows)
+    replay.compare(original, original)
+    with pytest.raises(ValueError, match="512 phases"):
+        replay.compare(original, "\n".join(rows[:-1]))
+
+    def check_mutation(index, value, message):
+        changed = rows.copy()
+        changed[index] = value
+        with pytest.raises(ValueError, match=message):
+            replay.compare(original, "\n".join(changed))
+
+    check_mutation(410, "incorrect", "phase 408")
+    first_row = rows.index("smt 0 accepted") + 1
+    second_table = rows.index("smt 1 accepted") + 1
+    check_mutation(first_row, "1 " + " ".join(zero_cells), "statement 0 row 0: address differs")
+    check_mutation(first_row + 1, "1 0", "statement 0 row 1: expected an address and 49 cells")
+    check_mutation(second_table, "0 " + " ".join(zero_cells[:-1] + ["1"]), "statement 1 address 0 column 48")
+    check_mutation(-1, "smt 7 accepted", "SMT statement 7")
+
+
+def test_native_public_schedule_matches_lean(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    importlib.import_module("fastpq_public_replay").main()
+
+
+def test_native_hash_degrees_match_lean(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    importlib.import_module("fastpq_degree_replay").main()
+
+
+def test_native_transforms_match_lean(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    importlib.import_module("fastpq_transform_replay").main()
+
+
+def test_native_reservation_matches_lean(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    importlib.import_module("amx_reservation_replay").main()
+
+
+def test_native_decision_history_matches_lean(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    importlib.import_module("amx_decision_replay").main()

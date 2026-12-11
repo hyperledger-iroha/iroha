@@ -177,7 +177,7 @@ pub const COMPONENTS: &[ProofComponent] = &[
     },
     ProofComponent {
         id: "public_scalar_segment",
-        summary: "Bounded public scalar segment with canonical artifact fetch, all 256 registers, gas, cycles and a typed final-attempt outcome.",
+        summary: "Bounded public scalar segment with canonical artifact fetch, all 32 registers, gas, cycles and a typed final-attempt outcome.",
         sources: &[
             "crates/iroha_core_privacy/src/execution_proofs/ivm_step_air/trace.rs",
             "crates/iroha_core_privacy/src/execution_proofs/ivm_step_air/trace/absolute.rs",
@@ -240,22 +240,21 @@ pub const COMPONENTS: &[ProofComponent] = &[
             cov!(control::BGEU),
             cov!(control::JAL, "rd = r0 only; linked calls are excluded"),
             cov!(control::JMP),
-            cov!(system::GETGAS),
         ],
         referenced_opcodes: &[
             "ABS", "ADD", "AND", "BEQ", "BGE", "BGEU", "BLT", "BLTU", "BNE", "CLZ", "CMOV",
-            "CMOVI", "CTZ", "DIV", "DIVU", "DIV_CEIL", "GCD", "GETGAS", "ISQRT", "JAL", "JMP",
-            "MAX", "MEAN", "MIN", "MUL", "MULH", "MULHSU", "MULHU", "NEG", "NOT", "OR", "POPCNT",
-            "REM", "REMU", "ROTL", "ROTL_IMM", "ROTR", "ROTR_IMM", "SEQ", "SLL", "SLT", "SLTU",
-            "SNE", "SRA", "SRL", "SUB", "XOR",
+            "CMOVI", "CTZ", "DIV", "DIVU", "DIV_CEIL", "GCD", "ISQRT", "JAL", "JMP", "MAX", "MEAN",
+            "MIN", "MUL", "MULH", "MULHSU", "MULHU", "NEG", "NOT", "OR", "POPCNT", "REM", "REMU",
+            "ROTL", "ROTL_IMM", "ROTR", "ROTR_IMM", "SEQ", "SLL", "SLT", "SLTU", "SNE", "SRA",
+            "SRL", "SUB", "XOR",
         ],
-        traps: &[VmTrapKind::AssertionFailed, VmTrapKind::OutOfGas],
+        traps: &[VmTrapKind::NumericFault, VmTrapKind::OutOfGas],
         restrictions: &[
             "1..=64 attempted steps over code of at most 64 words between explicit public boundaries",
             "every register tag is public and zero; private values are outside the relation",
             "no call entry or return, memory, host effects, statement, finality or invocation completion",
-            "trap outcomes cover only the final attempted step: out of gas and arithmetic assertion",
-            "artifact cycle limit only; host cycle overrides are outside the relation",
+            "trap outcomes cover only the final attempted step: out of gas and register numeric faults",
+            "ZK-mode header trace bound only; host trace-bound overrides are outside the relation",
             "the interpreter step recorder supplies untrusted witness material, never authority",
         ],
         substrate: &[
@@ -279,7 +278,7 @@ pub const COMPONENTS: &[ProofComponent] = &[
             ),
             geometry(
                 "registers",
-                256,
+                32,
                 "crates/iroha_core_privacy/src/execution_proofs/ivm_step_air/trace.rs",
                 "REGISTERS",
             ),
@@ -422,14 +421,13 @@ pub const COMPONENTS: &[ProofComponent] = &[
             ),
             cov!(control::JMP),
             cov!(control::JALS),
-            cov!(system::GETGAS),
         ],
         referenced_opcodes: &[
             "ABS", "ADD", "AND", "BEQ", "BGE", "BGEU", "BLT", "BLTU", "BNE", "CLZ", "CMOV",
-            "CMOVI", "CTZ", "DIV", "DIVU", "DIV_CEIL", "GCD", "GETGAS", "ISQRT", "JAL", "JALR",
-            "JALS", "JMP", "LDI64", "LOAD64", "MAX", "MEAN", "MIN", "MUL", "MULH", "MULHSU",
-            "MULHU", "NEG", "NOT", "OR", "POPCNT", "REM", "REMU", "ROTL", "ROTL_IMM", "ROTR",
-            "ROTR_IMM", "SEQ", "SLL", "SLT", "SLTU", "SNE", "SRA", "SRL", "STORE64", "SUB", "XOR",
+            "CMOVI", "CTZ", "DIV", "DIVU", "DIV_CEIL", "GCD", "ISQRT", "JAL", "JALR", "JALS",
+            "JMP", "LDI64", "LOAD64", "MAX", "MEAN", "MIN", "MUL", "MULH", "MULHSU", "MULHU",
+            "NEG", "NOT", "OR", "POPCNT", "REM", "REMU", "ROTL", "ROTL_IMM", "ROTR", "ROTR_IMM",
+            "SEQ", "SLL", "SLT", "SLTU", "SNE", "SRA", "SRL", "STORE64", "SUB", "XOR",
         ],
         traps: &[],
         restrictions: &[
@@ -527,16 +525,8 @@ pub const COMPONENTS: &[ProofComponent] = &[
                 memory::STORE64,
                 "aligned store as a successful private step"
             ),
-            cov!(
-                memory::LOAD128,
-                "conditional bank equations only; not composed into a dispatcher role"
-            ),
-            cov!(
-                memory::STORE128,
-                "conditional bank equations only; not composed into a dispatcher role"
-            ),
         ],
-        referenced_opcodes: &["LOAD128", "LOAD64", "STORE128", "STORE64"],
+        referenced_opcodes: &["LOAD64", "STORE64"],
         traps: &[],
         restrictions: &[
             "conditional post-read and aligned-store equations with no request authority",

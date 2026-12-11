@@ -61,9 +61,10 @@ pub(super) fn encode(request: ArgumentEncodingRequest<'_>) -> Result<Option<Vec<
     let expected_abi = exact_hash(request.expected_abi_hash_hex, "expected_abi_hash_hex")?;
 
     // The selected presentation context applies to artifact literals as well as
-    // arguments. The verifier authenticates the embedded schema and full image.
+    // arguments. The verifier authenticates the embedded schema and full image under
+    // the artifact's declared host profile, as every other offline encoder does.
     let _guard = ChainDiscriminantGuard::enter(request.chain_discriminant);
-    let verified = ivm::verify_contract_artifact(request.artifact)
+    let verified = ivm::verify_contract_artifact_with_declared_profile(request.artifact)
         .map_err(|error| format!("invalid contract artifact: {error}"))?;
     if verified.code_hash.as_ref() != &expected_code {
         return Err("contract artifact does not match expected_code_hash_hex".into());
@@ -149,15 +150,21 @@ pub(super) fn encode_contract_arguments_v1_py(
         .transpose()?;
     let expected_code_hash_hex = exact_text(expected_code_hash_hex, "expected_code_hash_hex", 64)?;
     let expected_abi_hash_hex = exact_text(expected_abi_hash_hex, "expected_abi_hash_hex", 64)?;
-    let result = encode(ArgumentEncodingRequest {
-        artifact,
-        entrypoint: &entrypoint,
-        payload_json: payload_json.as_deref(),
-        expected_code_hash_hex: &expected_code_hash_hex,
-        expected_abi_hash_hex: &expected_abi_hash_hex,
-        chain_discriminant,
-    })
-    .map_err(PyValueError::new_err)?;
+    // Pure Rust over immutable bytes and strings that the arguments keep alive:
+    // release the GIL so other Python threads run while the artifact verifies.
+    // The chain discriminant override is thread-local and detach keeps the thread.
+    let result = py
+        .detach(|| {
+            encode(ArgumentEncodingRequest {
+                artifact,
+                entrypoint: &entrypoint,
+                payload_json: payload_json.as_deref(),
+                expected_code_hash_hex: &expected_code_hash_hex,
+                expected_abi_hash_hex: &expected_abi_hash_hex,
+                chain_discriminant,
+            })
+        })
+        .map_err(PyValueError::new_err)?;
     Ok(result.map(|bytes| PyBytes::new(py, &bytes).unbind()))
 }
 

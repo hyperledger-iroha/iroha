@@ -15,18 +15,30 @@ Use the unified Rust compiler driver:
 ```sh
 koto check examples/hello/hello.ko
 koto build examples/hello/hello.ko \
-  --max-cycles 1000000 \
   --out target/examples/hello.to \
   --manifest-out target/examples/hello.manifest.json
 ```
 
-ABI v1 is unconditional. Source cannot select an ABI, vector width, or
-execution feature. `--max-cycles` selects a positive ceiling, up to node
-admission policy, that is embedded in the execution header and covered by the
-artifact hash.
+ABI v1 is unconditional. Source cannot select an ABI or execution feature. Gas,
+supplied by the caller, budgets execution. The default `abi-v1` profile builds for
+the frozen baseline engine, whose execution header carries a positive cycle
+ceiling (1,000,000 by default); the C10 profiles (`iroha.ivm.c10.v1` and
+`iroha.ivm.runtime_lifecycle.v1`) build for the C10 engine, whose ordinary
+artifacts carry a zero cycle bound.
 
 ZK contracts are checked, built, and documented with `--zk`. The flag selects a
 compiler capability; the source still cannot override execution-header metadata.
+A ZK artifact records its positive cycle bound in the execution header, where the
+artifact hash covers it. The default is 1,000,000 cycles; `--zk-trace-cycles`
+selects another bound, up to node admission policy, and requires `--zk`.
+
+The separately governed contract kernel profile is selected at build time with
+`--host-profile iroha.ivm.runtime_lifecycle.v1`. It still emits ABI version 1, with its exact named
+profile hash. `ledger::runtime::register_obligation(request)` and
+`ledger::runtime::complete_obligation(request)` accept canonical Norito instruction bytes under
+that profile; baseline builds reject these calls. Deployment and execution require the root to
+activate `iroha.runtime.contract_lifecycle.v1`. The selected profile cannot supply a different
+contract address or owner to registration; those come from the authenticated invocation.
 
 ## State, errors, entries, and views
 

@@ -1,0 +1,50 @@
+/-! The Initial executor's built-in permission names. Role normalization consults this
+frozen list in addition to the installed executor data model. -/
+
+namespace Iroha.Isi.Registry.Permissions
+
+def builtin : List String :=
+  ["CanManagePeers", "CanRegisterDomain", "CanUnregisterDomain", "CanModifyDomainMetadata",
+   "CanUnregisterAssetDefinition", "CanModifyAssetDefinitionMetadata",
+   "CanManageAssetDefinitionConfidentialPolicy", "CanManageKagemushaWallet",
+   "CanRegisterAccount", "CanUnregisterAccount", "CanModifyAccountMetadata",
+   "CanReplaceAccountController", "CanManageAccountAlias", "CanManageAssetDefinitionAlias",
+   "CanDelegateAccountAliasResolution", "CanResolveAccountAlias", "CanReadAllLedgerData",
+   "CanReadCertifiedOriginals", "CanReadAccountData", "CanReadRestrictedDataspace",
+   "CanMintAssetWithDefinition", "CanBurnAssetWithDefinition",
+   "CanTransferAssetWithDefinition", "CanMintAssetToAccount", "CanBurnAsset",
+   "CanTransferAsset", "CanModifyAssetMetadataWithDefinition", "CanModifyAssetMetadata",
+   "CanSetAssetTransferAvailability", "CanSetAssetTransferDailyLimit",
+   "CanSetAssetHoldingLimit", "CanRegisterNft", "CanUnregisterNft", "CanTransferNft",
+   "CanModifyNftMetadata", "CanRegisterTrigger", "CanUnregisterTrigger", "CanModifyTrigger",
+   "CanExecuteTrigger", "CanModifyTriggerMetadata", "CanSetParameters",
+   "CanSetHijiriParameters", "CanManageVerifyingKeys", "CanManageConsensusKeys",
+   "CanManageConfidentialParams", "CanProposeSccpRouteGovernance", "CanManageRoles",
+   "CanUpgradeExecutor", "CanManageSmartContractCode", "CanGrantSmartContractCodeManagement",
+   "CanInvokeContractEntrypoint", "CanUseContractPermission", "CanExecuteSettlement",
+   "CanPrepareAmx", "CanManageFxCorridors", "CanSetFxCorridorPolicy",
+   "CanGrantDpnUserForAccountDomain", "CanPublishSpaceDirectoryManifest",
+   "CanPublishSpaceDirectoryManifestForUaid",
+   "CanPublishSpaceDirectoryManifestForAccountDomain", "CanManageFeeSponsorProgram",
+   "CanEnrollFeeSponsorProgram", "CanProposeContractDeployment",
+   "CanProposeRuntimeChangeSet", "CanSubmitGovernanceBallot", "CanEnactGovernance",
+   "CanManageParliament", "CanSlashGovernanceLock", "CanRestituteGovernanceLock",
+   "CanManageSoracloud", "CanGovernSoracloudFhe", "CanBindSorafsAlias",
+   "CanDeclareSorafsCapacity", "CanSubmitSorafsTelemetry", "CanFileSorafsCapacityDispute",
+   "CanIssueSorafsReplicationOrder", "CanCompleteSorafsReplicationOrder",
+   "CanSetSorafsPricing", "CanSetSorafsReservePolicy", "CanManageSorafsModeration",
+   "CanManageSorafsPopRegistry", "CanOperateSorafsPopIssuer",
+   "CanUpsertSorafsProviderCredit", "CanManageSorafsStreamTokenCustody",
+   "CanManageSorafsStreamTokenGateway", "CanOperateSorafsStreamTokenGateway",
+   "CanCheckSorafsStreamTokenGateway", "CanManageSorafsFinalPromotionCustody",
+   "CanOperateSorafsFinalPromotion", "CanCheckSorafsFinalPromotion",
+   "CanManageSorafsFinalPromotionAccountCustody",
+   "CanCheckSorafsFinalPromotionAccountCustody", "CanOperateSorafsRepair",
+   "CanManageSorafsProofOutcomePolicy", "CanRecordSorafsProofOutcome",
+   "CanManageSorafsReputationJournalPolicy", "CanRecordSorafsReputationJournal",
+   "CanResolveSorafsCapacityDispute", "CanManageSoranetVpnQuoteIssuers",
+   "CanIssueSoranetVpnQuote", "CanIngestSoranetPrivacy", "CanRegisterOracleFeed",
+   "CanProposeOracleChange", "CanVoteOracleChangeStage", "CanRollbackOracleChange",
+   "CanResolveOracleDispute", "CanManageTwitterBindings", "CanResolveEscrowDispute"]
+
+end Iroha.Isi.Registry.Permissions

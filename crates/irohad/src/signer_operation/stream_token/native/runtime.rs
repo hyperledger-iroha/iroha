@@ -27,6 +27,16 @@ pub fn build_native_stream_token_runtime_v1(
     state: Arc<State>,
     queue: Arc<Queue>,
 ) -> Result<Option<NativeStreamTokenRuntimeV1>, SignerStreamTokenErrorV1> {
+    build_native_stream_token_runtime_with_clock_v1(storage, state, queue, TimeSource::new_system())
+}
+
+/// [`build_native_stream_token_runtime_v1`] reading every custody interval from `clock`.
+pub(super) fn build_native_stream_token_runtime_with_clock_v1(
+    storage: &SorafsStorage,
+    state: Arc<State>,
+    queue: Arc<Queue>,
+    clock: TimeSource,
+) -> Result<Option<NativeStreamTokenRuntimeV1>, SignerStreamTokenErrorV1> {
     let Some(config) = storage
         .stream_tokens
         .signer
@@ -57,11 +67,17 @@ pub fn build_native_stream_token_runtime_v1(
     {
         return Err(invalid());
     }
-    let operator_key = config.operator.try_signatory().ok_or_else(invalid)?;
+    // The operator is a single-key account that none of the binding, custody and
+    // observer keys binds (`AccountId::new(key) != operator` for each of them).
+    if config.operator.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(invalid());
+    }
     let observer_key = &pins.observer_trust().public_key;
-    if operator_key == &binding.public_key
-        || operator_key == &pins.custody_trust().public_key
-        || operator_key == observer_key
+    let binds_operator =
+        |key: &iroha_crypto::PublicKey| config.operator.bind_signer_key(key).is_ok();
+    if binds_operator(&binding.public_key)
+        || binds_operator(&pins.custody_trust().public_key)
+        || binds_operator(observer_key)
     {
         return Err(invalid());
     }
@@ -70,8 +86,8 @@ pub fn build_native_stream_token_runtime_v1(
         Arc::clone(&state),
         queue,
         config.operator.clone(),
-        transactions::load_key(&config.operator_credential, operator_key)?,
-        transactions::load_key(&config.observer_credential, observer_key)?,
+        transactions::load_key(&config.operator_credential, binds_operator)?,
+        transactions::load_key(&config.observer_credential, |key| key == observer_key)?,
         config.fee_payment.clone(),
         timeout,
     )?;
@@ -95,6 +111,7 @@ pub fn build_native_stream_token_runtime_v1(
             .as_ref()
             .ok_or_else(invalid)?
             .clock_uncertainty_ms,
+        clock,
     });
     let current = source.capture([0; 32])?;
     if current.operator != config.operator {

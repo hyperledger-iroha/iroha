@@ -7,11 +7,16 @@
 //! current exact quorum must cancel that immutable attempt without losing finality.
 //! Retention scenarios restart every process, then authenticate a paid successor signed
 //! by the unchanged generation and a fresh, separately identified future attempt.
-//! The complete rotation withdraws a departing seat's full bond only after replacement and liability
-//! expiry, then restarts every process and proves paid progress and consumed-plan rejection.
-//! Every validator boot and its original required broker must close successfully. Its genuine
-//! Parliament pulse consumes current credentials while the next committee remains pending.
-//! Retail monthly policy and network slashing remain separate gates.
+//! In the complete rotation a departing seven-seat voter schedules its full bond for release and
+//! its operator then double-signs: the honest daemons admit the proof and slash one tenth of the
+//! pending principal to the signed sink. The remainder is withdrawn only after replacement and
+//! liability expiry; every process then restarts and proves paid progress and consumed-plan
+//! rejection. A focused five-process case qualifies the same double-sign on a voter that stays
+//! bonded. Every validator boot and its original required broker must close successfully. Its
+//! genuine Parliament pulse consumes current credentials while the next committee remains pending.
+//! No staking reward can exist on these fresh networks, and the scenarios assert that none can be
+//! claimed: funded conversion needs an enacted retail policy, thirty days of notice from its
+//! enactment block and a closed Honiara earning month, which is an aged-network gate.
 //!
 //! The live ceremony and broker scenarios require the existing Unix external software
 //! signer transport and inherited credential descriptors. Portable history, quorum,
@@ -104,8 +109,13 @@ struct NativeProviderManifest {
     policy_digest: [u8; 32],
 }
 
+#[cfg(unix)]
+#[path = "support/committee_equivocation.rs"]
+mod committee_equivocation;
 #[path = "support/committee_parliament.rs"]
 mod committee_parliament;
+#[path = "support/committee_slashing.rs"]
+mod committee_slashing;
 #[path = "support/committee_staking.rs"]
 mod committee_staking;
 #[path = "support/committee_staking_history.rs"]
@@ -126,21 +136,20 @@ const SELECTION: u64 = EPOCH;
 const CUTOFF: u64 = EPOCH * 2;
 const TARGET_FIRST: u64 = EPOCH * 2 + 1;
 const TARGET_LAST: u64 = EPOCH * 3;
+// Signed delay between the block admitting consensus evidence and its mandatory penalty.
+const SLASHING_DELAY: u64 = 1;
 const WAIT: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(150);
 const TAIRA_XOR: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 
 /// Preserve the server's backpressure delay within the original test read deadline.
+///
+/// Torii's capacity refusal is the same answer with or without its error envelope.
 fn committee_read_retry_delay(error: &iroha::Error, remaining: Duration) -> Option<Duration> {
-    let iroha::Error::Http {
-        status: 429,
-        retry_after,
-        ..
-    } = error
-    else {
+    if error.http_status() != Some(429) {
         return None;
-    };
-    let delay = retry_after.unwrap_or(POLL).max(POLL);
+    }
+    let delay = error.retry_after().unwrap_or(POLL).max(POLL);
     (delay < remaining).then_some(delay)
 }
 
@@ -202,9 +211,32 @@ fn committee_read_backoff_honors_server_delay_without_extending_deadline() {
         committee_read_retry_delay(&error(429, None), Duration::ZERO),
         None
     );
-    for status in [400, 401, 403, 404, 500, 503] {
+    for status in [400, 401, 403, 404, 409, 500, 503] {
         assert_eq!(committee_read_retry_delay(&error(status, None), WAIT), None);
     }
+    let typed = |status, retry_after: Option<Duration>| {
+        let envelope = iroha::ApiError::new(status, "request_rate_limited", "capacity exhausted");
+        iroha::Error::Api {
+            operation: "nexus.staking.prepare",
+            error: Box::new(match retry_after {
+                Some(delay) => envelope.with_retry_after(delay),
+                None => envelope,
+            }),
+        }
+    };
+    assert_eq!(
+        committee_read_retry_delay(&typed(429, None), WAIT),
+        Some(POLL)
+    );
+    assert_eq!(
+        committee_read_retry_delay(&typed(429, Some(Duration::from_secs(3))), WAIT),
+        Some(Duration::from_secs(3)),
+    );
+    assert_eq!(
+        committee_read_retry_delay(&typed(429, Some(WAIT)), WAIT),
+        None
+    );
+    assert_eq!(committee_read_retry_delay(&typed(409, None), WAIT), None);
     assert_eq!(
         committee_read_retry_delay(
             &iroha::Error::Timeout {
@@ -761,22 +793,35 @@ async fn advance_to_height_with_workload(
     target: u64,
     workload: Option<&rotation_payments::CustomerWorkload>,
 ) -> Result<()> {
+    advance_progress_window(network, voters, target, target, 0, workload)
+        .await
+        .map(|_| ())
+}
+
+/// Wait for every voter at the checkpoint while preserving the signed progress sequence.
+async fn advance_progress_window(
+    network: &Network,
+    voters: &[PeerId],
+    checkpoint: u64,
+    target: u64,
+    mut tick: u64,
+    workload: Option<&rotation_payments::CustomerWorkload>,
+) -> Result<u64> {
     let peers = exact_process_roster(network, voters)?;
     let deadline = Instant::now() + WAIT;
     let clients = peers
         .iter()
         .map(|peer| peer.client().client().clone())
         .collect::<Vec<_>>();
-    let mut tick = 0_u64;
     let mut pending_height = None;
     loop {
         let heights = committee_status::heights_until(&clients, deadline).await?;
         ensure!(
             Instant::now() < deadline,
-            "current validator quorum stalled before height {target}; heights={heights:?}"
+            "current validator quorum stalled before height {checkpoint}; heights={heights:?}"
         );
-        match progress_action(&heights, target, pending_height)? {
-            ProgressAction::Complete => return Ok(()),
+        match progress_action(&heights, checkpoint, pending_height)? {
+            ProgressAction::Complete => return Ok(tick),
             ProgressAction::AwaitCatchup => {}
             ProgressAction::SubmitAt(height) => {
                 let client = peers[usize::try_from(tick)? % peers.len()].client();
@@ -2381,7 +2426,7 @@ async fn run_custody_or_activation_scenario(
         .difference(&return_target)
         .next()
         .ok_or_else(|| eyre!("seven-seat committee has no departing validator"))?;
-    let lifecycle = committee_staking::schedule_retained_withdrawal(
+    let mut lifecycle = committee_staking::schedule_retained_withdrawal(
         network,
         admin,
         operators
@@ -2392,6 +2437,15 @@ async fn run_custody_or_activation_scenario(
         signed_genesis_hash,
     )
     .await?;
+    // The departing voter's operator double-signs while its whole bond is pending release.
+    // The one candidate the election never seated lends its stopped process's transport.
+    let unseated = pool
+        .difference(&seven_set)
+        .next()
+        .ok_or_else(|| eyre!("candidate pool has no unseated process"))?;
+    lifecycle
+        .double_sign_while_unbonding(network, admin, &first.target, unseated, SLASHING_DELAY)
+        .await?;
     let seven_current = prepared_current_custody(&first.prepared)?;
     let second = execute_rotation_preparation(
         network,
@@ -2554,7 +2608,7 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
         max_validators: 7,
         min_self_bond: 1_000_u64.into(),
         evidence_horizon_blocks: EPOCH * 2,
-        slashing_delay_blocks: 1,
+        slashing_delay_blocks: SLASHING_DELAY,
         ..SumeragiNposParameters::default()
     };
     let xor: AssetDefinitionId = npos.xor_asset_definition_id.clone();
@@ -2569,6 +2623,9 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
         .with_auto_populated_trusted_peers()
         .with_npos_consensus()
         .with_npos_genesis_bootstrap(1_000_u64.into())
+        // A distinct signed sink and a partial fraction make a consensus slash an
+        // observable XOR transfer that leaves a withdrawable remainder.
+        .with_genesis_staking_policy(committee_slashing::signed_policy(&xor))
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::EpochLengthBlocks(NonZeroU64::new(EPOCH).expect("nonzero epoch")),
         )))
@@ -2847,9 +2904,24 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
 // Bound its owning thread and runtime stacks explicitly, without an inherited env setting.
 #[cfg(unix)]
 fn run_network_qualification(scenario: QualificationScenario) -> Result<()> {
+    let _descriptor_slots = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
+    run_on_qualification_runtime(scenario.seed(), move || {
+        run_overfull_qualification(scenario)
+    })
+}
+
+/// Own one named, explicitly sized thread and runtime for a real-peer qualification.
+#[cfg(unix)]
+fn run_on_qualification_runtime<F>(
+    name: &'static str,
+    qualification: impl FnOnce() -> F + Send + 'static,
+) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
     const NETWORK_STACK_BYTES: usize = 32 * 1024 * 1024;
     let handle = std::thread::Builder::new()
-        .name(scenario.seed().to_owned())
+        .name(name.to_owned())
         .stack_size(NETWORK_STACK_BYTES)
         .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
@@ -2858,13 +2930,22 @@ fn run_network_qualification(scenario: QualificationScenario) -> Result<()> {
                 .enable_all()
                 .build()
                 .wrap_err("build the NPoS qualification test runtime")?
-                .block_on(run_overfull_qualification(scenario))
+                .block_on(qualification())
         })
         .wrap_err("start the NPoS qualification test thread")?;
     match handle.join() {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn double_signing_voter_is_slashed_to_the_signed_sink_after_the_signed_delay() -> Result<()> {
+    run_on_qualification_runtime(
+        "npos-double-sign-slash",
+        committee_slashing::run_double_sign_qualification,
+    )
 }
 
 #[test]
@@ -3380,11 +3461,11 @@ fn committee_history_observation_keeps_original_read_deadline_before_query() -> 
     Ok(())
 }
 
-#[path = "support/native_amx_harness.rs"]
 #[expect(
     dead_code,
-    reason = "The AMX harness is shared with `core_api`, whose paid-exchange tests use the exchange-walk helpers."
+    reason = "the rotation workload attaches its own roots; the shared harness's self-started two-bank `Exchange` flow is driven only by the native_amx_network target"
 )]
+#[path = "support/native_amx_harness.rs"]
 mod amx_harness;
 #[path = "native_amx_network/rotation.rs"]
 mod amx_rotation;

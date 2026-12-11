@@ -151,6 +151,27 @@ fn torii_faucet_parse_rejects_non_positive_scrypt_log_n() {
     assert!(emitter.into_result().is_err());
 }
 #[test]
+fn torii_faucet_parse_rejects_a_multisig_authority() {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+    let (mut faucet, _key_file) = sample_faucet();
+    let member = KeyPair::from_seed(vec![0x66; 32], Algorithm::Ed25519);
+    faucet.authority = AccountId::new_multisig(
+        MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
+        )
+        .expect("policy"),
+    )
+    .to_string();
+    let mut emitter = Emitter::new();
+    assert!(faucet.parse(&mut emitter).is_none());
+    let error = format!("{:?}", emitter.into_result().unwrap_err());
+    assert!(
+        error.contains("torii.faucet.authority must be a single-signature AccountId"),
+        "{error}"
+    );
+}
+#[test]
 fn torii_faucet_parse_rejects_signer_authority_mismatch_without_panicking() {
     let (mut faucet, _key_file) = sample_faucet();
     faucet.authority = AccountId::new(

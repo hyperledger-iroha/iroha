@@ -53,10 +53,14 @@ fn direct_x509_requires_original_owner_and_complete_security_construction() {
         .clone()
         .execute(&ALICE_ID, &mut transaction)
         .unwrap_err();
+    // An invalid-parameter error displays only its kind; the refusal is its reason.
     assert!(
-        plain
-            .to_string()
-            .contains("original signed attachment owner")
+        matches!(
+            &plain,
+            Error::InvalidParameter(InvalidParameterError::SmartContract(reason))
+                if reason.contains("original signed attachment owner")
+        ),
+        "{plain:?}"
     );
     crate::state::seed_committed_transaction_context(
         &mut transaction,
@@ -78,16 +82,22 @@ fn direct_x509_requires_original_owner_and_complete_security_construction() {
             Some(&mut custody),
         )
         .unwrap_err();
-    let unavailable = compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkX509StarkP256V1)
-        .expect_err("the joint security reduction is incomplete");
+    let unavailable =
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1)
+            .expect_err("the joint security reduction is incomplete");
     assert!(matches!(
         unavailable,
         crate::privacy_profiles::CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete { .. }
     ));
-    assert!(
-        error.to_string().contains(&unavailable.to_string()),
-        "{error}"
-    );
+    // The validation failure displays only its kind; the refusal is in its source chain.
+    let mut rendered = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        rendered.push_str(": ");
+        rendered.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    assert!(rendered.contains(&unavailable.to_string()), "{rendered}");
     assert!(custody.finish().is_err());
     assert_eq!(transaction.privacy_budget_for_testing(), before);
     assert!(transaction.world.privacy_nullifiers.iter().next().is_none());
@@ -173,7 +183,7 @@ fn execute_component(
 fn genuine_core_attached_x509_after_admission_is_atomic_and_replay_safe() {
     std::thread::Builder::new().name("x509-attached-core-acceptance".into()).stack_size(32 * 1024 * 1024).spawn(|| {
         use rand::SeedableRng as _;
-        let profile = compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkX509StarkP256V1).expect("current native readiness is required, never skipped");
+        let profile = compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1).expect("current native readiness is required, never skipped");
         let snapshot = profile.snapshot();
         let mut public = crate::privacy_engines::zk_x509::relation::release_fixture::reference_statement_context_v1();
         public.network_id = test_network_id(); public.action_index = 0;

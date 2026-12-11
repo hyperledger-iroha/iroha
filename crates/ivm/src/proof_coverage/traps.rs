@@ -15,6 +15,7 @@
 //! the file's construction sites.
 
 use super::Obligation;
+use crate::error::{VmDeferral, VmTrap};
 use crate::{
     VMError, VmTrapKind,
     numeric::{NumericFaultV1, PointerAbiFaultV1},
@@ -27,8 +28,7 @@ pub enum TrapOrigin {
     /// its entrypoint, its host or its argument record. No trace exists and no
     /// statement may be produced.
     PrepareRejection,
-    /// Raised inside `run` before the first instruction is fetched, by the
-    /// entry check of the shared cycle allowance or by root-call
+    /// Raised inside `run` before the first instruction is fetched, by root-call
     /// initialization: the prepaid argument-decode gas is consumed, result-
     /// and call-table gas is debited, the heap is preflighted and the call
     /// tables are validated. The invocation ends with zero completed steps,
@@ -216,15 +216,34 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     ),
     // The Upgrade-executor instruction: the authority check precedes the migration run,
     // and its failed outcome is relabelled for the instruction. Neither is the terminal
-    // trap of a run.
+    // trap of a run. The shared clone-layout budget helpers (`add_clone_bytes`,
+    // `add_account_clone_bytes`) run only inside the X.509 attachment host handler:
+    // malformed stored identity material traps that syscall, and an overflowing demand
+    // is refused node-locally.
     producer!(
         "crates/iroha_core/src/executor.rs",
         PrepareRejection: [PermissionDenied],
+        SyscallTrap: [NoritoInvalid],
+        LocalDeferral: [AllocationDeferred],
         OutsideInvocation: [DecodeError, ExceededMaxCycles, PermissionDenied],
+    ),
+    // The C10 header policy of the pre-execution gate. The restored baseline wire enum has no
+    // `MaxCyclesWithoutZk`, so the rejection carries the VM's own text (phase 5 gives C10 its
+    // own admission family).
+    producer!(
+        "crates/iroha_core/src/pipeline/overlay.rs",
+        PrepareRejection: [MaxCyclesWithoutZk],
+    ),
+    // The carrier return-register contract is checked only after the VM has
+    // completed successfully. Its rejection is an enclosing instruction verdict,
+    // never an interpreter or syscall terminal trap.
+    producer!(
+        "crates/iroha_core/src/runtime/generic_carriers/execution.rs",
+        OutsideInvocation: [PermissionDenied],
     ),
     producer!(
         "crates/iroha_core/src/smartcontracts/ivm/cache.rs",
-        PrepareRejection: [GenericSyscallNotAllowed, InvalidMetadata],
+        PrepareRejection: [ArtifactAbiHashMismatch, GenericSyscallNotAllowed, InvalidMetadata],
     ),
     producer!(
         "crates/iroha_core/src/smartcontracts/ivm/cache/runtime_slot.rs",
@@ -232,7 +251,8 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     ),
     // The ledger host. Verifying keys and public-input records are rehydrated from State
     // before the run; `begin_tx` refuses an open nested-call journal, which an honest
-    // executor never leaves.
+    // executor never leaves. Output measurement preserves the original decoder resource
+    // refusal as a local deferral.
     producer!(
         "crates/iroha_core/src/smartcontracts/ivm/host.rs",
         PrepareRejection: [NoritoInvalid],
@@ -242,7 +262,17 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
             OutOfGas, PermissionDenied, UnknownSyscall,
         ],
         HostInvariant: [DecodeError],
-        LocalDeferral: [AllocationDeferred, ExecutionDeferred, VerificationDeferred],
+        LocalDeferral: [AllocationDeferred, DecodeDeferred, ExecutionDeferred, VerificationDeferred],
+    ),
+    // Signed-attachment custody frames. Nested calls enter and leave a child inside the
+    // call syscall. `begin_tx` requires an unchanged root, which an honest executor
+    // always presents; after a recoverable Err result Core refuses a root whose
+    // declarations were consumed, outside any run.
+    producer!(
+        "crates/iroha_core/src/smartcontracts/ivm/host/attachment_lifecycle.rs",
+        SyscallTrap: [PermissionDenied],
+        HostInvariant: [PermissionDenied],
+        OutsideInvocation: [PermissionDenied],
     ),
     producer!(
         "crates/iroha_core/src/smartcontracts/ivm/host/contract_calls.rs",
@@ -270,6 +300,17 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         "crates/iroha_core/src/smartcontracts/ivm/host/fi_link_revision.rs",
         SyscallTrap: [DecodeError, GasCostOverflow, NotImplemented, PermissionDenied],
     ),
+    // One selected carrier capability is captured before execution, used by
+    // storage syscalls, then revalidated by the original artifact owner after
+    // execution. Shared codec/capability failures retain all three origins;
+    // physical pool and allocator refusals remain local at every boundary.
+    producer!(
+        "crates/iroha_core/src/smartcontracts/ivm/host/generic_carrier.rs",
+        PrepareRejection: [NoritoInvalid, PermissionDenied],
+        SyscallTrap: [NoritoInvalid, PermissionDenied],
+        LocalDeferral: [AllocationDeferred, AllocatorDeferred],
+        OutsideInvocation: [NoritoInvalid, PermissionDenied],
+    ),
     producer!(
         "crates/iroha_core/src/smartcontracts/ivm/host/linked_fi.rs",
         SyscallTrap: [PermissionDenied],
@@ -290,6 +331,21 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/iroha_core/src/smartcontracts/ivm/host/uid_holding_quote.rs",
         SyscallTrap: [DecodeError, GasCostOverflow, NotImplemented, PermissionDenied],
+    ),
+    // The X.509 attachment syscall decodes and queues one request inside the run; its
+    // allocation, decode and verification refusals stay local, including the queue
+    // backing Core reserves again when it applies the queued effects.
+    producer!(
+        "crates/iroha_core/src/smartcontracts/ivm/host/x509_attachment.rs",
+        SyscallTrap: [NoritoInvalid, PermissionDenied],
+        LocalDeferral: [AllocationDeferred, DecodeDeferred, ExecutionDeferred, VerificationDeferred],
+    ),
+    // Retained carrier payloads are admitted while applying successful artifacts
+    // or staging a native code instruction, outside any running VM. Conversion
+    // delegates actual local refusals to their original execution-error owner.
+    producer!(
+        "crates/iroha_core/src/state/generic_carrier_storage.rs",
+        OutsideInvocation: [PermissionDenied],
     ),
     // Core encodes a fee-conversion state value with the VM codec outside any run.
     producer!(
@@ -363,9 +419,10 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     // check guards guest and host memory transfers.
     producer!(
         "crates/ivm/src/call_frame.rs",
-        InitializationTrap: [AssertionFailed, MemoryOutOfBounds, MisalignedAccess],
+        InitializationTrap: [ControlFlowViolation, MemoryOutOfBounds, MisalignedAccess],
         InterpreterTrap: [
-            AssertionFailed, MemoryAccessViolation, MemoryOutOfBounds, MisalignedAccess,
+            CallDepthExceeded, ControlFlowViolation, MemoryAccessViolation, MemoryOutOfBounds,
+            MisalignedAccess,
         ],
         SyscallTrap: [MemoryAccessViolation],
         LocalDeferral: [AllocationDeferred, ExecutionDeferred],
@@ -381,9 +438,9 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         "crates/ivm/src/call_runtime.rs",
         PrepareRejection: [DecodeError, PermissionDenied],
         InitializationTrap: [
-            AssertionFailed, DecodeError, NoritoInvalid, PermissionDenied, PrivacyViolation,
+            ControlFlowViolation, DecodeError, NoritoInvalid, PermissionDenied, PrivacyViolation,
         ],
-        InterpreterTrap: [AssertionFailed, DecodeError, NoritoInvalid, PrivacyViolation],
+        InterpreterTrap: [ControlFlowViolation, DecodeError, NoritoInvalid, PrivacyViolation],
     ),
     producer!(
         "crates/ivm/src/call_runtime/layouts.rs",
@@ -394,12 +451,12 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     ),
     producer!(
         "crates/ivm/src/call_runtime/values.rs",
-        InitializationTrap: [AssertionFailed, DecodeError, PrivacyViolation],
-        InterpreterTrap: [AssertionFailed, DecodeError, PrivacyViolation],
+        InitializationTrap: [ControlFlowViolation, DecodeError, PrivacyViolation],
+        InterpreterTrap: [ControlFlowViolation, DecodeError, PrivacyViolation],
     ),
     producer!(
         "crates/ivm/src/contract_return_stack.rs",
-        InterpreterTrap: [AssertionFailed],
+        InterpreterTrap: [CallDepthExceeded],
         LocalDeferral: [AllocationDeferred, ExecutionDeferred],
     ),
     producer!(
@@ -455,26 +512,41 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         SyscallTrap: [NoritoInvalid],
         LocalDeferral: [AllocationDeferred, ExecutionDeferred],
     ),
+    // Shared ALLOC/INPUT kernels retain native guest-pointer failures. Calling
+    // their carrier-only entry points with another profile violates host setup;
+    // original-pool and physical allocator refusals are never proof outcomes.
+    producer!(
+        "crates/ivm/src/host/stateless_memory.rs",
+        SyscallTrap: [NoritoInvalid],
+        HostInvariant: [PermissionDenied],
+        LocalDeferral: [AllocationDeferred, AllocatorDeferred],
+    ),
+    producer!(
+        "crates/ivm/src/host/syscall_context.rs",
+        SyscallTrap: [MemoryOutOfBounds, NoritoInvalid, PermissionDenied, RegisterOutOfBounds],
+    ),
+    producer!(
+        "crates/ivm/src/host/syscall_quote.rs",
+        SyscallTrap: [NoritoInvalid, RegisterOutOfBounds],
+    ),
     // The interpreter, program loading, syscall dispatch and the gas, heap and TLV helpers
     // they share. `debit_gas` and the heap preflight serve argument prepayment before the
-    // run, root-call initialization and the opcodes or syscalls that call them. A shared
-    // cycle allowance that an earlier run of the same signed source exhausted is refused
-    // at entry, before the first fetch. A non-ZK run entered with private state is a
-    // violated host lifecycle contract.
+    // run, root-call initialization and the opcodes or syscalls that call them. A non-ZK
+    // run entered with private state is a violated host lifecycle contract.
+    // Likewise, a carrier TLV copy without an original VM allocation pool
+    // violates the explicit host construction contract.
     producer!(
         "crates/ivm/src/ivm.rs",
         PrepareRejection: [
             DecodeError, GenericSyscallNotAllowed, InvalidMetadata, InvalidOpcode,
             MemoryOutOfBounds, OutOfGas, OutOfMemory, UnknownSyscall,
         ],
-        InitializationTrap: [
-            AbiTypeNotAllowed, DecodeError, ExceededMaxCycles, NoritoInvalid, OutOfGas, OutOfMemory,
-        ],
+        InitializationTrap: [AbiTypeNotAllowed, DecodeError, NoritoInvalid, OutOfGas, OutOfMemory],
         InterpreterTrap: [
-            AbiTypeNotAllowed, AssertionFailed, DecodeError, ExceededMaxCycles, GasCostOverflow,
-            InvalidMetadata, InvalidOpcode, InvalidVectorLength, MemoryAccessViolation,
-            MisalignedAccess, MissingHalt, NoritoInvalid, OutOfGas, PrivacyViolation,
-            RegisterOutOfBounds, VectorExtensionDisabled, ZkExtensionDisabled,
+            AbiTypeNotAllowed, AssertionFailed, CallDepthExceeded, ControlFlowViolation,
+            DecodeError, ExceededMaxCycles, InvalidMetadata, InvalidOpcode,
+            MemoryAccessViolation, MissingHalt, NoritoInvalid, NumericFault, OutOfGas,
+            PrivacyViolation, RegisterIntegerOverflow, RegisterOutOfBounds,
         ],
         SyscallTrap: [
             AbiTypeNotAllowed, ContractAbort, DecodeError, GenericSyscallNotAllowed,
@@ -482,14 +554,29 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
             UnknownSyscall,
         ],
         HostInvariant: [
-            HostUnavailable, SyscallGasQuoteExceeded,
+            HostUnavailable, PermissionDenied, SyscallGasQuoteExceeded,
             SyscallMeteringModeMismatch,
         ],
         LocalDeferral: [AllocationDeferred, ExecutionDeferred],
     ),
+    // The frozen baseline engine: the anchor interpreter loop, its shared cycle allowance and
+    // its direct-crypto and vector helpers. Only an explicitly constructed baseline profile runs it.
+    producer!(
+        "crates/ivm/src/ivm/baseline.rs",
+        InitializationTrap: [ExceededMaxCycles],
+        InterpreterTrap: [
+            AssertionFailed, DecodeError, ExceededMaxCycles, GasCostOverflow, InvalidMetadata,
+            InvalidOpcode, InvalidVectorLength, MemoryAccessViolation, MisalignedAccess,
+            MissingHalt, OutOfGas, PrivacyViolation, RegisterOutOfBounds, VectorExtensionDisabled,
+            ZkExtensionDisabled,
+        ],
+        SyscallTrap: [UnknownSyscall],
+        HostInvariant: [HostUnavailable],
+        LocalDeferral: [ExecutionDeferred],
+    ),
     producer!(
         "crates/ivm/src/ivm/program_load.rs",
-        PrepareRejection: [InvalidMetadata],
+        PrepareRejection: [InvalidMetadata, UnknownSyscall],
     ),
     // Stale or detached register-logger custody is a violated host lifecycle contract.
     producer!(
@@ -515,6 +602,10 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     ),
     producer!(
         "crates/ivm/src/ivm/trace_logging/change_counts.rs",
+        InterpreterTrap: [InvalidOpcode],
+    ),
+    producer!(
+        "crates/ivm/src/ivm/trace_logging/change_counts/baseline.rs",
         InterpreterTrap: [InvalidOpcode],
     ),
     producer!(
@@ -694,7 +785,6 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/ivm/src/zk.rs",
         LocalDeferral: [ExecutionDeferred],
-        OutsideInvocation: [AssertionFailed],
     ),
     producer!(
         "crates/ivm/src/zk/cycle_roots.rs",
@@ -769,9 +859,9 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/ivm_abi/src/metadata/program_header.rs",
         PrepareRejection: [
-            ArtifactAbiHashMismatch, InvalidMetadata, ProgramVectorLengthTooLarge,
-            UnsupportedProgramAbiVersion, UnsupportedProgramFeatureBits,
-            UnsupportedProgramVersion,
+            ArtifactAbiHashMismatch, InvalidMetadata, MaxCyclesWithoutZk, MissingMaxCycles,
+            ProgramVectorLengthTooLarge, UnsupportedProgramAbiVersion,
+            UnsupportedProgramFeatureBits, UnsupportedProgramVersion,
         ],
     ),
     producer!(
@@ -791,7 +881,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         InitializationTrap: [NoritoInvalid],
         InterpreterTrap: [NoritoInvalid],
         SyscallTrap: [NoritoInvalid],
-        LocalDeferral: [ExecutionDeferred],
+        LocalDeferral: [AllocatorDeferred, ExecutionDeferred],
     ),
     producer!(
         "crates/ivm_abi/src/state_cursor.rs",
@@ -812,8 +902,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     ),
     producer!(
         "crates/ivm_artifact_admission/src/error.rs",
-        PrepareRejection: [ArtifactAbiHashMismatch, InvalidMetadata],
-        LocalDeferral: [AllocationDeferred, AllocatorDeferred, DecodeDeferred, ExecutionDeferred, VerificationDeferred],
+        PrepareRejection: [ArtifactAbiHashMismatch, InvalidMetadata, MaxCyclesWithoutZk, MissingMaxCycles, UnsupportedProgramAbiVersion, UnsupportedProgramFeatureBits, UnsupportedProgramVersion],
     ),
     producer!(
         "crates/ivm_artifact_admission/src/literal.rs",
@@ -822,10 +911,31 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     ),
 ];
 
-/// One [`VMError`] variant with its trap kind.
+/// Node-local Rust family that owns an inventoried error payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmErrorFamily {
+    /// Deterministic execution or admission failure.
+    Trap,
+    /// Original reason the node could not complete the attempt.
+    Deferred,
+}
+impl VmErrorFamily {
+    /// Rust enum that declares this family's payload variants.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Trap => "VmTrap",
+            Self::Deferred => "VmDeferral",
+        }
+    }
+}
+
+/// One payload variant with its owning Rust family and diagnostic category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmErrorEntry {
-    /// Variant identifier in `ivm_abi::error::VMError`.
+    /// Enum that declares this payload.
+    pub family: VmErrorFamily,
+    /// Variant identifier in the owning enum.
     pub variant: &'static str,
     /// Trap kind `classify_trap` assigns; `None` for the `Metered` wrapper,
     /// which is classified by the error it carries.
@@ -862,94 +972,268 @@ impl VmErrorEntry {
     }
 }
 
-const fn error(variant: &'static str, trap_kind: Option<VmTrapKind>) -> VmErrorEntry {
-    VmErrorEntry { variant, trap_kind }
+const fn error(
+    family: VmErrorFamily,
+    variant: &'static str,
+    trap_kind: Option<VmTrapKind>,
+) -> VmErrorEntry {
+    VmErrorEntry {
+        family,
+        variant,
+        trap_kind,
+    }
 }
 
-/// Number of [`VMError`] variants.
-pub const VM_ERROR_COUNT: usize = 46;
+/// Number of distinct error payload variants.
+pub const VM_ERROR_COUNT: usize = 50;
 
-/// Every [`VMError`] variant in declaration order.
+/// Every error payload, preserving the declaration order within each family.
 pub const VM_ERRORS: &[VmErrorEntry; VM_ERROR_COUNT] = &[
-    error("ExecutionDeferred", Some(VmTrapKind::Other)),
-    error("AllocationDeferred", Some(VmTrapKind::Other)),
-    error("DecodeDeferred", Some(VmTrapKind::Other)),
-    error("AllocatorDeferred", Some(VmTrapKind::Other)),
-    error("VerificationDeferred", Some(VmTrapKind::Other)),
-    // The wrapper is classified by the error it carries.
-    error("Metered", None),
-    error("OutOfGas", Some(VmTrapKind::OutOfGas)),
-    error("OutOfMemory", Some(VmTrapKind::OutOfMemory)),
-    error("MemoryAccessViolation", Some(VmTrapKind::MemoryFault)),
-    error("MisalignedAccess", Some(VmTrapKind::MemoryFault)),
-    error("MemoryOutOfBounds", Some(VmTrapKind::MemoryFault)),
-    error("DecodeError", Some(VmTrapKind::DecodeError)),
-    error("InvalidOpcode", Some(VmTrapKind::InvalidOpcode)),
-    error("UnknownSyscall", Some(VmTrapKind::UnknownSyscall)),
-    error("HostUnavailable", Some(VmTrapKind::NotImplemented)),
-    error("NotImplemented", Some(VmTrapKind::NotImplemented)),
     error(
+        VmErrorFamily::Deferred,
+        "ExecutionDeferred",
+        Some(VmTrapKind::Other),
+    ),
+    error(
+        VmErrorFamily::Deferred,
+        "AllocationDeferred",
+        Some(VmTrapKind::Other),
+    ),
+    error(
+        VmErrorFamily::Deferred,
+        "DecodeDeferred",
+        Some(VmTrapKind::Other),
+    ),
+    error(
+        VmErrorFamily::Deferred,
+        "AllocatorDeferred",
+        Some(VmTrapKind::Other),
+    ),
+    error(
+        VmErrorFamily::Deferred,
+        "VerificationDeferred",
+        Some(VmTrapKind::Other),
+    ),
+    // The wrapper is classified by the error it carries.
+    error(VmErrorFamily::Trap, "Metered", None),
+    error(VmErrorFamily::Trap, "OutOfGas", Some(VmTrapKind::OutOfGas)),
+    error(
+        VmErrorFamily::Trap,
+        "OutOfMemory",
+        Some(VmTrapKind::OutOfMemory),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "MemoryAccessViolation",
+        Some(VmTrapKind::MemoryFault),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "MisalignedAccess",
+        Some(VmTrapKind::MemoryFault),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "MemoryOutOfBounds",
+        Some(VmTrapKind::MemoryFault),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "DecodeError",
+        Some(VmTrapKind::DecodeError),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "InvalidOpcode",
+        Some(VmTrapKind::InvalidOpcode),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "UnknownSyscall",
+        Some(VmTrapKind::UnknownSyscall),
+    ),
+    error(
+        VmErrorFamily::Deferred,
+        "HostUnavailable",
+        Some(VmTrapKind::NotImplemented),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "NotImplemented",
+        Some(VmTrapKind::NotImplemented),
+    ),
+    error(
+        VmErrorFamily::Deferred,
         "SyscallGasQuoteExceeded",
         Some(VmTrapKind::SyscallGasQuoteExceeded),
     ),
     error(
+        VmErrorFamily::Deferred,
         "SyscallMeteringModeMismatch",
         Some(VmTrapKind::SyscallMeteringModeMismatch),
     ),
-    error("GasCostOverflow", Some(VmTrapKind::GasCostOverflow)),
-    error("SyscallOutOfGas", Some(VmTrapKind::OutOfGas)),
-    error("NumericFault", Some(VmTrapKind::NumericFault)),
-    error("PointerAbiFault", Some(VmTrapKind::PointerAbiFault)),
-    error("AssertionFailed", Some(VmTrapKind::AssertionFailed)),
-    error("ContractAbort", Some(VmTrapKind::ContractAbort)),
-    error("ExceededMaxCycles", Some(VmTrapKind::ExceededMaxCycles)),
-    error("InvalidMetadata", Some(VmTrapKind::InvalidMetadata)),
     error(
+        VmErrorFamily::Trap,
+        "GasCostOverflow",
+        Some(VmTrapKind::GasCostOverflow),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "SyscallOutOfGas",
+        Some(VmTrapKind::OutOfGas),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "NumericFault",
+        Some(VmTrapKind::NumericFault),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "RegisterIntegerOverflow",
+        Some(VmTrapKind::NumericFault),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "PointerAbiFault",
+        Some(VmTrapKind::PointerAbiFault),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "AssertionFailed",
+        Some(VmTrapKind::AssertionFailed),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "ContractAbort",
+        Some(VmTrapKind::ContractAbort),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "ExceededMaxCycles",
+        Some(VmTrapKind::ExceededMaxCycles),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "InvalidMetadata",
+        Some(VmTrapKind::InvalidMetadata),
+    ),
+    error(
+        VmErrorFamily::Trap,
         "UnsupportedProgramVersion",
         Some(VmTrapKind::UnsupportedProgramVersion),
     ),
     error(
+        VmErrorFamily::Trap,
         "UnsupportedProgramFeatureBits",
         Some(VmTrapKind::UnsupportedProgramFeatureBits),
     ),
     error(
+        VmErrorFamily::Trap,
         "UnsupportedProgramAbiVersion",
         Some(VmTrapKind::UnsupportedProgramAbiVersion),
     ),
     error(
+        VmErrorFamily::Trap,
+        "MissingMaxCycles",
+        Some(VmTrapKind::MissingMaxCycles),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "MaxCyclesWithoutZk",
+        Some(VmTrapKind::MaxCyclesWithoutZk),
+    ),
+    error(
+        VmErrorFamily::Trap,
         "ProgramVectorLengthTooLarge",
         Some(VmTrapKind::ProgramVectorLengthTooLarge),
     ),
     error(
+        VmErrorFamily::Trap,
         "ArtifactAbiHashMismatch",
         Some(VmTrapKind::ArtifactAbiHashMismatch),
     ),
     error(
+        VmErrorFamily::Trap,
         "GenericSyscallNotAllowed",
         Some(VmTrapKind::GenericSyscallNotAllowed),
     ),
-    error("InvalidVectorLength", Some(VmTrapKind::InvalidVectorLength)),
-    error("MissingHalt", Some(VmTrapKind::MissingHalt)),
     error(
+        VmErrorFamily::Trap,
+        "InvalidVectorLength",
+        Some(VmTrapKind::InvalidVectorLength),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "MissingHalt",
+        Some(VmTrapKind::MissingHalt),
+    ),
+    error(
+        VmErrorFamily::Trap,
         "VectorExtensionDisabled",
         Some(VmTrapKind::PermissionDenied),
     ),
-    error("ZkExtensionDisabled", Some(VmTrapKind::PermissionDenied)),
+    error(
+        VmErrorFamily::Trap,
+        "ZkExtensionDisabled",
+        Some(VmTrapKind::PermissionDenied),
+    ),
     // No file in the producer scope constructs this variant; the
     // `vm_error_without_producer` open semantic tracks it.
-    error("NullifierAlreadyUsed", Some(VmTrapKind::PermissionDenied)),
-    error("PermissionDenied", Some(VmTrapKind::PermissionDenied)),
-    error("ReentrantCall", Some(VmTrapKind::PermissionDenied)),
-    error("CallDepthExceeded", Some(VmTrapKind::PermissionDenied)),
-    error("PrivacyViolation", Some(VmTrapKind::PrivacyViolation)),
-    error("RegisterOutOfBounds", Some(VmTrapKind::RegisterOutOfBounds)),
-    error("NoritoInvalid", Some(VmTrapKind::NoritoInvalid)),
-    error("AbiTypeNotAllowed", Some(VmTrapKind::AbiTypeNotAllowed)),
     error(
+        VmErrorFamily::Trap,
+        "NullifierAlreadyUsed",
+        Some(VmTrapKind::PermissionDenied),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "PermissionDenied",
+        Some(VmTrapKind::PermissionDenied),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "ReentrantCall",
+        Some(VmTrapKind::ReentrantCall),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "CallDepthExceeded",
+        Some(VmTrapKind::CallDepthExceeded),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "ControlFlowViolation",
+        Some(VmTrapKind::ControlFlowViolation),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "PrivacyViolation",
+        Some(VmTrapKind::PrivacyViolation),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "RegisterOutOfBounds",
+        Some(VmTrapKind::RegisterOutOfBounds),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "NoritoInvalid",
+        Some(VmTrapKind::NoritoInvalid),
+    ),
+    error(
+        VmErrorFamily::Trap,
+        "AbiTypeNotAllowed",
+        Some(VmTrapKind::AbiTypeNotAllowed),
+    ),
+    error(
+        VmErrorFamily::Trap,
         "HostOutputBudgetExceeded",
         Some(VmTrapKind::HostOutputBudgetExceeded),
     ),
-    error("AmxBudgetExceeded", Some(VmTrapKind::AmxBudgetExceeded)),
+    error(
+        VmErrorFamily::Trap,
+        "AmxBudgetExceeded",
+        Some(VmTrapKind::AmxBudgetExceeded),
+    ),
 ];
 
 /// Return the declaration identifier of a [`VMError`] variant.
@@ -959,52 +1243,62 @@ pub const VM_ERRORS: &[VmErrorEntry; VM_ERROR_COUNT] = &[
 #[must_use]
 pub const fn vm_error_variant_name(error: &VMError) -> &'static str {
     match error {
-        VMError::ExecutionDeferred(_) => "ExecutionDeferred",
-        VMError::AllocationDeferred(_) => "AllocationDeferred",
-        VMError::DecodeDeferred(_) => "DecodeDeferred",
-        VMError::AllocatorDeferred(_) => "AllocatorDeferred",
-        VMError::VerificationDeferred(_) => "VerificationDeferred",
-        VMError::Metered { .. } => "Metered",
-        VMError::OutOfGas => "OutOfGas",
-        VMError::OutOfMemory => "OutOfMemory",
-        VMError::MemoryAccessViolation { .. } => "MemoryAccessViolation",
-        VMError::MisalignedAccess { .. } => "MisalignedAccess",
-        VMError::MemoryOutOfBounds => "MemoryOutOfBounds",
-        VMError::DecodeError => "DecodeError",
-        VMError::InvalidOpcode(_) => "InvalidOpcode",
-        VMError::UnknownSyscall(_) => "UnknownSyscall",
-        VMError::HostUnavailable => "HostUnavailable",
-        VMError::NotImplemented { .. } => "NotImplemented",
-        VMError::SyscallGasQuoteExceeded { .. } => "SyscallGasQuoteExceeded",
-        VMError::SyscallMeteringModeMismatch { .. } => "SyscallMeteringModeMismatch",
-        VMError::GasCostOverflow => "GasCostOverflow",
-        VMError::SyscallOutOfGas { .. } => "SyscallOutOfGas",
-        VMError::NumericFault(_) => "NumericFault",
-        VMError::PointerAbiFault(_) => "PointerAbiFault",
-        VMError::AssertionFailed => "AssertionFailed",
-        VMError::ContractAbort { .. } => "ContractAbort",
-        VMError::ExceededMaxCycles => "ExceededMaxCycles",
-        VMError::InvalidMetadata => "InvalidMetadata",
-        VMError::UnsupportedProgramVersion { .. } => "UnsupportedProgramVersion",
-        VMError::UnsupportedProgramFeatureBits { .. } => "UnsupportedProgramFeatureBits",
-        VMError::UnsupportedProgramAbiVersion { .. } => "UnsupportedProgramAbiVersion",
-        VMError::ProgramVectorLengthTooLarge { .. } => "ProgramVectorLengthTooLarge",
-        VMError::ArtifactAbiHashMismatch { .. } => "ArtifactAbiHashMismatch",
-        VMError::GenericSyscallNotAllowed { .. } => "GenericSyscallNotAllowed",
-        VMError::InvalidVectorLength { .. } => "InvalidVectorLength",
-        VMError::MissingHalt => "MissingHalt",
-        VMError::VectorExtensionDisabled => "VectorExtensionDisabled",
-        VMError::ZkExtensionDisabled => "ZkExtensionDisabled",
-        VMError::NullifierAlreadyUsed => "NullifierAlreadyUsed",
-        VMError::PermissionDenied => "PermissionDenied",
-        VMError::ReentrantCall => "ReentrantCall",
-        VMError::CallDepthExceeded => "CallDepthExceeded",
-        VMError::PrivacyViolation => "PrivacyViolation",
-        VMError::RegisterOutOfBounds => "RegisterOutOfBounds",
-        VMError::NoritoInvalid => "NoritoInvalid",
-        VMError::AbiTypeNotAllowed { .. } => "AbiTypeNotAllowed",
-        VMError::HostOutputBudgetExceeded { .. } => "HostOutputBudgetExceeded",
-        VMError::AmxBudgetExceeded { .. } => "AmxBudgetExceeded",
+        VMError::Deferred(VmDeferral::ExecutionDeferred(_)) => "ExecutionDeferred",
+        VMError::Deferred(VmDeferral::AllocationDeferred(_)) => "AllocationDeferred",
+        VMError::Deferred(VmDeferral::DecodeDeferred(_)) => "DecodeDeferred",
+        VMError::Deferred(VmDeferral::AllocatorDeferred(_)) => "AllocatorDeferred",
+        VMError::Deferred(VmDeferral::VerificationDeferred(_)) => "VerificationDeferred",
+        VMError::Trap(VmTrap::Metered { .. }) => "Metered",
+        VMError::Trap(VmTrap::OutOfGas) => "OutOfGas",
+        VMError::Trap(VmTrap::OutOfMemory) => "OutOfMemory",
+        VMError::Trap(VmTrap::MemoryAccessViolation { .. }) => "MemoryAccessViolation",
+        VMError::Trap(VmTrap::MisalignedAccess { .. }) => "MisalignedAccess",
+        VMError::Trap(VmTrap::MemoryOutOfBounds) => "MemoryOutOfBounds",
+        VMError::Trap(VmTrap::DecodeError) => "DecodeError",
+        VMError::Trap(VmTrap::InvalidOpcode(_)) => "InvalidOpcode",
+        VMError::Trap(VmTrap::UnknownSyscall(_)) => "UnknownSyscall",
+        VMError::Deferred(VmDeferral::HostUnavailable) => "HostUnavailable",
+        VMError::Trap(VmTrap::NotImplemented { .. }) => "NotImplemented",
+        VMError::Deferred(VmDeferral::SyscallGasQuoteExceeded { .. }) => "SyscallGasQuoteExceeded",
+        VMError::Deferred(VmDeferral::SyscallMeteringModeMismatch { .. }) => {
+            "SyscallMeteringModeMismatch"
+        }
+        VMError::Trap(VmTrap::GasCostOverflow) => "GasCostOverflow",
+        VMError::Trap(VmTrap::SyscallOutOfGas { .. }) => "SyscallOutOfGas",
+        VMError::Trap(VmTrap::NumericFault(_)) => "NumericFault",
+        VMError::Trap(VmTrap::RegisterIntegerOverflow) => "RegisterIntegerOverflow",
+        VMError::Trap(VmTrap::PointerAbiFault(_)) => "PointerAbiFault",
+        VMError::Trap(VmTrap::AssertionFailed) => "AssertionFailed",
+        VMError::Trap(VmTrap::ContractAbort { .. }) => "ContractAbort",
+        VMError::Trap(VmTrap::ExceededMaxCycles) => "ExceededMaxCycles",
+        VMError::Trap(VmTrap::InvalidMetadata) => "InvalidMetadata",
+        VMError::Trap(VmTrap::UnsupportedProgramVersion { .. }) => "UnsupportedProgramVersion",
+        VMError::Trap(VmTrap::UnsupportedProgramFeatureBits { .. }) => {
+            "UnsupportedProgramFeatureBits"
+        }
+        VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { .. }) => {
+            "UnsupportedProgramAbiVersion"
+        }
+        VMError::Trap(VmTrap::MissingMaxCycles) => "MissingMaxCycles",
+        VMError::Trap(VmTrap::MaxCyclesWithoutZk { .. }) => "MaxCyclesWithoutZk",
+        VMError::Trap(VmTrap::ProgramVectorLengthTooLarge { .. }) => "ProgramVectorLengthTooLarge",
+        VMError::Trap(VmTrap::ArtifactAbiHashMismatch { .. }) => "ArtifactAbiHashMismatch",
+        VMError::Trap(VmTrap::GenericSyscallNotAllowed { .. }) => "GenericSyscallNotAllowed",
+        VMError::Trap(VmTrap::InvalidVectorLength { .. }) => "InvalidVectorLength",
+        VMError::Trap(VmTrap::MissingHalt) => "MissingHalt",
+        VMError::Trap(VmTrap::VectorExtensionDisabled) => "VectorExtensionDisabled",
+        VMError::Trap(VmTrap::ZkExtensionDisabled) => "ZkExtensionDisabled",
+        VMError::Trap(VmTrap::NullifierAlreadyUsed) => "NullifierAlreadyUsed",
+        VMError::Trap(VmTrap::PermissionDenied) => "PermissionDenied",
+        VMError::Trap(VmTrap::ReentrantCall) => "ReentrantCall",
+        VMError::Trap(VmTrap::CallDepthExceeded) => "CallDepthExceeded",
+        VMError::Trap(VmTrap::ControlFlowViolation) => "ControlFlowViolation",
+        VMError::Trap(VmTrap::PrivacyViolation) => "PrivacyViolation",
+        VMError::Trap(VmTrap::RegisterOutOfBounds) => "RegisterOutOfBounds",
+        VMError::Trap(VmTrap::NoritoInvalid) => "NoritoInvalid",
+        VMError::Trap(VmTrap::AbiTypeNotAllowed { .. }) => "AbiTypeNotAllowed",
+        VMError::Trap(VmTrap::HostOutputBudgetExceeded { .. }) => "HostOutputBudgetExceeded",
+        VMError::Trap(VmTrap::AmxBudgetExceeded { .. }) => "AmxBudgetExceeded",
     }
 }
 
@@ -1034,12 +1328,17 @@ pub const fn trap_kind_name(kind: VmTrapKind) -> &'static str {
         VmTrapKind::UnsupportedProgramVersion => "UnsupportedProgramVersion",
         VmTrapKind::UnsupportedProgramFeatureBits => "UnsupportedProgramFeatureBits",
         VmTrapKind::UnsupportedProgramAbiVersion => "UnsupportedProgramAbiVersion",
+        VmTrapKind::MissingMaxCycles => "MissingMaxCycles",
+        VmTrapKind::MaxCyclesWithoutZk => "MaxCyclesWithoutZk",
         VmTrapKind::ProgramVectorLengthTooLarge => "ProgramVectorLengthTooLarge",
         VmTrapKind::ArtifactAbiHashMismatch => "ArtifactAbiHashMismatch",
         VmTrapKind::GenericSyscallNotAllowed => "GenericSyscallNotAllowed",
         VmTrapKind::InvalidVectorLength => "InvalidVectorLength",
         VmTrapKind::MissingHalt => "MissingHalt",
         VmTrapKind::PermissionDenied => "PermissionDenied",
+        VmTrapKind::ReentrantCall => "ReentrantCall",
+        VmTrapKind::CallDepthExceeded => "CallDepthExceeded",
+        VmTrapKind::ControlFlowViolation => "ControlFlowViolation",
         VmTrapKind::PrivacyViolation => "PrivacyViolation",
         VmTrapKind::RegisterOutOfBounds => "RegisterOutOfBounds",
         VmTrapKind::NoritoInvalid => "NoritoInvalid",
@@ -1102,7 +1401,7 @@ const fn kind(kind: VmTrapKind) -> TrapKindEntry {
 }
 
 /// Number of [`VmTrapKind`] variants.
-pub const TRAP_KIND_COUNT: usize = 32;
+pub const TRAP_KIND_COUNT: usize = 37;
 
 /// Every [`VmTrapKind`] in declaration order.
 pub const TRAP_KINDS: &[TrapKindEntry; TRAP_KIND_COUNT] = &[
@@ -1125,12 +1424,17 @@ pub const TRAP_KINDS: &[TrapKindEntry; TRAP_KIND_COUNT] = &[
     kind(VmTrapKind::UnsupportedProgramVersion),
     kind(VmTrapKind::UnsupportedProgramFeatureBits),
     kind(VmTrapKind::UnsupportedProgramAbiVersion),
+    kind(VmTrapKind::MissingMaxCycles),
+    kind(VmTrapKind::MaxCyclesWithoutZk),
     kind(VmTrapKind::ProgramVectorLengthTooLarge),
     kind(VmTrapKind::ArtifactAbiHashMismatch),
     kind(VmTrapKind::GenericSyscallNotAllowed),
     kind(VmTrapKind::InvalidVectorLength),
     kind(VmTrapKind::MissingHalt),
     kind(VmTrapKind::PermissionDenied),
+    kind(VmTrapKind::ReentrantCall),
+    kind(VmTrapKind::CallDepthExceeded),
+    kind(VmTrapKind::ControlFlowViolation),
     kind(VmTrapKind::PrivacyViolation),
     kind(VmTrapKind::RegisterOutOfBounds),
     kind(VmTrapKind::NoritoInvalid),
@@ -1140,10 +1444,14 @@ pub const TRAP_KINDS: &[TrapKindEntry; TRAP_KIND_COUNT] = &[
     kind(VmTrapKind::Other),
 ];
 
-/// One stable numeric fault code of the Kotodama V1 numeric syscalls.
+/// One stable numeric fault code of the Kotodama V1 numeric syscalls and the
+/// checked register instructions.
 ///
-/// In status mode the tag is returned in `r11` and execution continues; in
-/// trap mode the syscall raises `VMError::NumericFault`. The relation must
+/// In status mode a numeric syscall returns the tag in `r11` and execution
+/// continues; in trap mode it raises `VmTrap::NumericFault`. Checked register
+/// division by zero always raises `VmTrap::NumericFault(DivisionByZero)`; the C10 signed
+/// register overflow raises the internal `VmTrap::RegisterIntegerOverflow`, which is not a
+/// numeric fault code. The relation must
 /// bind the selected mode, the exact tag and the gas of every completed stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NumericFaultEntry {
@@ -1194,7 +1502,7 @@ pub const NUMERIC_FAULTS: &[NumericFaultEntry; NUMERIC_FAULT_COUNT] = &[
 
 /// One stable pointer or envelope validation fault code.
 ///
-/// Numeric pointer validation raises `VMError::PointerAbiFault` with the tag;
+/// Numeric pointer validation raises `VmTrap::PointerAbiFault` with the tag;
 /// the relation must bind the exact tag and the gas of every completed stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointerAbiFaultEntry {

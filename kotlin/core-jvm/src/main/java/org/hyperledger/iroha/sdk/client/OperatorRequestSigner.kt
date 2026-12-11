@@ -24,6 +24,7 @@ object OperatorRequestSigner {
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
+        "x-iroha-public-key",
         "x-iroha-witness",
         HEADER_PUBLIC_KEY.lowercase(Locale.ROOT),
         HEADER_TIMESTAMP_MS.lowercase(Locale.ROOT),

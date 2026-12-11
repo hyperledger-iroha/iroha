@@ -135,11 +135,10 @@ pub enum ParameterDefect {
 /// | [`Self::BoundedF257`] | 197.9 | 161.5 | 146.8 |
 /// | [`Self::RefreshF257`] | 135.3 | 99.0 | 89.8 |
 ///
-/// The design target is 128 bits classically under BDGL16. Every candidate
-/// meets it under that cost model on the attacks that returned a cost; under
-/// the core-SVP count of ADPS16 only the bounded candidate does. Some attacks
-/// returned none: the summary lists them with their reasons, and an attack
-/// without a cost is not evidence that it is expensive.
+/// The C.3 screen requires at least 128 bits on every classical attack under
+/// both BDGL16 and ADPS16, over the recorded Q and QP exposures. ADPS16
+/// rejects the affine and refresh candidates. Bounded is inconclusive because
+/// some required attacks returned no cost. The summary records each reason.
 ///
 /// The estimate does not cover the ring structure, the circular-security
 /// assumption of the published relinearization and Galois keys, keys that

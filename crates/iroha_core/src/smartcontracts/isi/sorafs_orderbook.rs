@@ -863,15 +863,21 @@ fn ensure_payload_signer(
             "orderbook payload signer must use Ed25519",
         ));
     }
-    let public_key = authority.try_signatory().ok_or_else(|| {
-        invalid_parameter(
+    // Class, then curve, then `AccountId::new(signer) == authority` over the borrowed signer
+    // bytes (`specs/account_id_commitment.md` section 6.2); no key is read from the authority.
+    if authority.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(invalid_parameter(
             "first-release orderbook payload admission requires a single-signatory account",
-        )
-    })?;
-    let (algorithm, payload) = public_key
-        .try_to_bytes()
+        ));
+    }
+    let algorithm = authority
+        .single_key_algorithm()
         .map_err(|error| invalid_parameter(format!("invalid authority public key: {error}")))?;
-    if algorithm != Algorithm::Ed25519 || payload != signature.public_key.as_slice() {
+    let signer = iroha_data_model::account::AuthorityWitnessRef::Single {
+        algorithm: Algorithm::Ed25519,
+        key: signature.public_key.as_slice(),
+    };
+    if algorithm != Algorithm::Ed25519 || !signer.binds(authority) {
         return Err(invalid_parameter(
             "embedded orderbook payload signer does not match the transaction authority",
         ));
@@ -1357,15 +1363,20 @@ fn read_receipt(
     current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
     let channel = read_channel(world, channel_id)?
         .ok_or_else(|| corrupt_state("stored settlement receipt references a missing channel"))?;
-    let provider_key = channel.provider.try_signatory().ok_or_else(|| {
-        corrupt_state("stored settlement channel provider is not a single-signatory account")
-    })?;
-    let (provider_algorithm, provider_public_key) = provider_key
-        .try_to_bytes()
+    if channel.provider.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(corrupt_state(
+            "stored settlement channel provider is not a single-signatory account",
+        ));
+    }
+    let provider_algorithm = channel
+        .provider
+        .single_key_algorithm()
         .map_err(|error| corrupt_state(format!("invalid channel provider public key: {error}")))?;
-    if provider_algorithm != Algorithm::Ed25519
-        || provider_public_key != signer_public_key.as_slice()
-    {
+    let signer = iroha_data_model::account::AuthorityWitnessRef::Single {
+        algorithm: Algorithm::Ed25519,
+        key: signer_public_key.as_slice(),
+    };
+    if provider_algorithm != Algorithm::Ed25519 || !signer.binds(&channel.provider) {
         return Err(corrupt_state(
             "stored settlement signer does not match its channel provider",
         ));
@@ -6788,6 +6799,34 @@ mod tests {
             asset_balance(&stx, &treasury_id),
             base.fee_amount.clone().into_quantity()
         );
+    }
+    #[test]
+    fn payload_signer_binds_a_single_key_authority_by_class_curve_and_key() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let owner = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).unwrap();
+        let other = KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519).unwrap();
+        let authority = AccountId::new(owner.public_key().clone());
+        let refusal = |authority: &AccountId, signer: &KeyPair| {
+            format!(
+                "{:?}",
+                ensure_payload_signer(authority, &empty_signature(signer)).unwrap_err()
+            )
+        };
+        ensure_payload_signer(&authority, &empty_signature(&owner)).unwrap();
+        let mismatch = "embedded orderbook payload signer does not match the transaction authority";
+        assert!(refusal(&authority, &other).contains(mismatch));
+        let secp256k1 = KeyPair::try_random_with_algorithm(Algorithm::Secp256k1).unwrap();
+        assert!(
+            refusal(&AccountId::new(secp256k1.public_key().clone()), &owner).contains(mismatch)
+        );
+        let policy = MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(owner.public_key().clone(), 1).unwrap()],
+        )
+        .unwrap();
+        assert!(refusal(&AccountId::new_multisig(policy), &owner).contains(
+            "first-release orderbook payload admission requires a single-signatory account"
+        ));
     }
     include!("sorafs/orderbook_tail_tests.rs");
 }

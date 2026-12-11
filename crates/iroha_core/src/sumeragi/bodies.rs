@@ -345,11 +345,10 @@ impl BodyStore for FileBodyStore {
                         self.faults.before(FsStep::CreateDir, &display)?;
                         self.custody.revalidate()?;
                         original.directory = Some(self.custody.directory.ensure_child(&height)?);
-                        self.faults.before(FsStep::SyncDir, &self.dir)?;
-                        self.custody.revalidate()?;
-                        self.custody.directory.sync()?;
                     }
                 }
+                // Publication syncs the file, the height directory and its retained parent
+                // before acknowledging the body, including on retry after a partial write.
                 durable_artifact::publish_in(
                     &*self.faults,
                     original

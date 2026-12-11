@@ -4509,8 +4509,8 @@ mod tests {
                 &budget,
                 |snapshot, _, _, _| {
                     assert_eq!(
-                        snapshot.root().unwrap(),
-                        tip.commitment().execution.world_state_root
+                        tip.commitment().execution.world_state_root,
+                        snapshot.root().unwrap()
                     );
                     assert_eq!(
                         snapshot.schema_hash,
@@ -4640,7 +4640,11 @@ mod tests {
                     message,
                 )),
             ),
-        )) = &rejected_outputs[0].result().0
+        )) = &rejected_outputs[0]
+            .result()
+            .baseline()
+            .expect("baseline SNS execution")
+            .0
         else {
             panic!(
                 "third EnsureAlias must reach its native quote guard: {:?}",

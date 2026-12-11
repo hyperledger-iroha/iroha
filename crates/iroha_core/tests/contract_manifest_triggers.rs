@@ -1,5 +1,6 @@
 //! Contract manifest trigger registration tests.
 
+use crate::native_genesis::certified_state;
 use iroha_core::{
     kura::Kura,
     query::store::LiveQueryStore,
@@ -43,15 +44,23 @@ use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use iroha_model_base::topology::DataSpaceId;
 use iroha_primitives::json::Json;
+use iroha_primitives::nonzero;
 use mv::storage::StorageReadOnly;
-use nonzero_ext::nonzero;
+/// A contract whose entrypoints each return Unit, with its verified manifest.
+///
+/// Contract registration and trigger dispatch are live ABI V1 paths, which admit only baseline
+/// artifacts: the 49-byte baseline header with a positive cycle bound and the baseline
+/// instruction encodings.
 fn contract_artifact(entrypoints: &[EntrypointDescriptor]) -> (Vec<u8>, ContractManifest) {
+    use ivm_abi::baseline::{
+        encoding::wide,
+        instruction::wide::{arithmetic, control, memory},
+    };
     let meta = ivm::ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 4,
+        max_cycles: 1_000,
         abi_version: 1,
     };
     let embedded_entrypoints = entrypoints
@@ -109,18 +118,20 @@ fn contract_artifact(entrypoints: &[EntrypointDescriptor]) -> (Vec<u8>, Contract
     let mut code = Vec::new();
     for _ in entrypoints {
         for instruction in [
-            ivm::encoding::wide::encode_store(ivm::instruction::wide::memory::STORE64, 12, 0, 0),
-            ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 10, 12, 0),
-            ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 11, 0, 1),
-            ivm::encoding::wide::encode_rr(ivm::instruction::wide::control::JALR, 0, 1, 0),
+            wide::encode_store(memory::STORE64, 12, 0, 0),
+            wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+            wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+            // The baseline protected return is the register form of `JALR`.
+            wide::encode_rr(control::JALR, 0, 1, 0),
         ] {
             code.extend_from_slice(&instruction.to_le_bytes());
         }
     }
-    let mut out = meta.encode();
+    let mut out = meta.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
     out.extend_from_slice(&interface.encode_section());
     out.extend_from_slice(&code);
-    let verified = ivm::verify_contract_artifact(&out).expect("valid test contract artifact");
+    let verified = ivm::verify_contract_artifact_with_declared_profile(&out)
+        .expect("valid test contract artifact");
     (out, verified.manifest)
 }
 #[test]
@@ -131,7 +142,12 @@ fn trigger_fixture_authenticates_each_distinct_unit_return_entrypoint() {
         )
         .unwrap();
     let (program, _) = contract_artifact(&manifest.entrypoints.unwrap());
-    let metadata = ivm::ProgramMetadata::parse(&program).unwrap();
+    let metadata = ivm::ProgramMetadata::parse_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .unwrap();
     let interface = metadata.contract_interface.as_ref().unwrap();
     assert_eq!(interface.callables.len(), 2);
     assert_ne!(
@@ -140,7 +156,12 @@ fn trigger_fixture_authenticates_each_distinct_unit_return_entrypoint() {
     );
     for entrypoint in &interface.entrypoints {
         let mut vm = ivm::IVM::new(100_000);
-        vm.load_program(&program).unwrap();
+        vm.load_program_for_profile(
+            &program,
+            ivm::IvmProfileId::declared(&program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .unwrap();
         vm.set_program_counter(metadata.prefix_len() as u64 + entrypoint.entry_pc)
             .unwrap();
         vm.run()
@@ -156,17 +177,53 @@ fn checked_random_contract_manifest_keypair() -> KeyPair {
 fn contract_manifest_trigger_fixture_uses_checked_randomness() {
     let _key_pair = checked_random_contract_manifest_keypair();
 }
-fn setup_state() -> (State, AccountId, KeyPair) {
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
+fn setup_world() -> (World, AccountId, KeyPair) {
     let kp = checked_random_contract_manifest_keypair();
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain");
     let account_id = AccountId::new(kp.public_key().clone());
     let domain = Domain::new(domain_id.clone()).build(&account_id);
     let account = Account::new(account_id.clone()).build(&account_id);
     let world = World::with([domain], [account], core::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query_handle);
+    (world, account_id, kp)
+}
+/// Apply the authenticated genesis over the activation authority and its domain.
+fn setup_state() -> (State, AccountId, KeyPair) {
+    let (world, account_id, kp) = setup_world();
+    (certified_state(world), account_id, kp)
+}
+/// A direct lifecycle component State that deliberately applies no signed genesis.
+///
+/// Its only prerequisite is the explicit ordinary signing policy used by account admission.
+/// It carries no root metadata, consensus authority or genesis capability.
+fn component_state_without_genesis() -> (State, AccountId, KeyPair) {
+    let (mut world, account_id, kp) = setup_world();
+    let policy = iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+        iroha_crypto::Algorithm::Ed25519,
+    ])
+    .expect("explicit lifecycle component signing algorithm");
+    world
+        .set_parameter_for_testing(
+            policy
+                .into_parameter()
+                .expect("canonical lifecycle component policy"),
+        )
+        .expect("admit the lifecycle component's original policy");
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
     (state, account_id, kp)
+}
+/// An ordinary block at height two, on the committed genesis when the State has one.
+fn ordinary_header(state: &State) -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(
+        nonzero!(2_u64),
+        state.view().latest_block_hash(),
+        None,
+        1,
+        0,
+    )
 }
 fn opaque_asset_definition_id() -> AssetDefinitionId {
     AssetDefinitionId::from_uuid_bytes([
@@ -235,8 +292,7 @@ fn activate_registers_manifest_triggers_and_deactivate_removes() {
     let (state, authority, kp) = setup_state();
     let contract_address = contract_address(&authority, 0);
     let contract_subject = contract_address.subject_id();
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(ordinary_header(&state));
     let mut stx = block.transaction();
     let register_perm: permission::Permission =
         iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode.into();
@@ -410,8 +466,7 @@ fn activate_rejects_manifest_trigger_with_unauthorized_foreign_authority() {
     );
     let contract_address = contract_address(&authority, 0);
     let contract_subject = contract_address.subject_id();
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(ordinary_header(&state));
     let mut stx = block.transaction();
     let register_perm: permission::Permission =
         iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode.into();
@@ -525,8 +580,7 @@ fn activate_registers_manifest_data_and_pipeline_triggers_and_deactivate_removes
     let (state, authority, kp) = setup_state();
     let contract_address = contract_address(&authority, 0);
     let contract_subject = contract_address.subject_id();
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(ordinary_header(&state));
     let mut stx = block.transaction();
     let register_perm: permission::Permission =
         iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode.into();
@@ -764,11 +818,12 @@ fn activate_registers_manifest_data_and_pipeline_triggers_and_deactivate_removes
 #[allow(clippy::too_many_lines)]
 fn activate_registers_cross_contract_manifest_trigger_callback() {
     let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
-    let (state, authority, kp) = setup_state();
+    // The callback lookup below proves that an empty World never acquires Global scope,
+    // so this component deliberately starts without signed genesis root metadata.
+    let (state, authority, kp) = component_state_without_genesis();
     let target_address = contract_address(&authority, 0);
     let source_address = contract_address(&authority, 1);
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(ordinary_header(&state));
     let mut stx = block.transaction();
     let register_perm: permission::Permission =
         iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode.into();
@@ -1022,8 +1077,7 @@ fn activate_rejects_unresolved_cross_contract_manifest_trigger_callback() {
     let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
     let (state, authority, kp) = setup_state();
     let source_address = contract_address(&authority, 0);
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(ordinary_header(&state));
     let mut stx = block.transaction();
     let register_perm: permission::Permission =
         iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode.into();
@@ -1118,8 +1172,7 @@ fn activate_rejects_unresolved_cross_contract_manifest_trigger_callback() {
 fn activate_registers_kotodama_compiled_manifest_triggers_from_source() {
     let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
     let (state, authority, kp) = setup_state();
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(ordinary_header(&state));
     let mut stx = block.transaction();
     let register_perm: permission::Permission =
         iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode.into();
@@ -1225,7 +1278,7 @@ seiyaku Test {{ permission CanEnactGovernance;
             .is_none()
     );
     // Compiled explicit authorities require a direct capability scoped to that
-    // authority, even when activation takes place in genesis.
+    // authority.
     let exact_scope: permission::Permission = CanRegisterGlobalDataTrigger {
         authority: authority.clone(),
     }

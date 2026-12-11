@@ -5,6 +5,7 @@
 //! It begins with [`Root`], containing sub-modules.
 // This module's usage is documented in high detail in the Configuration Reference
 // (`specs/references/configuration.md`).
+use super::MIN_TIMER_INTERVAL;
 use error_stack::{Report, ResultExt};
 #[cfg(test)]
 use iroha_config_base::ParameterId;
@@ -33,8 +34,8 @@ use iroha_data_model::{
     soranet::vpn::{VpnExitClassV1, VpnFlowLabelV1},
 };
 use iroha_model_base::domain::DomainId;
+use iroha_primitives::nonzero;
 use iroha_primitives::numeric::Numeric;
-use nonzero_ext::nonzero;
 #[cfg(test)]
 use std::fs;
 use std::{
@@ -58,6 +59,8 @@ pub use kagemusha_enrollment::{
     KagemushaEnrollmentIssuer, KagemushaEnrollmentProvider, KagemushaEnrollmentWorker,
 };
 mod app_routed_read_config;
+mod runtime_checkpoint;
+pub use runtime_checkpoint::ToriiRuntimeCheckpoint;
 mod musubi_publication_installation;
 pub use musubi_publication_installation::MusubiPublicationInstallation;
 mod sccp;
@@ -66,13 +69,13 @@ pub use sccp::{
 };
 mod socket_addr;
 pub use socket_addr::{ConfigSocketAddr, ConfigSocketAddrError};
+mod legacy_genesis;
+pub use legacy_genesis::{CryptoCurves, CurveIdListConfig};
 type Result<T, E> = core::result::Result<T, Report<[E]>>;
 type KyberKeyInputs = (Vec<u8>, ParameterOrigin, Vec<u8>, ParameterOrigin);
-const MIN_TIMER_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_TELEMETRY_RETRY_DELAY_EXPONENT: u8 = 16;
 const MAX_TELEMETRY_SIGNING_KEY_ID_LENGTH: usize = 128;
 const MAX_TELEGRAM_CREDENTIAL_LENGTH: usize = 256;
-const MAX_PRIVATE_KEY_FILE_BYTES: usize = 4 * 1024;
 const MAX_PUBLIC_IDENTITY_FILE_BYTES: usize = 512;
 
 enum ConfigFiles<'a> {
@@ -189,7 +192,8 @@ enum KyberKeyConfig {
 }
 use hex::FromHex;
 use iroha_crypto::{
-    Algorithm, Hash, HashOf, KeyPair, PrivateKey, PublicKey, RamLfeSecret,
+    Algorithm, Hash, HashOf, KeyPair, MAX_PRIVATE_KEY_FILE_BYTES, PrivateKey, PublicKey,
+    RamLfeSecret,
     soranet::handshake::{
         DEFAULT_CLIENT_CAPABILITIES, DEFAULT_DESCRIPTOR_COMMIT, DEFAULT_RELAY_CAPABILITIES,
     },
@@ -205,11 +209,9 @@ use iroha_data_model::{
         ComputePriceRiskClass, ComputePriceWeights, ComputeResourceBudget, ComputeSandboxRules,
         ComputeSponsorPolicy,
     },
-    content::ContentAuthMode,
     da::{
         commitment::DaProofScheme,
         confidential_compute::{ConfidentialComputeMechanism, ConfidentialComputePolicy},
-        prelude::DaStripeLayout,
         types::{BlobClass, DaRentPolicyV1, GovernanceTag, RetentionPolicy},
     },
     jurisdiction::JdgSignatureScheme,
@@ -217,10 +219,9 @@ use iroha_data_model::{
         AUTOSCALE_META_COMMITTEE, AUTOSCALE_META_CREATED_HEIGHT, AUTOSCALE_META_DRAIN_STATE,
         AUTOSCALE_META_MANAGED, DaManifestPolicy, DataSpaceCatalog, DataSpaceMetadata,
         FeeSponsorProgramId, LaneCatalog, LaneConfig, LaneSchedulerPolicy,
-        LaneSettlementBufferPolicy, LaneStorageProfile, LaneVisibility, UniversalAccountId,
+        LaneSettlementBufferPolicy, LaneStorageProfile, LaneVisibility,
     },
     privacy::{PrivacyIssuerIdV1, PrivacyPolicyIdV1},
-    role::RoleId,
     sorafs::{
         pin_registry::{
             ProviderIngestCompletionSignerPolicyV1, StorageClass as SorafsStorageClass,
@@ -924,8 +925,6 @@ pub struct Root {
     streaming: Streaming,
     #[config(nested)]
     crypto: Crypto,
-    #[config(nested)]
-    settlement: Settlement,
     /// Norito codec configuration
     #[config(nested)]
     norito: Norito,
@@ -976,6 +975,9 @@ impl Lifecycle {
         }
     }
 }
+#[cfg(test)]
+#[path = "user/lifecycle_trace_tests.rs"]
+mod lifecycle_trace_tests;
 /// User-level enumeration translating `ParseError` settings.
 #[derive(thiserror::Error, Debug, Copy, Clone)]
 pub enum ParseError {
@@ -1009,9 +1011,6 @@ pub enum ParseError {
     /// Telemetry configuration contained invalid or unsupported values.
     #[error("Invalid telemetry configuration")]
     InvalidTelemetryConfig,
-    /// Settlement engine configuration was invalid or incomplete.
-    #[error("Invalid settlement configuration")]
-    InvalidSettlementConfig,
     /// Invalid native AMX relay custody, trust or local scheduling configuration.
     #[error("invalid AMX relay configuration")]
     InvalidAmxRelayConfig,
@@ -1432,7 +1431,9 @@ impl Root {
         };
         let gov = gov_provider_binding_valid.then(|| self.gov.parse());
         let nts = self.nts.parse(&mut emitter);
-        let nexus = self.nexus.parse(&mut emitter);
+        let mut nexus_input = self.nexus;
+        let legacy_staking = nexus_input.staking.take_legacy_genesis();
+        let nexus = nexus_input.parse(&mut emitter);
         let confidential = self.confidential.parse();
         let streaming = if let Some(ref key_pair) = key_pair {
             self.streaming
@@ -1451,8 +1452,14 @@ impl Root {
                 ),
             );
         }
-        let crypto = self.crypto.parse(&mut emitter);
-        let settlement = self.settlement.parse(&mut emitter);
+        let mut crypto_input = self.crypto;
+        let legacy_crypto = crypto_input.take_legacy_genesis();
+        let crypto = crypto_input.parse(&mut emitter);
+        let legacy_genesis =
+            legacy_genesis::parse(legacy_crypto, legacy_staking, &crypto, &mut emitter);
+        // The settlement router inputs are protocol constants; the settings
+        // value a node builds holds them and this schema has no such section.
+        let settlement = actual::Settlement::default();
         let amx_relay = self.amx_relay.parse(&mut emitter);
         if let Err(err) = concurrency.validate() {
             emitter.emit(err);
@@ -1472,7 +1479,8 @@ impl Root {
         soracloud_runtime.assert_runtime_posture();
         let sumeragi =
             sumeragi.expect("sumeragi configuration should be valid when emitter succeeds");
-        let nexus = nexus.expect("nexus configuration should be valid when emitter succeeds");
+        let mut nexus = nexus.expect("nexus configuration should be valid when emitter succeeds");
+        nexus.legacy_genesis = legacy_genesis;
         let streaming =
             streaming.expect("streaming configuration should be valid when emitter succeeds");
         let compute = compute.expect("compute configuration should be valid when emitter succeeds");
@@ -1580,26 +1588,27 @@ impl Root {
         Some(actual::DataDir::new(root))
     }
 }
-/// Telemetry capability bundles selectable by configuration.
-/// User-level enumeration translating `TelemetryProfile` settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::EnumString, strum::Display)]
-#[strum(serialize_all = "snake_case")]
-pub enum TelemetryProfile {
-    /// Disable telemetry entirely.
-    Disabled,
-    /// Enable lightweight operator metrics and status endpoints.
-    #[default]
-    Operator,
-    /// Enable operator metrics plus costly runtime probes and timings.
-    Extended,
-    /// Enable operator metrics plus developer-only JSON/file outputs.
-    Developer,
-    /// Enable all telemetry features supported by the build.
-    Full,
+iroha_config_base::config_enum! {
+    /// Telemetry capability bundles selectable by configuration.
+    /// User-level enumeration translating `TelemetryProfile` settings.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum TelemetryProfile {
+        /// Disable telemetry entirely.
+        Disabled => "disabled",
+        /// Enable lightweight operator metrics and status endpoints.
+        #[default]
+        Operator => "operator",
+        /// Enable operator metrics plus costly runtime probes and timings.
+        Extended => "extended",
+        /// Enable operator metrics plus developer-only JSON/file outputs.
+        Developer => "developer",
+        /// Enable all telemetry features supported by the build.
+        Full => "full",
+    }
 }
 impl json::JsonSerialize for TelemetryProfile {
     fn json_serialize(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
+        json::write_json_string(self.as_str(), out);
     }
 }
 impl json::JsonDeserialize for TelemetryProfile {
@@ -3290,13 +3299,13 @@ max_corpus_entries = 16
 #[derive(Debug, ReadConfig, Clone, Copy)]
 #[allow(clippy::struct_field_names)]
 pub struct Concurrency {
-    /// Minimum scheduler worker threads (0 = auto/physical cores)
+    /// Minimum scheduler worker threads (0 = available parallelism)
     #[config(
         env = "CONCURRENCY_SCHEDULER_MIN",
         default = "defaults::concurrency::SCHEDULER_MIN"
     )]
     pub scheduler_min_threads: usize,
-    /// Maximum scheduler worker threads (0 = auto/physical cores)
+    /// Maximum scheduler worker threads (0 = available parallelism)
     #[config(
         env = "CONCURRENCY_SCHEDULER_MAX",
         default = "defaults::concurrency::SCHEDULER_MAX"
@@ -3347,14 +3356,15 @@ impl Concurrency {
         }
     }
 }
-/// Network Time Service enforcement modes (user view).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
-#[strum(serialize_all = "snake_case")]
-pub enum NtsEnforcementMode {
-    /// Log unhealthy NTS status but accept time-sensitive transactions.
-    Warn,
-    /// Reject time-sensitive transactions when NTS is unhealthy.
-    Reject,
+iroha_config_base::config_enum! {
+    /// Network Time Service enforcement modes (user view).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum NtsEnforcementMode {
+        /// Log unhealthy NTS status but accept time-sensitive transactions.
+        Warn => "warn",
+        /// Reject time-sensitive transactions when NTS is unhealthy.
+        Reject => "reject",
+    }
 }
 impl NtsEnforcementMode {
     fn into_actual(self) -> actual::NtsEnforcementMode {
@@ -3366,7 +3376,7 @@ impl NtsEnforcementMode {
 }
 impl json::JsonSerialize for NtsEnforcementMode {
     fn json_serialize(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
+        json::write_json_string(self.as_str(), out);
     }
 }
 impl json::JsonDeserialize for NtsEnforcementMode {
@@ -3411,7 +3421,7 @@ pub struct Nts {
         default = "defaults::time::NTS_SMOOTHING_ENABLED"
     )]
     pub smoothing_enabled: bool,
-    /// EMA alpha in [0,1]; higher means more responsive.
+    /// EMA alpha in the inclusive range from 0 to 1. Higher values respond faster.
     #[config(
         env = "NTS_SMOOTHING_ALPHA",
         default = "defaults::time::NTS_SMOOTHING_ALPHA"
@@ -3707,7 +3717,7 @@ pub struct Pipeline {
     /// Original State capture scheduling and source work, independent of memory.
     #[config(nested)]
     pub state_capture: StateCapture,
-    /// Rayon worker cap for prover/trace verification (0 = number of physical cores).
+    /// Rayon worker cap for prover/trace verification (0 = available parallelism).
     #[config(
         env = "PIPELINE_IVM_PROVER_THREADS",
         default = "defaults::pipeline::IVM_PROVER_THREADS"
@@ -3968,26 +3978,15 @@ impl Compute {
     }
 }
 /// User-level configuration for the content lane.
+///
+/// Gateway resources of this node only. The bundle limits and defaults (the
+/// size, file-count, path and retention caps, the chunk size, the cache
+/// defaults and the default stripe layout) are protocol constants, who may
+/// publish is the executor's admission decision, and a bundle manifest that
+/// names no read authorization mode is public. None of these is a key of this
+/// schema, so a configuration that names one fails to load.
 #[derive(Debug, ReadConfig, Clone)]
 pub struct Content {
-    /// Maximum tarball size accepted for a bundle (bytes).
-    #[config(default = "defaults::content::MAX_BUNDLE_BYTES")]
-    pub max_bundle_bytes: u64,
-    /// Maximum number of files in an archive.
-    #[config(default = "defaults::content::MAX_FILES")]
-    pub max_files: u32,
-    /// Maximum allowed path length per file.
-    #[config(default = "defaults::content::MAX_PATH_LEN")]
-    pub max_path_len: u32,
-    /// Maximum retention window (blocks) for expiring bundles.
-    #[config(default = "defaults::content::MAX_RETENTION_BLOCKS")]
-    pub max_retention_blocks: u64,
-    /// Chunk size (bytes) used during ingestion.
-    #[config(default = "defaults::content::CHUNK_SIZE_BYTES")]
-    pub chunk_size_bytes: u32,
-    /// Accounts permitted to publish bundles (empty = allow all).
-    #[config(default)]
-    pub publish_allow_accounts: Vec<AccountId>,
     /// Maximum requests per second served by the content gateway.
     #[config(default = "defaults::content::MAX_REQUESTS_PER_SECOND")]
     pub max_requests_per_second: u32,
@@ -4000,18 +3999,6 @@ pub struct Content {
     /// Burst size for egress token buckets (bytes).
     #[config(default = "defaults::content::EGRESS_BURST_BYTES")]
     pub egress_burst_bytes: u64,
-    /// Default Cache-Control max-age (seconds) applied to bundles.
-    #[config(default = "defaults::content::DEFAULT_CACHE_MAX_AGE_SECS")]
-    pub default_cache_max_age_secs: u32,
-    /// Upper bound for Cache-Control max-age (seconds).
-    #[config(default = "defaults::content::MAX_CACHE_MAX_AGE_SECS")]
-    pub max_cache_max_age_secs: u32,
-    /// Whether bundles are immutable by default.
-    #[config(default = "defaults::content::IMMUTABLE_BUNDLES")]
-    pub immutable_bundles: bool,
-    /// Default auth mode (`public`, `role:<role_id>`, or `sponsor:<uaid>`).
-    #[config(default = "defaults::content::default_auth_mode()")]
-    pub default_auth_mode: String,
     /// Target p50 latency (milliseconds) for content responses.
     #[config(default = "defaults::content::TARGET_P50_LATENCY_MS")]
     pub target_p50_latency_ms: u32,
@@ -4027,29 +4014,22 @@ pub struct Content {
     /// Header carrying `PoW` tokens.
     #[config(default = "defaults::content::default_pow_header()")]
     pub pow_header: String,
-    /// Default DA stripe layout applied to content bundles.
-    #[config(default = "defaults::content::default_stripe_layout()")]
-    pub stripe_layout: DaStripeLayout,
 }
 impl Content {
     fn parse(self) -> actual::Content {
-        let max_cache_max_age_secs = self.max_cache_max_age_secs.max(1);
-        let default_cache_max_age_secs = self
-            .default_cache_max_age_secs
-            .min(max_cache_max_age_secs)
-            .max(1);
+        // The bundle limits and defaults are protocol constants; the settings
+        // value a node builds holds them.
         let pow_header = if self.pow_header.trim().is_empty() {
             defaults::content::default_pow_header()
         } else {
             self.pow_header
         };
         actual::Content {
-            max_bundle_bytes: self.max_bundle_bytes,
-            max_files: self.max_files,
-            max_path_len: self.max_path_len,
-            max_retention_blocks: self.max_retention_blocks,
-            chunk_size_bytes: self.chunk_size_bytes,
-            publish_allow_accounts: self.publish_allow_accounts,
+            max_bundle_bytes: defaults::content::MAX_BUNDLE_BYTES,
+            max_files: defaults::content::MAX_FILES,
+            max_path_len: defaults::content::MAX_PATH_LEN,
+            max_retention_blocks: defaults::content::MAX_RETENTION_BLOCKS,
+            chunk_size_bytes: defaults::content::CHUNK_SIZE_BYTES,
             limits: actual::ContentLimits {
                 max_requests_per_second: NonZeroU32::new(self.max_requests_per_second)
                     .unwrap_or_else(|| nonzero!(1_u32)),
@@ -4062,10 +4042,9 @@ impl Content {
                 egress_burst_bytes: NonZeroU64::new(self.egress_burst_bytes)
                     .unwrap_or_else(|| nonzero!(1_u64)),
             },
-            default_cache_max_age_secs,
-            max_cache_max_age_secs,
-            immutable_bundles: self.immutable_bundles,
-            default_auth_mode: parse_content_auth_mode(&self.default_auth_mode),
+            default_cache_max_age_secs: defaults::content::DEFAULT_CACHE_MAX_AGE_SECS,
+            max_cache_max_age_secs: defaults::content::MAX_CACHE_MAX_AGE_SECS,
+            immutable_bundles: defaults::content::IMMUTABLE_BUNDLES,
             slo: actual::ContentSlo {
                 target_p50_latency_ms: NonZeroU32::new(self.target_p50_latency_ms)
                     .unwrap_or_else(|| nonzero!(1_u32)),
@@ -4078,29 +4057,9 @@ impl Content {
                 difficulty_bits: self.pow_difficulty_bits,
                 header_name: pow_header,
             },
-            stripe_layout: self.stripe_layout,
+            stripe_layout: defaults::content::default_stripe_layout(),
         }
     }
-}
-fn parse_content_auth_mode(raw: &str) -> ContentAuthMode {
-    if raw == "public" {
-        return ContentAuthMode::Public;
-    }
-    if let Some(role_str) = raw.strip_prefix("role:") {
-        let role = RoleId::from_str(role_str).unwrap_or_else(|err| {
-            panic!("invalid content.default_auth_mode role `{role_str}`: {err}");
-        });
-        return ContentAuthMode::RoleGate(role);
-    }
-    if let Some(uaid_str) = raw.strip_prefix("sponsor:") {
-        let uaid = UniversalAccountId::from_str(uaid_str).unwrap_or_else(|err| {
-            panic!("invalid content.default_auth_mode sponsor `{uaid_str}`: {err}");
-        });
-        return ContentAuthMode::Sponsor(uaid);
-    }
-    panic!(
-        "invalid content.default_auth_mode value `{raw}`; expected exact `public`, `role:<role_id>`, or `sponsor:uaid:<lowercase-hex>`"
-    );
 }
 /// Economic settings for the compute lane (pricing, bounds, sponsorship).
 #[derive(Debug, ReadConfig, Clone, norito::JsonDeserialize)]
@@ -4474,7 +4433,7 @@ impl Pipeline {
             ivm_max_decoded_instructions: defaults::pipeline::IVM_MAX_DECODED_INSTRUCTIONS,
             ivm_max_decoded_bytes: defaults::pipeline::IVM_MAX_DECODED_BYTES,
             quarantine_max_txs_per_block: defaults::pipeline::QUARANTINE_MAX_TXS_PER_BLOCK,
-            quarantine_tx_max_cycles: defaults::pipeline::QUARANTINE_TX_MAX_CYCLES,
+            quarantine_tx_max_gas: defaults::pipeline::QUARANTINE_TX_MAX_GAS,
             query_default_cursor_mode: self.query_default_cursor_mode.into_actual(),
             query_max_fetch_size: defaults::pipeline::QUERY_MAX_FETCH_SIZE,
             query_stored_min_gas_units: defaults::pipeline::QUERY_STORED_MIN_GAS_UNITS,
@@ -4486,15 +4445,16 @@ impl Pipeline {
         }
     }
 }
-/// Cursor handling mode for server-facing iterable queries (user view).
-/// User-level enumeration translating `QueryCursorMode` settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
-#[strum(serialize_all = "snake_case")]
-pub enum QueryCursorMode {
-    /// Keep cursor state only in memory; abandon it when the client disconnects.
-    Ephemeral,
-    /// Persist cursor state so it survives node restarts and client reconnects.
-    Stored,
+iroha_config_base::config_enum! {
+    /// Cursor handling mode for server-facing iterable queries (user view).
+    /// User-level enumeration translating `QueryCursorMode` settings.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum QueryCursorMode {
+        /// Keep cursor state only in memory; abandon it when the client disconnects.
+        Ephemeral => "ephemeral",
+        /// Persist cursor state so it survives node restarts and client reconnects.
+        Stored => "stored",
+    }
 }
 impl QueryCursorMode {
     fn into_actual(self) -> actual::QueryCursorMode {
@@ -4506,7 +4466,7 @@ impl QueryCursorMode {
 }
 impl json::JsonSerialize for QueryCursorMode {
     fn json_serialize(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
+        json::write_json_string(self.as_str(), out);
     }
 }
 impl json::JsonDeserialize for QueryCursorMode {
@@ -4885,14 +4845,15 @@ mod zk_node_schema_tests {
         }
     }
 }
-/// Execution mode override for the FASTPQ prover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
-#[strum(serialize_all = "snake_case")]
-pub enum FastpqExecutionMode {
-    /// Force CPU execution regardless of detected accelerators.
-    Cpu,
-    /// Force GPU execution; startup fails if kernels or preflight are unavailable.
-    Gpu,
+iroha_config_base::config_enum! {
+    /// Execution mode override for the FASTPQ prover.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FastpqExecutionMode {
+        /// Force CPU execution regardless of detected accelerators.
+        Cpu => "cpu",
+        /// Force GPU execution; startup fails if kernels or preflight are unavailable.
+        Gpu => "gpu",
+    }
 }
 impl FastpqExecutionMode {
     fn into_actual(self) -> actual::FastpqExecutionMode {
@@ -4902,14 +4863,15 @@ impl FastpqExecutionMode {
         }
     }
 }
-/// Poseidon pipeline override for the FASTPQ prover (user view).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
-#[strum(serialize_all = "snake_case")]
-pub enum FastpqPoseidonMode {
-    /// Force CPU hashing even when FFT/LDE run on the GPU.
-    Cpu,
-    /// Force GPU hashing; startup fails if kernels or preflight are unavailable.
-    Gpu,
+iroha_config_base::config_enum! {
+    /// Poseidon pipeline override for the FASTPQ prover (user view).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FastpqPoseidonMode {
+        /// Force CPU hashing even when FFT/LDE run on the GPU.
+        Cpu => "cpu",
+        /// Force GPU hashing; startup fails if kernels or preflight are unavailable.
+        Gpu => "gpu",
+    }
 }
 impl FastpqPoseidonMode {
     fn into_actual(self) -> actual::FastpqPoseidonMode {
@@ -4921,7 +4883,7 @@ impl FastpqPoseidonMode {
 }
 impl json::JsonSerialize for FastpqExecutionMode {
     fn json_serialize(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
+        json::write_json_string(self.as_str(), out);
     }
 }
 impl json::JsonDeserialize for FastpqExecutionMode {
@@ -4937,7 +4899,7 @@ impl json::JsonDeserialize for FastpqExecutionMode {
 }
 impl json::JsonSerialize for FastpqPoseidonMode {
     fn json_serialize(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
+        json::write_json_string(self.as_str(), out);
     }
 }
 impl json::JsonDeserialize for FastpqPoseidonMode {
@@ -5885,19 +5847,20 @@ pub struct Sumeragi {
     #[config(default)]
     pub retired_keys: Vec<PublicKey>,
 }
-/// Node role in consensus participation (user view).
-/// User-level enumeration translating `NodeRole` settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
-#[strum(serialize_all = "snake_case")]
-pub enum NodeRole {
-    /// Full validator participating in block production and voting.
-    Validator,
-    /// Observer node receiving blocks without voting rights.
-    Observer,
+iroha_config_base::config_enum! {
+    /// Node role in consensus participation (user view).
+    /// User-level enumeration translating `NodeRole` settings.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum NodeRole {
+        /// Full validator participating in block production and voting.
+        Validator => "validator",
+        /// Observer node receiving blocks without voting rights.
+        Observer => "observer",
+    }
 }
 impl json::JsonSerialize for NodeRole {
     fn json_serialize(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
+        json::write_json_string(self.as_str(), out);
     }
 }
 impl json::JsonDeserialize for NodeRole {
@@ -6344,7 +6307,7 @@ pub struct SoranetHandshake {
 }
 impl SoranetHandshake {
     const fn default_kem_id() -> u8 {
-        1
+        MlKemSuite::DEFAULT.kem_id()
     }
     const fn default_sig_id() -> u8 {
         1
@@ -6407,7 +6370,7 @@ impl SoranetHandshake {
                             "network.soranet_handshake.kem_id {kem_id} is unsupported"
                         )),
                     );
-                    STREAMING_DEFAULT_KEM_SUITE
+                    MlKemSuite::DEFAULT
                 })
             },
             |with_origin| with_origin.into_value().into_suite(),
@@ -7261,14 +7224,20 @@ impl SoranetVpn {
             ) {
                 panic!("network.soranet_vpn.operator_private_key must use Ed25519");
             }
-            let account_signatory = operator_account_id.try_signatory().unwrap_or_else(|| {
-                panic!(
+            // The key signs VPN quotes for the operator account
+            // (`specs/account_id_commitment.md` section 6.2).
+            match operator_account_id.bind_signer_key(key_pair.public_key()) {
+                Ok(_) => {}
+                Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => panic!(
                     "network.soranet_vpn.operator_account_id must use a single-key controller"
-                )
-            });
-            assert!(account_signatory == key_pair.public_key(),
-                "network.soranet_vpn.operator_private_key must match network.soranet_vpn.operator_account_id"
-            );
+                ),
+                Err(
+                    iroha_data_model::account::SignerKeyError::MalformedKey
+                    | iroha_data_model::account::SignerKeyError::KeyMismatch,
+                ) => panic!(
+                    "network.soranet_vpn.operator_private_key must match network.soranet_vpn.operator_account_id"
+                ),
+            }
             key_pair
         });
         assert!(
@@ -7438,8 +7407,10 @@ mod soranet_vpn_tests {
             .operator_key_pair
             .expect("enabled VPN must retain its dedicated signer");
         assert_eq!(
-            parsed.operator_account_id.try_signatory(),
-            Some(signer.public_key())
+            parsed
+                .operator_account_id
+                .bind_signer_key(signer.public_key()),
+            Ok(signer.public_key())
         );
         assert_eq!(signer.algorithm(), Algorithm::Ed25519);
     }
@@ -7632,7 +7603,7 @@ pub struct Network {
     /// Maximum number of transactions sent or accepted per gossip batch (canonical ceiling: 512).
     #[config(default = "defaults::network::TRANSACTION_GOSSIP_SIZE")]
     pub transaction_gossip_size: NonZeroU32,
-    /// Interval between transaction gossip batches in milliseconds (clamped to >= 100ms).
+    /// Interval between transaction gossip batches in milliseconds. Zero uses 100 ms.
     #[config(default = "defaults::network::TRANSACTION_GOSSIP_PERIOD.into()")]
     pub transaction_gossip_period_ms: DurationMs,
     /// Number of gossip periods to wait before re-sending the same transactions.
@@ -8140,7 +8111,12 @@ impl Network {
         let peer_gossip_max_period = peer_gossip_max_period.get().max(peer_gossip_period);
         let block_gossip_period = block_gossip_period.get().max(min_interval);
         let block_gossip_max_period = block_gossip_max_period.get().max(block_gossip_period);
-        let transaction_gossip_period = transaction_gossip_period.get().max(min_interval);
+        let transaction_gossip_period = transaction_gossip_period.get();
+        let transaction_gossip_period = if transaction_gossip_period.is_zero() {
+            min_interval
+        } else {
+            transaction_gossip_period
+        };
         let transaction_gossip_public_target_reshuffle =
             transaction_gossip_public_target_reshuffle_ms
                 .get()
@@ -8305,6 +8281,41 @@ pub struct Queue {
     /// Maximum number of entries scanned per expired-transaction sweep.
     #[config(default = "defaults::queue::EXPIRED_CULL_BATCH")]
     pub expired_cull_batch: NonZeroUsize,
+    /// Node-local bounds of the partition of signerless anonymous ballots.
+    #[config(nested)]
+    pub anonymous_ballots: QueueAnonymousBallots,
+}
+/// User-level bounds of the queue's partition of signerless anonymous ballots.
+#[derive(Debug, Clone, Copy, ReadConfig)]
+pub struct QueueAnonymousBallots {
+    /// Most verified ballots kept resident. The partition never consumes `queue.capacity`.
+    #[config(default = "defaults::queue::ANONYMOUS_BALLOT_PENDING_LIMIT")]
+    pub pending_limit: NonZeroUsize,
+    /// Estimated retained memory budget of the resident ballots in bytes, separate from
+    /// `queue.max_retained_bytes`.
+    #[config(default = "defaults::queue::ANONYMOUS_BALLOT_MAX_RETAINED_BYTES")]
+    pub max_retained_bytes: NonZeroU64,
+    /// Most ballot proofs verified at once.
+    #[config(default = "defaults::queue::ANONYMOUS_BALLOT_VERIFIER_CONCURRENCY")]
+    pub verifier_concurrency: NonZeroUsize,
+    /// Ballot proof verifications started per second, over every local source.
+    #[config(default = "defaults::queue::ANONYMOUS_BALLOT_VERIFICATION_RATE_PER_SEC")]
+    pub verification_rate_per_sec: NonZeroU32,
+    /// Ballot proof verifications started in one burst.
+    #[config(default = "defaults::queue::ANONYMOUS_BALLOT_VERIFICATION_BURST")]
+    pub verification_burst: NonZeroU32,
+}
+impl QueueAnonymousBallots {
+    /// Convert this user configuration into the runtime representation.
+    pub fn parse(self) -> actual::QueueAnonymousBallots {
+        actual::QueueAnonymousBallots {
+            pending_limit: self.pending_limit,
+            max_retained_bytes: self.max_retained_bytes,
+            verifier_concurrency: self.verifier_concurrency,
+            verification_rate_per_sec: self.verification_rate_per_sec,
+            verification_burst: self.verification_burst,
+        }
+    }
 }
 impl Queue {
     /// Convert this user configuration into the runtime representation.
@@ -8316,6 +8327,7 @@ impl Queue {
             transaction_time_to_live_ms: transaction_time_to_live,
             expired_cull_interval_ms: expired_cull_interval,
             expired_cull_batch,
+            anonymous_ballots,
         } = self;
         actual::Queue {
             capacity,
@@ -8324,51 +8336,7 @@ impl Queue {
             transaction_time_to_live: transaction_time_to_live.0,
             expired_cull_interval: expired_cull_interval.0,
             expired_cull_batch,
-        }
-    }
-}
-/// User-level configuration container for `Settlement`.
-#[derive(Debug, ReadConfig, Clone, Copy, Default)]
-pub struct Settlement {
-    /// Router configuration (shadow price, buffers).
-    #[config(nested)]
-    pub router: Router,
-}
-/// User-level configuration for the settlement router.
-#[derive(Debug, ReadConfig, Clone, Copy)]
-pub struct Router {
-    /// TWAP window used for settlement quotes (seconds).
-    #[config(default = "defaults::settlement::router::TWAP_WINDOW_SECS")]
-    pub twap_window_seconds: u64,
-    /// Base epsilon margin applied to every quote (basis points).
-    #[config(default = "defaults::settlement::router::EPSILON_BPS")]
-    pub epsilon_bps: u16,
-    /// Buffer alert threshold percentage.
-    #[config(default = "defaults::settlement::router::ALERT_PCT")]
-    pub buffer_alert_pct: u8,
-    /// Buffer throttle threshold percentage.
-    #[config(default = "defaults::settlement::router::THROTTLE_PCT")]
-    pub buffer_throttle_pct: u8,
-    /// Buffer XOR-only threshold percentage.
-    #[config(default = "defaults::settlement::router::XOR_ONLY_PCT")]
-    pub buffer_xor_only_pct: u8,
-    /// Buffer halt threshold percentage.
-    #[config(default = "defaults::settlement::router::HALT_PCT")]
-    pub buffer_halt_pct: u8,
-    /// Buffer horizon (hours).
-    #[config(default = "defaults::settlement::router::BUFFER_HORIZON_HOURS")]
-    pub buffer_horizon_hours: u16,
-}
-impl Default for Router {
-    fn default() -> Self {
-        Self {
-            twap_window_seconds: defaults::settlement::router::TWAP_WINDOW_SECS,
-            epsilon_bps: defaults::settlement::router::EPSILON_BPS,
-            buffer_alert_pct: defaults::settlement::router::ALERT_PCT,
-            buffer_throttle_pct: defaults::settlement::router::THROTTLE_PCT,
-            buffer_xor_only_pct: defaults::settlement::router::XOR_ONLY_PCT,
-            buffer_halt_pct: defaults::settlement::router::HALT_PCT,
-            buffer_horizon_hours: defaults::settlement::router::BUFFER_HORIZON_HOURS,
+            anonymous_ballots: anonymous_ballots.parse(),
         }
     }
 }
@@ -8393,74 +8361,6 @@ pub struct Confidential {
     /// Local wall-clock budget of one confidential proof verification attempt.
     #[config(default = "defaults::confidential::VERIFY_TIMEOUT.into()")]
     pub verify_timeout_ms: DurationMs,
-}
-impl Settlement {
-    /// Convert this user configuration into the runtime representation.
-    pub fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::Settlement {
-        actual::Settlement {
-            router: self.router.parse(emitter),
-        }
-    }
-}
-impl Router {
-    /// Convert router knobs into runtime parameters, validating guard rails.
-    pub fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::Router {
-        const MAX_EPSILON_BPS: u16 = 10_000;
-        let Router {
-            mut twap_window_seconds,
-            mut epsilon_bps,
-            buffer_alert_pct,
-            buffer_throttle_pct,
-            buffer_xor_only_pct,
-            buffer_halt_pct,
-            mut buffer_horizon_hours,
-        } = self;
-        if twap_window_seconds == 0 {
-            emitter.emit(ParseError::InvalidSettlementConfig.into());
-            twap_window_seconds = defaults::settlement::router::TWAP_WINDOW_SECS;
-        }
-        if epsilon_bps > MAX_EPSILON_BPS {
-            emitter.emit(ParseError::InvalidSettlementConfig.into());
-            epsilon_bps = defaults::settlement::router::EPSILON_BPS;
-        }
-        if buffer_horizon_hours == 0 {
-            emitter.emit(ParseError::InvalidSettlementConfig.into());
-            buffer_horizon_hours = defaults::settlement::router::BUFFER_HORIZON_HOURS;
-        }
-        let thresholds = (
-            buffer_alert_pct,
-            buffer_throttle_pct,
-            buffer_xor_only_pct,
-            buffer_halt_pct,
-        );
-        let resolved_thresholds = if Self::thresholds_valid(thresholds) {
-            thresholds
-        } else {
-            emitter.emit(
-                Report::new(ParseError::InvalidSettlementConfig)
-                    .attach("buffer thresholds must satisfy alert > throttle > xor_only > halt"),
-            );
-            (
-                defaults::settlement::router::ALERT_PCT,
-                defaults::settlement::router::THROTTLE_PCT,
-                defaults::settlement::router::XOR_ONLY_PCT,
-                defaults::settlement::router::HALT_PCT,
-            )
-        };
-        actual::Router {
-            twap_window: Duration::from_secs(twap_window_seconds),
-            epsilon_bps,
-            buffer_alert_pct: resolved_thresholds.0,
-            buffer_throttle_pct: resolved_thresholds.1,
-            buffer_xor_only_pct: resolved_thresholds.2,
-            buffer_halt_pct: resolved_thresholds.3,
-            buffer_horizon_hours,
-        }
-    }
-    fn thresholds_valid(thresholds: (u8, u8, u8, u8)) -> bool {
-        let (alert, throttle, xor_only, halt) = thresholds;
-        alert <= 100 && halt < xor_only && xor_only < throttle && throttle < alert && halt < 100
-    }
 }
 impl Default for Confidential {
     fn default() -> Self {
@@ -8953,6 +8853,13 @@ pub struct Crypto {
         default = "defaults::crypto::SM2_DISTID_DEFAULT.to_owned()"
     )]
     pub sm2_distid_default: String,
+    /// Retired signing allowlist of a network whose signed genesis predates genesis-authored
+    /// crypto admission. Setting it selects that network's legacy genesis profile
+    /// (`legacy_genesis`); every other network authors the policy in genesis.
+    pub allowed_signing: Option<AlgorithmListConfig>,
+    /// Retired curve allowlist configured together with `allowed_signing`.
+    #[config(nested)]
+    pub curves: CryptoCurves,
 }
 impl Crypto {
     /// Convert this user configuration into the runtime representation.
@@ -9026,9 +8933,6 @@ pub struct Nexus {
     /// Shared Hugging Face lease policy.
     #[config(nested)]
     pub hf_shared_leases: NexusHfSharedLeases,
-    /// Uploaded-model registry quota policy.
-    #[config(nested)]
-    pub uploaded_models: NexusUploadedModels,
     /// Domain endorsement controls.
     #[config(nested)]
     pub endorsement: NexusEndorsement,
@@ -9086,7 +8990,6 @@ impl_default!(Nexus {
     dataspace_catalog: Vec::new(),
     staking: NexusStaking::default(),
     hf_shared_leases: NexusHfSharedLeases::default(),
-    uploaded_models: NexusUploadedModels::default(),
     endorsement: NexusEndorsement::default(),
     axt: NexusAxt::default(),
     atomic_private_settlement: NexusAtomicPrivateSettlement::default(),
@@ -9280,7 +9183,7 @@ pub struct LaneDescriptor {
     pub visibility: Option<String>,
     /// Optional shard identifier used for DA cursor tracking (defaults to lane id).
     pub shard_id: Option<u32>,
-    /// Proof scheme for DA commitments (`merkle_sha256` in V1).
+    /// Proof scheme for DA commitments (`sorafs_por_blake3` in V1).
     ///
     /// KZG is not part of the V1 data model.
     pub proof_scheme: Option<String>,
@@ -9460,7 +9363,7 @@ impl From<LaneValidatorModeConfig> for actual::LaneValidatorMode {
     }
 }
 /// Validator modes and capacity; monetary terms come from committed State.
-#[derive(Debug, Clone, Copy, ReadConfig, norito::JsonDeserialize)]
+#[derive(Debug, Clone, ReadConfig, norito::JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 pub struct NexusStaking {
     /// Validator activation policy for public lanes.
@@ -9472,11 +9375,37 @@ pub struct NexusStaking {
     /// Maximum number of validators allowed per lane.
     #[config(default = "defaults::nexus::staking::MAX_VALIDATORS")]
     pub max_validators: NonZeroU32,
+    /// Retired monetary terms of the legacy genesis profile (`crypto.allowed_signing`); a
+    /// genesis that authors its staking policy refuses them. Omitted terms take the
+    /// retired V1 defaults.
+    pub min_validator_stake: Option<Quantity>,
+    /// Retired maximum stake-share rows per validator of the legacy genesis profile.
+    pub max_stake_shares_per_validator: Option<NonZeroU32>,
+    /// Retired maximum pending unbonds per share of the legacy genesis profile.
+    pub max_pending_unbonds_per_share: Option<NonZeroU32>,
+    /// Retired unbonding delay of the legacy genesis profile.
+    pub unbonding_delay_ms: Option<DurationMs>,
+    /// Retired maximum slash ratio (basis points) of the legacy genesis profile.
+    pub max_slash_bps: Option<u16>,
+    /// Retired stake asset literal of the legacy genesis profile.
+    pub stake_asset_id: Option<String>,
+    /// Retired stake escrow account literal of the legacy genesis profile.
+    pub stake_escrow_account_id: Option<String>,
+    /// Retired slash sink account literal of the legacy genesis profile.
+    pub slash_sink_account_id: Option<String>,
 }
 impl_default!(NexusStaking {
     public_validator_mode: LaneValidatorModeConfig::StakeElected,
     restricted_validator_mode: LaneValidatorModeConfig::AdminManaged,
     max_validators: defaults::nexus::staking::MAX_VALIDATORS,
+    min_validator_stake: None,
+    max_stake_shares_per_validator: None,
+    max_pending_unbonds_per_share: None,
+    unbonding_delay_ms: None,
+    max_slash_bps: None,
+    stake_asset_id: None,
+    stake_escrow_account_id: None,
+    slash_sink_account_id: None,
 });
 impl NexusStaking {
     fn parse(self, emitter: &mut Emitter<ParseError>) -> Option<actual::NexusStaking> {
@@ -9516,29 +9445,6 @@ impl NexusHfSharedLeases {
         actual::NexusHfSharedLeases {
             drain_grace: self.drain_grace_ms.get(),
         }
-    }
-}
-/// User-level configuration for encrypted uploaded-model registry quotas.
-#[derive(Debug, Clone, Copy, ReadConfig, norito::JsonDeserialize)]
-pub struct NexusUploadedModels {
-    /// Maximum plaintext bytes admitted for one uploaded model.
-    #[config(default = "defaults::nexus::uploaded_models::MAX_PLAINTEXT_BYTES_PER_MODEL")]
-    pub max_plaintext_bytes_per_model: u64,
-    /// Maximum encrypted chunk count admitted for one uploaded model.
-    #[config(default = "defaults::nexus::uploaded_models::MAX_CHUNK_COUNT_PER_MODEL")]
-    pub max_chunk_count_per_model: u32,
-}
-impl_default!(NexusUploadedModels {
-    max_plaintext_bytes_per_model: defaults::nexus::uploaded_models::MAX_PLAINTEXT_BYTES_PER_MODEL,
-    max_chunk_count_per_model: defaults::nexus::uploaded_models::MAX_CHUNK_COUNT_PER_MODEL,
-});
-impl NexusUploadedModels {
-    #[allow(clippy::unnecessary_wraps)]
-    fn parse(self, _emitter: &mut Emitter<ParseError>) -> Option<actual::NexusUploadedModels> {
-        Some(actual::NexusUploadedModels {
-            max_plaintext_bytes_per_model: self.max_plaintext_bytes_per_model,
-            max_chunk_count_per_model: self.max_chunk_count_per_model,
-        })
     }
 }
 /// User-level configuration container for domain endorsements.
@@ -9764,14 +9670,11 @@ pub struct Da {
     #[config(default = "defaults::nexus::da::PER_ATTESTER_SHARDS")]
     pub per_attester_shards: u16,
     /// Number of consecutive block heights in one deterministic ingest quota window.
+    ///
+    /// The count and byte ceilings of a window are committed policy
+    /// (`nexus_quota_policy_v1`), so this section has no key for them.
     #[config(default = "defaults::nexus::da::INGEST_QUOTA_WINDOW_BLOCKS")]
     pub ingest_quota_window_blocks: u64,
-    /// Maximum accepted DA ingests per account in one quota window.
-    #[config(default = "defaults::nexus::da::INGEST_QUOTA_MAX_COUNT_PER_ACCOUNT")]
-    pub ingest_quota_max_count_per_account: u64,
-    /// Maximum canonical DA payload bytes per account in one quota window.
-    #[config(default = "defaults::nexus::da::INGEST_QUOTA_MAX_BYTES_PER_ACCOUNT")]
-    pub ingest_quota_max_bytes_per_account: u64,
     /// Rolling audit configuration.
     #[config(nested)]
     pub audit: DaAudit,
@@ -9790,8 +9693,6 @@ impl_default!(Da {
     threshold_base: defaults::nexus::da::THRESHOLD_BASE,
     per_attester_shards: defaults::nexus::da::PER_ATTESTER_SHARDS,
     ingest_quota_window_blocks: defaults::nexus::da::INGEST_QUOTA_WINDOW_BLOCKS,
-    ingest_quota_max_count_per_account: defaults::nexus::da::INGEST_QUOTA_MAX_COUNT_PER_ACCOUNT,
-    ingest_quota_max_bytes_per_account: defaults::nexus::da::INGEST_QUOTA_MAX_BYTES_PER_ACCOUNT,
     audit: DaAudit::default(),
     recovery: DaRecovery::default(),
     rotation: DaRotation::default(),
@@ -10149,24 +10050,6 @@ impl Da {
                 );
                 None
             });
-        let ingest_quota_max_count_per_account =
-            NonZeroU64::new(self.ingest_quota_max_count_per_account).or_else(|| {
-                invalid = true;
-                emitter.emit(
-                    Report::new(ParseError::InvalidNexusConfig)
-                        .attach("nexus.da.ingest_quota_max_count_per_account must be > 0"),
-                );
-                None
-            });
-        let ingest_quota_max_bytes_per_account =
-            NonZeroU64::new(self.ingest_quota_max_bytes_per_account).or_else(|| {
-                invalid = true;
-                emitter.emit(
-                    Report::new(ParseError::InvalidNexusConfig)
-                        .attach("nexus.da.ingest_quota_max_bytes_per_account must be > 0"),
-                );
-                None
-            });
         if let (Some(base), Some(max)) = (&sample_size_base, &sample_size_max)
             && base > max
         {
@@ -10214,8 +10097,6 @@ impl Da {
             || threshold_base.is_none()
             || per_attester_shards.is_none()
             || ingest_quota_window_blocks.is_none()
-            || ingest_quota_max_count_per_account.is_none()
-            || ingest_quota_max_bytes_per_account.is_none()
             || audit.is_none()
             || recovery.is_none()
             || rotation.is_none()
@@ -10230,10 +10111,6 @@ impl Da {
             threshold_base: threshold_base.expect("validated"),
             per_attester_shards: per_attester_shards.expect("validated"),
             ingest_quota_window_blocks: ingest_quota_window_blocks.expect("validated"),
-            ingest_quota_max_count_per_account: ingest_quota_max_count_per_account
-                .expect("validated"),
-            ingest_quota_max_bytes_per_account: ingest_quota_max_bytes_per_account
-                .expect("validated"),
             audit: audit.expect("validated"),
             recovery: recovery.expect("validated"),
             rotation: rotation.expect("validated"),
@@ -10474,11 +10351,56 @@ pub struct NexusAtomicPrivateSettlement {
     /// Maximum canonical bytes retained by one local sidecar store.
     #[config(default = "defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES")]
     pub sidecar_max_total_bytes: u64,
+    /// Maximum sidecar records one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
+    ///
+    /// Provisional records and certified records without either count,
+    /// terminal ones included until their signed retention passes. The store
+    /// refuses only new uploads above this quota. When omitted it is the
+    /// default, lowered to `sidecar_max_records`; an explicit value must lie
+    /// between 1 and `sidecar_max_records`.
+    pub sidecar_max_unbound_records_per_sponsor: Option<u32>,
+    /// Maximum canonical sidecar bytes one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
+    ///
+    /// When omitted it is the default, lowered to `sidecar_max_total_bytes`;
+    /// an explicit value must lie between 1 and `sidecar_max_total_bytes`.
+    pub sidecar_max_unbound_bytes_per_sponsor: Option<u64>,
+    /// Maximum private-settlement requests of one class doing blocking work at once.
+    ///
+    /// Sponsor-account, operator-key and unauthenticated status and receipt
+    /// requests each get this many permits. Requests above the bound are shed
+    /// with a retryable response.
+    #[config(default = "defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS")]
+    pub max_inflight_requests: u32,
+    /// Maximum private-settlement requests one account may have in flight at once.
+    ///
+    /// When omitted it is the default, lowered to `max_inflight_requests`; an
+    /// explicit value must lie between 1 and `max_inflight_requests`.
+    pub max_inflight_requests_per_account: Option<u32>,
 }
 impl_default!(NexusAtomicPrivateSettlement {
     sidecar_max_records: defaults::nexus::atomic_private_settlement::SIDECAR_MAX_RECORDS,
     sidecar_max_total_bytes: defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES,
+    sidecar_max_unbound_records_per_sponsor: None,
+    sidecar_max_unbound_bytes_per_sponsor: None,
+    max_inflight_requests: defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS,
+    max_inflight_requests_per_account: None,
 });
+
+/// Records one invalid `nexus.atomic_private_settlement` admission bound.
+fn reject_atomic_private_settlement_v1(
+    emitter: &mut Emitter<ParseError>,
+    invalid: &mut bool,
+    requirement: &str,
+) {
+    *invalid = true;
+    emitter.emit(
+        Report::new(ParseError::InvalidNexusConfig)
+            .attach(format!("nexus.atomic_private_settlement.{requirement}")),
+    );
+}
+
 impl NexusAtomicPrivateSettlement {
     fn parse(
         self,
@@ -10521,12 +10443,115 @@ impl NexusAtomicPrivateSettlement {
                 defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES_LIMIT
             )));
         }
+        // An omitted sponsor or per-account bound follows its parent: the
+        // default, lowered to the configured parent, so lowering a total alone
+        // never invalidates the configuration. An explicit value must lie
+        // within its parent.
+        let sponsor_records = self.sidecar_max_unbound_records_per_sponsor.map_or_else(
+            || {
+                defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR
+                    .min(self.sidecar_max_records.max(1))
+            },
+            |records| {
+                if records > self.sidecar_max_records {
+                    reject_atomic_private_settlement_v1(
+                        emitter,
+                        &mut invalid,
+                        "sidecar_max_unbound_records_per_sponsor must be at most sidecar_max_records",
+                    );
+                }
+                records
+            },
+        );
+        let sidecar_max_unbound_records_per_sponsor = NonZeroU32::new(sponsor_records)
+            .unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "sidecar_max_unbound_records_per_sponsor must be > 0",
+                );
+                NonZeroU32::MIN
+            });
+        let sponsor_bytes = self.sidecar_max_unbound_bytes_per_sponsor.map_or_else(
+            || {
+                defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR
+                    .min(self.sidecar_max_total_bytes.max(1))
+            },
+            |bytes| {
+                if bytes > self.sidecar_max_total_bytes {
+                    reject_atomic_private_settlement_v1(
+                        emitter,
+                        &mut invalid,
+                        "sidecar_max_unbound_bytes_per_sponsor must be at most sidecar_max_total_bytes",
+                    );
+                }
+                bytes
+            },
+        );
+        let sidecar_max_unbound_bytes_per_sponsor =
+            NonZeroU64::new(sponsor_bytes).unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "sidecar_max_unbound_bytes_per_sponsor must be > 0",
+                );
+                NonZeroU64::MIN
+            });
+        let max_inflight_requests =
+            NonZeroU32::new(self.max_inflight_requests).unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "max_inflight_requests must be > 0",
+                );
+                NonZeroU32::MIN
+            });
+        if self.max_inflight_requests
+            > defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_LIMIT
+        {
+            reject_atomic_private_settlement_v1(
+                emitter,
+                &mut invalid,
+                &format!(
+                    "max_inflight_requests must be at most {}",
+                    defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_LIMIT
+                ),
+            );
+        }
+        let per_account = self.max_inflight_requests_per_account.map_or_else(
+            || {
+                defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_PER_ACCOUNT
+                    .min(self.max_inflight_requests.max(1))
+            },
+            |requests| {
+                if requests > self.max_inflight_requests {
+                    reject_atomic_private_settlement_v1(
+                        emitter,
+                        &mut invalid,
+                        "max_inflight_requests_per_account must be at most max_inflight_requests",
+                    );
+                }
+                requests
+            },
+        );
+        let max_inflight_requests_per_account = NonZeroU32::new(per_account).unwrap_or_else(|| {
+            reject_atomic_private_settlement_v1(
+                emitter,
+                &mut invalid,
+                "max_inflight_requests_per_account must be > 0",
+            );
+            NonZeroU32::MIN
+        });
         if invalid {
             return None;
         }
         Some(actual::NexusAtomicPrivateSettlement {
             sidecar_max_records,
             sidecar_max_total_bytes,
+            sidecar_max_unbound_records_per_sponsor,
+            sidecar_max_unbound_bytes_per_sponsor,
+            max_inflight_requests,
+            max_inflight_requests_per_account,
         })
     }
 }
@@ -10622,7 +10647,6 @@ impl Nexus {
             dataspace_catalog,
             staking,
             hf_shared_leases,
-            uploaded_models,
             endorsement: endorsement_cfg,
             axt,
             atomic_private_settlement,
@@ -10654,7 +10678,6 @@ impl Nexus {
         let atomic_private_settlement = atomic_private_settlement.parse(emitter)?;
         let staking = staking.parse(emitter)?;
         let hf_shared_leases = hf_shared_leases.parse();
-        let uploaded_models = uploaded_models.parse(emitter)?;
         let endorsement = endorsement_cfg.parse(emitter)?;
         let lane_config = actual::LaneConfig::from_catalog(&lane_catalog);
         if autoscale.enabled {
@@ -10683,11 +10706,11 @@ impl Nexus {
             }
         }
         Some(actual::Nexus {
+            legacy_genesis: None,
             fees: defaults::nexus::fees::genesis_policy(),
             storage,
             staking,
             hf_shared_leases,
-            uploaded_models,
             endorsement,
             configured_lane_catalog: lane_catalog.clone(),
             lane_catalog,
@@ -10838,7 +10861,7 @@ impl Nexus {
                                 .unwrap_or(&invalid);
                             emitter.emit(Report::new(ParseError::InvalidNexusConfig).attach(
                                 format!(
-                                    "lane[{idx}] proof scheme \"{value}\" is invalid (V1 supports only `merkle_sha256`; KZG requires a separately reviewed future protocol version)"
+                                    "lane[{idx}] proof scheme \"{value}\" is invalid (V1 supports only `sorafs_por_blake3`; KZG requires a separately reviewed future protocol version)"
                                 ),
                             ));
                             continue;
@@ -13520,6 +13543,9 @@ pub struct Torii {
     /// Base directory for Torii persistence (attachments, webhooks, DA queues).
     #[config(default = "defaults::torii::data_dir()")]
     pub data_dir: PathBuf,
+    /// Immutable checkpoint-package serving; no directory is selected by default.
+    #[config(nested)]
+    pub runtime_checkpoint: ToriiRuntimeCheckpoint,
     /// Optional public key used to sign transaction submission receipts (must be paired).
     #[config(env = "TORII_RECEIPT_PUBLIC_KEY")]
     pub receipt_public_key: Option<PublicKey>,
@@ -13547,7 +13573,7 @@ pub struct Torii {
     /// Maximum complete working set for one query, independent of aggregate capacity.
     #[config(default = "defaults::torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES")]
     pub query_fanout_max_working_set_bytes: Bytes,
-    /// Maximum initial full-native-finality working set within the same shared fanout pool.
+    /// Maximum initial native-finality/anchor working set within the same shared fanout pool.
     #[config(default = "defaults::torii::FINALITY_MAX_WORKING_SET_BYTES")]
     pub finality_max_working_set_bytes: Bytes,
     /// Bytes retained by this node's authenticated SCCP history-node cache.
@@ -13871,6 +13897,9 @@ pub struct Torii {
     /// Transaction-ingress compute and HTTP batch limits.
     #[config(nested)]
     pub transaction_ingress: TransactionIngress,
+    /// Isolated ingress bounds of signerless anonymous-ballot submissions.
+    #[config(nested)]
+    pub anonymous_ballot_ingress: AnonymousBallotIngress,
     /// Data-availability ingest configuration.
     #[config(nested)]
     pub da_ingest: DaIngest,
@@ -13914,6 +13943,7 @@ impl core::fmt::Debug for Torii {
             .field("address", &self.address)
             .field("max_content_len", &self.max_content_len)
             .field("data_dir", &self.data_dir)
+            .field("runtime_checkpoint", &self.runtime_checkpoint)
             .field("receipt_public_key", &self.receipt_public_key)
             .field(
                 "receipt_private_key",
@@ -15055,6 +15085,7 @@ impl Torii {
             address: self.address.map(ConfigSocketAddr::into_inner),
             max_content_len: self.max_content_len,
             data_dir: self.data_dir,
+            runtime_checkpoint: self.runtime_checkpoint.parse(emitter),
             receipt_signer,
             events_buffer_capacity: self.events_buffer_capacity,
             ws_message_timeout: self.ws_message_timeout_ms.get(),
@@ -15212,6 +15243,7 @@ impl Torii {
             connect: self.connect.parse(emitter),
             iso_bridge: self.iso_bridge.parse(),
             transaction_ingress: self.transaction_ingress.parse(emitter),
+            anonymous_ballot_ingress: self.anonymous_ballot_ingress.parse(emitter),
             da_ingest: self.da_ingest.parse(emitter),
             sorafs_discovery,
             sorafs_storage,
@@ -17299,7 +17331,7 @@ impl AccountOnboarding {
             );
             return None;
         }
-        if parsed.try_signatory().is_none() {
+        if parsed.class() != iroha_data_model::account::AccountClass::SingleKey {
             emit_torii_config_error(
                 emitter,
                 "torii.account_onboarding.authority must be a single-signature AccountId",
@@ -17380,6 +17412,10 @@ impl AccountOnboarding {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
+        // TODO(account-id cutover): derive the public key from `private_key`
+        // and check it with `authority.bind_signer_key`; a mismatch is then
+        // reported without the `KeyPair::new` error text, which needs the key
+        // embedded in the ID. Until then the message stays as it is.
         let public_key = authority.try_signatory()?;
         match KeyPair::new(public_key.clone(), private_key) {
             Ok(signer) => Some(signer),
@@ -17960,7 +17996,7 @@ impl ToriiFaucet {
             );
             return None;
         }
-        if parsed.try_signatory().is_none() {
+        if parsed.class() != iroha_data_model::account::AccountClass::SingleKey {
             emit_torii_config_error(
                 emitter,
                 "torii.faucet.authority must be a single-signature AccountId",
@@ -18035,6 +18071,10 @@ impl ToriiFaucet {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
+        // TODO(account-id cutover): derive the public key from `private_key`
+        // and check it with `authority.bind_signer_key`; a mismatch is then
+        // reported without the `KeyPair::new` error text, which needs the key
+        // embedded in the ID. Until then the message stays as it is.
         let public_key = authority.try_signatory()?;
         match KeyPair::new(public_key.clone(), private_key) {
             Ok(signer) => Some(signer),
@@ -18920,6 +18960,52 @@ pub struct IsoCurrencyMinorUnit {
     /// Number of permitted fractional decimal places.
     pub minor_units: u8,
 }
+/// User-level bounds of Torii's isolated anonymous-ballot ingress.
+#[derive(Debug, ReadConfig, Clone, Copy)]
+pub struct AnonymousBallotIngress {
+    /// Maximum number of concurrent ingress jobs (body read, decode, admission, proof).
+    #[config(default = "defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS")]
+    pub max_concurrent_compute_jobs: NonZeroUsize,
+    /// Largest accepted submission body in bytes; at most one canonical envelope frame.
+    #[config(default = "defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES")]
+    pub max_body_bytes: NonZeroUsize,
+    /// Submissions admitted per second over all callers together.
+    #[config(default = "defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSIONS_PER_SEC")]
+    pub submissions_per_sec: NonZeroU32,
+    /// Submissions admitted in one burst over all callers together.
+    #[config(default = "defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSION_BURST")]
+    pub submission_burst: NonZeroU32,
+}
+impl Default for AnonymousBallotIngress {
+    fn default() -> Self {
+        Self {
+            max_concurrent_compute_jobs:
+                defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS,
+            max_body_bytes: defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES,
+            submissions_per_sec: defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSIONS_PER_SEC,
+            submission_burst: defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSION_BURST,
+        }
+    }
+}
+impl AnonymousBallotIngress {
+    fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::AnonymousBallotIngress {
+        if self.max_body_bytes.get() > defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES_V1 {
+            emit_torii_config_error(
+                emitter,
+                format!(
+                    "torii.anonymous_ballot_ingress.max_body_bytes must be within 1..={}: a submission is one canonical anonymous-ballot envelope frame",
+                    defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES_V1
+                ),
+            );
+        }
+        actual::AnonymousBallotIngress {
+            max_concurrent_compute_jobs: self.max_concurrent_compute_jobs,
+            max_body_bytes: self.max_body_bytes,
+            submissions_per_sec: self.submissions_per_sec,
+            submission_burst: self.submission_burst,
+        }
+    }
+}
 /// User-level Torii transaction-ingress resource corridor.
 #[derive(Debug, ReadConfig, Clone, Copy)]
 pub struct TransactionIngress {
@@ -19000,6 +19086,9 @@ pub struct DaIngest {
     /// Directory where canonical DA manifests are queued for `SoraFS` orchestration.
     #[config(default = "defaults::torii::da_manifest_store_dir()")]
     pub manifest_store_dir: PathBuf,
+    /// Hard per-spool DA source reservation limit, including retained shards and write headroom.
+    #[config(default = "defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES")]
+    pub source_storage_budget_bytes: NonZeroU64,
     /// Maximum number of concurrent CPU-intensive DA ingest jobs.
     #[config(default = "defaults::torii::DA_MAX_CONCURRENT_COMPUTE_JOBS")]
     pub max_concurrent_compute_jobs: NonZeroUsize,
@@ -19016,7 +19105,7 @@ pub struct DaIngest {
     /// Optional Taikai envelope anchoring configuration.
     pub taikai_anchor: Option<DaTaikaiAnchor>,
     /// Replication policy overrides applied per blob class.
-    #[config(default = "da_replication_policy_default()")]
+    #[config(nested)]
     pub replication_policy: DaReplicationPolicy,
     /// Rent policy configuration applied to DA submissions.
     #[config(default = "da_rent_policy_default()")]
@@ -19040,6 +19129,10 @@ impl core::fmt::Debug for DaIngest {
             )
             .field("replay_cache_store_dir", &self.replay_cache_store_dir)
             .field("manifest_store_dir", &self.manifest_store_dir)
+            .field(
+                "source_storage_budget_bytes",
+                &self.source_storage_budget_bytes,
+            )
             .field(
                 "max_concurrent_compute_jobs",
                 &self.max_concurrent_compute_jobs,
@@ -19070,6 +19163,7 @@ impl Default for DaIngest {
             replay_cache_max_sequence_lag: defaults::torii::DA_REPLAY_CACHE_MAX_SEQUENCE_LAG,
             replay_cache_store_dir: defaults::torii::da_replay_cache_store_dir(),
             manifest_store_dir: defaults::torii::da_manifest_store_dir(),
+            source_storage_budget_bytes: defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES,
             max_concurrent_compute_jobs: defaults::torii::DA_MAX_CONCURRENT_COMPUTE_JOBS,
             spool_queue_capacity: defaults::torii::DA_SPOOL_QUEUE_CAPACITY,
             spool_batch_max: defaults::torii::DA_SPOOL_BATCH_MAX,
@@ -19095,6 +19189,7 @@ impl DaIngest {
             replay_cache_max_sequence_lag: self.replay_cache_max_sequence_lag,
             replay_cache_store_dir: self.replay_cache_store_dir,
             manifest_store_dir: self.manifest_store_dir,
+            source_storage_budget_bytes: self.source_storage_budget_bytes,
             max_concurrent_compute_jobs: self.max_concurrent_compute_jobs,
             spool_queue_capacity: self.spool_queue_capacity,
             spool_batch_max: self.spool_batch_max,
@@ -19139,38 +19234,39 @@ fn parse_da_governance_metadata_key(
     }
     Some(key)
 }
-#[derive(Debug, ReadConfig, Clone, norito::JsonDeserialize)]
-#[doc = "User-facing configuration for the DA replication policy."]
+/// User-facing DA replication policy. Class entries override the corresponding built-in profiles.
+#[derive(Debug, ReadConfig, Clone)]
 pub struct DaReplicationPolicy {
     /// Default retention template applied whenever no class override matches.
-    #[config(default = "da_retention_template_default()")]
+    #[config(default)]
     pub default_retention: DaRetentionTemplate,
     /// Per-class overrides keyed by blob class string.
-    #[config(default = "Vec::new()")]
+    #[config(default = "default_da_class_overrides()")]
     pub overrides: Vec<DaReplicationOverride>,
     /// Optional availability-class overrides for Taikai segments.
-    #[config(default = "Vec::new()")]
+    #[config(default = "default_da_availability_overrides()")]
     pub taikai_availability: Vec<DaTaikaiAvailabilityOverride>,
 }
-#[derive(Debug, ReadConfig, Clone, norito::JsonDeserialize)]
+#[derive(Debug, Clone, norito::JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 #[doc = "Override entry for a specific blob class."]
 pub struct DaReplicationOverride {
     /// Blob class identifier (e.g., `taikai_segment`, `custom:42`).
     pub class: String,
     /// Retention template applied when the override matches.
-    #[config(default = "da_retention_template_default()")]
     pub retention: DaRetentionTemplate,
 }
-#[derive(Debug, ReadConfig, Clone, norito::JsonDeserialize)]
+#[derive(Debug, Clone, norito::JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 #[doc = "Override entry for a Taikai availability class."]
 pub struct DaTaikaiAvailabilityOverride {
     /// Availability class identifier (`hot`, `warm`, `cold`).
     pub availability_class: String,
     /// Retention template applied when the override matches.
-    #[config(default = "da_retention_template_default()")]
     pub retention: DaRetentionTemplate,
 }
-#[derive(Debug, ReadConfig, Clone, norito::JsonDeserialize)]
+#[derive(Debug, Clone, norito::JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 #[doc = "Retention template describing hot/cold windows and replica targets."]
 pub struct DaRetentionTemplate {
     /// Duration (seconds) the blob must remain in the hot tier.
@@ -19193,7 +19289,9 @@ impl DaReplicationPolicy {
                 emitter,
             )
             .unwrap_or_else(defaults::torii::da_replication_default_policy);
-        let mut overrides = BTreeMap::new();
+        let mut overrides: BTreeMap<_, _> = defaults::torii::da_replication_overrides()
+            .into_iter()
+            .collect();
         let mut seen_classes = BTreeSet::new();
         for (index, DaReplicationOverride { class, retention }) in
             self.overrides.into_iter().enumerate()
@@ -19220,7 +19318,10 @@ impl DaReplicationPolicy {
                 }
             }
         }
-        let mut taikai_availability = BTreeMap::new();
+        let mut taikai_availability: BTreeMap<_, _> =
+            defaults::torii::taikai_availability_overrides()
+                .into_iter()
+                .collect();
         let mut seen_availability_classes = BTreeSet::new();
         for (
             index,
@@ -19260,30 +19361,32 @@ impl DaReplicationPolicy {
 }
 impl Default for DaReplicationPolicy {
     fn default() -> Self {
-        let default_policy = defaults::torii::da_replication_default_policy();
-        let default_retention = DaRetentionTemplate::from_policy(&default_policy);
-        let overrides = defaults::torii::da_replication_overrides()
-            .into_iter()
-            .map(|(class, policy)| DaReplicationOverride {
-                class: format_blob_class(class),
-                retention: DaRetentionTemplate::from_policy(&policy),
-            })
-            .collect();
-        let taikai_availability = defaults::torii::taikai_availability_overrides()
-            .into_iter()
-            .map(
-                |(availability_class, policy)| DaTaikaiAvailabilityOverride {
-                    availability_class: format_taikai_availability_class(availability_class),
-                    retention: DaRetentionTemplate::from_policy(&policy),
-                },
-            )
-            .collect();
         Self {
-            default_retention,
-            overrides,
-            taikai_availability,
+            default_retention: DaRetentionTemplate::default(),
+            overrides: default_da_class_overrides(),
+            taikai_availability: default_da_availability_overrides(),
         }
     }
+}
+
+fn default_da_class_overrides() -> Vec<DaReplicationOverride> {
+    defaults::torii::da_replication_overrides()
+        .into_iter()
+        .map(|(class, policy)| DaReplicationOverride {
+            class: format_blob_class(class),
+            retention: DaRetentionTemplate::from_policy(&policy),
+        })
+        .collect()
+}
+
+fn default_da_availability_overrides() -> Vec<DaTaikaiAvailabilityOverride> {
+    defaults::torii::taikai_availability_overrides()
+        .into_iter()
+        .map(|(class, policy)| DaTaikaiAvailabilityOverride {
+            availability_class: format_taikai_availability_class(class),
+            retention: DaRetentionTemplate::from_policy(&policy),
+        })
+        .collect()
 }
 impl DaRetentionTemplate {
     fn from_policy(policy: &RetentionPolicy) -> Self {
@@ -19334,12 +19437,6 @@ impl Default for DaRetentionTemplate {
     fn default() -> Self {
         DaRetentionTemplate::from_policy(&defaults::torii::da_replication_default_policy())
     }
-}
-fn da_retention_template_default() -> DaRetentionTemplate {
-    DaRetentionTemplate::default()
-}
-fn da_replication_policy_default() -> DaReplicationPolicy {
-    DaReplicationPolicy::default()
 }
 #[derive(Debug, ReadConfig, Clone, norito::JsonDeserialize)]
 #[doc = "User-facing configuration for DA rent and incentive policy."]
@@ -29710,12 +29807,26 @@ impl SorafsRepair {
                 defaults::sorafs::repair::WORKER_CONCURRENCY_LIMIT
             )));
         }
-        let source = self.source.map(|source| {
+        let source = self.source.and_then(|source| {
             if !self.enabled || !(100..=120_000).contains(&source.timeout_ms) || !source.credential.is_absolute()
                 || source.origins.is_empty() || source.origins.len() > 16 {
                 emitter.emit(Report::new(ParseError::InvalidSorafsConfig).attach("sorafs.repair.source requires enabled repair, an absolute credential path and timeout_ms within 100..=120000"));
             }
-            actual::SorafsRepairSource { authority: source.authority, credential: source.credential, origins: source.origins, timeout_ms: source.timeout_ms }
+            let authority = match AccountId::parse_encoded(&source.authority) {
+                Ok(authority) if authority.to_string() == source.authority => authority,
+                Ok(_) | Err(_) => {
+                    emitter.emit(Report::new(ParseError::InvalidSorafsConfig).attach(
+                        "sorafs.repair.source.authority must be one canonical I105 account literal for the configured chain discriminant",
+                    ));
+                    return None;
+                }
+            };
+            Some(actual::SorafsRepairSource {
+                authority,
+                credential: source.credential,
+                origins: source.origins,
+                timeout_ms: source.timeout_ms,
+            })
         });
         actual::SorafsRepair {
             source,
@@ -29733,8 +29844,9 @@ pub struct SorafsRepairSource {
     /// Provider-id hex to origin allowlist, matched against live signed adverts.
     /// HTTPS is required except for explicitly configured numeric loopback HTTP origins.
     pub origins: std::collections::BTreeMap<String, String>,
-    /// Exact account owning the finalized lease; registered permissions remain authoritative.
-    pub authority: AccountId,
+    /// Canonical I105 account owning the finalized lease, parsed under the node's chain context.
+    /// Registered permissions remain authoritative.
+    pub authority: String,
     /// Absolute path to the owner-only Ed25519 or ML-DSA runtime credential.
     pub credential: PathBuf,
     /// Maximum duration of the complete remote repair operation.
@@ -29806,7 +29918,8 @@ mod sorafs_repair_gc_tests {
             enabled: true,
             source: Some(SorafsRepairSource {
                 origins: [(hex::encode([0x64; 32]), "https://provider.example".into())].into(),
-                authority: iroha_data_model::account::AccountId::new(key.public_key().clone()),
+                authority: iroha_data_model::account::AccountId::new(key.public_key().clone())
+                    .to_string(),
                 credential: PathBuf::from("/private/runtime/repair-credential"),
                 timeout_ms: 60_000,
             }),
@@ -33966,10 +34079,6 @@ mod configuration_regression_tests {
     }
 }
 include!("user_validation_tests.rs");
-#[cfg(test)]
-#[path = "user/settlement_router_tests.rs"]
-mod settlement_router_tests;
-
 #[cfg(test)]
 mod committed_fee_configuration_tests {
     use super::*;

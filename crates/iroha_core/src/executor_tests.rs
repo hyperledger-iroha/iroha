@@ -1,6 +1,12 @@
 //! Executor authorization, execution and custody regression tests.
+#[path = "executor_content_publish_permission_tests.rs"]
+mod content_publish_permission;
 #[path = "executor_custody_tests.rs"]
 mod custody_upgrade;
+#[path = "executor_restricted_dataspace_read_tests.rs"]
+mod restricted_dataspace_read;
+#[path = "executor_runtime_obligation_profile_tests.rs"]
+mod runtime_obligation_profile;
 
 use super::*;
 use crate::{
@@ -35,12 +41,11 @@ use iroha_executor_data_model::isi::multisig::{
 use iroha_model_base::name::Name;
 use iroha_model_base::{chain::ChainId, peer::PeerId};
 use iroha_primitives::json::Json;
+use iroha_primitives::nonzero;
 use iroha_test_samples::{
     ALICE_ID, ALICE_KEYPAIR, BOB_ID, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in,
 };
 use mv::storage::StorageReadOnly;
-use nonzero_ext::nonzero;
-#[cfg(feature = "zk-stark")]
 mod zk_hydration_route_tests {
     //! Real contract and trigger dispatch retain cold-registry refusals until abandonment.
 
@@ -52,6 +57,7 @@ mod zk_hydration_route_tests {
         proof::{VerifyingKeyBox, VerifyingKeyId, VerifyingKeyRecord},
         zk::BackendTag,
     };
+    use ivm_abi::error::VmTrap;
 
     #[inline(never)]
     fn route_state() -> Box<State> {
@@ -265,7 +271,10 @@ mod zk_hydration_route_tests {
             };
             assert_eq!(
                 message,
-                format!("invalid ZK snapshot state: {}", ivm::VMError::NoritoInvalid)
+                format!(
+                    "invalid ZK snapshot state: {}",
+                    ivm::VMError::Trap(VmTrap::NoritoInvalid)
+                )
             );
             route_allocation_limit = usize::try_from(budget.consumed_allocated_bytes()).unwrap();
             assert!(!warm.is_execution_deferred());
@@ -397,20 +406,29 @@ mod zk_hydration_route_tests {
 
     #[test]
     fn trigger_route_preserves_cold_registry_owner_and_fresh_state_retry() {
-        let state = route_state();
+        assert_trigger_route_after_genesis(&route_state());
+    }
+
+    // Keep the trigger transaction frames out of the signed genesis validation stack.
+    #[inline(never)]
+    fn assert_trigger_route_after_genesis(state: &State) {
         let trigger_id: TriggerId = "hydration_registry_callback".parse().unwrap();
-        let mut program = ivm::ProgramMetadata {
-            max_cycles: 100,
+        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
             ..ivm::ProgramMetadata::default()
-        }
-        .encode();
+        });
         // HALT itself costs zero gas; execute one real arithmetic instruction so
         // the unchanged fresh-retry gas assertion witnesses actual VM execution.
         program.extend_from_slice(
-            &ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 5, 0, 1)
-                .to_le_bytes(),
+            &ivm_abi::baseline::encoding::wide::encode_ri(
+                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+                5,
+                0,
+                1,
+            )
+            .to_le_bytes(),
         );
-        program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
         let trigger = Trigger::new(
             trigger_id.clone(),
             Action::new(
@@ -424,7 +442,7 @@ mod zk_hydration_route_tests {
             .unwrap(),
         );
         {
-            let mut setup = state.block(next_header(&state));
+            let mut setup = state.block(next_header(state));
             let mut transaction = setup.transaction_for_callback_testing();
             Register::trigger(trigger)
                 .execute(&ALICE_ID, &mut transaction)
@@ -443,7 +461,7 @@ mod zk_hydration_route_tests {
         let mut route_allocation_limit = 0;
         for _ in 0..2 {
             let budget = route_decode_budget(usize::MAX);
-            let mut warm_block = state.block(next_header(&state));
+            let mut warm_block = state.block(next_header(state));
             let mut warm = warm_block.transaction_for_callback_testing();
             warm.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
             warm.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -456,8 +474,8 @@ mod zk_hydration_route_tests {
             route_allocation_limit > 0,
             "real route preparation decodes before hydration"
         );
-        let (id, key_bytes, circuit_bytes) = install_cold_key(&state, "trigger");
-        let baseline = crate::snapshot::canonical_state_snapshot_bytes(&state);
+        let (id, key_bytes, circuit_bytes) = install_cold_key(state, "trigger");
+        let baseline = crate::snapshot::canonical_state_snapshot_bytes(state);
         let key_pointer = state
             .view()
             .world()
@@ -469,7 +487,7 @@ mod zk_hydration_route_tests {
             .unwrap()
             .bytes
             .as_ptr();
-        let mut block = state.block(next_header(&state));
+        let mut block = state.block(next_header(state));
         let mut transaction = block.transaction_for_callback_testing();
         transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
         transaction.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -510,7 +528,7 @@ mod zk_hydration_route_tests {
         assert_eq!(block.gas_used_in_block, 0);
         drop(block);
         assert_eq!(
-            crate::snapshot::canonical_state_snapshot_bytes(&state),
+            crate::snapshot::canonical_state_snapshot_bytes(state),
             baseline
         );
         assert_eq!(
@@ -527,7 +545,7 @@ mod zk_hydration_route_tests {
                 .as_ptr(),
             key_pointer
         );
-        let mut fresh_block = state.block(next_header(&state));
+        let mut fresh_block = state.block(next_header(state));
         let mut fresh = fresh_block.transaction_for_callback_testing();
         fresh.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
         fresh.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -561,7 +579,7 @@ mod zk_hydration_route_tests {
         assert_eq!(fresh_block.committed_fragment_count(), 0);
         drop(fresh_block);
         assert_eq!(
-            crate::snapshot::canonical_state_snapshot_bytes(&state),
+            crate::snapshot::canonical_state_snapshot_bytes(state),
             baseline
         );
     }
@@ -610,8 +628,11 @@ fn executor_byte_array_rejects_byte_overflow() {
         other => panic!("unexpected error: {other}"),
     }
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("executor fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("executor fixture key generation should succeed")
 }
 fn executor_test_network_id(seed: &[u8]) -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
@@ -750,6 +771,84 @@ fn ordinary_contract_fixture_retains_authenticated_genesis_identity() {
 
 fn state_after_genesis(world: World) -> State {
     state_after_genesis_with_instructions(world, |_| Vec::new())
+}
+
+#[test]
+fn ironwood_opaque_custom_signed_execution_preserves_the_predecessor_rejection() {
+    let state = state_after_genesis(World::with(
+        [],
+        [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
+        [],
+    ));
+    let instruction = crate::runtime::ironwood::admission::tests::opaque_proposal(
+        iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1,
+    );
+    let mut builder = TransactionBuilder::new(
+        *state.network_id_ref(),
+        ALICE_ID.clone(),
+        FeePaymentIntent::authority(Vec::new(), core::num::NonZeroU64::new(50_000)),
+    );
+    builder.set_creation_time(std::time::Duration::from_millis(0));
+    let signed = builder
+        .with_instructions([instruction])
+        .sign(ALICE_KEYPAIR.private_key());
+    let bytes = norito::encode_canonical(&signed).unwrap();
+    let decoded: SignedTransaction = norito::decode_canonical(&bytes).unwrap();
+    assert_eq!(norito::encode_canonical(&decoded).unwrap(), bytes);
+    crate::runtime::ironwood::admission::transaction(
+        &decoded,
+        state.view().world().runtime_selection(),
+    )
+    .expect("opaque Custom remains includable under the predecessor wire grammar");
+    let mut block = state.block(BlockHeader::new(
+        nonzero!(2_u64),
+        state.view().latest_block_hash(),
+        None,
+        0,
+        0,
+    ));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::from(decoded.hash_as_entrypoint()));
+    tx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+    tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+    let before = tx
+        .world
+        .smart_contract_state
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let privacy_before = tx
+        .world
+        .privacy_protocol_policies
+        .iter()
+        .map(|(key, value)| (*key, value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let result = super::Executor::Initial.execute_transaction(
+        &mut tx,
+        &ALICE_ID,
+        &decoded,
+        &mut IvmCache::new(),
+    );
+    // This exact rejection is the predecessor Initial executor's source-defined fallback.
+    // The test exercises today's selected parser; it does not claim a separate baseline run.
+    assert!(matches!(result,
+        Err(crate::execution_attempt::ExecutionAttemptError::Rejected(ValidationFail::NotPermitted(message)))
+            if message == "custom instructions require an executor upgrade"));
+    assert_eq!(
+        tx.world
+            .smart_contract_state
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<BTreeMap<_, _>>(),
+        before
+    );
+    assert_eq!(
+        tx.world
+            .privacy_protocol_policies
+            .iter()
+            .map(|(key, value)| (*key, value.clone()))
+            .collect::<BTreeMap<_, _>>(),
+        privacy_before
+    );
 }
 
 fn state_after_genesis_with_instructions(
@@ -1292,16 +1391,20 @@ fn borrowed_transaction_proof_rejects_without_authoritative_relation() {
 fn borrowed_raw_ivm_keeps_original_bytecode_and_completed_work() {
     let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let state = state_after_genesis(World::with([], [account], []));
-    let mut program = ivm::ProgramMetadata {
-        max_cycles: 100,
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
         ..ivm::ProgramMetadata::default()
-    }
-    .encode();
+    });
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 1, 0, 1)
-            .to_le_bytes(),
+        &ivm_abi::baseline::encoding::wide::encode_ri(
+            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            1,
+            0,
+            1,
+        )
+        .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     let signed = TransactionBuilder::new(
         *state.network_id_ref(),
         ALICE_ID.clone(),
@@ -1402,16 +1505,20 @@ fn successful_live_batch_settlement_retains_nested_execute_trigger_ivm_gas() {
     let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let state = state_after_genesis(World::with([], [account], []));
     let trigger_id: TriggerId = "live_batch_ivm_gas".parse().expect("trigger id");
-    let mut program = ivm::ProgramMetadata {
-        max_cycles: 100,
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
         ..ivm::ProgramMetadata::default()
-    }
-    .encode();
+    });
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 1, 0, 1)
-            .to_le_bytes(),
+        &ivm_abi::baseline::encoding::wide::encode_ri(
+            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            1,
+            0,
+            1,
+        )
+        .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     let trigger = Trigger::new(
         trigger_id.clone(),
         Action::new(
@@ -2255,7 +2362,11 @@ fn fee_sponsor_operations_preserve_every_mixed_batch_item() {
         ]
         .into(),
     );
-    let operations = fee_sponsor_operations(&executable).expect("resolve sponsor operations");
+    let operations = fee_sponsor_operations(
+        &executable,
+        &crate::runtime::release_catalog().unwrap().baseline,
+    )
+    .expect("resolve sponsor operations");
     assert_eq!(operations.len(), 2);
     assert!(matches!(
         &operations[0],
@@ -2319,8 +2430,11 @@ fn fee_sponsor_multisig_operations_decode_variant_and_exact_target_account() {
     ];
     for (instruction, expected_operation) in instructions.iter().zip(expected) {
         assert_eq!(
-            fee_sponsor_instruction_operation(instruction)
-                .expect("decode exact multisig sponsor operation"),
+            fee_sponsor_instruction_operation(
+                instruction,
+                &crate::runtime::release_catalog().unwrap().baseline
+            )
+            .expect("decode exact multisig sponsor operation"),
             FeeSponsorOperation::Multisig {
                 operation: expected_operation,
                 account_id: target.clone(),
@@ -2343,8 +2457,11 @@ fn fee_sponsor_multisig_selector_is_exact_and_register_is_opt_in() {
         Some("iroha.custom"),
         "regression fixture must exercise a custom multisig instruction"
     );
-    let propose = fee_sponsor_instruction_operation(&propose_instruction)
-        .expect("decode propose sponsor operation");
+    let propose = fee_sponsor_instruction_operation(
+        &propose_instruction,
+        &crate::runtime::release_catalog().unwrap().baseline,
+    )
+    .expect("decode propose sponsor operation");
     let approve = FeeSponsorOperation::Multisig {
         operation: FeeSponsorMultisigOperation::Approve,
         account_id: target.clone(),
@@ -3600,7 +3717,10 @@ fn initial_executor_committee_publication_preserves_owner_proofs_and_parameter_a
         .enumerate()
     {
         assert_eq!(
-            committed.block().output_error(index),
+            committed
+                .block()
+                .output_error(index)
+                .map(|reason| reason.baseline().expect("baseline execution")),
             Some(&crate::tx::TransactionRejectionReason::Validation(
                 ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(
                     refusal.into()
@@ -3671,8 +3791,8 @@ fn initial_executor_committee_publication_preserves_owner_proofs_and_parameter_a
 fn initial_executor_citizenship_preserves_owner_bond_and_release_checks() {
     use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
     use iroha_data_model::isi::governance::{RegisterCitizen, UnregisterCitizen};
-    let owner_key = checked_keypair();
-    let escrow_key = checked_keypair();
+    let owner_key = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let escrow_key = checked_keypair_with_algorithm(Algorithm::Ed25519);
     let owner = AccountId::new(owner_key.public_key().clone());
     let escrow = AccountId::new(escrow_key.public_key().clone());
     let domain = DomainId::try_new("citizens", "universal").unwrap();
@@ -3835,22 +3955,89 @@ fn initial_executor_classifies_verifying_key_bootstrap_as_genesis_only() {
     }
 }
 #[test]
+fn initial_executor_leaves_confidential_parameter_registry_unadmitted() {
+    use iroha_data_model::{
+        confidential::{ConfidentialParamsId, ConfidentialStatus, PedersenParams, PoseidonParams},
+        isi::confidential::{
+            PublishPedersenParams, PublishPoseidonParams, SetPedersenParamsLifecycle,
+            SetPoseidonParamsLifecycle,
+        },
+    };
+    // These baseline definitions keep their native handlers, but confidential assets are not
+    // delivered in the first release (P.9): an installed executor must admit them.
+    let params_id = ConfidentialParamsId::new(1);
+    let instructions: [InstructionBox; 4] = [
+        PublishPedersenParams {
+            params: PedersenParams {
+                params_id,
+                generators_hash: [0x11; 32],
+                constants_hash: [0x22; 32],
+                metadata_uri_cid: None,
+                params_cid: None,
+                activation_height: Some(10),
+                withdraw_height: None,
+                status: ConfidentialStatus::Active,
+            },
+        }
+        .into(),
+        PublishPoseidonParams {
+            params: PoseidonParams {
+                params_id,
+                round_constants_hash: [0x33; 32],
+                mds_matrix_hash: [0x44; 32],
+                metadata_uri_cid: None,
+                params_cid: None,
+                activation_height: Some(10),
+                withdraw_height: None,
+                status: ConfidentialStatus::Active,
+            },
+        }
+        .into(),
+        SetPedersenParamsLifecycle {
+            params_id,
+            status: ConfidentialStatus::Withdrawn,
+            activation_height: None,
+            withdraw_height: Some(20),
+        }
+        .into(),
+        SetPoseidonParamsLifecycle {
+            params_id,
+            status: ConfidentialStatus::Withdrawn,
+            activation_height: None,
+            withdraw_height: Some(20),
+        }
+        .into(),
+    ];
+    for instruction in &instructions {
+        assert!(
+            !initial_native_instruction_is_explicitly_admitted(instruction),
+            "{} must stay closed on the post-genesis Initial surface",
+            instruction.id()
+        );
+        assert!(
+            !initial_genesis_instruction_is_explicitly_admitted(instruction),
+            "{} must stay closed on the genesis bootstrap surface",
+            instruction.id()
+        );
+    }
+}
+#[test]
 fn initial_executor_routes_native_privacy_corridor_to_core() {
     use crate::privacy_profiles::compiled_privacy_profile_v1;
     use iroha_data_model::{
         isi::privacy::SubmitPrivacyProofV1,
         privacy::{
             IrohaJindoPolynomialCommitmentStatementV1, PrivacyJindoFieldElementV1,
-            PrivacyJindoLatticeCommitmentV1, PrivacyProofBytesV1, PrivacyProofEnvelopeV1,
-            PrivacyProofV1, PrivacyProtocolIdV1, PrivacyStatementContextV1, PrivacyStatementV1,
-            PrivacyTransactionIntentDigestV1,
+            PrivacyJindoLatticeCommitmentV1, PrivacyProofBytesV1, PrivacyRuntimeProofEnvelopeV1,
+            PrivacyRuntimeProofV1, PrivacyRuntimeProtocolIdV1, PrivacyRuntimeStatementV1,
+            PrivacyStatementContextV1, PrivacyTransactionIntentDigestV1,
         },
     };
 
     let profile =
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1)
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1)
             .expect("load compiled Jindo profile");
-    let statement = PrivacyStatementV1::IrohaJindoPolynomialCommitmentV1(
+    let statement = PrivacyRuntimeStatementV1::IrohaJindoPolynomialCommitmentV1(
         IrohaJindoPolynomialCommitmentStatementV1 {
             context: PrivacyStatementContextV1 {
                 network_id: executor_test_network_id(b"initial-privacy-corridor"),
@@ -3868,7 +4055,7 @@ fn initial_executor_routes_native_privacy_corridor_to_core() {
         },
     );
     let statement_digest = statement.digest().expect("hash Jindo statement fixture");
-    let envelope = PrivacyProofEnvelopeV1 {
+    let envelope = PrivacyRuntimeProofEnvelopeV1 {
         wire_magic: iroha_data_model::privacy::PrivacyProofWireMagicV1::default(),
         catalog_commitment: iroha_data_model::privacy::PrivacyExact12CatalogCommitmentV1::default(),
         protocol_id: profile.protocol_id,
@@ -3881,11 +4068,15 @@ fn initial_executor_routes_native_privacy_corridor_to_core() {
         engine_manifest_digest: profile.engine_manifest_digest,
         statement_digest,
         statement,
-        proof: PrivacyProofV1::IrohaJindoPolynomialCommitmentV1(PrivacyProofBytesV1::new(vec![
-            0x55,
-        ])),
+        proof: PrivacyRuntimeProofV1::IrohaJindoPolynomialCommitmentV1(PrivacyProofBytesV1::new(
+            vec![0x55],
+        )),
     };
-    let instructions: [InstructionBox; 1] = [SubmitPrivacyProofV1::new(envelope).into()];
+    let instructions: [InstructionBox; 1] =
+        [
+            SubmitPrivacyProofV1::new((envelope).try_into().expect("frozen Exact12 test input"))
+                .into(),
+        ];
     for instruction in &instructions {
         assert!(
             initial_native_instruction_is_explicitly_admitted(instruction),
@@ -4106,14 +4297,15 @@ fn initial_executor_validator_lifecycle_requires_owner_without_peer_management()
     use iroha_data_model::isi::staking::{
         ActivatePublicLaneValidator, ExitPublicLaneValidator, RegisterPublicLaneValidator,
     };
-    let authority = checked_account_id();
+    let authority_key = checked_keypair();
+    let authority = AccountId::new(authority_key.public_key().clone());
     let intruder = checked_account_id();
     let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
     let state = state_after_genesis(world);
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 1, 0));
     let stx = block.transaction();
     let lane = iroha_model_base::topology::LaneId::SINGLE;
-    let peer = iroha_model_base::peer::PeerId::new(authority.expect_single_signatory().clone());
+    let peer = iroha_model_base::peer::PeerId::new(authority_key.public_key().clone());
     let stake_asset = AssetDefinitionId::derive_from_components(
         DomainId::try_new("staking", "universal").unwrap(),
         "stake".parse().unwrap(),
@@ -4174,7 +4366,8 @@ fn initial_executor_routes_self_authorized_public_lane_user_actions_to_core() {
         PublicLaneMonetaryScopeV1, PublicLaneMonetaryUnbondV1, PublicLaneRewardClaimPlanV1,
         PublicLaneUnbonding, public_lane_unbonding_commitment,
     };
-    let validator = checked_account_id();
+    let validator_key = checked_keypair();
+    let validator = AccountId::new(validator_key.public_key().clone());
     let staker = checked_account_id();
     let rebind_key = checked_keypair();
     let peer = iroha_model_base::peer::PeerId::new(rebind_key.public_key().clone());
@@ -4184,7 +4377,7 @@ fn initial_executor_routes_self_authorized_public_lane_user_actions_to_core() {
         validator.clone(),
         peer.clone(),
         1,
-        iroha_model_base::peer::PeerId::new(validator.expect_single_signatory().clone()),
+        iroha_model_base::peer::PeerId::new(validator_key.public_key().clone()),
     );
     let request_id = Hash::prehashed([0xA5; Hash::LENGTH]);
     // This test checks dispatch and self-authority, while Core separately
@@ -6150,7 +6343,7 @@ fn initial_executor_restricted_reader_cannot_mutate_direct_or_role_grants() {
     for (path, instruction) in denied {
         let error = super::Executor::Initial
             .execute_instruction(&mut state_transaction, &holder, &instruction)
-            .expect_err("restricted-read permission mutations must be genesis-only");
+            .expect_err("restricted-read possession must not authorize mutations");
         assert!(matches!(error, ValidationFail::NotPermitted(_)));
         assert!(
             error.to_string().contains("CanReadRestrictedDataspace"),
@@ -6474,8 +6667,11 @@ fn supplied_replay_fixture_source(
     keypair: &KeyPair,
     overlay: Vec<InstructionBox>,
 ) -> SignedTransaction {
-    let mut bytecode = ivm::ProgramMetadata::default().encode();
-    bytecode.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    let mut bytecode = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
+        ..ivm::ProgramMetadata::default()
+    });
+    bytecode.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     TransactionBuilder::new(
         state.network_id,
         authority.clone(),
@@ -6530,15 +6726,15 @@ fn proved_empty_overlay_accounts_verified_replay_gas() {
     let state = State::new_for_testing(World::default(), kura, query_handle);
     let tx = supplied_replay_fixture_source(&state, &authority, &keypair, Vec::new());
     let replay_gas = 40_000;
-    let (axt_descriptor, axt_binding) = ivm::axt::AxtDescriptor::builder()
+    let (axt_descriptor, axt_binding) = ivm_abi::axt::AxtDescriptor::builder()
         .dataspace(DataSpaceId::UNIVERSAL)
         .build_with_binding()
         .expect("AXT descriptor");
-    let mut completed_axt = ivm::axt::HostAxtState::new(axt_descriptor, axt_binding);
+    let mut completed_axt = ivm_abi::axt::HostAxtState::new(axt_descriptor, axt_binding);
     completed_axt
         .record_proof(
             DataSpaceId::UNIVERSAL,
-            Some(ivm::axt::ProofBlob {
+            Some(ivm_abi::axt::ProofBlob {
                 payload: vec![1],
                 expiry_slot: None,
             }),
@@ -7053,7 +7249,10 @@ fn make_peer_id() -> iroha_model_base::peer::PeerId {
 }
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    assert_eq!(
+        checked_keypair().algorithm(),
+        iroha_crypto::Algorithm::Ed25519
+    );
     assert_eq!(
         checked_keypair_with_algorithm(Algorithm::Ed25519).algorithm(),
         Algorithm::Ed25519
@@ -7681,16 +7880,20 @@ fn genesis_raw_ivm_carriers_reject_before_debit_or_supply_change() {
 fn transaction_execution_keeps_authenticated_genesis_generic_ivm_fee_free() {
     let (mut config, authority, fee_asset) = authenticated_genesis_fee_config();
     let trigger_id: TriggerId = "authenticated_genesis_generic_ivm".parse().unwrap();
-    let mut program = ivm::ProgramMetadata {
-        max_cycles: 100,
-        ..Default::default()
-    }
-    .encode();
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
+        ..ivm::ProgramMetadata::default()
+    });
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 5, 0, 1)
-            .to_le_bytes(),
+        &ivm_abi::baseline::encoding::wide::encode_ri(
+            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            5,
+            0,
+            1,
+        )
+        .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     let trigger = Trigger::new(
         trigger_id.clone(),
         Action::new(
@@ -7770,16 +7973,20 @@ fn local_custody_invariant_abandons_transaction_without_gas_or_fee() {
 fn check_local_checkout_abandons_transaction(reason: ivm::error::ExecutionDeferral) {
     let (state, keypair, authority, _, _, fee_asset, _) =
         pipeline_fee_state_fixture(state_after_genesis);
-    let mut program = ivm::ProgramMetadata {
-        max_cycles: 100,
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
         ..ivm::ProgramMetadata::default()
-    }
-    .encode();
+    });
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 5, 0, 1)
-            .to_le_bytes(),
+        &ivm_abi::baseline::encoding::wide::encode_ri(
+            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            5,
+            0,
+            1,
+        )
+        .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     let transaction = TransactionBuilder::new(
         state.network_id,
         authority.clone(),
@@ -7894,7 +8101,8 @@ fn transaction_execution_keeps_rejected_genesis_prepared_contract_fee_free() {
     let (mut config, authority, fee_asset) = authenticated_genesis_fee_config();
     let (program, _) =
         contract_program_with_entrypoint("run", Some("CanRunGenesisPreparedContract"));
-    ivm::verify_contract_artifact(&program).expect("verify current prepared artifact");
+    ivm::verify_contract_artifact_with_declared_profile(&program)
+        .expect("verify current prepared artifact");
     let trigger_id: TriggerId = "authenticated_genesis_prepared_ivm".parse().unwrap();
     let mut metadata = Metadata::default();
     metadata.insert("contract_entrypoint".parse().unwrap(), Json::new("run"));
@@ -8953,26 +9161,20 @@ fn assert_direct_fee_exempt_draft(
     .expect("the recommended empty intent must pass strict quoting");
     assert_eq!(strict, draft.quote);
 }
+/// Vault allocation registration has no fee exemption. Quoting, queue admission and
+/// execution charge it like any other transaction, its proof priced with the verification
+/// gas schedule, so a proof that fails verification is paid for.
 #[test]
-fn protocol_fee_exempt_draft_returns_zero_quote_in_direct_mode() {
+fn fee_sponsor_vault_allocation_is_charged_like_any_transaction() {
     let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
-    let fee_asset = nexus.fees.fee_asset_id.clone();
-    payload.fee_payment = FeePaymentIntent::authority(
-        vec![FeeChargeLimit::new(
-            FeeChargeKind::Nexus,
-            fee_asset.clone(),
-            Quantity::from(9_u32),
-        )],
-        None,
-    );
-    payload.instructions = vec![InstructionBox::from(
+    let allocation = InstructionBox::from(
         iroha_data_model::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation {
             program_id: FeeSponsorProgramId::new(
                 payload.authority.clone(),
-                "quote_exempt".parse().expect("program name"),
+                "quote_charged".parse().expect("program name"),
             ),
             program_revision: 1,
-            asset_definition_id: fee_asset,
+            asset_definition_id: nexus.fees.fee_asset_id.clone(),
             verified_allocation: Quantity::from(1_u32),
             source_dataspace_id: DataSpaceId::UNIVERSAL,
             source_height: 1,
@@ -8985,9 +9187,65 @@ fn protocol_fee_exempt_draft_returns_zero_quote_in_direct_mode() {
                 expiry_slot: None,
             },
         },
-    )]
-    .into();
-    assert_direct_fee_exempt_draft(&(world), &nexus, &pipeline, payload);
+    );
+    payload.instructions = vec![allocation.clone()].into();
+    {
+        let world = world.block();
+        // The fixture is a Global root, where public exemptions apply at all.
+        assert!(root_fees::permits_public_exemption(&world).unwrap());
+        assert!(!fee_exempt_payload(&world, &nexus.fees, &payload, 0, None, 1).unwrap());
+        let draft = quote_nexus_fee_admission_draft(
+            &world,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            &payload,
+            0,
+            None, /* World-only pre-genesis fee fixture */
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+        .expect("draft quote");
+        assert_eq!(
+            draft
+                .quote
+                .charges
+                .iter()
+                .map(|charge| charge.kind)
+                .collect::<Vec<_>>(),
+            vec![FeeChargeKind::Nexus, FeeChargeKind::PipelineGas]
+        );
+        // Its proof is priced with the verification schedule the quote is given, at the
+        // fixture's three units per gas.
+        let gas = crate::gas::meter_instruction(&allocation, &crate::gas::DEFAULT_ZK_GAS)
+            .expect("metered allocation");
+        assert!(gas > crate::gas::DEFAULT_ZK_GAS.proof_base);
+        assert_eq!(
+            draft
+                .quote
+                .charges
+                .iter()
+                .find(|charge| charge.kind == FeeChargeKind::PipelineGas)
+                .expect("the fixture charges pipeline gas")
+                .max_bound,
+            Quantity::from(u128::from(gas) * 3)
+        );
+    }
+    let signed = TransactionBuilder::new(
+        executor_test_network_id(b"fee-quote"),
+        ALICE_ID.clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([allocation])
+    .sign(ALICE_KEYPAIR.private_key());
+    assert!(!fee_exempt_transaction(&world.view(), &nexus.fees, &signed, 0, None, 2).unwrap());
+    let state = state_for_testing(world);
+    let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
+    let tx = block.transaction();
+    let (exemption, sccp_class) =
+        transaction_fee_exemption(&tx, &signed).expect("classified fee exemption");
+    assert_eq!(exemption, ExecutionFeeExemption::Charged);
+    assert!(sccp_class.is_none());
 }
 include!("executor_fee_quote_tests.rs");
 #[test]
@@ -9865,7 +10123,7 @@ fn encode_store(base: u8, rs: u8, imm12: u16, funct3: u8) -> u32 {
         | (imm_lo << 7)
         | 0x23
 }
-#[cfg(all(feature = "zk-preverify", feature = "zk-stark"))]
+#[cfg(feature = "zk-preverify")]
 fn preverify_stark_fixture() -> (
     String,
     iroha_data_model::proof::VerifyingKeyBox,
@@ -9896,7 +10154,7 @@ fn preverify_stark_fixture() -> (
     .expect("native STARK preverify fixture");
     (circuit_id, vk, proof)
 }
-#[cfg(all(feature = "zk-preverify", feature = "zk-stark"))]
+#[cfg(feature = "zk-preverify")]
 #[test]
 fn preverify_and_dedup_across_transactions_in_block() {
     use iroha_data_model::{
@@ -10016,7 +10274,7 @@ fn preverify_and_dedup_across_transactions_in_block() {
         assert!(res.is_err(), "duplicate proof should be rejected");
     }
 }
-#[cfg(all(feature = "zk-preverify", feature = "zk-stark"))]
+#[cfg(feature = "zk-preverify")]
 #[test]
 fn preverify_attachments_enforce_verifying_key_height_window() {
     use iroha_data_model::{
@@ -12728,6 +12986,28 @@ fn bench_profile_runs_without_logger() {
         .expect("bench profile should execute without logger");
 }
 #[test]
+fn stream_token_reputation_exemption_reads_a_single_key_ed25519_authority() {
+    let ed25519 = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    assert!(super::Executor::is_single_ed25519_authority(
+        &AccountId::new(ed25519.public_key().clone())
+    ));
+    let secp256k1 = checked_keypair_with_algorithm(Algorithm::Secp256k1);
+    assert!(!super::Executor::is_single_ed25519_authority(
+        &AccountId::new(secp256k1.public_key().clone())
+    ));
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        1,
+        vec![
+            iroha_data_model::account::MultisigMember::new(ed25519.public_key().clone(), 1)
+                .expect("member"),
+        ],
+    )
+    .expect("1-of-1 policy");
+    assert!(!super::Executor::is_single_ed25519_authority(
+        &AccountId::new_multisig(policy)
+    ));
+}
+#[test]
 fn multisig_account_direct_signing_is_rejected() {
     assert_multisig_direct_signed_transaction_is_rejected(Vec::new());
 }
@@ -12743,7 +13023,7 @@ fn assert_multisig_direct_signed_transaction_is_rejected(instructions: Vec<Instr
     let member = iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
         .expect("valid member");
     let policy = iroha_data_model::account::MultisigPolicy::new(1, vec![member]).expect("policy");
-    let multisig_id = AccountId::new_multisig(policy);
+    let multisig_id = AccountId::new_multisig(policy.clone());
     let domain: Domain = Domain::new(domain_id.clone()).build(&multisig_id);
     let multisig_account = Account::new(multisig_id.clone()).build(&multisig_id);
     let world = World::with([domain], [multisig_account], []);
@@ -12767,7 +13047,7 @@ fn assert_multisig_direct_signed_transaction_is_rejected(instructions: Vec<Instr
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )
     .with_executable(Executable::Instructions(instructions.into()))
-    .sign_multisig([signer.private_key()]);
+    .sign_multisig_with_policy(&policy, [signer.private_key()]);
     tx.verify_signature()
         .expect("direct-signing rejection must use a valid multisig signature bundle");
     let executor = super::Executor::Initial;
@@ -12813,12 +13093,7 @@ fn generate_migration_program(
     verdict: &Result<ExecutorDataModel, iroha_data_model::ValidationFail>,
 ) -> Vec<u8> {
     use norito::codec::Encode as _;
-    let payload = match verdict {
-        Ok(model) => MigrationResultPayload::Ok(model.clone()),
-        Err(err) => MigrationResultPayload::Err(err.clone()),
-    };
-    let verdict_bytes = payload.encode();
-    build_program_from_encoded_result(&verdict_bytes)
+    build_program_from_encoded_result(&verdict.encode())
 }
 fn generate_ok_program() -> Vec<u8> {
     let verdict = Ok(());
@@ -12832,7 +13107,8 @@ fn executor_result_test_context() -> ExecutorContext {
 }
 fn loaded_executor_with_result_prefix(declared_len: u64, encoded_payload: &[u8]) -> LoadedExecutor {
     let mut program = build_program_from_encoded_result(encoded_payload);
-    let parsed = ivm::ProgramMetadata::parse(&program).expect("parse executor test program");
+    let parsed =
+        crate::ivm_test_support::parse_declared(&program).expect("parse executor test program");
     let literal_section = parsed
         .literal_section
         .expect("encoded result program has a literal section");
@@ -13023,17 +13299,16 @@ fn loaded_executor_returning_past_heap_result() -> LoadedExecutor {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 100_000,
         abi_version: 1,
     };
-    let mut program = metadata.encode();
+    let mut program = crate::ivm_test_support::baseline_header(metadata.clone());
     let mut displacement = Memory::HEAP_MAX_SIZE - EXECUTOR_LENGTH_PREFIX_BYTES_U64;
     while displacement != 0 {
         let chunk = displacement.min(127);
         program.extend_from_slice(
-            &ivm::encoding::wide::encode_ri(
-                ivm::instruction::wide::arithmetic::ADDI,
+            &ivm_abi::baseline::encoding::wide::encode_ri(
+                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
                 10,
                 10,
                 i8::try_from(chunk).expect("bounded ADDI chunk"),
@@ -13043,18 +13318,33 @@ fn loaded_executor_returning_past_heap_result() -> LoadedExecutor {
         displacement -= chunk;
     }
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 11, 0, 0)
-            .to_le_bytes(),
+        &ivm_abi::baseline::encoding::wide::encode_ri(
+            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            11,
+            0,
+            0,
+        )
+        .to_le_bytes(),
     );
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 11, 11, 16)
-            .to_le_bytes(),
+        &ivm_abi::baseline::encoding::wide::encode_ri(
+            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            11,
+            11,
+            16,
+        )
+        .to_le_bytes(),
     );
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_store(ivm::instruction::wide::memory::STORE64, 10, 11, 0)
-            .to_le_bytes(),
+        &ivm_abi::baseline::encoding::wide::encode_store(
+            ivm_abi::baseline::instruction::wide::memory::STORE64,
+            10,
+            11,
+            0,
+        )
+        .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(program));
     LoadedExecutor::load(raw).expect("load past-heap executor test program")
 }
@@ -13154,13 +13444,12 @@ fn executor_result_reader_rejects_ranges_past_readable_memory_in_both_paths() {
 }
 #[test]
 fn migration_result_requires_a_canonical_complete_payload() {
-    let discriminant_only = [0_u8; 4];
-    let mut discriminant_only_slice = discriminant_only.as_slice();
+    let discriminant_only = [0_u8; 1];
     assert!(
-        MigrationResultPayload::decode(&mut discriminant_only_slice).is_err(),
+        decode_migration_data_model(&discriminant_only).is_none(),
         "an Ok discriminant without an ExecutorDataModel must not decode"
     );
-    let canonical_unit = MigrationUnitPayload::Ok(()).encode();
+    let canonical_unit = Ok::<(), ValidationFail>(()).encode();
     assert_ne!(
         canonical_unit.as_slice(),
         discriminant_only.as_slice(),
@@ -13183,7 +13472,7 @@ fn migration_result_requires_a_canonical_complete_payload() {
         "the unit-success payload must not install an empty data model"
     );
     let model = initial_executor_data_model_fallback();
-    let canonical = MigrationResultPayload::Ok(model.clone()).encode();
+    let canonical = Ok::<ExecutorDataModel, ValidationFail>(model.clone()).encode();
     let declared_len = EXECUTOR_LENGTH_PREFIX_BYTES_U64
         + u64::try_from(canonical.len()).expect("bounded migration result");
     let complete = loaded_executor_with_result_prefix(declared_len, canonical.as_slice());
@@ -13240,7 +13529,9 @@ fn executor_result_reader_preserves_legitimate_validation_and_migration_results(
     )
     .expect("legitimate validation result is readable");
     assert!(report.verdict.is_ok());
-    let migration_verdict = MigrationUnitPayload::Ok(()).encode();
+    // A migrate entrypoint keeping the current data model answers with the
+    // same canonical bytes as a validation success.
+    let migration_verdict = validation_verdict.encode();
     let migration = loaded_executor_with_result_prefix(
         EXECUTOR_LENGTH_PREFIX_BYTES_U64
             + u64::try_from(migration_verdict.len()).expect("bounded migration result"),
@@ -13255,6 +13546,46 @@ fn executor_result_reader_preserves_legitimate_validation_and_migration_results(
             &executor_test_budget()
         )
         .expect("legitimate migration result is readable"),
+        None
+    );
+}
+#[test]
+fn migration_data_model_reader_accepts_only_one_complete_ok_model() {
+    let model = initial_executor_data_model_fallback();
+    let canonical = Ok::<ExecutorDataModel, ValidationFail>(model.clone()).encode();
+    assert_eq!(decode_migration_data_model(&canonical), Some(model.clone()));
+    let mut trailing = canonical.clone();
+    trailing.push(0);
+    assert_eq!(decode_migration_data_model(&trailing), None);
+    let mut wrong_tag = canonical;
+    wrong_tag[0] = 2;
+    assert_eq!(decode_migration_data_model(&wrong_tag), None);
+    let rejection =
+        Err::<ExecutorDataModel, ValidationFail>(ValidationFail::NotPermitted("no".into()));
+    assert_eq!(decode_migration_data_model(&rejection.encode()), None);
+    assert_eq!(
+        decode_migration_data_model(&Ok::<(), ValidationFail>(()).encode()),
+        None
+    );
+}
+#[test]
+fn canonical_default_executor_migrates_and_keeps_the_current_data_model() {
+    // `defaults/executor.to` answers every entrypoint with one `Ok(())` verdict;
+    // installing it through `Upgrade` runs this exact migration.
+    let program = ivm::prebuilt_fixtures::build_default_executor_program();
+    let executor = LoadedExecutor::load(data_model_executor::Executor::new(
+        IvmBytecode::from_compiled(program),
+    ))
+    .expect("the canonical default executor loads");
+    assert_eq!(
+        run_executor_migration(
+            &executor,
+            &executor_result_test_context(),
+            1_000_000,
+            Memory::HEAP_MAX_SIZE,
+            &executor_test_budget()
+        )
+        .expect("the canonical default executor migrates"),
         None
     );
 }
@@ -13330,13 +13661,12 @@ fn contract_program_with_entrypoint_kind(
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 1_000_000,
         abi_version: 1,
     };
-    let mut program = metadata.encode();
+    let mut program = crate::ivm_test_support::baseline_header(metadata.clone());
     program.extend_from_slice(&interface_section);
-    program.extend_from_slice(&crate::ivm_test_support::unit_return());
+    program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
     (program, expected_entrypoint_pc)
 }
 fn contract_program_with_private_input_entrypoint(
@@ -13393,20 +13723,16 @@ fn contract_program_with_private_input_entrypoint(
         version_major: 1,
         version_minor: 1,
         mode: ivm::ivm_mode::ZK,
-        vector_length: 0,
         max_cycles: 1_000_000,
         abi_version: 1,
     };
-    let mut program = metadata.encode();
+    let mut program = crate::ivm_test_support::baseline_header(metadata.clone());
     program.extend_from_slice(&interface.encode_section());
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_sys(
-            ivm::instruction::wide::system::SCALL,
-            u8::try_from(ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT).expect("fixture value fits u8"),
-        )
-        .to_le_bytes(),
+        &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&crate::ivm_test_support::unit_return());
+    program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
     program
 }
 fn prepared_parameterized_trigger_contract() -> ivm::PreparedContract {
@@ -13420,7 +13746,8 @@ seiyaku TriggerArguments { permission Admin;
     let code = kotodama_lang::compiler::Compiler::new()
         .compile_source(source)
         .expect("compile parameterized trigger callback");
-    ivm::prepare_contract(Arc::<[u8]>::from(code)).expect("prepare parameterized trigger callback")
+    crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(code))
+        .expect("prepare parameterized trigger callback")
 }
 #[test]
 fn contract_call_enforces_entrypoint_and_hold_before_argument_decode() {
@@ -13441,7 +13768,8 @@ seiyaku GuardedValue { permission CanInvokeContractEntrypoint;
 "#,
         )
         .expect("compile parameterized protected contract");
-    let parsed = ivm::ProgramMetadata::parse(&program).expect("parse protected contract");
+    let parsed =
+        crate::ivm_test_support::parse_declared(&program).expect("parse protected contract");
     let schema = parsed
         .contract_interface
         .as_ref()
@@ -14054,7 +14382,8 @@ seiyaku OrderedBatchGuard { permission CanInvokeContractEntrypoint;
 "#,
         )
         .expect("compile ordered mixed-batch contract");
-    let parsed = ivm::ProgramMetadata::parse(&program).expect("parse mixed-batch contract");
+    let parsed =
+        crate::ivm_test_support::parse_declared(&program).expect("parse mixed-batch contract");
     let schema = parsed
         .contract_interface
         .as_ref()
@@ -14459,7 +14788,7 @@ fn identityless_raw_and_proved_dispatch_reject_before_argument_decode_or_proof_w
     let program = kotodama_lang::compiler::Compiler::new_with_options(
         kotodama_lang::compiler::CompilerOptions {
             force_zk: true,
-            max_cycles: 10_000,
+            zk_trace_cycles: core::num::NonZeroU64::new(10_000).expect("non-zero trace bound"),
             ..kotodama_lang::compiler::CompilerOptions::default()
         },
     )
@@ -14628,7 +14957,7 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
 ",
         )
         .expect("compile reviewed contract");
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(program.clone()))
+    let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(program.clone()))
         .expect("prepare reviewed contract");
     let schema = prepared
         .entrypoint_descriptor("write")
@@ -14806,8 +15135,8 @@ fn nested_contract_dispatch_accepts_view_without_relaxing_top_level_calls() {
         EntryPointKind::View,
         Some("CanInspectConfiguration"),
     );
-    let prepared =
-        ivm::prepare_contract(Arc::<[u8]>::from(program)).expect("prepare nested-view contract");
+    let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(program))
+        .expect("prepare nested-view contract");
     let contract_address = ContractAddress::derive(
         &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
             .parse()
@@ -14854,8 +15183,8 @@ fn nested_contract_dispatch_accepts_view_without_relaxing_top_level_calls() {
         ("改善", EntryPointKind::Kaizen),
     ] {
         let (program, _) = contract_program_with_entrypoint_kind(selector, kind, None);
-        let prepared =
-            ivm::prepare_contract(Arc::<[u8]>::from(program)).expect("prepare lifecycle contract");
+        let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(program))
+            .expect("prepare lifecycle contract");
         let descriptor = prepared.entrypoint_descriptor(selector).unwrap();
         let error = nested_contract_entrypoint_authorization(descriptor, selector)
             .expect_err("nested dispatch must reject lifecycle entrypoints");
@@ -14873,8 +15202,8 @@ fn prepared_view_resolver_accepts_only_views_and_preserves_exact_permission() {
         EntryPointKind::View,
         Some("CanInspectContract"),
     );
-    let prepared =
-        ivm::prepare_contract(Arc::<[u8]>::from(program)).expect("prepare view contract");
+    let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(program))
+        .expect("prepare view contract");
     let (pc, permission, arguments) =
         resolve_prepared_contract_view_entrypoint(&prepared, "inspect")
             .expect("declared view resolves");
@@ -14897,8 +15226,8 @@ fn prepared_view_resolver_accepts_only_views_and_preserves_exact_permission() {
     ] {
         let permission = (kind == EntryPointKind::Kotoage).then_some("CanInvokeContractEntrypoint");
         let (program, _) = contract_program_with_entrypoint_kind(selector, kind, permission);
-        let prepared =
-            ivm::prepare_contract(Arc::<[u8]>::from(program)).expect("prepare non-view contract");
+        let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(program))
+            .expect("prepare non-view contract");
         let error = resolve_prepared_contract_view_entrypoint(&prepared, selector)
             .expect_err("the view boundary must reject every non-view entrypoint kind");
         assert!(
@@ -14912,8 +15241,9 @@ fn prepared_resolvers_reject_private_witness_entrypoints_before_host_execution()
     use iroha_data_model::smart_contract::manifest::EntryPointKind;
     let transaction_program =
         contract_program_with_private_input_entrypoint("commit", EntryPointKind::Kotoage);
-    let transaction_contract = ivm::prepare_contract(Arc::<[u8]>::from(transaction_program))
-        .expect("prepare ZK private-input contract");
+    let transaction_contract =
+        crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(transaction_program))
+            .expect("prepare ZK private-input contract");
     for error in [
         resolve_prepared_contract_entrypoint(&transaction_contract, "commit")
             .expect_err("top-level transaction resolver must reject raw private witnesses"),
@@ -14932,7 +15262,7 @@ fn prepared_resolvers_reject_private_witness_entrypoints_before_host_execution()
     }
     let view_program =
         contract_program_with_private_input_entrypoint("inspect", EntryPointKind::View);
-    let view_contract = ivm::prepare_contract(Arc::<[u8]>::from(view_program))
+    let view_contract = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(view_program))
         .expect("prepare ZK private-input view");
     let error = resolve_prepared_contract_view_entrypoint(&view_contract, "inspect")
         .expect_err("view resolver must reject raw private witnesses");
@@ -15055,12 +15385,11 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         .build(&authority);
     let account = Account::new(authority.clone()).build(&authority);
     let state = state_after_genesis(World::with([domain], [account], []));
-    let mut program = ivm::ProgramMetadata {
-        max_cycles: 100,
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
         ..ivm::ProgramMetadata::default()
-    }
-    .encode();
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    });
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     let generic_code_hash = ivm::contract_code_hash(&program);
     let executable = Executable::Ivm(IvmBytecode::from_compiled(program));
     let transaction = |metadata: Metadata| {
@@ -15172,6 +15501,8 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
     state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
     state_transaction.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+    // The live ceiling bounds the declared cycle limit of every baseline program (the anchor's
+    // rule).
     state_transaction.pipeline.ivm_max_cycles_upper_bound = nonzero!(50_u64);
     let error = super::Executor::Initial
         .execute_transaction(&mut state_transaction, &authority, &signed, &mut ivm_cache)
@@ -15183,6 +15514,13 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
             iroha_data_model::executor::IvmAdmissionError::MaxCyclesExceedsUpperBound(_)
         )
     ));
+}
+#[test]
+fn quarantine_gas_cap_narrows_the_root_limit_only_downwards() {
+    assert_eq!(cap_gas_limit(100, None), 100);
+    assert_eq!(cap_gas_limit(100, Some(40)), 40);
+    assert_eq!(cap_gas_limit(100, Some(100)), 100);
+    assert_eq!(cap_gas_limit(100, Some(400)), 100);
 }
 include!("executor_contract_dispatch_tests.rs");
 include!("executor_privacy_occurrence_tests.rs");

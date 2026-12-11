@@ -20,7 +20,6 @@ use std::{
     cmp, format,
     num::{NonZeroU32, NonZeroU64},
     string::String,
-    vec::Vec,
 };
 #[model]
 mod model {
@@ -629,8 +628,7 @@ pub mod action {
             .expect("scheduled time triggers accept retry policies");
             let bytes = norito::to_bytes(&action).expect("serialize action");
             let decoded = norito::from_bytes::<Action>(&bytes).expect("decode action bytes");
-            let restored = norito::core::DeserializePayload::try_deserialize(decoded)
-                .expect("deserialize action");
+            let restored = decoded.try_deserialize().expect("deserialize action");
             assert_eq!(restored, action);
         }
         #[test]
@@ -646,7 +644,8 @@ pub mod action {
             };
             let bytes = norito::to_bytes(&invalid_action).expect("serialize invalid action wire");
             let archived = norito::from_bytes::<Action>(&bytes).expect("decode action bytes");
-            let err = norito::core::DeserializePayload::try_deserialize(archived)
+            let err = archived
+                .try_deserialize()
                 .expect_err("invalid action must be rejected");
             assert!(
                 err.to_string()
@@ -670,7 +669,8 @@ pub mod action {
             };
             let bytes = norito::to_bytes(&invalid_action).expect("serialize invalid action wire");
             let archived = norito::from_bytes::<Action>(&bytes).expect("decode action bytes");
-            let err = norito::core::DeserializePayload::try_deserialize(archived)
+            let err = archived
+                .try_deserialize()
                 .expect_err("mismatched action authority must be rejected");
             assert!(
                 err.to_string()
@@ -698,7 +698,8 @@ pub mod action {
             };
             let bytes = norito::to_bytes(&invalid_action).expect("serialize invalid action wire");
             let archived = norito::from_bytes::<Action>(&bytes).expect("decode action bytes");
-            let err = norito::core::DeserializePayload::try_deserialize(archived)
+            let err = archived
+                .try_deserialize()
                 .expect_err("retry policy on non-scheduled action must be rejected");
             assert!(
                 err.to_string()
@@ -1081,6 +1082,20 @@ pub mod action {
                     <ActionCandidate as norito::core::DeserializePayload>::try_deserialize(
                         archived.cast(),
                     )?;
+                if crate::isi::lifecycle_instruction_validation_active() {
+                    // Persistent canonical evidence cannot normalize a missing
+                    // by-call authority by cloning a second controller graph.
+                    if matches!(&candidate.filter, EventFilterBox::ExecuteTrigger(filter)
+                        if filter.authority().is_none())
+                    {
+                        return Err(norito::core::Error::NonCanonicalEncoding);
+                    }
+                    return candidate
+                        .validate()
+                        .map_err(|_| norito::core::Error::InvalidValue {
+                            context: "trigger Action constructor invariant",
+                        });
+                }
                 candidate
                     .validate()
                     .map_err(|error| norito::core::Error::Message(error.to_string()))

@@ -78,10 +78,21 @@ fn authenticated_selected_contract_caps_carrier_and_checks_exact_retention() {
         validate_selected_request(&request, &selected).unwrap(),
         1024 * 1024
     );
-    Arc::get_mut(&mut request.0).unwrap().retention_height -= 1;
+    let exact = request.0.retention_height;
+    for height in [exact - 1, exact + 1] {
+        Arc::get_mut(&mut request.0).unwrap().retention_height = height;
+        assert!(matches!(
+            validate_selected_request(&request, &selected),
+            Err(OneCallPrivateSettlementError::RetentionPolicy)
+        ));
+    }
+    let original = Arc::get_mut(&mut request.0).unwrap();
+    original.intent.material.expiry_height = u64::MAX;
+    original.intent.bundle_id = original.intent.computed_bundle_id().unwrap();
+    original.retention_height = u64::MAX;
     assert!(matches!(
         validate_selected_request(&request, &selected),
-        Err(OneCallPrivateSettlementError::Binding)
+        Err(OneCallPrivateSettlementError::RetentionPolicy)
     ));
 }
 

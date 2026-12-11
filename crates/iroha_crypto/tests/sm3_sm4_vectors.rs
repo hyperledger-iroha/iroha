@@ -71,18 +71,120 @@ fn sm4_ecb_vectors() {
     }
 }
 #[test]
-fn sm4_gcm_vector() {
+fn sm4_rfc8998_vectors() {
     let key = Sm4Key::new(hex_to_array::<16>("0123456789abcdeffedcba9876543210"));
     let nonce = hex_to_array::<12>("00001234567800000000abcd");
     let aad = hex_to_vec("feedfacedeadbeeffeedfacedeadbeefabaddad2");
-    let plaintext = hex_to_vec("d9313225f88406e5a55909c5aff5269a");
+    // RFC 8998 Appendix A.1.
+    let plaintext = hex_to_vec(concat!(
+        "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbccccccccccccccccdddddddddddddddd",
+        "eeeeeeeeeeeeeeeeffffffffffffffffeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaa"
+    ));
     let (ciphertext, tag) = key
         .encrypt_gcm(&nonce, &aad, &plaintext)
         .expect("SM4-GCM encrypt");
+    assert_eq!(
+        ciphertext,
+        hex_to_vec(concat!(
+            "17f399f08c67d5ee19d0dc9969c4bb7d5fd46fd3756489069157b282bb200735",
+            "d82710ca5c22f0ccfa7cbf93d496ac15a56834cbcf98c397b4024a2691233b8d"
+        ))
+    );
+    assert_eq!(tag, hex_to_array::<16>("83de3541e4c2b58177e065a9bf7b62ec"));
     let decrypted = key
         .decrypt_gcm(&nonce, &aad, &ciphertext, &tag)
         .expect("SM4-GCM decrypt");
     assert_eq!(decrypted, plaintext, "SM4-GCM round-trip mismatch");
+
+    // RFC 8998 Appendix A.2 uses the same inputs.
+    let (ciphertext, tag) = key.encrypt_ccm(&nonce, &aad, &plaintext, 16).unwrap();
+    assert_eq!(
+        ciphertext,
+        hex_to_vec(concat!(
+            "48af93501fa62adbcd414cce6034d895dda1bf8f132f042098661572e7483094",
+            "fd12e518ce062c98acee28d95df4416bed31a2f04476c18bb40c84a74b97dc5b"
+        ))
+    );
+    assert_eq!(tag, hex_to_vec("16842d4fa186f56ab33256971fa110f4"));
+    assert_eq!(
+        key.decrypt_ccm(&nonce, &aad, &ciphertext, &tag).unwrap(),
+        plaintext
+    );
+}
+
+#[test]
+fn sm4_detached_outputs_match_openssl_boundary_vectors() {
+    use sha2::{Digest, Sha256};
+
+    let key = Sm4Key::new([0x51; 16]);
+    let nonce = [0xa2; 13];
+    let aad = vec![0x13; 0xff00];
+    let message: Vec<_> = (0..513).map(|i| i as u8).collect();
+    let sizes = [
+        (0, 0),
+        (1, 1),
+        (15, 15),
+        (16, 16),
+        (17, 17),
+        (0xfeff, 32),
+        (0xff00, 513),
+    ];
+
+    // SHA-256 over successive ciphertext || detached tag pairs from OpenSSL
+    // EVP SM4-GCM/SM4-CCM, in the nonce, tag, input-size order below.
+    let mut gcm = Sha256::new();
+    for (aad_len, len) in sizes {
+        let nonce = nonce[..12].try_into().unwrap();
+        let (ct, tag) = key
+            .encrypt_gcm(nonce, &aad[..aad_len], &message[..len])
+            .unwrap();
+        assert_eq!(
+            key.decrypt_gcm(nonce, &aad[..aad_len], &ct, &tag).unwrap(),
+            &message[..len]
+        );
+        gcm.update(ct);
+        gcm.update(tag);
+    }
+    assert_eq!(
+        gcm.finalize()[..],
+        hex_to_array::<32>("3c819cadb566c148dac6d950a31449504555c376b993f78beb84222bc4167fc9")
+    );
+
+    let mut ccm = Sha256::new();
+    for nonce_len in 7..=13 {
+        let nonce = &nonce[..nonce_len];
+        for tag_len in (4..=16).step_by(2) {
+            for (aad_len, len) in sizes {
+                let (ct, tag) = key
+                    .encrypt_ccm(nonce, &aad[..aad_len], &message[..len], tag_len)
+                    .unwrap();
+                assert_eq!(
+                    key.decrypt_ccm(nonce, &aad[..aad_len], &ct, &tag).unwrap(),
+                    &message[..len]
+                );
+                ccm.update(ct);
+                ccm.update(tag);
+            }
+        }
+    }
+    assert_eq!(
+        ccm.finalize()[..],
+        hex_to_array::<32>("691c8c9eeec0e0b6ab64d9a3343cc9c9745750a56ca7e92a8d1a2ba5410751bb")
+    );
+}
+
+#[test]
+fn sm4_ccm_payload_must_fit_the_nonce_selected_length_field() {
+    let key = Sm4Key::new([0x11; 16]);
+    let nonce = [0x80; 13]; // L=2 permits payloads through 65,535 bytes.
+    let message = vec![0xa4; 65_536];
+    let (ct, tag) = key.encrypt_ccm(&nonce, &[], &message[..65_535], 8).unwrap();
+    assert_eq!(
+        key.decrypt_ccm(&nonce, &[], &ct, &tag).unwrap(),
+        &message[..65_535]
+    );
+    assert!(key.encrypt_ccm(&nonce, &[], &message, 8).is_err());
+    assert!(key.decrypt_ccm(&nonce, &[], &message, &tag).is_err());
 }
 #[test]
 fn sm4_gcm_rejects_modified_tag() {

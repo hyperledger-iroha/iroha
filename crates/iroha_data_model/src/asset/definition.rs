@@ -10,7 +10,7 @@ use crate::{
     HasMetadata, Identifiable, Registered, Registrable, account::prelude::*,
     isi::error::MintabilityError, sorafs_uri::SorafsUri,
 };
-use core::fmt;
+use core::{fmt, num::NonZeroU32};
 use derive_more::Display;
 use getset::{CopyGetters, Getters};
 use iroha_crypto::Hash;
@@ -29,7 +29,7 @@ pub const MAX_ASSET_DESCRIPTION_LEN: usize = 2048;
 /// Validate human-facing asset name.
 ///
 /// # Errors
-/// Returns [`crate::error::ParseError`] when `name` is blank, too long, or contains
+/// Returns [`iroha_model_base::error::ParseError`] when `name` is blank, too long, or contains
 /// reserved alias separators (`#`/`@`).
 pub fn validate_asset_name(name: &str) -> Result<(), iroha_model_base::error::ParseError> {
     let trimmed = name.trim();
@@ -58,7 +58,7 @@ pub fn validate_asset_name(name: &str) -> Result<(), iroha_model_base::error::Pa
 /// Validate optional human-facing description.
 ///
 /// # Errors
-/// Returns [`crate::error::ParseError`] when provided description is blank, too long,
+/// Returns [`iroha_model_base::error::ParseError`] when provided description is blank, too long,
 /// or contains control characters.
 pub fn validate_asset_description(
     description: Option<&str>,
@@ -89,7 +89,7 @@ pub fn validate_asset_description(
 /// such as `cbdc#centralbank`.
 ///
 /// # Errors
-/// Returns [`crate::error::ParseError`] when the alias does not match the allowed asset name stem.
+/// Returns [`iroha_model_base::error::ParseError`] when the alias does not match the allowed asset name stem.
 pub fn validate_asset_alias(
     alias: Option<&AssetDefinitionAlias>,
     expected_name: &str,
@@ -101,7 +101,7 @@ pub fn validate_asset_alias(
 /// ASCII case differences are ignored for each allowed stem.
 ///
 /// # Errors
-/// Returns [`crate::error::ParseError`] when the alias does not match any allowed asset name stem.
+/// Returns [`iroha_model_base::error::ParseError`] when the alias does not match any allowed asset name stem.
 pub fn validate_asset_alias_against_names<I, S>(
     alias: Option<&AssetDefinitionAlias>,
     expected_names: I,
@@ -262,7 +262,6 @@ mod model {
         Decode,
         Encode,
         IntoSchema,
-        CopyGetters,
         DeriveJsonSer,
         DeriveJsonDe,
         DeriveFast,
@@ -270,18 +269,21 @@ mod model {
     #[norito(no_fast_from_json)]
     #[repr(transparent)]
     pub struct MintabilityTokens {
-        #[getset(get_copy = "pub")]
-        value: u32,
+        value: NonZeroU32,
     }
     impl MintabilityTokens {
         /// Construct a new token budget if the value is non-zero.
         #[must_use]
         pub const fn new(value: u32) -> Option<Self> {
-            if value == 0 {
-                None
-            } else {
-                Some(Self { value })
+            match NonZeroU32::new(value) {
+                Some(value) => Some(Self { value }),
+                None => None,
             }
+        }
+        /// Number of remaining mint operations.
+        #[must_use]
+        pub const fn value(&self) -> u32 {
+            self.value.get()
         }
         /// Attempt to construct a token budget, returning an error when the provided value is zero.
         ///
@@ -293,18 +295,12 @@ mod model {
         /// Decrement the budget by one, returning the remaining value or `None` when it reaches zero.
         #[must_use]
         pub const fn decrement(self) -> Option<Self> {
-            if self.value <= 1 {
-                None
-            } else {
-                Some(Self {
-                    value: self.value - 1,
-                })
-            }
+            Self::new(self.value() - 1)
         }
     }
     impl From<MintabilityTokens> for u32 {
         fn from(tokens: MintabilityTokens) -> Self {
-            tokens.value
+            tokens.value()
         }
     }
     impl fmt::Display for MintabilityTokens {

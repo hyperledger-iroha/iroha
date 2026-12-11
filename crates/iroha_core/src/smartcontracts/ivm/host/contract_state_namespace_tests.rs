@@ -41,11 +41,11 @@ fn state_set_budget_exhaustion_traps_without_staging_a_write() {
     vm.set_register(10, path_ptr);
     vm.set_register(11, value_ptr);
     assert!(
-        matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_SET, &mut vm)), &(ivm::VMError::HostOutputBudgetExceeded {
+        matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_SET, &mut vm)), &(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded {
             resource: ivm::HostOutputResource::Items,
             attempted: 1,
             limit: 0,
-        })), (Err(ivm::VMError::HostOutputBudgetExceeded{resource:__actual_0, attempted:__actual_1, limit:__actual_2}), ivm::VMError::HostOutputBudgetExceeded{resource:__expected_0, attempted:__expected_1, limit:__expected_2}) if __actual_0 == __expected_0 && __actual_1 == __expected_1 && __actual_2 == __expected_2)
+        }))), (Err(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded{resource:__actual_0, attempted:__actual_1, limit:__actual_2})), ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded{resource:__expected_0, attempted:__expected_1, limit:__expected_2})) if __actual_0 == __expected_0 && __actual_1 == __expected_1 && __actual_2 == __expected_2)
     );
     assert!(
         host.durable_state_overlay.is_empty(),
@@ -81,11 +81,11 @@ fn reserve_namespace_syscalls_preserve_reads_but_refuse_raw_mutations() {
                 matches!(
                     (
                         &(host.syscall(syscall, &mut vm)),
-                        &(ivm::VMError::PermissionDenied)
+                        &(ivm::VMError::Trap(VmTrap::PermissionDenied))
                     ),
                     (
-                        Err(ivm::VMError::PermissionDenied),
-                        ivm::VMError::PermissionDenied
+                        Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                        ivm::VMError::Trap(VmTrap::PermissionDenied)
                     )
                 ),
                 "{text} syscall {syscall}"
@@ -156,6 +156,7 @@ fn reserve_namespace_retained_host_artifacts_refuse_before_any_effect() {
                 (path.clone(), replacement),
             ]);
             let artifacts = HostExecutionArtifacts {
+                carrier_queue_backing: None,
                 x509_queue_backing: None,
                 queued: vec![QueuedEffect {
                     payload: crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(
@@ -202,6 +203,7 @@ fn reserve_namespace_retained_host_artifacts_refuse_before_any_effect() {
         tx.world.smart_contract_state.insert(path.clone(), vec![7]);
         bind_artifact_test_signed_root(&mut tx, &authority);
         let artifacts = HostExecutionArtifacts {
+            carrier_queue_backing: None,
             x509_queue_backing: None,
             queued: Vec::new(),
             entrypoint_authorization: None,
@@ -327,11 +329,11 @@ fn retail_daily_state_paths_reject_generic_read_write_and_delete_admission() {
             matches!(
                 (
                     &(CoreHost::ensure_contract_state_read_allowed(&path)),
-                    &(ivm::VMError::PermissionDenied)
+                    &(ivm::VMError::Trap(VmTrap::PermissionDenied))
                 ),
                 (
-                    Err(ivm::VMError::PermissionDenied),
-                    ivm::VMError::PermissionDenied
+                    Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                    ivm::VMError::Trap(VmTrap::PermissionDenied)
                 )
             ),
             "raw and contract-scoped STATE_GET/SCAN must hide {path}"
@@ -340,11 +342,11 @@ fn retail_daily_state_paths_reject_generic_read_write_and_delete_admission() {
             matches!(
                 (
                     &(CoreHost::ensure_contract_state_write_allowed(&path)),
-                    &(ivm::VMError::PermissionDenied)
+                    &(ivm::VMError::Trap(VmTrap::PermissionDenied))
                 ),
                 (
-                    Err(ivm::VMError::PermissionDenied),
-                    ivm::VMError::PermissionDenied
+                    Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                    ivm::VMError::Trap(VmTrap::PermissionDenied)
                 )
             ),
             "raw and contract-scoped STATE_SET/DEL must reject {path}"
@@ -405,11 +407,11 @@ fn verified_fee_sponsor_state_is_readable_but_not_generically_mutable() {
             matches!(
                 (
                     &(host.syscall(ivm_sys::SYSCALL_STATE_SET, &mut vm)),
-                    &(ivm::VMError::PermissionDenied)
+                    &(ivm::VMError::Trap(VmTrap::PermissionDenied))
                 ),
                 (
-                    Err(ivm::VMError::PermissionDenied),
-                    ivm::VMError::PermissionDenied
+                    Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                    ivm::VMError::Trap(VmTrap::PermissionDenied)
                 )
             ),
             "{path} must be native-authored"
@@ -419,11 +421,11 @@ fn verified_fee_sponsor_state_is_readable_but_not_generically_mutable() {
             matches!(
                 (
                     &(host.syscall(ivm_sys::SYSCALL_STATE_DEL, &mut vm)),
-                    &(ivm::VMError::PermissionDenied)
+                    &(ivm::VMError::Trap(VmTrap::PermissionDenied))
                 ),
                 (
-                    Err(ivm::VMError::PermissionDenied),
-                    ivm::VMError::PermissionDenied
+                    Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                    ivm::VMError::Trap(VmTrap::PermissionDenied)
                 )
             ),
             "{path} must not be deleted generically"
@@ -563,24 +565,24 @@ fn generic_ivm_host_rejects_all_durable_state_access() {
         vm.set_register(10, path_ptr);
         vm.set_register(11, value_ptr);
         assert!(
-            matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_SET, &mut vm)), &(ivm::VMError::GenericSyscallNotAllowed {
+            matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_SET, &mut vm)), &(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                 syscall: ivm_sys::SYSCALL_STATE_SET,
-            })), (Err(ivm::VMError::GenericSyscallNotAllowed{syscall:__actual_0}), ivm::VMError::GenericSyscallNotAllowed{syscall:__expected_0}) if __actual_0 == __expected_0),
+            }))), (Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__actual_0})), ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__expected_0})) if __actual_0 == __expected_0),
             "generic IVM must not write `{prefix}`"
         );
         assert!(host.durable_state_overlay.is_empty());
         vm.set_register(10, path_ptr);
         assert!(
-            matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_GET, &mut vm)), &(ivm::VMError::GenericSyscallNotAllowed {
+            matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_GET, &mut vm)), &(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                 syscall: ivm_sys::SYSCALL_STATE_GET,
-            })), (Err(ivm::VMError::GenericSyscallNotAllowed{syscall:__actual_0}), ivm::VMError::GenericSyscallNotAllowed{syscall:__expected_0}) if __actual_0 == __expected_0),
+            }))), (Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__actual_0})), ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__expected_0})) if __actual_0 == __expected_0),
             "generic IVM must not read `{prefix}`"
         );
         vm.set_register(10, path_ptr);
         assert!(
-            matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_DEL, &mut vm)), &(ivm::VMError::GenericSyscallNotAllowed {
+            matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_DEL, &mut vm)), &(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                 syscall: ivm_sys::SYSCALL_STATE_DEL,
-            })), (Err(ivm::VMError::GenericSyscallNotAllowed{syscall:__actual_0}), ivm::VMError::GenericSyscallNotAllowed{syscall:__expected_0}) if __actual_0 == __expected_0),
+            }))), (Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__actual_0})), ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__expected_0})) if __actual_0 == __expected_0),
             "generic IVM must not tombstone `{prefix}`"
         );
         let reserved_prefix: StatePath = prefix.parse().expect("valid reserved state prefix");
@@ -589,9 +591,9 @@ fn generic_ivm_host_rejects_all_durable_state_access() {
         vm.set_register(11, 0);
         vm.set_register(12, ivm_sys::STATE_SCAN_MAX_ITEMS_V1);
         assert!(
-            matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_SCAN, &mut vm)), &(ivm::VMError::GenericSyscallNotAllowed {
+            matches!((&(host.syscall(ivm_sys::SYSCALL_STATE_SCAN, &mut vm)), &(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                 syscall: ivm_sys::SYSCALL_STATE_SCAN,
-            })), (Err(ivm::VMError::GenericSyscallNotAllowed{syscall:__actual_0}), ivm::VMError::GenericSyscallNotAllowed{syscall:__expected_0}) if __actual_0 == __expected_0),
+            }))), (Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__actual_0})), ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__expected_0})) if __actual_0 == __expected_0),
             "generic IVM must not enumerate `{prefix}`"
         );
     }
@@ -612,20 +614,16 @@ fn state_get_reserves_exact_available_gas_for_base_overlay_miss_and_tombstone() 
         atoms: vec![StateValueAtomV1::Bool(true)],
     })
     .expect("canonical state value");
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(ivm_sys::SYSCALL_STATE_GET).expect("fixture value fits u8"),
-    );
+    let syscall = encoding::wide::encode_scall(ivm_sys::SYSCALL_STATE_GET);
     let program = build_authenticated_test_contract_program_with_states(
         &syscall.to_le_bytes(),
-        0,
         false,
         vec![ivm::EmbeddedStateDescriptor {
             name: path.to_string(),
             ty: ivm::EmbeddedStateType::Bool,
         }],
     );
-    let code_offset = ivm::ProgramMetadata::parse(&program)
+    let code_offset = crate::ivm_test_support::parse_declared(&program)
         .expect("parse program")
         .code_offset;
     let instruction_gas = program[code_offset..]
@@ -667,8 +665,11 @@ fn state_get_reserves_exact_available_gas_for_base_overlay_miss_and_tombstone() 
             let base_before = host.durable_state_base.clone();
             let overlay_before = host.durable_state_overlay.clone();
             let mut vm = IVM::new(limit);
-            vm.load_program(&program)
-                .expect("load actual authenticated read program");
+            vm.load_program_for_profile(
+                &program,
+                crate::ivm_test_support::declared_profile(&program),
+            )
+            .expect("load actual authenticated read program");
             let path_ptr = store_state_path_tlv(&mut vm, &path);
             vm.set_register(14, path_ptr);
             vm.set_register(15, 0xfeed);
@@ -691,8 +692,11 @@ fn state_get_reserves_exact_available_gas_for_base_overlay_miss_and_tombstone() 
                 }
             } else {
                 assert!(matches!(
-                    (&(result), &(ivm::VMError::OutOfGas)),
-                    (Err(ivm::VMError::OutOfGas), ivm::VMError::OutOfGas)
+                    (&(result), &(ivm::VMError::Trap(VmTrap::OutOfGas))),
+                    (
+                        Err(ivm::VMError::Trap(VmTrap::OutOfGas)),
+                        ivm::VMError::Trap(VmTrap::OutOfGas)
+                    )
                 ));
                 assert_eq!(vm.register(10), path_ptr);
                 assert_eq!(vm.register(11), 0xfeed);
@@ -703,6 +707,47 @@ fn state_get_reserves_exact_available_gas_for_base_overlay_miss_and_tombstone() 
                 let before_len = make_tlv(PointerType::Blob as u16, b"before").len() as u64;
                 assert_eq!(input_after, input_before + before_len.next_multiple_of(8));
             }
+        }
+    }
+}
+
+/// The activation receipts carry authority. Every key a deployed contract writes is scoped to its
+/// own namespace, and a path its interface does not declare is refused outright. Generic programs
+/// cannot reach these syscalls at all
+/// (`generic_summary_rejects_contract_only_syscalls_with_stable_reason`), and a proved artifact
+/// cannot name a receipt (`pipeline::overlay`).
+#[test]
+fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
+    let declared: StatePath = "declared_user_key".parse().unwrap();
+    for text in [
+        "runtime/taira_time_ironwood/certificate",
+        "runtime/taira_keyed_state/kernel_adoption/certificate",
+        "runtime/taira_keyed_state/profile_cutover/certificate",
+        "runtime/taira_read_scope/certificate",
+        "runtime/taira_parliament_bootstrap/certificate",
+        "sorafs/repair/certificate",
+    ] {
+        let receipt: StatePath = text.parse().unwrap();
+        let mut host = custody_namespace_scoped_host();
+        let scoped = host
+            .scoped_durable_state_path(&receipt)
+            .unwrap()
+            .expect("a contract's keys are always scoped");
+        let scoped: &str = scoped.as_ref();
+        assert!(
+            scoped.starts_with("sc/") && scoped.ends_with(&format!("/{text}")),
+            "{scoped}",
+        );
+        let mut vm = custody_namespace_vm(std::slice::from_ref(&declared));
+        let path_ptr = store_state_path_tlv(&mut vm, &receipt);
+        let value = norito::to_bytes(&7_u64).expect("encode state value");
+        let value_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &value);
+        for syscall in [ivm_sys::SYSCALL_STATE_SET, ivm_sys::SYSCALL_STATE_DEL] {
+            vm.set_register(10, path_ptr);
+            vm.set_register(11, value_ptr);
+            host.syscall(syscall, &mut vm)
+                .expect_err("an undeclared path is refused");
+            assert!(host.durable_state_overlay.is_empty(), "{text}");
         }
     }
 }
@@ -721,11 +766,11 @@ fn escrow_scope_rejects_forged_generic_durable_writes_and_deletes() {
 }
 
 #[test]
-fn multisig_runtime_consent_is_opaque_and_cannot_be_replaced_by_durable_artifacts() {
+fn native_multisig_state_is_opaque_and_cannot_be_replaced_by_durable_artifacts() {
     for text in [
         "multisig",
         "multisig/proposal/account/id",
-        "multisig/proposal-expectation/account/id",
+        "multisig/proposal-terminal/account/id",
     ] {
         let path: StatePath = text.parse().unwrap();
         assert!(validate_reserve_durable_state_path(&path).is_err());
@@ -743,7 +788,7 @@ fn multisig_runtime_consent_is_opaque_and_cannot_be_replaced_by_durable_artifact
             vm.set_register(11, value_ptr);
             assert!(matches!(
                 host.syscall(syscall, &mut vm),
-                Err(ivm::VMError::PermissionDenied)
+                Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
             ));
             assert!(host.durable_state_overlay.is_empty());
         }
@@ -775,7 +820,7 @@ fn fi_receipt_physical_namespace_is_opaque_without_reserving_old_logical_keys() 
             vm.set_register(11, value_ptr);
             assert!(matches!(
                 host.syscall(syscall, &mut vm),
-                Err(ivm::VMError::PermissionDenied)
+                Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
             ));
         }
         assert!(host.durable_state_overlay.is_empty());

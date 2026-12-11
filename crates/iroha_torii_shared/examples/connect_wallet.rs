@@ -7,9 +7,16 @@
 //!     --token <`token_wallet`> --relay <`token_relay`> \
 //!     [--action ok|reject|close]
 //!
-//! Supply the signing seed at runtime through
-//! `IROHA_CONNECT_ACCOUNT_SEED_HEX=<32-byte-ed25519-seed>`; never persist it in
-//! source, shell history, or a checked-in configuration file.
+//! Supply both seeds at runtime; never persist them in source, shell history, or a
+//! checked-in configuration file:
+//!
+//! - `IROHA_CONNECT_ACCOUNT_PRIVATE_KEY=<algorithm-prefixed-key>`: the account's transaction key.
+//!   It signs only the transaction payloads of `SignRequestTx`, after decoding them.
+//! - `IROHA_CONNECT_SIGNING_PRIVATE_KEY=<algorithm-prefixed-key>`: the account's separate
+//!   off-chain signing key, registered with `SetAccountSigningKeyV1`, and
+//!   `IROHA_CONNECT_SIGNING_KEY_GENERATION=<u32>` its registered generation. It signs
+//!   `SignRequestRaw` inside the off-chain envelope, never raw bytes, so a dApp cannot obtain
+//!   a transaction signature through a raw request.
 #[cfg(feature = "connect")]
 use anyhow::Context;
 #[cfg(feature = "connect")]
@@ -17,17 +24,13 @@ use base64::Engine as _;
 #[cfg(feature = "connect")]
 use futures_util::{SinkExt, StreamExt as _};
 #[cfg(feature = "connect")]
-use iroha_crypto::kex::{KeyExchangeScheme as _, X25519Sha256};
-#[cfg(feature = "connect")]
-use iroha_crypto::{Algorithm, KeyGenOption, KeyPair, Signature};
+use iroha_crypto::{ExposedPrivateKey, KeyPair, Signature};
 #[cfg(feature = "connect")]
 use iroha_data_model::{NetworkId, account::AccountId};
 #[cfg(feature = "connect")]
 use iroha_torii_shared::connect as proto;
 #[cfg(feature = "connect")]
 use iroha_torii_shared::connect_sdk as sdk;
-#[cfg(feature = "connect")]
-use norito::codec::{DecodeAll as _, Encode as _};
 #[cfg(feature = "connect")]
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 #[cfg(feature = "connect")]
@@ -63,22 +66,23 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("unexpected trailing argument `{other}`");
     }
     let sid = decode_canonical_base64url::<32>(&sid_b64, "sid")?;
-    let app_pk_bytes = decode_canonical_base64url::<32>(&app_pk_b64, "app_pk")?;
+    let app_pk_bytes = decode_canonical_base64url::<1184>(&app_pk_b64, "app_pk")?;
     let nonce = decode_canonical_base64url::<16>(&nonce_b64, "nonce")?;
-    if app_pk_bytes.iter().all(|byte| *byte == 0) || nonce.iter().all(|byte| *byte == 0) {
+    sdk::validate_app_public_key(&app_pk_bytes)?;
+    if nonce.iter().all(|byte| *byte == 0) {
         anyhow::bail!("app_pk and nonce must not be all zero");
     }
     if sdk::derive_session_id(&network_id, &app_pk_bytes, &nonce) != sid {
         anyhow::bail!("sid is not bound to the exact NetworkId, app_pk, and nonce");
     }
-    let account_seed_hex = std::env::var("IROHA_CONNECT_ACCOUNT_SEED_HEX")
-        .context("set runtime-only IROHA_CONNECT_ACCOUNT_SEED_HEX")?;
-    let account_seed = hex::decode(account_seed_hex)?;
-    if account_seed.len() != 32 || account_seed.iter().all(|byte| *byte == 0) {
-        anyhow::bail!("account seed must be exactly 32 nonzero bytes");
-    }
-    let account_key_pair = KeyPair::try_from_seed(account_seed, Algorithm::Ed25519)?;
-    let account_id = AccountId::new(account_key_pair.public_key().clone()).to_string();
+    let account_key_pair = runtime_key("IROHA_CONNECT_ACCOUNT_PRIVATE_KEY")?;
+    let signing_key_pair = runtime_key("IROHA_CONNECT_SIGNING_PRIVATE_KEY")?;
+    let signing_key_generation: u32 = std::env::var("IROHA_CONNECT_SIGNING_KEY_GENERATION")
+        .context("set IROHA_CONNECT_SIGNING_KEY_GENERATION to the registered generation")?
+        .parse()
+        .context("IROHA_CONNECT_SIGNING_KEY_GENERATION must be a decimal u32")?;
+    let account = AccountId::new(account_key_pair.public_key().clone());
+    let account_id = account.to_string();
     // Connect WS as wallet
     let ws_url = format!(
         "{}/v1/connect/ws?sid={}&role=wallet",
@@ -95,8 +99,8 @@ async fn main() -> anyhow::Result<()> {
     let Message::Binary(open_bytes) = open_message else {
         anyhow::bail!("expected binary Open frame");
     };
-    let mut open_cursor = open_bytes.as_ref();
-    let open_frame = proto::ConnectFrameV1::decode_all(&mut open_cursor).context("decode Open")?;
+    let open_cursor = open_bytes.as_ref();
+    let open_frame = proto::decode_connect_frame_bare(open_cursor).context("decode Open")?;
     if open_frame.sid != sid || open_frame.dir != proto::Dir::AppToWallet || open_frame.seq != 1 {
         anyhow::bail!("Open substituted the session, direction, or sequence");
     }
@@ -112,15 +116,13 @@ async fn main() -> anyhow::Result<()> {
     if app_pk != app_pk_bytes || constraints.network_id != network_id {
         anyhow::bail!("Open does not match the canonical invite identity");
     }
-    let x = X25519Sha256::new();
-    let (wallet_pk, wallet_secret_key) = x.try_keypair(KeyGenOption::Random)?;
-    let wallet_pk_bytes: [u8; 32] = *wallet_pk.as_bytes();
+    let (wallet_ct, k_app, k_wallet) = sdk::mlkem_encapsulate_keys(&app_pk_bytes, &sid)?;
     let relay_auth = sdk::relay_auth_hash(&sid, &relay_token);
     let approval_preimage = sdk::build_approve_preimage(
         &constraints,
         &sid,
         &app_pk_bytes,
-        &wallet_pk_bytes,
+        &wallet_ct,
         &account_id,
         permissions.as_ref(),
         None,
@@ -131,28 +133,28 @@ async fn main() -> anyhow::Result<()> {
         dir: proto::Dir::WalletToApp,
         seq: 1,
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Approve {
-            wallet_pk: wallet_pk_bytes,
+            wallet_ct,
             account_id,
             permissions,
             proof: None,
             sig_wallet: proto::WalletSignatureV1::new(
-                Algorithm::Ed25519,
+                account_key_pair.public_key().try_algorithm()?,
                 Signature::try_new(account_key_pair.private_key(), &approval_preimage)?,
             ),
         }),
     };
-    ws.send(Message::Binary(Bytes::from(approval.encode())))
-        .await?;
-    let (k_app, k_wallet) =
-        sdk::x25519_derive_keys(&wallet_secret_key.to_bytes(), &app_pk_bytes, &sid)
-            .expect("x25519 derive keys");
+    ws.send(Message::Binary(Bytes::from(
+        proto::encode_connect_frame_bare(&approval)?,
+    )))
+    .await?;
+
     // Read one frame (expect SignRequestTx/Raw)
     let msg = ws.next().await.context("ws recv")??;
     let Message::Binary(bin) = msg else {
         anyhow::bail!("expected binary frame");
     };
-    let mut cursor = bin.as_ref();
-    let frame = proto::ConnectFrameV1::decode_all(&mut cursor).context("decode frame")?;
+    let cursor = bin.as_ref();
+    let frame = proto::decode_connect_frame_bare(cursor).context("decode frame")?;
     if frame.sid != sid || frame.dir != proto::Dir::AppToWallet || frame.seq != 2 {
         anyhow::bail!("sign request substituted the session, direction, or sequence");
     }
@@ -163,16 +165,23 @@ async fn main() -> anyhow::Result<()> {
         _ => anyhow::bail!("expected ciphertext"),
     };
     log_wallet_payload(&env);
-    send_wallet_action(
-        &mut ws,
-        &k_wallet,
-        &sid,
-        &env,
-        &account_key_pair,
-        action.as_str(),
-    )
-    .await?;
+    let keys = WalletKeys {
+        network_id,
+        account,
+        transaction_key: account_key_pair,
+        signing_key: signing_key_pair,
+        signing_key_generation,
+    };
+    send_wallet_action(&mut ws, &k_wallet, &sid, &env, &keys, action.as_str()).await?;
     Ok(())
+}
+#[cfg(feature = "connect")]
+fn runtime_key(name: &str) -> anyhow::Result<KeyPair> {
+    let encoded = std::env::var(name).with_context(|| format!("set runtime-only {name}"))?;
+    let key = encoded
+        .parse::<ExposedPrivateKey>()
+        .map_err(|_| anyhow::anyhow!("invalid private key in {name}"))?;
+    Ok(KeyPair::from_private_key(key.0)?)
 }
 #[cfg(feature = "connect")]
 fn decode_canonical_base64url<const N: usize>(value: &str, field: &str) -> anyhow::Result<[u8; N]> {
@@ -249,32 +258,73 @@ fn log_wallet_payload(env: &proto::EnvelopeV1) {
         }
     }
 }
+/// The keys of the account the example wallet acts for.
+#[cfg(feature = "connect")]
+struct WalletKeys {
+    network_id: NetworkId,
+    account: AccountId,
+    /// Signs only decoded transaction payloads.
+    transaction_key: KeyPair,
+    /// Signs every off-chain request, inside the off-chain envelope.
+    signing_key: KeyPair,
+    signing_key_generation: u32,
+}
+/// Sign one Connect signing request with the key its kind calls for.
+#[cfg(feature = "connect")]
+fn sign_request(
+    keys: &WalletKeys,
+    payload: &proto::ConnectPayloadV1,
+) -> anyhow::Result<proto::WalletSignatureV1> {
+    match payload {
+        proto::ConnectPayloadV1::SignRequestTx { tx_bytes } => {
+            // Decode the payload and sign its hash, exactly as a transaction signature; refuse
+            // a payload of another authority instead of signing bytes the wallet cannot read.
+            let builder =
+                iroha_data_model::transaction::TransactionBuilder::decode_payload(tx_bytes)
+                    .context("SignRequestTx must carry a canonical transaction payload")?;
+            let signed = builder
+                .try_sign(keys.transaction_key.private_key())
+                .context("the transaction is not this account's to sign")?;
+            Ok(proto::WalletSignatureV1::new(
+                keys.transaction_key.public_key().try_algorithm()?,
+                Signature::from(signed.signature().0.clone()),
+            ))
+        }
+        proto::ConnectPayloadV1::SignRequestRaw { domain_tag, bytes } => {
+            // TODO: a real wallet shows the request and, for the Torii canonical-request tag,
+            // checks that `bytes` are a canonical request before signing.
+            Ok(sdk::sign_raw_request(
+                &keys.signing_key,
+                &keys.network_id,
+                &keys.account,
+                keys.signing_key_generation,
+                domain_tag,
+                bytes,
+            )?)
+        }
+        _ => anyhow::bail!("ok action requires a signing request"),
+    }
+}
 #[cfg(feature = "connect")]
 async fn send_wallet_action(
     ws: &mut WalletWebSocket,
     k_wallet: &[u8; 32],
     sid: &[u8; 32],
     request: &proto::EnvelopeV1,
-    account_key_pair: &KeyPair,
+    keys: &WalletKeys,
     action: &str,
 ) -> anyhow::Result<()> {
     match action {
         "ok" => {
-            let message = match &request.payload {
-                proto::ConnectPayloadV1::SignRequestTx { tx_bytes } => tx_bytes.as_slice(),
-                proto::ConnectPayloadV1::SignRequestRaw { bytes, .. } => bytes.as_slice(),
-                _ => anyhow::bail!("ok action requires a signing request"),
-            };
             let reply = proto::ConnectPayloadV1::SignResultOk {
-                signature: proto::WalletSignatureV1::new(
-                    Algorithm::Ed25519,
-                    Signature::try_new(account_key_pair.private_key(), message)?,
-                ),
+                signature: sign_request(keys, &request.payload)?,
             };
             let frame =
                 sdk::seal_envelope_current(k_wallet, sid, proto::Dir::WalletToApp, 2, reply);
-            ws.send(Message::Binary(Bytes::from(frame.encode())))
-                .await?;
+            ws.send(Message::Binary(Bytes::from(
+                proto::encode_connect_frame_bare(&frame)?,
+            )))
+            .await?;
             eprintln!("wallet: sent SignResultOk");
             let close = sdk::encrypt_close_current(
                 k_wallet,
@@ -286,8 +336,10 @@ async fn send_wallet_action(
                 "done".into(),
                 false,
             );
-            ws.send(Message::Binary(Bytes::from(close.encode())))
-                .await?;
+            ws.send(Message::Binary(Bytes::from(
+                proto::encode_connect_frame_bare(&close)?,
+            )))
+            .await?;
             eprintln!("wallet: sent encrypted Close");
         }
         "reject" => {
@@ -300,7 +352,10 @@ async fn send_wallet_action(
                 "UNAUTHORIZED".into(),
                 "user denied".into(),
             );
-            ws.send(Message::Binary(Bytes::from(rej.encode()))).await?;
+            ws.send(Message::Binary(Bytes::from(
+                proto::encode_connect_frame_bare(&rej)?,
+            )))
+            .await?;
             eprintln!("wallet: sent encrypted Reject");
         }
         "close" => {
@@ -314,8 +369,10 @@ async fn send_wallet_action(
                 "done".into(),
                 false,
             );
-            ws.send(Message::Binary(Bytes::from(close.encode())))
-                .await?;
+            ws.send(Message::Binary(Bytes::from(
+                proto::encode_connect_frame_bare(&close)?,
+            )))
+            .await?;
             eprintln!("wallet: sent encrypted Close");
         }
         other => {

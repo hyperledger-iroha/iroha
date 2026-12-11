@@ -198,6 +198,8 @@ impl SourceGeometry {
     }
     fn account(&mut self, value: &AccountId) -> Result<(), SourceGeometryError> {
         self.node()?;
+        // TODO(account-id cutover): an ID is a fixed 50-byte value with no
+        // nested key or policy, so it counts as one fixed-size node.
         match value.controller() {
             AccountController::Single(key) => self.key(key),
             AccountController::Multisig(policy) => {

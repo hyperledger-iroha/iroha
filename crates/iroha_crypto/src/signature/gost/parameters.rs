@@ -4,8 +4,12 @@
 //! 512-bit sets retain RFC 7836 appendix A.1. Internal Algorithm names and public
 //! encodings use this same owner for both signing and verification.
 
+use crate::Algorithm;
+
 /// One curve's exact canonical integers and existing diagnostic identity.
 pub(super) struct CurveConstants {
+    /// Algorithm selecting these field and subgroup parameters.
+    pub(super) algorithm: Algorithm,
     /// Existing algorithm name used by key diagnostics.
     pub(super) name: &'static str,
     /// Width of one scalar or coordinate in bytes.
@@ -26,6 +30,7 @@ pub(super) struct CurveConstants {
 
 /// Canonical integers for `Algorithm::Gost3410_2012_256ParamSetA`.
 pub(super) const PARAM_256_A: CurveConstants = CurveConstants {
+    algorithm: Algorithm::Gost3410_2012_256ParamSetA,
     name: "Algorithm::Gost3410_2012_256ParamSetA",
     scalar_len: 32,
     p: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd97",
@@ -38,6 +43,7 @@ pub(super) const PARAM_256_A: CurveConstants = CurveConstants {
 
 /// Canonical integers for `Algorithm::Gost3410_2012_256ParamSetB`.
 pub(super) const PARAM_256_B: CurveConstants = CurveConstants {
+    algorithm: Algorithm::Gost3410_2012_256ParamSetB,
     name: "Algorithm::Gost3410_2012_256ParamSetB",
     scalar_len: 32,
     p: "8000000000000000000000000000000000000000000000000000000000000c99",
@@ -50,6 +56,7 @@ pub(super) const PARAM_256_B: CurveConstants = CurveConstants {
 
 /// Canonical integers for `Algorithm::Gost3410_2012_256ParamSetC`.
 pub(super) const PARAM_256_C: CurveConstants = CurveConstants {
+    algorithm: Algorithm::Gost3410_2012_256ParamSetC,
     name: "Algorithm::Gost3410_2012_256ParamSetC",
     scalar_len: 32,
     p: "9b9f605f5a858107ab1ec85e6b41c8aacf846e86789051d37998f7b9022d759b",
@@ -62,6 +69,7 @@ pub(super) const PARAM_256_C: CurveConstants = CurveConstants {
 
 /// Canonical integers for `Algorithm::Gost3410_2012_512ParamSetA`.
 pub(super) const PARAM_512_A: CurveConstants = CurveConstants {
+    algorithm: Algorithm::Gost3410_2012_512ParamSetA,
     name: "Algorithm::Gost3410_2012_512ParamSetA",
     scalar_len: 64,
     p: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdc7",
@@ -74,6 +82,7 @@ pub(super) const PARAM_512_A: CurveConstants = CurveConstants {
 
 /// Canonical integers for `Algorithm::Gost3410_2012_512ParamSetB`.
 pub(super) const PARAM_512_B: CurveConstants = CurveConstants {
+    algorithm: Algorithm::Gost3410_2012_512ParamSetB,
     name: "Algorithm::Gost3410_2012_512ParamSetB",
     scalar_len: 64,
     p: "8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006f",

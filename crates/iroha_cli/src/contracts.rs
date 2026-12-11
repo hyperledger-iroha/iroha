@@ -1,4 +1,5 @@
 //! Contracts helpers.
+use ivm_abi::error::VmTrap;
 mod local_debug_attempt;
 mod local_debug_rendering;
 mod manifest_signing;
@@ -938,10 +939,12 @@ fn resolve_contract_call_private_key<C: RunContext>(
     ))
 }
 fn verify_contract_from_bytes(bytes: &[u8]) -> Result<ivm::VerifiedContractArtifact> {
-    ivm::verify_contract_artifact(bytes).map_err(|err| eyre!(err.to_string()))
+    ivm::verify_contract_artifact_with_declared_profile(bytes).map_err(|err| eyre!(err.to_string()))
 }
 fn program_summary_from_bytes(bytes: &[u8]) -> Result<ProgramSummary> {
-    let summary = ProgramSummary::from_artifact(bytes)
+    let verified = verify_contract_from_bytes(bytes)?;
+    let summary = iroha_core::smartcontracts::ivm::cache::IvmCache::new()
+        .summarize_program_for_profile(bytes, verified.profile)
         .map_err(|err| eyre!("failed to prepare IVM program summary: {err}"))?;
     match summary.metadata.abi_version {
         1 => {}
@@ -1013,7 +1016,7 @@ struct LocalContractDebugVmDiagnostic {
     stack_bytes_used: u64,
     entrypoint_pc: Option<u64>,
     current_function: Option<String>,
-    opcode: Option<u16>,
+    opcode: Option<u8>,
     syscall: Option<u32>,
     predecoded_loaded: bool,
     predecoded_hit: Option<bool>,
@@ -1073,14 +1076,22 @@ where
     fn prepared_entrypoint_arguments(&self) -> Option<ivm::PreparedArgumentRecord> {
         self.inner.prepared_entrypoint_arguments()
     }
-    fn prepare_syscall(&self, number: u32, vm: &ivm::IVM) -> Result<u64, ivm::VMError> {
+    fn prepare_syscall(
+        &self,
+        number: u32,
+        vm: ivm::host::SyscallQuote<'_>,
+    ) -> Result<u64, ivm::VMError> {
         self.inner.prepare_syscall(number, vm)
     }
-    fn syscall(&mut self, number: u32, vm: &mut ivm::IVM) -> Result<u64, ivm::VMError> {
+    fn syscall(
+        &mut self,
+        number: u32,
+        vm: &mut dyn ivm::host::SyscallContext,
+    ) -> Result<u64, ivm::VMError> {
         let record = LocalContractSyscallTrace {
-            pc: vm.pc(),
+            pc: vm.quote().program_counter(),
             syscall: number,
-            gas_remaining_at_call: vm.remaining_gas(),
+            gas_remaining_at_call: vm.quote().remaining_gas(),
             additional_gas: None,
             error: None,
         };
@@ -1176,7 +1187,8 @@ fn execute_local_contract_debug_view<C: RunContext>(
     )?;
     let selector = args.entrypoint;
     let descriptor = resolve_local_view_entrypoint(&verified, &selector)?;
-    let entrypoint_pc = resolve_local_contract_entrypoint_pc(&code, descriptor)?;
+    let entrypoint_pc =
+        resolve_local_contract_entrypoint_pc(summary.prepared_contract(), descriptor)?;
     let payload = load_contract_payload_value(
         args.payload.args.as_deref(),
         args.payload.args_file.as_deref(),
@@ -1208,7 +1220,7 @@ fn execute_local_contract_debug_view<C: RunContext>(
     let mut tracing_host = TracingHost::new(host);
     let mut vm = ivm::IVM::try_new(args.gas_limit)
         .map_err(|err| eyre!("failed to allocate contract debug view VM: {err}"))?;
-    vm.load_program(&code)
+    vm.load_prepared(summary.prepared_contract())
         .map_err(|err| eyre!("failed to load contract debug view bytecode: {err}"))?;
     vm.set_gas_limit(args.gas_limit);
     vm.set_register(1, vm.memory.code_len());
@@ -1347,7 +1359,8 @@ fn execute_local_contract_debug_call<C: RunContext>(
     )?;
     let selector = args.entrypoint;
     let descriptor = resolve_local_call_entrypoint(&verified, &selector)?;
-    let entrypoint_pc = resolve_local_contract_entrypoint_pc(&code, descriptor)?;
+    let entrypoint_pc =
+        resolve_local_contract_entrypoint_pc(summary.prepared_contract(), descriptor)?;
     let payload = load_contract_payload_value(
         args.payload.args.as_deref(),
         args.payload.args_file.as_deref(),
@@ -1379,7 +1392,7 @@ fn execute_local_contract_debug_call<C: RunContext>(
     let mut tracing_host = TracingHost::new(host);
     let mut vm = ivm::IVM::try_new(args.gas_limit)
         .map_err(|err| eyre!("failed to allocate contract debug call VM: {err}"))?;
-    vm.load_program(&code)
+    vm.load_prepared(summary.prepared_contract())
         .map_err(|err| eyre!("failed to load contract debug call bytecode: {err}"))?;
     vm.set_gas_limit(args.gas_limit);
     vm.set_register(1, vm.memory.code_len());
@@ -1485,7 +1498,7 @@ fn local_debug_execution_failure(
     syscall_trace: &[LocalContractSyscallTrace],
 ) -> String {
     let failure = format!("contract debug {operation} execution failed: {error}");
-    let state_value_undecodable = matches!(error, ivm::VMError::DecodeError)
+    let state_value_undecodable = matches!(error, ivm::VMError::Trap(VmTrap::DecodeError))
         && syscall_trace.last().is_some_and(|entry| {
             entry.syscall == ivm::syscalls::SYSCALL_STATE_VALUE_DECODE && entry.error.is_some()
         });
@@ -1866,13 +1879,21 @@ fn resolve_local_call_entrypoint<'a>(
         "kotoage or lifecycle",
     )
 }
+/// Resolve an entrypoint to its absolute PC in IVM code memory.
+///
+/// The VM loads the artifact without its fixed header, so the PC is the prepared
+/// contract's validated code address, never the artifact offset of the
+/// instruction stream (`code_offset`), which still counts the header.
 fn resolve_local_contract_entrypoint_pc(
-    code_bytes: &[u8],
+    prepared: &ivm::PreparedContract,
     descriptor: &ivm::EmbeddedEntrypointDescriptor,
 ) -> Result<u64> {
-    let parsed = ivm::ProgramMetadata::parse(code_bytes)
-        .map_err(|err| eyre!("invalid contract artifact: {err}"))?;
-    Ok(parsed.prefix_len() as u64 + descriptor.entry_pc)
+    prepared.entrypoint_pc(&descriptor.name).ok_or_else(|| {
+        eyre!(
+            "contract artifact entrypoint `{}` has no validated code address",
+            descriptor.name
+        )
+    })
 }
 fn normalize_local_contract_payload(
     descriptor: &ivm::EmbeddedEntrypointDescriptor,
@@ -1949,6 +1970,7 @@ mod tests {
     use iroha_model_base::chain::ChainId;
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::topology::DataSpaceId;
+    use ivm_abi::error::VmTrap;
     use kotodama_lang::session::{CompileRequest, CompilerSession};
     use url::Url;
     #[test]
@@ -2056,9 +2078,10 @@ mod tests {
         let account = AccountId::new(key.public_key().clone());
         let mut ctx = TestContext::new(account);
         let program = minimal_view_contract_program();
-        let expected = ivm::verify_contract_artifact(&program)
-            .expect("verify source contract")
-            .manifest;
+        let expected =
+            ivm::verify_contract_artifact_for_policy(&program, ivm::SyscallPolicy::AbiV1)
+                .expect("verify source contract")
+                .manifest;
         let output = tempfile::tempdir().expect("manifest output directory");
         let path = output.path().join("manifest.json");
         BuildManifestArgs {
@@ -2106,12 +2129,61 @@ mod tests {
     }
 
     #[test]
+    fn named_profile_inspection_and_debug_preparation_keep_exact_artifact_policy() {
+        let artifact = kotodama_lang::compiler::Compiler::new_with_options(
+            kotodama_lang::compiler::CompilerOptions {
+                host_policy: ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
+                ..kotodama_lang::compiler::CompilerOptions::c10()
+            },
+        )
+        .compile_source("seiyaku Named { view fn read() authorize(anyone) -> int { 1 } }")
+        .unwrap();
+        let verified = verify_contract_from_bytes(&artifact).unwrap();
+        let summary = program_summary_from_bytes(&artifact).unwrap();
+        assert_eq!(
+            summary.prepared_contract().syscall_policy(),
+            ivm::SyscallPolicy::AbiV1RuntimeLifecycle
+        );
+        let entrypoint = &verified.contract_interface.entrypoints[0];
+        // Code memory starts after the fixed header: the entrypoint PC is the
+        // instruction stream's artifact offset less that header, plus `entry_pc`.
+        let header_len = summary.prepared_contract().header_len();
+        let entrypoint_pc =
+            resolve_local_contract_entrypoint_pc(summary.prepared_contract(), entrypoint).unwrap();
+        assert_eq!(
+            entrypoint_pc,
+            (verified.code_offset - header_len) as u64 + entrypoint.entry_pc
+        );
+        assert_eq!(
+            entrypoint_pc,
+            summary.prepared_contract().instruction_entry_pc() + entrypoint.entry_pc
+        );
+        let mut vm = ivm::IVM::new(1_000_000);
+        vm.load_prepared(summary.prepared_contract()).unwrap();
+        // The debugger seeks to that PC; the artifact offset is not a code address.
+        vm.set_program_counter(entrypoint_pc)
+            .expect("seek to the validated entrypoint");
+        assert!(matches!(
+            vm.set_program_counter(verified.code_offset as u64 + entrypoint.entry_pc + 2),
+            Err(ivm::VMError::Trap(VmTrap::DecodeError))
+        ));
+        assert_eq!(
+            vm.syscall_policy(),
+            ivm::SyscallPolicy::AbiV1RuntimeLifecycle
+        );
+        assert!(
+            ivm::verify_contract_artifact_for_policy(&artifact, ivm::SyscallPolicy::AbiV1).is_err()
+        );
+    }
+
+    #[test]
     fn build_unsigned_manifest_keeps_original_artifact_payload() {
         let mut ctx = TestContext::new(fixture_account(0xCB));
         let program = minimal_view_contract_program();
-        let expected = ivm::verify_contract_artifact(&program)
-            .expect("verify source contract")
-            .manifest;
+        let expected =
+            ivm::verify_contract_artifact_for_policy(&program, ivm::SyscallPolicy::AbiV1)
+                .expect("verify source contract")
+                .manifest;
         let output = tempfile::tempdir().expect("manifest output directory");
         let path = output.path().join("manifest.json");
         BuildManifestArgs {
@@ -2160,12 +2232,15 @@ mod tests {
         .expect("encode state int record")
     }
     fn minimal_program() -> Vec<u8> {
+        // A generic program under the interface profile: the baseline header (whose cycle limit
+        // is required) and the baseline `HALT`, as at the anchor.
         let meta = ivm::ProgramMetadata {
             max_cycles: 1,
             ..ivm::ProgramMetadata::default()
         };
-        let mut program = meta.encode();
-        program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        let mut program =
+            meta.encode_for_profile(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1), 0);
+        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
         program
     }
     fn minimal_view_contract_program() -> Vec<u8> {
@@ -2187,7 +2262,11 @@ mod tests {
         program
     }
     fn embedded_entrypoint(program: &[u8], name: &str) -> ivm::EmbeddedEntrypointDescriptor {
-        let parsed = ivm::ProgramMetadata::parse(program).expect("parse contract metadata");
+        let parsed = ivm::ProgramMetadata::parse_for_profile(
+            program,
+            ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1),
+        )
+        .expect("parse contract metadata");
         parsed
             .contract_interface
             .expect("compiled contract interface")
@@ -2643,7 +2722,7 @@ mod tests {
                 args_file: None,
             },
         };
-        args.run(&mut ctx).expect_err("trapped debug view");
+        assert!(args.run(&mut ctx).is_err(), "trapped debug view");
         let output = ctx.take_output().expect("output");
         assert_eq!(
             output.get("ok").and_then(norito::json::Value::as_bool),
@@ -2714,7 +2793,11 @@ mod tests {
             norito::json::to_json_pretty(&source_map).expect("render tampered sidecar"),
         )
         .expect("write tampered sidecar");
-        let parsed = ivm::ProgramMetadata::parse(&program).expect("parse contract metadata");
+        let parsed = ivm::ProgramMetadata::parse_for_profile(
+            &program,
+            ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1),
+        )
+        .expect("parse contract metadata");
         let executable_len = u64::try_from(program.len() - parsed.code_offset)
             .expect("fixture executable length fits u64");
         let err = load_local_contract_source_map(
@@ -2847,7 +2930,7 @@ mod tests {
                 args_file: None,
             },
         };
-        args.run(&mut ctx).expect_err("trapped debug view");
+        assert!(args.run(&mut ctx).is_err(), "trapped debug view");
         let output = ctx.take_output().expect("output");
         let snippet = output
             .get("source_snippet")
@@ -3102,18 +3185,30 @@ seiyaku DebugResult { permission Admin;
             vec![entry(ivm::syscalls::SYSCALL_STATE_GET, Some("failed"))],
         ] {
             assert_eq!(
-                local_debug_execution_failure("call", &ivm::VMError::DecodeError, &trace),
+                local_debug_execution_failure(
+                    "call",
+                    &ivm::VMError::Trap(VmTrap::DecodeError),
+                    &trace
+                ),
                 plain
             );
         }
         let failed_decode = [entry(decode, Some("failed"))];
         assert!(
-            local_debug_execution_failure("call", &ivm::VMError::DecodeError, &failed_decode)
-                .starts_with(&format!("{plain}: a contract state value"))
+            local_debug_execution_failure(
+                "call",
+                &ivm::VMError::Trap(VmTrap::DecodeError),
+                &failed_decode
+            )
+            .starts_with(&format!("{plain}: a contract state value"))
         );
         assert!(
-            !local_debug_execution_failure("call", &ivm::VMError::NoritoInvalid, &failed_decode)
-                .contains("state value")
+            !local_debug_execution_failure(
+                "call",
+                &ivm::VMError::Trap(VmTrap::NoritoInvalid),
+                &failed_decode
+            )
+            .contains("state value")
         );
     }
 
@@ -3297,7 +3392,9 @@ seiyaku DebugResult { permission Admin;
             Some(true),
             "unexpected debug-call response: {output:?}"
         );
-        let verified = ivm::verify_contract_artifact(&program).expect("verify contract artifact");
+        let verified =
+            ivm::verify_contract_artifact_for_policy(&program, ivm::SyscallPolicy::AbiV1)
+                .expect("verify contract artifact");
         let code_hash = verified.code_hash;
         let argument_schema = verified
             .contract_interface

@@ -1,4 +1,7 @@
 //! Orchestration layer that wires configuration, workload generation, and fault injection together.
+mod submit_latency;
+
+use self::submit_latency::SubmitLatency;
 use crate::{
     config::{ChaosConfig, WorkloadProfile},
     faults::{
@@ -2325,17 +2328,10 @@ fn make_network_builder_with_sorafs(
         let gas_account = instructions::nexus_gas_account_id()?;
         let mut root_fees = profile.root_fees.clone();
         root_fees.fee_sink_account_id = gas_account.clone();
-        root_fees.sponsor_vault_custody_account_id = gas_account.clone();
+        root_fees.sponsor_vault_custody_account_id = gas_account;
         builder = builder.with_genesis_instruction(SetParameter::new(Parameter::Custom(
             root_fees.into_custom_parameter()?,
         )));
-        let gas_account_id = gas_account.to_string();
-        builder = builder.with_config_layer(move |layer| {
-            layer.write(
-                ["pipeline", "gas", "tech_account_id"],
-                gas_account_id.clone(),
-            );
-        });
     }
     if let Some(profile) = config.nexus.as_ref() {
         builder = builder.without_npos_genesis_bootstrap();
@@ -5963,8 +5959,8 @@ async fn submit_prebuilt_batch(
             "prebuilt transaction batch submission failed"
         );
     }
+    metrics.record_submit_latency(elapsed, u64::try_from(batch_len).unwrap_or(u64::MAX));
     for submission in &batch {
-        metrics.record_submit_latency(elapsed);
         match (succeeded, submission.plan.expect_success) {
             (true, true) => metrics.record_success(),
             (true, false) => metrics.record_unexpected_success(),
@@ -6954,7 +6950,7 @@ where
         Ok(result) => result,
         Err(err) => Err(err.into()),
     };
-    metrics.record_submit_latency(started_at.elapsed());
+    metrics.record_submit_latency(started_at.elapsed(), 1);
     record_submission_result_metrics(
         plan_label,
         expect_success,
@@ -6976,7 +6972,7 @@ where
 {
     let started_at = Instant::now();
     let result = future.await;
-    metrics.record_submit_latency(started_at.elapsed());
+    metrics.record_submit_latency(started_at.elapsed(), 1);
     record_submission_result_metrics(
         plan_label,
         expect_success,
@@ -7051,7 +7047,7 @@ struct Metrics {
     submit_plans_started: AtomicU64,
     submit_plans_shutdown_skipped: AtomicU64,
     submit_tasks_shutdown_aborted: AtomicU64,
-    submit_latency_ms: StdMutex<Vec<u64>>,
+    submit_latency_ms: StdMutex<SubmitLatency>,
     prebuilt_tx_buffer_capacity: AtomicU64,
     prebuilt_tx_workers: AtomicU64,
     prebuilt_tx_built: AtomicU64,
@@ -7093,10 +7089,10 @@ impl Metrics {
         self.submit_tasks_shutdown_aborted
             .fetch_add(count, Ordering::Relaxed);
     }
-    fn record_submit_latency(&self, latency: Duration) {
+    fn record_submit_latency(&self, latency: Duration, transactions: u64) {
         let latency_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
         if let Ok(mut samples) = self.submit_latency_ms.lock() {
-            samples.push(latency_ms);
+            samples.record(latency_ms, transactions);
         }
     }
     fn configure_prebuilt_tx_buffer(&self, capacity: usize, workers: usize) {
@@ -7192,7 +7188,7 @@ impl Metrics {
             .submit_latency_ms
             .lock()
             .ok()
-            .map(|samples| LatencySummary::from_samples(&samples))
+            .map(|samples| samples.summary())
             .unwrap_or_default();
         MetricsSnapshot {
             offered: self.offered.load(Ordering::Relaxed),
@@ -7289,43 +7285,6 @@ impl Drop for InflightBatchGuard {
     fn drop(&mut self) {
         self.metrics.record_inflight_released_many(self.count);
     }
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LatencySummary {
-    samples: u64,
-    p50_ms: u64,
-    p95_ms: u64,
-    p99_ms: u64,
-    max_ms: u64,
-}
-impl LatencySummary {
-    fn from_samples(samples: &[u64]) -> Self {
-        if samples.is_empty() {
-            return Self::default();
-        }
-        let mut sorted = samples.to_vec();
-        sorted.sort_unstable();
-        Self {
-            samples: sorted.len() as u64,
-            p50_ms: percentile_from_sorted(&sorted, 0.50),
-            p95_ms: percentile_from_sorted(&sorted, 0.95),
-            p99_ms: percentile_from_sorted(&sorted, 0.99),
-            max_ms: *sorted.last().unwrap_or(&0),
-        }
-    }
-}
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "The display percentile preserves the existing floating-point nearest rank, clamped to the positive sample count before conversion."
-)]
-fn percentile_from_sorted(sorted: &[u64], percentile: f64) -> u64 {
-    debug_assert!(!sorted.is_empty());
-    debug_assert!((0.0..=1.0).contains(&percentile));
-    let len = sorted.len() as f64;
-    let rank = (len * percentile).ceil().clamp(1.0, len) as usize;
-    sorted[rank.saturating_sub(1)]
 }
 #[derive(Clone, Copy, Default)]
 struct MetricsSnapshot {
@@ -10195,9 +10154,9 @@ mod tests {
         metrics.record_submit_plan_started();
         metrics.record_submit_plan_shutdown_skipped();
         metrics.record_submit_tasks_shutdown_aborted(2);
-        metrics.record_submit_latency(Duration::from_millis(10));
-        metrics.record_submit_latency(Duration::from_millis(20));
-        metrics.record_submit_latency(Duration::from_millis(30));
+        metrics.record_submit_latency(Duration::from_millis(10), 1);
+        metrics.record_submit_latency(Duration::from_millis(20), 1);
+        metrics.record_submit_latency(Duration::from_millis(30), 1);
         metrics.configure_prebuilt_tx_buffer(128, 4);
         metrics.record_prebuilt_tx_built();
         metrics.record_prebuilt_tx_used();
@@ -10313,7 +10272,11 @@ mod tests {
     }
     #[test]
     fn latency_summary_uses_ceil_rank_percentiles() {
-        let summary = LatencySummary::from_samples(&[100, 10, 20, 30, 40, 50, 60, 70, 80, 90]);
+        let mut latencies = SubmitLatency::default();
+        for ms in [100, 10, 20, 30, 40, 50, 60, 70, 80, 90] {
+            latencies.record(ms, 1);
+        }
+        let summary = latencies.summary();
         assert_eq!(summary.samples, 10);
         assert_eq!(summary.p50_ms, 50);
         assert_eq!(summary.p95_ms, 100);
@@ -10820,9 +10783,14 @@ mod tests {
         let Some(network) = build_test_prepared_network(&config)? else {
             return Ok(());
         };
+        // Read the signed genesis itself: the staking policy is authored into it by the
+        // builder, never as a caller-supplied instruction.
         let mut params = Parameters::default();
-        for tx in network.genesis_isi() {
-            for isi in tx {
+        for tx in network.genesis().0.external_transactions() {
+            let Executable::Instructions(instructions) = tx.instructions() else {
+                continue;
+            };
+            for isi in instructions {
                 let Some(set_param) = isi.as_any().downcast_ref::<SetParameter>() else {
                     continue;
                 };
@@ -10846,17 +10814,6 @@ mod tests {
             u32::try_from(config.peer_count).unwrap_or(u32::MAX),
             "izanami should cap NPoS election set to active peer count in soak runs"
         );
-        let read_str = |layer: &Table, path: &[&str]| -> Option<String> {
-            let mut current = layer;
-            for (idx, key) in path.iter().enumerate() {
-                let value = current.get(*key)?;
-                if idx + 1 == path.len() {
-                    return value.as_str().map(ToString::to_string);
-                }
-                current = value.as_table()?;
-            }
-            None
-        };
         let layers: Vec<Table> = network.config_layers().map(Cow::into_owned).collect();
         let fees = iroha_data_model::block::consensus::RootFeePolicy::from_parameters(&params)?
             .expect("original signed fee policy");
@@ -10867,7 +10824,6 @@ mod tests {
             fees.fee_asset_id,
             config.nexus.as_ref().unwrap().fee_asset_id
         );
-        let expected_gas_account = expected_gas.to_string();
         let staking =
             iroha_data_model::block::consensus::PublicLaneStakingPolicy::from_parameters(&params)?;
         assert_eq!(
@@ -10876,12 +10832,15 @@ mod tests {
         );
         assert_eq!(staking.stake_escrow_account_id, expected_gas);
         assert_eq!(staking.slash_sink_account_id, expected_gas);
-        let path = &["pipeline", "gas", "tech_account_id"][..];
-        let actual = layers.iter().rev().find_map(|layer| read_str(layer, path));
-        assert_eq!(
-            actual.as_deref(),
-            Some(expected_gas_account.as_str()),
-            "config override for {path:?} should use deterministic Izanami gas account"
+        // The gas receiver is committed fee policy, never a node configuration layer.
+        assert!(
+            layers.iter().all(|layer| {
+                layer
+                    .get("pipeline")
+                    .and_then(|pipeline| pipeline.as_table())
+                    .is_none_or(|pipeline| !pipeline.contains_key("gas"))
+            }),
+            "Izanami must not configure the committed gas fee policy per node"
         );
         Ok(())
     }

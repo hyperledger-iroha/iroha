@@ -361,36 +361,43 @@ the CLI.
 
 ### DA ingest submission
 
-`ToriiClient.submitDaBlob(_:)` mirrors `iroha app da submit`, building the Norito request body, signing it,
-posting to `/v1/da/ingest`, and decoding the receipt. Use `ToriiDaBlobSubmission` to describe the payload,
-erasure profile, retention policy, optional metadata, and signing material:
+`ToriiClient.submitDaBlob` requires the local signing context for the exact
+network and canonical request credentials for the producer. Capture the initial
+response and the signed request in an operator-controlled directory:
 
 ```swift
 var submission = ToriiDaBlobSubmission(
-    networkId: networkId,                       // exact genesis-derived NetworkId
-    owner: authorityI105,                       // canonical authenticated AccountId
+    networkId: networkId,
+    owner: authorityI105,
     payload: payloadData,
     laneId: 42,
     epoch: 7,
     sequence: 1,
-    metadata: [
-        ToriiDaMetadataEntry(key: "da.stream", value: Data("taikai".utf8))
-    ],
-    clientBlobId: digest32Data,              // 32-byte digest (BLAKE3 recommended)
-    privateKeyHex: signerHex,
-    codec: "application/octet-stream"
+    blobClass: .nexusLaneSidecar,
+    codec: "application/octet-stream",
+    privateKeyHex: signerHex
 )
-let ingest = try await torii.submitDaBlob(submission)
-print("status:", ingest.status, "duplicate:", ingest.duplicate)
-if let receipt = ingest.receipt {
-    print("storage ticket", receipt.storageTicketHex)
-}
+let prepared = try await torii.submitDaBlob(submission, artifactDirectory: prepareDirectory)
 ```
 
-`ToriiDaBlobSubmission` defaults match the CLI (chunk size 256 KiB, RS 12/10 profile, `da.default`
-retention tag). When the NoritoBridge XCFramework is linked the builder hashes the payload with BLAKE3
-automatically, but environments without the bridge must still provide a 32-byte `clientBlobId`
-(the CLI’s `blake3(payload)` output matches). Signers can pass a raw Ed25519 seed (`privateKey`),
+For `pending_pin_authorization`, review the proposed retention and use the
+producer's CLI configuration and a trusted Torii receipt-signing public key:
+
+```sh
+iroha --config "$producer_config" --output-format json app da authorize-pin \
+  --request "$prepare_dir/da_request.json" --response "$prepare_dir/da_response.json" \
+  --operator-public-key "$operator_key"
+```
+
+Set `submission.pinScopeSignature` to the decoded bytes of the returned
+`signature` and call `submitDaBlob(submission, artifactDirectory: acceptedDirectory)`
+again with the same submission. `accepted` acknowledges local admission. An
+initial `accepted` result with `duplicate == true` identifies an already accepted
+request.
+
+The Swift builder defaults to 256 KiB chunks and an RS 12/10 profile. It uses the
+native bridge for the canonical payload commitment even when the caller chooses
+an explicit 32-byte `clientBlobId`. Signers can pass a raw Ed25519 seed (`privateKey`),
 hex string (`privateKeyHex`), or a pre-computed `signatureHex` +
 `signerPublicKeyHex`. The builder always produces a signed request, including
 for `noSubmit` artifact preparation. Its digest binds the exact `NetworkId`,
@@ -491,32 +498,20 @@ flows used by Nexus. Frames now require the native Norito bridge for encode/deco
 fail closed with `ConnectCodecError.bridgeUnavailable` when the XCFramework is missing.
 See `ConnectClientTests` for usage.
 
-`ConnectCrypto` provides NoritoBridge-backed helpers for Connect X25519 key generation,
-public-key derivation, and directional symmetric key output. When the bridge is not
-linked these helpers raise `ConnectCryptoError.bridgeUnavailable`.
+`ConnectCrypto.generateKeyPair()` creates the application’s ephemeral ML-KEM-768 key
+pair. Register its 1,184-byte public key with Torii and keep the private key on the app.
 
-After the approval handshake, call `ConnectSession.setDirectionKeys(_:)` with the derived
-keys to decrypt ciphertext frames automatically. Use `ConnectSession.nextEnvelope()` when
-you need the full decrypted payload (sign results, encrypted controls), or
-`ConnectEnvelope.decrypt(frame:symmetricKey:)` for manual inspection.
+### Session identifiers and directional keys
 
-### Session identifiers & directional keys
-
-- Use `ConnectCrypto.deriveSessionID(networkID:appPublicKey:nonce:)` for the exact SID
-  derivation `BLAKE2b-256("iroha-connect|sid|" || NetworkId_bytes || app_pk || nonce16)`.
-  `ToriiClient.createConnectSession` sends all four identity fields and rejects a response
-  that substitutes any of them.
-- `ConnectCrypto.deriveDirectionKeys(localPrivateKey:peerPublicKey:sessionID:)` expands the X25519 secret via
-  the bridge-backed HKDF (`iroha-connect|k_app` / `iroha-connect|k_wallet` labels) so
-  both directions get a deterministic ChaCha20-Poly1305 key. Feed the resulting
-  `ConnectDirectionKeys` into `ConnectSession.setDirectionKeys(_:)` immediately after the
-  approval frame arrives.
-- Wallets should persist the X25519 keypair via `ConnectKeyStore`: the default store
-  writes to Application Support with an attestation bundle (SHA-256 of the public key,
-  device label, created-at). Bridge-backed keys load automatically when you call
-  `generateOrLoad(label:)`, and the returned attestation can be forwarded with approval
-  frames. Integrity checks require canonical JSON ordering. Secure Enclave storage can be layered later by
-  swapping the keystore backing.
+- `ConnectCrypto.deriveSessionID(networkID:appPublicKey:nonce:)` computes
+  `BLAKE2b-256("iroha-connect|sid|ml-kem-768|" || NetworkId_bytes || app_pk || nonce16)`.
+  Session registration validates the returned identity against the requested values.
+- After accepting the launch-bound Open, the wallet calls
+  `ConnectCrypto.encapsulate(appPublicKey:sessionID:)` once. It signs the approval
+  containing the resulting 1,088-byte ciphertext with the account’s registered signing key.
+- Construct the app’s `ConnectSession` with the same `appKeyPair`. It verifies the
+  approval, decapsulates the ciphertext and installs both ChaCha20-Poly1305 keys.
+  `nextEnvelope()` reads authenticated encrypted messages.
 - Queue/journal telemetry exports via `ConnectQueueJournal` + `ConnectQueueStateTracker`
   (see `ConnectQueueDiagnosticsTests`/`ConnectReplayRecorderTests`). Use
   `ConnectSessionDiagnostics.snapshot()` when wiring events into dashboards; evidence

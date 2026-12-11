@@ -6,6 +6,7 @@ use iroha_data_model::smart_contract::manifest::{
     ContractErrorTypeDescriptor, ContractErrorVariantDescriptor,
 };
 use ivm::{Memory, encoding::wide as enc, instruction::wide};
+use ivm_abi::error::{VmDeferral, VmTrap};
 use packet::Event;
 fn boolean() -> CallTypeNodeV1 {
     CallTypeNodeV1::Leaf(EntrypointValueKindV1::Bool)
@@ -33,7 +34,7 @@ fn program(body: &[u32], call_slot: usize, roles: &[CallTypeNodeV1]) -> Program 
     let offset = if wide::opcode(body[call_slot]) == wide::control::JALS {
         i64::from(wide::imm24(body[call_slot]))
     } else {
-        i64::from(wide::imm16(body[call_slot]))
+        i64::from(wide::jal_offset(body[call_slot]))
     };
     let target = (call_slot as u64 * 4)
         .checked_add_signed(offset * 4)
@@ -698,7 +699,7 @@ fn native_case(jals: bool, roles: &[CallTypeNodeV1], values: &[u64], gas: u64) -
             wide::arithmetic::ADDI,
             11,
             0,
-            i8::try_from(roles.len()).expect("bounded fixture value"),
+            i16::try_from(roles.len()).expect("bounded fixture value"),
         ),
         enc::encode_ri(wide::arithmetic::ADDI, 12, 31, 32),
     ];
@@ -707,7 +708,7 @@ fn native_case(jals: bool, roles: &[CallTypeNodeV1], values: &[u64], gas: u64) -
             wide::memory::STORE64,
             31,
             2 + u8::try_from(i).expect("bounded fixture value"),
-            i8::try_from(i * 8).expect("bounded fixture value"),
+            i16::try_from(i * 8).expect("bounded fixture value"),
         ));
     }
     let call_slot = body.len();
@@ -735,11 +736,13 @@ fn native_case(jals: bool, roles: &[CallTypeNodeV1], values: &[u64], gas: u64) -
             .unwrap();
     assert!(match (
         &(vm.run_with_host_diagnostic_steps(&mut ivm::host::DefaultHost::default(), &mut recorder)),
-        &(ivm::VMError::ExecutionDeferred(ivm::error::ExecutionDeferral::ActiveMemoryCapacity))
+        &(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+        )))
     ) {
         (
-            Err(ivm::VMError::ExecutionDeferred(actual_field_0)),
-            ivm::VMError::ExecutionDeferred(expected_field_0),
+            Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(actual_field_0))),
+            ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(expected_field_0)),
         ) => actual_field_0 == expected_field_0,
         _ => false,
     });
@@ -1025,7 +1028,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 false,
                 true,
                 10000,
-                ivm::VMError::DecodeError,
+                ivm::VMError::Trap(VmTrap::DecodeError),
                 VmTrapKind::DecodeError,
                 20,
             ),
@@ -1035,7 +1038,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 false,
                 true,
                 10000,
-                ivm::VMError::DecodeError,
+                ivm::VMError::Trap(VmTrap::DecodeError),
                 VmTrapKind::DecodeError,
                 20,
             ),
@@ -1045,7 +1048,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 false,
                 true,
                 10000,
-                ivm::VMError::DecodeError,
+                ivm::VMError::Trap(VmTrap::DecodeError),
                 VmTrapKind::DecodeError,
                 20,
             ),
@@ -1055,18 +1058,19 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 true,
                 true,
                 10000,
-                ivm::VMError::PrivacyViolation,
+                ivm::VMError::Trap(VmTrap::PrivacyViolation),
                 VmTrapKind::PrivacyViolation,
                 20,
             ),
+            // An uninitialized argument word breaks the call-table protocol.
             (
                 boolean(),
                 1,
                 false,
                 false,
                 10000,
-                ivm::VMError::AssertionFailed,
-                VmTrapKind::AssertionFailed,
+                ivm::VMError::Trap(VmTrap::ControlFlowViolation),
+                VmTrapKind::ControlFlowViolation,
                 2,
             ),
             (
@@ -1075,7 +1079,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 false,
                 true,
                 42,
-                ivm::VMError::OutOfGas,
+                ivm::VMError::Trap(VmTrap::OutOfGas),
                 VmTrapKind::OutOfGas,
                 12,
             ),
@@ -1085,7 +1089,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 false,
                 true,
                 35,
-                ivm::VMError::OutOfGas,
+                ivm::VMError::Trap(VmTrap::OutOfGas),
                 VmTrapKind::OutOfGas,
                 11,
             ),
@@ -1095,7 +1099,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 false,
                 true,
                 36,
-                ivm::VMError::OutOfGas,
+                ivm::VMError::Trap(VmTrap::OutOfGas),
                 VmTrapKind::OutOfGas,
                 12,
             ),
@@ -1105,7 +1109,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 false,
                 true,
                 43,
-                ivm::VMError::OutOfGas,
+                ivm::VMError::Trap(VmTrap::OutOfGas),
                 VmTrapKind::OutOfGas,
                 12,
             ),
@@ -1115,7 +1119,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 false,
                 true,
                 10000,
-                ivm::VMError::DecodeError,
+                ivm::VMError::Trap(VmTrap::DecodeError),
                 VmTrapKind::DecodeError,
                 20,
             ),
@@ -1125,7 +1129,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
                 false,
                 true,
                 10000,
-                ivm::VMError::DecodeError,
+                ivm::VMError::Trap(VmTrap::DecodeError),
                 VmTrapKind::DecodeError,
                 20,
             ),
@@ -1158,23 +1162,32 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
             let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
             let mut recorder =
                 ivm::execution_step_recorder::DiagnosticStepRecorder::try_new(6, &budget).unwrap();
-            assert!(matches!(
-                (
-                    vm.run_with_host_diagnostic_steps(
-                        &mut ivm::host::DefaultHost::default(),
-                        &mut recorder
-                    ),
-                    error
+            let outcome = vm.run_with_host_diagnostic_steps(
+                &mut ivm::host::DefaultHost::default(),
+                &mut recorder,
+            );
+            assert!(
+                matches!(
+                    (&outcome, &error),
+                    (
+                        Err(ivm::VMError::Trap(VmTrap::PrivacyViolation)),
+                        ivm::VMError::Trap(VmTrap::PrivacyViolation)
+                    ) | (
+                        Err(ivm::VMError::Trap(VmTrap::AssertionFailed)),
+                        ivm::VMError::Trap(VmTrap::AssertionFailed)
+                    ) | (
+                        Err(ivm::VMError::Trap(VmTrap::ControlFlowViolation)),
+                        ivm::VMError::Trap(VmTrap::ControlFlowViolation)
+                    ) | (
+                        Err(ivm::VMError::Trap(VmTrap::OutOfGas)),
+                        ivm::VMError::Trap(VmTrap::OutOfGas)
+                    ) | (
+                        Err(ivm::VMError::Trap(VmTrap::DecodeError)),
+                        ivm::VMError::Trap(VmTrap::DecodeError)
+                    )
                 ),
-                (
-                    Err(ivm::VMError::PrivacyViolation),
-                    ivm::VMError::PrivacyViolation
-                ) | (
-                    Err(ivm::VMError::AssertionFailed),
-                    ivm::VMError::AssertionFailed
-                ) | (Err(ivm::VMError::OutOfGas), ivm::VMError::OutOfGas)
-                    | (Err(ivm::VMError::DecodeError), ivm::VMError::DecodeError)
-            ));
+                "jals={jals} value={value} private={private} initialized={initialized} gas={gas}: {outcome:?} != {error:?}"
+            );
 
             assert_eq!(recorder.records().len(), 6);
             for (i, step) in recorder.records()[..5].iter().enumerate() {
@@ -1514,9 +1527,12 @@ fn native_second_word_gas_failure(jals: bool, post_frame: u64) {
                 &mut ivm::host::DefaultHost::default(),
                 &mut recorder
             )),
-            &(ivm::VMError::OutOfGas)
+            &(ivm::VMError::Trap(VmTrap::OutOfGas))
         ),
-        (Err(ivm::VMError::OutOfGas), ivm::VMError::OutOfGas)
+        (
+            Err(ivm::VMError::Trap(VmTrap::OutOfGas)),
+            ivm::VMError::Trap(VmTrap::OutOfGas)
+        )
     ));
     assert_eq!(recorder.records().len(), 7);
     let before_setup = initial - 8 - 9;

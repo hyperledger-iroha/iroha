@@ -18,10 +18,13 @@ verification requirements.
 
 The caller retains exact private business terms, original wallet reservations,
 genesis/schema pins and the encrypted artifact key. The selected context authenticates
-private-payment limits at the same World cut. Preparation checks the intent, padding
-and signed retention through the latest permitted admission height before wallet
-effects, and checks the actual proof, complete
-capsule and auditor threshold before publishing an artifact. Its carrier ceiling is
+private-payment limits at the same World cut. The request names no audit capsule class:
+each leg's governed audit policy revision fixes it, and the selected cut commits that
+policy's digest. Before requesting a wallet opening or reservation for any leg, preparation
+checks every leg's intent and the exact signed retention height (expiry plus the governed
+retention window). Checking the padding class reads the authorized policy; exact sizing may
+also read the staged wallet authorization.
+It checks the actual proof, complete capsule and auditor threshold before publishing an artifact. Its carrier ceiling is
 the smaller of the caller's allowance and the authenticated policy limit. Selected context is durable
 before wallet work. One caller-key authenticated finality checkpoint retains only
 the newest bounded prefix for that pending request and round. Every verified
@@ -29,7 +32,29 @@ advance is durable before another read, so cold retries with the original genesi
 pins progress beyond the per-call read budget. The same exclusive preparation
 lease covers reads, checkpoint publication and wallet work; corrupt or foreign
 custody fails without restarting from genesis. Checkpoint bytes count toward the
-existing artifact limits. This is pending-payment recovery, with no historical
+existing artifact limits. Before any leg is reserved, the worker checks every leg in
+leg order on that one worker and lease, in two passes. The first pass reopens and
+validates each durable prepared leg against its original selected cut, never a
+successor: its policy must recompute to the digest that cut commits, its capsule class
+must equal that policy's class and the cut's governed mask must permit it, before any
+proof reuse; it is charged once to the artifact budgets. For each other leg the first
+pass opens the governed policy read-only, authenticates it against the digest the
+selected cut commits, and checks its class against that cut's governed mask; an excluded
+class is a generic `Binding` refusal before any leg's private sizing. The second pass asks
+the wallet for `preflight_authorized` on each opened leg, which reports the exact canonical
+plaintext length of the original authorization without reserving it. A leg whose length does not fit
+the capsule class its audit policy revision fixes stops the call before any
+reservation, proof or publication on any leg, with a local typed error whose
+journal code is `ResourceLimitExceeded`.
+Legs are then prepared in leg-ordered windows of at most four. For each window the
+worker reserves the sized legs in leg order and requires each reserved
+authorization to match its sizing exactly. It then constructs the reserved legs'
+proofs together and validates, budgets and publishes the artifacts in leg order.
+Every prover joins before a proof is used. The first leg in order that is absent,
+refused or panicked decides the call after the legs before it are durable; a later
+leg of that window may already be reserved, which a retry reopens. Beyond its own
+worker an operation borrows at most three further prover threads from one
+process-wide allowance, so concurrent sessions never multiply proof memory. This is pending-payment recovery, with no historical
 State restoration or alternate checkpoint decoder. Prepared settlement reuses this
 caller-key file owner through `FilePrivateSettlementArtifacts::finality()`. Its
 single atomic record has fixed prefix, registration and terminal-outcome slots bound
@@ -58,14 +83,38 @@ software custody for caller-supplied original authorizations. Explicit
 `stage_authorized` stores only authenticated encryption of the native witness
 codec and restricted openings, reserves active inputs across rounds, and never
 generates keys or chooses replacement notes. The same wallet supplies every
-original leg. Both `run` and `recover` invoke its required `reconcile_verified`
-only after independently verified successful Finalize or Abort execution, on the
+original leg. Its `preflight_authorized` reads the staged authorization under
+the custody lock with the same checks as a reservation and returns only the
+non-witness inspection. Preflight creates no new wallet reservation, binds no
+wallet reservation to a round, generates no proof and publishes no prepared
+leg. Taking the wallet lock may recover an interrupted earlier write. On a
+first-pass mask or fit refusal before any round binding, the journal retains
+the round identity with no participant, transcript, custody handle or verdict.
+The selected context is durable and a preparation finality checkpoint may also
+exist. The workflow remains in progress. With the same staged authorization,
+resuming the same request records the round as waiting and repeats the refusal
+against the original cut. Requesting cancellation can leave this workflow in
+the cancelling state indefinitely. The `run`, `abort` and `recover` methods
+invoke `reconcile_verified` only after independently verified successful
+Finalize or Abort execution, on the
 original bounded worker and round lease. `VerifiedPrivateSettlementOutcome`
 distinguishes settlement from abortion. One atomic publication consumes all
 original live witnesses after settlement or releases their pending reservations
-after an authenticated Abort. Rejection, observed expiry and local cancellation
-never release notes. Keys, pending ciphertexts and terminal markers share the
-caller's finite store allowance.
+after an authenticated Abort. Call `abort(PrivateSettlementAbortReasonV1::Expired,
+&options)` to close out a bundle. A verified Register requires global finality
+through the inclusive expiry height. With the availability-complete original
+manifest and an unsigned or verifiably rejected Register, the cursor must be
+strictly past expiry. A signed Register with unknown outcome remains unresolved.
+The sponsor pays under the original fee intent. Only verified successful Abort
+execution releases inputs bound to a round; staged inputs never bound to a round
+are released only by the withdrawal described below. Ordinary Abort requires a
+verified Register, a cursor below expiry and either an unsigned Finalize or its
+verified rejection. Each
+carrier step owns one signed identity. Explicit retransmission reuses those
+bytes. An eligible Expired child can sign its own first carrier after a previous
+ordinary Abort. Recovery waits for the active call on the same handle and can
+return a custody Busy error when another handle holds the action lease. Keys,
+pending ciphertexts and terminal markers share the caller's finite store allowance.
 
 `FilePrivateSettlementWallet::release_verified_abort` accepts only an opaque
 `VerifiedPrivateSettlementAbort` issued by native successful execution verification
@@ -78,6 +127,48 @@ when it is the final block and Prepare never completed. A public status or recei
 DTO supplies only a locator; native successful execution must authenticate the
 complete original manifest before local release. The immutable terminal slot
 preserves its kind and original identity across later rejected carriers.
+
+`OneCallPrivateSettlementOperation::withdraw_refused(&options)` releases the
+staged inputs of an original that preparation refused before any round binding,
+because the original cut's governed mask excludes a leg's capsule class or a
+leg's exact authorization does not fit its class. Preparation, run, recovery and
+Abort never call it, and no error, timeout or height implies it. After the
+operation's call lock and call budget, it takes the round's proof lease and
+keeps it until the native worker exits, even if the caller stops waiting. Under
+that lease it rereads the journal, which must show a workflow in progress or
+cancelling and this request's round with no transaction, participant,
+transcript, custody handle or failure. It authenticates the original cut, reverifies the durable
+selected context, which it never fetches or writes, and requires every
+prepared-artifact slot to be empty and readable. The wallet then decides under
+its own custody lock. It requires a record for every ordinal of the intent.
+If every record is a never-bound staged original, it reopens all of them and
+re-establishes the mask or fit refusal on its own material, recomputing each
+exact length. It then publishes, in one atomic step, the release of their input
+exclusions and markers that keep the receipt's redacted parts. If every record
+is a matching marker of this request, round and cut, it returns the same
+receipt without publishing; this covers a lost acknowledgement. Any other state
+releases nothing. The receipt carries the round, the cause, the failing leg,
+the class and a disposition digest, and authorizes nothing.
+
+Withdrawal leaves the workflow journal unchanged. An active preparation that
+reaches a withdrawn original returns the wallet's Withdrawn error. A cancelling
+workflow can remain pending under read-only recovery.
+
+Withdrawal retires this intent across requests in this wallet. Its legs cannot
+be staged, opened, sized or reserved again. Reusing a released input requires a
+new intent, explicit authorization and independent context validation. Local
+withdrawal does not certify that an input is unspent on chain.
+
+`PrivateSettlementWallet::withdraw_refused` has no default implementation. A
+store that cannot withdraw must refuse. Its input, `PrivateSettlementWithdrawal`,
+cannot be constructed, cloned or kept by a caller. A fresh receipt comes only
+from `PrivateSettlementWithdrawal::decide` over the store's own reopened
+originals and may be returned only after publication. A replay comes only from
+`PrivateSettlementWithdrawal::replay` over markers read from the store's own
+authenticated custody. The native session (`Prepare`, `Run`, `Prepared`,
+`Recover`, `Abort`) has no withdrawal command; native and JavaScript clients
+withdraw by opening the same wallet, journal and artifact directories through
+the Rust operation.
 
 If local reconciliation fails after a verified terminal outcome,
 `ReconciliationPending` retains that outcome, original optional carrier progress
@@ -107,7 +198,7 @@ unknown files, excess stages, oversized extents, and replaced locks fail closed.
 existing Tokio runtime and explicit finite session, original-request, aggregate
 artifact and prepared-result allowances. Call `admit` before copying boundary
 inputs or constructing the original operation, then hand it to the admission
-token's `open`. `start` accepts one Prepare, Run, Prepared or Recover command;
+token's `open`. `start` accepts one Prepare, Run, Prepared, Abort(reason) or Recover command;
 `wait` observes its exact ticket and `take` transfers its one result. Original
 and prepared canonical accounting includes private terms, repeated manifests and
 endpoint strings. Run and Recover reserve the protocol-derived terminal-result
@@ -159,10 +250,11 @@ bytes. Source files belong to the current native owner; they are never logged or
 copied into the repository or workflow journal.
 
 The restricted request file uses layout `iroha.private-settlement.request.v1` with
-`intent`, `terms`, `schema`, `minimum_context_time_ms`, `endpoints`, `padding`,
+`intent`, `terms`, `schema`, `minimum_context_time_ms`, `endpoints`,
 `retention_height`, `max_carrier_bytes`, `max_artifact_bytes` and
-`max_total_artifact_bytes`. Each closed terms row has `asset`, `payer`, `recipient`,
-`amount`, `reimbursement` and byte-array `memo`. Model values retain their existing
+`max_total_artifact_bytes`; any other field, including a capsule class, is refused. Each
+closed terms row has `asset`, `payer`, `recipient`, `amount`, `reimbursement` and
+byte-array `memo`. Model values retain their existing
 Norito-JSON representation; this file contains business data and no witness.
 The independently selected pins file uses layout `iroha.private-settlement.pins.v1`
 with `chain_id`, `network_id`, `genesis_hash`, `signed_genesis_sha256` (32 bytes),
@@ -191,3 +283,14 @@ queuing serialization; host shutdown refuses new exports and waits through actua
 native result and thread-local cleanup, including canceled export waiters.
 C/JNI delivery and installed/genuine-network qualification remain separate
 open checks; workspace source and component tests alone do not establish them.
+
+Known native World schema anchors select the compiled native family by default.
+An integrator resuming a preparation created by the exact-schema SDK must call
+`request.with_world_schemas(vec![original_schema])` before sharing the request.
+That exact pin preserves the original request digest and journal/preparation ID.
+Changing to an expanded family is a different authorization policy and produces a
+family-bound digest under its own schema-set domain; do not change policy while
+resuming an existing preparation.
+The digest depends on the original request and sorted final policy, never the order
+or history of policy setters. Each proof still authenticates its schema at its own
+certified height; a family member is not a substitute for finality.

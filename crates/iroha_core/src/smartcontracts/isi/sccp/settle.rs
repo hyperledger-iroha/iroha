@@ -438,9 +438,7 @@ fn bounce_inbound(
 ) -> Result<bool, Error> {
     let (network, revision) = (record.network, record.revision);
     let height = state_transaction._curr_block.height().get();
-    if leaves::leaf_count_at(&*state_transaction.world, height)
-        >= leaves::MAX_LEAVES_PER_BLOCK as usize
-    {
+    if leaves::block_at_capacity(&*state_transaction.world, height) {
         return hold_inbound(
             state_transaction,
             message_id,

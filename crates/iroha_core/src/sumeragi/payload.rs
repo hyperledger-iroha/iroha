@@ -282,7 +282,7 @@ pub fn assemble_with_merges(
     transactions: &[AcceptedTransaction<'static>],
     merges: &MergeProposal,
 ) -> Result<SignedBlock, PayloadError> {
-    assemble_with_parent_service(state, assembly, transactions, merges, None)
+    assemble_with_parent_service(state, assembly, transactions, merges, None, true)
 }
 
 /// Same assembly kernel borrowing the original worker's already funded native source.
@@ -292,6 +292,7 @@ pub(crate) fn assemble_with_parent_service(
     transactions: &[AcceptedTransaction<'static>],
     merges: &MergeProposal,
     parent_service: Option<&super::certified_chain::ParentServicePreparation>,
+    include_da: bool,
 ) -> Result<SignedBlock, PayloadError> {
     if transactions.is_empty() && merges.merges.is_empty() {
         return Err(PayloadError::EmptyBlock);
@@ -313,7 +314,15 @@ pub(crate) fn assemble_with_parent_service(
         minimum.max(Duration::from_millis(merges.time_floor_ms))
     };
     let build = |time: Duration| -> Result<SignedBlock, PayloadError> {
-        build_at(state, assembly, transactions, merges, time, parent_service)
+        build_at(
+            state,
+            assembly,
+            transactions,
+            merges,
+            time,
+            parent_service,
+            include_da,
+        )
     };
     let first = build(minimum.max(proposed))?;
     let required = ValidBlock::sumeragi_block_time_floor(&first, parent_time, assembly.cadence)
@@ -341,6 +350,9 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
 
     let committed_time_ms = crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
         .map_err(|error| PayloadError::SignatureCustodyInvariant(error.to_string()))?;
+    let next_height = u64::try_from(view.height())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
     loop {
         // Empty and ordinary selections need no extra original-history or pairing work.
         if !selected.iter().any(|transaction| {
@@ -348,6 +360,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
                 view.world(),
                 transaction.entrypoint(),
                 committed_time_ms,
+                next_height,
             ) == Some(admission::SccpExemptClassV1::ForgeryEvidence)
         }) {
             return Ok(());
@@ -383,6 +396,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
                     view.world(),
                     transaction.entrypoint(),
                     committed_time_ms,
+                    next_height,
                 ) != Some(admission::SccpExemptClassV1::ForgeryEvidence)
             {
                 return true;
@@ -554,6 +568,7 @@ fn build_at(
     merges: &MergeProposal,
     time: Duration,
     parent_service: Option<&super::certified_chain::ParentServicePreparation>,
+    include_da: bool,
 ) -> Result<SignedBlock, PayloadError> {
     #[cfg(test)]
     work_tests::record_build_at();
@@ -590,6 +605,18 @@ fn build_at(
             ))
         })
         .collect::<Result<Vec<_>, PayloadError>>()?;
+    let da = if include_da {
+        let lanes = contexts
+            .iter()
+            .map(|context| context.lane_id)
+            .chain(merges.merges.iter().map(|merge| merge.lane));
+        crate::da::proposal_queue::select(state, &view, height, lanes).unwrap_or_else(|error| {
+            iroha_logger::warn!(height, %error, "failed to read local DA proposal queue");
+            None
+        })
+    } else {
+        None
+    };
     drop(view);
     let mut execution_context = BlockExecutionContextBundle::new(contexts);
     if !merges.merges.is_empty() {
@@ -599,8 +626,14 @@ fn build_at(
             merged_count: 0,
         });
     }
+    let (da_commitments, da_pins) = match da {
+        Some((records, pins)) => (Some(records), Some(pins)),
+        None => (None, None),
+    };
     let builder = BlockBuilder::new_with_time_source(accepted, time_source)
         .chain(assembly.view, Some(assembly.parent))
+        .with_da_commitments(da_commitments)
+        .with_da_pin_intents(da_pins)
         .with_da_proof_policies(Some(crate::da::active_proof_policy_bundle_at_height(
             &nexus, height,
         )))
@@ -699,6 +732,7 @@ pub(crate) fn decode_prepared(
     };
     use iroha_data_model::consensus::{NposPenaltyActionsCustodyError, ParentServiceCustodyError};
     use iroha_data_model::da::commitment::{DaCommitmentCustodyError, DaProofPolicyCustodyError};
+    use iroha_data_model::da::pin_intent::DaPinIntentCustodyError;
     use norito::core::{PreparedDecodeError, SequenceSpan};
     let block = decoder
         .decode(
@@ -720,6 +754,13 @@ pub(crate) fn decode_prepared(
                     | PreparedSignatureBlockError::PenaltyActions(
                         NposPenaltyActionsCustodyError::Decode(_)
                             | NposPenaltyActionsCustodyError::Controller(_)
+                    )
+                    | PreparedSignatureBlockError::PinIntents(
+                        DaPinIntentCustodyError::Decode(_)
+                            | DaPinIntentCustodyError::Controller(_)
+                            | DaPinIntentCustodyError::Signature(
+                                iroha_crypto::PreparedCryptoDecodeError::Signature(_)
+                            )
                     )
                     | PreparedSignatureBlockError::Commitments(
                         DaCommitmentCustodyError::Decode(_)
@@ -796,6 +837,18 @@ pub fn select(
     merges: &MergeProposal,
     wall_time: Duration,
 ) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
+    select_with_input_limit(view, queue, max_bytes, usize::MAX, merges, wall_time)
+}
+
+/// Pack fresh optional inputs within the measured execution hint after reserving mandatory merges.
+pub(super) fn select_with_input_limit(
+    view: &crate::state::StateView<'_>,
+    queue: &std::sync::Arc<Queue>,
+    max_bytes: usize,
+    input_limit: usize,
+    merges: &MergeProposal,
+    wall_time: Duration,
+) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
     use crate::smartcontracts::isi::sccp::admission::{
         SccpExemptBlockBudgetV1, SccpExemptClassV1, exempt_class_of_entrypoint,
     };
@@ -810,6 +863,7 @@ pub fn select(
     let max_transactions = usize::try_from(block_parameters.max_transactions().get())
         .unwrap_or(usize::MAX)
         .min(fastpq_inputs)
+        .min(input_limit)
         .saturating_sub(merges.transactions);
     let Some(pending) = queue.bounded_pending_inputs(view, MAX_QUEUE_SCAN) else {
         return Ok(Vec::new());
@@ -889,8 +943,12 @@ pub fn select(
             future_input = true;
             continue;
         }
-        let class =
-            exempt_class_of_entrypoint(view.world(), transaction.entrypoint(), committed_time_ms);
+        let class = exempt_class_of_entrypoint(
+            view.world(),
+            transaction.entrypoint(),
+            committed_time_ms,
+            height,
+        );
         if keepalive::payload(transaction.entrypoint())
             .is_some_and(|payload| keepalive::count(&payload.instructions) != 0)
             && newest_keepalive != Some(transaction.hash_as_entrypoint())

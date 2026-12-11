@@ -30,7 +30,8 @@ function splitEnvelope(value) {
   return fields;
 }
 const [signature, payload, multisig] = splitEnvelope(canonicalEnvelope);
-const envelope = (payloadValue = payload, multisigValue = multisig) => Buffer.concat([Buffer.of(1), field(signature), field(payloadValue), field(multisigValue)]);
+const envelope = (payloadValue = payload, multisigValue = multisig, signatureValue = signature) =>
+  Buffer.concat([Buffer.of(1), field(signatureValue), field(payloadValue), field(multisigValue)]);
 assert.deepEqual(envelope(), canonicalEnvelope);
 
 test('transfer-only hashing rejects execution-sized payloads before parsing their contents', () => {
@@ -43,6 +44,21 @@ test('transfer-only hashing rejects execution-sized payloads before parsing thei
       return true;
     },
   );
+});
+
+test('transfer-only and general hash reject a canonically framed short Ed25519 signature', () => {
+  const count = Buffer.alloc(8);
+  count.writeBigUInt64LE(63n);
+  const shortSignature = field(Buffer.concat([count, ...Array.from({ length: 63 }, () => field(Buffer.of(0)))]));
+  const signed = envelope(payload, multisig, shortSignature);
+
+  for (const hash of [browserSignedTransactionHashHex, _browserSignedTransferTransactionHashHex]) {
+    assert.throws(() => hash(signed, 753), {
+      name: 'BrowserTransactionCodecError',
+      code: 'malformed_signed_transaction',
+      message: 'signed transaction signature length does not match its controller',
+    });
+  }
 });
 
 const wrongVersion = Buffer.from(canonicalEnvelope); wrongVersion[0] = 2;

@@ -1,11 +1,19 @@
 //! Aggregated CLI entry point for SoraFS packaging helpers.
 #![allow(unexpected_cfgs)]
+#[path = "sorafs_cli/deploy_da.rs"]
+mod deploy_da;
+#[path = "sorafs_cli/deploy_prepared.rs"]
+mod deploy_prepared;
 #[path = "sorafs_cli/deploy_publication.rs"]
 mod deploy_publication;
 #[path = "sorafs_cli/fetch_spool.rs"]
 mod fetch_spool;
 #[path = "sorafs_cli/pdp.rs"]
 mod pdp;
+#[path = "sorafs_cli/recover_da.rs"]
+mod recover_da;
+#[path = "sorafs_cli/source_payload.rs"]
+mod source_payload;
 use base64::{
     Engine,
     engine::general_purpose::{
@@ -59,12 +67,13 @@ use reqwest::{
     redirect::Policy as RedirectPolicy,
 };
 use sha3::{Digest, Sha3_256};
+#[cfg(test)]
+use sorafs_car::compute_por_root;
 use sorafs_car::set_no_follow_flag;
 use sorafs_car::{
     CarBuildPlan, CarChunk, CarStreamingWriter, CarVerifier, CarWriteError, ChunkFetchSpec,
     FileEntry, FilePlan, StoredChunk,
     chunker_registry::{self, ChunkerProfileDescriptor},
-    compute_por_root,
     fetch_plan::{chunk_fetch_plan_from_json, chunk_fetch_plan_to_string},
     gateway::{GatewayFetchConfig, GatewayFetchContext, GatewayProviderInput},
     multi_fetch::{ProviderMetadata, RangeCapability, StreamBudget},
@@ -185,6 +194,9 @@ const REPUTATION_HEADER_ACCOUNT: &str = "X-Iroha-Account";
 const REPUTATION_HEADER_SIGNATURE: &str = "X-Iroha-Signature";
 const REPUTATION_HEADER_TIMESTAMP_MS: &str = "X-Iroha-Timestamp-Ms";
 const REPUTATION_HEADER_NONCE: &str = "X-Iroha-Nonce";
+/// Single-key signer of a canonical request (`specs/account_id_commitment.md`
+/// section 6.3).
+const REPUTATION_HEADER_PUBLIC_KEY: &str = "X-Iroha-Public-Key";
 fn parse_u32_arg(flag: &str, raw: &str, context: &str) -> Result<u32, String> {
     require_canonical_unsigned_decimal(flag, raw, context)?;
     raw.parse::<u32>()
@@ -204,19 +216,6 @@ fn parse_i32_arg(flag: &str, raw: &str, context: &str) -> Result<i32, String> {
     require_canonical_signed_decimal(flag, raw, context)?;
     raw.parse::<i32>()
         .map_err(|err| format!("failed to parse `{flag}` for `{context}`: {err}"))
-}
-#[cfg(test)]
-fn parse_decimal_arg(flag: &str, raw: &str, ctx: &str) -> Result<rust_decimal::Decimal, String> {
-    require_canonical_decimal_token(flag, raw, ctx)?;
-    let value = raw
-        .parse::<rust_decimal::Decimal>()
-        .map_err(|err| format!("failed to parse `{flag}` for `{ctx}`: {err}"))?;
-    if value.to_string() != raw {
-        return Err(format!(
-            "failed to parse `{flag}` for `{ctx}`: value must be a canonical decimal"
-        ));
-    }
-    Ok(value)
 }
 fn require_canonical_unsigned_decimal(flag: &str, raw: &str, context: &str) -> Result<(), String> {
     let digits = raw.as_bytes();
@@ -245,38 +244,6 @@ fn require_canonical_signed_decimal(flag: &str, raw: &str, context: &str) -> Res
     {
         return Err(format!(
             "failed to parse `{flag}` for `{context}`: value must be a canonical signed decimal integer"
-        ));
-    }
-    Ok(())
-}
-#[cfg(test)]
-fn require_canonical_decimal_token(flag: &str, raw: &str, context: &str) -> Result<(), String> {
-    if raw.is_empty() || raw.trim() != raw || raw.starts_with('+') {
-        return Err(format!(
-            "failed to parse `{flag}` for `{context}`: value must be a canonical decimal"
-        ));
-    }
-    let body = raw.strip_prefix('-').unwrap_or(raw);
-    let (integer, fractional) = match body.split_once('.') {
-        Some((integer, fractional)) => {
-            if body.matches('.').count() != 1 || fractional.is_empty() || fractional.ends_with('0')
-            {
-                return Err(format!(
-                    "failed to parse `{flag}` for `{context}`: value must be a canonical decimal"
-                ));
-            }
-            (integer, Some(fractional))
-        }
-        None => (body, None),
-    };
-    if integer.is_empty()
-        || !integer.as_bytes().iter().all(u8::is_ascii_digit)
-        || (integer.len() > 1 && integer.as_bytes()[0] == b'0')
-        || fractional.is_some_and(|digits| !digits.as_bytes().iter().all(u8::is_ascii_digit))
-        || (raw.starts_with('-') && integer == "0" && fractional.is_none())
-    {
-        return Err(format!(
-            "failed to parse `{flag}` for `{context}`: value must be a canonical decimal"
         ));
     }
     Ok(())
@@ -384,10 +351,12 @@ fn run() -> Result<(), String> {
                 "build" => manifest_build(args.collect()),
                 "submit" => manifest_submit(args.collect()),
                 "proposal" => manifest_proposal(args.collect()),
+                "retire-instruction" => manifest_retire_instruction(args.collect()),
                 _ => Err(usage()),
             }
         }
         "deploy" => deploy(args.collect()),
+        "da-recover" => recover_da::run(args.collect()),
         "fetch" => fetch_gateway(args.collect()),
         "pdp" => pdp::run(args.collect()),
         "proof" => {
@@ -556,32 +525,14 @@ fn car_pack(raw_args: Vec<String>) -> Result<(), String> {
     let descriptor = chunker_registry::lookup_by_handle(handle).ok_or_else(|| {
         format!("unknown chunker profile handle `{handle}`; see `sorafs_manifest_builder --list-chunker-profiles` for options")
     })?;
-    let metadata =
-        fs::metadata(&input_path).map_err(|err| format!("failed to stat input: {err}"))?;
-    if metadata.is_dir() {
-        build_from_directory(
-            &input_path,
-            descriptor,
-            &car_path,
-            plan_out.as_ref(),
-            summary_out.as_ref(),
-            handle,
-        )
-    } else if metadata.is_file() {
-        build_from_file(
-            &input_path,
-            descriptor,
-            &car_path,
-            plan_out.as_ref(),
-            summary_out.as_ref(),
-            handle,
-        )
-    } else {
-        Err(format!(
-            "input `{}` is neither a regular file nor directory",
-            input_path.display()
-        ))
-    }
+    emit_car_and_artifacts(
+        &input_path,
+        descriptor,
+        handle,
+        &car_path,
+        plan_out.as_ref(),
+        summary_out.as_ref(),
+    )
 }
 struct DeployClientConfig {
     torii_url: Option<String>,
@@ -593,7 +544,7 @@ struct DeployClientConfig {
 }
 struct DeployPackArtifacts {
     plan: CarBuildPlan,
-    payload: Vec<u8>,
+    payload: deploy_prepared::DeployPayload,
     manifest: ManifestV1,
     manifest_digest_hex: String,
     root_cid_hex: String,
@@ -621,6 +572,7 @@ struct ManifestRegisterSubmission {
     response_bytes: Vec<u8>,
     response_value: Value,
     submission_mode: &'static str,
+    transaction_hash: iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
 }
 struct ManifestSubmitRequest<'a> {
     client: &'a HttpClient,
@@ -631,8 +583,13 @@ struct ManifestSubmitRequest<'a> {
     alias_inputs: Option<&'a AliasInputs>,
 }
 fn deploy(raw_args: Vec<String>) -> Result<(), String> {
+    let mut da_source: Option<PathBuf> = None;
+    let mut prepared_path: Option<PathBuf> = None;
+    let mut prepared_digest: Option<String> = None;
     let mut finality_checkpoint: Option<PathBuf> = None;
     let mut provider_urls = Vec::new();
+    let mut client_deadline = deploy_publication::PUBLICATION_TIMEOUT;
+    let mut staged_provider_limit: Option<usize> = None;
     let mut payload_path: Option<PathBuf> = None;
     let mut client_config_path: Option<PathBuf> = None;
     let mut torii_url_override: Option<String> = None;
@@ -650,8 +607,23 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
             .split_once('=')
             .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
         match key {
+            "--da-source" => da_source = Some(PathBuf::from(value)),
+            "--prepared-package" => prepared_path = Some(PathBuf::from(value)),
+            "--prepared-package-blake3-hex" => prepared_digest = Some(value.to_owned()),
             "--finality-checkpoint" => finality_checkpoint = Some(PathBuf::from(value)),
             "--provider-url" => provider_urls.push(value.to_owned()),
+            "--client-deadline-secs" => {
+                client_deadline = deploy_publication::parse_client_deadline(value)?;
+            }
+            "--stage-providers" => {
+                staged_provider_limit = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|limit| *limit != 0)
+                        .ok_or_else(|| "--stage-providers must be a positive integer".to_owned())?,
+                );
+            }
             "--payload" => payload_path = Some(PathBuf::from(value)),
             "--client-config" => client_config_path = Some(PathBuf::from(value)),
             "--torii-url" => torii_url_override = Some(value.to_string()),
@@ -666,18 +638,42 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
             }
         }
     }
-    let payload_path = payload_path
-        .ok_or_else(|| "missing required `--payload=PATH` for `sorafs_cli deploy`".to_string())?;
+    if da_source.is_some()
+        && (prepared_path.is_some() || prepared_digest.is_some() || payload_path.is_some())
+    {
+        return Err("select exactly one deployment source".into());
+    }
+    let prepared =
+        deploy_prepared::select(prepared_path, prepared_digest, payload_path.as_deref())?;
     let client_config_path = client_config_path.ok_or_else(|| {
         "missing required `--client-config=PATH` for `sorafs_cli deploy`".to_string()
     })?;
     let client_config = load_deploy_client_config(&client_config_path)?;
+    // Account literals inside JSON request and response bodies (the `/v1/fees/quote` draft and
+    // its quote) use the I105 discriminant in scope. Bind this config's network for the whole
+    // deployment, or the SORA mainnet default is encoded and other networks refuse the payload.
+    let _chain_discriminant = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+        client_config.chain_discriminant,
+    );
     let finality_checkpoint = finality_checkpoint.ok_or_else(|| "deploy requires --finality-checkpoint=PATH containing an independently trusted canonical SumeragiFinalityCheckpoint for the configured network and chain".to_owned())?;
-    let checkpoint = deploy_publication::load_checkpoint(
+    let (checkpoint, tip) = deploy_publication::load_checkpoint(
         &finality_checkpoint,
         &client_config.network_id,
         &client_config.chain_id,
     )?;
+    let da_package = da_source
+        .as_deref()
+        .map(|path| deploy_da::prepare(path, &tip, &client_config))
+        .transpose()?;
+    drop(tip);
+    let payload_path = payload_path
+        .or_else(|| prepared.as_ref().map(|value| value.payload_path()))
+        .or_else(|| {
+            da_package
+                .as_ref()
+                .map(|package| package.directory.path().to_owned())
+        })
+        .ok_or_else(|| "deploy requires --payload, --prepared-package or --da-source".to_owned())?;
     let torii_url = torii_url_override
         .or(client_config.torii_url.clone())
         .ok_or_else(|| {
@@ -689,6 +685,7 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
     deploy_publication::endpoint(&torii_base_url, "v1/sorafs/publish/prepare")?;
     let deploy_name = sanitize_deploy_name(
         name.as_deref()
+            .or_else(|| da_package.as_ref().map(|package| package.ticket.as_str()))
             .or_else(|| payload_path.file_name().and_then(|name| name.to_str()))
             .unwrap_or("payload"),
     );
@@ -722,22 +719,39 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|err| format!("failed to construct HTTP client: {err}"))?;
-    let artifacts = build_deploy_artifacts(
-        &payload_path,
-        &car_path,
-        &plan_path,
-        &pack_summary_path,
-        &manifest_path,
-        &manifest_json_path,
-    );
+    let artifacts = if let Some(prepared) = prepared.as_ref() {
+        prepared.load()
+    } else {
+        build_deploy_artifacts(
+            &payload_path,
+            &car_path,
+            &plan_path,
+            &pack_summary_path,
+            &manifest_path,
+            &manifest_json_path,
+            da_package.as_ref().map(|package| package.policy),
+        )
+    };
     let mut receipt = Map::new();
     insert_value!(receipt["name"] = deploy_name.clone());
-    insert_value!(receipt["payload_path"] = payload_path.display().to_string());
+    insert_value!(
+        receipt["payload_path"] = da_source
+            .as_ref()
+            .unwrap_or(&payload_path)
+            .display()
+            .to_string()
+    );
+    if let Some(package) = &da_package {
+        insert_value!(receipt["da_storage_ticket"] = package.ticket.clone());
+        insert_value!(receipt["da_manifest_hash"] = package.manifest_hash.clone());
+        insert_value!(receipt["da_block_height"] = checkpoint.height());
+        insert_value!(receipt["da_block_hash"] = checkpoint.block_hash().to_string());
+    }
     insert_value!(receipt["client_config_path"] = client_config_path.display().to_string());
     insert_value!(receipt["torii_url"] = torii_url.clone());
     insert_value!(receipt["out_dir"] = out_dir.display().to_string());
     insert_value!(receipt["receipt_path"] = receipt_path.display().to_string());
-    let artifacts = match artifacts {
+    let mut artifacts = match artifacts {
         Ok(artifacts) => artifacts,
         Err(err) => {
             errors.push(err);
@@ -756,15 +770,17 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
     insert_value!(receipt["payload_bytes"] = artifacts.manifest.content_length);
     insert_value!(receipt["payload_kind"] = artifacts.payload_kind);
     let mut artifact_paths = Map::new();
-    insert_value!(artifact_paths["car"] = car_path.display().to_string());
-    insert_value!(artifact_paths["plan_json"] = plan_path.display().to_string());
-    insert_value!(artifact_paths["pack_summary_json"] = pack_summary_path.display().to_string());
-    insert_value!(artifact_paths["manifest_to"] = manifest_path.display().to_string());
-    insert_value!(artifact_paths["manifest_json"] = manifest_json_path.display().to_string());
-    insert_value!(
-        artifact_paths["pin_register_response"] = register_response_path.display().to_string()
-    );
-    insert_json!(receipt["artifacts"] = Value::Object(artifact_paths));
+    if let Some(prepared) = prepared.as_ref() {
+        insert_json!(artifact_paths["prepared_package"] = prepared.receipt());
+    } else {
+        insert_value!(artifact_paths["car"] = car_path.display().to_string());
+        insert_value!(artifact_paths["plan_json"] = plan_path.display().to_string());
+        insert_value!(
+            artifact_paths["pack_summary_json"] = pack_summary_path.display().to_string()
+        );
+        insert_value!(artifact_paths["manifest_to"] = manifest_path.display().to_string());
+        insert_value!(artifact_paths["manifest_json"] = manifest_json_path.display().to_string());
+    }
     let authority = AccountId::new(client_config.public_key.clone());
     let authority_literal =
         authority_payload_literal(&authority, Some(client_config.chain_discriminant))?;
@@ -776,14 +792,47 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
         private_key: &client_config.private_key,
         alias_inputs: None,
     };
-    let registration = submit_pin_register(&submit_request, &artifacts.manifest, None);
+    let session = deploy_publication::PublicationSession::begin(
+        &client,
+        &torii_base_url,
+        &client_config,
+        client_deadline,
+    );
+    let registration = deploy_publication::register_if_absent(
+        session,
+        &submit_request,
+        &artifacts.manifest,
+        &out_dir,
+    );
     let mut registration_summary = Map::new();
     insert_value!(registration_summary["authority"] = authority_literal);
-    insert_value!(
-        registration_summary["response_path"] = register_response_path.display().to_string()
-    );
+    let mut registration_hash = None;
     let paid_pin_fee = match registration {
-        Ok(response) => {
+        Ok(deploy_publication::Registration::Existing) => {
+            insert_value!(registration_summary["submission_mode"] = "existing_pin");
+            insert_value!(registration_summary["success"] = true);
+            Value::Null
+        }
+        Ok(deploy_publication::Registration::Observed(hash)) => {
+            registration_hash = Some(hash);
+            insert_value!(registration_summary["transaction_hash"] = hash.to_string());
+            insert_value!(registration_summary["submission_mode"] = "retained_transaction");
+            insert_value!(registration_summary["success"] = true);
+            Value::Null
+        }
+        Ok(deploy_publication::Registration::Submitted(response)) => {
+            insert_value!(
+                registration_summary["transaction_hash"] = response.transaction_hash.to_string()
+            );
+            insert_value!(
+                artifact_paths["pin_register_response"] =
+                    register_response_path.display().to_string()
+            );
+            insert_value!(
+                registration_summary["response_path"] =
+                    register_response_path.display().to_string()
+            );
+            registration_hash = Some(response.transaction_hash);
             write_bytes(&register_response_path, &response.response_bytes)?;
             let registration_ok = response.status.is_success();
             insert_value!(registration_summary["status"] = response.status.as_u16() as u64);
@@ -808,6 +857,7 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
             Value::Null
         }
     };
+    insert_json!(receipt["artifacts"] = Value::Object(artifact_paths));
     insert_json!(receipt["registration"] = Value::Object(registration_summary));
     // Submission HTTP is not a finalized fee receipt. Keep the endpoint's claim explicitly
     // labelled until a native finalized-ledger proof authenticates the exact transaction.
@@ -846,12 +896,14 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
     insert_json!(receipt["peer_discovery"] = Value::Object(discovery_json));
     let publication = if errors.is_empty() {
         deploy_publication::qualify(
-            &client,
-            &torii_base_url,
-            &client_config,
-            &artifacts,
+            session,
+            &mut artifacts,
+            registration_hash,
             checkpoint,
-            &provider_urls,
+            &deploy_publication::SourceSupply {
+                endpoints: &provider_urls,
+                staged_provider_limit,
+            },
             &out_dir,
         )
     } else {
@@ -1012,67 +1064,27 @@ fn build_deploy_artifacts(
     pack_summary_path: &Path,
     manifest_path: &Path,
     manifest_json_path: &Path,
+    negotiated_policy: Option<PinPolicy>,
 ) -> Result<DeployPackArtifacts, String> {
     let handle = DEFAULT_CHUNKER_HANDLE;
     let descriptor = chunker_registry::lookup_by_handle(handle).ok_or_else(|| {
         format!("unknown chunker profile handle `{handle}`; refresh the SoraFS chunker registry")
     })?;
-    let metadata = fs::metadata(payload_path)
-        .map_err(|err| format!("failed to stat payload `{}`: {err}", payload_path.display()))?;
-    let (input_summary, mut plan, payload_cursor): (InputSummary, CarBuildPlan, Cursor<Vec<u8>>) =
-        if metadata.is_dir() {
-            let (plan, payload) =
-                CarBuildPlan::from_directory_with_profile(payload_path, descriptor.profile)
-                    .map_err(|err| format!("failed to build directory payload plan: {err}"))?;
-            (
-                InputSummary::Directory {
-                    path: payload_path.to_path_buf(),
-                    file_count: plan.files.len() as u64,
-                },
-                plan,
-                Cursor::new(payload),
-            )
-        } else if metadata.is_file() {
-            let payload =
-                read_file_bounded(payload_path, PREPARED_STORAGE_MAX_PAYLOAD_BYTES, "payload")?;
-            let plan = CarBuildPlan::single_file_with_profile(&payload, descriptor.profile)
-                .map_err(|err| format!("failed to chunk payload: {err}"))?;
-            (
-                InputSummary::File {
-                    path: payload_path.to_path_buf(),
-                    bytes: payload.len() as u64,
-                },
-                plan,
-                Cursor::new(payload),
-            )
-        } else {
-            return Err(format!(
-                "payload `{}` is neither a regular file nor directory",
-                payload_path.display()
-            ));
-        };
-    let car_file = open_output_file(car_path)?;
-    let mut writer = BufWriter::new(car_file);
-    let mut payload_reader = payload_cursor;
-    let por_root = compute_por_root(payload_reader.get_ref(), &plan)
-        .map_err(|err| format!("failed to derive payload PoR root: {err}"))?;
-    let stats = CarStreamingWriter::new(&plan)
-        .write_from_reader(&mut payload_reader, &mut writer)
-        .map_err(format_car_error)?;
-    writer
-        .flush()
-        .map_err(|err| format!("failed to flush `{}`: {err}", car_path.display()))?;
-    let plan_specs = plan
+    let mut input = source_payload::open(payload_path, descriptor.profile)?;
+    let por_root = source_payload::por_root(&mut input)?;
+    let stats = source_payload::write_car(&mut input, car_path)?;
+    let plan_specs = input
+        .plan
         .try_chunk_fetch_specs()
         .map_err(|err| format!("failed to derive chunk fetch plan: {err}"))?;
-    let plan_json = chunk_fetch_plan_to_string(&plan)
+    let plan_json = chunk_fetch_plan_to_string(&input.plan)
         .map_err(|err| format!("failed to render chunk plan JSON: {err}"))?;
     write_text(plan_path, plan_json.as_bytes())?;
     let pack_summary = render_summary(
-        &input_summary,
+        &source_payload::summary(payload_path, &input),
         descriptor,
         handle,
-        &plan,
+        &input.plan,
         &stats,
         por_root,
         car_path,
@@ -1098,18 +1110,21 @@ fn build_deploy_artifacts(
         .chunking_profile(chunking_profile)
         .chunk_digest_sha3_256(chunk_digest_sha3)
         .por_root(por_root)
-        .content_length(plan.content_length)
+        .content_length(input.plan.content_length)
         .car_digest(car_digest)
         .car_size(stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 1,
-            storage_class: StorageClass::Hot,
-            retention_epoch: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| "system clock precedes Unix epoch".to_owned())?
-                .as_secs()
-                .checked_add(86_400)
-                .ok_or_else(|| "retention deadline overflow".to_owned())?,
+        .pin_policy(match negotiated_policy {
+            Some(policy) => policy,
+            None => PinPolicy {
+                min_replicas: 1,
+                storage_class: StorageClass::Hot,
+                retention_epoch: deploy_publication::default_deploy_retention_epoch(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| "system clock precedes Unix epoch".to_owned())?
+                        .as_secs(),
+                )?,
+            },
         })
         .build()
         .map_err(format_manifest_error)?;
@@ -1125,83 +1140,96 @@ fn build_deploy_artifacts(
     let manifest_digest = manifest
         .digest()
         .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
-    let (payload_bytes, storage_files, payload_kind) =
-        load_prepared_storage_payload(payload_path, &manifest)?;
-    let gateway_expectations =
-        build_gateway_expectations(storage_files.as_deref(), &payload_bytes)?;
-    let payload_digest_hex = hex_encode(blake3_hash(&payload_bytes).as_bytes());
-    let root_cid_hex = hex_encode(&root_cid);
-    let root_cid_base32 = encode_content_cid_base32(&root_cid);
-    plan.chunks.shrink_to_fit();
+    // Publication and gateway checks use this verified source; a later change refuses.
+    source_payload::verify(&manifest, &mut input)?;
+    let gateway_expectations = source_payload::gateway_expectations(&input);
+    let payload_kind = source_payload::kind(&input);
     Ok(DeployPackArtifacts {
-        plan,
-        payload: payload_bytes,
+        payload_digest_hex: hex_encode(input.plan.payload_digest.as_bytes()),
+        plan: input.plan,
+        payload: deploy_prepared::DeployPayload::Source(Box::new(input.payload)),
         manifest,
         manifest_digest_hex: hex_encode(manifest_digest.as_bytes()),
-        root_cid_hex,
-        root_cid_base32,
+        root_cid_hex: hex_encode(&root_cid),
+        root_cid_base32: encode_content_cid_base32(&root_cid),
         gateway_expectations,
         payload_kind,
-        payload_digest_hex,
     })
 }
-fn build_gateway_expectations(
-    files: Option<&[StorageFileEntryOwned]>,
-    payload_bytes: &[u8],
-) -> Result<Vec<GatewayExpectation>, String> {
-    if let Some(entries) = files {
-        if entries.windows(2).any(|pair| pair[0].path >= pair[1].path) {
-            return Err("prepared file inventory is not in canonical path order".to_owned());
-        }
-        let mut expectations = Vec::new();
-        let mut offset = 0_usize;
-        for entry in entries {
-            let size = usize::try_from(entry.size)
-                .map_err(|_| "prepared file size exceeds host limits".to_owned())?;
-            let end = offset
-                .checked_add(size)
-                .ok_or_else(|| "prepared file offset overflow".to_owned())?;
-            let bytes = payload_bytes
-                .get(offset..end)
-                .ok_or_else(|| "prepared file inventory exceeds payload".to_owned())?;
-            let expected = GatewayExpectation {
-                path: Some(entry.path.clone()),
-                bytes: entry.size,
-                blake3_hex: hex_encode(blake3_hash(bytes).as_bytes()),
-            };
-            if entry.path.as_slice() == ["index.html"] {
-                expectations.insert(
-                    0,
-                    GatewayExpectation {
-                        path: None,
-                        ..expected.clone()
-                    },
+/// Print the `iroha tx prepare` stdin JSON that retires one registered manifest digest.
+///
+/// Offline only: nothing is signed or sent. The pin registry accepts the retirement only from the
+/// manifest's authenticated submitter, and refuses it for a manifest whose automatic replication
+/// order already completed before its retention epoch.
+fn manifest_retire_instruction(raw_args: Vec<String>) -> Result<(), String> {
+    println!("{}", retire_instruction_json(raw_args)?);
+    Ok(())
+}
+/// The pin registry's bound on a recorded retirement reason.
+const RETIREMENT_REASON_MAX_BYTES: usize = 1024;
+fn retire_instruction_json(raw_args: Vec<String>) -> Result<String, String> {
+    let mut digest: Option<[u8; 32]> = None;
+    let mut reason: Option<String> = None;
+    for arg in raw_args {
+        let (key, value) = arg
+            .split_once('=')
+            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        match key {
+            "--manifest-digest-hex" => {
+                digest = Some(
+                    hex::decode(value)
+                        .ok()
+                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                        .ok_or_else(|| "--manifest-digest-hex must be 32-byte hex".to_owned())?,
                 );
             }
-            expectations.push(expected);
-            offset = end;
+            "--reason" => reason = Some(value.to_owned()),
+            _ => {
+                return Err(format!(
+                    "unknown manifest retire-instruction argument `{key}`"
+                ));
+            }
         }
-        if offset != payload_bytes.len() {
-            return Err("prepared file inventory does not cover the payload".to_owned());
-        }
-        return Ok(expectations);
     }
-    Ok(vec![GatewayExpectation {
-        path: None,
-        bytes: payload_bytes.len() as u64,
-        blake3_hex: hex_encode(blake3_hash(payload_bytes).as_bytes()),
-    }])
+    let digest = digest.ok_or_else(|| "--manifest-digest-hex is required".to_owned())?;
+    if digest == [0; 32] {
+        return Err("manifest digest must not be zero".to_owned());
+    }
+    // The canonical journal submits this exactly once; refuse offline a reason the registry
+    // would refuse on execution.
+    if let Some(reason) = reason.as_deref()
+        && (reason.is_empty()
+            || reason.len() > RETIREMENT_REASON_MAX_BYTES
+            || reason != reason.trim()
+            || reason.chars().any(char::is_control))
+    {
+        return Err(format!(
+            "--reason must be non-empty, trimmed, control-free UTF-8 of at most {RETIREMENT_REASON_MAX_BYTES} bytes"
+        ));
+    }
+    let instruction: iroha_data_model::isi::InstructionBox =
+        iroha_data_model::isi::sorafs::RetirePinManifest {
+            digest: ManifestDigest::new(digest),
+            reason,
+        }
+        .into();
+    norito::json::to_json(&vec![instruction])
+        .map_err(|err| format!("failed to encode retire instruction: {err}"))
 }
 fn submit_pin_register(
     request: &ManifestSubmitRequest<'_>,
     manifest: &ManifestV1,
     successor_digest: Option<[u8; 32]>,
 ) -> Result<ManifestRegisterSubmission, String> {
-    let endpoint = request
-        .torii_base_url
-        .join("v1/sorafs/pin/register")
-        .map_err(|err| format!("failed to build Torii pin-register endpoint URL: {err}"))?;
-    let requested_endpoint = endpoint.as_str().to_string();
+    let transaction = prepare_pin_registration(request, manifest, successor_digest)?;
+    send_pin_registration(request, &transaction)
+}
+
+fn prepare_pin_registration(
+    request: &ManifestSubmitRequest<'_>,
+    manifest: &ManifestV1,
+    successor_digest: Option<[u8; 32]>,
+) -> Result<iroha_data_model::transaction::SignedTransaction, String> {
     let transaction = build_pin_register_transaction(
         request.network_id,
         request.authority,
@@ -1210,12 +1238,26 @@ fn submit_pin_register(
         request.alias_inputs,
         successor_digest,
     )?;
-    let transaction = deploy_publication::quote_and_sign(
+    deploy_publication::quote_and_sign(
         request.client,
         request.torii_base_url,
         request.private_key,
         transaction.payload().clone(),
-    )?;
+    )
+}
+
+fn send_pin_registration(
+    request: &ManifestSubmitRequest<'_>,
+    transaction: &iroha_data_model::transaction::SignedTransaction,
+) -> Result<ManifestRegisterSubmission, String> {
+    let endpoint = request
+        .torii_base_url
+        .join("v1/sorafs/pin/register")
+        .map_err(|err| format!("failed to build Torii pin-register endpoint URL: {err}"))?;
+    let requested_endpoint = endpoint.as_str().to_string();
+    // Bind later rejection observations to the exact fee-quoted signed input,
+    // never to a server-supplied hash or the unsigned manifest digest.
+    let transaction_hash = transaction.hash();
     let body_bytes = transaction.encode_versioned();
     let response = request
         .client
@@ -1235,6 +1277,7 @@ fn submit_pin_register(
             response_value: decode_response_value_or_text(&response_bytes),
             response_bytes,
             submission_mode: "pin_register_http",
+            transaction_hash,
         });
     }
     let body_text = String::from_utf8_lossy(&response_bytes);
@@ -2654,94 +2697,40 @@ fn por_report(raw_args: Vec<String>) -> Result<(), String> {
     }
     Ok(())
 }
-fn build_from_file(
-    input: &Path,
-    descriptor: &ChunkerProfileDescriptor,
-    car_out: &Path,
-    plan_out: Option<&PathBuf>,
-    summary_out: Option<&PathBuf>,
-    handle: &str,
-) -> Result<(), String> {
-    let payload = fs::read(input)
-        .map_err(|err| format!("failed to read payload `{}`: {err}", input.display()))?;
-    let plan = CarBuildPlan::single_file_with_profile(&payload, descriptor.profile)
-        .map_err(|err| format!("failed to chunk payload: {err}"))?;
-    emit_car_and_artifacts(
-        InputSummary::File {
-            path: input.to_path_buf(),
-            bytes: payload.len() as u64,
-        },
-        descriptor,
-        handle,
-        plan,
-        Cursor::new(payload),
-        car_out,
-        plan_out,
-        summary_out,
-    )
-}
-fn build_from_directory(
-    input: &Path,
-    descriptor: &ChunkerProfileDescriptor,
-    car_out: &Path,
-    plan_out: Option<&PathBuf>,
-    summary_out: Option<&PathBuf>,
-    handle: &str,
-) -> Result<(), String> {
-    let (plan, payload) = CarBuildPlan::from_directory_with_profile(input, descriptor.profile)
-        .map_err(|err| format!("failed to build directory plan: {err}"))?;
-    emit_car_and_artifacts(
-        InputSummary::Directory {
-            path: input.to_path_buf(),
-            file_count: plan.files.len() as u64,
-        },
-        descriptor,
-        handle,
-        plan,
-        Cursor::new(payload),
-        car_out,
-        plan_out,
-        summary_out,
-    )
-}
-#[allow(clippy::too_many_arguments)]
 fn emit_car_and_artifacts(
-    input: InputSummary,
+    path: &Path,
     descriptor: &ChunkerProfileDescriptor,
     handle: &str,
-    mut plan: CarBuildPlan,
-    mut payload: Cursor<Vec<u8>>,
     car_out: &Path,
     plan_out: Option<&PathBuf>,
     summary_out: Option<&PathBuf>,
 ) -> Result<(), String> {
-    let por_root = compute_por_root(payload.get_ref(), &plan)
-        .map_err(|err| format!("failed to derive payload PoR root: {err}"))?;
-    let car_file = open_output_file(car_out)?;
-    let mut writer = BufWriter::new(car_file);
-    let stats = CarStreamingWriter::new(&plan)
-        .write_from_reader(&mut payload, &mut writer)
-        .map_err(format_car_error)?;
-    writer
-        .flush()
-        .map_err(|err| format!("failed to flush `{}`: {err}", car_out.display()))?;
+    let mut input = source_payload::open(path, descriptor.profile)?;
+    let por_root = source_payload::por_root(&mut input)?;
+    let stats = source_payload::write_car(&mut input, car_out)?;
     if stats.chunk_profile != descriptor.profile {
         return Err("emitted CAR used unexpected chunk profile".to_string());
     }
     if let Some(plan_path) = plan_out {
-        let spec_json = chunk_fetch_plan_to_string(&plan)
+        let spec_json = chunk_fetch_plan_to_string(&input.plan)
             .map_err(|err| format!("failed to render chunk plan: {err}"))?;
         write_text(plan_path, spec_json.as_bytes())?;
     }
-    let summary = render_summary(&input, descriptor, handle, &plan, &stats, por_root, car_out)?;
+    let summary = render_summary(
+        &source_payload::summary(path, &input),
+        descriptor,
+        handle,
+        &input.plan,
+        &stats,
+        por_root,
+        car_out,
+    )?;
     let rendered =
         to_string_pretty(&summary).map_err(|err| format!("failed to render summary: {err}"))?;
     println!("{rendered}");
     if let Some(summary_path) = summary_out {
         write_text(summary_path, rendered.as_bytes())?;
     }
-    // Drop payload bytes held in the plan to free memory before returning.
-    plan.chunks.shrink_to_fit();
     Ok(())
 }
 fn render_summary(
@@ -3003,11 +2992,13 @@ fn format_car_error(err: CarWriteError) -> String {
 }
 fn usage() -> String {
     "Usage:
-  sorafs_cli deploy --payload=PATH --client-config=PATH --finality-checkpoint=PATH [--provider-url=URL...] [--torii-url=URL] [--name=NAME] [--out-dir=PATH] [--gateway-base-url=URL] [--no-peer-discovery] [--summary-out=PATH]
+  sorafs_cli da-recover --gateway=URL [--gateway=URL...] --cid=BASE32 --manifest-hash=HEX --output=PATH
+  sorafs_cli deploy (--payload=PATH | --da-source=TICKET_DIRECTORY | --prepared-package=PATH --prepared-package-blake3-hex=HEX32) --client-config=PATH --finality-checkpoint=PATH [--provider-url=URL...] [--client-deadline-secs=N] [--stage-providers=N] [--torii-url=URL] [--name=NAME] [--out-dir=PATH] [--gateway-base-url=URL] [--no-peer-discovery] [--summary-out=PATH]
   sorafs_cli car pack --input=PATH --car-out=PATH [--chunker-handle=HANDLE] [--plan-out=PATH] [--summary-out=PATH]
   sorafs_cli manifest build --summary=PATH --manifest-out=PATH [--manifest-json-out=PATH] [--pin-min-replicas=N] [--pin-storage-class=hot|warm|cold] [--pin-retention-epoch=EPOCH] [--metadata key=value]
   sorafs_cli manifest submit --manifest=PATH --torii-url=URL --network-id=NETWORK_ID (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --authority=ACCOUNT [--network-prefix=U16] (--private-key=KEY | --private-key-file=PATH) [--alias-namespace=NS --alias-name=NAME --alias-proof=PATH] [--successor-of=HEX] [--summary-out=PATH] [--response-out=PATH]
   sorafs_cli manifest proposal --manifest=PATH (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --proposal-out=PATH [--successor-of=HEX] [--alias-hint=TEXT]
+  sorafs_cli manifest retire-instruction --manifest-digest-hex=HEX32 [--reason=TEXT]
   sorafs_cli storage prepare --manifest=PATH --payload=PATH --payload-out=PATH --files-out=PATH [--summary-out=PATH]
   sorafs_cli fetch --plan=PATH --manifest-id=HEX [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=warm|cold] [--orchestrator-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...]
   sorafs_cli proof stream --manifest=PATH (--torii-url=HTTPS_ORIGIN | --gateway-url=HTTPS_URL) --provider-id-hex=HEX32 --bearer-token-env=VAR [--proof-kind=por|pdp|potr] [--challenge-id-hex=HEX32] [--samples=N] [--sample-seed=SEED] [--deadline-ms=N] [--tier=hot|warm|archive] [--nonce-b64=BASE64] [--orchestrator-job-id-hex=HEX16] [--summary-out=PATH] [--governance-evidence-dir=DIR] [--emit-events=true|false]
@@ -14343,9 +14334,6 @@ struct StorageFileEntryOwned {
     path: Vec<String>,
     size: u64,
 }
-type PreparedStoragePayload = (Vec<u8>, Option<Vec<StorageFileEntryOwned>>, &'static str);
-const PREPARED_STORAGE_MAX_PAYLOAD_BYTES: u64 =
-    sorafs_car::DEFAULT_CHUNK_STORE_MAX_ESTIMATED_HEAP_BYTES as u64;
 fn manifest_root_cid_hex(manifest: &ManifestV1) -> Result<String, String> {
     let root_cid = ManifestRootCid::try_from_slice(&manifest.root_cid)
         .map_err(|err| format!("manifest root_cid is not canonical: {err}"))?;
@@ -14451,14 +14439,13 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
         .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
     let manifest_digest_hex = hex_encode(manifest_digest.as_bytes());
     let manifest_id_hex = manifest_root_cid_hex(&manifest)?;
-    let (payload_bytes, files, payload_kind) =
-        load_prepared_storage_payload(&payload_path, &manifest)?;
-    let payload_bytes_len = u64::try_from(payload_bytes.len())
-        .map_err(|_| "payload exceeds host limits".to_string())?;
+    let mut input = source_payload::open_for_manifest(&payload_path, &manifest)?;
+    let files = source_payload::storage_files(&input);
+    let payload_kind = source_payload::kind(&input);
     let payload_file_count = files.as_ref().map_or(0_u64, |entries| {
         u64::try_from(entries.len()).unwrap_or(u64::MAX)
     });
-    write_bytes(&payload_out, &payload_bytes)?;
+    source_payload::write_payload(&mut input, &payload_out)?;
     let files_value = storage_files_to_json_value(files.as_deref());
     let files_rendered = to_string_pretty(&files_value)
         .map_err(|err| format!("failed to render storage files JSON: {err}"))?;
@@ -14469,7 +14456,7 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
     insert_value!(summary["payload_out"] = payload_out.display().to_string());
     insert_value!(summary["files_out"] = files_out.display().to_string());
     insert_value!(summary["payload_kind"] = payload_kind);
-    insert_value!(summary["payload_bytes"] = payload_bytes_len);
+    insert_value!(summary["payload_bytes"] = input.plan.content_length);
     insert_value!(summary["payload_file_count"] = payload_file_count);
     insert_value!(summary["manifest_digest_hex"] = manifest_digest_hex);
     insert_value!(summary["manifest_id_hex"] = manifest_id_hex);
@@ -14484,89 +14471,6 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
     println!("{rendered}");
     if let Some(path) = summary_out {
         write_text(&path, rendered.as_bytes())?;
-    }
-    Ok(())
-}
-fn load_prepared_storage_payload(
-    input: &Path,
-    manifest: &ManifestV1,
-) -> Result<PreparedStoragePayload, String> {
-    let (plan, payload, kind) = load_prepared_storage_plan(input, manifest)?;
-    let files = (kind == "directory").then(|| {
-        plan.files
-            .iter()
-            .map(|file| StorageFileEntryOwned {
-                path: file.path.clone(),
-                size: file.size,
-            })
-            .collect()
-    });
-    Ok((payload, files, kind))
-}
-fn load_prepared_storage_plan(
-    input: &Path,
-    manifest: &ManifestV1,
-) -> Result<(CarBuildPlan, Vec<u8>, &'static str), String> {
-    if manifest.content_length > PREPARED_STORAGE_MAX_PAYLOAD_BYTES {
-        return Err(format!(
-            "manifest payload exceeds the bounded preparation limit ({PREPARED_STORAGE_MAX_PAYLOAD_BYTES} bytes)"
-        ));
-    }
-    let metadata = fs::symlink_metadata(input)
-        .map_err(|err| format!("failed to access payload `{}`: {err}", input.display()))?;
-    let profile = chunk_profile_from_manifest(manifest)?;
-    if metadata.is_dir() {
-        let (plan, payload) = CarBuildPlan::from_directory_with_profile(input, profile)
-            .map_err(|err| format!("failed to build directory payload plan: {err}"))?;
-        validate_prepared_storage_payload(manifest, &plan, &payload)?;
-        return Ok((plan, payload, "directory"));
-    }
-    if metadata.is_file() {
-        let payload = read_file_bounded(input, manifest.content_length, "payload")?;
-        let plan = CarBuildPlan::single_file_with_profile(&payload, profile)
-            .map_err(|err| format!("failed to build file payload plan: {err}"))?;
-        validate_prepared_storage_payload(manifest, &plan, &payload)?;
-        return Ok((plan, payload, "file"));
-    }
-    Err("payload input must be a file or directory".to_string())
-}
-fn validate_prepared_storage_payload(
-    manifest: &ManifestV1,
-    plan: &CarBuildPlan,
-    payload: &[u8],
-) -> Result<(), String> {
-    if manifest.content_length != plan.content_length
-        || manifest.content_length != payload.len() as u64
-    {
-        return Err("payload length does not match the canonical manifest".to_owned());
-    }
-    let specs = plan
-        .try_chunk_fetch_specs()
-        .map_err(|error| format!("invalid prepared chunk plan: {error}"))?;
-    if chunk_digest_sha3_from_specs(&specs) != manifest.chunk_digest_sha3_256 {
-        return Err(
-            "payload chunk-plan commitment does not match the canonical manifest".to_owned(),
-        );
-    }
-    if compute_por_root(payload, plan)
-        .map_err(|error| format!("failed to reproduce prepared PoR root: {error}"))?
-        != manifest.por_root
-    {
-        return Err("payload PoR root does not match the canonical manifest".to_owned());
-    }
-    let mut reader = payload;
-    let stats = CarStreamingWriter::new(plan)
-        .write_from_reader(&mut reader, &mut io::sink())
-        .map_err(format_car_error)?;
-    if stats.root_cids.as_slice() != [manifest.root_cid.clone()]
-        || stats.dag_codec != manifest.dag_codec.0
-        || stats.car_size != manifest.car_size
-        || stats.car_archive_digest.as_bytes() != &manifest.car_digest
-    {
-        return Err(
-            "payload paths, root CID, or canonical CAR commitment do not match the manifest"
-                .to_owned(),
-        );
     }
     Ok(())
 }
@@ -14701,6 +14605,14 @@ fn manifest_proposal(raw_args: Vec<String>) -> Result<(), String> {
     println!("wrote {}", proposal_out.display());
     Ok(())
 }
+/// Commitments reproduced from one complete CAR archive.
+struct VerifiedCar {
+    stats: sorafs_car::CarWriteStats,
+    payload_digest: [u8; 32],
+    chunk_digest: [u8; 32],
+    chunk_count: usize,
+    payload_bytes: u64,
+}
 fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     let mut manifest_path: Option<PathBuf> = None;
     let mut car_path: Option<PathBuf> = None;
@@ -14743,7 +14655,6 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     let manifest_digest = manifest
         .digest()
         .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
-    let car_bytes = read_file_bounded(&car_path, manifest.car_size, "CAR archive")?;
     let mut resolved_plan = if let Some(source) = chunk_plan_source {
         let plan_json = source.read()?;
         let chunker_handle = chunker_handle_from_profile(&manifest.chunking).to_handle();
@@ -14751,41 +14662,58 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     } else {
         None
     };
-    if let Some(path) = payload_path.as_ref() {
+    let verified = if let Some(path) = payload_path.as_ref() {
         // Fetch envelopes bind chunks and complete payload bytes, but do not
-        // contain file paths. Reuse native bounded source acquisition to retain
-        // the full layout, then bind its paths, PoR and exact CAR to the manifest.
-        let (plan, _payload, _) = load_prepared_storage_plan(path, &manifest)?;
+        // contain file paths. Plan the source to recover the full layout, then
+        // bind its paths, PoR and exact CAR to the manifest.
+        let mut input = source_payload::open(path, chunk_profile_from_manifest(&manifest)?)?;
         if let Some(supplied) = resolved_plan.as_ref()
-            && (supplied.plan.payload_digest != plan.payload_digest
-                || supplied.plan.content_length != plan.content_length
-                || supplied.plan.chunks != plan.chunks)
+            && (supplied.plan.payload_digest != input.plan.payload_digest
+                || supplied.plan.content_length != input.plan.content_length
+                || supplied.plan.chunks != input.plan.chunks)
         {
             return Err("chunk plan does not match the authenticated source payload".to_owned());
         }
+        let stats = source_payload::verify_car(&manifest, &mut input, &car_path)?.stats;
+        let verified = VerifiedCar {
+            stats,
+            payload_digest: *input.plan.payload_digest.as_bytes(),
+            chunk_digest: sorafs_car::compute_chunk_plan_digest_sha3(&input.plan.chunks),
+            chunk_count: input.plan.chunks.len(),
+            payload_bytes: input.plan.content_length,
+        };
         resolved_plan = Some(PlanWithHandle {
-            plan,
+            plan: input.plan,
             chunker_handle: chunker_handle_from_profile(&manifest.chunking).to_handle(),
         });
-    }
-    let report = if let Some(plan_with_handle) = resolved_plan.as_ref() {
-        CarVerifier::verify_full_car_with_plan(&manifest, &plan_with_handle.plan, &car_bytes)
+        verified
     } else {
-        CarVerifier::verify_full_car(&manifest, &car_bytes)
-    }
-    .map_err(|err| format!("failed to verify CAR archive: {err}"))?;
-    let payload_digest_hex = hex_encode(report.chunk_store.payload_digest().as_bytes());
-    let chunk_digest_sha3 = chunk_digest_sha3_from_chunks(report.chunk_store.chunks());
-    let chunk_digest_hex = hex_encode(chunk_digest_sha3);
-    let car_payload_digest_hex = hex_encode(report.stats.car_payload_digest.as_bytes());
-    let car_digest_hex = hex_encode(report.stats.car_archive_digest.as_bytes());
+        let car_bytes = read_file_bounded(&car_path, manifest.car_size, "CAR archive")?;
+        let report = if let Some(plan_with_handle) = resolved_plan.as_ref() {
+            CarVerifier::verify_full_car_with_plan(&manifest, &plan_with_handle.plan, &car_bytes)
+        } else {
+            CarVerifier::verify_full_car(&manifest, &car_bytes)
+        }
+        .map_err(|err| format!("failed to verify CAR archive: {err}"))?;
+        VerifiedCar {
+            payload_digest: *report.chunk_store.payload_digest().as_bytes(),
+            chunk_digest: chunk_digest_sha3_from_chunks(report.chunk_store.chunks()),
+            chunk_count: report.chunk_store.chunks().len(),
+            payload_bytes: report.chunk_store.payload_len(),
+            stats: report.stats,
+        }
+    };
+    let payload_digest_hex = hex_encode(verified.payload_digest);
+    let chunk_digest_hex = hex_encode(verified.chunk_digest);
+    let car_payload_digest_hex = hex_encode(verified.stats.car_payload_digest.as_bytes());
+    let car_digest_hex = hex_encode(verified.stats.car_archive_digest.as_bytes());
     let mut summary = Map::new();
     insert_value!(summary["manifest_path"] = manifest_path.display().to_string());
     insert_value!(summary["car_path"] = car_path.display().to_string());
     if let Some(path) = payload_path {
         insert_value!(summary["payload_path"] = path.display().to_string());
     }
-    insert_value!(summary["chunk_count"] = report.chunk_store.chunks().len() as u64);
+    insert_value!(summary["chunk_count"] = verified.chunk_count as u64);
     if let Some(label) = chunk_plan_label {
         insert_value!(summary["chunk_plan_source"] = label);
     }
@@ -14794,13 +14722,13 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
             summary["chunk_plan_chunk_count"] = plan_with_handle.plan.chunks.len() as u64
         );
     }
-    insert_value!(summary["payload_bytes"] = report.chunk_store.payload_len());
+    insert_value!(summary["payload_bytes"] = verified.payload_bytes);
     insert_value!(summary["payload_digest_hex"] = payload_digest_hex);
     insert_value!(summary["chunk_digest_sha3_hex"] = chunk_digest_hex);
     insert_value!(summary["car_payload_digest_hex"] = car_payload_digest_hex);
     insert_value!(summary["car_digest_hex"] = car_digest_hex.clone());
     insert_value!(summary["manifest_car_digest_hex"] = car_digest_hex);
-    insert_value!(summary["car_size"] = report.stats.car_size);
+    insert_value!(summary["car_size"] = verified.stats.car_size);
     insert_value!(
         summary["chunker_handle"] = format!(
             "{}.{}@{}",
@@ -14811,7 +14739,7 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     insert_json!(summary["pin_policy"] = Value::Object(pin_policy_json(&manifest.pin_policy)));
     insert_json!(
         summary["root_cids_hex"] = Value::Array(
-            report
+            verified
                 .stats
                 .root_cids
                 .iter()
@@ -14819,9 +14747,9 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
                 .collect(),
         )
     );
-    insert_value!(summary["dag_codec"] = report.stats.dag_codec);
+    insert_value!(summary["dag_codec"] = verified.stats.dag_codec);
     insert_value!(summary["chunker_profile_id"] = u64::from(manifest.chunking.profile_id.0));
-    insert_value!(summary["car_payload_bytes"] = report.stats.payload_bytes);
+    insert_value!(summary["car_payload_bytes"] = verified.stats.payload_bytes);
     let summary_value = Value::Object(summary);
     let rendered = to_string_pretty(&summary_value)
         .map_err(|err| format!("failed to render summary: {err}"))?;
@@ -14833,11 +14761,14 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
 }
 struct ReputationRequestAuth {
     account_header_value: String,
+    /// `X-Iroha-Public-Key`, present for a single-key account.
+    public_key_header_value: Option<String>,
     network_id: NetworkId,
     key_pair: KeyPair,
 }
 struct ReputationRequestHeaders<'a> {
     account_header_value: &'a str,
+    public_key_header_value: Option<&'a str>,
     signature_base64: String,
     timestamp_ms: u64,
     nonce: String,
@@ -14897,19 +14828,31 @@ fn load_reputation_request_auth(
     let key_pair = KeyPair::from_private_key(private_key).map_err(|_| {
         format!("failed to derive the reputation authentication key for `{context}`")
     })?;
-    let signatory = account.try_signatory().ok_or_else(|| {
-        format!("`--auth-account` must identify a single-key account for `{context}`")
-    })?;
-    if signatory != key_pair.public_key() {
-        return Err(format!(
-            "`--auth-private-key-file` does not control `--auth-account` for `{context}`"
-        ));
+    // The private key must be the single key of the account
+    // (`AccountId::new(key) == account`, `specs/account_id_commitment.md`
+    // section 6.2).
+    match account.bind_signer_key(key_pair.public_key()) {
+        Ok(_) => {}
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            return Err(format!(
+                "`--auth-account` must identify a single-key account for `{context}`"
+            ));
+        }
+        Err(_) => {
+            return Err(format!(
+                "`--auth-private-key-file` does not control `--auth-account` for `{context}`"
+            ));
+        }
     }
     let account_header_value = account
         .to_canonical_hex()
         .map_err(|_| format!("failed to encode `--auth-account` for `{context}`"))?;
+    let public_key_header_value =
+        canonical_request_public_key_header(&account, key_pair.public_key())
+            .map_err(|error| format!("{error} for `{context}`"))?;
     Ok(ReputationRequestAuth {
         account_header_value,
+        public_key_header_value,
         network_id,
         key_pair,
     })
@@ -14938,7 +14881,7 @@ fn parse_reputation_auth_account(raw: &str, context: &str) -> Result<AccountId, 
     let account = address
         .to_account_id()
         .map_err(|_| format!("failed to decode `--auth-account` for `{context}`"))?;
-    if account.try_signatory().is_none() {
+    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
         return Err(format!(
             "`--auth-account` must identify a single-key account for `{context}`"
         ));
@@ -15123,6 +15066,26 @@ where
         .map_err(|_| "OS RNG failed while signing reputation request".to_owned())?;
     Ok(BASE64_URL_SAFE_NO_PAD.encode(nonce))
 }
+/// The `X-Iroha-Public-Key` value of a canonical request that `signer` signs
+/// for `account`: strict padded base64 of the key's canonical bytes without
+/// the algorithm tag, or `None` for a multisig account, which names no single
+/// signing key (`specs/account_id_commitment.md` section 6.3). Torii treats
+/// the header as optional until the account ID cutover.
+fn canonical_request_public_key_header(
+    account: &AccountId,
+    signer: &PublicKey,
+) -> Result<Option<String>, String> {
+    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Ok(None);
+    }
+    let (_, payload) = signer
+        .try_to_bytes()
+        .map_err(|_| "canonical request public key is malformed".to_owned())?;
+    if payload.len() > iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES {
+        return Err("canonical request public key exceeds the V1 bound".to_owned());
+    }
+    Ok(Some(BASE64_STANDARD.encode(payload)))
+}
 fn reputation_request_headers_with_rng_at<'a, R>(
     auth: &'a ReputationRequestAuth,
     endpoint: &Url,
@@ -15140,6 +15103,7 @@ where
         .map_err(|_| "failed to sign reputation request".to_owned())?;
     Ok(ReputationRequestHeaders {
         account_header_value: &auth.account_header_value,
+        public_key_header_value: auth.public_key_header_value.as_deref(),
         signature_base64: BASE64_STANDARD.encode(signature.payload()),
         timestamp_ms,
         nonce,
@@ -15175,8 +15139,17 @@ fn send_reputation_request(
     endpoint: &Url,
     auth: &ReputationRequestAuth,
 ) -> Result<reqwest::blocking::Response, String> {
+    reputation_request(client, endpoint, auth)?
+        .send()
+        .map_err(|_| "reputation request failed".to_owned())
+}
+fn reputation_request(
+    client: &HttpClient,
+    endpoint: &Url,
+    auth: &ReputationRequestAuth,
+) -> Result<reqwest::blocking::RequestBuilder, String> {
     let headers = reputation_request_headers(auth, endpoint)?;
-    client
+    let mut request = client
         .get(endpoint.clone())
         .header("Accept", "application/json")
         .header(ACCEPT_ENCODING, "identity")
@@ -15186,9 +15159,11 @@ fn send_reputation_request(
             REPUTATION_HEADER_TIMESTAMP_MS,
             headers.timestamp_ms.to_string(),
         )
-        .header(REPUTATION_HEADER_NONCE, headers.nonce)
-        .send()
-        .map_err(|_| "reputation request failed".to_owned())
+        .header(REPUTATION_HEADER_NONCE, headers.nonce);
+    if let Some(public_key) = headers.public_key_header_value {
+        request = request.header(REPUTATION_HEADER_PUBLIC_KEY, public_key);
+    }
+    Ok(request)
 }
 fn reject_duplicate_reputation_option(
     seen: &mut BTreeSet<String>,
@@ -19729,7 +19704,7 @@ mod tests {
     use std::{fs, path::Path};
     use tempfile::tempdir;
     include!("sorafs_cli/appeal_verdict_parser_tests.rs");
-    fn sample_manifest() -> ManifestV1 {
+    pub(super) fn sample_manifest() -> ManifestV1 {
         let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
         ManifestBuilder::new()
             .root_cid(sorafs_manifest::canonical_manifest_root_cid([0x01; 32]))
@@ -19918,6 +19893,11 @@ mod tests {
             account_header_value: account
                 .to_canonical_hex()
                 .expect("encode reputation authentication header"),
+            public_key_header_value: canonical_request_public_key_header(
+                &account,
+                key_pair.public_key(),
+            )
+            .expect("encode reputation authentication key header"),
             network_id: fixture_reputation_network_id(),
             key_pair,
         }
@@ -20332,6 +20312,77 @@ mod tests {
         assert_eq!(header.as_bytes(), header_value.as_bytes());
     }
     #[test]
+    fn canonical_request_public_key_header_is_padded_base64_of_the_untagged_key() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let public_key: PublicKey =
+            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+                .parse()
+                .expect("fixture public key");
+        let account = AccountId::new(public_key.clone());
+        assert_eq!(
+            canonical_request_public_key_header(&account, &public_key)
+                .expect("Ed25519 key header")
+                .as_deref(),
+            Some("zn+kbJ3OfqSxJeLja9tj6jMHPnWQrJKBauHoYbcEiwM=")
+        );
+        let ml_dsa = KeyPair::from_seed(vec![0x62; 32], Algorithm::MlDsa);
+        let header = canonical_request_public_key_header(
+            &AccountId::new(ml_dsa.public_key().clone()),
+            ml_dsa.public_key(),
+        )
+        .expect("ML-DSA-65 header")
+        .expect("single-key account");
+        assert_eq!(header.len(), 2_604);
+        assert_eq!(
+            BASE64_STANDARD
+                .decode(header)
+                .expect("strict padded base64"),
+            ml_dsa.public_key().to_bytes().1
+        );
+        let member = MultisigMember::new(public_key.clone(), 1).expect("multisig member");
+        let multisig =
+            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
+        assert_eq!(
+            canonical_request_public_key_header(&multisig, &public_key),
+            Ok(None),
+            "a multisig account names no single signing key"
+        );
+    }
+    #[test]
+    fn reputation_request_names_its_key_only_for_a_single_key_account() {
+        let client = reputation_http_client().expect("hardened reputation client");
+        let endpoint =
+            Url::parse("http://127.0.0.1/v1/sorafs/reputation/latest").expect("endpoint");
+        let mut auth = fixture_reputation_auth(0x34, 369);
+        let expected = auth
+            .public_key_header_value
+            .clone()
+            .expect("a single-key account names its key");
+        let request = reputation_request(&client, &endpoint, &auth)
+            .expect("signed reputation request")
+            .build()
+            .expect("valid reputation request");
+        let sent: Vec<_> = request
+            .headers()
+            .get_all(REPUTATION_HEADER_PUBLIC_KEY)
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect();
+        assert_eq!(sent, [expected.into_bytes()]);
+        // What a multisig account would carry: no key, so no header.
+        auth.public_key_header_value = None;
+        let request = reputation_request(&client, &endpoint, &auth)
+            .expect("signed reputation request")
+            .build()
+            .expect("valid reputation request");
+        assert!(
+            request
+                .headers()
+                .get(REPUTATION_HEADER_PUBLIC_KEY)
+                .is_none()
+        );
+    }
+    #[test]
     fn reputation_auth_uses_fresh_nonce_and_signature_for_each_poll() {
         let auth = fixture_reputation_auth(0x32, 369);
         let first_endpoint =
@@ -20498,6 +20549,24 @@ mod tests {
         ])
         .expect_err("account aliases are retired");
         assert!(error.contains("exact canonical I105 literal"));
+    }
+    #[test]
+    fn reputation_auth_account_must_be_single_key() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let key = fixture_keypair(0x44);
+        let member = MultisigMember::new(key.public_key().clone(), 1).expect("multisig member");
+        let multisig =
+            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
+        let literal = multisig
+            .to_i105_for_discriminant(753)
+            .expect("multisig literal");
+        let error = parse_reputation_auth_account(&literal, "test reputation request")
+            .err()
+            .expect("a multisig account must fail");
+        assert_eq!(
+            error,
+            "`--auth-account` must identify a single-key account for `test reputation request`"
+        );
     }
     #[test]
     fn reputation_auth_private_key_must_match_the_account() {
@@ -20959,6 +21028,70 @@ mod tests {
                 "payload-free event leaked `{forbidden}`"
             );
         }
+    }
+    #[test]
+    fn manifest_retire_instruction_encodes_one_retirement_for_the_canonical_journal() {
+        use iroha_data_model::isi::{InstructionBox, sorafs::RetirePinManifest};
+        let digest = [0x5a; 32];
+        for reason in [Some("superseded: provider ingest dead-lettered"), None] {
+            let mut args = vec![format!("--manifest-digest-hex={}", hex_encode(digest))];
+            args.extend(reason.map(|reason| format!("--reason={reason}")));
+            // `iroha tx prepare` reads exactly this instruction list from stdin.
+            let instructions: Vec<InstructionBox> =
+                norito::json::from_json(&retire_instruction_json(args).expect("encode"))
+                    .expect("journal instruction list");
+            let [instruction] = instructions.as_slice() else {
+                panic!("one retirement instruction");
+            };
+            let retire = instruction
+                .as_any()
+                .downcast_ref::<RetirePinManifest>()
+                .expect("manifest retirement");
+            assert_eq!(retire.digest, ManifestDigest::new(digest));
+            assert_eq!(retire.reason.as_deref(), reason);
+        }
+    }
+
+    #[test]
+    fn manifest_retire_instruction_refuses_what_the_registry_would_refuse() {
+        let digest = format!("--manifest-digest-hex={}", hex_encode([0x5a; 32]));
+        let reason = "--reason must be non-empty, trimmed, control-free";
+        for (args, expected) in [
+            (vec![], "--manifest-digest-hex is required"),
+            (
+                vec![format!("--manifest-digest-hex={}", hex_encode([0; 32]))],
+                "manifest digest must not be zero",
+            ),
+            (
+                vec!["--manifest-digest-hex=abcd".to_owned()],
+                "--manifest-digest-hex must be 32-byte hex",
+            ),
+            (
+                vec![format!("--manifest-digest-hex={}zz", "0".repeat(62))],
+                "--manifest-digest-hex must be 32-byte hex",
+            ),
+            (vec![digest.clone(), "--reason=".to_owned()], reason),
+            (vec![digest.clone(), "--reason= padded".to_owned()], reason),
+            (
+                vec![digest.clone(), "--reason=line\nbreak".to_owned()],
+                reason,
+            ),
+            (
+                vec![digest.clone(), format!("--reason={}", "x".repeat(1025))],
+                reason,
+            ),
+            (
+                vec![digest.clone(), "--submit=yes".to_owned()],
+                "unknown manifest retire-instruction argument `--submit`",
+            ),
+            (vec!["positional".to_owned()], "expected key=value argument"),
+        ] {
+            let error = retire_instruction_json(args).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(
+            retire_instruction_json(vec![digest, format!("--reason={}", "x".repeat(1024))]).is_ok()
+        );
     }
     include!("sorafs_cli/canonical_argument_tests.rs");
 }

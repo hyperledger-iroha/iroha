@@ -3,6 +3,94 @@
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{NetworkId, block::BlockHeader};
 
+/// The forgery input of `specs/account_id_commitment.md` section 4 for `victim`: the same
+/// payload, so the victim's authority, with the attacker's single-key witness and the attacker's
+/// signature over the payload hash.
+///
+/// No builder makes it, because every builder attaches a witness that binds. It reaches a node
+/// decoded, so it is decoded here: from the victim's JSON with the witness replaced by the one
+/// the attacker's own transaction carries, then re-signed by the attacker.
+pub fn forged_witness_transaction(
+    victim: &iroha_data_model::transaction::SignedTransaction,
+    attacker: &iroha_crypto::KeyPair,
+) -> iroha_data_model::transaction::SignedTransaction {
+    use iroha_data_model::transaction::{
+        SignedTransaction, TransactionBuilder, signed::TransactionSignature,
+    };
+    // The witness does not depend on the network, so a genesis victim gets a synthetic one.
+    let own = TransactionBuilder::new(
+        victim
+            .network_id()
+            .copied()
+            .unwrap_or_else(|| synthetic_network_id("forged witness")),
+        iroha_data_model::account::AccountId::new(attacker.public_key().clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .sign(attacker.private_key());
+    let witness = norito::json::to_value(&own)
+        .expect("the attacker's transaction JSON")
+        .as_object()
+        .and_then(|fields| fields.get("authority_witness").cloned())
+        .expect("a signed transaction carries its witness");
+    let mut fields = norito::json::to_value(victim).expect("the victim's transaction JSON");
+    fields
+        .as_object_mut()
+        .expect("signed transaction object")
+        .insert("authority_witness".to_owned(), witness);
+    let mut forged: SignedTransaction =
+        norito::json::from_value(fields).expect("decoding does not check the binding");
+    let signature = iroha_crypto::SignatureOf::try_new(attacker.private_key(), forged.payload())
+        .expect("the attacker signs the victim's payload");
+    forged.set_signature(TransactionSignature(signature));
+    forged
+}
+
+/// `signed` with its witness replaced by the single-key witness `key_text`, a key in the
+/// `PublicKey` multihash spelling that need not be well formed, and its signature kept.
+///
+/// A malformed witness reaches a node only decoded, and no builder makes one; the JSON decoder
+/// reads the key's algorithm and bytes and leaves its structure to step W3
+/// (`specs/account_id_commitment.md` section 5.3).
+pub fn with_single_witness_text(
+    signed: &iroha_data_model::transaction::SignedTransaction,
+    key_text: &str,
+) -> iroha_data_model::transaction::SignedTransaction {
+    let mut witness = norito::json::Map::new();
+    witness.insert("kind".to_owned(), norito::json!("Single"));
+    witness.insert("payload".to_owned(), norito::json!(key_text));
+    let mut fields = norito::json::to_value(signed).expect("the transaction JSON");
+    fields
+        .as_object_mut()
+        .expect("signed transaction object")
+        .insert(
+            "authority_witness".to_owned(),
+            norito::json::Value::Object(witness),
+        );
+    norito::json::from_value(fields).expect("decoding leaves the witness structure to W3")
+}
+
+/// Two real step W3 refusals with different diagnostics: an honest transaction's witness
+/// replaced by a one-byte Ed25519 key, and by a secp256k1 key with an uncompressed prefix.
+pub fn malformed_witness_errors()
+-> [iroha_data_model::transaction::signed::TransactionSignatureError; 2] {
+    use iroha_data_model::transaction::{FeePaymentIntent, TransactionBuilder};
+    let keys = iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::Ed25519);
+    let honest = TransactionBuilder::new(
+        synthetic_network_id("malformed witness errors"),
+        iroha_data_model::account::AccountId::new(keys.public_key().clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .sign(keys.private_key());
+    ["ed0101AA".to_owned(), format!("e70121{}{}", "04", "11".repeat(32))].map(|key_text| {
+        match with_single_witness_text(&honest, &key_text).bound_authority_witness() {
+            Err(
+                error @ iroha_data_model::transaction::signed::TransactionSignatureError::MalformedAuthorityWitness(_),
+            ) => error,
+            other => panic!("{key_text}: a malformed witness is refused at step W3: {other:?}"),
+        }
+    })
+}
+
 /// Build a deterministic exact network identity for protocol fixtures.
 pub fn synthetic_network_id(seed: &str) -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(

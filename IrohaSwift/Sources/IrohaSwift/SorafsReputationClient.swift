@@ -226,6 +226,7 @@ public final class SorafsReputationClient: @unchecked Sendable {
             ToriiCanonicalRequest.headerSignature.lowercased(),
             ToriiCanonicalRequest.headerTimestampMs.lowercased(),
             ToriiCanonicalRequest.headerNonce.lowercased(),
+            ToriiCanonicalRequest.headerPublicKey.lowercased(),
         ])
         let configuredSessionHeaders = session.configuration.httpAdditionalHeaders?.keys
             .compactMap { ($0 as? String)?.lowercased() } ?? []
@@ -265,7 +266,7 @@ public final class SorafsReputationClient: @unchecked Sendable {
             }
             let signingKey = try SigningKey.ed25519(privateKey: privateKey)
             let signingPublicKey = try signingKey.publicKey()
-            guard let controller = parsed.singleControllerInfo(),
+            guard let controller = AccountIdCodec.singleKey(of: parsed),
                   controller.algorithm == .ed25519,
                   controller.publicKey == signingPublicKey
             else {

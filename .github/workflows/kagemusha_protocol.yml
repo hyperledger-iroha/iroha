@@ -25,7 +25,8 @@ concurrency:
 jobs:
   provider:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Slower hosted runs spend 20 minutes on the monetary graphs before the Send controls start.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0

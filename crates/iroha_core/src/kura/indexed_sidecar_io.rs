@@ -2716,23 +2716,13 @@ impl Kura {
         let build_result = (|| -> std::io::Result<()> {
             temp_index.write_all(&SidecarIndexLayout::base_header(height))?;
             temp_index.write_all(&entry.to_bytes())?;
-            let filler_entries = prepend.saturating_sub(1);
-            let filler_len = filler_entries
-                .checked_mul(PIPELINE_INDEX_ENTRY_SIZE_U64)
-                .and_then(|len| usize::try_from(len).ok())
-                .ok_or_else(|| std::io::Error::other("sidecar prepend filler is too large"))?;
-            temp_index.write_all(&vec![0_u8; filler_len])?;
             source_index.seek(SeekFrom::Start(layout.entries_offset))?;
-            let copied = std::io::copy(
-                &mut (&mut source_index).take(old_entries_len),
-                &mut temp_index,
+            sidecar_index_extents::copy_prepend_suffix(
+                &source_index,
+                &temp_index,
+                projected_index_len - old_entries_len,
+                old_entries_len,
             )?;
-            if copied != old_entries_len {
-                return Err(std::io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "sidecar source index ended during prepend",
-                ));
-            }
             temp_index.flush()?;
             if should_sync {
                 temp_index.sync_data()?;
@@ -4062,31 +4052,13 @@ impl Kura {
                 kind,
                 "sidecar gap detected; filling index placeholders"
             );
-            let Some(filler_len_u64) = missing.checked_mul(PIPELINE_INDEX_ENTRY_SIZE_U64) else {
-                iroha_logger::warn!(
-                    height,
-                    missing,
-                    ?index_path,
-                    kind,
-                    "sidecar placeholder byte length overflows"
-                );
-                return false;
-            };
-            let Ok(filler_len) = usize::try_from(filler_len_u64) else {
-                iroha_logger::warn!(
-                    height,
-                    filler_len = filler_len_u64,
-                    ?index_path,
-                    kind,
-                    "sidecar placeholder byte length exceeds usize"
-                );
-                return false;
-            };
-            let filler = vec![0u8; filler_len];
-            if let Err(err) = index
-                .seek(SeekFrom::Start(layout.aligned_len))
-                .and_then(|_| index.write_all(&filler))
-            {
+            // The aligned index ends at the first missing height. Its zero-filled
+            // extension can stay sparse until a real sidecar occupies that slot.
+            if let Err(err) = sidecar_index_extents::extend_gap(
+                &index,
+                layout.aligned_len,
+                projected_index_len - PIPELINE_INDEX_ENTRY_SIZE_U64,
+            ) {
                 iroha_logger::warn!(
                     ?err,
                     ?index_path,

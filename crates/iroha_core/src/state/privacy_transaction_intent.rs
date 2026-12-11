@@ -1,11 +1,16 @@
 //! Bind privacy authorization to one original signed native instruction occurrence.
 
 use iroha_crypto::{Hash, HashOf};
+#[cfg(test)]
+use iroha_data_model::isi::privacy::SubmitPrivacyProofV1;
 use iroha_data_model::{
     ValidationFail,
     account::AccountId,
-    isi::{InstructionBox, privacy::SubmitPrivacyProofV1},
-    transaction::{Executable, ExecutableBatchItem, SignedTransaction, TransactionEntrypoint},
+    isi::InstructionBox,
+    transaction::{
+        Executable, ExecutableBatchItem, PrivacySubmissionRefV1, SignedTransaction,
+        TransactionEntrypoint,
+    },
 };
 
 use super::{StateReadOnly, StateTransaction};
@@ -24,7 +29,7 @@ pub(super) struct PrivacyDirectSourceV1 {
 fn direct_submission_at(
     transaction: &SignedTransaction,
     index: usize,
-) -> Option<&SubmitPrivacyProofV1> {
+) -> Option<PrivacySubmissionRefV1<'_>> {
     let instruction = match transaction.instructions() {
         Executable::Instructions(instructions) => instructions.get(index),
         Executable::Batch(items) => items.get(index).and_then(|item| match item {
@@ -33,7 +38,7 @@ fn direct_submission_at(
         }),
         Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => None,
     }?;
-    instruction.as_any().downcast_ref::<SubmitPrivacyProofV1>()
+    PrivacySubmissionRefV1::from_instruction(instruction)
 }
 
 impl StateTransaction<'_, '_> {
@@ -57,12 +62,19 @@ impl StateTransaction<'_, '_> {
         };
         let transaction_hash = transaction.hash();
         let call_hash = Hash::from(transaction.hash_as_entrypoint());
-        if self.execution_callback_active()
-            || transaction.network_id() != Some(self.network_id())
-            || transaction.verify_signature().is_err()
-            || self.current_tx_hash != Some(transaction_hash)
-            || self.tx_call_hash != Some(call_hash)
-        {
+        if self.execution_callback_active() || transaction.network_id() != Some(self.network_id()) {
+            return Err(fail());
+        }
+        if let Err(error) = transaction.verify_signature() {
+            // This node's own refusal (an absent implementation, or a signed message it could
+            // not encode) defers the transaction instead of committing a rejection other nodes
+            // do not (`specs/account_id_commitment.md` section 9.4, B5).
+            return Err(match crate::tx::signature_deferral(&error) {
+                Some(deferral) => self.defer_execution(deferral),
+                None => fail(),
+            });
+        }
+        if self.current_tx_hash != Some(transaction_hash) || self.tx_call_hash != Some(call_hash) {
             return Err(fail());
         }
         let entrypoint_hash = self.current_network_entrypoint_hash.ok_or_else(fail)?;
@@ -81,15 +93,10 @@ impl StateTransaction<'_, '_> {
         if occurrences.next().is_some() {
             return Err(fail());
         }
-        let submission_hash =
-            crate::privacy::privacy_signed_submission_hash_v1(submission).map_err(|_| fail())?;
+        let submission_hash = crate::privacy::privacy_signed_submission_ref_hash_v1(submission)
+            .map_err(|_| fail())?;
         if let Some(binding) = self.privacy_transaction_intent_binding.as_mut() {
-            if binding.digest
-                != submission
-                    .envelope
-                    .statement
-                    .context()
-                    .transaction_intent_digest
+            if binding.digest != submission.context().transaction_intent_digest
                 || binding.submission_hash != submission_hash
             {
                 return Err(fail());
@@ -125,7 +132,7 @@ impl StateTransaction<'_, '_> {
         let Some(source) = binding.source.as_ref() else {
             return;
         };
-        let actual = instruction.as_any().downcast_ref::<SubmitPrivacyProofV1>();
+        let actual = PrivacySubmissionRefV1::from_instruction(instruction);
         if !binding.consumed
             && source.instruction_index == index
             && source.transaction_hash == transaction.hash()
@@ -173,7 +180,8 @@ mod tests {
     use iroha_data_model::{
         block::BlockHeader,
         privacy::{
-            PrivacyProtocolIdV1, PrivacyTransactionIntentDigestV1, privacy_action_role_samples_v1,
+            PrivacyRuntimeProtocolIdV1, PrivacyTransactionIntentDigestV1,
+            privacy_action_role_samples_v1,
         },
         smart_contract::ContractAddress,
         transaction::{FeePaymentIntent, TransactionBuilder, executable::ContractInvocation},
@@ -196,11 +204,13 @@ mod tests {
             .unwrap()
             .into_iter()
             .find(|sample| {
-                sample.envelope.protocol_id == PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1
+                sample.envelope.protocol_id
+                    == PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1
             })
             .unwrap()
             .envelope;
-        let mut submission = SubmitPrivacyProofV1::new(envelope);
+        let mut submission =
+            SubmitPrivacyProofV1::new((envelope).try_into().expect("frozen Exact12 test input"));
         submission.envelope.statement.context_mut().network_id = *state.network_id_ref();
         submission.envelope.statement.context_mut().action_index = 0;
         let build = |submission: SubmitPrivacyProofV1| {
@@ -497,6 +507,44 @@ mod tests {
         assert_eq!(
             consume(&mut transaction, &submission),
             Err(PrivacyTransactionIntentConsumptionErrorV1::NotDirectOccurrence)
+        );
+    }
+    /// A root source whose signed message this node could not encode defers the transaction
+    /// instead of committing the binder's rejection (`specs/account_id_commitment.md` section
+    /// 9.4, B5).
+    #[test]
+    fn privacy_source_binding_defers_when_this_node_cannot_encode_its_source() {
+        let state = state();
+        let (signed, _submission, _index) = signed(&state, 0);
+        // Admission leaves the identities memoized; only the signature check encodes.
+        let _ = signed.hash();
+        let mut block = state.block(BlockHeader::new(
+            core::num::NonZeroU64::MIN,
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut transaction = block.transaction();
+        bind(&mut transaction, &signed);
+        let exhausted = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: usize::MAX,
+        };
+        let mut outcome = None;
+        let _ = norito::core::with_bounded_encode_work(exhausted, || {
+            outcome = Some(transaction.bind_privacy_transaction_source_v1(&signed));
+            Ok(())
+        });
+        assert!(outcome.expect("the binder ran").is_err());
+        let retained = transaction
+            .take_execution_deferral()
+            .expect("the local refusal reaches its retry owner");
+        assert_eq!(
+            retained.reason(),
+            ivm::error::ExecutionDeferral::ActiveMemoryCapacity
         );
     }
 

@@ -623,12 +623,18 @@ fn vault_vectors() -> Value {
             .into_iter()
             .map(|id| {
                 let vault = bond_vault_account_id(&id);
+                // The vault's non-signing key, derived as `bond_vault_account_id` derives it.
+                let public_key = iroha_crypto::derive_non_signing_ed25519_public_key(
+                    iroha_data_model::account::protocol_domains::BOND_VAULT.as_bytes(),
+                    &[id.aid_bytes().as_slice()],
+                );
+                assert_eq!(AccountId::new(public_key.clone()), vault);
                 object([
                     ("bond", value(&id)),
                     ("account", value(&vault)),
                     (
                         "public_key_hex",
-                        Value::String(hex::encode(vault.expect_single_signatory().to_bytes().1)),
+                        Value::String(hex::encode(public_key.to_bytes().1)),
                     ),
                 ])
             })

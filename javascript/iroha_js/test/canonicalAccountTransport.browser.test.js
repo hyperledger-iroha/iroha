@@ -4,29 +4,44 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { build } from "esbuild";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { AccountAddress } from "../src/address.js";
 
-const PRIVATE_KEY = Buffer.alloc(32, 7);
-const PUBLIC_KEY = ed25519.getPublicKey(PRIVATE_KEY);
-const ADDRESS = AccountAddress.fromAccount({ publicKey: PUBLIC_KEY });
-const ACCOUNT_ID = ADDRESS.toI105(369);
 const VECTORS = JSON.parse(readFileSync(new URL("../../../fixtures/account/address_vectors.json", import.meta.url), "utf8"));
+const single = VECTORS.cases.positive.find(row => row.case_id === "addr-single-treasury-ed25519");
+const ACCOUNT_ID = single.encodings.i105.string;
+const CANONICAL_HEX = single.encodings.canonical_hex.toLowerCase();
+const PRIVATE_KEY = Buffer.alloc(32, single.input.seed_byte);
+const PUBLIC_KEY = ed25519.getPublicKey(PRIVATE_KEY);
+assert.equal(Buffer.from(PUBLIC_KEY).toString("hex"), single.controller.public_key_hex.toLowerCase());
+// The account's separate off-chain signing key; its controller signs only transactions.
+const SIGNING_PRIVATE_KEY = Buffer.alloc(32, 9);
+const SIGNING_KEY = Object.freeze({ publicKey: ed25519.getPublicKey(SIGNING_PRIVATE_KEY), generation: 1 });
 const bundle = await build({
   stdin: {
     contents: [
       'export { ToriiBrowserClient } from "@iroha/iroha-js/torii-browser";',
       'export { AccountAddress } from "@iroha/iroha-js/address";',
       'export { NetworkId, canonicalRequestSignatureMessage } from "@iroha/iroha-js/canonical-request";',
-      'export { createConnectCanonicalRequestAuth } from "@iroha/iroha-js/connect-browser";',
+      'export { createConnectCanonicalRequestAuth, buildOffchainSigningMessageV1, OffchainSignaturePurposeV1 } from "@iroha/iroha-js/connect-browser";',
     ].join("\n"),
     resolveDir: fileURLToPath(new URL("..", import.meta.url)),
   }, platform: "browser", format: "esm", bundle: true, write: false, metafile: true,
 });
 const browser = await import(`data:text/javascript;base64,${Buffer.from(`${bundle.outputFiles[0].text}\n//# sourceURL=iroha-browser-native-inspection-test.mjs`).toString("base64")}`);
 const NETWORK = browser.NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
+/** The envelope the signing key signs for a canonical request of `address`. */
+function envelope(message, canonicalHex = CANONICAL_HEX, generation = SIGNING_KEY.generation) {
+  return browser.buildOffchainSigningMessageV1({
+    purpose: browser.OffchainSignaturePurposeV1.TORII_CANONICAL_REQUEST,
+    networkId: NETWORK,
+    accountCanonicalBytes: Buffer.from(canonicalHex.slice(2), "hex"),
+    generation,
+    domainTag: "iroha:torii:canonical-request:v1",
+    bytes: message,
+  });
+}
 const BASE = "https://localhost:8080/proxy";
-function inspection(body, address = ADDRESS) {
-  return { ...JSON.parse(body), canonical_hex: address.canonicalHex().toLowerCase(),
+function inspection(body) {
+  return { ...JSON.parse(body), canonical_hex: CANONICAL_HEX,
     controller: { kind: "single", algorithm: "ed25519", public_key_hex: Buffer.from(PUBLIC_KEY).toString("hex") } };
 }
 async function inspect(fetchImpl = async (_url, init) => new Response(JSON.stringify(inspection(init.body)), {
@@ -41,13 +56,14 @@ test("browser keeps native admission mandatory and authenticates reads with exac
     code: "ERR_IROHA_NATIVE_BINDING", nativeStatus: "browser_unavailable",
   });
   const nativeIdentity = await inspect();
-  const approved = { accountId: ACCOUNT_ID, nativeIdentity };
+  const approved = { accountId: ACCOUNT_ID, nativeIdentity, networkId: NETWORK };
   const signed = [];
   const connected = await browser.createConnectCanonicalRequestAuth({
     async waitForApproval() { return approved; },
+    async accountSigningKey() { return SIGNING_KEY; },
     async signRaw(domain, message) {
       signed.push({ domain, message: Buffer.from(message) });
-      return ed25519.sign(message, PRIVATE_KEY);
+      return ed25519.sign(envelope(message), SIGNING_PRIVATE_KEY);
     },
   });
   approved.accountId = "other@example.public";
@@ -69,14 +85,16 @@ test("browser keeps native admission mandatory and authenticates reads with exac
     authAccountId: connected.authAccountId, sign: connected.sign, nativeIdentity,
   });
   for (const [index, { url, init }] of captured.entries()) {
-    assert.equal(init.headers["X-Iroha-Account"], ADDRESS.canonicalHex().toLowerCase());
+    assert.equal(init.headers["X-Iroha-Account"], CANONICAL_HEX);
     const target = new URL(url);
     const message = browser.canonicalRequestSignatureMessage({
       networkId: NETWORK, method: init.method, path: target.pathname, query: target.search.slice(1), body: init.body ?? "",
       timestampMs: Number(init.headers["X-Iroha-Timestamp-Ms"]), nonce: init.headers["X-Iroha-Nonce"],
     });
     assert.deepEqual(signed[index].message, Buffer.from(message));
-    assert.equal(ed25519.verify(Buffer.from(init.headers["X-Iroha-Signature"], "base64"), message, PUBLIC_KEY), true);
+    const header = Buffer.from(init.headers["X-Iroha-Signature"], "base64");
+    assert.equal(ed25519.verify(header, envelope(message), SIGNING_KEY.publicKey), true);
+    assert.equal(ed25519.verify(header, message, PUBLIC_KEY), false, "the controller never signs the request");
     assert.equal(init.redirect, "error");
   }
   assert.equal(captured.length, 4);
@@ -100,7 +118,7 @@ test("browser identity inspection is unsigned, bounded, and fails closed on nati
   await assert.rejects(client.inspectAccountIdentity(ACCOUNT_ID), error => error.status === 400);
   let canceled = false;
   await assert.rejects(inspect(async () => new Response(new ReadableStream({ cancel() { canceled = true; } }), {
-    headers: { "content-type": "application/json", "content-length": String(8193) },
+    headers: { "content-type": "application/json", "content-length": String(65537) },
   })), /limit|exceed/u);
   assert.equal(canceled, true);
 });
@@ -129,14 +147,14 @@ test("native inspection bounds declared and streamed error bodies", async () => 
     await assert.rejects(inspect(async () => {
       const response = new Response(new ReadableStream({
         pull(controller) {
-          if (!declaredLength) controller.enqueue(new Uint8Array(8193));
+          if (!declaredLength) controller.enqueue(new Uint8Array(65537));
         },
         cancel() { canceled = true; },
-      }), { status: 503, headers: declaredLength ? { "content-length": "8193" } : {} });
+      }), { status: 503, headers: declaredLength ? { "content-length": "65537" } : {} });
       response.text = () => assert.fail("inspection errors must use the bounded reader");
       response.json = () => assert.fail("inspection errors must use the bounded reader");
       return response;
-    }), /8192-byte response limit/u);
+    }), /65536-byte response limit/u);
     assert.equal(canceled, true);
   }
 });
@@ -171,20 +189,35 @@ test("browser rejects forged or cross-context identity before signing and preser
   }
   assert.equal(signs, 0);
   const connected = await browser.createConnectCanonicalRequestAuth({
-    async waitForApproval() { return { accountId: ACCOUNT_ID, nativeIdentity }; },
-    async signRaw(_domain, message) { return ed25519.sign(message, Buffer.alloc(32, 8)); },
+    async waitForApproval() { return { accountId: ACCOUNT_ID, nativeIdentity, networkId: NETWORK }; },
+    async accountSigningKey() { return SIGNING_KEY; },
+    async signRaw(_domain, message) { return ed25519.sign(envelope(message), Buffer.alloc(32, 8)); },
   });
   await assert.rejects(connected.sign({ message: Uint8Array.of(1, 2, 3) }), /signature/iu);
+  const controllerSigned = await browser.createConnectCanonicalRequestAuth({
+    async waitForApproval() { return { accountId: ACCOUNT_ID, nativeIdentity, networkId: NETWORK }; },
+    async accountSigningKey() { return SIGNING_KEY; },
+    async signRaw(_domain, message) { return ed25519.sign(envelope(message), PRIVATE_KEY); },
+  });
+  await assert.rejects(controllerSigned.sign({ message: Uint8Array.of(1, 2, 3) }), /signature/iu);
   const multisig = VECTORS.cases.positive.find((row) => row.category === "multisig");
   const multiIdentity = await new browser.ToriiBrowserClient(BASE, {
     networkId: NETWORK, fetchImpl: async (_url, init) => new Response(JSON.stringify({
       ...JSON.parse(init.body), canonical_hex: multisig.encodings.canonical_hex.toLowerCase(), controller: { kind: "multisig" },
     }), { headers: { "content-type": "application/json" } }),
   }).inspectAccountIdentity(multisig.encodings.i105.string);
-  await assert.rejects(browser.createConnectCanonicalRequestAuth({
-    async waitForApproval() { return { accountId: multiIdentity.accountId, nativeIdentity: multiIdentity }; },
-    async signRaw() { assert.fail("multisig must not reach the single-key signer"); },
-  }), /single-key Ed25519/u);
+  // A multisig account authenticates off chain through its own Ed25519 signing key.
+  const multisigHex = multisig.encodings.canonical_hex.toLowerCase();
+  const multisigAuth = await browser.createConnectCanonicalRequestAuth({
+    async waitForApproval() { return { accountId: multiIdentity.accountId, nativeIdentity: multiIdentity, networkId: NETWORK }; },
+    async accountSigningKey() { return SIGNING_KEY; },
+    async signRaw(_domain, message) { return ed25519.sign(envelope(message, multisigHex), SIGNING_PRIVATE_KEY); },
+  });
+  const multisigMessage = Uint8Array.of(4, 5, 6);
+  assert.deepEqual(
+    Buffer.from(await multisigAuth.sign({ message: multisigMessage })),
+    Buffer.from(ed25519.sign(envelope(multisigMessage, multisigHex), SIGNING_PRIVATE_KEY)),
+  );
 });
 
 test("native inspection rejects redirects, wrong media type, replay and canceled reads", async () => {

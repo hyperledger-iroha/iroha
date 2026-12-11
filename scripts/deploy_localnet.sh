@@ -27,7 +27,7 @@ Options:
   --seed <SEED>              Deterministic key seed (default: Iroha)
   --block-cadence-ms <MS>    Override the signed block cadence (ms) in generated genesis
   --consensus-mode <MODE>    Override consensus mode (permissioned or npos)
-  --perf-profile <NAME>      Apply Kagami localnet perf profile (10k-permissioned or 10k-npos)
+  --perf-profile <NAME>      Select 10k-permissioned, 10k-npos, or 20k-transfers
   --queue-capacity <N>       Override transaction queue capacity in peer configs
   --queue-capacity-per-user <N> Override per-user transaction queue capacity (defaults to --queue-capacity when set)
   --queue-ttl-ms <MS>        Override queue transaction_time_to_live_ms (ms)

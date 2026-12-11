@@ -216,6 +216,9 @@ impl Roots {
             }
             .unwrap()
         };
+        Self::new_with_start(start)
+    }
+    fn new_with_start(mut start: impl FnMut(TestChainConfig) -> CertifiedTestChain) -> Self {
         let mut global = start(global_config());
         let first = global.sign(
             &global_config().genesis_key,
@@ -1303,7 +1306,7 @@ fn native_amx_global_source_requires_signed_parent_real_h2_and_exact_instance() 
     .unwrap()
     .into_parts();
     result.execution.world_state_root =
-        iroha_crypto::Hash::new(b"unsigned AMX genesis R substitution");
+        iroha_crypto::Hash::new(b"unsigned AMX genesis R substitution").into();
     let changed =
         genesis
             .clone()
@@ -1947,3 +1950,5 @@ pub(super) fn with_paid_global_begin_fixture(
 ) {
     paid_borrowed_custody::with_paid_global_begin_fixture(test);
 }
+
+mod captured;

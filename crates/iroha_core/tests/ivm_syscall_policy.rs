@@ -7,32 +7,37 @@ use iroha_data_model::prelude::*;
 use iroha_model_base::chain::ChainId;
 use iroha_model_base::domain::DomainId;
 use iroha_test_samples::ALICE_ID;
-use ivm::{IVM, ProgramMetadata, encoding, instruction, syscalls as ivm_sys};
+use ivm::{IVM, ProgramMetadata, syscalls as ivm_sys};
+use ivm_abi::baseline::{encoding, instruction};
+use ivm_abi::error::VmTrap;
 use std::{num::NonZeroU64, sync::Arc};
-fn program_with_scall(sys: u8) -> Vec<u8> {
+/// A program of the interface profile (ABI V1 on the frozen baseline engine: its header with a
+/// positive cycle limit and its 8-bit `SCALL`) that invokes `sys` and halts.
+fn program_with_scall(sys: u32) -> Vec<u8> {
     let mut code = Vec::new();
     code.extend_from_slice(
-        &encoding::wide::encode_sys(instruction::wide::system::SCALL, sys).to_le_bytes(),
+        &encoding::wide::encode_sys(
+            instruction::wide::system::SCALL,
+            u8::try_from(sys).expect("the 8-bit SCALL carries numbers up to 0xFF"),
+        )
+        .to_le_bytes(),
     );
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let meta = ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 10_000,
+        max_cycles: 1_000,
         abi_version: 1,
     };
-    let mut out = meta.encode();
+    let mut out = meta.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
     out.extend_from_slice(&code);
     out
 }
-fn unlisted_syscall_number() -> u8 {
-    (0u8..=u8::MAX)
-        .find(|number| {
-            !ivm::syscalls::is_syscall_allowed(ivm::SyscallPolicy::AbiV1, u32::from(*number))
-        })
-        .expect("ABI v1 should leave at least one u8 syscall number unmapped")
+fn unlisted_syscall_number() -> u32 {
+    (0u32..=0xff)
+        .find(|number| !ivm::syscalls::is_syscall_allowed(ivm::SyscallPolicy::AbiV1, *number))
+        .expect("ABI v1 should leave at least one low syscall number unmapped")
 }
 fn fee_payment_with_gas_limit(limit: u64) -> FeePaymentIntent {
     FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(limit))
@@ -59,20 +64,29 @@ fn deny_unlisted_syscall_in_current() {
     let authority = ALICE_ID.clone();
     vm.set_host(CoreHost::new(authority));
     let err = vm
-        .load_program(&prog)
+        .load_program_for_profile(
+            &prog,
+            ivm::IvmProfileId::declared(&prog)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
         .expect_err("strict program loading must reject an unknown syscall");
     assert!(
-        matches!(err, ivm::VMError::UnknownSyscall(__actual_error_field) if __actual_error_field == (u32::from(unlisted_syscall_number())))
+        matches!(err, ivm::VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field)) if __actual_error_field == unlisted_syscall_number())
     );
 }
 #[test]
 fn allow_forwarded_alloc_in_current() {
     // ALLOC is forwarded by CoreHost and should be permitted.
-    let prog = program_with_scall(ivm_sys::SYSCALL_ALLOC as u8);
+    let prog = program_with_scall(ivm_sys::SYSCALL_ALLOC);
     let mut vm = IVM::new(u64::MAX);
     let authority = ALICE_ID.clone();
     vm.set_host(CoreHost::new(authority));
-    vm.load_program(&prog).unwrap();
+    vm.load_program_for_profile(
+        &prog,
+        ivm::IvmProfileId::declared(&prog)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .unwrap();
     // Set x10 = 16 for allocation size
     vm.set_register(10, 16);
     vm.run().expect("alloc should be allowed under policy");
@@ -89,7 +103,7 @@ fn unknown_syscall_is_rejected_at_admission() {
         prelude::{AssetDefinition, TransactionBuilder},
         transaction::error::TransactionRejectionReason,
     };
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use std::borrow::Cow;
     // Build a minimal world with a single authority account.
     let kura = Kura::blank_kura_for_testing();

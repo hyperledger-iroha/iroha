@@ -5,10 +5,10 @@
 //! observation or finality. Core execution and exact global executed-wire finality
 //! must establish those facts; a public model constructor grants no authority.
 //!
-//! TODO: the canonical producer must reserve bounded terminal-output capacity
-//! before executing a callback. The adjacent output budget checks exact row
-//! capacity, but Core must authenticate its plan and account for metadata and
-//! allocation before work. Callers must enforce encoded and allocation limits
+//! The canonical producer reserves bounded terminal-output capacity before
+//! executing callbacks. The adjacent output budget checks exact row capacity;
+//! Core authenticates the plan and owns the associated allocation custody.
+//! Callers must enforce encoded and allocation limits
 //! before decoding, then validate shape. A successful shape check is not acceptance.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,10 +16,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use iroha_crypto::{Hash, HashOf};
 use norito::codec::{Decode, Encode};
 
+mod c10;
+use crate::ivm_c10::TransactionRejectionReasonC10V1;
+pub use c10::{
+    ExecutionOutputC10V1, ExecutionSourceC10V1, ProfiledTransactionRejection,
+    TransactionRejectionRef, TransactionResultRef,
+};
+
 use super::BlockHeader;
 use crate::{
     events::{time::TimeEvent, trigger_completed::TriggerCompletedOutcome},
-    governance::anonymous_ballot::AnonymousBallotRejectionV1,
+    governance::anonymous_ballot::{
+        AnonymousBallotRejectionV1, GOVERNANCE_START_OUTPUT_BYTES_V1,
+        GOVERNANCE_START_OUTPUT_ROWS_V1, GOVERNANCE_START_PRELUDE_ROWS_V1,
+        GOVERNANCE_START_ROWS_PER_ITEM_V1, GovernanceBlockStartEventV1,
+        GovernanceBlockStartOutputV1, GovernanceOutputAnchorV1,
+    },
     transaction::{
         error::TransactionRejectionReason,
         signed::{ExecutionStep, TransactionEntrypoint, TransactionResult},
@@ -29,17 +41,19 @@ use crate::{
 
 #[path = "trigger_lifecycle.rs"]
 mod trigger_lifecycle;
+pub(crate) use trigger_lifecycle::action_frame_scanner::charge_typed_nested_frame;
 pub use trigger_lifecycle::action_frame_scanner::{
     ActionFrameCaptureFailureV1, ActionFrameProductionFailureV1, ActionFrameScanFailureV1,
     ActionScannerLimitsV1, BoundedActionFrameScannerV1, RetainedActionFrameBytesV1,
 };
 pub use trigger_lifecycle::{
-    TriggerLifecycleActionCodecV1, TriggerLifecycleActionFrameBudgetV1,
-    TriggerLifecycleActionFrameLimitsV1, TriggerLifecycleActionFrameV1,
-    TriggerLifecycleActionSemanticsV1, TriggerLifecycleActionValidatorV1, TriggerLifecycleChangeV1,
-    TriggerLifecycleEffectV1, TriggerLifecycleEffectsV1, TriggerLifecycleOriginV1,
-    TriggerLifecycleOwnerV1, TriggerLifecyclePolicyV1, TriggerLifecycleRetryStateV1,
-    TriggerLifecycleStateKindV1, TriggerLifecycleStateV1,
+    LIFECYCLE_HASH_FRAME_BYTES, LIFECYCLE_UNAVAILABLE_FRAME_BYTES, TriggerLifecycleActionCodecV1,
+    TriggerLifecycleActionFrameBudgetV1, TriggerLifecycleActionFrameLimitsV1,
+    TriggerLifecycleActionFrameV1, TriggerLifecycleActionSemanticsV1,
+    TriggerLifecycleActionValidatorV1, TriggerLifecycleChangeV1, TriggerLifecycleEffectV1,
+    TriggerLifecycleEffectsV1, TriggerLifecycleOriginV1, TriggerLifecycleOwnerV1,
+    TriggerLifecyclePolicyV1, TriggerLifecycleRetryStateV1, TriggerLifecycleStateKindV1,
+    TriggerLifecycleStateV1, lifecycle_hash_frame, lifecycle_unavailable_frame,
 };
 
 const PIPELINE_CALL_DOMAIN: &[u8] = b"iroha:pipeline-invocation:v1\0";
@@ -318,6 +332,13 @@ pub enum ExecutionOutputV1 {
     PipelineWithLifecycle(PipelineExecutionOutputV2),
     /// Explicit complete lifecycle coverage for a post-activation Time invocation.
     TimeWithLifecycle(TimeExecutionOutputV2),
+    /// One committed output of the governance block-start pass
+    /// (`specs/parliament_private_ballot_design.md` §12.3). Appended after all earlier tags.
+    /// These rows precede every Network row of their block, in emission order, and belong to
+    /// no input, invocation or execution call.
+    GovernanceBlockStart(GovernanceBlockStartOutputV1),
+    /// Full result owned by one selected C10 execution.
+    C10(ExecutionOutputC10V1),
 }
 
 /// Full execution result for one network source; the input body is not duplicated.
@@ -491,9 +512,18 @@ pub struct TimeExecutionOutputV2 {
 /// Borrowed fields common to historical and trace-bearing rows. This view grants
 /// no lifecycle coverage; callers must inspect the enclosing variant separately.
 enum ExecutionOutputRef<'a> {
-    Network(&'a NetworkExecutionOutputV1),
-    Pipeline(&'a PipelineExecutionOutputV1),
-    Time(&'a TimeExecutionOutputV1),
+    Network(u32),
+    Pipeline(&'a PipelineInvocationV1, &'a Option<TriggerFailureRootV1>),
+    Time(&'a TimeInvocationV1, &'a Option<TriggerFailureRootV1>),
+    /// A governance block-start row: no input, invocation, result or completion.
+    Governance(&'a GovernanceBlockStartOutputV1),
+}
+
+/// The result every governance block-start row projects: applied, with an empty trace. The
+/// pass applies its transition before it emits the row, and the row itself is the record.
+fn governance_start_result() -> &'static TransactionResult {
+    static APPLIED: std::sync::OnceLock<TransactionResult> = std::sync::OnceLock::new();
+    APPLIED.get_or_init(|| TransactionResult::new(Ok(Vec::new())))
 }
 
 /// Borrowed random access to the complete network-input projection.
@@ -546,24 +576,83 @@ impl ExecutionInputs for super::SignedBlock {
 }
 
 impl ExecutionOutputV1 {
+    /// Borrow the Network execution in either carrier. This projection grants
+    /// no lifecycle coverage; hashes and inclusion proofs must bind the full row.
+    pub fn network(&self) -> Option<&NetworkExecutionOutputV1> {
+        match self {
+            Self::Network(row) => Some(row),
+            Self::NetworkWithLifecycle(row) => Some(&row.execution),
+            _ => None,
+        }
+    }
+
+    /// Canonical input position for a network result of any selected family.
+    pub fn network_index(&self) -> Option<u32> {
+        match self.execution_ref() {
+            ExecutionOutputRef::Network(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Check the input and output coordinates of a selected Network row.
+    ///
+    /// A governance prefix can shift Network outputs by at most the block-start row limit.
+    /// The caller authenticates both membership paths against their independent Merkle roots.
+    pub fn matches_network_proof_positions(&self, entry_leaf: u32, output_leaf: u32) -> bool {
+        self.network_index() == Some(entry_leaf)
+            && output_leaf.checked_sub(entry_leaf).is_some_and(|prefix| {
+                prefix <= crate::governance::anonymous_ballot::GOVERNANCE_START_OUTPUT_ROWS_V1
+            })
+    }
+
+    /// Borrow the governance block-start output of a governance-start row.
+    pub fn governance_block_start(&self) -> Option<&GovernanceBlockStartOutputV1> {
+        match self {
+            Self::GovernanceBlockStart(output) => Some(output),
+            _ => None,
+        }
+    }
+
     fn execution_ref(&self) -> ExecutionOutputRef<'_> {
         match self {
-            Self::Network(row) => ExecutionOutputRef::Network(row),
-            Self::Pipeline(row) => ExecutionOutputRef::Pipeline(row),
-            Self::Time(row) => ExecutionOutputRef::Time(row),
-            Self::NetworkWithLifecycle(row) => ExecutionOutputRef::Network(&row.execution),
-            Self::PipelineWithLifecycle(row) => ExecutionOutputRef::Pipeline(&row.execution),
-            Self::TimeWithLifecycle(row) => ExecutionOutputRef::Time(&row.execution),
+            Self::Network(row)
+            | Self::NetworkWithLifecycle(NetworkExecutionOutputV2 { execution: row, .. }) => {
+                ExecutionOutputRef::Network(row.input_index)
+            }
+            Self::Pipeline(row)
+            | Self::PipelineWithLifecycle(PipelineExecutionOutputV2 { execution: row, .. }) => {
+                ExecutionOutputRef::Pipeline(&row.invocation, &row.failure_root)
+            }
+            Self::Time(row)
+            | Self::TimeWithLifecycle(TimeExecutionOutputV2 { execution: row, .. }) => {
+                ExecutionOutputRef::Time(&row.invocation, &row.failure_root)
+            }
+            Self::GovernanceBlockStart(row) => ExecutionOutputRef::Governance(row),
+            Self::C10(row) => match &row.source {
+                ExecutionSourceC10V1::Network(index) => ExecutionOutputRef::Network(*index),
+                ExecutionSourceC10V1::Pipeline {
+                    invocation,
+                    failure_root,
+                } => ExecutionOutputRef::Pipeline(invocation, failure_root),
+                ExecutionSourceC10V1::Time {
+                    invocation,
+                    failure_root,
+                } => ExecutionOutputRef::Time(invocation, failure_root),
+            },
         }
     }
 
     /// Borrow explicit lifecycle coverage; `None` means historical, not empty.
     pub fn trigger_lifecycle(&self) -> Option<&TriggerLifecycleEffectsV1> {
         match self {
-            Self::Network(_) | Self::Pipeline(_) | Self::Time(_) => None,
+            Self::Network(_)
+            | Self::Pipeline(_)
+            | Self::Time(_)
+            | Self::GovernanceBlockStart(_) => None,
             Self::NetworkWithLifecycle(row) => Some(&row.trigger_lifecycle),
             Self::PipelineWithLifecycle(row) => Some(&row.trigger_lifecycle),
             Self::TimeWithLifecycle(row) => Some(&row.trigger_lifecycle),
+            Self::C10(row) => row.trigger_lifecycle.as_ref(),
         }
     }
 
@@ -664,36 +753,42 @@ impl ExecutionOutputV1 {
     /// This checks the typed reason, receipt absence, omitted internal diagnostic
     /// and sole root completion. It does not classify arbitrary error strings.
     pub fn is_output_limit_rejection(&self) -> bool {
-        use crate::transaction::error::TransactionRejectionReason;
-
         if !matches!(
-            &self.result().0,
-            Err(TransactionRejectionReason::LimitCheck(error))
+            self.result().as_ref(),
+            Err(TransactionRejectionRef::Baseline(TransactionRejectionReason::LimitCheck(error))
+              | TransactionRejectionRef::C10(TransactionRejectionReasonC10V1::LimitCheck(error)))
                 if error.reason == EXECUTION_OUTPUT_LIMIT_REASON
         ) || !self.result().batch_transfer_outcomes().is_empty()
             || self.result().nexus_fee_receipt().is_some()
             || !self.result().contract_events().is_empty()
-            || self
-                .trigger_lifecycle()
-                .is_some_and(|trace| !trace.effects().is_empty())
+            || self.trigger_lifecycle().is_some_and(|trace| {
+                let effects = trace.effects();
+                if effects.is_empty() { return false; }
+                let ExecutionOutputRef::Time(invocation, _) = self.execution_ref() else { return true; };
+                !matches!(effects, [effect]
+                    if effect.trigger_id == invocation.trigger.trigger_id
+                        && effect.origin == (TriggerLifecycleOriginV1::InvocationPolicy {
+                            callback_index: 0,
+                            policy: TriggerLifecyclePolicyV1::ConsumeTimeProgress,
+                        })
+                        && matches!(&effect.change, TriggerLifecycleChangeV1::Update { before, after }
+                            if before.kind == TriggerLifecycleStateKindV1::Time
+                                && after.kind == TriggerLifecycleStateKindV1::Time
+                                && before.retry_state == after.retry_state))
+            })
         {
             return false;
         }
-        let (trigger, diagnostic, completions) = match self.execution_ref() {
-            ExecutionOutputRef::Network(output) => return output.completions.is_empty(),
-            ExecutionOutputRef::Pipeline(output) => (
-                &output.invocation.trigger,
-                &output.failure_root,
-                &output.completions,
-            ),
-            ExecutionOutputRef::Time(output) => (
-                &output.invocation.trigger,
-                &output.failure_root,
-                &output.completions,
-            ),
+        let (trigger, diagnostic) = match self.execution_ref() {
+            ExecutionOutputRef::Network(_) => return self.completions().is_empty(),
+            ExecutionOutputRef::Governance(_) => return false,
+            ExecutionOutputRef::Pipeline(invocation, diagnostic) => {
+                (&invocation.trigger, diagnostic)
+            }
+            ExecutionOutputRef::Time(invocation, diagnostic) => (&invocation.trigger, diagnostic),
         };
         matches!(diagnostic, Some(TriggerFailureRootV1::OmittedByOutputLimit))
-            && matches!(completions.as_slice(), [completion]
+            && matches!(self.completions(), [completion]
                 if completion.callback_index == 0
                     && completion.trigger_id == trigger.trigger_id
                     && matches!(&completion.outcome, TriggerCompletedOutcome::Failure(reason)
@@ -705,23 +800,16 @@ impl ExecutionOutputV1 {
     /// This does not authenticate execution or authorize quarantine/retry effects.
     /// The distinct omitted-root tag prevents confusion with healthy overflow.
     pub fn is_internal_rejection_diagnostic_omitted(&self) -> bool {
-        use crate::transaction::error::TransactionRejectionReason;
-
-        let (trigger, diagnostic, completions) = match self.execution_ref() {
-            ExecutionOutputRef::Network(_) => return false,
-            ExecutionOutputRef::Pipeline(output) => (
-                &output.invocation.trigger,
-                &output.failure_root,
-                &output.completions,
-            ),
-            ExecutionOutputRef::Time(output) => (
-                &output.invocation.trigger,
-                &output.failure_root,
-                &output.completions,
-            ),
+        let (trigger, diagnostic) = match self.execution_ref() {
+            ExecutionOutputRef::Network(_) | ExecutionOutputRef::Governance(_) => return false,
+            ExecutionOutputRef::Pipeline(invocation, diagnostic) => {
+                (&invocation.trigger, diagnostic)
+            }
+            ExecutionOutputRef::Time(invocation, diagnostic) => (&invocation.trigger, diagnostic),
         };
-        matches!(&self.result().0,
-            Err(TransactionRejectionReason::LimitCheck(error))
+        matches!(self.result().as_ref(),
+            Err(TransactionRejectionRef::Baseline(TransactionRejectionReason::LimitCheck(error))
+              | TransactionRejectionRef::C10(TransactionRejectionReasonC10V1::LimitCheck(error)))
                 if error.reason == INTERNAL_REJECTION_DIAGNOSTIC_OMITTED)
             && self.result().batch_transfer_outcomes().is_empty()
             && self.result().nexus_fee_receipt().is_none()
@@ -730,28 +818,53 @@ impl ExecutionOutputV1 {
                 diagnostic,
                 Some(TriggerFailureRootV1::OmittedAfterRejection)
             )
-            && matches!(completions.as_slice(), [completion]
+            && matches!(self.completions(), [completion]
                 if completion.callback_index == 0
                     && completion.trigger_id == trigger.trigger_id
                     && matches!(&completion.outcome, TriggerCompletedOutcome::Failure(reason)
                         if reason == INTERNAL_REJECTION_DIAGNOSTIC_OMITTED))
     }
 
-    /// Borrow the one full result without projecting away its receipts.
-    pub fn result(&self) -> &TransactionResult {
-        match self.execution_ref() {
-            ExecutionOutputRef::Network(NetworkExecutionOutputV1 { result, .. })
-            | ExecutionOutputRef::Pipeline(PipelineExecutionOutputV1 { result, .. })
-            | ExecutionOutputRef::Time(TimeExecutionOutputV1 { result, .. }) => result,
+    /// Borrow the one full result without projecting away its receipts. A governance
+    /// block-start row has no execution: it projects the applied empty trace.
+    pub fn result(&self) -> TransactionResultRef<'_> {
+        match self {
+            Self::Network(row)
+            | Self::NetworkWithLifecycle(NetworkExecutionOutputV2 { execution: row, .. }) => {
+                TransactionResultRef::Baseline(&row.result)
+            }
+            Self::Pipeline(row)
+            | Self::PipelineWithLifecycle(PipelineExecutionOutputV2 { execution: row, .. }) => {
+                TransactionResultRef::Baseline(&row.result)
+            }
+            Self::Time(row)
+            | Self::TimeWithLifecycle(TimeExecutionOutputV2 { execution: row, .. }) => {
+                TransactionResultRef::Baseline(&row.result)
+            }
+            Self::GovernanceBlockStart(_) => {
+                TransactionResultRef::Baseline(governance_start_result())
+            }
+            Self::C10(row) => TransactionResultRef::C10(&row.result),
         }
     }
 
     /// Borrow this output's sole ordered completion collection.
     pub fn completions(&self) -> &[InvocationCompletionV1] {
-        match self.execution_ref() {
-            ExecutionOutputRef::Network(NetworkExecutionOutputV1 { completions, .. })
-            | ExecutionOutputRef::Pipeline(PipelineExecutionOutputV1 { completions, .. })
-            | ExecutionOutputRef::Time(TimeExecutionOutputV1 { completions, .. }) => completions,
+        match self {
+            Self::Network(row)
+            | Self::NetworkWithLifecycle(NetworkExecutionOutputV2 { execution: row, .. }) => {
+                &row.completions
+            }
+            Self::Pipeline(row)
+            | Self::PipelineWithLifecycle(PipelineExecutionOutputV2 { execution: row, .. }) => {
+                &row.completions
+            }
+            Self::Time(row)
+            | Self::TimeWithLifecycle(TimeExecutionOutputV2 { execution: row, .. }) => {
+                &row.completions
+            }
+            Self::GovernanceBlockStart(_) => &[],
+            Self::C10(row) => &row.completions,
         }
     }
 
@@ -770,14 +883,13 @@ impl ExecutionOutputV1 {
         network_inputs: &S,
     ) -> Result<Hash, String> {
         match self.execution_ref() {
-            ExecutionOutputRef::Network(NetworkExecutionOutputV1 { input_index, .. }) => Ok(
-                Hash::from(network_input(network_inputs, *input_index)?.execution_call_hash()),
-            ),
-            ExecutionOutputRef::Pipeline(PipelineExecutionOutputV1 { invocation, .. }) => {
-                invocation.execution_call_hash(proposal)
-            }
-            ExecutionOutputRef::Time(TimeExecutionOutputV1 { invocation, .. }) => {
-                invocation.execution_call_hash(proposal)
+            ExecutionOutputRef::Network(input_index) => Ok(Hash::from(
+                network_input(network_inputs, input_index)?.execution_call_hash(),
+            )),
+            ExecutionOutputRef::Pipeline(invocation, _) => invocation.execution_call_hash(proposal),
+            ExecutionOutputRef::Time(invocation, _) => invocation.execution_call_hash(proposal),
+            ExecutionOutputRef::Governance(_) => {
+                Err("a governance block-start output has no execution call".into())
             }
         }
     }
@@ -801,13 +913,27 @@ impl ExecutionOutputV1 {
             return Err("execution output proposal height is zero".into());
         }
         let internal = match self.execution_ref() {
-            ExecutionOutputRef::Network(NetworkExecutionOutputV1 {
-                input_index,
-                result,
-                completions,
-            }) => {
-                let input = network_input(network_inputs, *input_index)?;
+            ExecutionOutputRef::Governance(output) => {
+                // The pass that emitted the row is not authenticated here: only its anchor
+                // kind, its block and its own row cap. The partition and the order of the
+                // rows of one block are checked over the complete collection.
+                output.validate().map_err(|error| error.to_string())?;
+                if output.anchor.height() != proposal_height {
+                    return Err("governance block-start output names another block".into());
+                }
+                if governance_start_row_bytes(self)? > output.row_cap_bytes() {
+                    return Err("governance block-start output exceeds its row cap".into());
+                }
+                return Ok(());
+            }
+            ExecutionOutputRef::Network(input_index) => {
+                let result = self.result();
+                let completions = self.completions();
+                let input = network_input(network_inputs, input_index)?;
                 if matches!(input, TransactionEntrypoint::AnonymousBallot(_)) {
+                    let TransactionResultRef::Baseline(result) = result else {
+                        return Err("anonymous ballot requires its native output family".into());
+                    };
                     match &result.0 {
                         Ok(steps) if steps.is_empty() => {}
                         Err(TransactionRejectionReason::AnonymousBallot(
@@ -832,8 +958,12 @@ impl ExecutionOutputV1 {
                         return Err("anonymous ballot output cannot retain side outputs".into());
                     }
                 } else if matches!(
-                    &result.0,
-                    Err(TransactionRejectionReason::AnonymousBallot(_))
+                    result.as_ref(),
+                    Err(TransactionRejectionRef::Baseline(
+                        TransactionRejectionReason::AnonymousBallot(_)
+                    ) | TransactionRejectionRef::C10(
+                        TransactionRejectionReasonC10V1::AnonymousBallot(_)
+                    ))
                 ) {
                     return Err(
                         "ordinary Network output cannot contain an anonymous ballot rejection"
@@ -848,11 +978,7 @@ impl ExecutionOutputV1 {
                 }
                 None
             }
-            ExecutionOutputRef::Pipeline(PipelineExecutionOutputV1 {
-                invocation,
-                failure_root,
-                ..
-            }) => {
+            ExecutionOutputRef::Pipeline(invocation, failure_root) => {
                 if let PipelineEventPositionV1::Network(input_index) = invocation.event
                     && !matches!(
                         network_input(network_inputs, input_index)?,
@@ -863,11 +989,7 @@ impl ExecutionOutputV1 {
                 }
                 Some((&invocation.trigger, failure_root))
             }
-            ExecutionOutputRef::Time(TimeExecutionOutputV1 {
-                invocation,
-                failure_root,
-                ..
-            }) => {
+            ExecutionOutputRef::Time(invocation, failure_root) => {
                 invocation
                     .event
                     .interval
@@ -878,7 +1000,7 @@ impl ExecutionOutputV1 {
             }
         };
         let result = self.result();
-        if result.0.is_err() && !result.contract_events().is_empty() {
+        if result.is_err() && !result.contract_events().is_empty() {
             return Err("rejected execution output cannot publish contract emissions".into());
         }
         for event in result.contract_events() {
@@ -898,13 +1020,17 @@ impl ExecutionOutputV1 {
                 return Err("contract emission payload does not match its exact schema".into());
             }
         }
-        if result.0.is_err() && !result.batch_transfer_outcomes().is_empty() {
+        if result.is_err() && !result.batch_transfer_outcomes().is_empty() {
             return Err("rolled-back output retains batch-transfer receipts".into());
         }
         if let Some((trigger, failure_root)) = internal {
             if matches!(
-                &result.0,
-                Err(TransactionRejectionReason::AnonymousBallot(_))
+                result.as_ref(),
+                Err(TransactionRejectionRef::Baseline(
+                    TransactionRejectionReason::AnonymousBallot(_)
+                ) | TransactionRejectionRef::C10(
+                    TransactionRejectionReasonC10V1::AnonymousBallot(_)
+                ))
             ) {
                 return Err("internal output cannot contain an anonymous ballot rejection".into());
             }
@@ -915,7 +1041,7 @@ impl ExecutionOutputV1 {
             if trigger.registered_at_height >= proposal_height {
                 return Err("internal action was not registered before applying height".into());
             }
-            match (&result.0, failure_root) {
+            match (result.as_ref(), failure_root) {
                 (Ok(steps), None)
                     if steps
                         .first()
@@ -963,11 +1089,14 @@ impl ExecutionOutputV1 {
         if let Some(trace) = self.trigger_lifecycle() {
             let owner = match self.execution_ref() {
                 ExecutionOutputRef::Network(_) => TriggerLifecycleOwnerV1::Network,
-                ExecutionOutputRef::Pipeline(row) => {
-                    TriggerLifecycleOwnerV1::Pipeline(&row.invocation.trigger)
+                ExecutionOutputRef::Pipeline(invocation, _) => {
+                    TriggerLifecycleOwnerV1::Pipeline(&invocation.trigger)
                 }
-                ExecutionOutputRef::Time(row) => {
-                    TriggerLifecycleOwnerV1::Time(&row.invocation.trigger)
+                ExecutionOutputRef::Time(invocation, _) => {
+                    TriggerLifecycleOwnerV1::Time(&invocation.trigger)
+                }
+                ExecutionOutputRef::Governance(_) => {
+                    unreachable!("a governance block-start row returned before its trace")
                 }
             };
             trace.validate_structure(
@@ -983,8 +1112,9 @@ impl ExecutionOutputV1 {
 
 /// Check canonical source/phase order and top-level call ownership.
 ///
-/// Exactly one Network row precedes internal rows for each supplied network
-/// input. Pipeline candidates and Time schedule positions may have gaps after
+/// Governance block-start rows come first and fit their partition
+/// ([`validate_governance_start_rows_v1`]). Exactly one Network row precedes internal rows
+/// for each supplied network input. Pipeline candidates and Time schedule positions may have gaps after
 /// actual use-time skips. Internal events/actions remain untrusted claims.
 /// Only anonymous Network inputs may repeat a call hash, with each occurrence
 /// still owned by its unique source index. Every other call hash remains unique.
@@ -1006,6 +1136,8 @@ pub fn validate_execution_outputs_v1<S: ExecutionInputs + ?Sized>(
     {
         return Err("execution output position exceeds u32".into());
     }
+    let governance_rows = validate_governance_start_rows_v1(outputs, proposal_height)?;
+    let outputs = &outputs[governance_rows..];
     let mut network_count = 0_usize;
     let mut phase = 0_u8;
     let mut previous_pipeline = None;
@@ -1018,13 +1150,13 @@ pub fn validate_execution_outputs_v1<S: ExecutionInputs + ?Sized>(
     for output in outputs {
         output.validate_structure(proposal_height, network_inputs)?;
         match output.execution_ref() {
-            ExecutionOutputRef::Network(NetworkExecutionOutputV1 { input_index, .. }) => {
-                if phase != 0 || usize::try_from(*input_index).ok() != Some(network_count) {
+            ExecutionOutputRef::Network(input_index) => {
+                if phase != 0 || usize::try_from(input_index).ok() != Some(network_count) {
                     return Err("network outputs are missing, duplicated or unordered".into());
                 }
                 network_count += 1;
             }
-            ExecutionOutputRef::Pipeline(PipelineExecutionOutputV1 { invocation, .. }) => {
+            ExecutionOutputRef::Pipeline(invocation, _) => {
                 if phase == 2 {
                     return Err("pipeline output follows Time phase".into());
                 }
@@ -1038,7 +1170,7 @@ pub fn validate_execution_outputs_v1<S: ExecutionInputs + ?Sized>(
                 }
                 previous_pipeline = Some(position);
             }
-            ExecutionOutputRef::Time(TimeExecutionOutputV1 { invocation, .. }) => {
+            ExecutionOutputRef::Time(invocation, _) => {
                 phase = 2;
                 if previous_time.is_some_and(|previous| previous >= invocation.schedule_index)
                     || time_event.is_some_and(|previous| previous != invocation.event)
@@ -1048,12 +1180,15 @@ pub fn validate_execution_outputs_v1<S: ExecutionInputs + ?Sized>(
                 previous_time = Some(invocation.schedule_index);
                 time_event = Some(invocation.event);
             }
+            ExecutionOutputRef::Governance(_) => {
+                return Err("governance block-start output follows an execution row".into());
+            }
         }
         let (call, anonymous_network) = match output.execution_ref() {
-            ExecutionOutputRef::Network(row) => {
+            ExecutionOutputRef::Network(input_index) => {
                 // Resolve once for both the call identity and the exception's
                 // owner kind, preserving bounded random-access input validation.
-                let input = network_input(network_inputs, row.input_index)?;
+                let input = network_input(network_inputs, input_index)?;
                 (
                     Hash::from(input.execution_call_hash()),
                     matches!(input, TransactionEntrypoint::AnonymousBallot(_)),
@@ -1075,6 +1210,114 @@ pub fn validate_execution_outputs_v1<S: ExecutionInputs + ?Sized>(
     Ok(())
 }
 
+/// Complete canonical frame length of one governance block-start row: every limit of the
+/// governance-start partition is measured on the complete [`ExecutionOutputV1`] row frame.
+fn governance_start_row_bytes(row: &ExecutionOutputV1) -> Result<u64, String> {
+    u64::try_from(norito::canonical_frame_len(row).map_err(|error| error.to_string())?)
+        .map_err(|_| "governance block-start row length exceeds u64".into())
+}
+
+/// Count the governance block-start rows that lead `outputs`.
+#[must_use]
+pub fn governance_start_row_count_v1(outputs: &[ExecutionOutputV1]) -> usize {
+    outputs
+        .iter()
+        .take_while(|output| matches!(output, ExecutionOutputV1::GovernanceBlockStart(_)))
+        .count()
+}
+
+/// Check the governance block-start rows that lead `outputs` against the governance-start
+/// partition of the block at `proposal_height`, and return how many there are.
+///
+/// The prelude's casting clocks come first, at most
+/// [`GOVERNANCE_START_PRELUDE_ROWS_V1`] and one per scope. The rows of the positioned items
+/// follow in processing order: positions never decrease, a position has at most
+/// [`GOVERNANCE_START_ROWS_PER_ITEM_V1`] rows, and its first row is its receipt. Every row
+/// names this block and one block time and fits its own cap; together they fit
+/// [`GOVERNANCE_START_OUTPUT_ROWS_V1`] rows and [`GOVERNANCE_START_OUTPUT_BYTES_V1`] complete
+/// row bytes. This is a shape check: it does not authenticate the pass that emitted the rows.
+///
+/// # Errors
+/// The first rule a row violates.
+pub fn validate_governance_start_rows_v1(
+    outputs: &[ExecutionOutputV1],
+    proposal_height: u64,
+) -> Result<usize, String> {
+    let count = governance_start_row_count_v1(outputs);
+    if count > GOVERNANCE_START_OUTPUT_ROWS_V1 as usize {
+        return Err("governance block-start rows exceed their partition".into());
+    }
+    let mut bytes = 0_u64;
+    let mut timestamp_ms = None;
+    let mut clocked = BTreeSet::new();
+    // The position of the last positioned row and how many rows it has so far.
+    let mut position: Option<(u32, u32)> = None;
+    for row in &outputs[..count] {
+        let ExecutionOutputV1::GovernanceBlockStart(output) = row else {
+            unreachable!("counted as a leading governance block-start row")
+        };
+        output.validate().map_err(|error| error.to_string())?;
+        if output.anchor.height() != proposal_height {
+            return Err("governance block-start output names another block".into());
+        }
+        if timestamp_ms.is_some_and(|first| first != output.anchor.timestamp_ms()) {
+            return Err("governance block-start outputs name two block times".into());
+        }
+        let row_bytes = governance_start_row_bytes(row)?;
+        if row_bytes > output.row_cap_bytes() {
+            return Err("governance block-start output exceeds its row cap".into());
+        }
+        timestamp_ms = Some(output.anchor.timestamp_ms());
+        bytes = bytes
+            .checked_add(row_bytes)
+            .filter(|bytes| *bytes <= GOVERNANCE_START_OUTPUT_BYTES_V1)
+            .ok_or("governance block-start rows exceed their byte partition")?;
+        match (&output.anchor, &output.event) {
+            (
+                GovernanceOutputAnchorV1::CastingClockPrelude { .. },
+                GovernanceBlockStartEventV1::CastingClockEstablished(clock),
+            ) => {
+                if position.is_some() {
+                    return Err("a casting clock follows a positioned governance output".into());
+                }
+                if !clocked.insert(clock.scope)
+                    || clocked.len() > GOVERNANCE_START_PRELUDE_ROWS_V1 as usize
+                {
+                    return Err("the casting-clock prelude repeats a scope or exceeds K".into());
+                }
+            }
+            (GovernanceOutputAnchorV1::Pass(anchor), event) => {
+                position = Some(match position {
+                    Some((previous, _)) if anchor.position < previous => {
+                        return Err("governance block-start positions decrease".into());
+                    }
+                    Some((previous, rows)) if anchor.position == previous => {
+                        if rows >= GOVERNANCE_START_ROWS_PER_ITEM_V1 || event.is_receipt() {
+                            return Err(
+                                "a positioned governance item emits a receipt, then at most one output"
+                                    .into(),
+                            );
+                        }
+                        (previous, rows + 1)
+                    }
+                    _ => {
+                        if !event.is_receipt() {
+                            return Err(
+                                "a positioned governance item must emit its receipt first".into()
+                            );
+                        }
+                        (anchor.position, 1)
+                    }
+                });
+            }
+            (GovernanceOutputAnchorV1::CastingClockPrelude { .. }, _) => {
+                unreachable!("validated: only a casting clock carries the prelude anchor")
+            }
+        }
+    }
+    Ok(count)
+}
+
 /// Require explicit lifecycle coverage for every output in one complete block.
 ///
 /// This adds carrier and complete Action-frame validation requirements to all
@@ -1088,7 +1331,8 @@ pub fn validate_execution_outputs_v1<S: ExecutionInputs + ?Sized>(
 /// only under those original block/input checks; it says nothing about old history.
 ///
 /// # Errors
-/// Refuses historical or mixed carriers and any malformed output collection.
+/// Refuses historical or mixed carriers and any malformed output collection. Leading
+/// governance block-start rows are outside this coverage: they run no trigger.
 pub fn validate_execution_outputs_with_lifecycle_v1<
     S: ExecutionInputs + ?Sized,
     V: TriggerLifecycleActionValidatorV1 + ?Sized,
@@ -1100,17 +1344,59 @@ pub fn validate_execution_outputs_with_lifecycle_v1<
     frame_limits: TriggerLifecycleActionFrameLimitsV1,
     action_validator: &mut V,
 ) -> Result<(), String> {
-    for output in outputs {
-        output.require_trigger_lifecycle()?;
+    validate_execution_outputs_with_lifecycle_budget_v1(
+        outputs,
+        proposal,
+        proposal_height,
+        network_inputs,
+        &mut TriggerLifecycleActionFrameBudgetV1::new(frame_limits),
+        action_validator,
+    )
+}
+
+/// Validate one block while retaining the caller's cumulative lifecycle range budget.
+///
+/// Use the same budget and Action validator for every block in one admitted proof
+/// range. Every failure, including missing carriers or invalid row shape, closes
+/// the range. No subsequent empty block or empty journal can clear that refusal.
+/// The caller still authenticates activation, block identities and a gapless
+/// history; this function does not grant those authorities from claimed rows.
+///
+/// # Errors
+/// Refuses an already failed range, absent or mixed coverage, malformed output
+/// ownership, and any Action frame or semantic validation failure.
+pub fn validate_execution_outputs_with_lifecycle_budget_v1<
+    S: ExecutionInputs + ?Sized,
+    V: TriggerLifecycleActionValidatorV1 + ?Sized,
+>(
+    outputs: &[ExecutionOutputV1],
+    proposal: HashOf<BlockHeader>,
+    proposal_height: u64,
+    network_inputs: &S,
+    budget: &mut TriggerLifecycleActionFrameBudgetV1,
+    action_validator: &mut V,
+) -> Result<(), String> {
+    if budget.is_refused() {
+        return Err("lifecycle Action frame validation range already refused".into());
     }
-    validate_execution_outputs_v1(outputs, proposal, proposal_height, network_inputs)?;
-    let mut budget = TriggerLifecycleActionFrameBudgetV1::new(frame_limits);
-    for output in outputs {
-        output
-            .require_trigger_lifecycle()?
-            .validate_action_frames(&mut budget, action_validator)?;
+    let result = (|| {
+        // Governance block-start rows run no trigger and carry no lifecycle journal.
+        let executions = &outputs[governance_start_row_count_v1(outputs)..];
+        for output in executions {
+            output.require_trigger_lifecycle()?;
+        }
+        validate_execution_outputs_v1(outputs, proposal, proposal_height, network_inputs)?;
+        for output in executions {
+            output
+                .require_trigger_lifecycle()?
+                .validate_action_frames(budget, action_validator)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        budget.refuse();
     }
-    Ok(())
+    result
 }
 
 fn validate_action(trigger: &TriggerUseV1) -> Result<(), String> {

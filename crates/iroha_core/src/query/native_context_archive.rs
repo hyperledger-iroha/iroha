@@ -17,8 +17,8 @@ mod windows;
 pub(crate) use windows::ArchiveDirectory;
 #[cfg(windows)]
 use windows::{
-    ArchiveFile, open_archive_directory_named, open_directory, open_named_record,
-    publish_named_record, verify_archive_directory,
+    ArchiveFile, accept_existing, open_archive_directory_named, open_directory, open_named_record,
+    publish_named_record, publish_stored, remove_matching_stage, verify_archive_directory,
 };
 #[cfg(not(windows))]
 pub(crate) type ArchiveDirectory = File;
@@ -49,6 +49,7 @@ use std::{
     io::{self, Read, Seek, Write},
     num::NonZeroUsize,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// Original optional capture diagnostic retained without exposing a mutable witness.
@@ -215,6 +216,22 @@ impl PreparedNativeContext {
     }
 }
 
+/// Startup replay's coalesced directory barrier.
+///
+/// Startup replay republishes the record of every certified block Kura already holds. Those
+/// records exist from forward execution, and rechecking each behind its own directory barrier
+/// costs one device flush per block, serialized across every restarting node of a host.
+/// Inside this scope an already published record is only rechecked; leaving the scope makes
+/// all of them durable together. Nothing depends on one record's durability before then:
+/// a crash repeats the same replay from the same certified blocks.
+#[derive(Default)]
+struct ReplayBarrier {
+    // Startup replay owns the archive.
+    open: AtomicBool,
+    // A rechecked record awaits the barrier that closes the scope.
+    owed: AtomicBool,
+}
+
 /// Mandatory per-Kura context projection archive. It is not finality authority.
 pub struct NativeContextArchive {
     root: ArchiveDirectory,
@@ -225,6 +242,7 @@ pub struct NativeContextArchive {
     namespace: &'static str,
     fastpq_maximum: Option<NonZeroUsize>,
     fastpq_replay_target: Option<u64>,
+    replay_barrier: ReplayBarrier,
 }
 impl NativeContextArchive {
     /// Open the exact canonical Kura namespace using the original execution pool and finite limit.
@@ -247,6 +265,7 @@ impl NativeContextArchive {
             namespace: "native-contexts",
             fastpq_maximum: Some(kura.fastpq_object_max_bytes()),
             fastpq_replay_target: None,
+            replay_barrier: ReplayBarrier::default(),
         })
     }
 
@@ -297,6 +316,7 @@ impl NativeContextArchive {
             namespace: "native-contexts",
             fastpq_maximum: None,
             fastpq_replay_target: None,
+            replay_barrier: ReplayBarrier::default(),
         })
     }
 
@@ -318,6 +338,7 @@ impl NativeContextArchive {
             writable: false,
             fastpq_maximum: None,
             fastpq_replay_target: None,
+            replay_barrier: ReplayBarrier::default(),
         })
     }
 
@@ -342,6 +363,48 @@ impl NativeContextArchive {
             namespace: "native-contexts",
             fastpq_maximum: None,
             fastpq_replay_target: None,
+            replay_barrier: ReplayBarrier::default(),
+        })
+    }
+
+    /// Coalesce the directory barrier of every record startup replay finds already
+    /// published, until [`Self::finish_startup_replay`]. A record replay has to write, repair
+    /// or clean up keeps the barriers of ordinary publication.
+    pub(crate) fn begin_startup_replay(&self) {
+        self.replay_barrier.open.store(true, Ordering::Release);
+    }
+
+    /// Leave the startup replay scope, making every record it rechecked durable.
+    ///
+    /// # Errors
+    /// The directory barrier failed, or the archive namespace was removed or substituted.
+    pub(crate) fn finish_startup_replay(&self) -> Result<(), NativeContextArchiveError> {
+        self.replay_barrier.open.store(false, Ordering::Release);
+        if self.replay_barrier.owed.load(Ordering::Acquire) {
+            #[cfg(unix)]
+            self.directory.sync_all()?;
+            self.replay_barrier.owed.store(false, Ordering::Release);
+        }
+        self.recheck_namespace()
+    }
+
+    /// Whether publication would only recheck `original`: its records are published under
+    /// their canonical names, rebuild its exact bytes and left no stage behind.
+    #[cfg(unix)]
+    fn already_published(&self, original: &PreparedNativeContext) -> bool {
+        let (height, hash) = (original.height, original.carrier_hash);
+        published_record_matches(
+            &self.directory,
+            &RecordName::new(height, hash, false),
+            &RecordName::new(height, hash, true),
+            original.bytes.as_slice(),
+        ) && original.prepared_intents.as_ref().is_none_or(|intents| {
+            published_record_matches(
+                &self.directory,
+                &RecordName::intent(height, hash, false),
+                &RecordName::intent(height, hash, true),
+                intents.as_slice(),
+            )
         })
     }
 
@@ -508,6 +571,12 @@ impl NativeContextArchive {
         );
         #[cfg(test)]
         publication_test_hook::run()?;
+        // Descriptor-relative rechecks exist on Unix; elsewhere replay publishes ordinarily.
+        #[cfg(unix)]
+        if self.replay_barrier.open.load(Ordering::Acquire) && self.already_published(original) {
+            self.replay_barrier.owed.store(true, Ordering::Release);
+            return self.recheck_namespace();
+        }
         publish_record(
             &self.directory,
             original.height,
@@ -708,6 +777,7 @@ impl RecordName {
         name
     }
     /// The offline rewrite's temporary for a context record, which no node release opens.
+    #[cfg(unix)]
     fn rewrite(height: u64, hash: &[u8; 32]) -> Self {
         let mut name = Self::with_digest(height, hash, true);
         let start = name.len - 4;
@@ -775,7 +845,7 @@ fn open_archive_directory_named(root: &File, namespace: &str, create: bool) -> i
     }
     Ok(directory)
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn verify_bytes(mut file: ArchiveFile, expected: &[u8]) -> io::Result<()> {
     if !file.metadata()?.is_file() || file.metadata()?.len() != expected.len() as u64 {
         return Err(io::Error::other(
@@ -836,8 +906,8 @@ fn publish_record(
     )
 }
 /// Publish a content-addressed piece, or recheck one that an earlier record already published.
-#[cfg(unix)]
-fn publish_shared_piece(directory: &File, bytes: &[u8]) -> io::Result<()> {
+#[cfg(any(unix, windows))]
+fn publish_shared_piece(directory: &ArchiveDirectory, bytes: &[u8]) -> io::Result<()> {
     let target = packed::piece_name(bytes, false);
     let staged = packed::piece_name(bytes, true);
     match open_named_record(directory, &target) {
@@ -1012,7 +1082,7 @@ fn replace_record(
         stored.write_to(&mut file)?;
         file.sync_all()?;
         file.rewind()?;
-        packed::verify_original(directory, file.try_clone()?, original, true)?;
+        packed::verify_original(directory, &mut file, original, true)?;
         verify_named_file(directory, temporary.as_str(), &file)?;
         rustix::fs::renameat(directory, temporary.as_str(), directory, target.as_str())?;
         directory.sync_all()
@@ -1066,18 +1136,38 @@ fn publish_named_record(
 ) -> io::Result<()> {
     publish_stored(directory, target, staged, bytes, bytes)
 }
+/// Whether `target` is published, rebuilds exactly `original` and has no leftover stage.
+/// Every other finding, an unreadable entry included, is left to ordinary publication.
+#[cfg(unix)]
+fn published_record_matches(
+    directory: &File,
+    target: &RecordName,
+    staged: &RecordName,
+    original: &[u8],
+) -> bool {
+    let stage_absent = matches!(
+        open_named_record(directory, staged),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    );
+    stage_absent
+        && open_named_record(directory, target)
+            .and_then(|mut file| {
+                packed::verify_original(directory, &mut file, original, target.is_context())
+            })
+            .is_ok()
+}
 /// Recheck a record already published under its name, and drop its matching leftover stage.
 /// A context record may exist in either stored form, written by an earlier release or before an
 /// interruption; either form must rebuild the exact original.
 #[cfg(unix)]
 fn accept_existing(
     directory: &File,
-    file: File,
+    mut file: File,
     staged: &RecordName,
     original: &[u8],
     context: bool,
 ) -> io::Result<()> {
-    packed::verify_original(directory, file, original, context)?;
+    packed::verify_original(directory, &mut file, original, context)?;
     directory.sync_all()?;
     remove_matching_stage(directory, staged, original, context)
 }
@@ -1113,6 +1203,9 @@ fn publish_stored(
     file.set_len(0)?;
     file.rewind()?;
     stored.write_to(&mut file)?;
+    if file.metadata()?.len() != stored.len() as u64 {
+        return Err(io::Error::other("native context stored length differs"));
+    }
     file.sync_all()?;
     #[cfg(test)]
     process_crash::observe(target, process_crash::Boundary::StageSynced);
@@ -1125,10 +1218,10 @@ fn publish_stored(
         target.as_str(),
         AtFlags::empty(),
     ) {
-        Ok(()) => stored.verify(open_named_record(directory, target)?)?,
+        Ok(()) => stored.verify(&mut open_named_record(directory, target)?)?,
         Err(rustix::io::Errno::EXIST) => packed::verify_original(
             directory,
-            open_named_record(directory, target)?,
+            &mut open_named_record(directory, target)?,
             original,
             context,
         )?,
@@ -1162,6 +1255,7 @@ fn verify_archive_directory(
 ) -> io::Result<()> {
     verify_named_file(root, namespace, directory)
 }
+#[cfg(unix)]
 fn remove_matching_stage(
     directory: &File,
     staged: &RecordName,
@@ -1170,7 +1264,7 @@ fn remove_matching_stage(
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, Mode, OFlags};
     let name = staged.as_str();
-    let file = match rustix::fs::openat(
+    let mut file = match rustix::fs::openat(
         directory,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -1180,7 +1274,7 @@ fn remove_matching_stage(
         Err(rustix::io::Errno::NOENT) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    packed::verify_original(directory, file.try_clone()?, original, context)?;
+    packed::verify_original(directory, &mut file, original, context)?;
     verify_named_file(directory, name, &file)?;
     rustix::fs::unlinkat(directory, name, AtFlags::empty())?;
     directory.sync_all()

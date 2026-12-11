@@ -22,13 +22,13 @@ impl<B: OriginalPublicationBlock> BlockField<B> {
 
 // Cell reads borrow the exact same pair in either immutable phase. Storage's
 // retained structural positions keep their separate fallible read boundary.
-enum CellReadPhase<'read, 'block, V: Value, C: Send + Sync + 'static> {
+enum CellReadPhase<'read, 'block, V: mv::CellValue, C: Send + Sync + 'static> {
     Executing(&'read mv::cell::Block<'block, V, C>),
     Frozen(&'read mv::cell::Detached<V, (), C>),
     Reading(&'read mv::cell::FrozenDetached<V, (), C>),
 }
 
-impl<'block, V: Value, C: Send + Sync + 'static> CellField<'block, V, C> {
+impl<'block, V: mv::CellValue, C: Send + Sync + 'static> CellField<'block, V, C> {
     fn cell_read_phase(&self) -> CellReadPhase<'_, 'block, V, C> {
         assert!(!self.released, "field was terminally released");
         match self.phase.as_ref() {
@@ -40,10 +40,12 @@ impl<'block, V: Value, C: Send + Sync + 'static> CellField<'block, V, C> {
     }
 
     /// Borrow exact undo without dereferencing a frozen field as an executing block.
-    #[cfg(test)]
+    ///
+    /// Every build has this reader: the checkpoint capture reads the original predecessor
+    /// after the joint freeze, where `Deref` to the executing block would panic.
     #[expect(
         clippy::ref_option,
-        reason = "retained-owner tests compare the address of the original Option slot across publication phases"
+        reason = "callers read the original Option slot, and retained-owner tests compare its address across publication phases"
     )]
     pub(crate) fn original_undo(&self) -> &Option<V> {
         match self.cell_read_phase() {
@@ -221,7 +223,6 @@ where
 
 impl<K: Key, V: Value, M: mv::storage::StorageMode<K, V>> StorageField<'_, K, V, M> {
     /// Borrow original undo rows without acquiring a view or reopening execution.
-    #[cfg(test)]
     pub(crate) fn original_undo_entries(&self) -> impl Iterator<Item = (&K, &Option<V>)> {
         match self.read_phase() {
             ReadPhase::Executing(block) => OriginalReadIter::Executing(block.revert_map().iter()),

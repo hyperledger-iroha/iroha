@@ -13,6 +13,10 @@ struct ProgressIntentDirectorySyncFault {
 }
 #[cfg(test)]
 std::thread_local! {
+    /// Number of consecutive failed commit-marker directory syncs on this test thread.
+    static FAIL_COMMIT_MARKER_DIR_SYNCS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Published commit-marker file barriers issued on this test thread.
+    static COMMIT_MARKER_FILE_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FAIL_NEXT_SIDECAR_PROMOTION_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_NEXT_SIDECAR_TEMP_MARKER_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_NEXT_INDEXED_SIDECAR_DATA_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

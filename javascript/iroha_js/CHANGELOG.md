@@ -4,10 +4,63 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
-- The Exact12 capability manifest parser accepts Core's current resource-policy layout
-  and rejects retired private-settlement fields. Digests and the feature mask use the
-  one-element tuple-struct arrays Core's JSON writes; the parsed model exposes the
-  inner 32 bytes and number. Tests consume Core's canonical fixture.
+- `ToriiClient` (Node) canonical requests now also send `X-Iroha-Public-Key`, strict padded
+  base64 of the signing key (specs/account_id_commitment.md section 6.3); the signed message
+  is unchanged and Torii treats the header as optional until the account-ID cutover.
+  `buildCanonicalRequestHeaders` sends it only with `includePublicKeyHeader: true`.
+  `ToriiBrowserClient` and `buildCanonicalJsonRequest` never send it, because the deployed edge's
+  CORS allow-list does not name it yet. A caller-supplied copy is treated like `X-Iroha-Account`:
+  it marks a client as credentialed (HTTPS required), and canonical, SoraFS reputation witness,
+  ISO 20022 operator and browser operator requests refuse it.
+
+- Added browser account QR reads and typed Explorer asset rows. Asset detail now reads
+  the canonical `value` field returned by Torii.
+
+- Removed the `ToriiClient` trigger registry methods `listTriggers`, `iterateTriggers`,
+  `getTrigger`, `registerTrigger`, `registerTriggerTyped`, `deleteTrigger`,
+  `deleteTriggerTyped`, `queryTriggers` and `iterateTriggersQuery`, together with the
+  `TriggerListOptions`, `TriggerIteratorOptions`, `TriggerQueryIteratorOptions`,
+  `IterableQueryOptions`, `ToriiTriggerUpsertRequest`, `ToriiTriggerMutationResponse`,
+  `ToriiTriggerRecord` and `ToriiTriggerListPage` types. They called `/v1/triggers`,
+  `/v1/triggers/{id}` and `/v1/triggers/query`, which Torii does not serve; triggers change only
+  through transactions. `buildTimeTriggerAction` and `buildPrecommitTriggerAction` are unchanged.
+- Routes that negotiate `application/x-norito` responses decode Torii's canonical binary error
+  envelope: SoraFS PoR status/export/weekly report, the SoraFS billing statement, transaction
+  submission, the validation-fee proof page, Exact12 capabilities, Kagemusha wallet originals and
+  the executed block wire (Node), the browser block wire and block proof, and `NoritoRpcClient`. A
+  `ToriiHttpError` now carries the envelope's `code` and exact `errorMessage` instead of none (or,
+  on Kagemusha reads, a strict UTF-8 `TypeError`); `NoritoRpcError` gains `code` and
+  `errorMessage`. Bodies that are not a canonical envelope keep their previous error.
+- The shared error-envelope decoders also accept envelopes whose `details` carry Torii's
+  admission, throttling and validation metadata (reject code, queue snapshot, retry delay, AXT and
+  fee details, textual diagnostics), byte-exact in Norito and JSON. Norito queue rejections and
+  HTTP 429/503 responses therefore expose their `errorMessage` and `details` (for example
+  `details.retry_after_seconds`), and `details.reject_code` fills `rejectCode` without the header.
+  The new `ToriiHttpError.envelopeCode` keeps the envelope's own code, which `code` reports only
+  when no reject code is present; `NoritoRpcError` gains `details`. Unsigned detail integers are
+  numbers, or bigints beyond `Number.MAX_SAFE_INTEGER`. Envelopes whose details carry a structured
+  observation (an IVM fault, an absence, a finality or AMX failure, an alias setup report) stay
+  opaque.
+- The Node client exposes typed public SCCP v1 capabilities, registry and recent-message
+  reads; the browser client also supports capabilities. These omit credentials, validate current native JSON without reshaping it, retain lossless
+  integers, and bound response bytes and message pages. Metadata does not authenticate certificates.
+- The Node client exposes five authenticated HTTPS Kagemusha wallet reads for load issuance,
+  load finality/epoch proofs and ledger finality/epoch proofs. Each requires exact `NetworkId` and
+  canonical I105 account authentication and returns bounded original Norito bytes, explicitly
+  unverified. Retired readiness and offline lifecycle/payment operations are not exposed.
+
+- Connect raw requests are verified against the approved account's separate off-chain signing key
+  over the off-chain envelope (`buildOffchainSigningMessageV1`, `specs/account_signing_keys.md`),
+  never against its transaction key or over the bare bytes. `createConnectAppSession` reads the key
+  from Torii `GET /v1/accounts/{account_id}/signing-key` (or `resolveAccountSigningKey`) before it
+  sends a raw request, refuses accounts without one (`SIGNING_KEY_REQUIRED`), and exposes it as
+  `accountSigningKey()`; approvals carry `networkId`. `createConnectCanonicalRequestAuth` requires
+  `accountSigningKey` and now authenticates multisig and non-Ed25519 accounts through their Ed25519
+  signing key.
+
+- The Exact12 capability manifest parser accepts what current nodes return. It reads digests and the
+  feature mask in the one-element tuple-struct arrays Core's JSON writes, which every real manifest
+  failed on before; the parsed model still exposes the inner 32 bytes and number.
 
 - `createPrivateSettlementHost(limits)` works against the installed addon, which now exports
   `privateSettlementDescriptorMaxBytes` under that name; napi had registered it as `DESCRIPTOR_MAX_BYTES`.
@@ -15,7 +68,8 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 - `PARLIAMENT_PUBLIC_TRANSITIONS_V1`, `PARLIAMENT_AUTOMATIC_EXECUTION_OUTCOMES_V1` and
   `PARLIAMENT_NO_RESULT_KINDS_V1` state Core's actual Norito and event-kind indices: rows after
   `EndorsePublicFinding` keep the sparse numbers that the retired timed-OVN transitions and no-result
-  kinds still occupy in the codec.
+  kinds still occupy in the codec. `ParliamentAutomaticExecutionOutcomeLayoutV1.eventKindIndex` is
+  typed `17 | 18 | 19` to match.
 
 - `attestRuntimeUpgrade(idHex)` has the node sign its support for a scheduled runtime change set with
   its own validator key (`POST /v1/runtime/upgrades/attest/{id}`) and admits exactly one
@@ -32,7 +86,8 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   as `record`. `proposeRuntimeUpgrade(changeSet, { provenance })` posts `{ change_set, provenance }`: an exact
   universal-root `ChangeSetV1` and the trusted release signers' `ChangeSetEndorsementV1` objects the
   committed `runtime_provenance_policy_v1` requires (`ToriiRuntimeChangeSetEndorsement`); it and
-  `cancelRuntimeUpgrade(idHex)` return exactly one `ProposeRuntimeUpgradeProposal` draft. The three calls
+  `cancelRuntimeUpgrade(idHex)` return exactly one `ProposeRuntimeUpgradeProposal` draft, or, for a
+  proposal with endorsements, the release addition's `ProposeEndorsedRuntimeUpgradeProposal`. The three calls
   sign with the client's `OperatorSigningContext`, which these operator routes require.
   `activateRuntimeUpgrade` is removed: an approved change set activates at the start of its effective
   block. `getRuntimeMetrics()` counts `scheduled`, `activated`, `lapsed` and `canceled` change sets. The
@@ -197,11 +252,9 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   HTTP 409 `already_committed` or `already_enqueued` resubmission rejection.
 - Fixed: `getBlock` and other explorer block records accept the
   `hash:<HEX>#<CRC>` literals Torii renders instead of rejecting every block.
-- Fixed: Connect app sessions encode and strictly decode plain frames in the
-  native relay layout (`[u8; 32]` sid and X25519 keys element-framed;
-  `sig_wallet` as a u32 algorithm plus an element-framed signature), pinned by
-  live TAIRA relay frames in `fixtures/connect/relay_frames_v1.json`. The
-  previous raw-array layout was closed by the relay and is now rejected.
+- Connect v1 sessions use ML-KEM-768. The app sends its encapsulation key,
+  and the wallet returns a ciphertext and signs its approval with its I105
+  account key. Rust and SDK fixtures pin the relay frames and encrypted reply.
   `CONNECT_SIGN_REQUEST_TX_FRAME_OVERHEAD_V1` is now 472 bytes.
 - Fixed: SNS suffix policies decode the native tagged `status` and
   `auction_kind` values (`{"status": ..., "detail": null}`), and a Connect app
@@ -624,10 +677,8 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   Node-crypto fallback when the host binary is absent while preserving
   fail-closed behavior for present-but-unverified binaries. Shipped account
   examples are curve-valid canonical I105 literals and are regression-scanned.
-- Fixed the built-in browser Connect approval handoff: browser Connect verifies
-  the `{accountId, walletPublicKey, signature}` proof, while the Nexus facade
-  projects the account and derives its Ed25519 controller instead of treating
-  the X25519 `walletPublicKey` as a transaction key. Verified approvals are now
+- The browser verifies the wallet signature against the canonical single-key
+  account. The Nexus facade preserves that signing key. Verified approvals are
   returned as detached per-consumer snapshots, and a second approval frame
   closes the session without replacing the first identity. Submissions using
   `{wait: true, signal}` enforce intrinsic cancellation before dispatch and

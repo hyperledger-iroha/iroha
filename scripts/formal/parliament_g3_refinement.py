@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""Lower complete G3 Rust function token trees to the Lean transaction projection.
+
+rustc matches the signatures, delimiters, call arguments, branches and statement
+order. Unknown syntax fails closed. The vocabulary below is the trusted shallow
+translation for this projection. G3Rust.lean proves its output against Enactment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from sumeragi_rust_source import _declaration, _source_code, read_body
+
+ROOT = Path(__file__).resolve().parents[2]
+OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/G3RustProgram.lean"
+DISPATCH = "crates/iroha_core/src/governance/parliament_anonymous/world_pass.rs"
+PASS = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs"
+ATTEMPT = "crates/iroha_core/src/governance/parliament_anonymous.rs"
+CERT = "crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs"
+PURPOSE = "crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs"
+EFFECT = "crates/iroha_core/src/runtime/change_set/anonymous.rs"
+
+MODULES = {
+    "crates/iroha_core/src/governance/mod.rs": ("pub mod parliament_anonymous;",),
+    ATTEMPT: ("pub(crate) mod world_pass;",),
+    DISPATCH: ("mod runtime_upgrade;",),
+    "crates/iroha_core/src/runtime.rs": ("pub(crate) mod change_set;",),
+    "crates/iroha_core/src/runtime/change_set.rs": ("pub(crate) mod anonymous;",),
+    "crates/iroha_core/src/state.rs": ("pub(crate) mod governance_start;",),
+    "crates/iroha_data_model/src/governance/mod.rs": ("pub mod anonymous_ballot;",),
+    "crates/iroha_data_model/src/governance/anonymous_ballot.rs": ("mod purpose;", "mod governance_certificate;"),
+}
+
+# For each node the surrounding signature and the entire executable body are consumed.
+# The names below select an unconditional function and its direct inherent impl.
+ITEMS = {
+    "clock": (CERT, "AnonymousGovernanceCertificateV1", "#[must_use] pub fn enact_at_ms("),
+    "due": (ATTEMPT, None, "fn execution_is_due("),
+    "recognized": (PURPOSE, "ParliamentNetworkBootstrapV1", "#[must_use] pub fn is_recognized("),
+    "validate": (PURPOSE, "ParliamentBallotPurposeV1", "fn validate_with("),
+    "purpose": (PURPOSE, "ParliamentBallotPurposeV1", "fn require_production_with("),
+    "purpose_call": (PURPOSE, "ParliamentBallotPurposeV1", "pub fn require_production("),
+    "cert_call": (CERT, "AnonymousGovernanceCertificateV1", "pub fn require_production("),
+    "gate": (ATTEMPT, "AnonymousParliamentAttemptStateV1", "fn certificate_for_execution("),
+    "head": (EFFECT, None, "pub(crate) fn expected_head("),
+    "scheduled_row": ("crates/iroha_core/src/runtime/change_set.rs", None, "fn scheduled("),
+    "admit": (EFFECT, None, "fn admit("),
+    "global_root": (EFFECT, None, "pub(crate) fn require_global("),
+    "finish": (ATTEMPT, "AnonymousParliamentAttemptStateV1", "fn finish_execution("),
+    "mark_ok": (ATTEMPT, "AnonymousParliamentAttemptStateV1", "pub fn mark_enacted("),
+    "mark_no": (ATTEMPT, "AnonymousParliamentAttemptStateV1", "pub fn mark_execution_failed("),
+    "mark_stale": (ATTEMPT, "AnonymousParliamentAttemptStateV1", "pub fn mark_superseded("),
+    "enact": (EFFECT, None, "pub(crate) fn enact("),
+    "stored": (DISPATCH, None, "fn stored_attempt("),
+    "store": ("crates/iroha_core/src/state/parliament_anonymous_tables.rs", None, "pub(crate) fn store_attempt("),
+    "selected": (PASS, "SelectedResultOwner", "fn of("),
+    "unavailable": (PASS, None, "fn require_result_profile("),
+    "world": ("crates/iroha_core/src/state.rs", "impl WorldTransaction<'_, '_>", "#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Self>)"),
+    "prepared": ("crates/iroha_core/src/state.rs", "impl StateTransaction<'_, '_>", "#[allow(clippy::too_many_lines)] fn apply_prepared(self)"),
+    "preflight": ("crates/iroha_core/src/state.rs", "impl StateTransaction<'_, '_>", "fn prepare_apply("),
+    "physical": ("crates/iroha_core/src/state/governance_start.rs", "impl StateTransaction<'_, '_>", "pub(crate) fn publish_parliament_enactment("),
+    "publish": (PASS, None, "fn produce("),
+    "prepare": (PASS, None, "fn with_prepared<"),
+    "apply": (PASS, None, "pub(super) fn apply("),
+    "dispatch": (DISPATCH, None, "fn apply(state: &mut StateBlock<'_>, item: GovernancePassItemV1,"),
+
+}
+
+HEADER = """import ParliamentUpgrade.Enactment
+
+/-! Generated from the G3 Rust functions by scripts/formal/parliament_g3_refinement.py.
+The projection retains the subject row, attempt verdict, receipt, and admission into this
+block's custody. Host models fallible reads and storage calls on a single immutable input
+world. The residual native admission, hashing, row-key fidelity, isolation/drop/commit of the
+three mv maps, and framing of unrelated State fields are primitive contracts. Publication
+models normal returns under exclusive ownership, including all explicit refusal paths.
+The projected state omits block poisoning, other journals, event streams, and process unwind. -/
+
+"""
+TYPES = """
+namespace ParliamentUpgrade.G3Rust
+
+open ParliamentUpgrade.Enactment
+open Iroha.Isi.Runtime (u64Max satAdd)
+open Iroha.Isi.Runtime.ChangeSets (Record)
+
+/-- Per-call host results allow each child allocation and admission to fail independently. -/
+structure Host where
+  preflightChild : Bool
+  effectChild : Bool
+  failureChild : Bool
+  storedAttempt : Bool
+  runtimeKind : Bool
+  authorityReadable : Bool
+  headReadable : Bool
+  globalReadable : Bool
+  digestAvailable : Bool
+  markingAllowed : Bool
+  preparedStorage : Bool
+  receiptStorage : Bool
+  /-- Preflight owners other than the two rechecked by World::apply. -/
+  finalStateReady : Bool
+  executionReady : Bool
+  triggerReady : Bool
+  /-- All possible incidental writes of a rejected or deferred native call in its private child. -/
+  dirtyRow : Option Record
+
+inductive NativeResult where
+  | ok (record : Option Record)
+  | rejected (dirty : Option Record)
+  | deferred (dirty : Option Record)
+
+/-- Observable World and the receipt added to this invocation's block custody, even on error. -/
+structure Publication where
+  success : Bool
+  world : Rows
+  admitted : Option Receipt
+
+"""
+
+# A rule is a complete rustc token-tree pattern and an ordered list of literal Lean
+# strings or recursive lowering calls. There is no catch-all for unrecognized Rust.
+RULES: dict[str, list[tuple[str, list[str | tuple[str, str]]]]] = {}
+
+
+def rule(category, pattern, *pieces):
+    RULES.setdefault(category, []).append((pattern, list(pieces)))
+
+
+def more(category, pattern, *pieces):
+    rule(category, pattern + " $($tail:tt)*", *pieces, (category, "$($tail)*"))
+
+
+def function(category, signature, header, statements):
+    rule(category, signature + " { $($body:tt)* }", header, (statements, "$($body)*"), "\n\n")
+
+
+rule("clock", """#[must_use] pub fn enact_at_ms(&self) -> Option<u64> {
+    self.certified_at()?.timestamp_ms.checked_add(self.policy.lifecycle_policy.enactment_delay_ms)
+}""", """def rustClock (cert : Certificate) : Option Nat :=
+  let sum := cert.closed.time + cert.delay
+  if sum ≤ u64Max then some sum else none
+
+""")
+function("due", """fn execution_is_due(certificate: &AnonymousGovernanceCertificateV1,
+    at: GovernanceAnchorV1,) -> Result<(), AnonymousParliamentErrorV1>""",
+    "def rustDue (cert : Certificate) (atPass : Anchor) : Option Unit := do\n", "time_stmt")
+more("time_stmt", """let (Some(certified_at), Some(due_ms)) =
+    (certificate.certified_at(), certificate.enact_at_ms()) else {
+    return Err(AnonymousParliamentErrorV1::NotCertified); };""",
+    "  let closed := cert.closed\n  let deadline ← rustClock cert\n")
+more("time_stmt", """let follows = at.height > certified_at.height ||
+    (at.height == certified_at.height && at.timestamp_ms == certified_at.timestamp_ms &&
+    at.position > certified_at.position);""", """  let follows := atPass.height > closed.height ||
+    (atPass.height == closed.height && atPass.time == closed.time && atPass.position > closed.position)
+""")
+more("time_stmt", "if !follows {return Err(AnonymousParliamentErrorV1::ExecutionAnchor);}",
+     "  guard follows\n")
+more("time_stmt", """if at.timestamp_ms < due_ms {return Err(
+    AnonymousParliamentErrorV1::EnactmentNotDue {due_ms, now_ms: at.timestamp_ms,});}""",
+    "  guard (!(atPass.time < deadline))\n")
+rule("time_stmt", "Ok(())", "  pure ()")
+rule("recognized", """#[must_use] pub fn is_recognized(&self) -> bool {
+    self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 && self.plan != [0;32]
+}""", """def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
+  authorization == c.ownerAuthorization && plan != 0
+
+""")
+rule("validate", """fn validate_with(&self, qualification: Option<Digest512>,) ->
+    Result<(), ParliamentBallotPurposeErrorV1> { match self {
+    Self::CandidateTesting(policy) => policy.validate().map_err(|_| ParliamentBallotPurposeErrorV1::UnsupportedCandidate),
+    Self::Qualified(digest) if qualification == Some(*digest) => Ok(()),
+    Self::Qualified(_) => Err(ParliamentBallotPurposeErrorV1::Unqualified),
+    Self::NetworkBootstrap(bootstrap) if bootstrap.is_recognized() => Ok(()),
+    Self::NetworkBootstrap(_) => {Err(ParliamentBallotPurposeErrorV1::UnauthorizedNetworkBootstrap)}
+    }}""", """def rustValidate (c : Context) (candidatePolicyOK : Bool) : Purpose → Bool
+  | .candidate => candidatePolicyOK
+  | .qualified digest => c.qualification == some digest
+  | .bootstrap a p => rustRecognized c a p
+
+""")
+rule("purpose", """fn require_production_with(&self, qualification: Option<Digest512>,) ->
+    Result<(), ParliamentBallotPurposeErrorV1> { match self {
+    Self::CandidateTesting(_) => Err(ParliamentBallotPurposeErrorV1::CandidateTesting),
+    Self::Qualified(_) | Self::NetworkBootstrap(_) => self.validate_with(qualification),
+    }}""", """def rustProduction (c : Context) (purpose : Purpose) : Bool :=
+  match purpose with
+  | .candidate => false
+  | .qualified _ | .bootstrap .. => rustValidate c false purpose
+
+""")
+rule("purpose_call", """pub fn require_production(&self) -> Result<(), ParliamentBallotPurposeErrorV1>
+    {self.require_production_with(PARLIAMENT_BALLOT_QUALIFICATION_V1)}""",
+    "-- The release qualification is the Context.qualification projection.\n")
+rule("cert_call", """pub fn require_production(&self) -> Result<(), ParliamentBallotPurposeErrorV1>
+    {self.purpose.require_production()}""", "-- The certificate delegates to its stored purpose.\n")
+function("gate", """fn certificate_for_execution(&self, governance_attempt_id: GovernanceAttemptId,
+    at: GovernanceAnchorV1,) -> Result<&AnonymousGovernanceCertificateV1, AnonymousParliamentErrorV1>""",
+    """def rustGate (c : Context) (cert : Certificate) (rows : Rows) : Option Unit := do
+""", "gate_stmt")
+more("gate_stmt", """if governance_attempt_id != self.attempt.id {
+    return Err(AnonymousParliamentErrorV1::WrongAttempt);}""", "  guard (c.requestedAttempt == cert.attempt)\n")
+more("gate_stmt", """let certificate = match (&self.certificate, self.attempt.status) {
+    (Some(certificate), GovernanceAttemptStatusV1::Certified) => certificate,
+    _ => return Err(AnonymousParliamentErrorV1::NotCertified),};""", "  guard rows.terminal.isNone\n")
+more("gate_stmt", "certificate.require_production()?;", "  guard (rustProduction c cert.purpose)\n")
+more("gate_stmt", "execution_is_due(certificate, at)?;", "  rustDue cert c.atPass\n")
+rule("gate_stmt", "Ok(certificate)", "  pure ()")
+
+rule("head", """pub(crate) fn expected_head(proposal: &RuntimeUpgradeProposal,
+    state: &StateTransaction<'_, '_>,) -> Attempt<GovernanceExpectedHeadV1> {
+    use iroha_data_model::governance::types::{GovernanceExpectedHeadAbsentV1,
+    GovernanceExpectedHeadPresentV1, checked_runtime_upgrade_subject_id_v1,};
+    let subject_id = checked_runtime_upgrade_subject_id_v1(&proposal.action)
+       .map_err(|original| canonical_decode_attempt_error(original, invalid))?;
+    let change = match &proposal.action {RuntimeUpgradeActionV1::Schedule(change) => id(change)?,
+       RuntimeUpgradeActionV1::Cancel(id) => *id,};
+    let Some(record) = state.world.runtime_change_sets.get(&change) else {
+      return Ok(GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {subject_id},));};
+    let head_root = iroha_data_model::governance::checked_fingerprint(
+      iroha_data_model::governance::PARLIAMENT_EXPECTED_HEAD_ROOT_V1, record,)
+      .map_err(|original| canonical_decode_attempt_error(original, invalid))?;
+    if head_root == [0;32] {return Err(invalid($msg:literal).into());}
+    Ok(GovernanceExpectedHeadV1::Present(GovernanceExpectedHeadPresentV1 {
+      subject_id, version: 1, head_root,},))
+    }""", """def rustHead (c : Context) (row : Option Record) : Option (Option Nat) := do
+  let some record := row | return none
+  let hash ← c.fingerprint record
+  if hash == 0 then none else return some hash
+
+""")
+rule("scheduled_row", """fn scheduled(state_transaction: &crate::state::StateTransaction<'_, '_>,
+    id: &ChangeSetId,) -> Result<ChangeSetRecordV1, Error> {
+    match state_transaction.world.runtime_change_sets.get(id) {
+      Some(record) if record.status == ChangeSetStatusV1::Scheduled => Ok(record.clone()),
+      _ => Err(Error::InvariantViolation(format!("change set {id} is not scheduled").into(),)),}
+    }""", """def rustScheduled (row : Option Record) : Option Record := do
+  let r ← row
+  if r.status == .scheduled then return r else none
+
+""")
+# The residual admission body is explicitly opaque. The theory quantifies its result
+# through c.admitSchedule, including codec, selection, native and timeline checks.
+rule("admit", """fn admit(change: &ChangeSetV1, notice: RuntimeNoticeV1, state: &StateTransaction<'_, '_>,)
+    -> Attempt<ChangeSetId> {
+    if change.network != state.network_id || change.root != RootScopeV1::Universal {
+      return Err(invalid($root:literal).into());}
+    if change.effective_height < state._curr_block.height().get().saturating_add(notice.blocks) {
+      return Err(invalid($notice:literal).into());}
+    $($residual:tt)+ }""", """def rustEnvelope (c : Context) (change : Iroha.Isi.Runtime.ChangeSets.ChangeSet)
+    (blocks : Nat) : Bool :=
+  !(change.network != c.network || change.root != .universal) &&
+    !(change.effective < satAdd c.atPass.height blocks)
+
+""")
+rule("global_root", """pub(crate) fn require_global(state: &StateTransaction<'_, '_>) -> Attempt<()> {
+  let scope = crate::sumeragi::lanes::routing::read_routing_root_scope(&*state.world)
+      .map_err(ExecutionAttemptError::Deferred)?;
+  if scope != Some(iroha_data_model::block::consensus::SumeragiRootScope::Global) {
+    return Err(invalid($reason:literal,).into());}
+  Ok(())}""", "-- A routing-root read can defer before a non-global scope is rejected.\n")
+rule("finish", """fn finish_execution(&mut self, status: GovernanceAttemptStatusV1, at: GovernanceAnchorV1,
+    outcome: AnonymousExecutionOutcomeV1,) {
+    self.attempt.status = status; self.execution = Some(AnonymousExecutionV1 {at, outcome});}""",
+    "-- Terminal markers assign the supplied status to the attempt.\n")
+rule("mark_ok", """pub fn mark_enacted(&mut self, governance_attempt_id: GovernanceAttemptId,
+   at: GovernanceAnchorV1,) -> Result<(), AnonymousParliamentErrorV1> {
+    self.certificate_for_execution(governance_attempt_id, at)?;
+    self.finish_execution(GovernanceAttemptStatusV1::Enacted, at, AnonymousExecutionOutcomeV1::Enacted,);
+    Ok(())}""", "def markedEnacted : Verdict := .enacted\n")
+rule("mark_no", """pub fn mark_execution_failed(&mut self, governance_attempt_id: GovernanceAttemptId,
+   at: GovernanceAnchorV1,) -> Result<[u8;32], AnonymousParliamentErrorV1> {
+    let certificate = self.certificate_for_execution(governance_attempt_id, at)?;
+    let failure_root = checked_anonymous_execution_failure_root_v1(certificate, at)?;
+    self.finish_execution(GovernanceAttemptStatusV1::ExecutionFailed, at,
+      AnonymousExecutionOutcomeV1::ExecutionFailed(failure_root),);
+    Ok(failure_root)}""", "def markedFailed : Verdict := .failed\n")
+rule("mark_stale", """pub fn mark_superseded(&mut self, governance_attempt_id: GovernanceAttemptId,
+   at: GovernanceAnchorV1, observed_head: GovernanceExpectedHeadV1,) -> Result<(), AnonymousParliamentErrorV1> {
+    let certificate = self.certificate_for_execution(governance_attempt_id, at)?;
+    head_supersedes(certificate, observed_head)?;
+    self.finish_execution(GovernanceAttemptStatusV1::Superseded, at,
+      AnonymousExecutionOutcomeV1::Superseded(observed_head),);
+    Ok(())}""", "def markedSuperseded : Verdict := .superseded\n\n")
+
+# Native success/rejection/deferral are distinct values. The admission primitive
+# supplies the residual checks of anonymous::admit after its network/root/notice guards.
+function("enact", """pub(crate) fn enact(state: &mut StateTransaction<'_, '_>,
+    proposal: &RuntimeUpgradeProposal,) -> Attempt<()>""",
+    """def rustNative (h : Host) (c : Context) (action : Action) (row : Option Record) : NativeResult := Id.run do
+""", "native")
+more("native", """use iroha_data_model::events::data::runtime_upgrade::{
+    RuntimeUpgradeCanceled, RuntimeUpgradeEvent, RuntimeUpgradeScheduled,};""", "")
+more("native", "require_global(state)?;", """  if !h.globalReadable then return .deferred h.dirtyRow
+  if !c.global then return .rejected h.dirtyRow
+""")
+more("native", "let height = state._curr_block.height().get();", "  let height := c.atPass.height\n")
+more("native", "let now_ms = block_ms(state);", "  let now := c.atPass.time\n")
+more("native", """let event = match &proposal.action {
+    RuntimeUpgradeActionV1::Schedule(change) => {$($schedule:tt)*}
+    RuntimeUpgradeActionV1::Cancel(id) => {$($cancel:tt)*}
+    };""", "  let result ← match action with\n  | .schedule change proposed notice => do\n",
+    ("schedule", "$($schedule)*"), "  | .cancel _ => do\n", ("cancel", "$($cancel)*"))
+more("schedule", """let id = admit(change, RuntimeNoticeV1 {blocks: 1, ..proposal.notice}, state,)?;""",
+    """    if !rustEnvelope c change 1 then
+      return .rejected h.dirtyRow
+    match c.admitSchedule change with
+    | .defer => return .deferred h.dirtyRow
+    | .reject => return .rejected h.dirtyRow
+    | .accept => pure ()
+""")
+more("schedule", """if state.world.runtime_change_sets.get(&id).is_some() {
+    return Err(invalid("change set already recorded").into());}""", "    if row.isSome then return .rejected h.dirtyRow\n")
+more("schedule", """state.world.runtime_change_sets.insert(id, ChangeSetRecordV1 {
+    change_set: change.clone(), status: ChangeSetStatusV1::Scheduled,
+    proposed_ms: proposal.proposed_ms, approved_height: height, approved_ms: now_ms,
+    notice: proposal.notice, attestations: Vec::new(),},);""",
+    "    let record : Record := ⟨change, .scheduled, proposed, height, now, notice, []⟩\n")
+more("schedule", "crate::runtime::containment::record_review(&mut state.world, id, change, height);", "")
+rule("schedule", "RuntimeUpgradeEvent::Scheduled(RuntimeUpgradeScheduled {id, effective_height: change.effective_height,})",
+     "    pure (.ok (some record))\n")
+more("cancel", "let mut record = scheduled(state, id)?;", """    let some record := rustScheduled row | return .rejected h.dirtyRow
+""")
+more("cancel", "record.status = ChangeSetStatusV1::Cancelled(height);",
+     "    let record := { record with status := .cancelled height }\n")
+more("cancel", "state.world.runtime_change_sets.insert(*id, record);", "    let row := some record\n")
+rule("cancel", "RuntimeUpgradeEvent::Canceled(RuntimeUpgradeCanceled {id: *id, height})", "    pure (.ok row)\n")
+more("native", "state.world.emit_events(core::iter::once(event));", "")
+rule("native", "Ok(())", "  return result")
+
+function("publish", """fn produce(selected: &SelectedResultOwner, prepared: PreparedRuntimeEnactment<'_, '_>,
+    at: GovernanceAnchorV1, results: &mut RuntimeEnactmentResultsV1,) -> Result<(), PassError>""",
+    """def rustPublish (h : Host) (c : Context) (before tx : Rows) (receipt : Receipt) : Publication := Id.run do
+  let world := before
+  let custody : Option Receipt := none
+""", "pub_stmt")
+more("pub_stmt", "let PreparedRuntimeEnactment { mut transaction, receipt, } = prepared;", "")
+more("pub_stmt", "if receipt.anchor != at {return Err(PassError::World($msg:literal,));}",
+     "  if receipt.atPass != c.atPass then return ⟨false, world, custody⟩\n")
+more("pub_stmt", "let id = receipt.governance_attempt_id;", "")
+more("pub_stmt", """if transaction.world.parliament_anonymous_runtime_enactments.get(&id).is_some()
+    {return Err(PassError::World($msg:literal,));}""",
+    "  if tx.receipt.isSome then return ⟨false, world, custody⟩\n")
+more("pub_stmt", "transaction.world.parliament_anonymous_runtime_enactments.insert(id, receipt);",
+     "  let tx := { tx with receipt := some receipt }\n")
+more("pub_stmt", "transaction.require_storage_admission().map_err(PassError::Storage)?;",
+     "  if !h.receiptStorage then return ⟨false, world, custody⟩\n")
+rule("pub_stmt", "transaction.publish_parliament_enactment(selected, receipt, results)",
+     "  return rustPhysical h c world tx receipt")
+
+# Unprojected State fields are opaque. The three G3 table commits are selected from
+# the actual ordered list of independent field applications in WorldTransaction::apply.
+rule("world", """#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Self>) {
+    if self.execution_deferral.borrow().is_refused() || !self.triggers.lifecycle_allows_apply() {return;}
+    let Self {$($fields:tt)*} = self.as_ref();
+    *self.dataspace_catalog_sink = self.dataspace_catalog;
+    if !self.external_event_buf.is_empty() {self.external_event_sink.append(&mut self.external_event_buf);}
+    $(self.$field:ident.apply();)*}""",
+    """def rustWorldApply (h : Host) (world tx : Rows) : Rows := Id.run do
+  if !h.executionReady || !h.triggerReady then return world
+""", ("table_sequence", "$($field)*"), "  return world\n\n")
+# Rust macro repetition emits the projected reads in exactly their original order.
+rule("field", "runtime_change_sets", "  let world := { world with record := tx.record }\n")
+rule("field", "parliament_anonymous_attempts", "  let world := { world with terminal := tx.terminal }\n")
+rule("field", "parliament_anonymous_runtime_enactments", "  let world := { world with receipt := tx.receipt }\n")
+rule("field", "$other:ident", "")
+rule("prepared", """#[allow(clippy::too_many_lines)] fn apply_prepared(self) {
+    let Self {$($fields:tt)*} = self;
+    if let Some(pending) = pending_lane_lifecycle {$($lane:tt)*}
+    canonical_runtime.apply();
+    *block_zk = zk; *block_privacy_budget = privacy_budget_after_block;
+    *block_sccp_verifier_work = sccp_verifier_work_after_block;
+    if let Some(lane_id) = current_lane_id {$($touch:tt)*}
+    if let Some(event) = pending_nexus_fee_event {$($fees:tt)*}
+    #[cfg(feature = "telemetry")] {$($telemetry:tt)*}
+    if !pending_transfer_transcripts.is_empty() {$($transcripts:tt)*}
+    if !pending_axt_envelopes.is_empty() {$($envelopes:tt)*}
+    *block_axt_next_handle_counters = axt_next_handle_counters_after_block;
+    block_axt_authorization_transitioned.append(&mut world.axt_authorization_transitioned);
+    for (entrypoint_hash, mut outcomes) in pending_batch_transfer_outcomes {$($batch:tt)*}
+    if implicit_account_creations_in_tx > 0 {$($accounts:tt)*}
+    block_pending_public_lane_slash_observability.append(&mut pending_public_lane_slash_observability);
+    *committed_fragments += 1;
+    prev_committed_topology.apply(); committed_topology.apply(); block_hashes.apply();
+    pending_fastpq_quantity_candidate.observe(&world);
+    world.apply();
+    block_fastpq_quantity_candidate.apply(pending_fastpq_quantity_candidate);
+    public_lane_staking_status_overlay.commit(); fastpq_source_quota.commit();
+    }""", """def rustStateApplyPrepared (h : Host) (world tx : Rows) : Rows := rustWorldApply h world tx
+
+""")
+rule("preflight", """fn prepare_apply(&mut self) -> Result<(), &'static str> {
+    use crate::smartcontracts::isi::triggers::set::lifecycle_journal::LifecycleJournalFailure;
+    if let Some(LifecycleJournalFailure::OutputLimit(reason)) = self.world.triggers.lifecycle_failure()
+        && self.local_storage_refusal.is_none() && !self.world.execution_deferral.borrow().is_refused() {return Err(reason);}
+    let fee_transcripts = self.flush_retail_fee_transfer_transcripts();
+    let error = if fee_transcripts.is_err() {Some($fee:literal)}
+      else if self.local_storage_refusal.is_some() {Some($storage:literal)}
+      else if matches!(self.block_execution_output_plan, Some(
+        output_capacity::ExecutionOutputPlanState::Sealed(_) | output_capacity::ExecutionOutputPlanState::Authorized(_) |
+        output_capacity::ExecutionOutputPlanState::Finalized(_) | output_capacity::ExecutionOutputPlanState::Poisoned))
+        {Some($phase:literal)}
+      else if !self.world.triggers.lifecycle_allows_apply() {Some($trigger:literal)}
+      else if !self.callback_journal.allows_apply() {Some($callback:literal)}
+      else if !self.contract_event_journal.allows_apply() {Some($event:literal)}
+      else if !self.fastpq_source_quota.allows_apply() {Some($quota:literal)}
+      else if !self.execution_effects_allow_apply() {Some($effects:literal)}
+      else if self.world.execution_deferral.borrow().is_refused() {Some($deferred:literal)}
+      else {None};
+    if let Some(error) = error {
+      *self.block_execution_output_plan = Some(output_capacity::ExecutionOutputPlanState::Poisoned);
+      return Err(error);}
+    Ok(())}""", """def rustPreflight (h : Host) : Bool := h.finalStateReady && h.triggerReady && h.executionReady
+
+""")
+function("physical", """pub(crate) fn publish_parliament_enactment(mut self, _selected: &SelectedResultOwner, receipt: RuntimeEnactmentReceiptV1,
+    results: &mut RuntimeEnactmentResultsV1,) -> Result<(), AnonymousPassWorldErrorV1>""",
+    """def rustPhysical (h : Host) (c : Context) (world tx : Rows) (receipt : Receipt) : Publication := Id.run do
+  let custody : Option Receipt := none
+""", "commit_stmt")
+more("commit_stmt", """use crate::smartcontracts::isi::triggers::set::lifecycle_journal::LifecycleJournalFailure;
+    use AnonymousPassWorldErrorV1 as Error;""", "")
+more("commit_stmt", """if let Err(reason) = self.prepare_apply() {
+    self.require_storage_admission().map_err(Error::Storage)?;
+    self.ensure_execution_ready().map_err(Error::Execution)?;
+    return Err(match self.world.triggers.lifecycle_failure() {
+    Some(LifecycleJournalFailure::OutputLimit(_)) => Error::World(reason),
+    Some(LifecycleJournalFailure::Allocation(_)) => {Error::Execution(ivm::ExecutionDeferral::AllocationUnavailable.into())}
+    _ => Error::Execution(ivm::ExecutionDeferral::LocalInvariantViolation.into()),});}""",
+     "  if !rustPreflight h then return ⟨false, world, custody⟩\n")
+more("commit_stmt", "results.admit(receipt).map_err(Error::Results)?;",
+     """  if !c.admitReceipt receipt then return ⟨false, world, custody⟩
+  let custody := some receipt
+""")
+more("commit_stmt", "self.apply_prepared();", "  let world := rustStateApplyPrepared h world tx\n")
+rule("commit_stmt", "Ok(())", "  return ⟨true, world, custody⟩")
+
+function("prepare", """fn with_prepared<'state, R>(state: &mut StateBlock<'state>, id: GovernanceAttemptId,
+    at: GovernanceAnchorV1, consume: impl for<'block> FnOnce(PreparedRuntimeEnactment<'block, 'state>)
+    -> Result<R, PassError>,) -> Result<R, PassError>""",
+    """def rustPrepare (h : Host) (c : Context) (cert : Certificate) (before : Rows) : Option (Rows × Receipt) := do
+""", "prep_stmt")
+more("prep_stmt", "let mut tx = state.try_transaction().map_err(PassError::Storage)?;",
+     "  guard h.effectChild\n  let tx := before\n")
+more("prep_stmt", "let mut attempt = stored_attempt(&tx, id)?;", "  guard h.storedAttempt\n")
+more("prep_stmt", "attempt.certificate_for_execution(id, at)?;", "  rustGate c cert before\n")
+more("prep_stmt", """if let iroha_data_model::governance::anonymous_ballot::ParliamentBallotPurposeV1::NetworkBootstrap(
+    bootstrap,) = attempt.purpose() && crate::runtime::taira_parliament_bootstrap::purpose_authority(
+    &*tx.world, &tx.chain_id, tx.network_id, tx.block_height(),).map_err(PassError::Execution)? != Some(*bootstrap)
+    {return Err(PassError::World($msg:literal,));}""", """  guard ((match cert.purpose with
+    | .bootstrap _ plan => h.authorityReadable && c.activeBootstrap == some plan
+    | _ => true) : Bool)
+""")
+more("prep_stmt", """let ProposalKind::RuntimeUpgrade(proposal) = attempt.proposal() else {
+    return Err(PassError::World($msg:literal,));};""", "  guard h.runtimeKind\n")
+more("prep_stmt", """let observed = crate::runtime::change_set::anonymous::expected_head(proposal, &tx).map_err(|error| {
+    match error { ExecutionAttemptError::Deferred(original) => PassError::Execution(original),
+    ExecutionAttemptError::Rejected(_) => {PassError::World($msg:literal)} } })?;""",
+    "  guard h.headReadable\n  let head ← rustHead c tx.record\n")
+more("prep_stmt", """if observed != attempt.expected_head() {$($different:tt)*}
+    else {match crate::runtime::change_set::anonymous::enact(&mut tx, proposal) {
+    Ok(()) => attempt.$ok:ident(id, at)?,
+    Err(ExecutionAttemptError::Deferred(original)) => {$($deferred:tt)*}
+    Err(ExecutionAttemptError::Rejected(_)) => {$($rejected:tt)*}
+    }}""", """  let (v, tx) ← if head != cert.expected then do
+""", ("different", "$($different)*"), """    else do
+      match rustNative h c cert.action tx.record with
+      | .ok row =>
+""", ("ok", "$ok"), """      | .deferred _ => do
+""", ("deferred", "$($deferred)*"), """      | .rejected dirty => do
+        let tx := { tx with record := dirty }
+""", ("rejected", "$($rejected)*"))
+rule("different", "attempt.mark_superseded(id, at, observed)?;",
+     "      guard h.markingAllowed\n      pure (markedSuperseded, tx)\n")
+rule("ok", "mark_enacted", "        do guard h.markingAllowed\n           pure (markedEnacted, { tx with record := row })\n")
+rule("deferred", "return Err(PassError::Execution(original));", "        none\n")
+more("rejected", "drop(tx);", "        let _ := tx\n")
+more("rejected", "tx = state.try_transaction().map_err(PassError::Storage)?;",
+     "        guard h.failureChild\n        let tx := before\n")
+rule("rejected", "attempt.mark_execution_failed(id, at)?;",
+     "        guard h.markingAllowed\n        pure (markedFailed, tx)\n")
+more("prep_stmt", """let receipt = RuntimeEnactmentReceiptV1 {
+    anchor: at, governance_attempt_id: attempt.attempt().id, status: attempt.attempt().status,
+    stage: attempt.attempt().stage, attempt_state_digest: attempt_state_digest_v1(&attempt).map_err(PassError::Receipt)?,
+    };""", "  guard h.digestAvailable\n  let receipt : Receipt := ⟨cert.attempt, c.atPass, v⟩\n")
+more("prep_stmt", """receipt.validate().map_err(|_| PassError::World($msg:literal))?;""",
+     "  guard (receipt.atPass.height != 0)\n")
+more("prep_stmt", "store_attempt(&mut tx.world, id, attempt);", "  let tx := { tx with terminal := some v }\n")
+more("prep_stmt", "tx.require_storage_admission().map_err(PassError::Storage)?;", "  guard h.preparedStorage\n")
+rule("prep_stmt", "consume(PreparedRuntimeEnactment {transaction: tx, receipt,})", "  pure (tx, receipt)")
+
+function("apply", """pub(super) fn apply(state: &mut StateBlock<'_>, id: GovernanceAttemptId,
+    at: GovernanceAnchorV1, results: &mut RuntimeEnactmentResultsV1,) -> Result<(), PassError>""",
+    """def rustApply (h : Host) (c : Context) (cert : Certificate) (before : Rows) : Publication := Id.run do
+  let refused : Publication := ⟨false, before, none⟩
+""", "entry")
+more("entry", "let tx = state.try_transaction().map_err(PassError::Storage)?;",
+     "  if !h.preflightChild then return refused\n")
+more("entry", "let attempt = stored_attempt(&tx, id)?;", "  if !h.storedAttempt then return refused\n")
+more("entry", "attempt.certificate_for_execution(id, at)?;",
+     "  if (rustGate c cert before).isNone then return refused\n")
+more("entry", "drop(tx);", "")
+more("entry", """let Some(owner) = SelectedResultOwner::of(state)? else {
+    return match require_result_profile(state) {Err(error) => Err(error),
+    Ok(unavailable) => match unavailable {},};};""", "  if !c.selected then return refused\n")
+rule("entry", "with_prepared(state, id, at, |prepared| {produce(&owner, prepared, at, results)})",
+     """  let some (tx, receipt) := rustPrepare h c cert before | return refused
+  return rustPublish h c before tx receipt""")
+
+
+rule("stored", """fn stored_attempt(tx: &StateTransaction<'_, '_>, id: GovernanceAttemptId,)
+    -> Result<Attempt, PassError> {tx.world.parliament_anonymous_attempts.get(&id).cloned()
+    .ok_or(PassError::World($msg:literal))}""", "-- The stored attempt is cloned from the requested World key.\n")
+rule("store", """pub(crate) fn store_attempt(world: &mut WorldTransaction<'_, '_>, id: GovernanceAttemptId,
+    attempt: AnonymousParliamentAttemptStateV1,) {
+    if attempt.is_terminal() {world.parliament_anonymous_due.remove(id);}
+    else if world.parliament_anonymous_due.get(&id).is_none() {
+    world.parliament_anonymous_due.insert(id, Vec::new());}
+    world.parliament_anonymous_attempts.insert(id, attempt);}""",
+    "-- Storage writes the attempt under that same key. The due index is outside the projection.\n")
+rule("selected", """fn of(state: &StateBlock<'_>) -> Result<Option<Self>, PassError> {
+    let selected = crate::runtime::catalog::parliament_runtime_enactment::selected(
+        state.world.runtime_selection(),).map_err(|reason| {
+        PassError::Storage(StateStorageAdmissionError::UnsupportedRuntime {
+        height: state._curr_block.height().get(), reason,})})?;
+    Ok(selected.then_some(Self(())))}""", "-- Context.selected is the committed root's result-service query.\n")
+rule("unavailable", """fn require_result_profile(state: &StateBlock<'_>) -> Result<core::convert::Infallible, PassError> {
+    Err(PassError::Storage(StateStorageAdmissionError::UnsupportedRuntime {
+    height: state._curr_block.height().get(), reason: $reason:literal.into(),},))}""",
+    "-- An unavailable result profile returns an error before preparing any effect.\n\n")
+# Other enum variants select disjoint owners and are outside the G3 projection.
+rule("dispatch", """fn apply(state: &mut StateBlock<'_>, item: GovernancePassItemV1,
+    at: GovernanceAnchorV1, pulse_at: &impl Fn(u64) -> Option<AnonymousSortitionPulseV1>,
+    ticket: Option<AdvanceToNativeSlotV1>, rows: &mut GovernanceStartOutputBudgetV1,
+    results: &mut RuntimeEnactmentResultsV1,) -> Result<(), PassError> {match item {
+    GovernancePassItemV1::HeightProgress => apply_height_progress(ticket, at, rows),
+    GovernancePassItemV1::Draw {slot, attempt} => {$($draw:tt)*}
+    GovernancePassItemV1::Lifecycle(due) => apply_lifecycle(state, due, at, rows),
+    GovernancePassItemV1::Close {attempt, body, ..} => {$($close:tt)*}
+    GovernancePassItemV1::Open {attempt, body, ..} => {$($open:tt)*}
+    GovernancePassItemV1::EnactParliament {attempt, ..} => {
+        runtime_upgrade::apply(state, attempt, at, results)}
+    GovernancePassItemV1::PauseConclusion {..} | GovernancePassItemV1::Reconciliation {..} |
+        GovernancePassItemV1::EnactPause {..} => Err(PassError::World($msg:literal,)),}}""",
+    """def rustG3Item (h : Host) (c : Context) (cert : Certificate) (rows : Rows) : Publication :=
+  rustApply h c cert rows
+
+""")
+
+
+def source_items(root: Path) -> dict[str, str]:
+    paths = set(MODULES) | {path for path, _, _ in ITEMS.values()}
+    texts = {path: (root / path).read_text() for path in paths}
+    code = {path: _source_code(source) for path, source in texts.items()}
+    for path, declarations in MODULES.items():
+        for declaration in declarations:
+            _declaration(code[path], declaration, None, path)
+    return {name: read_body(texts[path], code[path], decl, owner, path)
+            for name, (path, owner, decl) in ITEMS.items()}
+
+
+def lower(items: dict[str, str], root: Path = ROOT) -> str:
+    """Use rustc as the tokenizer and macro matcher. Only compiler-emitted strings run."""
+    prepared = _source_code(items["prepared"])
+    if re.search(r"\b(return|break|continue|parliament_anonymous_attempts|runtime_change_sets|"
+                 r"parliament_anonymous_runtime_enactments)\b", prepared):
+        raise ValueError("unexpected control transfer or G3 table access before State publication")
+    parts = ["#![recursion_limit=\"512\"]"]
+    parts.append("macro_rules! table_sequence { ($($field:ident)*) => { concat!($(field!($field)),*) }; }")
+    for category, rules in RULES.items():
+        parts.append(f"macro_rules! {category} {{")
+        for pattern, pieces in rules:
+            emitted = [json.dumps(p, ensure_ascii=False) if isinstance(p, str) else f"{p[0]}!({p[1]})" for p in pieces]
+            parts.append(f"({pattern}) => {{ concat!({', '.join(emitted)}) }};")
+        parts.append("}")
+    parts.append("fn main() {")
+    for name in ITEMS:
+        parts.append('print!("{}", ' + name + "!{" + items[name] + "});")
+    parts.append("}")
+    with tempfile.TemporaryDirectory(prefix="parliament-g3-") as directory:
+        binary = Path(directory) / "lower"
+        built = subprocess.run(["rustc", "--edition=2024", "--crate-name=g3_lower", "-o", str(binary), "-"],
+                               cwd=root, input="\n".join(parts), text=True, capture_output=True)
+        if built.returncode:
+            raise ValueError(f"G3 Rust source is outside the checked lowering grammar:\n{built.stderr}")
+        functions = subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout
+    anchors = []
+    for name, (path, _, declaration) in ITEMS.items():
+        needle = ("GovernancePassItemV1::EnactParliament { attempt, .. } => {"
+                  if name == "dispatch" else declaration.split("] ")[-1])
+        anchors.append(f"-- Rust: {path}::{needle}")
+    return HEADER + "\n".join(anchors) + "\n" + TYPES + functions + "end ParliamentUpgrade.G3Rust\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="verify the source-derived Lean module (default)")
+    mode.add_argument("--write", action="store_true", help="regenerate the source-derived Lean module")
+    args = parser.parse_args()
+    try:
+        generated = lower(source_items(ROOT))
+        if args.write:
+            OUTPUT.write_text(generated)
+        elif generated != OUTPUT.read_text():
+            raise ValueError("stale G3 Rust lowering: regenerate with --write and check the Lean proof")
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    print(f"Checked {len(ITEMS)} source-level G3 Rust functions.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

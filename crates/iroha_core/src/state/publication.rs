@@ -68,6 +68,11 @@ pub(super) struct StatePublication<'state> {
     lifecycle_index_releases: LaneLifecycleReleases<'state>,
     publication_notice: StateViewPublication<'state>,
     world_effects: Option<world_commit::PreparedWorldEffects>,
+    // Only the exact successful tail may enter mutable barrier suspension.
+    // Non-World fields are already final and use their ordinary immutable freeze.
+    non_world_frozen: bool,
+    world_suspended: bool,
+    barrier_progress: crate::runtime::migration::BarrierProgress,
     world_cut: Option<
         iroha_allocation::ChargedShared<
             world_projection::world_state_accumulator::world_state_cut::CutCapsule,
@@ -78,6 +83,8 @@ pub(super) struct StatePublication<'state> {
     world_cut_pending:
         Option<world_projection::world_state_accumulator::world_state_cut::PendingCutCapsule>,
     world_cut_prepared: bool,
+    keyed_cut: Option<keyed_state::KeyedCut>,
+    retired_keyed: Option<keyed_state::KeyedVersions>,
     // Pure validation success belongs only to these immutable original fields.
     // Generation and exact predecessor installation still run on every attempt.
     musubi_live_validated: bool,
@@ -88,6 +95,8 @@ pub(super) struct StatePublication<'state> {
     package_read: Option<retained_musubi::RetainedPackageRead>,
     musubi_group_read: Option<retained_musubi_group::RetainedMusubiGroupRead>,
     tiered_snapshot: Option<tiered_publication::PreparedTieredSnapshot>,
+    runtime_checkpoint: Option<crate::snapshot::checkpoint_capture::PreparedCheckpoint>,
+    runtime_checkpoint_prepared: bool,
     da_effects: Option<carrier_da_effects::PreparedDaCommitmentEffects>,
     lifecycle_effects: Option<carrier_lifecycle_effects::PreparedLaneLifecycleEffects>,
     da_post_publication: Option<carrier_da_effects::DaCommitmentPostPublication>,
@@ -120,14 +129,21 @@ impl<'state> StatePublication<'state> {
             lifecycle_index_releases: LaneLifecycleReleases::new(state),
             publication_notice: state.state_view_publication(),
             world_effects: None,
+            non_world_frozen: false,
+            world_suspended: false,
+            barrier_progress: crate::runtime::migration::BarrierProgress::default(),
             world_cut: None,
             world_cut_pending: None,
             world_cut_prepared: false,
+            keyed_cut: None,
+            retired_keyed: None,
             musubi_live_validated: false,
             musubi_validated: false,
             package_read: None,
             musubi_group_read: None,
             tiered_snapshot: None,
+            runtime_checkpoint: None,
+            runtime_checkpoint_prepared: false,
             da_effects: None,
             lifecycle_effects: None,
             da_post_publication: None,
@@ -158,16 +174,21 @@ impl<'state> StateBlock<'state> {
     /// Try the sole publication engine while retaining this original allocation.
     /// Only `Deferred` grants another attempt; callers never mutate a pending owner.
     pub(crate) fn try_publish(&mut self) -> StatePublicationOutcome {
-        self.try_publish_inner()
+        self.try_publish_with_queue_fees(None)
     }
 
     /// Existing consuming callers explicitly abandon their original on any refusal.
     /// This convenience delegates once to the same engine used by native retry.
     pub(super) fn commit_inner(mut self) -> Result<(), TransactionsBlockError> {
-        self.try_publish_inner().into_result()
+        self.try_publish().into_result()
     }
 
-    fn try_publish_inner(&mut self) -> StatePublicationOutcome {
+    /// Publish State and retire the certified block's exact queue fee holds before a
+    /// reader can pair its debited balances with the preceding queue reservations.
+    pub(crate) fn try_publish_with_queue_fees(
+        &mut self,
+        fees: Option<(&crate::queue::Queue, &[HashOf<TransactionEntrypoint>])>,
+    ) -> StatePublicationOutcome {
         let mut original = self
             .publication
             .take()
@@ -209,12 +230,30 @@ impl<'state> StateBlock<'state> {
             execution.with_scope(|_| {
                 membership.with_scope(|_| {
                     hashes.with_scope(|_| {
-                        let result = self.attempt_original_publication(&mut original);
+                        let mut result = self.attempt_original_publication(&mut original, fees);
+                        if original.world_suspended && !original.irreversible {
+                            // Attempt guards are gone. Recover all partial reacquisitions
+                            // before retiring any actual original release notification.
+                            let fields = self.fields.as_mut().expect("original completed tail");
+                            fields.world.recover_resumption();
+                            fields.world.retire_suspension_cleanup();
+                            fields.canonical_runtime.retire_frozen_cleanup();
+                            fields.native_execution_tip.retire_frozen_cleanup();
+                            fields.prev_commit_topology.retire_frozen_cleanup();
+                            fields.commit_topology.retire_frozen_cleanup();
+                            fields.transactions.retire_frozen_cleanup();
+                        }
                         if original.fields_frozen && !original.irreversible {
                             // The attempt has returned: every State/effect fence is free.
                             // Recover all original cursors before retiring any notice.
                             self.recover_original_publication_fields();
                             self.retire_original_publication_notices();
+                            if matches!(result, Err(TransactionsBlockError::CheckpointDeferred(_)))
+                                && let Some(checkpoint) = original.runtime_checkpoint.as_ref()
+                                && let Err(reason) = checkpoint.request()
+                            {
+                                result = Err(TransactionsBlockError::CheckpointDeferred(reason));
+                            }
                         }
                         result
                     })
@@ -225,16 +264,25 @@ impl<'state> StateBlock<'state> {
         let result = match result {
             Ok(Ok(())) => StatePublicationOutcome::Published,
             Ok(Err(error)) => {
-                let retryable = original.fields_frozen
+                let retryable = (original.fields_frozen || original.world_suspended)
                     && !original.irreversible
                     && matches!(
                         &error,
                         TransactionsBlockError::ExecutionDeferred(_)
                             | TransactionsBlockError::CaptureDeferred(_)
+                            | TransactionsBlockError::CheckpointDeferred(_)
+                            | TransactionsBlockError::CheckpointReadDeferred(_)
                             | TransactionsBlockError::BlockHashesBusy(_)
                             | TransactionsBlockError::PublicationBusy(_)
                             | TransactionsBlockError::MembershipAdmission(
                                 storage_transactions::MembershipAdmissionError::Busy(_)
+                            )
+                            | TransactionsBlockError::LocalStateStorage(
+                                StateStorageAdmissionError::World(
+                                    mv::storage::AdmittedStorageError::Busy { .. }
+                                        | mv::storage::AdmittedStorageError::Allocation(_)
+                                        | mv::storage::AdmittedStorageError::Allocator { .. }
+                                )
                             )
                     );
                 if retryable {
@@ -270,6 +318,28 @@ impl<'state> StateBlock<'state> {
         self.publication = Some(original);
         if terminal {
             mv::BlockRetirement::release_writers(self);
+            if self
+                .publication
+                .as_ref()
+                .is_some_and(|publication| publication.published)
+                && let Some(checkpoint) = self
+                    .publication
+                    .as_mut()
+                    .expect("publication")
+                    .runtime_checkpoint
+                    .take()
+            {
+                checkpoint.publish();
+            }
+            // Releasing persistent nodes can wake allocation waiters. All publication
+            // fences and physical writers must be free before dropping retired versions.
+            drop(
+                self.publication
+                    .as_mut()
+                    .expect("publication")
+                    .retired_keyed
+                    .take(),
+            );
         }
         // Every attempt scope has ended; reversible fields recovered above and
         // terminal fields retired here before any original Kura release callback.
@@ -284,9 +354,30 @@ impl<'state> StateBlock<'state> {
     fn attempt_original_publication(
         &mut self,
         original: &mut StatePublication<'state>,
+        fees: Option<(&crate::queue::Queue, &[HashOf<TransactionEntrypoint>])>,
     ) -> Result<(), TransactionsBlockError> {
         self.require_storage_admission()
             .map_err(TransactionsBlockError::LocalStateStorage)?;
+        if original.world_suspended {
+            let _commit = original.commit_fence.lock();
+            let generation = self.state_ref.state_view_generation();
+            if !generation.is_multiple_of(2) || original.predecessor_generation != Some(generation)
+            {
+                return Err(TransactionsBlockError::SnapshotObservationChanged);
+            }
+            let fields = self.fields.as_mut().expect("original suspended tail");
+            fields
+                .world
+                .install_suspended_resumption(&fields.state_ref.world);
+            fields
+                .world
+                .try_resume()
+                .map_err(original_preparation_error)?;
+            // No callback or execution read is allowed before the complete
+            // inventory has reacquired its actual original predecessor pairs.
+            fields.world.finish_resumption();
+            original.world_suspended = false;
+        }
         let StatePublication {
             capture_policy,
             geometry_cleanup,
@@ -294,14 +385,21 @@ impl<'state> StateBlock<'state> {
             lifecycle_index_releases,
             publication_notice,
             world_effects,
+            non_world_frozen,
+            world_suspended,
+            barrier_progress,
             world_cut,
             world_cut_pending,
             world_cut_prepared,
+            keyed_cut,
+            retired_keyed,
             musubi_live_validated,
             musubi_validated,
             package_read: _,
             musubi_group_read,
             tiered_snapshot,
+            runtime_checkpoint,
+            runtime_checkpoint_prepared,
             da_effects,
             lifecycle_effects,
             da_post_publication,
@@ -397,6 +495,7 @@ impl<'state> StateBlock<'state> {
         let StateBlockFields {
             genesis_crypto_policy: _genesis_crypto_policy,
             genesis_staking_policy: _genesis_staking_policy,
+            genesis_child_runtime: _genesis_child_runtime,
             local_storage_refusal: _,
             _read_releases: _,
             // Keep the linear finality/output and native-source owners alive
@@ -406,19 +505,14 @@ impl<'state> StateBlock<'state> {
             canonical_runtime,
             native_execution_tip,
             world,
-            block_hashes,
             transactions,
             commit_topology: committed_topology,
             prev_commit_topology: prev_committed_topology,
             lane_incarnation_activation_heights,
             zk: _,
             nexus,
-            pending_da_commitments,
             pending_da_pin_intents,
             pending_autoscale_lifecycle,
-            #[cfg(feature = "telemetry")]
-            pending_parliament_telemetry_events,
-            pending_public_lane_slash_observability,
             _curr_block,
             ..
         } = this.fields.as_mut().expect("original executing State");
@@ -469,8 +563,14 @@ impl<'state> StateBlock<'state> {
             // through the World tail, then joins the complete immutable freeze.
             tx_validate_result?;
         }
+        let mut admission_fence = Some(lifecycle_fence);
         let autoscale_lifecycle_guard = if pending_autoscale_lifecycle.is_some() {
-            Some(lifecycle_fence.lock())
+            Some(
+                admission_fence
+                    .take()
+                    .expect("original lifecycle fence")
+                    .lock(),
+            )
         } else {
             None
         };
@@ -507,6 +607,8 @@ impl<'state> StateBlock<'state> {
                 nexus.lane_config = pending.catalog_update.updated_lane_config.clone();
                 nexus.dataspace_catalog = pending.catalog_update.updated_dataspace_catalog.clone();
             }
+            #[cfg(test)]
+            migration_tests::observe_tail();
             let effects = world_commit::PreparedWorldCommit::prepare_overlay_mutations(
                 world,
                 block_height,
@@ -530,37 +632,128 @@ impl<'state> StateBlock<'state> {
                     }
                 }
             })?;
-            // The last World write: fold the block's complete change set, including every
-            // deterministic tail write above, into the stored World state accumulator, the
-            // parent World state root of the next execution result (§4.1, Appendix E, E51).
-            world
-                .advance_state_accumulator(_curr_block.is_genesis())
-                .map_err(|error| {
-                    error!(
-                        block_height,
-                        ?error,
-                        "failed to advance the World state accumulator"
-                    );
-                    TransactionsBlockError::WorldCommitPreparation
-                })?;
+            // Retain the exact completed tail before a barrier can refuse. Its
+            // cache records and private World writes are never regenerated.
             *world_effects = Some(effects);
         }
         if !*fields_frozen {
-            // All final private writes completed once above. Install every original
-            // capture slot before releasing any physical execution writer.
+            if !*non_world_frozen {
+                canonical_runtime.begin_freeze();
+                native_execution_tip.begin_freeze();
+                prev_committed_topology.begin_freeze();
+                committed_topology.begin_freeze();
+                transactions.finish_freeze()?;
+                canonical_runtime.finish_freeze();
+                native_execution_tip.finish_freeze();
+                prev_committed_topology.finish_freeze();
+                committed_topology.finish_freeze();
+                *non_world_frozen = true;
+            }
+            if let Err(error) =
+                crate::runtime::migration::resume_barrier(world, block_height, barrier_progress)
+            {
+                let retryable = match &error {
+                    crate::runtime::migration::MigrationBoundaryError::Execution(
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(_),
+                    ) => true,
+                    crate::runtime::migration::MigrationBoundaryError::Storage(
+                        StateStorageAdmissionError::World(
+                            mv::storage::AdmittedStorageError::Busy { .. }
+                            | mv::storage::AdmittedStorageError::Allocation(_)
+                            | mv::storage::AdmittedStorageError::Allocator { .. },
+                        ),
+                    ) => true,
+                    _ => false,
+                };
+                if retryable {
+                    // Every inert slot is installed before releasing any World
+                    // writer. The outer attempt retires notices after all fences.
+                    world.begin_suspension();
+                    world.finish_suspension();
+                    *world_suspended = true;
+                }
+                return Err(match error {
+                    crate::runtime::migration::MigrationBoundaryError::Execution(
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original),
+                    ) => TransactionsBlockError::ExecutionDeferred(original),
+                    crate::runtime::migration::MigrationBoundaryError::Execution(
+                        crate::execution_attempt::ExecutionAttemptError::Rejected(_),
+                    ) => TransactionsBlockError::WorldCommitPreparation,
+                    crate::runtime::migration::MigrationBoundaryError::Storage(original) => {
+                        TransactionsBlockError::LocalStateStorage(original)
+                    }
+                });
+            }
+            // Only the barrier's exact completed prefix can reach this final
+            // write. Accumulator failures retain their prior terminal behavior.
+            if !crate::runtime::keyed_state::selected(world.runtime_selection.get()) {
+                world
+                    .advance_state_accumulator(_curr_block.is_genesis())
+                    .map_err(|error| {
+                        error!(
+                            block_height,
+                            ?error,
+                            "failed to advance the World state accumulator"
+                        );
+                        TransactionsBlockError::WorldCommitPreparation
+                    })?;
+            }
             world.begin_freeze();
-            canonical_runtime.begin_freeze();
-            native_execution_tip.begin_freeze();
-            prev_committed_topology.begin_freeze();
-            committed_topology.begin_freeze();
-            transactions.finish_freeze()?;
             world.finish_freeze();
-            canonical_runtime.finish_freeze();
-            native_execution_tip.finish_freeze();
-            prev_committed_topology.finish_freeze();
-            committed_topology.finish_freeze();
             *fields_frozen = true;
         }
+        // Serialize while every original is still in its immutable captured phase.
+        // Keyed-cut preparation below temporarily installs the membership publisher;
+        // that phase carries publication authority, never renewed execution reads.
+        if !*runtime_checkpoint_prepared {
+            *runtime_checkpoint = state_ref.runtime_checkpoint_capture.prepare(this)?;
+            *runtime_checkpoint_prepared = true;
+        }
+        if let Some(checkpoint) = runtime_checkpoint.as_ref() {
+            checkpoint.durability()?;
+        }
+        // Generate P_h only after all tail writes and the joint freeze. A refused
+        // allocation releases the reacquired membership writer and leaves the same
+        // original journals available for retry. X_h remains the sealed version.
+        if keyed_cut.is_none()
+            && let Some(execution) = &this.keyed_execution
+        {
+            use world_projection::world_state_accumulator::world_state_cut::CutError;
+            let tx = &mut this.fields.as_mut().expect("original fields").transactions;
+            tx.install_frozen_publication(&state_ref.transactions);
+            tx.try_prepare_frozen_publication()
+                .map_err(original_preparation_error)?;
+            let published = this
+                .fields
+                .as_ref()
+                .expect("original tail")
+                .prepare_published_keyed_cut(execution)
+                .map_err(|error| match error {
+                    CutError::Deferred(reason) => TransactionsBlockError::ExecutionDeferred(reason),
+                    CutError::Invalid(reason) => {
+                        error!(block_height, %reason, "keyed State publication failed");
+                        TransactionsBlockError::WorldCommitPreparation
+                    }
+                })?;
+            *keyed_cut = Some(published);
+        }
+        let StateBlockFields {
+            canonical_runtime,
+            native_execution_tip,
+            world,
+            block_hashes,
+            transactions,
+            commit_topology: committed_topology,
+            prev_commit_topology: prev_committed_topology,
+            nexus,
+            pending_da_commitments,
+            pending_autoscale_lifecycle,
+            #[cfg(feature = "telemetry")]
+            pending_parliament_telemetry_events,
+            pending_public_lane_slash_observability,
+            _curr_block,
+            ..
+        } = this.fields.as_mut().expect("original publication fields");
         if !*world_cut_prepared {
             // Frozen journals retain exact preimages on resource refusal; never
             // rerun tail writes or capture a replacement overlay during retry.
@@ -707,6 +900,29 @@ impl<'state> StateBlock<'state> {
             *irreversible = true;
             return Err(TransactionsBlockError::PublicationRecoveryRequired);
         }
+        // Only the exact certified native publication may advance durable runtime
+        // history. Authenticate its boundary before acquiring Kura's geometry
+        // leases, then persist the prepared bytes immediately before visibility.
+        let runtime_history_boundary = if native_execution_tip.get().is_some_and(|tip| {
+            tip.height() == block_height && tip.iroha_hash() == block_header_hash
+        }) {
+            let now_ms = u64::try_from(_curr_block.creation_time().as_millis())
+                .map_err(|_| TransactionsBlockError::PublicationRecoveryRequired)?;
+            crate::runtime::checkpoint::history_boundary(&*world, now_ms)
+                .into_iter()
+                .chain(state_ref.kura.upgrade_checkpoint().copied())
+                .filter(|boundary| boundary.height <= block_height)
+                .max_by_key(|boundary| boundary.height)
+                .map(|boundary| state_ref.kura.prepare_runtime_history_boundary(&boundary))
+                .transpose()
+                .map_err(|error| {
+                    error!(block_height, %error, "runtime history boundary does not match durable history");
+                    TransactionsBlockError::PublicationRecoveryRequired
+                })?
+                .flatten()
+        } else {
+            None
+        };
         // Policy and predecessor reads precede physical effect writers. The
         // same commit/lifecycle fences protect this exact preflight until apply.
         let prepared_geometry = pending_autoscale_lifecycle
@@ -745,6 +961,13 @@ impl<'state> StateBlock<'state> {
         }
         {
             let state_write_lock_wait_start = Instant::now();
+            // Live queue admission acquires this fence before its State view and holds it
+            // through fee reservation. An earlier view cannot consume the released holds.
+            // Reuse an autoscale owner already retained for this publication.
+            let _fee_admission = fees
+                .filter(|(_, hashes)| !hashes.is_empty())
+                .and_then(|_| admission_fence.take())
+                .map(|fence| fence.lock());
             let _state_write_lock = write_fence.lock();
             let state_write_lock_wait =
                 preflight_state_write_lock_wait + state_write_lock_wait_start.elapsed();
@@ -765,10 +988,12 @@ impl<'state> StateBlock<'state> {
             committed_topology
                 .install_frozen_publication(&state_ref.commit_topology)
                 .map_err(|_| TransactionsBlockError::SnapshotObservationChanged)?;
-            transactions.install_frozen_publication(&state_ref.transactions);
-            transactions
-                .try_prepare_frozen_publication()
-                .map_err(original_preparation_error)?;
+            if transactions.prepared_membership_writer().is_none() {
+                transactions.install_frozen_publication(&state_ref.transactions);
+                transactions
+                    .try_prepare_frozen_publication()
+                    .map_err(original_preparation_error)?;
+            }
             block_hashes
                 .try_prepare_publication()
                 .map_err(|error| match error {
@@ -806,6 +1031,12 @@ impl<'state> StateBlock<'state> {
             // Every source and original scalar cut is now retained under the State
             // writer. Consuming installation or visibility failure is terminal.
             *irreversible = true;
+            if let Some(boundary) = runtime_history_boundary {
+                boundary.persist(&state_ref.kura).map_err(|error| {
+                    error!(block_height, %error, "failed to persist runtime history boundary before State publication");
+                    TransactionsBlockError::PublicationRecoveryRequired
+                })?;
+            }
             let autoscale_storage_hold = if let Some(geometry) = prepared_geometry {
                 let autoscale_start = Instant::now();
                 if let Err(error) = geometry.apply(geometry_lease.lease()) {
@@ -839,6 +1070,11 @@ impl<'state> StateBlock<'state> {
             // Hash predecessor acquisition completed before this visibility interval.
             // All original World writes publish under the same State generation.
             world.publish_prepared();
+            // Only this fee ledger mutex is taken here. It requires no State read,
+            // queue resident retirement, notification, or archive operation.
+            if let Some((queue, hashes)) = fees {
+                queue.release_published_fees(hashes);
+            }
             let world_hold = world_start.elapsed();
             let block_hashes_start = Instant::now();
             block_hashes.publish_prepared();
@@ -846,6 +1082,7 @@ impl<'state> StateBlock<'state> {
             // block-hash publication. Raw/non-native commits retire authority;
             // decoded restores start absent and must replay genuine execution.
             *state_ref.native_world_cut.lock() = world_cut.take();
+            *retired_keyed = Some(state_ref.keyed_versions.lock().install(keyed_cut.take()));
             let block_hashes_hold = block_hashes_start.elapsed();
             world_effects
                 .take()
@@ -1271,3 +1508,7 @@ pub(in crate::state) mod musubi_materializer_test_support {
         staged_block, retained_musubi_group_tests::{pending, start},
     };
 }
+
+#[cfg(test)]
+#[path = "publication/migration_tests.rs"]
+mod migration_tests;

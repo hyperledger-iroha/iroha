@@ -5,7 +5,10 @@
 //! use explicit software custody and bounded authenticated source transport, without State writes.
 
 use super::{
-    sorafs_network::{bounded_storage, submit_instruction},
+    permissions::{account_permissions, account_role_ids},
+    sorafs_network::{
+        bounded_storage, prepare_transaction, submit_instruction, submit_transaction,
+    },
     sorafs_publication_authority::PublicationAuthorityFixture,
     sorafs_publication_compliance::PublicationComplianceFixture,
     sorafs_publication_config::{ProviderFixture, set},
@@ -16,10 +19,11 @@ use futures_util::future::try_join_all;
 use integration_tests::sandbox;
 use iroha::{blocking::Client, crypto::KeyPair};
 use iroha_data_model::{
+    da::ingest::DaIngestReceipt,
     isi::sorafs::{
-        DecideSorafsReserveMovement, RegisterCapacityDeclaration, RegisterPinManifest,
-        RegisterSorafsReserveAccount, RequestSorafsReserveMovement, SetSorafsReservePolicy,
-        SubmitSorafsRepairTask, UpsertProviderCredit,
+        AssertSorafsPublicationV1, DecideSorafsReserveMovement, RegisterCapacityDeclaration,
+        RegisterPinManifest, RegisterSorafsReserveAccount, RequestSorafsReserveMovement,
+        SetSorafsReservePolicy, SubmitSorafsRepairTask, UpsertProviderCredit,
     },
     prelude::*,
     query::sorafs::prelude::FindSorafsRepairTask,
@@ -27,14 +31,14 @@ use iroha_data_model::{
         moderation_ledger::RepairLedgerTerminalKindV1,
         pin_registry::{ManifestDigest, StorageClass},
         pricing::ProviderCreditRecord,
+        publication::{PUBLICATION_PROOF_MAX_BYTES_V1, verify_sorafs_publication_v1},
         reserve::{
             RESERVE_AUTHORITY_POLICY_VERSION_V1, ReserveAuthorityPolicyV1, ReserveDuration,
             ReserveMovementKindV1, ReservePolicyV1, ReserveProviderTermsV1, ReserveTier,
         },
     },
-    sumeragi_finality::{
-        MAX_FINALITY_CHECKPOINT_BYTES, SumeragiFinalityCheckpoint, SumeragiFinalityVerifier,
-    },
+    sumeragi_finality::SumeragiFinalityCheckpoint,
+    transaction::Executable,
 };
 use iroha_executor_data_model::permission::sorafs::{
     CanOperateSorafsRepair, CanSetSorafsReservePolicy, CanUpsertSorafsProviderCredit,
@@ -45,12 +49,13 @@ use iroha_test_network::{
     Network, NetworkBuilder, init_instruction_registry, read_on_dedicated_thread,
 };
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+use iroha_version::codec::DecodeVersioned as _;
 use sorafs_car::{CarBuildPlan, CarWriter, FileEntry};
 use sorafs_manifest::{
     DagCodecId, ManifestBuilder, ManifestV1, PinPolicy,
     capacity::{
         CAPACITY_DECLARATION_VERSION_V1, CapacityDeclarationV1, CapacityMetadataEntry,
-        ChunkerCommitmentV1,
+        ChunkerCommitmentV1, ReplicationOrderV1,
     },
     provider_advert::StakePointer,
     repair::{
@@ -61,7 +66,7 @@ use sorafs_manifest::{
 use std::{
     borrow::Cow,
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -69,6 +74,15 @@ use std::{
 use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 const TICKET: &str = "REP-PUBLICATION-NATIVE-1";
+
+/// Key of the CLI publisher, an ordinary account holding no granted permission.
+fn cli_publisher() -> KeyPair {
+    KeyPair::from_seed(vec![0x9B; 32], iroha_crypto::Algorithm::Ed25519)
+}
+
+fn cli_publisher_id() -> AccountId {
+    AccountId::new(cli_publisher().public_key().clone())
+}
 
 pub struct PublishedNetwork {
     pub network: sandbox::SerializedNetwork,
@@ -100,7 +114,7 @@ pub fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-fn merge(target: &mut toml::Table, overlay: toml::Table) {
+pub fn merge(target: &mut toml::Table, overlay: toml::Table) {
     for (key, value) in overlay {
         match (target.get_mut(&key), value) {
             (Some(toml::Value::Table(existing)), toml::Value::Table(next)) => merge(existing, next),
@@ -111,16 +125,20 @@ fn merge(target: &mut toml::Table, overlay: toml::Table) {
     }
 }
 
-async fn fund_and_declare(
+/// Fund every provider identity, then install reserve policy, reserve, credit and a
+/// `capacity_gib` capacity declaration through ordinary signed transactions.
+pub async fn fund_and_declare(
     network: &Network,
     providers: &[ProviderFixture],
     asset: AssetDefinitionId,
-) -> Result<()> {
+    capacity_gib: u64,
+) -> Result<u64> {
     let governor = client(network, 0, &ALICE_KEYPAIR);
     // NPoS genesis funds the test-network bootstrap accounts, not caller-registered workers.
     // Fund every separate production custody account through ordinary signed transfers.
     let native_fee_asset =
         iroha_genesis::signed_genesis_root_fee_policy(&network.genesis().0)?.fee_asset_id;
+    let mut funding = Vec::new();
     for provider in providers {
         ensure!(
             provider.owner() != provider.completion_signer(),
@@ -135,16 +153,19 @@ async fn fund_and_declare(
                     .map(|key| AccountId::new(key.public_key().clone())),
             )
         {
-            submit_instruction(
-                &governor,
-                Transfer::asset_quantity(
-                    AssetId::of(native_fee_asset.clone(), ALICE_ID.clone()),
-                    10_000_u32,
-                    account,
-                ),
-            )
-            .await?;
+            funding.push(Transfer::asset_quantity(
+                AssetId::of(native_fee_asset.clone(), ALICE_ID.clone()),
+                10_000_u32,
+                account,
+            ));
         }
+    }
+    // These exact transfers share Alice's authority. Bound each native batch
+    // so setup does not create a separate finality-proof block for every worker.
+    for batch in funding.chunks(5) {
+        let transaction =
+            prepare_transaction(&governor, batch.iter().cloned(), Metadata::default()).await?;
+        submit_transaction(&governor, &transaction).await?;
     }
     let policy = ReserveAuthorityPolicyV1 {
         version: RESERVE_AUTHORITY_POLICY_VERSION_V1,
@@ -164,6 +185,7 @@ async fn fund_and_declare(
     };
     let policy_digest = policy.digest()?;
     submit_instruction(&governor, SetSorafsReservePolicy::new(policy)).await?;
+    let mut earliest_capacity_expiry = u64::MAX;
     for (index, provider) in providers.iter().enumerate() {
         let owner = client(network, 0, &provider.owner_key);
         submit_instruction(&owner, provider.completion_authority()).await?;
@@ -176,7 +198,7 @@ async fn fund_and_declare(
                     tier: ReserveTier::TierA,
                     storage_class: StorageClass::Hot,
                     duration: ReserveDuration::Monthly,
-                    capacity_gib: 2,
+                    capacity_gib,
                 },
                 policy_digest,
             ),
@@ -224,6 +246,12 @@ async fn fund_and_declare(
             },
         )
         .await?;
+        // Admission must cover the complete ingest window measured from the
+        // later pin block, not just one ingest window measured during setup.
+        let valid_until = instant.checked_add(2 * u64::from(
+            iroha_data_model::sorafs::pin_registry::SORAFS_AUTO_REPLICATION_ORDER_INGEST_DEADLINE_SECS_V1,
+        )).ok_or_else(|| eyre!("publication capacity expiry overflow"))?;
+        earliest_capacity_expiry = earliest_capacity_expiry.min(valid_until);
         let declaration = CapacityDeclarationV1 {
             version: CAPACITY_DECLARATION_VERSION_V1,
             provider_id: *provider.id.as_bytes(),
@@ -231,17 +259,17 @@ async fn fund_and_declare(
                 pool_id: [0xC0 + u8::try_from(index).expect("fixture provider index fits u8"); 32],
                 stake_amount: "1".parse()?,
             },
-            committed_capacity_gib: 2,
+            committed_capacity_gib: capacity_gib,
             chunker_commitments: vec![ChunkerCommitmentV1 {
                 profile_id: "sorafs.sf1@1.0.0".into(),
                 profile_aliases: None,
-                committed_gib: 2,
+                committed_gib: capacity_gib,
                 capability_refs: Vec::new(),
             }],
             lane_commitments: Vec::new(),
             pricing: None,
             valid_from: instant - 120,
-            valid_until: instant + 86400,
+            valid_until,
             metadata: vec![
                 CapacityMetadataEntry {
                     key: "sorafs.owner_account_id".into(),
@@ -260,13 +288,13 @@ async fn fund_and_declare(
         )
         .await?;
     }
-    Ok(())
+    Ok(earliest_capacity_expiry)
 }
 
 pub async fn refresh_adverts(published: &PublishedNetwork) -> Result<()> {
     refresh_network_adverts(&published.http, &published.network, &published.authority).await
 }
-async fn refresh_network_adverts(
+pub async fn refresh_network_adverts(
     http: &reqwest::Client,
     network: &Network,
     authority: &PublicationAuthorityFixture,
@@ -277,18 +305,22 @@ async fn refresh_network_adverts(
             for peer in network.peers().iter().take(3) {
                 let response = http
                     .post(format!(
-                        "{}/v1/sorafs/provider/advert",
-                        peer.torii_url().trim_end_matches('/')
+                        "{}{}",
+                        peer.torii_url().trim_end_matches('/'),
+                        iroha_torii_shared::route_catalog::sorafs::PROVIDER_ADVERT.path(),
                     ))
                     .header("Content-Type", "application/x-norito")
                     .body(norito::encode_canonical(&advert)?)
                     .send()
                     .await?;
-                ensure!(
-                    response.status().is_success(),
-                    "actual signed provider advert rejected: {}",
-                    response.status()
-                );
+                let status = response.status();
+                if !status.is_success() {
+                    let body = wire::bytes(response, 4096).await?;
+                    return Err(eyre!(
+                        "actual signed provider advert rejected: {status}; {}",
+                        String::from_utf8_lossy(&body)
+                    ));
+                }
             }
         }
         Ok::<_, eyre::Report>(())
@@ -301,13 +333,22 @@ async fn refresh_network_adverts(
 pub async fn create_and_publish(
     transform: impl FnOnce(NetworkBuilder) -> NetworkBuilder,
 ) -> Result<PublishedNetwork> {
+    create_publication_network(transform, |_, _, _| {}).await
+}
+
+async fn create_publication_network(
+    transform: impl FnOnce(NetworkBuilder) -> NetworkBuilder,
+    configure_peer: impl Fn(usize, &std::path::Path, &mut toml::Table),
+) -> Result<PublishedNetwork> {
     init_instruction_registry();
     let cli_binary = std::env::var_os("TEST_NETWORK_BIN_SORAFS_CLI")
         .map(PathBuf::from)
-        .ok_or_else(|| eyre!("prebuild the same-source sorafs_cli with cli-orchestrator and set TEST_NETWORK_BIN_SORAFS_CLI; publication qualification must execute the CLI"))?;
+        .ok_or_else(|| eyre!("prebuild the same-source sorafs_cli with its default features and set TEST_NETWORK_BIN_SORAFS_CLI; publication qualification must execute the CLI"))?;
     ensure!(
-        cli_binary.is_absolute() && cli_binary.is_file(),
-        "TEST_NETWORK_BIN_SORAFS_CLI must be an existing absolute same-source artifact"
+        cli_binary.is_absolute()
+            && cli_binary.is_file()
+            && fs::metadata(&cli_binary)?.permissions().mode() & 0o111 != 0,
+        "TEST_NETWORK_BIN_SORAFS_CLI must be an existing executable absolute same-source artifact"
     );
     let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
     fs::create_dir_all(&target)?;
@@ -341,12 +382,12 @@ pub async fn create_and_publish(
     )
     .with_config_layer(move |layer| {
         layer
+            // Provider overlays enable the SORA Nexus service profile after build;
+            // keep every peer on the same explicitly selected genesis geometry.
+            .write(["nexus", "lane_count"], 1_i64)
             .write(["sorafs", "storage", "enabled"], false)
-            .write(["governance", "sorafs_pin_fee_asset_id"], fee_asset.clone())
-            .write(
-                ["governance", "sorafs_pin_fee_treasury_account"],
-                treasury.clone(),
-            );
+            .write(["gov", "sorafs_pin_fee_asset_id"], fee_asset.clone())
+            .write(["gov", "sorafs_pin_fee_treasury_account"], treasury.clone());
     })
     .with_genesis_instruction(Register::domain(Domain::new(domain)))
     .with_genesis_instruction(Register::asset_definition(AssetDefinition::numeric(
@@ -379,10 +420,18 @@ pub async fn create_and_publish(
                 ALICE_ID.clone(),
             ));
     }
-    builder = builder.with_genesis_instruction(Mint::asset_quantity(
-        1000_u32,
-        AssetId::of(asset.clone(), ALICE_ID.clone()),
-    ));
+    builder = builder
+        .with_genesis_instruction(Mint::asset_quantity(
+            1000_u32,
+            AssetId::of(asset.clone(), ALICE_ID.clone()),
+        ))
+        // The CLI publishes from an ordinary account: registered and funded for the pin
+        // fee, with no granted permission. Publication must not need ledger-wide reads.
+        .with_genesis_instruction(Register::account(Account::new(cli_publisher_id())))
+        .with_genesis_instruction(Mint::asset_quantity(
+            1000_u32,
+            AssetId::of(asset.clone(), cli_publisher_id()),
+        ));
     for instruction in authority.genesis_instructions()?.into_iter().chain(
         PublicationComplianceFixture::genesis_instructions(&ALICE_ID)?,
     ) {
@@ -414,9 +463,13 @@ pub async fn create_and_publish(
         false,
     );
     layers.push(validator_layer);
+    for (index, layer) in layers.iter_mut().enumerate() {
+        configure_peer(index, runtime_directory.path(), layer);
+    }
     let genesis = network.genesis();
+    let startup = network.peer_startup_timeout();
     timeout(
-        wire::DEADLINE,
+        startup,
         try_join_all(network.peers().iter().zip(&layers).map(|(peer, layer)| {
             peer.start_checked(
                 network
@@ -426,7 +479,8 @@ pub async fn create_and_publish(
             )
         })),
     )
-    .await??;
+    .await
+    .wrap_err_with(|| format!("four-validator network startup exceeded {startup:?}"))??;
     network.ensure_blocks(1).await?;
     let http = wire::http()?;
     let checkpoint = wire::genesis_checkpoint(&http, &network).await?;
@@ -441,7 +495,8 @@ pub async fn create_and_publish(
             )
             .await?;
     }
-    fund_and_declare(&network, &providers, asset).await?;
+    let capacity_expiry =
+        fund_and_declare(&network, &providers, asset, ProviderFixture::CAPACITY_GIB).await?;
     refresh_network_adverts(&http, &network, &authority).await?;
     let data = (0..128 * 1024)
         .map(|index| {
@@ -467,12 +522,20 @@ pub async fn create_and_publish(
         .car_size(car.car_size)
         .pin_policy(PinPolicy {
             min_replicas: 3,
-            retention_epoch: now()? + 86400,
+            retention_epoch: now()? + 2 * u64::from(
+                iroha_data_model::sorafs::pin_registry::SORAFS_AUTO_REPLICATION_ORDER_INGEST_DEADLINE_SECS_V1,
+            ),
             storage_class: sorafs_manifest::StorageClass::Hot,
         })
         .build()?;
     let digest = ManifestDigest::from_manifest(&manifest)?;
     let publisher = client(&network, 0, &ALICE_KEYPAIR);
+    ensure!(
+        now()?.checked_add(u64::from(
+            iroha_data_model::sorafs::pin_registry::SORAFS_AUTO_REPLICATION_ORDER_INGEST_DEADLINE_SECS_V1,
+        )).is_some_and(|deadline| deadline < capacity_expiry),
+        "provider capacity must remain valid throughout the later pin's ingest window"
+    );
     submit_instruction(
         &publisher,
         RegisterPinManifest::new(norito::encode_canonical(&manifest)?, None, None),
@@ -488,7 +551,7 @@ pub async fn create_and_publish(
         false,
     )
     .await?;
-    let assigned_floor = wire::prove(
+    let assigned_height = wire::prove(
         &http,
         &publisher,
         &base,
@@ -498,6 +561,10 @@ pub async fn create_and_publish(
         false,
     )
     .await?;
+    // Compact publication evidence authenticates execution but never replaces the trust root.
+    // Advance it separately so later requests bind the assertion's committed block.
+    let assigned_floor =
+        wire::advance_checkpoint(&http, &network, &checkpoint, assigned_height).await?;
     let source_request = iroha_data_model::sorafs::publication::SorafsAssignedSourceRequestV1 {
         target_provider: *providers[1].id.as_bytes(),
         source_provider: *providers[0].id.as_bytes(),
@@ -577,7 +644,7 @@ pub async fn create_and_publish(
             "full completion authority must bind the signer"
         );
     }
-    let floor = wire::prove(
+    let completed_height = wire::prove(
         &http,
         &publisher,
         &base,
@@ -587,6 +654,8 @@ pub async fn create_and_publish(
         true,
     )
     .await?;
+    let floor =
+        wire::advance_checkpoint(&http, &network, &assigned_floor, completed_height).await?;
     Ok(PublishedNetwork {
         network,
         authority,
@@ -653,10 +722,34 @@ async fn check_payload(published: &PublishedNetwork, peer: usize) -> Result<()> 
 }
 
 pub async fn restart(published: &PublishedNetwork, peer: usize) -> Result<()> {
+    let prior = stop_provider(published, peer).await?;
+    start_stopped_provider(published, peer, prior).await
+}
+
+async fn stop_provider(published: &PublishedNetwork, peer: usize) -> Result<usize> {
     let node = &published.network.peers()[peer];
-    node.shutdown().await;
+    let prior = published.network.startup_snapshot()[peer]
+        .logs
+        .stderr_run_id
+        .ok_or_else(|| eyre!("provider has no original process run"))?;
+    ensure!(node.process_id().await.is_some());
+    timeout(wire::DEADLINE, node.shutdown()).await?;
+    ensure!(
+        !node.is_running() && node.process_id().await.is_none(),
+        "provider stayed live across cold restart"
+    );
+    Ok(prior)
+}
+
+async fn start_stopped_provider(
+    published: &PublishedNetwork,
+    peer: usize,
+    prior: usize,
+) -> Result<()> {
+    let node = &published.network.peers()[peer];
+    let startup = published.network.peer_startup_timeout();
     timeout(
-        wire::DEADLINE,
+        startup,
         node.start_checked(
             published
                 .network
@@ -665,7 +758,15 @@ pub async fn restart(published: &PublishedNetwork, peer: usize) -> Result<()> {
             None,
         ),
     )
-    .await??;
+    .await
+    .wrap_err_with(|| format!("provider {peer} cold startup exceeded {startup:?}"))??;
+    let current = published.network.startup_snapshot()[peer]
+        .logs
+        .stderr_run_id;
+    ensure!(
+        prior.checked_add(1) == current && node.is_running() && node.process_id().await.is_some(),
+        "cold restart did not produce the next live provider process run"
+    );
     Ok(())
 }
 
@@ -675,7 +776,7 @@ pub async fn qualify_storage_lifecycle(published: &PublishedNetwork) -> Result<(
     }
     restart(published, 1).await?;
     check_payload(published, 1).await?;
-    published.network.peers()[0].shutdown().await;
+    let prior = stop_provider(published, 0).await?;
     let digest = ManifestDigest::from_manifest(&published.manifest)?;
     let chunk_dir = published.providers[0]
         .storage_dir
@@ -721,29 +822,19 @@ pub async fn qualify_storage_lifecycle(published: &PublishedNetwork) -> Result<(
     file.write_all(&corrupted)?;
     file.sync_all()?;
     drop(file);
-    let node = &published.network.peers()[0];
-    timeout(
-        wire::DEADLINE,
-        node.start_checked(
-            published
-                .network
-                .config_layers_for_peer(node)
-                .chain(std::iter::once(Cow::Borrowed(&published.layers[0]))),
-            None,
-        ),
-    )
-    .await??;
+    start_stopped_provider(published, 0, prior).await?;
     let unavailable = retrieve(published, 0).await?;
     ensure!(
         unavailable.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE,
         "corrupt payload must remain unavailable after restart, got {}",
         unavailable.status()
     );
-    let unavailable_body = wire::bytes(unavailable, 65536).await?;
+    let unavailable_body = String::from_utf8(wire::bytes(unavailable, 65536).await?)?;
     ensure!(
-        String::from_utf8(unavailable_body)?
-            .contains("manifest payload is quarantined pending verified repair"),
-        "an unrelated restart or finality error cannot establish payload quarantine"
+        unavailable_body.contains("manifest payload is quarantined pending verified repair"),
+        "an unrelated restart or finality error cannot establish payload quarantine; response body ({} bytes, at most 4096-byte UTF8 prefix): {:?}",
+        unavailable_body.len(),
+        &unavailable_body[..unavailable_body.floor_char_boundary(4096)],
     );
     // An unaffected replica remains available before any repair task can be claimed.
     check_payload(published, 1).await?;
@@ -844,65 +935,162 @@ pub async fn qualify_storage_lifecycle(published: &PublishedNetwork) -> Result<(
     check_payload(published, 0).await?;
     restart(published, 0).await?;
     check_payload(published, 0).await?;
-    qualify_cli_deploy(published).await?;
+    qualify_cli_deploy(published, None).await?;
     Ok(())
 }
 
-async fn qualify_cli_deploy(published: &PublishedNetwork) -> Result<()> {
-    let root = published.runtime_directory.path().join("cli");
-    fs::create_dir(&root)?;
-    let payload = root.join("payload");
-    fs::create_dir(&payload)?;
-    fs::write(
-        payload.join("hello.txt"),
-        b"actual same-source SoraFS CLI publication\n",
+// Read only the child-owned stdout/stderr log, before the private runtime
+// directory is removed. Never copy the adjacent client config or checkpoint.
+fn bounded_cli_failure_log(log: &std::path::Path) -> String {
+    let read = || -> std::io::Result<(u64, Vec<u8>)> {
+        let file = fs::File::open(log)?;
+        let total = file.metadata()?.len();
+        let mut bytes = Vec::new();
+        file.take(4096).read_to_end(&mut bytes)?;
+        Ok((total, bytes))
+    };
+    match read() {
+        Ok((total, bytes)) => format!(
+            "CLI log {total} bytes, first {} bytes: {}",
+            bytes.len(),
+            bytes.escape_ascii()
+        ),
+        Err(error) => format!("CLI log unavailable: {:?}", error.kind()),
+    }
+}
+
+#[test]
+fn cli_failure_log_is_bounded_escaped_and_survives_runtime_cleanup() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("cli.log");
+    let mut bytes = b"pin registration rejected\n\xff\x1b".to_vec();
+    bytes.resize(4096, b'x');
+    bytes.extend_from_slice(b"unread trailing content");
+    fs::write(&log, &bytes).unwrap();
+    let diagnostic = bounded_cli_failure_log(&log);
+    assert!(diagnostic.starts_with(&format!(
+        "CLI log {} bytes, first 4096 bytes: ",
+        bytes.len()
+    )));
+    assert!(diagnostic.contains(r"pin registration rejected\n\xff\x1b"));
+    assert!(!diagnostic.contains("unread trailing content"));
+    assert!(!diagnostic.contains('\n'));
+    directory.close().unwrap();
+    assert!(diagnostic.contains("pin registration rejected"));
+    assert_eq!(
+        bounded_cli_failure_log(&log),
+        "CLI log unavailable: NotFound"
+    );
+}
+
+fn receipt_artifact(
+    directory: &std::path::Path,
+    entry: &norito::json::Value,
+    name: &str,
+    maximum: usize,
+) -> Result<Vec<u8>> {
+    ensure!(
+        entry["file"].as_str() == Some(name),
+        "unexpected artifact name"
+    );
+    let mut bytes = Vec::new();
+    fs::File::open(directory.join(name))?
+        .take(maximum as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= maximum,
+        "oversized or empty publication artifact"
+    );
+    ensure!(
+        entry["blake3_hex"].as_str() == Some(blake3::hash(&bytes).to_hex().as_str()),
+        "publication artifact digest mismatch"
+    );
+    Ok(bytes)
+}
+
+fn verify_retained_publication(
+    directory: &std::path::Path,
+    receipt: &norito::json::Value,
+    network: &NetworkId,
+    floor: &SumeragiFinalityCheckpoint,
+    manifest: &ManifestV1,
+) -> Result<ReplicationOrderV1> {
+    let order_bytes = receipt_artifact(
+        directory,
+        &receipt["canonical_order"],
+        "publication.order.to",
+        256 << 10,
     )?;
-    let deploy_client = client(&published.network, 0, &ALICE_KEYPAIR);
-    let mut config = toml::Table::new();
-    set(
-        &mut config,
-        &["network_id"],
-        published.network.network_id().to_string(),
+    let order: ReplicationOrderV1 = wire::decode(&order_bytes, 256 << 10)?;
+    order.validate()?;
+    let providers = order
+        .assignments
+        .iter()
+        .map(|a| norito::json::Value::from(hex::encode(a.provider_id)))
+        .collect::<Vec<_>>();
+    ensure!(
+        receipt["provider_ids_hex"].as_array() == Some(&providers)
+            && receipt["provider_count"].as_u64() == Some(providers.len() as u64)
+            && receipt["order_id_hex"].as_str() == Some(hex::encode(order.order_id).as_str())
+            && order.manifest_cid == manifest.root_cid
+            && order.manifest_digest == *manifest.digest()?.as_bytes()
+            && order.target_replicas == manifest.pin_policy.min_replicas
     );
-    set(
-        &mut config,
-        &["chain"],
-        published.network.chain_id().to_string(),
-    );
-    set(
-        &mut config,
-        &["torii_url"],
-        published.network.peers()[0].torii_url(),
-    );
-    set(
-        &mut config,
-        &["account", "public_key"],
-        ALICE_KEYPAIR.public_key().to_string(),
-    );
-    set(
-        &mut config,
-        &["account", "private_key"],
-        iroha_crypto::ExposedPrivateKey(ALICE_KEYPAIR.private_key().clone())
-            .try_to_multihash_string()?,
-    );
-    set(
-        &mut config,
-        &["account", "chain_discriminant"],
-        i64::from(deploy_client.client().account_chain_discriminant()),
-    );
-    let config_path = root.join("client.toml");
-    let mut config_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&config_path)?;
-    config_file.write_all(toml::to_string(&config)?.as_bytes())?;
-    config_file.sync_all()?;
-    let checkpoint = root.join("trusted-finality.to");
-    fs::write(&checkpoint, published.floor.encode_canonical()?)?;
-    let out_dir = root.join("output");
-    let receipt = root.join("receipt.json");
-    let log = root.join("cli.log");
+    for (phase, field, complete) in [
+        ("assigned", "assignment_evidence", false),
+        ("completed", "completion_evidence", true),
+    ] {
+        let evidence = &receipt[field];
+        let assertion_bytes = receipt_artifact(
+            directory,
+            &evidence["assertion"],
+            &format!("publication.{phase}.assertion.to"),
+            1 << 20,
+        )?;
+        let assertion = SignedTransaction::decode_all_versioned(&assertion_bytes)?;
+        let proof_bytes = receipt_artifact(
+            directory,
+            &evidence["proof"],
+            &format!("publication.{phase}.proof.to"),
+            PUBLICATION_PROOF_MAX_BYTES_V1,
+        )?;
+        let proof = wire::decode(&proof_bytes, PUBLICATION_PROOF_MAX_BYTES_V1)?;
+        let verified = verify_sorafs_publication_v1(network, floor, &assertion, &proof)?;
+        ensure!(
+            verified.completed() == complete
+                && evidence["height"].as_u64() == Some(verified.height())
+        );
+        if complete {
+            ensure!(receipt["finalized_height"].as_u64() == Some(verified.height()));
+        }
+        let Executable::Instructions(instructions) = assertion.instructions() else {
+            return Err(eyre!("publication assertion omitted native instructions"));
+        };
+        let instruction = instructions[0]
+            .as_any()
+            .downcast_ref::<AssertSorafsPublicationV1>()
+            .ok_or_else(|| eyre!("publication instruction substituted"))?;
+        ensure!(
+            assertion.authority() == &cli_publisher_id()
+                && instruction.manifest_digest == ManifestDigest::from_manifest(manifest)?
+                && instruction.order_id.as_bytes() == &order.order_id
+                && instruction.canonical_order_digest == *blake3::hash(&order_bytes).as_bytes()
+                && receipt["assignment_revision"].as_u64() == Some(instruction.assignment_revision)
+        );
+    }
+    Ok(order)
+}
+
+async fn run_deploy_cli(
+    published: &PublishedNetwork,
+    input: &str,
+    config_path: &std::path::Path,
+    checkpoint: &std::path::Path,
+    out_dir: &std::path::Path,
+) -> Result<norito::json::Value> {
+    fs::create_dir(out_dir)?;
+    let receipt = out_dir.join("receipt.json");
+    let log = out_dir.join("cli.log");
     let output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -911,7 +1099,7 @@ async fn qualify_cli_deploy(published: &PublishedNetwork) -> Result<()> {
     let mut command = tokio::process::Command::new(&published.cli_binary);
     command
         .arg("deploy")
-        .arg(format!("--payload={}", payload.display()))
+        .arg(input)
         .arg(format!("--client-config={}", config_path.display()))
         .arg(format!("--finality-checkpoint={}", checkpoint.display()))
         .arg(format!("--out-dir={}", out_dir.display()))
@@ -937,13 +1125,16 @@ async fn qualify_cli_deploy(published: &PublishedNetwork) -> Result<()> {
                 .kill()
                 .await
                 .wrap_err("terminate and reap timed-out publication CLI")?;
-            return Err(error).wrap_err("same-source publication CLI exceeded its deadline");
+            return Err(error).wrap_err(format!(
+                "same-source publication CLI exceeded its deadline; {}",
+                bounded_cli_failure_log(&log)
+            ));
         }
     };
     ensure!(
         status.success(),
-        "same-source sorafs_cli deploy failed; runtime log: {}",
-        log.display()
+        "same-source sorafs_cli deploy failed ({status}); {}",
+        bounded_cli_failure_log(&log)
     );
     ensure!(
         fs::metadata(&receipt)?.len() <= 1024 * 1024,
@@ -956,36 +1147,192 @@ async fn qualify_cli_deploy(published: &PublishedNetwork) -> Result<()> {
             && receipt["gateway_verification"]["success"].as_bool() == Some(true),
         "CLI failed native finality or asset verification"
     );
-    let successor_path = out_dir.join("publication.finality.to");
-    let successor_metadata = fs::metadata(&successor_path)?;
+    Ok(receipt)
+}
+
+async fn qualify_cli_deploy(
+    published: &PublishedNetwork,
+    da: Option<(
+        &std::path::Path,
+        &SumeragiFinalityCheckpoint,
+        &DaIngestReceipt,
+    )>,
+) -> Result<ManifestV1> {
+    let root = published.runtime_directory.path().join("cli");
+    fs::create_dir(&root)?;
+    let payload = root.join("payload");
+    if da.is_none() {
+        fs::create_dir(&payload)?;
+        fs::write(
+            payload.join("hello.txt"),
+            b"actual same-source SoraFS CLI publication\n",
+        )?;
+    }
+    let publisher = cli_publisher();
+    let publisher_id = cli_publisher_id();
+    let governor = client(&published.network, 0, &ALICE_KEYPAIR);
+    let reader = client(&published.network, 0, &publisher);
+    let reader_id = publisher_id.clone();
+    let (granted, roles) = read_on_dedicated_thread(move || {
+        Ok((
+            account_permissions(&reader, &reader_id)?,
+            account_role_ids(&reader, &reader_id)?,
+        ))
+    })
+    .await?;
     ensure!(
-        successor_metadata.len() <= MAX_FINALITY_CHECKPOINT_BYTES as u64,
-        "CLI finality checkpoint exceeded bound"
+        granted.is_empty() && roles.is_empty(),
+        "the CLI publisher must hold no granted permission or role"
     );
-    ensure!(
-        successor_metadata.permissions().mode() & 0o777 == 0o600,
-        "CLI finality checkpoint must be owner-only"
+    // Ordinary transaction fees only; the pin fee was minted in genesis.
+    let native_fee_asset =
+        iroha_genesis::signed_genesis_root_fee_policy(&published.network.genesis().0)?.fee_asset_id;
+    submit_instruction(
+        &governor,
+        Transfer::asset_quantity(
+            AssetId::of(native_fee_asset, ALICE_ID.clone()),
+            10_000_u32,
+            publisher_id,
+        ),
+    )
+    .await?;
+    let deploy_client = client(&published.network, 0, &publisher);
+    let mut config = toml::Table::new();
+    set(
+        &mut config,
+        &["network_id"],
+        published.network.network_id().to_string(),
     );
-    let successor = SumeragiFinalityCheckpoint::decode_canonical(&fs::read(successor_path)?)?;
-    SumeragiFinalityVerifier::from_trusted_checkpoint(
-        &successor,
-        &published.network.network_id(),
-        published.network.chain_id().as_ref(),
-    )?;
+    set(
+        &mut config,
+        &["chain"],
+        published.network.chain_id().to_string(),
+    );
+    set(
+        &mut config,
+        &["torii_url"],
+        published.network.peers()[0].torii_url(),
+    );
+    set(
+        &mut config,
+        &["account", "public_key"],
+        publisher.public_key().to_string(),
+    );
+    set(
+        &mut config,
+        &["account", "private_key"],
+        iroha_crypto::ExposedPrivateKey(publisher.private_key().clone())
+            .try_to_multihash_string()?,
+    );
+    set(
+        &mut config,
+        &["account", "chain_discriminant"],
+        i64::from(deploy_client.client().account_chain_discriminant()),
+    );
+    let config_path = root.join("client.toml");
+    let mut config_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&config_path)?;
+    config_file.write_all(toml::to_string(&config)?.as_bytes())?;
+    config_file.sync_all()?;
+    let checkpoint = root.join("trusted-finality.to");
+    let floor = da.map_or(&published.floor, |(_, floor, _)| floor);
+    fs::write(&checkpoint, floor.encode_canonical()?)?;
+    let input = da.map_or_else(
+        || format!("--payload={}", payload.display()),
+        |(source, _, _)| format!("--da-source={}", source.display()),
+    );
+    let out_dir = root.join("output");
+    let receipt = run_deploy_cli(published, &input, &config_path, &checkpoint, &out_dir).await?;
     ensure!(
-        successor.height() > published.floor.height(),
-        "CLI did not persist authenticated publication progress"
+        receipt["provider_ingest"]["finalized_height"]
+            .as_u64()
+            .is_some_and(|height| height > published.floor.height()),
+        "CLI did not authenticate completion after its trusted checkpoint"
     );
     ensure!(fs::metadata(out_dir.join("native-cli.manifest.to"))?.len() <= 4 * 1024 * 1024);
     let manifest: ManifestV1 = wire::decode(
         &fs::read(out_dir.join("native-cli.manifest.to"))?,
         4 * 1024 * 1024,
     )?;
+    ensure!(
+        receipt["cid_base32"].as_str() == Some(cid(&manifest.root_cid).as_str())
+            && receipt["cid_hex"].as_str() == Some(hex::encode(&manifest.root_cid).as_str())
+            && receipt["manifest_digest_hex"].as_str()
+                == Some(manifest.digest()?.to_hex().as_str()),
+        "publication receipt differs from its exact exported package"
+    );
+    let order = verify_retained_publication(
+        &out_dir,
+        &receipt["provider_ingest"],
+        &published.network.network_id(),
+        floor,
+        &manifest,
+    )?;
+    if let Some((source, inclusion, ingest)) = da {
+        let providers: std::collections::BTreeSet<_> = published
+            .providers
+            .iter()
+            .map(|p| *p.id.as_bytes())
+            .collect();
+        ensure!(
+            order
+                .assignments
+                .iter()
+                .map(|a| a.provider_id)
+                .collect::<std::collections::BTreeSet<_>>()
+                == providers,
+            "completion assertion does not cover every fixture provider"
+        );
+
+        ensure!(
+            receipt["da_storage_ticket"].as_str()
+                == source.file_name().and_then(|name| name.to_str())
+                && receipt["da_manifest_hash"].as_str()
+                    == Some(hex::encode(ingest.manifest_hash.as_bytes()).as_str())
+                && receipt["da_block_height"].as_u64() == Some(inclusion.height())
+                && receipt["da_block_hash"].as_str()
+                    == Some(inclusion.block_hash().to_string().as_str()),
+            "native deploy receipt does not name the finalized DA source"
+        );
+        // A separate invocation has no local transaction record. Require the existing
+        // assigned order and fresh finality evidence from the same checkpoint.
+        let second_dir = root.join("retry");
+        let retry =
+            run_deploy_cli(published, &input, &config_path, &checkpoint, &second_dir).await?;
+        ensure!(
+            receipt["registration"]["submission_mode"].as_str() == Some("pin_register_http")
+                && retry["registration"]["submission_mode"].as_str() == Some("existing_pin")
+                && retry["registration"]["success"].as_bool() == Some(true)
+                && retry["reported_pin_fee"].is_null()
+                && retry["artifacts"].get("pin_register_response").is_none()
+                && retry["manifest_digest_hex"] == receipt["manifest_digest_hex"]
+                && retry["da_storage_ticket"] == receipt["da_storage_ticket"]
+                && retry["cid_base32"] == receipt["cid_base32"]
+                && !second_dir
+                    .join("native-cli.pin-register.response.json")
+                    .exists(),
+            "another invocation registered the certified package again or selected different data"
+        );
+        let retry_order = verify_retained_publication(
+            &second_dir,
+            &retry["provider_ingest"],
+            &published.network.network_id(),
+            inclusion,
+            &manifest,
+        )?;
+        ensure!(
+            retry_order == order,
+            "retry changed the assigned replication order"
+        );
+    }
     let row = wire::preparation(
         &published.http,
         &published.network.network_id(),
         &published.network.peers()[0].torii_url(),
-        &ALICE_KEYPAIR,
+        &publisher,
         ManifestDigest::from_manifest(&manifest)?,
         true,
     )
@@ -994,13 +1341,13 @@ async fn qualify_cli_deploy(published: &PublishedNetwork) -> Result<()> {
         &published.http,
         &deploy_client,
         &published.network.peers()[0].torii_url(),
-        &ALICE_KEYPAIR,
+        &publisher,
         &row,
         &published.floor,
         true,
     )
     .await?;
-    Ok(())
+    Ok(manifest)
 }
 
 #[test]
@@ -1018,3 +1365,6 @@ fn four_peer_publication_replication_retrieval_restart_and_native_repair() -> Re
 fn cid_encoding_uses_canonical_multibase_bits() {
     assert_eq!(cid(&[0, 255]), "bad7q");
 }
+
+#[path = "sorafs_publication_da.rs"]
+mod da_lifecycle;

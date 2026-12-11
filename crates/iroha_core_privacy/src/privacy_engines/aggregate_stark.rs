@@ -14,7 +14,9 @@ mod commitment_observation_tests;
 #[path = "aggregate_stark/joined_trace.rs"]
 pub mod joined_trace;
 use super::privacy_outer_hash::PRIVACY_OUTER_DIGEST_BYTES_V1;
-use super::privacy_outer_hash::{PrivacyOuterDomainPrefixV1, PrivacyOuterLastFieldStreamV1};
+use super::privacy_outer_hash::{
+    PrivacyOuterDomainPrefixV1, PrivacyOuterLastFieldStreamV1, PrivacyOuterPairPrefixV1,
+};
 pub mod retained_commitment;
 #[path = "aggregate_stark/retained_scalar_commitment.rs"]
 pub(crate) mod retained_scalar_commitment;
@@ -40,7 +42,7 @@ use super::transparent_stark::{
 };
 use fastpq_isi::FASTPQ_QUERY_COUNT_V1;
 #[cfg(test)]
-use iroha_data_model::privacy::PrivacyProtocolIdV1;
+use iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1;
 use rand::TryRng;
 use rayon::prelude::*;
 use row_streams::RowStreamsV1;
@@ -177,6 +179,8 @@ impl AggregateFriCommitmentLayoutV1 {
 pub struct AggregateStarkParametersV1 {
     /// Four-byte exact wire magic.
     pub(crate) proof_magic: [u8; 4],
+    /// SHAKE domain for blinding adjacent quotient blocks. None selects disjoint unmasked blocks.
+    pub(crate) quotient_mask_domain: Option<&'static [u8]>,
     /// Exact proof version.
     pub(crate) proof_version: u16,
     /// Relation-fixed leaf geometry for every FRI layer, including the terminal.
@@ -209,6 +213,10 @@ pub struct AggregateStarkParametersV1 {
     pub(crate) maximum_proof_bytes: usize,
 }
 impl AggregateStarkParametersV1 {
+    /// Select the quotient decomposition prescribed by this profile.
+    pub(crate) fn masked_note_quotient_v1(self) -> bool {
+        self.quotient_mask_domain.is_some()
+    }
     /// Terminal vector length.
     pub(crate) fn terminal_size(self) -> Result<usize, AggregateStarkErrorV1> {
         1_usize
@@ -254,6 +262,7 @@ impl AggregateStarkParametersV1 {
             .checked_add(self.blowup_log2)
             .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
         if self.proof_magic == [0; 4]
+            || self.quotient_mask_domain.is_some_and(<[u8]>::is_empty)
             || self.proof_version == 0
             || self.security_lanes == 0
             || self.query_count
@@ -526,15 +535,31 @@ impl AggregateProofLayoutV1 {
             .checked_add(1)
             .ok_or(AggregateStarkErrorV1::InvalidLayout)
     }
-    /// Maximum unsplit composition degree represented by all coefficient chunks.
+    /// Largest degree the raw coefficient splitter can encode before blinding.
+    /// Independent cap-sized opened chunks could recompose to a higher degree
+    /// when stride is smaller than the cap. The AIR identities check their sum.
     pub(crate) fn maximum_composition_degree(
         &self,
         parameters: AggregateStarkParametersV1,
     ) -> Result<usize, AggregateStarkErrorV1> {
-        self.fri_degree_cap(parameters)?
+        self.composition_stride_v1(parameters)?
             .checked_mul(parameters.composition_degree_chunks)
             .and_then(|coefficients| coefficients.checked_sub(1))
             .ok_or(AggregateStarkErrorV1::InvalidLayout)
+    }
+    /// Distance between coefficient blocks when reconstructing the unsplit quotient.
+    pub(crate) fn composition_stride_v1(
+        &self,
+        parameters: AggregateStarkParametersV1,
+    ) -> Result<usize, AggregateStarkErrorV1> {
+        if parameters.masked_note_quotient_v1() {
+            Ok(
+                super::composition_masking::QuotientChunkGeometryV1::new_v1(self, parameters)?
+                    .stride_v1(),
+            )
+        } else {
+            self.fri_degree_cap(parameters)
+        }
     }
     /// Exact coefficient count of each independent Protocol-2 FRI mask.
     ///
@@ -1461,7 +1486,11 @@ fn fri_mask_tree_v1(
         &[&lane],
         evaluations.len(),
         32,
-        |row, bytes| bytes.extend_from_slice(&evaluations[row].to_be_bytes()),
+        |first, rows| {
+            for (row, bytes) in (first..).zip(rows.iter_mut()) {
+                bytes.extend_from_slice(&evaluations[row].to_be_bytes());
+            }
+        },
     )
 }
 /// Sample and commit all independent Protocol-2 FRI mask polynomials.
@@ -1641,12 +1670,16 @@ struct RowCommitmentDomainV1<'a> {
 
 /// Serialize bounded private rows into canonical frames and hash them in ordered CPU batches.
 /// The caller fixes the exact ordered non-payload fields; this helper appends one payload.
+///
+/// `serialize_rows(first, rows)` appends the exact payloads of the consecutive rows
+/// `first..first + rows.len()`, one or two, to their own buffers, so a column-major source
+/// reads both rows of a pair from each column in one pass.
 fn commit_serialized_rows_v1(
     domain: RowCommitmentDomainV1<'_>,
     prefix_fields: &[&[u8]],
     rows: usize,
     payload_bytes: usize,
-    serialize_row: impl FnMut(usize, &mut Vec<u8>),
+    serialize_rows: impl Fn(usize, &mut [&mut Vec<u8>]) + Sync,
 ) -> Result<PrivacyOuterMerkleTreeV1, AggregateStarkErrorV1> {
     commit_serialized_rows_with_preparation_limit_v1(
         domain,
@@ -1654,17 +1687,25 @@ fn commit_serialized_rows_v1(
         rows,
         payload_bytes,
         crate::privacy_engines::privacy_outer_hash::MAX_PRIVACY_OUTER_BATCH_FRAMES_V1,
-        serialize_row,
+        serialize_rows,
     )
 }
 
+/// Hash every row leaf of one commitment, one canonical preparation batch at a time.
+///
+/// Each worker serializes two adjacent rows with one call into its own reused, wiped payload
+/// buffers and frames both after the public prefix, which is read into Keccak lanes once per
+/// commitment. Both payloads then share every two-state Keccak permutation, including the
+/// padded final one, with no per-row allocation or scalar sponge. An odd batch tail uses the
+/// scalar sponge. The leaf bytes are exactly the scalar frame of each row. Indexed
+/// collection and a serial reduction keep both the leaf order and the lowest-row error.
 fn commit_serialized_rows_with_preparation_limit_v1(
     domain: RowCommitmentDomainV1<'_>,
     prefix_fields: &[&[u8]],
     rows: usize,
     payload_bytes: usize,
     preparation_frame_limit: usize,
-    mut serialize_row: impl FnMut(usize, &mut Vec<u8>),
+    serialize_rows: impl Fn(usize, &mut [&mut Vec<u8>]) + Sync,
 ) -> Result<PrivacyOuterMerkleTreeV1, AggregateStarkErrorV1> {
     let RowCommitmentDomainV1 {
         context,
@@ -1689,74 +1730,88 @@ fn commit_serialized_rows_with_preparation_limit_v1(
         payload_bytes,
         preparation_frame_limit,
     )?;
+    let prefix =
+        PrivacyOuterDomainPrefixV1::new(leaf_domain).ok_or(AggregateStarkErrorV1::InvalidLayout)?;
+    let stream_error = |error| map_transparent_error_v1(map_digest_stream_error_v1(error));
+    let pair_prefix: PrivacyOuterPairPrefixV1 = prefix.pair_prefix_v1().map_err(stream_error)?;
+    // One serializer call appends every row's exact payload; each length is then checked.
+    let serialize =
+        |rows: &mut [&mut Vec<u8>], first: usize| -> Result<(), AggregateStarkErrorV1> {
+            for bytes in rows.iter_mut() {
+                bytes.clear();
+                bytes
+                    .try_reserve_exact(payload_bytes)
+                    .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+            }
+            serialize_rows(first, rows);
+            if rows.iter().any(|bytes| bytes.len() != payload_bytes) {
+                return Err(AggregateStarkErrorV1::InvalidLayout);
+            }
+            Ok(())
+        };
+    // Leaves for `first` and, inside the batch, `first + 1`.
+    let leaves_from = |scratch: &mut [zeroize::Zeroizing<Vec<u8>>; 2],
+                       first: usize,
+                       end: usize|
+     -> Result<([PrivacyOuterDigestV1; 2], usize), AggregateStarkErrorV1> {
+        let [left, right] = scratch;
+        let first_index = u64::try_from(first).map_err(|_| AggregateStarkErrorV1::InvalidLayout)?;
+        let mut digests = [PrivacyOuterDigestV1::default(); 2];
+        if first + 1 == end {
+            serialize(&mut [&mut **left], first)?;
+            let mut stream = prefix
+                .last_field_stream_at_with_counter(
+                    first_index,
+                    counter,
+                    prefix_fields,
+                    payload_bytes,
+                )
+                .map_err(stream_error)?;
+            stream.update(left.as_slice()).map_err(stream_error)?;
+            digests[0] = stream.finalize_in_place_v1().map_err(stream_error)?;
+            return Ok((digests, 1));
+        }
+        serialize(&mut [&mut **left, &mut **right], first)?;
+        let second_index = first_index
+            .checked_add(1)
+            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
+        let pair_error = |(_, error)| stream_error(error);
+        let mut pair = pair_prefix
+            .last_field_pair_at_with_counter_v1(
+                [first_index, second_index],
+                counter,
+                prefix_fields,
+                payload_bytes,
+            )
+            .map_err(pair_error)?;
+        pair.update_v1([left.as_slice(), right.as_slice()])
+            .map_err(pair_error)?;
+        pair.finalize_into_v1(&mut digests).map_err(pair_error)?;
+        Ok((digests, 2))
+    };
     let mut leaves = Vec::new();
     leaves
         .try_reserve_exact(rows)
         .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
     for start in (0..rows).step_by(batch_rows) {
         let end = start.saturating_add(batch_rows).min(rows);
-        let mut payloads = zeroize::Zeroizing::new(Vec::<Vec<u8>>::new());
-        payloads
-            .try_reserve_exact(end - start)
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        for row in start..end {
-            let mut bytes = zeroize::Zeroizing::new(Vec::new());
-            bytes
-                .try_reserve_exact(payload_bytes)
-                .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-            serialize_row(row, &mut bytes);
-            if bytes.len() != payload_bytes {
-                return Err(AggregateStarkErrorV1::InvalidLayout);
-            }
-            payloads.push(core::mem::take(&mut *bytes));
+        let batch = (start..end)
+            .into_par_iter()
+            .step_by(2)
+            .map_init(
+                || {
+                    [
+                        zeroize::Zeroizing::new(Vec::new()),
+                        zeroize::Zeroizing::new(Vec::new()),
+                    ]
+                },
+                |scratch, first| leaves_from(scratch, first, end),
+            )
+            .collect::<Vec<_>>();
+        for pair in batch {
+            let (digests, count) = pair?;
+            leaves.extend_from_slice(&digests[..count]);
         }
-        let mut fields = Vec::new();
-        fields
-            .try_reserve_exact(payloads.len())
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        for payload in payloads.iter() {
-            let mut row_fields = Vec::new();
-            row_fields
-                .try_reserve_exact(
-                    prefix_fields
-                        .len()
-                        .checked_add(1)
-                        .ok_or(AggregateStarkErrorV1::InvalidLayout)?,
-                )
-                .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-            row_fields.extend_from_slice(prefix_fields);
-            row_fields.push(payload.as_slice());
-            fields.push(row_fields);
-        }
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(fields.len())
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        for (local, row_fields) in fields.iter().enumerate() {
-            let domain = context
-                .domain_v1(
-                    &catalog,
-                    leaf_role,
-                    phase,
-                    level,
-                    u64::try_from(start + local)
-                        .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?,
-                    counter,
-                )
-                .map_err(map_transparent_error_v1)?;
-            frames.push(
-                crate::privacy_engines::privacy_outer_hash::PrivacyOuterFrameV1::new(
-                    domain, row_fields,
-                )
-                .ok_or(AggregateStarkErrorV1::InvalidLayout)?,
-            );
-        }
-        leaves.extend(
-            frames
-                .par_iter()
-                .map(super::privacy_outer_hash::PrivacyOuterFrameV1::hash)
-                .collect::<Vec<_>>(),
-        );
     }
     PrivacyOuterMerkleTreeV1::from_leaves(leaves, context, node_role)
         .map_err(map_transparent_error_v1)
@@ -1800,12 +1855,39 @@ pub fn row_tree_v1(
         &[&group, &width],
         rows,
         payload_bytes,
-        |row, bytes| {
-            for column in columns {
-                bytes.extend_from_slice(&column[row].0.to_be_bytes());
-            }
-        },
+        |first, rows| append_column_rows_v1(columns, first, rows),
     )
+}
+/// Append rows `first..first + rows.len()` of column-major values, one big-endian word per
+/// column. Each payload is sized once and filled in place, and a pair reads both of its rows
+/// from each column's cache line in a single pass over the columns.
+fn append_column_rows_v1(columns: &[Vec<F>], first: usize, rows: &mut [&mut Vec<u8>]) {
+    match rows {
+        [left, right] => {
+            for ((column, left), right) in columns
+                .iter()
+                .zip(appended_words_v1(left, columns.len()))
+                .zip(appended_words_v1(right, columns.len()))
+            {
+                let pair = &column[first..first + 2];
+                *left = pair[0].0.to_be_bytes();
+                *right = pair[1].0.to_be_bytes();
+            }
+        }
+        rows => {
+            for (row, bytes) in (first..).zip(rows.iter_mut()) {
+                for (column, word) in columns.iter().zip(appended_words_v1(bytes, columns.len())) {
+                    *word = column[row].0.to_be_bytes();
+                }
+            }
+        }
+    }
+}
+/// Extend `bytes` by `words` zeroed eight-byte slots and return them for in-place writes.
+fn appended_words_v1(bytes: &mut Vec<u8>, words: usize) -> &mut [[u8; 8]] {
+    let start = bytes.len();
+    bytes.resize(start + 8 * words, 0);
+    bytes[start..].as_chunks_mut::<8>().0
 }
 /// Root and canonical minimal frontier produced without retaining a Merkle tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2037,6 +2119,7 @@ impl Drop for StreamingMerkleAccumulatorV1 {
     }
 }
 /// Commit an exact leaf iterator with logarithmic tree memory.
+#[cfg(test)]
 pub fn streaming_merkle_commitment_v1<I>(
     context: TransparentStarkDigestContextV1,
     node_role: &'static [u8],
@@ -2068,6 +2151,13 @@ pub struct StreamingRowCommitmentResultV1 {
 /// Only the coalescer can construct the preflighted variant's capability.
 /// Ordinary APIs always retain the complete canonical-field scan.
 enum StreamingColumnsV1<'a, C> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only the test-only ordinary column entries construct unchecked input"
+        )
+    )]
     Unchecked(&'a [C]),
     Preflighted(joined_trace::PreflightedInitialColumnsV1<'a, C>),
 }
@@ -2197,6 +2287,7 @@ impl StreamingRowCommitmentV1 {
     /// allocated. The complete batch is checked before any hash state changes.
     /// An unexpected stream failure poisons the builder and selects the error
     /// at the earliest row, independently of worker completion order.
+    #[cfg(test)]
     pub(crate) fn absorb_columns_v1<C: AsRef<[F]> + Sync>(
         &mut self,
         columns: &[C],
@@ -2224,6 +2315,7 @@ impl StreamingRowCommitmentV1 {
         self.absorb_input_with_packing_v1::<128, _>(StreamingColumnsV1::Preflighted(columns))
     }
 
+    #[cfg(test)]
     fn absorb_columns_with_packing_v1<const PACKED_BYTES: usize, C: AsRef<[F]> + Sync>(
         &mut self,
         columns: &[C],
@@ -3052,14 +3144,17 @@ pub fn composition_tree_v1(
         &[&lane, &width],
         rows,
         payload_bytes,
-        |row, bytes| {
+        |first, rows| {
             for chunk in chunks {
-                bytes.extend_from_slice(&chunk[row].to_be_bytes());
+                for (bytes, value) in rows.iter_mut().zip(&chunk[first..]) {
+                    bytes.extend_from_slice(&value.to_be_bytes());
+                }
             }
         },
     )
 }
 /// Commit one aggregate composition lane without retaining a Merkle tree.
+#[cfg(test)]
 pub fn streaming_composition_commitment_v1(
     domains: &AggregateStarkDomainsV1,
     lane: usize,
@@ -3204,21 +3299,38 @@ fn composition_commitment_with_cut_v1(
         )
     }
 }
-fn composition_chunks_from_coefficients_v1(
+/// Evaluate each committed quotient chunk on the same full coset, in canonical chunk order.
+pub(crate) fn evaluate_composition_coefficients_v1(
+    coefficients: &[Vec<E>],
+    log_size: u8,
+) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
+    let size = checked_domain_size_v1(log_size)?;
+    let root = goldilocks_primitive_root_v1(log_size).map_err(map_transparent_error_v1)?;
+    let mut evaluations = ZeroizingExtensionFieldMatrixV1(Vec::new());
+    evaluations
+        .try_reserve_exact(coefficients.len())
+        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+    for chunk in coefficients {
+        evaluations.push(
+            goldilocks_fp4_evaluate_coset_v1(chunk, size, root, F(GOLDILOCKS_GENERATOR_V1))
+                .map_err(map_transparent_error_v1)?,
+        );
+    }
+    Ok(evaluations.into_vec_v1())
+}
+
+fn unmasked_chunk_coefficients_v1(
     coefficients: &[E],
     parameters: AggregateStarkParametersV1,
     layout: &AggregateProofLayoutV1,
 ) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
     layout.validate(parameters)?;
-    let lde_size = layout.common_lde_size();
     if coefficients
         .iter()
         .any(|coefficient| !coefficient.is_canonical())
     {
         return Err(AggregateStarkErrorV1::NonCanonicalField);
     }
-    let root =
-        goldilocks_primitive_root_v1(layout.common_lde_log2).map_err(map_transparent_error_v1)?;
     let chunk_size = layout.fri_degree_cap(parameters)?;
     let mut chunks = ZeroizingExtensionFieldMatrixV1(Vec::new());
     chunks
@@ -3239,30 +3351,67 @@ fn composition_chunks_from_coefficients_v1(
                 .get(start..end)
                 .ok_or(AggregateStarkErrorV1::InternalInvariant)?
         };
-        chunks.push(
-            goldilocks_fp4_evaluate_coset_v1(
-                coefficient_chunk,
-                lde_size,
-                root,
-                F(GOLDILOCKS_GENERATOR_V1),
-            )
-            .map_err(map_transparent_error_v1)?,
-        );
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(coefficient_chunk.len())
+            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+        values.extend_from_slice(coefficient_chunk);
+        chunks.push(values);
     }
     Ok(chunks.into_vec_v1())
 }
 /// Split one common-domain quotient codeword into canonical FRI chunks.
+#[cfg(test)]
 pub fn split_composition_evaluations_v1(
     evaluations: &[E],
     parameters: AggregateStarkParametersV1,
     layout: &AggregateProofLayoutV1,
 ) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
+    split_composition_subgroup_evaluations_v1(
+        evaluations,
+        layout.common_lde_log2,
+        parameters,
+        layout,
+    )
+}
+/// Split a quotient given on the common LDE coset's points whose index is a multiple of
+/// `common_lde_size / 2^evaluation_log2` into canonical FRI chunks.
+///
+/// Those points are the coset `shift * <root^stride>`, so their values interpolate the unique
+/// polynomial of degree below their count. A caller passes more points than the degree of the
+/// quotient it constructed; the chunks are then exactly those of the full-domain codeword.
+// Test oracle only: the prover keeps the chunk coefficients and evaluates them itself.
+#[cfg(test)]
+pub fn split_composition_subgroup_evaluations_v1(
+    evaluations: &[E],
+    evaluation_log2: u8,
+    parameters: AggregateStarkParametersV1,
+    layout: &AggregateProofLayoutV1,
+) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
+    let coefficients = ZeroizingExtensionFieldMatrixV1(split_composition_subgroup_coefficients_v1(
+        evaluations,
+        evaluation_log2,
+        parameters,
+        layout,
+    )?);
+    evaluate_composition_coefficients_v1(&coefficients, layout.common_lde_log2)
+}
+
+/// Interpolate the degree-bounded quotient and retain the canonical unmasked chunk coefficients.
+pub(super) fn split_composition_subgroup_coefficients_v1(
+    evaluations: &[E],
+    evaluation_log2: u8,
+    parameters: AggregateStarkParametersV1,
+    layout: &AggregateProofLayoutV1,
+) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
     layout.validate(parameters)?;
-    let lde_size = layout.common_lde_size();
-    if evaluations.len() != lde_size {
+    if parameters.masked_note_quotient_v1()
+        || evaluation_log2 > layout.common_lde_log2
+        || evaluations.len() != checked_domain_size_v1(evaluation_log2)?
+    {
         return Err(AggregateStarkErrorV1::InvalidLayout);
     }
-    let coefficients = fp4_coset_coefficients_v1(evaluations, layout.common_lde_log2)?;
+    let coefficients = fp4_coset_coefficients_v1(evaluations, evaluation_log2)?;
     let covered_coefficients = layout
         .fri_degree_cap(parameters)?
         .checked_mul(parameters.composition_degree_chunks)
@@ -3274,7 +3423,7 @@ pub fn split_composition_evaluations_v1(
     {
         return Err(AggregateStarkErrorV1::FriDegree);
     }
-    composition_chunks_from_coefficients_v1(&coefficients, parameters, layout)
+    unmasked_chunk_coefficients_v1(&coefficients, parameters, layout)
 }
 /// Divide extension coefficients exactly by the trace vanishing polynomial.
 ///
@@ -3454,7 +3603,12 @@ pub fn composition_chunks_from_quotient_coset_v1(
     {
         return Err(AggregateStarkErrorV1::FriDegree);
     }
-    composition_chunks_from_coefficients_v1(&coefficients, parameters, layout)
+    let chunks = ZeroizingExtensionFieldMatrixV1(unmasked_chunk_coefficients_v1(
+        &coefficients,
+        parameters,
+        layout,
+    )?);
+    evaluate_composition_coefficients_v1(&chunks, layout.common_lde_log2)
 }
 /// Divide one constraint coset and canonically chunk the exact quotient.
 #[cfg(test)]
@@ -3489,7 +3643,7 @@ pub fn recompose_composition_value_v1(
     if chunks.len() != parameters.composition_degree_chunks {
         return Err(AggregateStarkErrorV1::InvalidProofShape);
     }
-    let chunk_power = x.pow(layout.fri_degree_cap(parameters)? as u128);
+    let chunk_power = x.pow(layout.composition_stride_v1(parameters)? as u128);
     let mut power = F::ONE;
     let mut value = E::ZERO;
     for chunk in chunks {
@@ -3497,6 +3651,23 @@ pub fn recompose_composition_value_v1(
         power = power.mul(chunk_power);
     }
     Ok(value)
+}
+
+/// Reconstruct the same quotient identity at an extension-field DEEP point.
+pub(crate) fn recompose_deep_composition_value_v1(
+    chunks: &[E],
+    x: E,
+    parameters: AggregateStarkParametersV1,
+    layout: &AggregateProofLayoutV1,
+) -> Result<E, AggregateStarkErrorV1> {
+    if chunks.len() != parameters.composition_degree_chunks {
+        return Err(AggregateStarkErrorV1::InvalidProofShape);
+    }
+    let step = x.pow(layout.composition_stride_v1(parameters)? as u128);
+    Ok(chunks
+        .iter()
+        .rev()
+        .fold(E::ZERO, |sum, &value| sum.mul(step).add(value)))
 }
 #[cfg(test)]
 fn evaluate_base_coefficients_at_fp4_v1(coefficients: &[F], point: E) -> E {
@@ -3508,7 +3679,7 @@ fn evaluate_base_coefficients_at_fp4_v1(coefficients: &[F], point: E) -> E {
             value.mul(point).add(E::from_base(coefficient))
         })
 }
-fn evaluate_fp4_coefficients_at_fp4_v1(coefficients: &[E], point: E) -> E {
+pub(super) fn evaluate_fp4_coefficients_at_fp4_v1(coefficients: &[E], point: E) -> E {
     coefficients
         .iter()
         .rev()
@@ -3979,10 +4150,12 @@ pub fn fri_tree_v1(
             AggregateFriCommitmentLayoutV1::Scalar => 32,
             AggregateFriCommitmentLayoutV1::Paired => 64,
         },
-        |row, bytes| {
-            bytes.extend_from_slice(&values[row].to_be_bytes());
-            if commitment_layout == AggregateFriCommitmentLayoutV1::Paired {
-                bytes.extend_from_slice(&values[row + leaf_count].to_be_bytes());
+        |first, rows| {
+            for (row, bytes) in (first..).zip(rows.iter_mut()) {
+                bytes.extend_from_slice(&values[row].to_be_bytes());
+                if commitment_layout == AggregateFriCommitmentLayoutV1::Paired {
+                    bytes.extend_from_slice(&values[row + leaf_count].to_be_bytes());
+                }
             }
         },
     )
@@ -5645,6 +5818,7 @@ pub struct AggregateStreamingFriLaneOpeningsV1 {
 }
 /// Commit and transcript-bind a complete FRI lane while retaining only one
 /// current layer and one half-sized successor layer.
+#[cfg(test)]
 pub fn build_streaming_fri_lane_v1(
     parameters: AggregateStarkParametersV1,
     domains: &AggregateStarkDomainsV1,
@@ -5784,6 +5958,7 @@ fn build_streaming_fri_lane_with_cuts_v1(
 }
 /// Replay a committed FRI lane after transcript queries are fixed, retaining
 /// only the exact opened pairs and canonical minimal frontiers.
+#[cfg(test)]
 pub fn open_streaming_fri_lane_v1(
     parameters: AggregateStarkParametersV1,
     domains: &AggregateStarkDomainsV1,
@@ -6977,6 +7152,7 @@ mod tests {
     use rand_chacha::ChaCha12Rng;
     pub(super) const PARAMETERS: AggregateStarkParametersV1 = AggregateStarkParametersV1 {
         proof_magic: *b"AGG1",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: AggregateFriCommitmentLayoutV1::Scalar,
         security_lanes: 2,
@@ -6995,7 +7171,7 @@ mod tests {
     };
     pub(super) const DOMAINS: AggregateStarkDomainsV1 = AggregateStarkDomainsV1 {
         digest_context: TransparentStarkDigestContextV1::new(
-            PrivacyProtocolIdV1::PqMaspStarkV1,
+            PrivacyRuntimeProtocolIdV1::PqMaspStarkV1,
             b"aggregate-test-profile-v1",
         ),
         base_leaf: b"aggregate-test-base-leaf",
@@ -7077,9 +7253,11 @@ mod tests {
 
     #[test]
     fn explicit_commitment_556_column_geometry_bounds_cpu_preparation() {
+        use sha3::{Digest as _, Sha3_384};
+
         let context = TransparentStarkDigestContextV1::new(
-            PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-            b"atomic-private-settlement-stark-profile-v1",
+            PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            b"atomic-private-settlement-masked-quotient-stark-profile-v1",
         );
         let catalog =
             crate::privacy_engines::transparent_stark::TransparentStarkDigestContextV1::catalog_v1(
@@ -7090,19 +7268,54 @@ mod tests {
                 b"atomic-private-settlement-stark-base-leaf-v1",
                 b"vector-row-leaf",
                 0,
-                0,
+                17,
                 0,
             )
             .unwrap();
         let group = 0_u16.to_be_bytes();
         let width = 556_u16.to_be_bytes();
-        let payload_bytes = 556 * 8;
-        let words = crate::privacy_engines::privacy_outer_hash::PrivacyOuterFrameV1::byte_count_for_field_lengths_v1(
+        let row: Vec<F> = (0..556).map(F).collect();
+        let payload: Vec<u8> = row.iter().flat_map(|value| value.0.to_be_bytes()).collect();
+        let payload_bytes = payload.len();
+        assert_eq!(payload_bytes, 4_448);
+
+        // Materialize the canonical APS leaf independently of the size estimator and hash writer.
+        let mut frame = b"iroha:privacy:stark:sha3-384:frame:v1\0".to_vec();
+        frame.extend_from_slice(&catalog);
+        for label in [domain.protocol, domain.profile, domain.role, domain.phase] {
+            frame.extend_from_slice(&u16::try_from(label.len()).unwrap().to_be_bytes());
+            frame.extend_from_slice(label);
+        }
+        for coordinate in [0_u64, 17, 0] {
+            frame.extend_from_slice(&coordinate.to_be_bytes());
+        }
+        frame.extend_from_slice(&3_u32.to_be_bytes());
+        for field in [group.as_slice(), width.as_slice(), payload.as_slice()] {
+            frame.extend_from_slice(&u64::try_from(field.len()).unwrap().to_be_bytes());
+            frame.extend_from_slice(field);
+        }
+        assert_eq!(
+            frame.len(),
+            4_730,
+            "APS frame with the 32-byte catalog commitment"
+        );
+        let digest: [u8; 48] = Sha3_384::digest(&frame).into();
+        assert_eq!(
+            hex::encode(digest),
+            "71ff7d19a38c19dc4e2c4c2954e9e622b8cee453632c5f8efb2106897001254acfc87a3942d75063918cbaa459a76575"
+        );
+        assert_eq!(
+            row_leaf_hash_v1(context, domain.role, 0, 17, &row)
+                .unwrap()
+                .to_bytes(),
+            digest
+        );
+        let frame_bytes = crate::privacy_engines::privacy_outer_hash::PrivacyOuterFrameV1::byte_count_for_field_lengths_v1(
             domain,
             &[group.len(), width.len(), payload_bytes],
         )
         .unwrap();
-        assert_eq!(words, 4730, "actual APS byte-frame geometry");
+        assert_eq!(frame_bytes, frame.len());
         let rows = private_row_preparation_rows_v1(
             domain,
             &[&group, &width],
@@ -7114,13 +7327,80 @@ mod tests {
         assert_eq!(131_072_usize.div_ceil(rows), 32);
         assert!(rows * payload_bytes <= PRIVATE_ROW_PAYLOAD_BUDGET_BYTES_V1);
         assert!(
-            rows * words
+            rows * frame_bytes
                 <= crate::privacy_engines::privacy_outer_hash::MAX_PRIVACY_OUTER_BATCH_BYTES_V1
         );
         assert!(
             rows + 1
                 > crate::privacy_engines::privacy_outer_hash::MAX_PRIVACY_OUTER_BATCH_FRAMES_V1
         );
+    }
+
+    #[test]
+    fn explicit_commitment_556_column_pairs_match_golden_and_scalar_leaves() {
+        // The APS base geometry: each 4,448-byte payload starts 74 bytes into a rate block.
+        let context = TransparentStarkDigestContextV1::new(
+            PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            b"atomic-private-settlement-masked-quotient-stark-profile-v1",
+        );
+        let role = b"atomic-private-settlement-stark-base-leaf-v1";
+        let rows = 32;
+        // Row 17 is the golden row `0..556`; every other row differs in every column.
+        let columns: Vec<Vec<F>> = (0..556_u64)
+            .map(|column| {
+                (0..rows as u64)
+                    .map(|row| {
+                        F(if row == 17 {
+                            column
+                        } else {
+                            column * 1_000 + row + 1
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        let leaves = (0..rows)
+            .map(|row| {
+                row_leaf_hash_v1(context, role, 0, row, &row_at_v1(&columns, row).unwrap()).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let expected =
+            PrivacyOuterMerkleTreeV1::from_leaves(leaves, context, DOMAINS.base_node).unwrap();
+        let group = 0_u16.to_be_bytes();
+        let width = 556_u16.to_be_bytes();
+        // Small limits put pairs at odd rows and leave single-row batch tails.
+        for cap in [
+            3,
+            crate::privacy_engines::privacy_outer_hash::MAX_PRIVACY_OUTER_BATCH_FRAMES_V1,
+        ] {
+            let tree = commit_serialized_rows_with_preparation_limit_v1(
+                RowCommitmentDomainV1 {
+                    context,
+                    leaf_role: role,
+                    node_role: DOMAINS.base_node,
+                    phase: b"vector-row-leaf",
+                    level: 0,
+                    counter: 0,
+                },
+                &[&group, &width],
+                rows,
+                4_448,
+                cap,
+                |first, rows| append_column_rows_v1(&columns, first, rows),
+            )
+            .unwrap();
+            // Leaf 17 is the level-0 sibling on row 16's path.
+            assert_eq!(
+                hex::encode(tree.path(16).unwrap()[0].to_bytes()),
+                "71ff7d19a38c19dc4e2c4c2954e9e622b8cee453632c5f8efb2106897001254acfc87a3942d75063918cbaa459a76575"
+            );
+            assert_eq!(tree.root(), expected.root());
+            for row in 0..rows {
+                assert_eq!(tree.path(row).unwrap(), expected.path(row).unwrap());
+            }
+        }
+        let tree = row_tree_v1(context, role, DOMAINS.base_node, 0, &columns, rows).unwrap();
+        assert_eq!(tree.root(), expected.root());
     }
 
     #[test]
@@ -7153,7 +7433,7 @@ mod tests {
             3,
             crate::privacy_engines::privacy_outer_hash::MAX_PRIVACY_OUTER_BATCH_FRAMES_V1,
         ] {
-            let mut serialized = Vec::new();
+            let serialized = std::sync::Mutex::new(Vec::new());
             let tree = commit_serialized_rows_with_preparation_limit_v1(
                 RowCommitmentDomainV1 {
                     context: DOMAINS.digest_context,
@@ -7167,14 +7447,22 @@ mod tests {
                 8,
                 24,
                 cap,
-                |row, bytes| {
-                    serialized.push(row);
+                |first, rows| {
+                    serialized
+                        .lock()
+                        .expect("serialized rows")
+                        .extend(first..first + rows.len());
                     for column in &columns {
-                        bytes.extend_from_slice(&column[row].0.to_be_bytes());
+                        for (bytes, value) in rows.iter_mut().zip(&column[first..]) {
+                            bytes.extend_from_slice(&value.0.to_be_bytes());
+                        }
                     }
                 },
             )
             .unwrap();
+            // Workers serialize rows in any order; every row is serialized exactly once.
+            let mut serialized = serialized.into_inner().expect("serialized rows");
+            serialized.sort_unstable();
             assert_eq!(serialized, (0..8).collect::<Vec<_>>());
             assert_eq!(tree.root(), expected.root());
             for row in 0..8 {
@@ -7325,7 +7613,7 @@ mod tests {
                 &[],
                 2,
                 8,
-                |_, bytes| bytes.push(0)
+                |_, rows| rows.iter_mut().for_each(|bytes| bytes.push(0))
             )
             .is_err()
         );
@@ -7367,7 +7655,7 @@ mod tests {
         let initial_state = actual.state();
         let mut invalid = domains;
         invalid.digest_context = TransparentStarkDigestContextV1::new(
-            PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
             b"borrowed-domain-other-profile-v1",
         );
         invalid.query_seed = invalid.base_leaf;
@@ -7416,7 +7704,7 @@ mod tests {
         }
         let mut substituted = TransparentTranscriptV1::new(
             TransparentStarkDigestContextV1::new(
-                PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+                PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
                 b"aggregate-test-profile-v1",
             ),
             b"aggregate-test-suite",
@@ -7447,9 +7735,107 @@ mod tests {
         )
         .expect("layout")
     }
+    #[test]
+    fn quotient_blinding_is_an_explicit_profile_parameter() {
+        let unmasked = AggregateStarkParametersV1 {
+            proof_magic: *b"APZ1",
+            ..PARAMETERS
+        };
+        assert!(!unmasked.masked_note_quotient_v1());
+        let masked = AggregateStarkParametersV1 {
+            proof_magic: *b"TEST",
+            quotient_mask_domain: Some(b"test-boundary-mask"),
+            ..PARAMETERS
+        };
+        assert!(masked.masked_note_quotient_v1());
+        assert_eq!(
+            AggregateStarkParametersV1 {
+                quotient_mask_domain: Some(b""),
+                ..masked
+            }
+            .validate(),
+            Err(AggregateStarkErrorV1::InvalidLayout)
+        );
+    }
+    #[test]
+    fn unmasked_historical_split_fails_settlement_sampled_and_deep_identities() {
+        let layout = layout();
+        let historical = AggregateStarkParametersV1 {
+            composition_degree_chunks: 4,
+            ..PARAMETERS
+        };
+        let current = AggregateStarkParametersV1 {
+            proof_magic: *b"APZ1",
+            quotient_mask_domain: Some(
+                b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+            ),
+            ..historical
+        };
+        let old_stride = layout.fri_degree_cap(historical).unwrap();
+        assert_eq!(
+            layout.composition_stride_v1(current).unwrap(),
+            old_stride - 138
+        );
+        // X^D + 1 crosses the old boundary. An unmasked decomposition at the
+        // historical stride must reconstruct this exact polynomial in its own profile.
+        let mut coefficients = vec![E::ZERO; old_stride + 1];
+        coefficients[0] = E::ONE;
+        coefficients[old_stride] = E::ONE;
+        let log = layout.common_lde_log2();
+        let root = goldilocks_primitive_root_v1(log).unwrap();
+        let shift = F(GOLDILOCKS_GENERATOR_V1);
+        let evaluations =
+            goldilocks_fp4_evaluate_coset_v1(&coefficients, layout.common_lde_size(), root, shift)
+                .unwrap();
+        let old = split_composition_evaluations_v1(&evaluations, historical, &layout).unwrap();
+        assert_eq!(
+            split_composition_evaluations_v1(&evaluations, current, &layout),
+            Err(AggregateStarkErrorV1::InvalidLayout)
+        );
+        let masked = crate::privacy_engines::composition_masking::QuotientChunkGeometryV1::new_v1(
+            &layout, current,
+        )
+        .unwrap()
+        .split_evaluations_v1(evaluations, log, &mut ChaCha12Rng::from_seed([37; 32]))
+        .unwrap();
+        let row = 17;
+        let x = shift.mul(root.pow(row as u128));
+        let deep = E::canonical([1, 3, 7, 11]).unwrap();
+        let expected_sample = E::from_base(x.pow(old_stride as u128)).add(E::ONE);
+        let expected_deep = deep.pow(old_stride as u128).add(E::ONE);
+        for (chunks, profile) in [(&old, historical), (&masked, current)] {
+            let mut sampled = chunks.iter().map(|column| column[row]).collect::<Vec<_>>();
+            let mut ood = chunks
+                .iter()
+                .map(|column| evaluate_fp4_coset_polynomial_at_point_v1(column, log, deep).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                recompose_composition_value_v1(&sampled, x, profile, &layout).unwrap(),
+                expected_sample
+            );
+            assert_eq!(
+                recompose_deep_composition_value_v1(&ood, deep, profile, &layout).unwrap(),
+                expected_deep
+            );
+            if profile.masked_note_quotient_v1() {
+                // Alter only one side of a boundary in a genuine masked opening.
+                sampled[1] = sampled[1].add(E::ONE);
+                ood[1] = ood[1].add(E::ONE);
+            }
+            assert_ne!(
+                recompose_composition_value_v1(&sampled, x, current, &layout).unwrap(),
+                expected_sample
+            );
+            assert_ne!(
+                recompose_deep_composition_value_v1(&ood, deep, current, &layout).unwrap(),
+                expected_deep
+            );
+        }
+    }
     fn release_fri_parameters_v1() -> AggregateStarkParametersV1 {
         AggregateStarkParametersV1 {
             proof_magic: *b"FRI2",
+            quotient_mask_domain: None,
             proof_version: 1,
             fri_commitment_layout: AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: 1,
@@ -7645,19 +8031,15 @@ mod tests {
             "q=136 cannot substantiate a 161-bit query term"
         );
     }
-    type AggregateFixtureV1 = (
-        AggregateProofLayoutV1,
-        AggregateStarkProofV1,
-        Vec<Vec<Vec<E>>>,
-        Vec<Vec<E>>,
-    );
-
-    fn fixture() -> AggregateFixtureV1 {
-        fixture_with_parameters(PARAMETERS)
+    fn fixture() -> &'static (AggregateProofLayoutV1, AggregateStarkProofV1) {
+        static FIXTURE: std::sync::OnceLock<(AggregateProofLayoutV1, AggregateStarkProofV1)> =
+            std::sync::OnceLock::new();
+        FIXTURE.get_or_init(|| fixture_with_parameters(PARAMETERS))
     }
+
     pub(super) fn fixture_with_parameters(
         parameters: AggregateStarkParametersV1,
-    ) -> AggregateFixtureV1 {
+    ) -> (AggregateProofLayoutV1, AggregateStarkProofV1) {
         let layout = layout();
         let rows = layout.common_lde_size();
         let base_lde = vec![(0..rows).map(|index| F(index as u64)).collect()];
@@ -7812,7 +8194,7 @@ mod tests {
             queries,
             grinding_nonce: 0,
         };
-        (layout, proof, compositions, vec![vec![E::ZERO; rows]; 2])
+        (layout, proof)
     }
     pub(super) fn deep_fixture(layout: &AggregateProofLayoutV1) -> AggregateDeepProofV1 {
         let mut next_value = 1_u64;
@@ -7932,15 +8314,15 @@ mod tests {
             fri_commitment_layout: AggregateFriCommitmentLayoutV1::Paired,
             ..PARAMETERS
         };
-        let (layout, proof, _, _) = fixture_with_parameters(parameters);
+        let (layout, proof) = fixture_with_parameters(parameters);
         let indices = proof_query_indices_v1(&proof);
         verify_all_merkle_openings_v1(&proof, parameters, &DOMAINS, &layout, &indices).unwrap();
         let wire = encode_proof_v1(&proof, parameters, &layout).unwrap();
         let decoded = decode_proof_v1(&wire, parameters, &layout).unwrap();
         assert_eq!(decoded, proof);
         assert!(decode_proof_v1(&wire, PARAMETERS, &layout).is_err());
-        let (_, scalar_proof, _, _) = fixture();
-        let scalar_wire = encode_proof_v1(&scalar_proof, PARAMETERS, &layout).unwrap();
+        let (_, scalar_proof) = fixture();
+        let scalar_wire = encode_proof_v1(scalar_proof, PARAMETERS, &layout).unwrap();
         assert!(decode_proof_v1(&scalar_wire, parameters, &layout).is_err());
         assert!(wire.len() < scalar_wire.len());
         for which in 0..4 {
@@ -8019,34 +8401,34 @@ mod tests {
     }
     #[test]
     fn deep_codec_is_exact_and_every_value_is_transcript_bound() {
-        let (layout, proof, _, _) = fixture();
-        let deep = deep_fixture(&layout);
+        let (layout, proof) = fixture();
+        let deep = deep_fixture(layout);
         let bytes =
-            encode_proof_with_deep_v1(&proof, &deep, PARAMETERS, &layout).expect("DEEP encoding");
+            encode_proof_with_deep_v1(proof, &deep, PARAMETERS, layout).expect("DEEP encoding");
         let (decoded_proof, decoded_deep) =
-            decode_proof_with_deep_v1(&bytes, PARAMETERS, &layout).expect("DEEP decoding");
-        assert_eq!(decoded_proof, proof);
+            decode_proof_with_deep_v1(&bytes, PARAMETERS, layout).expect("DEEP decoding");
+        assert_eq!(&decoded_proof, proof);
         assert_eq!(decoded_deep, deep);
         assert_eq!(
             bytes.len(),
-            exact_encoded_proof_with_deep_bytes_v1(&proof, &deep, PARAMETERS, &layout)
+            exact_encoded_proof_with_deep_bytes_v1(proof, &deep, PARAMETERS, layout)
                 .expect("exact DEEP wire length")
         );
         assert_eq!(
             bytes.len(),
-            encode_proof_v1(&proof, PARAMETERS, &layout)
+            encode_proof_v1(proof, PARAMETERS, layout)
                 .expect("base encoding")
                 .len()
-                + exact_deep_opening_bytes_v1(PARAMETERS, &layout)
+                + exact_deep_opening_bytes_v1(PARAMETERS, layout)
                     .expect("exact DEEP payload length")
         );
-        let insertion = deep_insertion_offset_v1(PARAMETERS, &layout).expect("DEEP offset");
-        let deep_len = exact_deep_opening_bytes_v1(PARAMETERS, &layout).expect("DEEP bytes");
+        let insertion = deep_insertion_offset_v1(PARAMETERS, layout).expect("DEEP offset");
+        let deep_len = exact_deep_opening_bytes_v1(PARAMETERS, layout).expect("DEEP bytes");
         let field_count = deep_len / core::mem::size_of::<[u64; 4]>();
         let mut canonical_transcript = transcript();
-        let canonical_point = derive_deep_point_v1(&mut canonical_transcript, PARAMETERS, &layout)
+        let canonical_point = derive_deep_point_v1(&mut canonical_transcript, PARAMETERS, layout)
             .expect("canonical point");
-        absorb_deep_openings_v1(&mut canonical_transcript, &deep, PARAMETERS, &layout)
+        absorb_deep_openings_v1(&mut canonical_transcript, &deep, PARAMETERS, layout)
             .expect("canonical DEEP absorption");
         let canonical_state = canonical_transcript.state();
         for field in 0..field_count {
@@ -8059,15 +8441,15 @@ mod tests {
             );
             changed_bytes[coefficient_offset..coefficient_offset + 8]
                 .copy_from_slice(&(coefficient + 1).to_be_bytes());
-            let (_, changed_deep) = decode_proof_with_deep_v1(&changed_bytes, PARAMETERS, &layout)
+            let (_, changed_deep) = decode_proof_with_deep_v1(&changed_bytes, PARAMETERS, layout)
                 .expect("canonical changed DEEP field");
             let mut changed_transcript = transcript();
             assert_eq!(
-                derive_deep_point_v1(&mut changed_transcript, PARAMETERS, &layout)
+                derive_deep_point_v1(&mut changed_transcript, PARAMETERS, layout)
                     .expect("changed point"),
                 canonical_point
             );
-            absorb_deep_openings_v1(&mut changed_transcript, &changed_deep, PARAMETERS, &layout)
+            absorb_deep_openings_v1(&mut changed_transcript, &changed_deep, PARAMETERS, layout)
                 .expect("changed DEEP absorption");
             assert_ne!(
                 changed_transcript.state(),
@@ -8080,34 +8462,34 @@ mod tests {
         let second = reordered[insertion + 32..insertion + 64].to_vec();
         reordered[insertion..insertion + 32].copy_from_slice(&second);
         reordered[insertion + 32..insertion + 64].copy_from_slice(&first);
-        let (_, reordered_deep) = decode_proof_with_deep_v1(&reordered, PARAMETERS, &layout)
+        let (_, reordered_deep) = decode_proof_with_deep_v1(&reordered, PARAMETERS, layout)
             .expect("shape-preserving reorder decodes");
         let mut reordered_transcript = transcript();
-        derive_deep_point_v1(&mut reordered_transcript, PARAMETERS, &layout)
+        derive_deep_point_v1(&mut reordered_transcript, PARAMETERS, layout)
             .expect("reordered point");
         absorb_deep_openings_v1(
             &mut reordered_transcript,
             &reordered_deep,
             PARAMETERS,
-            &layout,
+            layout,
         )
         .expect("reordered absorption");
         assert_ne!(reordered_transcript.state(), canonical_state);
         let mut omitted = bytes.clone();
         omitted.drain(insertion..insertion + 32);
-        assert!(decode_proof_with_deep_v1(&omitted, PARAMETERS, &layout).is_err());
+        assert!(decode_proof_with_deep_v1(&omitted, PARAMETERS, layout).is_err());
         let mut duplicated = bytes.clone();
         duplicated.splice(
             insertion..insertion,
             bytes[insertion..insertion + 32].iter().copied(),
         );
-        assert!(decode_proof_with_deep_v1(&duplicated, PARAMETERS, &layout).is_err());
+        assert!(decode_proof_with_deep_v1(&duplicated, PARAMETERS, layout).is_err());
         let mut noncanonical = bytes;
         noncanonical[insertion..insertion + 8].copy_from_slice(
             &crate::privacy_engines::transparent_stark::GOLDILOCKS_MODULUS_V1.to_be_bytes(),
         );
         assert_eq!(
-            decode_proof_with_deep_v1(&noncanonical, PARAMETERS, &layout),
+            decode_proof_with_deep_v1(&noncanonical, PARAMETERS, layout),
             Err(AggregateStarkErrorV1::NonCanonicalField)
         );
     }
@@ -9396,18 +9778,9 @@ mod tests {
         }
     }
 
-    fn opened_leaf_fixture_v1() -> &'static (AggregateProofLayoutV1, AggregateStarkProofV1) {
-        static FIXTURE: std::sync::OnceLock<(AggregateProofLayoutV1, AggregateStarkProofV1)> =
-            std::sync::OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let (layout, proof, _, _) = fixture();
-            (layout, proof)
-        })
-    }
-
     #[test]
     fn opened_query_hashes_match_sequential_bytes_and_bound_each_batch() {
-        let (layout, proof) = opened_leaf_fixture_v1();
+        let (layout, proof) = fixture();
         let indices = proof_query_indices_v1(proof);
         let rounds = layout.fri_rounds(PARAMETERS).expect("fixture rounds");
         let count = OPENED_QUERY_HASH_BATCH_V1 + 1;
@@ -9496,7 +9869,7 @@ mod tests {
 
     #[test]
     fn opened_leaf_parallel_verifier_matches_original_on_valid_and_malformed_proofs() {
-        let (layout, proof) = opened_leaf_fixture_v1();
+        let (layout, proof) = fixture();
         let indices = proof_query_indices_v1(proof);
         let pools = [1, 8].map(|threads| {
             rayon::ThreadPoolBuilder::new()
@@ -9559,7 +9932,7 @@ mod tests {
 
     #[test]
     fn opened_leaf_duplicate_error_precedes_a_later_parallel_query_error() {
-        let (layout, proof) = opened_leaf_fixture_v1();
+        let (layout, proof) = fixture();
         let indices = proof_query_indices_v1(proof);
         let rounds = layout.fri_rounds(PARAMETERS).expect("rounds");
         let round = rounds - 1;
@@ -9821,8 +10194,8 @@ mod tests {
 
     #[test]
     fn merkle_verification_jobs_preserve_validity_and_first_error_across_workers() {
-        let (layout, proof, _, _) = fixture();
-        let indices = proof_query_indices_v1(&proof);
+        let (layout, proof) = fixture();
+        let indices = proof_query_indices_v1(proof);
         let pools = [1, 2, 4].map(|threads| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -9832,7 +10205,7 @@ mod tests {
         for pool in &pools {
             assert_eq!(
                 pool.install(|| verify_all_merkle_openings_v1(
-                    &proof, PARAMETERS, &DOMAINS, &layout, &indices
+                    proof, PARAMETERS, &DOMAINS, layout, &indices
                 )),
                 Ok(())
             );
@@ -9843,7 +10216,7 @@ mod tests {
         for pool in &pools {
             assert_eq!(
                 pool.install(|| verify_all_merkle_openings_v1(
-                    &changed, PARAMETERS, &DOMAINS, &layout, &indices
+                    &changed, PARAMETERS, &DOMAINS, layout, &indices
                 )),
                 Err(AggregateStarkErrorV1::TraceOpening)
             );
@@ -9854,17 +10227,17 @@ mod tests {
         for pool in &pools {
             assert_eq!(
                 pool.install(|| verify_all_merkle_openings_v1(
-                    &changed, PARAMETERS, &DOMAINS, &layout, &indices
+                    &changed, PARAMETERS, &DOMAINS, layout, &indices
                 )),
                 Err(AggregateStarkErrorV1::ConstraintOpening)
             );
         }
-        changed = proof;
+        changed = proof.clone();
         changed.fri_mask_roots[0] = PrivacyOuterDigestV1::default();
         for pool in &pools {
             assert_eq!(
                 pool.install(|| verify_all_merkle_openings_v1(
-                    &changed, PARAMETERS, &DOMAINS, &layout, &indices
+                    &changed, PARAMETERS, &DOMAINS, layout, &indices
                 )),
                 Err(AggregateStarkErrorV1::FriOpening)
             );
@@ -9921,58 +10294,58 @@ mod tests {
     }
     #[test]
     fn fixed_wire_length_preserves_distinct_minimal_frontier_shapes() {
-        let (layout, template, _, _) = fixture();
-        let clustered = codec_shape_with_query_stride_v1(&template, &layout, 1);
+        let (layout, template) = fixture();
+        let clustered = codec_shape_with_query_stride_v1(template, layout, 1);
         let scattered = codec_shape_with_query_stride_v1(
-            &template,
-            &layout,
+            template,
+            layout,
             layout.common_lde_size() / PARAMETERS.query_count,
         );
-        let clustered_used = minimal_encoded_proof_bytes_v1(&clustered, PARAMETERS, &layout)
+        let clustered_used = minimal_encoded_proof_bytes_v1(&clustered, PARAMETERS, layout)
             .expect("clustered prefix");
-        let scattered_used = minimal_encoded_proof_bytes_v1(&scattered, PARAMETERS, &layout)
+        let scattered_used = minimal_encoded_proof_bytes_v1(&scattered, PARAMETERS, layout)
             .expect("scattered prefix");
         assert_ne!(clustered_used, scattered_used);
-        let deep = deep_fixture(&layout);
+        let deep = deep_fixture(layout);
         for proof in [&clustered, &scattered] {
-            let base = encode_proof_v1(proof, PARAMETERS, &layout).expect("base wire");
+            let base = encode_proof_v1(proof, PARAMETERS, layout).expect("base wire");
             assert_eq!(
                 base.len(),
-                maximum_encoded_proof_bytes_v1(PARAMETERS, &layout).unwrap()
+                maximum_encoded_proof_bytes_v1(PARAMETERS, layout).unwrap()
             );
-            assert_eq!(decode_proof_v1(&base, PARAMETERS, &layout).unwrap(), *proof);
-            let wire = encode_proof_with_deep_v1(proof, &deep, PARAMETERS, &layout).unwrap();
+            assert_eq!(decode_proof_v1(&base, PARAMETERS, layout).unwrap(), *proof);
+            let wire = encode_proof_with_deep_v1(proof, &deep, PARAMETERS, layout).unwrap();
             assert_eq!(
                 wire.len(),
-                maximum_encoded_proof_with_deep_bytes_v1(PARAMETERS, &layout).unwrap()
+                maximum_encoded_proof_with_deep_bytes_v1(PARAMETERS, layout).unwrap()
             );
             assert_eq!(
-                decode_proof_with_deep_v1(&wire, PARAMETERS, &layout).unwrap(),
+                decode_proof_with_deep_v1(&wire, PARAMETERS, layout).unwrap(),
                 (proof.clone(), deep.clone())
             );
         }
     }
     #[test]
     fn fixed_base_wire_rejects_short_form_and_nonzero_padding() {
-        let (layout, proof, _, _) = fixture();
-        let wire = encode_proof_v1(&proof, PARAMETERS, &layout).expect("base wire");
-        let used = minimal_encoded_proof_bytes_v1(&proof, PARAMETERS, &layout).unwrap();
+        let (layout, proof) = fixture();
+        let wire = encode_proof_v1(proof, PARAMETERS, layout).expect("base wire");
+        let used = minimal_encoded_proof_bytes_v1(proof, PARAMETERS, layout).unwrap();
         assert!(used < wire.len(), "fixture must exercise padding");
         assert!(wire[used..].iter().all(|byte| *byte == 0));
-        assert!(decode_proof_v1(&wire[..used], PARAMETERS, &layout).is_err());
+        assert!(decode_proof_v1(&wire[..used], PARAMETERS, layout).is_err());
         for offset in [used, used + (wire.len() - used) / 2, wire.len() - 1] {
             let mut nonzero = wire.clone();
             nonzero[offset] = 1;
             assert_eq!(
-                decode_proof_v1(&nonzero, PARAMETERS, &layout),
+                decode_proof_v1(&nonzero, PARAMETERS, layout),
                 Err(AggregateStarkErrorV1::MalformedProof)
             );
         }
         assert_eq!(
             encode_proof_v1(
-                &decode_proof_v1(&wire, PARAMETERS, &layout).unwrap(),
+                &decode_proof_v1(&wire, PARAMETERS, layout).unwrap(),
                 PARAMETERS,
-                &layout
+                layout
             )
             .unwrap(),
             wire
@@ -9980,83 +10353,82 @@ mod tests {
     }
     #[test]
     fn fixed_deep_wire_rejects_short_form_nonzero_and_extra_tail() {
-        let (layout, proof, _, _) = fixture();
-        let deep = deep_fixture(&layout);
-        let wire = encode_proof_with_deep_v1(&proof, &deep, PARAMETERS, &layout).unwrap();
-        let used = minimal_encoded_proof_bytes_v1(&proof, PARAMETERS, &layout).unwrap()
-            + exact_deep_opening_bytes_v1(PARAMETERS, &layout).unwrap();
+        let (layout, proof) = fixture();
+        let deep = deep_fixture(layout);
+        let wire = encode_proof_with_deep_v1(proof, &deep, PARAMETERS, layout).unwrap();
+        let used = minimal_encoded_proof_bytes_v1(proof, PARAMETERS, layout).unwrap()
+            + exact_deep_opening_bytes_v1(PARAMETERS, layout).unwrap();
         assert!(used < wire.len());
         assert!(wire[used..].iter().all(|byte| *byte == 0));
         for size in [0, used, wire.len() - 1] {
-            assert!(decode_proof_with_deep_v1(&wire[..size], PARAMETERS, &layout).is_err());
+            assert!(decode_proof_with_deep_v1(&wire[..size], PARAMETERS, layout).is_err());
         }
         for offset in [used, used + (wire.len() - used) / 2, wire.len() - 1] {
             let mut nonzero = wire.clone();
             nonzero[offset] = 1;
             assert_eq!(
-                decode_proof_with_deep_v1(&nonzero, PARAMETERS, &layout),
+                decode_proof_with_deep_v1(&nonzero, PARAMETERS, layout),
                 Err(AggregateStarkErrorV1::MalformedProof)
             );
         }
         let mut extra = wire.clone();
         extra.push(0);
-        assert!(decode_proof_with_deep_v1(&extra, PARAMETERS, &layout).is_err());
-        let (decoded, decoded_deep) =
-            decode_proof_with_deep_v1(&wire, PARAMETERS, &layout).unwrap();
+        assert!(decode_proof_with_deep_v1(&extra, PARAMETERS, layout).is_err());
+        let (decoded, decoded_deep) = decode_proof_with_deep_v1(&wire, PARAMETERS, layout).unwrap();
         assert_eq!(
-            encode_proof_with_deep_v1(&decoded, &decoded_deep, PARAMETERS, &layout).unwrap(),
+            encode_proof_with_deep_v1(&decoded, &decoded_deep, PARAMETERS, layout).unwrap(),
             wire
         );
     }
     #[test]
     fn fixed_wire_refuses_a_budget_that_only_fits_minimal_frontiers() {
-        let (layout, proof, _, _) = fixture();
-        let deep = deep_fixture(&layout);
-        let base = encode_proof_v1(&proof, PARAMETERS, &layout).unwrap();
-        let wire = encode_proof_with_deep_v1(&proof, &deep, PARAMETERS, &layout).unwrap();
+        let (layout, proof) = fixture();
+        let deep = deep_fixture(layout);
+        let base = encode_proof_v1(proof, PARAMETERS, layout).unwrap();
+        let wire = encode_proof_with_deep_v1(proof, &deep, PARAMETERS, layout).unwrap();
         let mut bounded = PARAMETERS;
         bounded.maximum_proof_bytes = base.len() - 1;
         assert!(
-            minimal_encoded_proof_bytes_v1(&proof, bounded, &layout).unwrap()
+            minimal_encoded_proof_bytes_v1(proof, bounded, layout).unwrap()
                 <= bounded.maximum_proof_bytes
         );
         assert_eq!(
-            encode_proof_v1(&proof, bounded, &layout),
+            encode_proof_v1(proof, bounded, layout),
             Err(AggregateStarkErrorV1::ProofTooLarge)
         );
         assert_eq!(
-            decode_proof_v1(&base, bounded, &layout),
+            decode_proof_v1(&base, bounded, layout),
             Err(AggregateStarkErrorV1::ProofTooLarge)
         );
         bounded.maximum_proof_bytes = wire.len() - 1;
         assert_eq!(
-            encode_proof_with_deep_v1(&proof, &deep, bounded, &layout),
+            encode_proof_with_deep_v1(proof, &deep, bounded, layout),
             Err(AggregateStarkErrorV1::ProofTooLarge)
         );
         assert_eq!(
-            decode_proof_with_deep_v1(&wire, bounded, &layout),
+            decode_proof_with_deep_v1(&wire, bounded, layout),
             Err(AggregateStarkErrorV1::ProofTooLarge)
         );
     }
     #[test]
     fn fixed_wire_rejects_duplicate_and_out_of_range_query_indices() {
-        let (layout, proof, _, _) = fixture();
-        let deep = deep_fixture(&layout);
+        let (layout, proof) = fixture();
+        let deep = deep_fixture(layout);
         let rounds = layout.fri_rounds(PARAMETERS).unwrap();
         let roots = layout.trace_groups.len() * 2 + PARAMETERS.security_lanes * (2 + rounds + 1);
         let first_query = 8
             + roots * PRIVACY_OUTER_DIGEST_BYTES_V1
             + PARAMETERS.security_lanes * PARAMETERS.terminal_size().unwrap() * 32
             + 8;
-        let stride = (encoded_non_frontier_bytes_v1(PARAMETERS, &layout).unwrap() - first_query)
+        let stride = (encoded_non_frontier_bytes_v1(PARAMETERS, layout).unwrap() - first_query)
             / PARAMETERS.query_count;
-        let base = encode_proof_v1(&proof, PARAMETERS, &layout).unwrap();
-        let deep_wire = encode_proof_with_deep_v1(&proof, &deep, PARAMETERS, &layout).unwrap();
+        let base = encode_proof_v1(proof, PARAMETERS, layout).unwrap();
+        let deep_wire = encode_proof_with_deep_v1(proof, &deep, PARAMETERS, layout).unwrap();
         for with_deep in [false, true] {
             let (wire, offset) = if with_deep {
                 (
                     &deep_wire,
-                    first_query + exact_deep_opening_bytes_v1(PARAMETERS, &layout).unwrap(),
+                    first_query + exact_deep_opening_bytes_v1(PARAMETERS, layout).unwrap(),
                 )
             } else {
                 (&base, first_query)
@@ -10072,9 +10444,9 @@ mod tests {
             );
             for invalid in [duplicate, outside] {
                 let error = if with_deep {
-                    decode_proof_with_deep_v1(&invalid, PARAMETERS, &layout).unwrap_err()
+                    decode_proof_with_deep_v1(&invalid, PARAMETERS, layout).unwrap_err()
                 } else {
-                    decode_proof_v1(&invalid, PARAMETERS, &layout).unwrap_err()
+                    decode_proof_v1(&invalid, PARAMETERS, layout).unwrap_err()
                 };
                 assert_eq!(error, AggregateStarkErrorV1::InvalidProofShape);
             }
@@ -10101,6 +10473,9 @@ mod tests {
         };
         let parameters = AggregateStarkParametersV1 {
             proof_magic: *b"APZ1",
+            quotient_mask_domain: Some(
+                b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+            ),
             proof_version: 1,
             fri_commitment_layout: AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: shared::PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -10150,7 +10525,7 @@ mod tests {
                 fri_commitment_layout: commitment_layout,
                 ..PARAMETERS
             };
-            let (layout, proof, _, _) = fixture_with_parameters(parameters);
+            let (layout, proof) = fixture_with_parameters(parameters);
             let encoded = encode_proof_v1(&proof, parameters, &layout).expect("encode");
             assert_eq!(
                 encoded.len(),
@@ -10283,20 +10658,20 @@ mod tests {
     }
     #[test]
     fn exact_codec_accepts_opaque_digest_roots_and_rejects_short_width() {
-        let (layout, proof, _, _) = fixture();
-        let encoded = encode_proof_v1(&proof, PARAMETERS, &layout).expect("encode");
+        let (layout, proof) = fixture();
+        let encoded = encode_proof_v1(proof, PARAMETERS, layout).expect("encode");
         let root_offset = PARAMETERS.proof_magic.len() + core::mem::size_of::<u16>() * 2;
         let mut old_width = encoded.clone();
         old_width.drain(root_offset + 32..root_offset + PRIVACY_OUTER_DIGEST_BYTES_V1);
         assert!(
-            decode_proof_v1(&old_width, PARAMETERS, &layout).is_err(),
+            decode_proof_v1(&old_width, PARAMETERS, layout).is_err(),
             "a truncated 32-byte root cannot decode as an exact 48-byte root"
         );
         let mut noncanonical = encoded;
         noncanonical[root_offset..root_offset + 8].copy_from_slice(
             &crate::privacy_engines::transparent_stark::GOLDILOCKS_MODULUS_V1.to_le_bytes(),
         );
-        let decoded = decode_proof_v1(&noncanonical, PARAMETERS, &layout)
+        let decoded = decode_proof_v1(&noncanonical, PARAMETERS, layout)
             .expect("opaque outer root is not a field");
         assert_eq!(
             decoded.trace_groups[0].base_root.to_bytes()[..8],
@@ -10305,36 +10680,36 @@ mod tests {
     }
     #[test]
     fn exact_codec_rejects_noncanonical_base_and_every_extension_opening_class() {
-        let (layout, proof, _, _) = fixture();
+        let (layout, proof) = fixture();
         let noncanonical = crate::privacy_engines::transparent_stark::GOLDILOCKS_MODULUS_V1;
         let mut changed = proof.clone();
         changed.queries[0].trace_groups[0].base_current[0] = noncanonical;
         assert_eq!(
-            encode_proof_v1(&changed, PARAMETERS, &layout),
+            encode_proof_v1(&changed, PARAMETERS, layout),
             Err(AggregateStarkErrorV1::NonCanonicalField)
         );
         changed = proof.clone();
         changed.queries[0].composition_values[0][0][1] = noncanonical;
         assert_eq!(
-            encode_proof_v1(&changed, PARAMETERS, &layout),
+            encode_proof_v1(&changed, PARAMETERS, layout),
             Err(AggregateStarkErrorV1::NonCanonicalField)
         );
         changed = proof.clone();
         changed.queries[0].fri_mask_values[0][2] = noncanonical;
         assert_eq!(
-            encode_proof_v1(&changed, PARAMETERS, &layout),
+            encode_proof_v1(&changed, PARAMETERS, layout),
             Err(AggregateStarkErrorV1::NonCanonicalField)
         );
         changed = proof.clone();
         changed.queries[0].fri_lanes[0].rounds[0].low[3] = noncanonical;
         assert_eq!(
-            encode_proof_v1(&changed, PARAMETERS, &layout),
+            encode_proof_v1(&changed, PARAMETERS, layout),
             Err(AggregateStarkErrorV1::NonCanonicalField)
         );
-        changed = proof;
+        changed = proof.clone();
         changed.fri_lanes[0].terminal_values[0][0] = noncanonical;
         assert_eq!(
-            encode_proof_v1(&changed, PARAMETERS, &layout),
+            encode_proof_v1(&changed, PARAMETERS, layout),
             Err(AggregateStarkErrorV1::NonCanonicalField)
         );
     }
@@ -10398,21 +10773,21 @@ mod tests {
             ),
             Err(AggregateStarkErrorV1::TraceOpening)
         );
-        let (layout, proof, _, _) = fixture();
+        let (layout, proof) = fixture();
         let mut changed = proof.clone();
         changed.trace_groups[0].base_frontier.pop();
-        assert!(encode_proof_v1(&changed, PARAMETERS, &layout).is_err());
+        assert!(encode_proof_v1(&changed, PARAMETERS, layout).is_err());
         changed = proof.clone();
         changed.trace_groups[0].base_frontier.swap(0, 1);
-        let encoded = encode_proof_v1(&changed, PARAMETERS, &layout).expect("shape-valid");
-        let decoded = decode_proof_v1(&encoded, PARAMETERS, &layout).expect("decode");
+        let encoded = encode_proof_v1(&changed, PARAMETERS, layout).expect("shape-valid");
+        let decoded = decode_proof_v1(&encoded, PARAMETERS, layout).expect("decode");
         let expected_indices = proof_query_indices_v1(&decoded);
         assert!(
             verify_all_merkle_openings_v1(
                 &decoded,
                 PARAMETERS,
                 &DOMAINS,
-                &layout,
+                layout,
                 &expected_indices,
             )
             .is_err()
@@ -10423,3 +10798,24 @@ mod tests {
 #[cfg(test)]
 #[path = "aggregate_stark_compact_ca_geometry_tests.rs"]
 mod compact_ca_geometry_tests;
+
+#[cfg(test)]
+pub(super) fn model_composition_leaf(
+    domains: &AggregateStarkDomainsV1,
+    i: usize,
+    row: &[E],
+) -> PrivacyOuterDigestV1 {
+    composition_leaf_hash_unchecked_v1(domains, 0, i, row).unwrap()
+}
+#[cfg(test)]
+pub(super) fn model_offset_leaf(
+    domains: &AggregateStarkDomainsV1,
+    i: usize,
+    row: E,
+) -> PrivacyOuterDigestV1 {
+    fri_mask_leaf_hash_v1(domains, 0, i, row).unwrap()
+}
+#[cfg(test)]
+pub(super) fn model_offset_node() -> &'static [u8] {
+    FRI_MASK_NODE_DOMAIN_V1
+}

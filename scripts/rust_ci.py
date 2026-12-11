@@ -45,6 +45,14 @@ sys.modules[_DOCS_SPEC.name] = KOTODAMA_DOCS
 _DOCS_SPEC.loader.exec_module(KOTODAMA_DOCS)
 DEFAULT_MANIFEST = ROOT / "ci" / "rust_lanes.toml"
 CHECK_NAMES = ("clippy", "build", "test", "doc")
+# Keep execution ownership intact while fitting its four checks into hosted jobs.
+EXECUTION_JOB_GROUPS = {
+    "execution-model": {"iroha_data_model", "iroha_data_model_derive",
+                        "iroha_executor_data_model", "iroha_executor_data_model_derive"},
+    "execution-vm": {"ivm", "ivm_abi", "ivm_artifact_admission", "kotodama_lang",
+                     "kotodama_surface", "kotodama_toolchain", "kotodama_verify"},
+    "execution-kagemusha": {"iroha_kagemusha_proof"},
+}
 
 
 @dataclass(frozen=True)
@@ -59,9 +67,16 @@ class BinaryArtifact:
 
 BINARY_ARTIFACTS = {
     "iroha3d": BinaryArtifact("irohad", "iroha3d"),
+    "iroha3d_taira": BinaryArtifact("irohad", "iroha3d_taira"),
+    "iroha_test_runtime_provider_broker": BinaryArtifact(
+        "irohad", "iroha_test_runtime_provider_broker", ("test-network-disposable-broker",), "disposable-broker"
+    ),
     "iroha": BinaryArtifact("iroha_cli", "iroha"),
     "kagami": BinaryArtifact("iroha_kagami", "kagami"),
     "koto": BinaryArtifact("kotodama_toolchain", "koto"),
+    "sorafs_cli": BinaryArtifact(
+        "sorafs_orchestrator", "sorafs_cli", ("cli-orchestrator", "moderation-grpc")
+    ),
     "iroha3d_private_settlement_routes": BinaryArtifact(
         "irohad", "iroha3d", ("test-network-private-settlement-route-control",), "private-settlement-route-control"
     ),
@@ -119,6 +134,34 @@ class LaneManifest:
         }
 
 
+def _binary_free_jobs(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Route execution and Core to host-provisioned swap after binary routing."""
+    standard, swap = [], []
+    for row in rows:
+        packages = row["packages"].split(",")
+        if row["lane"] != "execution":
+            if "iroha_core" in packages:
+                swap.append({**row, "compile_unit_budget": False})
+            else:
+                standard.append(row)
+            continue
+        groups: dict[str, list[str]] = {}
+        for package in packages:
+            job = next((name for name, members in EXECUTION_JOB_GROUPS.items()
+                        if package in members), "execution")
+            groups.setdefault(job, []).append(package)
+        # Every selection of execution historically measured the data-model graph.
+        # If that owner is absent, one of the selected jobs still enforces the guard.
+        budget_job = "execution-model" if "execution-model" in groups else next(iter(groups))
+        for job, members in groups.items():
+            swap.append({
+                "lane": "execution-privacy" if "iroha_core_privacy" in members else job,
+                "packages": ",".join(members), "package_count": len(members),
+                "compile_unit_budget": job == budget_job,
+            })
+    return standard, swap
+
+
 @dataclass(frozen=True)
 class Classification:
     """Affected packages, lanes, and the evidence used to select them."""
@@ -166,6 +209,9 @@ class Classification:
                         "packages": ",".join(selected),
                         "package_count": len(selected),
                     })
+        standard, swap = _binary_free_jobs(matrices["binary_free"])
+        privacy = [row for row in swap if row["lane"] == "execution-privacy"]
+        swap = [row for row in swap if row["lane"] != "execution-privacy"]
         return {
             "version": 2,
             "has_rust": self.has_rust,
@@ -183,6 +229,13 @@ class Classification:
             "matrix": {"include": include},
             "binary_free_matrix": {"include": matrices["binary_free"]},
             "binary_matrix": {"include": matrices["binary"]},
+            "standard_matrix": {"include": standard},
+            "swap_matrix": {"include": swap},
+            "has_standard_rust": bool(standard),
+            "has_swap_rust": bool(swap),
+            "has_privacy_rust": bool(privacy),
+            "privacy_packages": privacy[0]["packages"] if privacy else "",
+            "privacy_compile_unit_budget": any(row["compile_unit_budget"] for row in privacy),
             "has_binary_free_rust": bool(matrices["binary_free"]),
             "has_binary_rust": bool(matrices["binary"]),
             "has_binaries": bool(self.binaries),
@@ -905,6 +958,15 @@ def _supported_feature_args(
     return ["--features", ",".join(features)] if features else []
 
 
+# Per-package features that complete `cargo test` coverage of the package's own targets.
+TEST_FEATURES = (
+    ("iroha_torii", "iroha_torii/test-fixtures"),
+    ("iroha_release_bundle", "iroha_release_bundle/dev-tools"),
+    ("iroha_native_source_delivery", "iroha_native_source_delivery/dev-tools"),
+    ("iroha_core", "iroha_core/dev-tools"),
+)
+
+
 def commands_for_checks(
     packages: Sequence[str], checks: Sequence[str],
     *, features_by_package: Mapping[str, Sequence[str]] | None = None,
@@ -947,10 +1009,15 @@ def commands_for_checks(
         elif check == "build":
             commands.append(["cargo", "build", "--locked", *package_args])
         elif check == "test":
-            # Torii integration targets explicitly opt into fixture entry points. A self
+            # Test routes opt into the features their own targets need: Torii integration
+            # targets use fixture entry points, and the release publisher and Python
+            # delivery helper keep their unit tests in `dev-tools` executables. A self
             # dev-dependency would also compile its owning mutation feature as a library.
-            test_features = (["--features", "iroha_torii/test-fixtures"]
-                             if "iroha_torii" in packages else [])
+            selected_test_features = [
+                feature for package, feature in TEST_FEATURES if package in packages
+            ]
+            test_features = (["--features", ",".join(selected_test_features)]
+                             if selected_test_features else [])
             commands.append(
                 ["cargo", "test", "--locked", "--no-fail-fast", *test_features, *package_args]
             )
@@ -1031,10 +1098,12 @@ def _write_github_output(path: Path, result: Classification) -> None:
             f"matrix={json.dumps(document['matrix'], separators=(',', ':'))}\n"
             f"package_count={len(result.impacted_packages)}\n"
         )
-        for key in ("has_binary_free_rust", "has_binary_rust", "has_binaries"):
+        for key in ("has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_privacy_rust",
+                    "privacy_compile_unit_budget", "has_binary_rust", "has_binaries"):
             handle.write(f"{key}={str(document[key]).lower()}\n")
-        for key in ("binary_free_matrix", "binary_matrix"):
+        for key in ("binary_free_matrix", "standard_matrix", "swap_matrix", "binary_matrix"):
             handle.write(f"{key}={json.dumps(document[key], separators=(',', ':'))}\n")
+        handle.write(f"privacy_packages={document['privacy_packages']}\n")
         handle.write(f"binaries={','.join(result.binaries)}\n")
         for name, selected in result.consumers.items():
             handle.write(f"run_{name}={str(selected).lower()}\n")

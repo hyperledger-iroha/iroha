@@ -406,14 +406,14 @@ pub mod isi {
                 account,
                 new_controller,
             } = self;
-            let previous_controller = state_transaction
+            // The account must exist before its controller is replaced.
+            state_transaction
                 .world
                 .account(&account)
-                .map_err(Error::from)?
-                .id()
-                .controller()
-                .clone();
-            let new_account = crate::smartcontracts::isi::multisig::replace_account_controller(
+                .map_err(Error::from)?;
+            // `replace_account_controller` moves the account to `new_controller.account_id()`,
+            // the new account the event derives.
+            crate::smartcontracts::isi::multisig::replace_account_controller(
                 authority,
                 state_transaction,
                 &account,
@@ -422,12 +422,7 @@ pub mod isi {
             state_transaction
                 .world
                 .emit_events(Some(AccountEvent::ControllerReplaced(
-                    AccountControllerReplaced {
-                        account: new_account,
-                        previous_account: account,
-                        previous_controller,
-                        new_controller,
-                    },
+                    AccountControllerReplaced::new(account, new_controller),
                 )));
             Ok(())
         }
@@ -845,12 +840,10 @@ pub mod isi {
             state_transaction
                 .world
                 .emit_events(Some(AccountEvent::ControllerReplaced(
-                    AccountControllerReplaced {
-                        account: new_account.clone(),
-                        previous_account: current_account.clone(),
-                        previous_controller: current_account.controller().clone(),
-                        new_controller: request.proposed_controller.clone(),
-                    },
+                    AccountControllerReplaced::new(
+                        current_account.clone(),
+                        request.proposed_controller.clone(),
+                    ),
                 )));
             state_transaction
                 .world
@@ -870,9 +863,25 @@ pub mod isi {
         #[metrics(+"grant_account_permission")]
         fn execute(
             self,
-            _authority: &AccountId,
+            authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
+            super::super::sorafs_authority::guard_permission_mutation(
+                &state_transaction.world,
+                self.object(),
+            )?;
+            crate::runtime::state_row_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                self.object(),
+                false,
+            )?;
+            crate::runtime::state_scope_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                self.object(),
+                false,
+            )?;
             let account_id = self.destination().clone();
             let permission = self.object().clone();
             if !crate::alias::asset_definition_alias_permission_targets_active_binding(
@@ -939,9 +948,25 @@ pub mod isi {
         #[metrics(+"revoke_account_permission")]
         fn execute(
             self,
-            _authority: &AccountId,
+            authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
+            super::super::sorafs_authority::guard_permission_mutation(
+                &state_transaction.world,
+                self.object(),
+            )?;
+            crate::runtime::state_row_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                self.object(),
+                true,
+            )?;
+            crate::runtime::state_scope_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                self.object(),
+                true,
+            )?;
             let account_id = self.destination().clone();
             let permission = self.object().clone();
             if crate::validation_fee::enacted_validation_fee_payout_runtime_permission_owner(
@@ -982,6 +1007,10 @@ pub mod isi {
             _authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
+            super::super::sorafs_authority::guard_role_mutation(
+                &state_transaction.world,
+                self.object(),
+            )?;
             let account_id = self.destination().clone();
             let role_id = self.object().clone();
             state_transaction.world.role(&role_id)?;
@@ -1018,6 +1047,10 @@ pub mod isi {
             _authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
+            super::super::sorafs_authority::guard_role_mutation(
+                &state_transaction.world,
+                self.object(),
+            )?;
             let account_id = self.destination().clone();
             let role_id = self.object().clone();
             if state_transaction
@@ -1095,12 +1128,15 @@ pub mod isi {
             assert!(super::forbid_minting(&mut definition).is_err());
             Ok(())
         }
+        /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+        /// not the default ML-DSA, which would refuse every account these fixtures register.
         fn checked_keypair() -> KeyPair {
-            KeyPair::try_random().expect("account ISI fixture key generation should succeed")
+            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+                .expect("account ISI fixture key generation should succeed")
         }
         #[test]
-        fn checked_keypair_preserves_default_algorithm() {
-            assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        fn checked_keypair_helper_uses_an_admitted_algorithm() {
+            assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
         }
         fn new_dummy_block() -> crate::block::CommittedBlock {
             let (leader_public_key, leader_private_key) = checked_keypair().into_parts();
@@ -2164,8 +2200,11 @@ pub mod query {
         use iroha_executor_data_model::permission::peer::CanManagePeers;
         use iroha_primitives::json::Json;
         use iroha_test_samples::{ALICE_ID, gen_account_in};
+        /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+        /// not the default ML-DSA, which would refuse every account these fixtures register.
         fn checked_keypair() -> KeyPair {
-            KeyPair::try_random().expect("account query fixture key generation should succeed")
+            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+                .expect("account query fixture key generation should succeed")
         }
         fn checked_account_id() -> AccountId {
             AccountId::new(checked_keypair().public_key().clone())
@@ -2192,8 +2231,8 @@ pub mod query {
             );
         }
         #[test]
-        fn checked_keypair_preserves_default_algorithm() {
-            assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        fn checked_keypair_helper_uses_an_admitted_algorithm() {
+            assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
         }
         fn new_dummy_block() -> crate::block::CommittedBlock {
             let (leader_public_key, leader_private_key) = checked_keypair().into_parts();
@@ -2389,6 +2428,59 @@ pub mod query {
                 .collect();
             assert_eq!(results, vec![acc2]);
         }
+        /// The controller-replaced events buffered in `stx`.
+        fn controller_replaced_events(
+            stx: &crate::state::StateTransaction<'_, '_>,
+        ) -> Vec<AccountControllerReplaced> {
+            stx.world
+                .internal_event_buf
+                .iter()
+                .filter_map(|event| match event.as_ref() {
+                    DataEvent::Account(AccountEvent::ControllerReplaced(replaced)) => {
+                        Some(replaced.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        #[test]
+        fn replace_account_controller_event_names_the_derived_account_and_previous_controller() {
+            let state = new_state_with_authority();
+            let mut block = state.block(new_block_header(1, 0));
+            let mut stx = block.transaction();
+            let missing = checked_account_id();
+            let err = ReplaceAccountController {
+                account: missing.clone(),
+                new_controller: AccountController::single(checked_keypair().public_key().clone()),
+            }
+            .execute(&missing, &mut stx)
+            .expect_err("a missing account has no controller to replace");
+            assert!(matches!(
+                err,
+                InstructionExecutionError::Find(FindError::Account(ref id)) if *id == missing
+            ));
+            let account_id = checked_account_id();
+            Register::account(Account::new(account_id.clone()))
+                .execute(&ALICE_ID, &mut stx)
+                .unwrap();
+            let replacement_key = checked_keypair();
+            let new_controller = AccountController::single(replacement_key.public_key().clone());
+            ReplaceAccountController {
+                account: account_id.clone(),
+                new_controller: new_controller.clone(),
+            }
+            .execute(&account_id, &mut stx)
+            .expect("replace single-key controller");
+            assert_eq!(
+                controller_replaced_events(&stx),
+                vec![AccountControllerReplaced {
+                    account: AccountId::new(replacement_key.public_key().clone()),
+                    previous_account: account_id.clone(),
+                    previous_controller: account_id.controller().clone(),
+                    new_controller,
+                }]
+            );
+        }
         #[test]
         fn replace_account_controller_single_to_single_preserves_linked_state() {
             let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
@@ -2570,6 +2662,15 @@ pub mod query {
             }
             .execute(&guardian_id, &mut stx)
             .expect("finalize after timelock");
+            assert_eq!(
+                controller_replaced_events(&stx),
+                vec![AccountControllerReplaced {
+                    account: replacement_account.clone(),
+                    previous_account: owner_id.clone(),
+                    previous_controller: owner_id.controller().clone(),
+                    new_controller: AccountController::single(replacement_key.public_key().clone()),
+                }]
+            );
             assert!(matches!(
                 stx.world.account(&owner_id),
                 Err(FindError::Account(_))

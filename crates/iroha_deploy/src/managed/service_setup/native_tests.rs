@@ -139,18 +139,15 @@ fn exact_managed_setup_replays_policy_restores_missing_grants_and_recovers_origi
     };
     let original_permissions = permissions(&native);
     let mut missing_permissions = original_permissions.clone();
-    assert!(
-        missing_permissions
-            .get_mut(&operator)
-            .unwrap()
-            .remove(&operate)
-    );
-    assert!(
-        missing_permissions
-            .get_mut(&observer)
-            .unwrap()
-            .remove(&check)
-    );
+    // Revoking an account's last direct permission deletes its grant row, so an emptied
+    // entry leaves the expected table too.
+    for (account, permission) in [(&operator, &operate), (&observer, &check)] {
+        let held = missing_permissions.get_mut(account).unwrap();
+        assert!(held.remove(permission));
+        if held.is_empty() {
+            missing_permissions.remove(account);
+        }
+    }
     // Preserve the complete real gateway namespace, including the immutable policy record's
     // execution origin. These opaque bytes are compared, never decoded into a fixture authority.
     let gateway_prefix = format!(
@@ -584,6 +581,35 @@ fn exact_managed_setup_replays_policy_restores_missing_grants_and_recovers_origi
             )
             .is_err()
     );
+    // A selection already admitted with its original fees must still observe an intervening
+    // replacement before reporting its retained carrier, even on the fully offline path.
+    gateway_dir
+        .write_atomic("original.nrt", &recorder_bytes, PublishMode::Replace)
+        .unwrap();
+    let recovered = gateway.inner.advance_selection(
+        &gateway_original,
+        Instant::now() + Duration::from_secs(15),
+        Mode::ObserveLocal,
+    );
+    assert!(
+        matches!(recovered, Err(crate::managed::Error::Invalid(message))
+        if message == "dispatch semantic original was changed")
+    );
+    gateway_dir
+        .write_atomic("original.nrt", &gateway_bytes, PublishMode::Replace)
+        .unwrap();
+    assert_eq!(
+        gateway
+            .inner
+            .advance_selection(
+                &gateway_original,
+                Instant::now() + Duration::from_secs(15),
+                Mode::ObserveLocal,
+            )
+            .unwrap()
+            .finalized,
+        Some(gateway_finality)
+    );
     drop(gateway);
     drop(recorder);
     let mut peers = UnavailablePeers::start(&prepared);
@@ -834,20 +860,23 @@ fn genuine_unprepared_service_intents_expire_without_http_or_wallet_even_after_r
         .inner
         .validate_original(&recorder_original)
         .unwrap();
-    // Give each independent original the same 500 ms interval only after its native proof
-    // and helper prelude are complete; the first journal must not spend the second's window.
+    // Retention authenticates and writes a real request before this expiry control begins.
+    // Select each original's finite interval after its own prelude, allowing loaded debug
+    // builds to complete retention without spending the other request's signing window.
+    let retention_interval = Duration::from_secs(10);
+    let retention_interval_ms = u64::try_from(retention_interval.as_millis()).unwrap();
     let gateway_original = super::tests::retain_explicit_request(
         &gateway.inner,
         &gateway_dir,
         &gateway_original,
-        || now_ms().unwrap() + 500,
+        || now_ms().unwrap() + retention_interval_ms,
         &opts,
     );
     let recorder_original = super::tests::retain_explicit_request(
         &recorder.inner,
         &recorder_dir,
         &recorder_original,
-        || now_ms().unwrap() + 500,
+        || now_ms().unwrap() + retention_interval_ms,
         &opts,
     );
     let gateway_bytes = std::fs::read(gateway_dir.path().join("original.nrt")).unwrap();
@@ -873,7 +902,7 @@ fn genuine_unprepared_service_intents_expire_without_http_or_wallet_even_after_r
         .terms
         .requested_deadline_unix_ms
         .max(recorder_original.terms.requested_deadline_unix_ms);
-    let limit = Instant::now() + Duration::from_secs(2);
+    let limit = Instant::now() + retention_interval + Duration::from_secs(2);
     while now_ms().unwrap() < utc {
         assert!(Instant::now() < limit);
         std::thread::sleep(Duration::from_millis(5));

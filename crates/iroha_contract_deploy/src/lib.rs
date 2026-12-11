@@ -18,7 +18,7 @@ use iroha::{
         },
         prelude::*,
         smart_contract::{ContractAddress, ContractAlias, ContractArtifactId},
-        transaction::{FeePaymentIntent, TransactionBuilder},
+        transaction::{FeePaymentIntent, TransactionBuilder, TransactionPayload},
     },
 };
 #[cfg(test)]
@@ -252,6 +252,16 @@ impl DeploymentPreflight {
         norito::json::to_value(self)
     }
 }
+/// Read-only view of one signature-verified native deployment step, in submission order.
+pub struct DeploymentTransactionIntent<'a> {
+    /// Native deployment step name from the authenticated plan.
+    pub name: &'a str,
+    /// Canonical hash of the complete signed transaction.
+    pub transaction_hash: &'a str,
+    /// Original signature-bound transaction payload including authority, executable, metadata and fees.
+    pub payload: &'a TransactionPayload,
+}
+
 /// Prepared signed deployment. Private storage prevents construction outside the verified service.
 #[derive(Clone, Debug)]
 pub struct PreparedDeployment {
@@ -262,6 +272,25 @@ impl PreparedDeployment {
     #[must_use]
     pub const fn preflight(&self) -> &DeploymentPreflight {
         &self.record.preflight
+    }
+
+    /// Inspect each original signed step without returning its signature or accumulating decoded transactions.
+    ///
+    /// # Errors
+    /// Rejects a step whose retained bytes, transaction hash or signature do not verify.
+    pub fn visit_transaction_intents(
+        &self,
+        mut visit: impl FnMut(DeploymentTransactionIntent<'_>),
+    ) -> DeploymentResult<()> {
+        for step in &self.record.transactions {
+            let transaction = decode_transaction(step).map_err(DeploymentError::Journal)?;
+            visit(DeploymentTransactionIntent {
+                name: &step.name,
+                transaction_hash: &step.hash,
+                payload: transaction.payload(),
+            });
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Debug, norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
@@ -319,6 +348,14 @@ impl AppliedCharge {
     /// Project the committed fee receipt of one transaction result.
     #[must_use]
     pub fn from_result(result: &TransactionResult) -> Option<Self> {
+        Self::from_profiled_result(
+            iroha::data_model::block::execution_output::TransactionResultRef::Baseline(result),
+        )
+    }
+
+    fn from_profiled_result(
+        result: iroha::data_model::block::execution_output::TransactionResultRef<'_>,
+    ) -> Option<Self> {
         result.nexus_fee_receipt().map(|receipt| Self {
             gas_used: receipt.schedule.gas_used,
             fee_asset: receipt.fee_asset_id.clone(),
@@ -394,7 +431,7 @@ pub(crate) fn read_applied_charge(
         .client()
         .get_successful_transaction_details(entrypoint)
         .ok()?;
-    AppliedCharge::from_result(details.transaction.result())
+    AppliedCharge::from_profiled_result(details.transaction.result())
 }
 /// Public receipt emitted only after atomic commit reaches `Applied` and contract readback agrees.
 #[derive(Clone, Debug, norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
@@ -646,6 +683,28 @@ impl DeploymentService {
             .map_err(DeploymentError::Journal)?;
         self.validate_plan(&record)?;
         Ok(record.preflight)
+    }
+
+    /// Inspect the ordered transaction intents after authenticating the retained journal and
+    /// matching the caller's original preflight. No network request, signing or submission occurs.
+    ///
+    /// # Errors
+    /// Rejects unsafe storage, changed signed steps, a different signing authority, or a plan
+    /// whose complete preflight differs from the independently retained review.
+    pub fn visit_retained_transaction_intents(
+        &self,
+        journal_dir: &Path,
+        expected: &DeploymentPreflight,
+        visit: impl FnMut(DeploymentTransactionIntent<'_>),
+    ) -> DeploymentResult<()> {
+        let _profile = ChainDiscriminantGuard::enter(self.config.account_chain_discriminant);
+        let journal = Journal::open(journal_dir, false).map_err(DeploymentError::Journal)?;
+        let record: PlanRecord = journal
+            .read("plan.json")
+            .map_err(DeploymentError::Journal)?;
+        self.validate_plan(&record)?;
+        record.preflight.require_same_plan(expected)?;
+        PreparedDeployment { record }.visit_transaction_intents(visit)
     }
 
     /// Read optional activation guidance from the original authenticated signed plan.
@@ -1026,8 +1085,9 @@ impl DeploymentService {
                 "stored contract bytes differ from the exact deployed artifact"
             )));
         }
-        let verified = ivm_artifact_admission::verify_contract_artifact(&stored)
-            .map_err(|error| DeploymentError::Readback(eyre!(error)))?;
+        let verified =
+            ivm_artifact_admission::verify_contract_artifact_with_declared_profile(&stored)
+                .map_err(|error| DeploymentError::Readback(eyre!(error)))?;
         if verified.code_hash != preflight.code_hash || verified.abi_hash != preflight.abi_hash {
             return Err(DeploymentError::Readback(eyre!(
                 "stored contract code/ABI identity disagrees with the deployment"
@@ -1055,7 +1115,7 @@ fn verify_request(
         .fee_payment
         .validate()
         .map_err(|error| DeploymentError::InvalidRequest(error.to_string()))?;
-    ivm_artifact_admission::verify_contract_artifact(&request.artifact)
+    ivm_artifact_admission::verify_contract_artifact_with_declared_profile(&request.artifact)
         .map_err(|error| DeploymentError::Artifact(error.to_string()))
 }
 fn preflight_error(operation: &'static str, source: eyre::Report) -> DeploymentError {
@@ -1084,9 +1144,11 @@ fn read_rejection_reason(client: &Client, transaction: &SignedTransaction) -> Op
         }
         if let Ok(reason) = client
             .client()
-            .get_transaction_rejection_reason(transaction)
+            .get_profiled_transaction_rejection_reason(transaction)
         {
-            return Some(iroha::client::rejection_summary(&reason));
+            return Some(iroha::client::profiled_rejection_summary(
+                reason.as_borrowed(),
+            ));
         }
     }
     None

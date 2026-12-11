@@ -12,7 +12,7 @@ use crate::{
 fn compile(source: &str, retain_homes: bool) -> CompileOutput {
     crate::session::run_with_compiler_stack(|| {
         let build = || {
-            CompilerSession::new(CompilerOptions::default())
+            CompilerSession::new(CompilerOptions::c10())
                 .build(CompileRequest {
                     source,
                     source_name: Some("literal_homes.ko"),
@@ -79,7 +79,6 @@ pub(super) fn assert_same_semantic_metadata(baseline: &CompileOutput, optimized:
             metadata.version_major,
             metadata.version_minor,
             metadata.mode,
-            metadata.vector_length,
             metadata.max_cycles,
             metadata.abi_version,
         )

@@ -11,9 +11,9 @@ use crate::{
 use iroha_crypto::{Algorithm, KeyPair, PublicKey};
 use iroha_data_model::soranet::vpn::{
     VPN_CELL_LEN, VpnCellClassV1, VpnCellError, VpnCellFlagsV1, VpnCellHeaderV1, VpnCellV1,
-    VpnCoverPlanEntryV1, VpnCoverScheduleV1, VpnExitClassV1, VpnFlowLabelV1, VpnHelperTicketV1,
-    VpnPaddedCellV1, VpnRouteV1, VpnSessionReceiptV1, VpnSignedSessionReceiptV1, VpnTariffV1,
-    VpnUsageVoucherEnvelopeV1, VpnUsageVoucherV1, vpn_tariff_meter_hash_v1,
+    VpnCellViewV1, VpnCoverPlanEntryV1, VpnCoverScheduleV1, VpnExitClassV1, VpnFlowLabelV1,
+    VpnHelperTicketV1, VpnPaddedCellV1, VpnRouteV1, VpnSessionReceiptV1, VpnSignedSessionReceiptV1,
+    VpnTariffV1, VpnUsageVoucherEnvelopeV1, VpnUsageVoucherV1, vpn_tariff_meter_hash_v1,
 };
 #[cfg(test)]
 use iroha_data_model::soranet::{RelayId, vpn::VpnControlPlaneV1};
@@ -270,6 +270,9 @@ impl VpnOverlay {
     }
     /// Parse and validate a padded VPN cell frame using the configured cell length.
     pub fn parse_frame(&self, frame: &[u8]) -> Result<VpnCellV1, VpnCellError> {
+        self.parse_frame_view(frame).map(VpnCellV1::from)
+    }
+    fn parse_frame_view<'a>(&self, frame: &'a [u8]) -> Result<VpnCellViewV1<'a>, VpnCellError> {
         let configured_len = usize::from(self.config.cell_size_bytes);
         if configured_len != VPN_CELL_LEN {
             return Err(VpnCellError::FrameLengthMismatch {
@@ -277,9 +280,13 @@ impl VpnOverlay {
                 actual: frame.len(),
             });
         }
-        let cell =
-            VpnPaddedCellV1::parse_bytes_with_flow_label_bits(frame, self.config.flow_label_bits)?;
-        self.validate_cell(&cell)?;
+        let cell = VpnCellViewV1::parse(frame, self.config.flow_label_bits)?;
+        if cell.header.padding_budget_ms != self.config.padding_budget_ms {
+            return Err(VpnCellError::PaddingBudgetMismatch {
+                expected: self.config.padding_budget_ms,
+                actual: cell.header.padding_budget_ms,
+            });
+        }
         Ok(cell)
     }
     /// Pad and validate an outbound VPN cell into its fixed frame.
@@ -463,22 +470,6 @@ impl VpnOverlay {
         }
         Ok(())
     }
-    fn validate_cell(&self, cell: &VpnCellV1) -> Result<(), VpnCellError> {
-        if cell.header.padding_budget_ms != self.config.padding_budget_ms {
-            return Err(VpnCellError::PaddingBudgetMismatch {
-                expected: self.config.padding_budget_ms,
-                actual: cell.header.padding_budget_ms,
-            });
-        }
-        let is_cover_class = cell.header.class == VpnCellClassV1::Cover;
-        if cell.header.flags.is_cover() != is_cover_class {
-            return Err(VpnCellError::FlagClassMismatch {
-                class: cell.header.class,
-                flags: cell.header.flags,
-            });
-        }
-        Ok(())
-    }
 }
 /// Read and validate a padded VPN cell from the provided reader.
 pub async fn read_frame<R: AsyncRead + Unpin>(
@@ -486,6 +477,16 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<VpnCellV1, VpnFrameIoError> {
     let mut frame = VpnPaddedCellV1::zeroed();
+    read_frame_into(overlay, reader, &mut frame)
+        .await
+        .map(VpnCellV1::from)
+}
+/// Read and validate a frame in the caller's scrubbed buffer.
+pub(crate) async fn read_frame_into<'a, R: AsyncRead + Unpin>(
+    overlay: &VpnOverlay,
+    reader: &mut R,
+    frame: &'a mut VpnPaddedCellV1,
+) -> Result<VpnCellViewV1<'a>, VpnFrameIoError> {
     let mut read = 0usize;
     while read < VPN_CELL_LEN {
         let n = reader
@@ -501,7 +502,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         read += n;
     }
     overlay
-        .parse_frame(frame.as_ref())
+        .parse_frame_view(VpnPaddedCellV1::as_ref(frame))
         .map_err(VpnFrameIoError::from)
 }
 /// Write a padded VPN cell frame to the provided writer.
@@ -529,11 +530,11 @@ async fn write_frame_bytes<W: AsyncWrite + Unpin>(
 }
 fn cover_plan_from_config(
     config: &VpnConfig,
-    frames: usize,
+    data_frames: usize,
     seed: [u8; 32],
 ) -> Vec<VpnCoverPlanEntryV1> {
     if !config.cover.enabled {
-        return (0..frames)
+        return (0..data_frames)
             .map(|idx| VpnCoverPlanEntryV1 {
                 slot_ms: config.pacing_millis.saturating_mul(idx as u64),
                 is_cover: false,
@@ -550,7 +551,7 @@ fn cover_plan_from_config(
             .min(VPN_MAX_COVER_BURST_CELLS_V1),
         jitter_ms: config.cover.max_jitter_millis,
     }
-    .plan(seed, frames)
+    .plan_for_data(seed, data_frames)
 }
 /// Build a paced schedule that interleaves data frames with cover cells.
 ///
@@ -567,38 +568,8 @@ pub fn schedule_frames(
     if seed.iter().all(|byte| *byte == 0) {
         return Err(VpnFrameBuildError::InvalidCoverSeed);
     }
-    let data_frame_count = data_cells.len();
-    let maximum_frames = if overlay.config.cover.enabled {
-        let cover_burst = overlay
-            .config
-            .cover
-            .max_cover_burst
-            .min(VPN_MAX_COVER_BURST_CELLS_V1);
-        data_frame_count
-            .checked_mul(usize::from(cover_burst) + 1)
-            .ok_or(VpnFrameBuildError::SequenceExhausted)?
-    } else {
-        data_frame_count
-    };
-    // The deterministic plan is prefix-stable. Generate the bounded worst-case
-    // prefix once, then retain the shortest prefix containing every data slot.
-    // Rebuilding every one-frame extension made scheduling quadratic.
-    let mut plan = cover_plan_from_config(&overlay.config, maximum_frames, seed);
-    let total_frames = if data_frame_count == 0 {
-        0
-    } else {
-        let mut data_slots = 0usize;
-        plan.iter()
-            .position(|entry| {
-                if !entry.is_cover {
-                    data_slots = data_slots.saturating_add(1);
-                }
-                data_slots == data_frame_count
-            })
-            .map(|index| index + 1)
-            .ok_or(VpnFrameBuildError::SequenceExhausted)?
-    };
-    plan.truncate(total_frames);
+    let plan = cover_plan_from_config(&overlay.config, data_cells.len(), seed);
+    let total_frames = plan.len();
     let frame_count =
         u64::try_from(total_frames).map_err(|_| VpnFrameBuildError::SequenceExhausted)?;
     cover_meta
@@ -660,7 +631,12 @@ pub async fn send_scheduled_frames_with_adapter<W: AsyncWrite + Unpin>(
     let start = TokioInstant::now();
     for scheduled in schedule {
         let deadline = start + scheduled.deadline;
-        sleep_until(deadline).await;
+        if !scheduled.deadline.is_zero() && deadline > TokioInstant::now() {
+            sleep_until(deadline).await;
+        } else {
+            // A due cell needs no timer, but a run of due cells must still share the executor.
+            tokio::task::coop::consume_budget().await;
+        }
         // Burn the sequence before attempting I/O. Reusing it after an
         // ambiguous partial write would violate the direction-wide replay
         // invariant; accounting is still committed only after a full write.
@@ -1571,8 +1547,8 @@ mod tests {
         let mut plan_capped = Vec::new();
         for byte in 0u8..=255 {
             let seed = [byte; 32];
-            plan_full = cover_plan_from_config(&cfg, frames, seed);
-            plan_capped = cover_plan_from_config(&capped, frames, seed);
+            plan_full = cover_plan_from_config(&cfg, 1, seed);
+            plan_capped = cover_plan_from_config(&capped, 1, seed);
             if plan_full != plan_capped {
                 found = true;
                 break;
@@ -1582,8 +1558,11 @@ mod tests {
             found,
             "expected to find a seed that distinguishes 1000 from 999"
         );
-        assert!(plan_full.iter().all(|entry| entry.is_cover));
-        assert!(plan_capped.iter().any(|entry| !entry.is_cover));
+        assert_eq!(plan_full.len(), frames + 1);
+        assert!(plan_full[..frames].iter().all(|entry| entry.is_cover));
+        assert!(!plan_full[frames].is_cover);
+        assert!(plan_capped.len() < plan_full.len());
+        assert!(!plan_capped.last().unwrap().is_cover);
     }
     #[test]
     fn session_records_cover_bytes_from_manual_counts() {

@@ -3,6 +3,84 @@
 // Included by `privacy_release_evidence::tests` to preserve exact libtest names.
 use super::*;
 const RAYON_POOL_CHILD_MARKER_V1: &str = "IROHA_PRIVACY_RELEASE_RAYON_POOL_CHILD_V1";
+#[test]
+fn anonymous_pgc_bootstrap_evidence_uses_selected_namespace_wire_bytes() {
+    use crate::privacy_engines::anonymous_pgc::{AnonymousPgcError, AnonymousPgcReadError};
+
+    let mut pairs = (2..18)
+        .map(|value| {
+            TwistedElGamalKeyPairV1::from_secret(evidence_secret_scalar_v1(value)).unwrap()
+        })
+        .collect::<Vec<_>>();
+    pairs.sort_by_key(TwistedElGamalKeyPairV1::public_key);
+    let keys = pairs
+        .iter()
+        .map(TwistedElGamalKeyPairV1::public_key)
+        .collect::<Vec<_>>();
+    let randomness = (200..216)
+        .map(evidence_secret_scalar_v1)
+        .collect::<Vec<_>>();
+    let balances = vec![100; keys.len()];
+    let encrypted = keys
+        .iter()
+        .zip(&randomness)
+        .map(|(key, randomness)| encrypt_with_randomness(*key, 100, randomness).unwrap())
+        .collect::<Vec<_>>();
+    let material = anonymous_pgc_bootstrap_material_v1(
+        &keys,
+        &encrypted,
+        &balances,
+        &randomness,
+        1600,
+        PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd,
+    )
+    .expect("real release bootstrap proof");
+    let profile =
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1).unwrap();
+    let binding = TranscriptBindingV1 {
+        network_id: &[0x81; 32],
+        genesis_hash: [0x81; 32],
+        action_index: 0,
+        statement_digest: material.bootstrap_digest,
+        parameter_id: *profile.parameter_id.as_bytes(),
+        parameter_digest: *profile.parameter_digest.as_bytes(),
+        verifier_digest: *profile.verifier_digest.as_bytes(),
+        statement_schema_digest: *profile.statement_schema_digest.as_bytes(),
+        engine_manifest_digest: *profile.engine_manifest_digest.as_bytes(),
+        generator_digest: AnonymousPgcParametersV1::get().unwrap().generator_digest(),
+    };
+    let canonical = material.namespace.canonical_wire_bytes_v1().unwrap();
+    let runtime_only = norito::encode_canonical(&material.namespace).unwrap();
+    assert_ne!(canonical, runtime_only);
+    for (namespace, accepted) in [(&canonical, true), (&runtime_only, false)] {
+        let statement = AnonymousPgcBootstrapStatementV1::new(
+            namespace,
+            *material.initial_root.as_bytes(),
+            material.initial_epoch,
+            1600,
+            &keys,
+            &encrypted,
+            &binding,
+        )
+        .unwrap();
+        let verified = verify_bootstrap_encoded(&statement, &material.proof);
+        if accepted {
+            let verified = verified.expect("selected wire transcript");
+            assert_eq!(verified.account_count(), 16);
+            assert_eq!(verified.total_supply(), 1600);
+        } else {
+            assert!(
+                matches!(
+                    verified,
+                    Err(AnonymousPgcReadError::Relation(
+                        AnonymousPgcError::BootstrapProofEquationFailed
+                    ))
+                ),
+                "runtime-only layout cannot substitute the wire transcript"
+            );
+        }
+    }
+}
 fn compiled_profile_digest_mutations_v1() -> [fn(&mut CompiledPrivacyProfileV1); 5] {
     [
         |profile| profile.parameter_id.0[0] ^= 1,
@@ -14,7 +92,7 @@ fn compiled_profile_digest_mutations_v1() -> [fn(&mut CompiledPrivacyProfileV1);
 }
 #[test]
 fn zk_ace_is_unavailable_and_bootle_release_context_binds_every_profile_digest() {
-    let zk_ace = PrivacyProtocolIdV1::ZkAcePqAuthorizationV1;
+    let zk_ace = PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1;
     assert_eq!(
         compiled_privacy_profile_v1(zk_ace),
         Err(
@@ -24,7 +102,7 @@ fn zk_ace_is_unavailable_and_bootle_release_context_binds_every_profile_digest()
         )
     );
 
-    let protocol_id = PrivacyProtocolIdV1::IrohaBootleLanternAnoncredV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaBootleLanternAnoncredV1;
     let profile = compiled_privacy_profile_v1(protocol_id).expect("compiled profile");
     let baseline = norito::encode_canonical(&release_statement_context_from_compiled_profile_v1(
         &profile,
@@ -54,7 +132,7 @@ fn zk_ace_is_unavailable_and_bootle_release_context_binds_every_profile_digest()
 }
 #[test]
 fn verange_release_transcript_binds_every_compiled_profile_digest() {
-    let profile = compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
+    let profile = compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
         .expect("compiled VeRange profile");
     let parameters =
         VeRangeParametersV1::for_profile(VeRangeBitLengthV1::Bits32).expect("VeRange parameters");
@@ -81,7 +159,7 @@ fn verange_release_transcript_binds_every_compiled_profile_digest() {
 }
 #[test]
 fn fcmp_release_statement_length_frames_every_compiled_profile_digest() {
-    let profile = compiled_privacy_profile_v1(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1)
+    let profile = compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::MoneroFcmpPlusPlusV1)
         .expect("compiled FCMP++ profile");
     let encode = |profile: &CompiledPrivacyProfileV1| {
         let mut material = Vec::new();
@@ -165,104 +243,75 @@ fn zk_ams_release_lineage_uses_distinct_single_action_transactions() {
         "sequential transactions require ordered nonces"
     );
 }
+/// ZK-AMS compiles no profile until every MKHE release-readiness gate closes
+/// (`zk_ams_mkhe_readiness_v1`), so no provisioning statement or production
+/// envelope can be prepared. When this fails because the profile became
+/// available, add an envelope test showing that a canonical one-action envelope
+/// reaches the native ZK-AMS verifier while a second action index and an
+/// oversized proof are rejected at admission.
 #[test]
-fn zk_ams_release_envelope_distinguishes_admission_from_native_rejection() {
+fn zk_ams_release_statement_waits_for_mkhe_readiness() {
+    assert!(
+        crate::privacy_profiles::compiled_privacy_profile_v1(
+            PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1
+        )
+        .is_err()
+    );
     let ring = zk_ams_sorted_ring_v1(ZK_AMS_MIN_RING_SIZE_V1).expect("canonical minimum ring");
     let key_image = zk_ams_key_image_v1(&ring[5].1).expect("canonical key image");
-    let statement = zk_ams_provision_statement_v1(
-        &ring,
-        key_image,
-        PrivacyRootV1::new([0x41; 32]),
-        2,
-        PrivacyZkAmsRegistryRecordDigestV1::new([0x42; 32]),
-    )
-    .expect("canonical provisioning statement");
-    let authoritative_network_id =
-        release_network_id_from_genesis_hash(ZK_AMS_RELEASE_GENESIS_HASH_V1);
-    let native_rejection = verify_zk_ams_release_production_envelope_v1(
-        &statement,
-        &[0x01],
-        &authoritative_network_id,
-        ZK_AMS_RELEASE_GENESIS_HASH_V1,
-        ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1,
-    );
-    assert_eq!(
-        native_rejection,
-        Err(PrivacyReleaseEvidenceErrorClassV1::NativeVerifierRejected),
-        "a canonical one-action envelope must reach the native ZK-AMS verifier"
-    );
-    assert_eq!(
-        require_zk_ams_release_production_native_rejection_v1(
-            native_rejection,
-            PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
+    assert!(matches!(
+        zk_ams_provision_statement_v1(
+            &ring,
+            key_image,
+            PrivacyRootV1::new([0x41; 32]),
+            2,
+            PrivacyZkAmsRegistryRecordDigestV1::new([0x42; 32]),
         ),
-        Ok(()),
-    );
-    let mut impossible_second_action = statement.clone();
-    impossible_second_action.context.action_index = 1;
-    let pre_native_rejection = verify_zk_ams_release_production_envelope_v1(
-        &impossible_second_action,
-        &[0x01],
-        &authoritative_network_id,
-        ZK_AMS_RELEASE_GENESIS_HASH_V1,
-        ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1,
+        Err(PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)
+    ));
+}
+/// Release corruption coverage counts only a native ZK-AMS rejection, and
+/// admission coverage only a production-envelope rejection; any other refusal
+/// is an evidence invariant, and acceptance reports the corruption class.
+#[test]
+fn zk_ams_release_rejection_classes_separate_admission_from_native() {
+    let accepted = PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted;
+    let native = Err(PrivacyReleaseEvidenceErrorClassV1::NativeVerifierRejected);
+    let admission = Err(PrivacyReleaseEvidenceErrorClassV1::ProductionEnvelopeRejected);
+    let other = Err(PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed);
+    assert_eq!(
+        require_zk_ams_release_production_native_rejection_v1(native, accepted),
+        Ok(())
     );
     assert_eq!(
-        pre_native_rejection,
-        Err(PrivacyReleaseEvidenceErrorClassV1::ProductionEnvelopeRejected),
-        "Taira's one-action transaction limit must reject before native verification"
-    );
-    assert_eq!(
-        require_zk_ams_release_production_native_rejection_v1(
-            pre_native_rejection,
-            PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-        ),
+        require_zk_ams_release_production_native_rejection_v1(admission, accepted),
         Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant),
         "a pre-native rejection cannot count as ZK-AMS corruption coverage"
     );
     assert_eq!(
-        require_zk_ams_release_production_admission_rejection_v1(
-            pre_native_rejection,
-            PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-        ),
-        Ok(()),
-    );
-    let oversized_len = usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
-        .expect("closed Taira proof-byte ceiling fits usize")
-        + 1;
-    let mut oversized = vec![0_u8; oversized_len];
-    oversized[0] = 1;
-    let oversized_rejection = verify_zk_ams_release_production_envelope_v1(
-        &statement,
-        &oversized,
-        &authoritative_network_id,
-        ZK_AMS_RELEASE_GENESIS_HASH_V1,
-        ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1,
+        require_zk_ams_release_production_admission_rejection_v1(admission, accepted),
+        Ok(())
     );
     assert_eq!(
-        oversized_rejection,
-        Err(PrivacyReleaseEvidenceErrorClassV1::ProductionEnvelopeRejected),
-        "an oversized ZK-AMS proof must fail admission before native decoding"
-    );
-    assert_eq!(
-        require_zk_ams_release_production_native_rejection_v1(
-            oversized_rejection,
-            PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-        ),
+        require_zk_ams_release_production_admission_rejection_v1(native, accepted),
         Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant),
+        "a native rejection cannot count as admission coverage"
     );
-    assert_eq!(
-        require_zk_ams_release_production_admission_rejection_v1(
-            oversized_rejection,
-            PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-        ),
-        Ok(()),
-    );
+    for require in [
+        require_zk_ams_release_production_native_rejection_v1,
+        require_zk_ams_release_production_admission_rejection_v1,
+    ] {
+        assert_eq!(require(Ok(()), accepted), Err(accepted));
+        assert_eq!(
+            require(other, accepted),
+            Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)
+        );
+    }
 }
 #[test]
 fn jindo_release_envelope_requires_the_production_native_dispatch() {
     let profile =
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1)
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1)
             .expect("compiled Jindo profile");
     let authoritative_network_id =
         release_network_id_from_genesis_hash(JINDO_RELEASE_GENESIS_HASH_V1);
@@ -332,7 +381,7 @@ fn vega_release_fixture_uses_the_canonical_single_taira_action() {
     let fixture = vega_release_fixture_v1().expect("canonical Vega release fixture");
     let transaction =
         vega_release_transaction_context_v1().expect("canonical Vega transaction context");
-    let protocol_id = PrivacyProtocolIdV1::VegaExistingCredentialZkV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1;
     assert_eq!(
         compiled_privacy_profile_v1(protocol_id),
         Err(
@@ -367,7 +416,7 @@ fn vega_release_fixture_uses_the_canonical_single_taira_action() {
 fn vega_release_envelope_fails_closed_before_native_dispatch_while_profile_is_unavailable() {
     let fixture = vega_release_fixture_v1().expect("canonical Vega release fixture");
     let control_profile =
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
             .expect("available structural control profile");
     let authoritative_network_id = release_network_id_from_genesis_hash(fixture.genesis_hash);
     let input = fixture.public_input;
@@ -473,7 +522,7 @@ fn vega_public_action_builder_fails_closed_with_an_otherwise_valid_fixture() {
 }
 #[test]
 fn vega_release_stages_and_network_builder_fail_closed_without_an_activatable_profile() {
-    let protocol_id = PrivacyProtocolIdV1::VegaExistingCredentialZkV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1;
     for case_kind in PrivacyReleaseCaseKindV1::ALL {
         assert_eq!(
             run_privacy_release_stage_v1(protocol_id, case_kind),
@@ -542,14 +591,14 @@ fn vega_release_stages_and_network_builder_fail_closed_without_an_activatable_pr
 }
 #[test]
 fn canonical_process_profile_is_exact_and_has_one_authoritative_source() {
-    let profiles = PrivacyProtocolIdV1::ALL
+    let profiles = PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS
         .into_iter()
         .filter_map(privacy_release_process_profile_v1)
         .collect::<Vec<_>>();
     assert_eq!(
         profiles,
         vec![PrivacyReleaseProcessProfileV1 {
-            protocol_id: PrivacyProtocolIdV1::IrohaZkX509StarkP256V1,
+            protocol_id: PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1,
             elapsed_ceiling_millis: 300_000,
             peak_rss_ceiling_bytes: 12_884_901_888,
             address_space_ceiling_bytes: 34_359_738_368,
@@ -628,7 +677,7 @@ fn frozen_stage_order_is_explicit_and_matches_the_enum_product() {
         &PRIVACY_RELEASE_STAGE_COORDINATES_V1
     ));
     let mut observed = Vec::new();
-    for protocol_id in PrivacyProtocolIdV1::ALL {
+    for protocol_id in PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS {
         for case_kind in PrivacyReleaseCaseKindV1::ALL {
             observed.push(privacy_release_stage_ordinal_v1(protocol_id, case_kind));
         }
@@ -647,7 +696,7 @@ fn frozen_stage_order_is_explicit_and_matches_the_enum_product() {
 }
 #[test]
 fn resource_facts_are_frozen_for_every_exact12_stage() {
-    for protocol_id in PrivacyProtocolIdV1::ALL {
+    for protocol_id in PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS {
         for case_kind in PrivacyReleaseCaseKindV1::ALL {
             let facts = privacy_release_resource_facts_v1(protocol_id, case_kind)
                 .expect("every exact-12 stage has frozen resource facts");
@@ -693,8 +742,8 @@ fn evidence_seeds_are_deterministic_and_purpose_separated() {
         b"invalid-path-proof",
     ];
     for protocol_id in [
-        PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-        PrivacyProtocolIdV1::PqMaspStarkV1,
+        PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+        PrivacyRuntimeProtocolIdV1::PqMaspStarkV1,
     ] {
         let seeds = purposes
             .iter()
@@ -716,13 +765,13 @@ fn evidence_seeds_are_deterministic_and_purpose_separated() {
     }
     assert_ne!(
         stage_purpose_seed_v1(
-            PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
             case_kind,
             b"canonical-proof",
         )
         .expect("IVM proof seed"),
         stage_purpose_seed_v1(
-            PrivacyProtocolIdV1::PqMaspStarkV1,
+            PrivacyRuntimeProtocolIdV1::PqMaspStarkV1,
             case_kind,
             b"canonical-proof",
         )
@@ -731,7 +780,7 @@ fn evidence_seeds_are_deterministic_and_purpose_separated() {
 }
 #[test]
 fn zk_x509_profile_refuses_missing_joint_reduction_while_resource_facts_are_total() {
-    let protocol_id = PrivacyProtocolIdV1::IrohaZkX509StarkP256V1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1;
     assert!(matches!(
         compiled_privacy_profile_v1(protocol_id),
         Err(crate::privacy_profiles::CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete {
@@ -759,7 +808,7 @@ fn maximum_fixture_dimensions_equal_governed_first_release_caps() {
 }
 #[test]
 fn ordered_proof_artifact_cardinality_is_closed_and_fail_closed() {
-    let artifact = |protocol_id: PrivacyProtocolIdV1,
+    let artifact = |protocol_id: PrivacyRuntimeProtocolIdV1,
                     case_kind: PrivacyReleaseCaseKindV1,
                     artifact_ordinal: u8| {
         let canonical_proof_bytes =
@@ -776,10 +825,10 @@ fn ordered_proof_artifact_cardinality_is_closed_and_fail_closed() {
             .expect("valid fixture artifact has a canonical ceiling"),
         }
     };
-    let ordinary_protocol = PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1;
+    let ordinary_protocol = PrivacyRuntimeProtocolIdV1::MoneroFcmpPlusPlusV1;
     let ordinary_case = PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd;
-    let pgc_protocol = PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1;
-    let zk_ams_protocol = PrivacyProtocolIdV1::IrohaZkAmsV1;
+    let pgc_protocol = PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1;
+    let zk_ams_protocol = PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1;
     let maximum_case = PrivacyReleaseCaseKindV1::MaximumShapeResource;
     let adversarial_case = PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation;
     assert_eq!(
@@ -943,7 +992,7 @@ fn proof_artifact_consensus_cap_is_exact_and_cap_plus_one_rejects() {
         u64::from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
     );
     assert_eq!(PRIVACY_RELEASE_MAX_PROOF_ARTIFACT_BYTES_V1, 9 * 1024 * 1024);
-    let protocol_id = PrivacyProtocolIdV1::PqMaspStarkV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::PqMaspStarkV1;
     let case_kind = PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd;
     let ceiling = privacy_release_proof_artifact_ceiling_v1(protocol_id, case_kind, 0)
         .expect("PQ-MASP stage has one canonical ceiling");
@@ -971,20 +1020,20 @@ fn proof_artifact_consensus_cap_is_exact_and_cap_plus_one_rejects() {
 }
 #[test]
 fn zk_x509_codec_bound_fits_cap_without_qualifying_the_engine() {
-    let protocol_id = PrivacyProtocolIdV1::IrohaZkX509StarkP256V1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1;
     let case_kind = PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd;
     let exact_x5s1_ceiling = u64::from(ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1);
     assert_eq!(
         privacy_release_proof_artifact_ceiling_v1(protocol_id, case_kind, 0),
         Some(exact_x5s1_ceiling)
     );
-    assert_eq!(exact_x5s1_ceiling, 9_204_362);
+    assert_eq!(exact_x5s1_ceiling, 9_436_144);
     assert_eq!(
         PRIVACY_RELEASE_MAX_PROOF_ARTIFACT_BYTES_V1 - exact_x5s1_ceiling,
-        232_822
+        1_040
     );
     let descriptor = privacy_release_protocol_descriptor_v1(protocol_id);
-    assert!(descriptor.contains("projected-X5S1-maximum=9204362 bytes"));
+    assert!(descriptor.contains("projected-X5S1-maximum=9436144 bytes"));
     assert!(descriptor.contains("outer-action-proof-cap=9437184 bytes"));
     assert!(descriptor.contains("activation=unavailable-qualification"));
     assert!(crate::privacy_profiles::compiled_privacy_profile_v1(protocol_id).is_err());
@@ -1108,7 +1157,7 @@ fn zk_x509_public_evidence_binds_the_exact_validated_input_shape() {
 #[test]
 fn every_typed_artifact_has_one_exact_bound_and_oversized_bounds_reject() {
     let mut artifact_count = 0_usize;
-    for protocol_id in PrivacyProtocolIdV1::ALL {
+    for protocol_id in PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS {
         for case_kind in PrivacyReleaseCaseKindV1::ALL {
             let stage_count = usize::from(privacy_release_proof_artifact_count_v1(
                 protocol_id,
@@ -1125,10 +1174,13 @@ fn every_typed_artifact_has_one_exact_bound_and_oversized_bounds_reject() {
                 )
                 .expect("every required artifact has one canonical ceiling");
                 assert!(ceiling > 0);
-                if protocol_id == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1 {
+                assert!(ceiling <= PRIVACY_RELEASE_MAX_PROOF_ARTIFACT_BYTES_V1);
+                if protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 {
+                    // The largest ceiling is the exact encoded X5S1 maximum; a proof one
+                    // byte over its exact ceiling is refused.
                     assert_eq!(ceiling, u64::from(ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1));
-                    assert!(ceiling > PRIVACY_RELEASE_MAX_PROOF_ARTIFACT_BYTES_V1);
-                    let canonical_proof_bytes = vec![0x58, 0x35, 0x53, 0x31];
+                    let canonical_proof_bytes =
+                        vec![0x58; usize::try_from(ceiling + 1).expect("ceiling fits usize")];
                     let artifact = PrivacyReleaseProofArtifactEvidenceV1 {
                         artifact_ordinal: u8::try_from(ordinal).expect("at most two artifacts"),
                         proof_sha256: sha256_v1(&canonical_proof_bytes),
@@ -1140,8 +1192,6 @@ fn every_typed_artifact_has_one_exact_bound_and_oversized_bounds_reject() {
                         case_kind,
                         core::slice::from_ref(&artifact),
                     ));
-                } else {
-                    assert!(ceiling <= PRIVACY_RELEASE_MAX_PROOF_ARTIFACT_BYTES_V1);
                 }
             }
             assert!(
@@ -1158,7 +1208,7 @@ fn every_typed_artifact_has_one_exact_bound_and_oversized_bounds_reject() {
 }
 #[test]
 fn canonical_proof_bytes_use_json_base64_and_round_trip_exactly() {
-    let protocol_id = PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::MoneroFcmpPlusPlusV1;
     let case_kind = PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd;
     let canonical_proof_bytes = vec![0x00, 0x01, 0xfe, 0xff];
     let artifact = PrivacyReleaseProofArtifactEvidenceV1 {
@@ -1191,7 +1241,8 @@ fn canonical_proof_bytes_use_json_base64_and_round_trip_exactly() {
 }
 #[test]
 fn every_protocol_has_one_distinct_nonempty_canonical_descriptor() {
-    let descriptors = PrivacyProtocolIdV1::ALL.map(privacy_release_protocol_descriptor_v1);
+    let descriptors =
+        PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS.map(privacy_release_protocol_descriptor_v1);
     assert!(descriptors.iter().all(|descriptor| !descriptor.is_empty()));
     for (index, descriptor) in descriptors.iter().enumerate() {
         assert!(!descriptors[index + 1..].contains(descriptor));
@@ -1200,7 +1251,7 @@ fn every_protocol_has_one_distinct_nonempty_canonical_descriptor() {
 #[test]
 fn vega_release_descriptor_is_derived_from_the_canonical_mc_constants() {
     let descriptor =
-        privacy_release_protocol_descriptor_v1(PrivacyProtocolIdV1::VegaExistingCredentialZkV1);
+        privacy_release_protocol_descriptor_v1(PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1);
     let upstream_commit = super::vega::VEGA_RELEASE_MC_UPSTREAM_COMMIT_V1;
     let wire = super::vega::VEGA_RELEASE_MC_WIRE_DESCRIPTOR_V1;
     assert!(descriptor.contains(&format!(
@@ -1239,7 +1290,7 @@ fn vega_release_descriptor_is_derived_from_the_canonical_mc_constants() {
 #[test]
 fn jindo_release_descriptor_binds_monomial_repetitions_and_fail_closed_qrom_gate() {
     let descriptor = privacy_release_protocol_descriptor_v1(
-        PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
+        PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
     );
     assert!(descriptor.contains("challenge=32-independent-uniform-signed-monomials"));
     assert!(descriptor.contains("all-distinct-signed-monomial-differences-machine-checked-units"));
@@ -1251,7 +1302,7 @@ fn jindo_release_descriptor_binds_monomial_repetitions_and_fail_closed_qrom_gate
 
 #[test]
 fn zk_ace_release_descriptor_binds_final_geometry_and_unresolved_qrom_gate() {
-    let protocol_id = PrivacyProtocolIdV1::ZkAcePqAuthorizationV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1;
     let descriptor = privacy_release_protocol_descriptor_v1(protocol_id);
     assert!(descriptor.contains("poseidon-x7-goldilocks-digest384-six-independent-lanes"));
     assert!(descriptor.contains("fixed-secondary=136 unique verifier queries"));
@@ -1275,7 +1326,7 @@ fn zk_ace_release_descriptor_binds_final_geometry_and_unresolved_qrom_gate() {
 #[test]
 #[ignore = "operator-only native proof construction for the complete Bootle/Lantern release stage"]
 fn bootle_lantern_release_stage_exercises_one_shot_issuance_and_wire_rejection() {
-    let protocol_id = PrivacyProtocolIdV1::IrohaBootleLanternAnoncredV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaBootleLanternAnoncredV1;
     let case_kind = PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation;
     let evidence = run_privacy_release_stage_v1(protocol_id, case_kind)
         .expect("Bootle/Lantern corruption-and-truncation release stage");
@@ -1303,7 +1354,7 @@ fn bootle_lantern_release_stage_exercises_one_shot_issuance_and_wire_rejection()
 #[test]
 #[ignore = "operator-only native proof construction for the complete ZK-AMS corruption stage"]
 fn zk_ams_corruption_stage_rejects_maximum_and_submaximum_wire_mutations() {
-    let protocol_id = PrivacyProtocolIdV1::IrohaZkAmsV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1;
     let case_kind = PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation;
     let evidence =
         run_privacy_release_stage_v1(protocol_id, case_kind).expect("ZK-AMS corruption stage");
@@ -1325,4 +1376,24 @@ fn zk_ams_corruption_stage_rejects_maximum_and_submaximum_wire_mutations() {
         case_kind,
         &evidence.proof_artifacts,
     ));
+}
+
+#[test]
+fn ironwood_is_not_an_exact12_release_evidence_coordinate() {
+    let protocol_id = PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1;
+    assert_eq!(
+        privacy_release_protocol_descriptor_v1(protocol_id),
+        "ironwood-halo2-actions-v1; exact12-coordinate=excluded; qualification=unavailable; activation=unavailable-pending-governed-storage-transition"
+    );
+    for case_kind in PrivacyReleaseCaseKindV1::ALL {
+        assert!(privacy_release_resource_facts_v1(protocol_id, case_kind).is_none());
+        assert_eq!(
+            run_privacy_release_stage_v1(protocol_id, case_kind),
+            Err(PrivacyReleaseEvidenceErrorV1 {
+                protocol_id,
+                case_kind,
+                class: PrivacyReleaseEvidenceErrorClassV1::ProtocolUnavailable,
+            })
+        );
+    }
 }

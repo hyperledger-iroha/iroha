@@ -9,9 +9,10 @@ use iroha_core::{
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::prelude::*;
+use iroha_primitives::nonzero;
 use ivm::{IVMHost, Memory, PointerType, syscalls, zk_verify};
+use ivm_abi::error::VmTrap;
 use mv::storage::StorageReadOnly;
-use nonzero_ext::nonzero;
 fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(7 + payload.len() + 32);
     out.extend_from_slice(&type_id.to_be_bytes());
@@ -31,8 +32,9 @@ fn checked_random_zk_vote_tally_account_id() -> AccountId {
 }
 #[test]
 fn zk_vote_tally_fixture_uses_checked_randomness() {
+    // The key only names a seeded account and signs nothing, so it keeps the default algorithm.
     let key_pair = checked_random_zk_vote_tally_keypair();
-    assert_eq!(key_pair.public_key().algorithm(), Algorithm::Ed25519);
+    assert_eq!(key_pair.public_key().algorithm(), Algorithm::default());
 }
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -80,7 +82,7 @@ fn zk_vote_get_tally_roundtrip_from_snapshot() {
             election_id.clone(),
             (2, true, Vec::new()),
         )])),
-        Err(ivm::VMError::NoritoInvalid)
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     // Build request TLV and call syscall
     let req = zk_verify::VoteGetTallyRequest { election_id };

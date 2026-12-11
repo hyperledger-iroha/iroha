@@ -12,7 +12,7 @@ use iroha_core::{
     EventsSender,
     queue::{ConfigLaneRouter, Queue, QueueLimits},
     state::State,
-    sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    sumeragi::test_chain::CertifiedTestChain,
 };
 use iroha_data_model::nexus::LaneLifecycleStatusV1;
 use iroha_model_base::topology::LaneId;
@@ -46,11 +46,10 @@ fn build_app_with_api_token(api_token: Option<&str>) -> NexusHarness {
         Vec::<iroha_data_model::asset::AssetDefinition>::new(),
     );
     // Core and Torii share the network identity of the applied signed genesis.
-    let mut chain_config = TestChainConfig::new(world, 1_000);
-    chain_config.chain_id = cfg.common.chain.clone();
-    chain_config.nexus = Some(cfg.nexus.clone());
-    let native_chain =
-        CertifiedTestChain::start(chain_config).expect("original lifecycle fixture genesis");
+    let nexus = cfg.nexus.clone();
+    let native_chain = fixtures::commit_signed_genesis_with(&mut cfg, world, |config| {
+        config.nexus = Some(nexus);
+    });
     let state = native_chain.state().clone();
     let kura = native_chain.kura().clone();
     let events_sender: EventsSender = tokio::sync::broadcast::channel(64).0;
@@ -260,7 +259,7 @@ async fn lifecycle_post_and_normalization_variants_are_unregistered_without_muta
     let lane = LaneId::new(1);
     let before_catalog = harness.state.nexus_snapshot().lane_catalog;
     let before_limits = harness.queue.queue_limits().for_lane(lane);
-    let body = r#"{"additions":[{"id":1,"dataspace_id":0,"alias":"forbidden-local","description":null,"visibility":"public","lane_type":null,"governance":null,"settlement":null,"storage":"full_replica","proof_scheme":"merkle_sha256","metadata":{}}],"retire":[]}"#;
+    let body = r#"{"additions":[{"id":1,"dataspace_id":0,"alias":"forbidden-local","description":null,"visibility":"public","lane_type":null,"governance":null,"settlement":null,"storage":"full_replica","proof_scheme":"sorafs_por_blake3","metadata":{}}],"retire":[]}"#;
     for (method, path, expected_status) in [
         (
             "POST",

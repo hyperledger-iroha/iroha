@@ -1,0 +1,141 @@
+import Iroha.Isi.Account.CodeInstallTriggers
+
+/-! Direct activation checks the retained owner's revision before artifact admission. Atomic
+deployment uses the same activation body with its revision increment disabled. -/
+namespace Iroha.Isi.Account.Activation
+
+def coreWorld (w : World Context) : World Instance.State := ⟨w.ledger,w.authz,w.fam.core⟩
+
+def cleaned (w : World Context) (addr : Nat) (p : Plan) : World Context :=
+  match p.existing with
+  | none => {w with fam := p.pinned}
+  | some old =>
+    let k := ⟨(p.pinned.core.addressSpace addr).getD 0,old⟩
+    let t := Instance.removeTriggers ⟨w.ledger,w.authz,p.pinned.core⟩ k
+    {w with authz := t.authz, fam := {p.pinned with core := t.fam}}
+
+def activateAt (s : Context) (addr hash : Nat) (advance : Bool) (p : Plan) : Context :=
+  let b := p.binding
+  let life := {b.lifecycle with active := some hash, retained := some hash,
+                                revision := b.lifecycle.revision + advance.toNat}
+  let binding := Contract.write s.core.binding addr {b with lifecycle := life}
+  let instances := Code.put binding.instances addr (some hash)
+  let space := s.core.addressSpace addr
+  let old := s.core.artifacts.instances
+  let entries := (space,hash) :: (p.existing.elim old (fun h => old.erase (space,h)))
+  let artifacts := {s.core.artifacts with instances := entries}
+  let core := {s.core with binding := {binding with instances}, artifacts,
+                           triggers := {s.core.triggers with instances}}
+  {s with core, aliases := {s.aliases with instances},
+          pending := Code.put s.pending addr (p.pending.map some), ordinal := p.ordinal}
+
+def authorized (env : Environment) (who : AccountId) (addr hash : Nat) (advance : Bool) :
+    Prog Context Unit := do
+  let w ← view
+  let p ← Alias.readResult (plan w addr hash)
+  if p.existing == some hash then setFam p.pinned else
+    let c := cleaned w addr p
+    let s ← Alias.readResult (install env c who p.binding.subject addr p.admission)
+    require (!advance || p.binding.lifecycle.revision < Code.u64Max) .arithmetic
+    setFam (activateAt s addr hash advance p)
+    setAuthz c.authz
+
+def Changed (env : Environment) (who : AccountId) (addr hash : Nat) (advance : Bool)
+    (p : Plan) (w t : World Context) : Prop :=
+  let c := cleaned w addr p
+  ∃ s, install env c who p.binding.subject addr p.admission = .ok s ∧
+    (advance = true → p.binding.lifecycle.revision < Code.u64Max) ∧
+    t = {w with fam := activateAt s addr hash advance p, authz := c.authz}
+
+def Admitted (env : Environment) (who : AccountId) (addr hash : Nat) (advance : Bool)
+    (w t : World Context) : Prop :=
+  ∃ p, plan w addr hash = .ok p ∧
+    if p.existing == some hash then t = {w with fam := p.pinned}
+    else Changed env who addr hash advance p w t
+
+theorem authorized_ok (env who addr hash adv w t) :
+    (authorized env who addr hash adv).run w = .ok ((),t) ↔ Admitted env who addr hash adv w t := by
+  simp only [authorized, Admitted, bind_ok_iff, view_ok_iff, Alias.readResult_ok,
+    exists_and_left, exists_eq_left, and_assoc]
+  apply exists_congr
+  intro p
+  apply and_congr_right
+  intro _
+  split
+  · simp [eq_comm]
+  · cases hi : install env (cleaned w addr p) who p.binding.subject addr p.admission with
+    | error e => simp [Changed,hi,Alias.readResult]
+    | ok s =>
+      by_cases hr : p.binding.lifecycle.revision < Code.u64Max <;>
+        cases adv <;> simp [Changed,hi,hr,Alias.readResult,eq_comm]
+
+theorem authorized_within (env who addr hash adv) :
+    (authorized env who addr hash adv).Within {fam := true, authz := true} := by
+  unfold authorized
+  effects [Alias.readResult_within]
+
+def directChecks (who : AccountId) (addr rev : Nat) (b : Contract.Binding) (w : World Context) :=
+  Instance.bindingChecks (coreWorld w) addr rev b ++ [(b.lifecycle.owner == .account who,.unauthorized)]
+
+def exec (env : Environment) (who : AccountId) (addr rev hash : Nat) : Prog Context Unit := do
+  let w ← view
+  let b ← expect (w.fam.core.binding.bindings addr) .notFound
+  Code.checkAll (directChecks who addr rev b w)
+  authorized env who addr hash true
+
+theorem ok_iff (env who addr rev hash w t) :
+    (exec env who addr rev hash).run w = .ok ((),t) ↔
+    ∃ b, w.fam.core.binding.bindings addr = some b ∧
+         (directChecks who addr rev b w).all Prod.fst ∧ Admitted env who addr hash true w t := by
+  have hu (cs : Code.Checks) (u : Unit) (x y : World Context) :
+      (Code.checkAll cs).run x = .ok (u,y) ↔ cs.all Prod.fst ∧ y = x := Code.checkAll_ok _ _ _
+  isi_ok [exec,hu,authorized_ok]
+
+theorem within (env who addr rev hash) :
+    (exec env who addr rev hash).Within {fam := true,authz := true} := by
+  unfold exec
+  effects [Code.checkAll_within,authorized_within]
+
+theorem owner_revision (env who addr rev hash w t) (h : (exec env who addr rev hash).run w = .ok ((),t)) :
+    ∃ b, w.fam.core.binding.bindings addr = some b ∧ b.lifecycle.owner = .account who ∧
+      b.lifecycle.revision = rev := by
+  obtain ⟨b,hb,hg,_⟩ := (ok_iff ..).mp h
+  simp [directChecks,Instance.bindingChecks] at hg
+  exact ⟨b,hb,by grind,by grind⟩
+
+theorem changed_lifecycle {env who addr hash adv p w t} (h : Changed env who addr hash adv p w t) :
+    t.fam.core.binding.instances addr = some hash ∧ ∃ b,
+    t.fam.core.binding.bindings addr = some b ∧ b.lifecycle.active = some hash ∧
+    b.lifecycle.retained = some hash ∧ b.lifecycle.revision = p.binding.lifecycle.revision + adv.toNat := by
+  obtain ⟨s,_,_,rfl⟩ := h
+  simp [activateAt,Code.put,Contract.write]
+
+theorem same_or_activated (env who addr rev hash w t) (h : (exec env who addr rev hash).run w = .ok ((),t)) :
+    (∃ p, plan w addr hash = .ok p ∧ p.existing = some hash ∧ t.fam = p.pinned) ∨
+    (t.fam.core.binding.instances addr = some hash ∧ ∃ b,
+      t.fam.core.binding.bindings addr = some b ∧ b.lifecycle.active = some hash ∧
+      b.lifecycle.retained = some hash) := by
+  obtain ⟨_,_,_,p,hp,hs⟩ := (ok_iff ..).mp h
+  split at hs
+  · rename_i hex
+    exact Or.inl ⟨p,hp,by simpa using hex,congrArg World.fam hs⟩
+  · obtain ⟨ha,b,hb,hact,hret,_⟩ := changed_lifecycle hs
+    exact Or.inr ⟨ha,b,hb,hact,hret⟩
+
+isi "iroha.instruction.v1::smart_contract_code::ActivateContractInstance" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::ActivateContractInstance",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn checked_contract_lifecycle(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activation_manifest(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn enable_registered_manifest_triggers(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn remove_registered_manifest_triggers(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_pending_contract_lifecycle(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn set_pending_contract_lifecycle("]
+  model := exec
+  characterization := [ok_iff]
+  effects := [within]
+  authority := [owner_revision]
+  invariant := [same_or_activated]
+
+end Iroha.Isi.Account.Activation

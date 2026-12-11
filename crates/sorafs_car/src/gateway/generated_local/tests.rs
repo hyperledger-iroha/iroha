@@ -88,7 +88,7 @@ impl Identity {
     }
     fn server(&self) -> Arc<rustls::ServerConfig> {
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -400,6 +400,79 @@ fn both_clients_use_original_ca_sni_and_nonstandard_loopback_port() {
         assert!(!head.contains("x-api-token:"));
     }
 }
+#[tokio::test]
+async fn chunk_body_errors_retain_the_status_from_the_tls_peer() {
+    use crate::gateway::{GatewayFetchError, HttpEngine, HttpRequest, ReqwestEngine};
+    use reqwest::{StatusCode, header::HeaderMap};
+
+    const LIMIT: usize = 4;
+    let identity = Identity::new(&host(), false);
+    for (status, oversized, wire) in [
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            false,
+            b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 3\r\n\r\nx".as_slice(),
+        ),
+        (
+            StatusCode::OK,
+            false,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nx".as_slice(),
+        ),
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            true,
+            b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 5\r\n\r\n12345".as_slice(),
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            true,
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5\r\n\r\n12345".as_slice(),
+        ),
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            true,
+            b"HTTP/1.1 408 Request Timeout\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r\n\r\n".as_slice(),
+        ),
+    ] {
+        let server = Server::start(&identity, 1, wire);
+        let selected = component_selection(&identity, server.port);
+        let engine = ReqwestEngine::new(selected.async_http_client(WAIT, WAIT).unwrap());
+        let result = engine
+            .get(HttpRequest {
+                url: selected.base_url().join("chunk").unwrap(),
+                headers: HeaderMap::new(),
+                max_response_bytes: LIMIT,
+            })
+            .await;
+        assert_eq!(server.finish().len(), 1);
+        let error = result
+            .err()
+            .expect("chunk body must be rejected")
+            .into_chunk_error("test".into());
+        match error {
+            GatewayFetchError::RequestBody {
+                status: observed,
+                source,
+                ..
+            } => {
+                assert!(!oversized);
+                assert_eq!(observed, status);
+                assert!(!source.is_timeout(), "the peer closed the incomplete body");
+            }
+            GatewayFetchError::ResponseTooLarge {
+                status: observed,
+                limit,
+                ..
+            } => {
+                assert!(oversized);
+                assert_eq!(observed, status);
+                assert_eq!(limit, LIMIT);
+            }
+            other => panic!("unexpected chunk error {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn both_clients_reject_wrong_ca_name_and_expired_leaf() {
     for (name, expired, wrong_ca) in [

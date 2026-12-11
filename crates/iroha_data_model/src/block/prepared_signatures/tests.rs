@@ -613,6 +613,9 @@ mod da_policy_tests;
 #[path = "tests/da_commitment_tests.rs"]
 mod da_commitment_tests;
 
+#[path = "tests/pin_intent_tests.rs"]
+mod pin_intent_tests;
+
 #[path = "tests/pulse_inline_tests.rs"]
 mod pulse_inline_tests;
 
@@ -750,6 +753,52 @@ fn prepared_signature_custody_observation_requires_exact_source_and_completed_ow
     assert_eq!(pool.reserved_bytes(), 0);
     drop(foreign_source);
     assert_eq!(foreign.reserved_bytes(), 0);
+}
+
+#[test]
+fn shared_input_borrow_keeps_every_custody_verdict_and_source_refusal() {
+    let pool = AllocationBudget::new(1024 * 1024);
+    let untrusted = fixture(4);
+    let (source, span) = source_for(&untrusted, &pool);
+    let (copy, _) = source_for(&untrusted, &pool);
+    let mut decoder = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
+    let limits = norito::canonical_decode_limits(span.end - span.start);
+    let verdicts = |decoder: &PreparedSignedBlockSignaturesDecode, block: &SignedBlock| {
+        (
+            decoder.retains_signature_custody(&source, block).unwrap(),
+            decoder
+                .retains_npos_penalty_action_custody(&source, block)
+                .unwrap(),
+            decoder
+                .retains_parent_service_custody(&source, block)
+                .unwrap(),
+        )
+    };
+    let (original, shared) =
+        PreparedSignedBlockSignaturesDecode::with_input_borrow(&source, || {
+            let original = decoder.decode(&source, span, limits).unwrap();
+            let shared = (
+                verdicts(&decoder, &original),
+                verdicts(&decoder, &untrusted),
+            );
+            // Another allocation with equal bytes is still refused inside the borrow.
+            assert!(matches!(
+                decoder.retains_signature_custody(&copy, &original),
+                Err(PreparedSignatureBlockError::SourceChanged)
+            ));
+            (original, shared)
+        });
+    assert_eq!(
+        shared,
+        (
+            verdicts(&decoder, &original),
+            verdicts(&decoder, &untrusted)
+        )
+    );
+    assert_eq!(shared.0, (true, true, true));
+    assert!(!shared.1.0);
+    drop(original);
+    drop(decoder);
 }
 
 mod penalty_action_tests;

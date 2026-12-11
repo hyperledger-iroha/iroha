@@ -45,6 +45,126 @@ fn slash_observability_hash(
     ))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Canonical event-buffer encodings performed by surface captures on this thread.
+    static EXTERNAL_EVENT_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Digest of the undelivered external events, plus the immutable payloads it hashed.
+///
+/// Equality compares only the digest, exactly as before. A first capture retains a
+/// handle to every shared data payload it encoded and a copy of every time event. A
+/// later capture against that seal skips re-encoding only when it proves it sees the
+/// same contents: the same length, every data element's physical payload the retained
+/// one, every time element equal to the retained copy, no active Norito meter and an
+/// unchanged archive cap. A `SharedDataEvent` grants no mutable access and the retained
+/// handle keeps its allocation alive, so equal payload addresses imply equal canonical
+/// bytes; a time event is two plain integers whose derived equality is its encoding.
+/// Any other element kind or difference recomputes the original digest, with the
+/// original verdict and error.
+#[derive(Debug)]
+struct ExternalEventSeal {
+    digest: Hash,
+    retained: Option<RetainedEventPayloads>,
+}
+
+/// Exact elements of one hashed event buffer and the codec cap it was hashed under.
+#[derive(Debug)]
+struct RetainedEventPayloads {
+    archive_limit: u64,
+    payloads: Vec<RetainedEvent>,
+}
+
+/// One retained element: data by physical payload, time by value.
+#[derive(Debug)]
+enum RetainedEvent {
+    Data(SharedDataEvent),
+    Time(iroha_data_model::events::time::TimeEvent),
+}
+
+impl RetainedEvent {
+    fn of(event: &EventBox) -> Option<Self> {
+        match event {
+            EventBox::Data(event) => Some(Self::Data(event.clone())),
+            EventBox::Time(event) => Some(Self::Time(*event)),
+            _ => None,
+        }
+    }
+
+    fn is_same(&self, event: &EventBox) -> bool {
+        match (self, event) {
+            (Self::Data(retained), EventBox::Data(event)) => {
+                let retained: &iroha_data_model::events::data::DataEvent = retained.as_ref();
+                std::ptr::eq(retained, event.as_ref())
+            }
+            (Self::Time(retained), EventBox::Time(event)) => retained == event,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq for ExternalEventSeal {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
+impl ExternalEventSeal {
+    /// Hash the block's complete event buffer as the original `Vec` value.
+    fn capture(block: &StateBlock<'_>, prior: Option<&Self>) -> Result<Self, String> {
+        let events = &block.world.external_event_buf;
+        if let Some(prior) = prior
+            && prior.hashed_same_payloads(events)
+        {
+            return Ok(Self {
+                digest: prior.digest,
+                retained: None,
+            });
+        }
+        #[cfg(test)]
+        EXTERNAL_EVENT_DIGESTS.with(|count| count.set(count.get() + 1));
+        let digest = hash_value(events)?;
+        // Only a first capture becomes a reference seal; comparison captures are discarded.
+        let retained = prior
+            .is_none()
+            .then(|| RetainedEventPayloads::retain(events))
+            .flatten();
+        Ok(Self { digest, retained })
+    }
+
+    fn hashed_same_payloads(&self, events: &[EventBox]) -> bool {
+        let Some(retained) = self.retained.as_ref() else {
+            return false;
+        };
+        retained.archive_limit == norito::core::max_archive_len()
+            && !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active()
+            && retained.payloads.len() == events.len()
+            && retained
+                .payloads
+                .iter()
+                .zip(events)
+                .all(|(retained, event)| retained.is_same(event))
+    }
+}
+
+impl RetainedEventPayloads {
+    /// Retention is optional: any other element kind or an unavailable scratch vector
+    /// leaves only the digest, and later captures recompute it.
+    fn retain(events: &[EventBox]) -> Option<Self> {
+        let mut payloads = Vec::new();
+        payloads.try_reserve_exact(events.len()).ok()?;
+        for event in events {
+            payloads.push(RetainedEvent::of(event)?);
+        }
+        Some(Self {
+            archive_limit: norito::core::max_archive_len(),
+            payloads,
+        })
+    }
+}
+
 /// Move-only comparison surface for one actual execution carrier.
 #[derive(Debug, PartialEq)]
 pub(in crate::state) struct FinalizedPublicationSurface {
@@ -67,7 +187,7 @@ pub(in crate::state) struct FinalizedPublicationSurface {
     world: WorldPublicationDelta,
     world_journals: Vec<mv::BlockPublicationIdentity>,
     world_dataspaces: DataSpaceCatalog,
-    external_events: Hash,
+    external_events: ExternalEventSeal,
     header: BlockHeader,
     previous_topology: Vec<PeerId>,
     next_topology: Vec<PeerId>,
@@ -253,6 +373,15 @@ impl FinalizedPublicationSurface {
     /// Capture actual journals and deferred effects before or after metadata.
     /// Event bytes remain separate because they are outside the World journals.
     pub(in crate::state) fn capture(block: &StateBlock<'_>) -> Result<Self, String> {
+        Self::capture_against(block, None)
+    }
+
+    /// A comparison capture may reuse `reference`'s event digest only for provably the
+    /// same immutable event payloads; every other field is captured as before.
+    fn capture_against(
+        block: &StateBlock<'_>,
+        reference: Option<&ExternalEventSeal>,
+    ) -> Result<Self, String> {
         let expected = block.state_ref;
         let mode = block.block_hashes.mode;
         if !block.transactions.belongs_to(&expected.transactions)
@@ -345,7 +474,7 @@ impl FinalizedPublicationSurface {
             world: block.world.publication_state_delta()?,
             world_journals,
             world_dataspaces: block.world.dataspace_catalog.clone(),
-            external_events: hash_value(&block.world.external_event_buf)?,
+            external_events: ExternalEventSeal::capture(block, reference)?,
             header: block._curr_block,
             previous_topology: block.prev_commit_topology.get().clone(),
             next_topology: block.commit_topology.get().clone(),
@@ -398,7 +527,7 @@ impl FinalizedPublicationSurface {
 
     /// Reject any change to the original prepared journals or deferred effects.
     pub(in crate::state) fn verify(&self, block: &StateBlock<'_>) -> Result<(), String> {
-        if *self != Self::capture(block)? {
+        if *self != Self::capture_against(block, Some(&self.external_events))? {
             return Err("finalized execution publication surface changed".into());
         }
         Ok(())
@@ -573,6 +702,134 @@ mod tests {
             checkpoint,
             crate::snapshot::canonical_staged_state_snapshot_hash(&block)
         );
+        assert!(surface.verify(&block).is_err());
+    }
+
+    fn data_event(flag: &str) -> EventBox {
+        use iroha_data_model::events::data::prelude::{DataEvent, DomainEvent, MetadataChanged};
+        EventBox::Data(SharedDataEvent::from(DataEvent::Domain(
+            DomainEvent::MetadataInserted(MetadataChanged {
+                target: iroha_model_base::domain::DomainId::try_new("wonderland", "universal")
+                    .expect("domain id"),
+                key: "flag".parse().expect("metadata key"),
+                value: iroha_primitives::json::Json::from(norito::json!(flag)),
+            }),
+        )))
+    }
+
+    fn time_event(since_ms: u64) -> EventBox {
+        use iroha_data_model::events::time::{TimeEvent, TimeInterval};
+        EventBox::Time(TimeEvent {
+            interval: TimeInterval {
+                since_ms,
+                length_ms: 1,
+            },
+        })
+    }
+
+    fn event_digests_during(check: impl FnOnce()) -> usize {
+        let before = EXTERNAL_EVENT_DIGESTS.with(std::cell::Cell::get);
+        check();
+        EXTERNAL_EVENT_DIGESTS.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn external_event_digest_is_reused_only_for_the_same_retained_payloads() {
+        use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+        let state = state();
+        let mut block = state.block(header());
+        // The execution order: the block's time event, then the data events.
+        block.world.external_event_buf = vec![time_event(7), data_event("a"), data_event("b")];
+        let original = block.world.external_event_buf.clone();
+        let surface = FinalizedPublicationSurface::capture(&block).unwrap();
+        assert_eq!(
+            surface.external_events.digest,
+            hash_value(&block.world.external_event_buf).unwrap(),
+            "the retained seal keeps the original digest"
+        );
+        // The same physical payloads: no second encoding, same verdict.
+        assert_eq!(event_digests_during(|| surface.verify(&block).unwrap()), 0);
+        // An equal value in another allocation is recomputed and still accepted.
+        block.world.external_event_buf[1] = data_event("a");
+        assert_eq!(event_digests_during(|| surface.verify(&block).unwrap()), 1);
+        block.world.external_event_buf[1] = original[1].clone();
+        assert_eq!(event_digests_during(|| surface.verify(&block).unwrap()), 0);
+        // An equal time event is the same canonical value.
+        block.world.external_event_buf[0] = time_event(7);
+        assert_eq!(event_digests_during(|| surface.verify(&block).unwrap()), 0);
+        // A changed time or data value, an extra element and another kind are all refused.
+        block.world.external_event_buf[0] = time_event(8);
+        assert_eq!(
+            event_digests_during(|| assert!(surface.verify(&block).is_err())),
+            1
+        );
+        block.world.external_event_buf[0] = original[0].clone();
+        block.world.external_event_buf[2] = data_event("c");
+        assert_eq!(
+            event_digests_during(|| assert!(surface.verify(&block).is_err())),
+            1
+        );
+        block.world.external_event_buf[2] = original[2].clone();
+        block.world.external_event_buf.push(original[0].clone());
+        assert_eq!(
+            event_digests_during(|| assert!(surface.verify(&block).is_err())),
+            1
+        );
+        block.world.external_event_buf.pop();
+        block.world.external_event_buf.push(
+            BlockEvent {
+                header: header(),
+                status: BlockStatus::Applied,
+            }
+            .into(),
+        );
+        assert_eq!(
+            event_digests_during(|| assert!(surface.verify(&block).is_err())),
+            1
+        );
+        block.world.external_event_buf.pop();
+        assert_eq!(event_digests_during(|| surface.verify(&block).unwrap()), 0);
+        // An active encode meter owes the original metered traversal.
+        with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_frame_bytes: 1 << 28,
+                max_byte_visits: usize::MAX,
+                max_operations: usize::MAX,
+                max_depth: 256,
+            },
+            || {
+                assert_eq!(event_digests_during(|| surface.verify(&block).unwrap()), 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        // A comparison capture never becomes a reference seal.
+        let comparison =
+            FinalizedPublicationSurface::capture_against(&block, Some(&surface.external_events))
+                .unwrap();
+        assert!(comparison.external_events.retained.is_none());
+        assert_eq!(comparison, surface);
+    }
+
+    #[test]
+    fn external_event_seal_without_retainable_payloads_always_recomputes() {
+        let state = state();
+        let mut block = state.block(header());
+        block.world.external_event_buf = vec![
+            data_event("a"),
+            BlockEvent {
+                header: header(),
+                status: BlockStatus::Applied,
+            }
+            .into(),
+        ];
+        let surface = FinalizedPublicationSurface::capture(&block).unwrap();
+        assert!(surface.external_events.retained.is_none());
+        assert_eq!(event_digests_during(|| surface.verify(&block).unwrap()), 1);
+        // Empty buffers retain an empty identity and compare without encoding.
+        block.world.external_event_buf.clear();
+        let empty = FinalizedPublicationSurface::capture(&block).unwrap();
+        assert_eq!(event_digests_during(|| empty.verify(&block).unwrap()), 0);
         assert!(surface.verify(&block).is_err());
     }
 

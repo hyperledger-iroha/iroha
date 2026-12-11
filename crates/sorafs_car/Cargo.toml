@@ -11,22 +11,22 @@ description = "Planning utilities for assembling CARv2 archives for SoraFS."
 default = []
 dev-tools = []
 manifest = [
+    "dep:iroha_primitives",
     "dep:sorafs_manifest",
     "dep:iroha_data_model",
     "dep:iroha_crypto",
     "dep:ed25519-dalek",
     "dep:httpdate",
     "dep:url",
-    "dep:rustls",
     "dep:zstd",
     "dep:toml",
 ]
 da_harness = [
     "manifest",
+    "dep:iroha_model_base",
     "dep:eyre",
     "dep:clap",
     "dep:iroha_crypto",
-    "dep:iroha_primitives",
 ]
 cli = [
     "dep:iroha_model_base",
@@ -35,13 +35,12 @@ cli = [
     "dep:ed25519-dalek",
     "dep:iroha_crypto",
     "dep:iroha_data_model",
-    "dep:iroha_primitives",
     "dep:eyre",
     "dep:clap",
 ]
 fetch_cli = ["cli"]
 [dependencies]
-rustls = { workspace = true, optional = true, features = ["ring"] }
+rustls = { workspace = true }
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true, optional = true }
 iroha_service_model = { workspace = true }
@@ -75,7 +74,7 @@ rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14.5", default-features = false, features = ["crypto", "ring"] }
-tokio-rustls = { workspace = true, features = ["ring"] }
+tokio-rustls = { workspace = true }
 iroha_model_base = { workspace = true }
 assert_cmd = "2.1.1"
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util", "net", "io-util"] }
@@ -136,3 +135,9 @@ required-features = ["cli", "dev-tools", "da_harness"]
 name = "sorafs_fetch_cli"
 path = "tests/sorafs_fetch_cli.rs"
 required-features = ["cli"]
+
+[lints.clippy]
+# Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the
+# flagged sites and remove each allow.
+chunks_exact_to_as_chunks = "allow"
+unnecessary_sort_by = "allow"

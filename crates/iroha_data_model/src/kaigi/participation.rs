@@ -315,12 +315,17 @@ impl KaigiPrivateParticipationLedgerV1 {
 mod tests {
     use super::*;
 
-    fn subject(value: u64) -> AccountId {
-        let pair = iroha_crypto::KeyPair::from_seed(
+    fn subject_key(value: u64) -> iroha_crypto::PublicKey {
+        iroha_crypto::KeyPair::from_seed(
             value.to_le_bytes().to_vec(),
             iroha_crypto::Algorithm::Ed25519,
-        );
-        AccountId::new(pair.public_key().clone())
+        )
+        .public_key()
+        .clone()
+    }
+
+    fn subject(value: u64) -> AccountId {
+        AccountId::new(subject_key(value))
     }
     fn commitment(value: u8) -> KaigiAuthorizationScalarV1 {
         KaigiAuthorizationScalarV1::from_le_bytes([value; 32]).expect("canonical scalar")
@@ -446,9 +451,7 @@ mod tests {
         use crate::account::{MultisigMember, MultisigPolicy};
 
         let members: Vec<_> = (1..=24)
-            .map(|seed| {
-                MultisigMember::new(subject(seed).expect_single_signatory().clone(), 1).unwrap()
-            })
+            .map(|seed| MultisigMember::new(subject_key(seed), 1).unwrap())
             .collect();
         let policy = MultisigPolicy::new(2, members).unwrap();
         let original = AccountId::new_multisig(policy.clone());

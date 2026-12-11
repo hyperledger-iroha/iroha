@@ -11,10 +11,12 @@ Source baseline: `22b4689e6b`.
 
 [governance_pipeline.md](governance_pipeline.md) inventories the timed-OVN and
 Parliament TLE implementation still in source. This document specifies its
-replacement. The first release has one canonical V1 ballot: retire timed-OVN,
-the Parliament TLE and their schemas, workers, configuration and clients
-together. Do not introduce a V2, dual operation, compatibility decoders, an
-old-ballot fallback or a migration prerequisite.
+replacement. There is one canonical anonymous ballot: no second anonymous
+version, no compatibility decoder between the two ballots, no old-ballot
+fallback and no attempt that mixes them. How the replacement ships, and when
+the timed-OVN definitions are deleted, follows the live-upgrade foundation and
+is fixed in section 12.3, which supersedes every statement below that the two
+change in place in one candidate.
 
 ## 1. Decisions
 
@@ -333,9 +335,9 @@ the opening block, `h_open + 1`, not to `s0`. Closure is due at the first
 block-start pass whose timestamp reaches `t(h_open + 1) + casting_window_ms`.
 `s0` remains the opening anchor for the lift rule.
 
-Invitation and deliberation windows remain height-based in current source.
-Converting them to the millisecond clock belongs to the SCCP-owned governance
-clock work.
+Every lifecycle window of the anonymous family is a millisecond deadline on
+this clock (section 8.1). Baseline attempts keep their height windows until
+their governed retirement (section 12.3).
 
 ```text
 scope = ScopeDigest_P(network_id, proposal_content_digest,
@@ -1243,8 +1245,8 @@ It does not present any roster size as an anonymity guarantee.
 
 ```text
 AcceptingInvitations -> Sealed(R, S >= 3) -> Deliberating -> Reflection
-    -> AwaitingOpening -> Casting [s0, s0 + casting_window_ms) -> Closed
-    -> Approved | Rejected | NoQuorum
+    -> AwaitingOpening -> Casting [s0, t(h_open + 1) + casting_window_ms)
+    -> Closed -> Approved | Rejected | NoQuorum
 AcceptingInvitations -> NoRoster (S < 3 or no roster)     [section 10]
 ```
 
@@ -1261,7 +1263,9 @@ closure outcome is final for that body:
 
 Successful decisions are immutable. Different but semantically equivalent
 proposals remain a potential grinding channel; fingerprints alone do not bound
-it. No `Active` attempt may remain after every legal retry is exhausted.
+it. No `Active` attempt may remain after every legal retry is exhausted, except
+while the one `RejectExhausted` item bound to that exhaustion awaits its pass
+(section 8.1); no registration is valid during that wait.
 
 **Block-start ordering.** Each block-start pass completes due ballot closures
 before allocating newly free casting slots. It then considers eligible openings,
@@ -1270,11 +1274,195 @@ body_role)` order in that same pass. Each transition's position in the pass is
 recorded; section 11's lift rule compares it. [sccp.md](sccp.md) section 4.7
 specifies the full pass, the positions of these items relative to other
 transitions, and the due-work predicate (`governance_due`), which reads the due
-ballot items. The ballot needs exactly these two item kinds.
+ballot items. The ballot itself needs exactly these two item kinds; section 8.1
+fixes the lifecycle items that lead to them.
 
 **Clock rules.** Windows are half-open. Local wall clocks never choose
 consensus outcomes. No external transaction must land at exactly one height.
 There is no node-local consensus toggle.
+
+### 8.1 Anonymous-family lifecycle scheduling
+
+This section fixes the governance-clock lifecycle of the anonymous family
+(section 12.3): its transactions, the block-start items that
+[sccp.md](sccp.md) section 4.7 leaves to Parliament (G1 and G2a ranks 0–2),
+their deadlines and costs, and the State a restored attempt must have. It was
+reviewed with Codex (`gpt-6-astra`, read-only) on 2026-11-11. Baseline attempts
+keep their transaction-driven transitions and height windows (section 12.3).
+
+**Transactions record facts and intents.** A transaction executes after the
+pass of its block `B` and reads `t(B)`. It never changes an attempt's status or
+stage, seals a body, opens or closes a ballot, or takes an anchor.
+
+| Transaction | Authority | Valid when | Records |
+| --- | --- | --- | --- |
+| Attempt creation (own interface) | Any signer | Below the admission cap (section 9) | The attempt at `Qualification`, with `StartQualification` due at `t(B)` |
+| `EscalateRisk { target }` | `CanManageParliament` | Before the risk lock | The higher tier |
+| `CloseQualificationEarly` | `CanManageParliament` | Qualification started and not ended; no earlier intent | `early_close_ms = t(B)` |
+| `ClosePhaseEarly { body_instance_id, phase }` | `CanManageParliament` | The body is current and in exactly `phase`, Orientation to Deliberation; no earlier intent for that phase | `early_close_ms = t(B)` of that phase |
+| `RegisterInitialSortition` | Any signer | At the first body's stage, before any generation | The initial generation: every required body but the Confirmation Jury; it locks the risk tier |
+| `RegisterSortitionRetry` | Any signer | Some body's active generation ended `NoRoster`, at a height above that generation's registration | The next generation of every such body together |
+| `RecordInvitationResponse` | The invited account | Its generation drew and `t(B) < invitation_close_ms`; one response per assignment | A decline, or acceptance of a public seat |
+| `RegisterParliamentCredential` (own interface) | The invited account | As above, for a binding seat | Acceptance with its credential (section 3.2) |
+| `RecordAttemptAbsence` | The seat's account | A current, sealed public body, before any endorsement in that body and before its decision; once Reflection starts, `t(B) < finding_close_ms` | The exclusion |
+| `EndorsePublicFinding { root }` | The seat's account, not excluded | A public body in Reflection, `t(B) < finding_close_ms`, before its decision; one endorsement per seat | The endorsement |
+
+- **Registration is inclusion-derived.** Neither registration carries a
+  payload: Core derives the generation from committed State and the containing
+  height `h`. The snapshot is every eligible citizen under the frozen bond
+  threshold, less every sealed Policy Jury member for a Confirmation Jury. Each
+  body takes its next sequence and its frozen seat target, and the generation
+  takes the first native pulse height at or above `max(h + d, g + 1)` (section
+  9). It is therefore valid at every height that meets its condition.
+- **Capacity evidence.** A generation that includes a binding jury and whose
+  snapshot holds fewer than three citizens is recorded as capacity evidence:
+  every body of it ends `NoRoster` (`InsufficientElectorate`). It records its
+  derived slot and counts as a generation for sequences, slots and redraw
+  units, but it awaits no pulse and reserves or consumes none. If it exhausts
+  a budget, `RejectExhausted` falls due at `t(B)`, and no registration is
+  valid while that item waits. A generation without a binding jury and with an
+  empty snapshot is refused. Drivers do not resubmit a registration that would
+  only record evidence while citizenship is unchanged.
+- **No due work waits on a transaction.** An attempt that waits for a
+  registration advertises no due item; a keeper, a juror or anyone else submits
+  it.
+- **Early close.** Only `CanManageParliament` may shorten Qualification or a
+  deliberation phase, and only by one phase per intent. The intent names the
+  exact phase it closes and is refused once the body has left it. There is no
+  route exception: the deadlines below keep every attempt live without any
+  manager. Reflection and casting are never shortened.
+- **Decisive facts of a public body.** With `S` sealed seats, `Q = ceil(2S/3)`.
+  The endorsement that brings one root to `Q` freezes that root and its `Q`
+  endorsing assignments as the witness. An absence or endorsement after which
+  the strongest root plus the seats neither excluded nor endorsing is below `Q`
+  makes the quorum unreachable, which an absence can do before Reflection.
+  Either fact decides the body: later absences and endorsements are refused and
+  its conclusion is due at `t(B)`. A quorum decided in time stays decided when
+  its conclusion runs after the window has closed.
+
+**Block-start items.** Every processed G1–G3 item takes the anchor `A = (h,
+position, t(B))` of its block. Within equal `due_ms` and rank, item keys
+compare lexicographically; `body` is the body role's canonical index, and the
+assigned kind values place an attempt-level item before the body items of its
+attempt.
+
+| Step | Item | Due | Key | Cost | Effect |
+| --- | --- | --- | --- | --- | --- |
+| Prelude | `EstablishCastingClock` | Every casting window opened in the parent block | `(governance_attempt_id, body)` | None | `closing_ms = t(B) + casting_window_ms`, at `h_open + 1`; mandatory, unpositioned and outside the budget (at most `K` per block) |
+| G1 | `DrawGeneration` | B carries its exact-slot pulse at `h = slot`, or that pulse was committed at `slot < h` and this generation has not consumed it | `(slot, governance_attempt_id)` | 32 | Consume the pulse for this generation; draw every body of it in pipeline order; `invitation_close_ms = A.t + invitation_window_ms` |
+| G2a rank 0 | `StartQualification` | Creation's `t(B)` | `(attempt, 0)` | 1 | `qualification_due_ms = A.t + qualification_window_ms` |
+| G2a rank 0 | `EndQualification` | `min(qualification_due_ms, early_close_ms)` | `(attempt, 1)` | 1 | The stage moves to the first required body |
+| G2a rank 0 | `AdvancePhase` | `min(phase_due_ms, early_close_ms)` of the current body | `(attempt, 2, body)` | 1 | The next phase, entered at `A` |
+| G2a rank 1 | `RejectExhausted` | The `t(B)` of the capacity evidence that exhausted a budget | `(attempt, 0)` | 1 | The attempt is rejected |
+| G2a rank 1 | `CloseInvitations` | `invitation_close_ms` | `(attempt, 1, body)` | 8 | Seal and publish, or `NoRoster` |
+| G2a rank 2 | `ConcludeFinding` | `min(finding_close_ms, decided_ms)` | `(attempt, 0, body)` | 1 | The witness becomes the body's result, or the attempt is rejected |
+| G2b rank 4 | `CloseBallot` | `closing_ms` (section 3.4) | [sccp.md](sccp.md) section 4.7.2 | 16 | The closure record decides. A narrow Policy approval registers the Confirmation generation atomically and moves the stage to the Confirmation Jury, or ends the attempt `ConfirmationJuryCapacityUnavailable` |
+| G2c rank 5 | `OpenBallot` | `opening_at_ms`, while fewer than `K` casting windows are open | [sccp.md](sccp.md) section 4.7.2 | 2 | Casting opens at `s0 = A` |
+| G3 | Enactment | `enact_not_before_ms` of a production certificate | [sccp.md](sccp.md) section 4.7.2 | 4 | Rollback-isolated execution |
+
+- **Draws and pulses.** G1 first consumes the height-progress ticket (section
+  9), then the due draws in key order. For admission, an awaiting generation
+  at `slot = h` counts as potential due work, and K4 of [sccp.md](sccp.md)
+  section 4.7.4 additionally requires the candidate block to carry its
+  authenticated exact-slot pulse. A pulse may serve the generations of several
+  attempts; each generation consumes it once. A budget deferral or a restart
+  only delays consumption; no pulse is produced late, and a slot that passed
+  without its pulse is not due.
+- **Allocation.** A draw ranks each body's candidates (section 9) and invites
+  `min(target, candidates)` primaries and `min(alternate_cap, candidates -
+  primaries)` alternates per body, using the frozen target and alternate cap; a
+  citizen is invited at most once per body. The cross-body cap is the smallest
+  one, at most the frozen `max_cross_body_assignment_cap` and the number of
+  bodies drawn, under which any such allocation exists; the generation records
+  it. At that cap the allocation is the baseline draw's load-balanced selection
+  when that succeeds; otherwise every body's invitations are matched together
+  by augmenting paths in rank order, and each body takes its best-ranked
+  matched candidates as primaries. A generation that admits no allocation
+  under that bound consumes its pulse and ends every body of it `NoRoster`
+  (`AllocationInfeasible`). If a failed body has reached
+  `max_sortition_retries`, or the proposal-wide redraw count has reached
+  `max_randomness_redraws`, the same `DrawGeneration` rejects the attempt.
+- **One live occurrence per key.** An attempt has one qualification, one
+  current phase per body, one drawn election per body and one decision per
+  public body. An item names the occurrence that made it due: `AdvancePhase`
+  the phase it ends, `CloseInvitations` its election, `ConcludeFinding` its
+  body instance and `RejectExhausted` the slot of its evidence; an item whose
+  occurrence has passed is refused. When an item ends an attempt, the
+  attempt's other occurrences lapse: they are neither processed nor charged,
+  and a terminal attempt has no due item. A deadline that cannot be expressed
+  refuses the transition that would set it.
+- **Costs.** The costs are fixed per kind. The largest Parliament item is a
+  complete generation draw, so the minimum budget of [sccp.md](sccp.md)
+  section 4.7.2 stays 43 units; the prelude is outside it. Resource
+  qualification (section 5) measures each kind against its cost.
+
+**Anchors and deadlines.** Each deadline is fixed once, from the anchor that
+starts its wait, and never moves. An early-close intent is stored beside the
+deadline and never changes it.
+
+- `StartQualification` at `A`: `qualification_due_ms = A.t +
+  qualification_window_ms`.
+- `DrawGeneration` at `A`: every drawn body's `invitation_close_ms = A.t +
+  invitation_window_ms`.
+- **Orientation** starts at the anchor of the item that makes a body both
+  current and sealed: its own `CloseInvitations` when its stage is current,
+  or `EndQualification` or the previous body's conclusion when the body is
+  already sealed. Its `phase_due_ms = A.t + orientation_window_ms`.
+- `AdvancePhase` into Evidence, Questions, Responses or Deliberation at `A`:
+  `phase_due_ms = A.t + window`. Each phase is anchored at its actual entry,
+  so closing one phase early never lengthens the next.
+- `AdvancePhase` into Reflection at `A`: a public body's `finding_close_ms =
+  A.t + public_finding_window_ms`; a binding jury's `opening_at_ms = max(A.t,
+  sealed_at.t + vote_notice_ms)` (section 3.4).
+- A certifying `CloseBallot` at `A` of a production attempt:
+  `enact_not_before_ms = A.t + enactment_delay_ms`. A zero delay lets G3 of
+  the same pass enact it. A candidate-testing certificate is a terminal
+  outcome with no enactment item (section 12.3).
+- **The Confirmation Jury** starts Orientation at its own `CloseInvitations`:
+  the closure that admitted it already made its stage current.
+- A public body's conclusion keeps its anchor; when the next body is already
+  sealed, its Orientation starts there.
+
+An item that a transition makes due in its own segment or an earlier one
+waits for the next pass ([sccp.md](sccp.md) section 4.7.2): an overdue body
+advances one phase per pass. A Reflection entry whose `opening_at_ms` has been
+reached opens its ballot in G2c of the same pass.
+
+**Election outcomes.** `CloseInvitations` seats the accepted primaries in rank
+order, then the accepted alternates in rank order, up to the frozen target. A
+binding jury needs `S >= 3` and seals its credential list with the roster
+(section 3.3); a Confirmation Jury's seats are disjoint from the sealed Policy
+Jury's. An empty roster, or a binding roster below three, ends the body
+`NoRoster`. When that body's sequence has reached `max_sortition_retries`, or
+the proposal-wide redraw count has reached `max_randomness_redraws`, the same
+item rejects the attempt; otherwise the next retry redraws every `NoRoster`
+body together. Unseated candidates are released (section 10).
+
+**Redraw budget.** The first generation of a sequence-zero attempt is the
+baseline. Every later generation, capacity evidence included, consumes one
+unit: retries, the Confirmation generation and every generation of a successor
+attempt, which starts from its predecessor's count. There is no ballot retry,
+so no ballot consumes a unit.
+
+**Restore.** A restored attempt is one these rules produce. In particular its
+generations take strictly increasing slots derived from their request heights;
+each retry holds exactly the bodies whose elections had ended without a roster
+when it was registered; a narrow Policy approval of an active attempt has its
+Confirmation generation; its deadlines and due times recompute exactly from
+their anchors, recorded intents and decisive facts, and the frozen parameters;
+each drawn body's plan is the draw of its snapshot and pulse; each sealed body
+is the roster of its accepted responses with a root over its preimage; a
+public body's record is empty before its Orientation and ends at its first
+decisive fact, recorded at or after its Orientation, before its finding window
+closed and, for an endorsement, in Reflection; no phase of a body is entered at
+or after its conclusion; each result is the recorded decision of its body, a
+ballot one opened after its jury's Reflection and notice; every anchor an item,
+closure or rejection was checked at expresses its deadlines, and every recorded
+block time lies on one chain (one time per height, never earlier at a later
+height); at most one occurrence of each
+key is live; a terminal attempt has no live occurrence; an exhausted active
+attempt is exactly one whose `RejectExhausted` awaits; and its redraw count
+stays within the frozen ceiling.
 
 ## 9. Sortition waits belong to governance
 
@@ -1363,7 +1551,10 @@ also remain.
 
 **Requirements on the governance clock.** [sccp.md](sccp.md) section 4.7 owns
 the governance clock, the due predicate, the progress invariant and their
-wording. The ballot requires the following of them. None is implemented.
+wording. The ballot requires the following of them. The positioned pass
+(section 12.3, slice 3) implements the progress ticket, the exact-pulse draw,
+late processing and the casting clock, and attempt creation enforces the
+admission cap. The latency bound waits for qualification.
 
 - **Bounded progress to the slot.** A governance progress item
   `AdvanceToNativeSlot` exists for the nearest admitted future slot. Its
@@ -1371,11 +1562,10 @@ wording. The ballot requires the following of them. None is implemented.
   Each ordinary or keepalive block consumes the current progress ticket and
   decreases the potential. A successor ticket is created only while the target
   is still in the future. Requests coalesce, so at most one advancing ticket
-  exists per height. The SCCP progress invariant, which today is consume or
-  terminalize, must be amended in `sccp.md` to permit this strictly
-  decreasing, admission-bounded potential. `sccp.md` still states the
-  consume-or-terminalize invariant and describes the latency function as a
-  configured total with a single sortition-retry generation. Changing them is
+  exists per height. The SCCP progress invariant ([sccp.md](sccp.md) section
+  4.7.3) permits this strictly decreasing, admission-bounded potential beside
+  consume or terminalize. `sccp.md` still describes the latency function as a
+  configured total with a single sortition-retry generation; changing that is
   SCCP-owned work.
 - **At the target.** Only the exact authenticated native pulse permits
   drawing. A missing pulse produces no continuing keepalive loop. Parliament
@@ -1710,7 +1900,8 @@ Keep beacon machinery still required for consensus or sortition.
    - Torii, CLI and the canonical SDKs (Kotlin owns JVM and mobile);
    - the wallet disclosure.
 
-   Retire section 12.1 in the same candidate. Introduce no Wasm target.
+   Restrict section 12.1 by the change set that activates the ballot, and
+   delete it as section 12.3 allows. Introduce no Wasm target.
 5. **Model and qualify.** Revise the TLA+ model (section 13), then complete
    proof review, adversarial lifecycle and load tests, real-peer restart and
    rollback, SDK parity and release evidence. Update public documentation in
@@ -1719,7 +1910,570 @@ Keep beacon machinery still required for consensus or sortition.
 Hardware acceleration may speed up identical deterministic verification. It
 cannot choose a different relation, result, charge or acceptance rule.
 
+### 12.3 Shipping under the live-upgrade foundation
+
+Reconciliation of 2026-11-11, reviewed with Codex (`gpt-6-astra`, read-only)
+and confirmed by the owner the same day. Sections 12.1 and 12.2 predate the
+live-upgrade foundation ([live_runtime_upgrades.md](live_runtime_upgrades.md)),
+which Taira has adopted. Where they conflict, this section governs.
+
+**What is frozen.** The baseline catalog
+(`specs/runtime_baseline_catalog.json`) contains the timed-OVN Parliament:
+the interfaces `iroha.governance.parliament.attempt.create.v1` and
+`iroha.governance.parliament.transition.submit.v1`, and the storage
+`world.parliament_attempts`, `world.timed_ovn_evidence` and the four
+`world.tle_*` tables. Their instruction layouts are pinned
+(`runtime_baseline_instruction_layouts.tsv`), a release must restore the
+values a running network stored under them, and the threshold-key lifecycle
+keeps its three actions. A definition's encoding and semantics never change
+while a selection contains it, so none of this changes in place: not the
+transition enum, not the attempt State, not the 32-byte roster root or the
+`BodyInstanceId` derivation of a baseline attempt. Regenerating the pin
+migrates nothing.
+
+**What ships.** The anonymous ballot is its own definition family, published
+as release additions and activated by a governed change set:
+
+| Kind | Definition |
+| --- | --- |
+| Interface | `iroha.governance.parliament.anonymous.attempt.create.v1` |
+| Interface | `iroha.governance.parliament.anonymous.runtime_upgrade.create.v1` |
+| Interface | `iroha.governance.parliament.anonymous.transition.submit.v1` |
+| Interface | `iroha.governance.parliament.credential.register.v1` (section 3.2) |
+| Storage | `world.parliament_anonymous_attempts`: the purpose-bound reducer State, policy snapshot and certificate of an attempt |
+| Storage | `world.parliament_anonymous_registrations`: the compact credential of each accepted assignment with the locator of the signed input that carried its proof |
+| Storage | `world.parliament_anonymous_boards`: seal, anchors, casting clock, corpus and closure record of each sealed binding body |
+| Storage | `world.parliament_anonymous_due`: the due index, each nonterminal attempt with the scopes of its boards |
+| Storage | `world.parliament_anonymous_runtime_enactments` holds the committed terminal G3 receipts |
+| Services | The block-start items (seal publication, casting clock, closures, openings), the signerless ballot entrypoint and the committed outputs, including `parliament_runtime_enactment_result_v1` |
+
+- **No switch of a baseline attempt.** An attempt created through the baseline
+  interface keeps its reducer, with its timed ballots and TLE sessions. An
+  anonymous attempt has its own State from creation. The 64-byte roster root,
+  the changed `BodyInstanceId` derivation and the closure-record certificate
+  binding of sections 3.3 and 3.8 belong to the anonymous family only.
+- **Purpose.** Every anonymous attempt records why it may exist: candidate
+  testing under the network's original genesis policy, production under the
+  owner's recorded qualification, or production under one deployment's
+  network-bootstrap authority (`NetworkBootstrap`, owner decision of
+  2026-12-02 for Taira only). The purpose travels into its certificate. A
+  candidate certificate is never enacted as a production effect and never makes
+  `parliament_binding_ballot_available()` true. A network-bootstrap purpose
+  names the owner authorization digest the release compiles, decides runtime
+  upgrades only, and is not a qualification: it leaves
+  `PARLIAMENT_BALLOT_QUALIFICATION_V1` unset and SCCP's gate closed.
+- **Inactive means absent.** Until a change set activates the family, its
+  instructions resolve as inactive, its tables stay empty and out of snapshots,
+  no block-start item exists, and a block that carries an anonymous-ballot
+  input is invalid, exactly as on a release without it.
+- **Retirement is governed.** The activating change set closes admission of new
+  timed-OVN work. Timed-OVN and Parliament-TLE code, schemas, workers,
+  configuration and clients are deleted once no obligation needs them and the
+  checkpoint startup floor is above their last use
+  ([live_runtime_upgrades.md](live_runtime_upgrades.md) section 7). The two
+  Parliament-TLE actions of the threshold-key lifecycle go the same way, after a
+  beacon-only successor of that interface exists.
+- **Not interim.** Openings and closures run only in the positioned block-start
+  pass ([sccp.md](sccp.md) section 4.7). The existing permissionless transition
+  driver is never used for them: its positions cannot serve the lift rule of
+  section 11.
+
+**Order.** Each slice leaves the tree compiling and tested; the family is
+activatable only after the fourth.
+
+1. Successor contracts and purpose isolation: the family's instruction
+   payloads, persisted records, identities and certificate, and a separate
+   reducer; candidate certificates refused by production enactment.
+2. Registration, seal and restore as one slice: the three tables, the
+   registration adapter (section 3.2) and the credential-aware seal
+   (section 3.3), with the planner predicting what execution applies.
+3. The positioned pass: shared budget and positions, closures before openings,
+   the casting clock of `h_open + 1`, and the seams SCCP waits on.
+4. Signerless execution: admission, block validity, corpus and replay
+   (sections 3.6 and 3.7).
+5. Clients, certificate effects and governed retirement.
+
+**Slice 2: registration, seal and restore.**
+
+- **Proposal digest.** Creation fixes `proposal_digest` of the full canonical
+  proposal in the attempt State, beside the proposal itself (slice 3,
+  "Attempt creation"). Every board of the attempt is sealed with it.
+  A closure record is refused unless it names the attempt's network, proposal
+  digest, and the list digest and profile its jury's seal bound.
+- **Stored credentials.** World keeps exactly one credential per accepted
+  assignment of a binding election. Stored credentials that are not exactly
+  those, or that repeat a seat or commitment, are World's corruption: no
+  registrant is rejected for them. A failure the node cannot decide (its proof
+  profile, a pinned frame or the verifier backend) is never a verdict.
+- **Registration.** `RegisterParliamentCredential` is the only instruction of
+  a direct signed input under the network's candidate-testing selection or
+  its activated network-bootstrap authority, and the registering attempt's own
+  purpose must still hold. Core
+  derives the body from the active election, the assignment from the signing
+  authority's open invitation, and the body context from committed State. It
+  rebuilds the election's registration ledger from the stored records, checks
+  seat and commitment freshness across primaries and alternates before it
+  verifies `pi_reg`, and records the acceptance and the compact credential in
+  one step. The record keeps `(C, auth)` and the locator of the signed input
+  (height, input position, instruction position, entrypoint hash); the proof
+  stays in that input. The executor arms the input's one-use original right
+  before the instruction runs; contracts, callbacks, user executors and
+  batches never arm it, so the instruction is refused there. A refusal the
+  node cannot decide (an unavailable verifier, for example) defers the input
+  and is never committed as a rejection.
+- **Seal.** `CloseInvitations` of a binding jury asks the election's ledger to
+  seal exactly the seated assignments: an accepted alternate who is not seated
+  contributes nothing. The seal's `(R, S, profile_id)` enters the roster root,
+  and the board starts from facts of committed State alone: the attempt's
+  purpose, proposal digest and content identifier, the body instance and
+  roster root, the seal's block time and the jury's frozen ballot policy. A
+  seat without its credential refuses the item and changes nothing. The seal
+  output with the complete canonical list belongs to the positioned pass
+  (slice 3).
+- **Planner.** On the State after the pass's draws, the planner lists an
+  attempt's due items and trial-applies them in pass order to a copy with the
+  same seal step, so a planned seal, `NoRoster`, lapse (an earlier item ended
+  the occurrence or the attempt) or refusal is what execution records for the
+  same credentials. A node that meets a local failure does not plan the item.
+- **Tables.** `world.parliament_anonymous_attempts` maps an attempt to its
+  State; `world.parliament_anonymous_registrations` maps an accepted
+  assignment, whose identifier binds its election and member, to its
+  credential record; `world.parliament_anonymous_boards` maps a ballot scope to
+  its board record. Restore validates each attempt,
+  rebuilds each election's ledger (uniqueness is checked again), requires
+  exactly one credential for every accepted binding assignment and exactly one
+  board for every sealed binding jury, and rebuilds every board, which must be
+  stored under its own scope and whose body instance, roster root and
+  registration mapping must be the ones its attempt and the stored credentials
+  give. Each credential must name the sole instruction of an input executed
+  between its election's draw and its close, at or below the cut's height. A
+  credential or board that belongs to no attempt, or any row of a selection
+  that does not install the family, is refused. Restore checks the current cut
+  and its predecessor; a seal or board the node cannot rebuild defers the
+  restore instead of refusing the tables.
+- **Addition.** The `iroha.governance.parliament.anonymous.v1` release
+  addition holds the family's interfaces and its tables, and its
+  dependencies are exactly the frozen baseline. The release publishes it, but
+  it stays unactivated until the fourth slice, and a root that runs the
+  kernel's lifecycle services profile needs a composition for it first.
+
+**Slice 3: the positioned pass.** Implemented and dispatched: the pass runs
+once at the start of every block of the global chain, and Parliament's items
+run on a root whose selection installs the family and on no other. Its outputs
+are committed as the leading rows of the block result. The real-peer test is
+still open (last bullet).
+
+- **Cursor.** One cursor per block holds the remaining budget and the next
+  position for G1 to G3. It is bound to the block's header and to the World
+  publication it started on, runs the five segments once each in order, and
+  refuses items of another segment, items that are not due and repeated order
+  keys before any of them reaches its owner. An owner's error poisons it: the
+  block is abandoned, items already applied included.
+- **Occurrences.** Each segment's items are listed from the State the earlier
+  segments left and frozen. Immediately before an item is charged, its owner
+  reports it live or lapsed. A lapsed item takes no position and no charge. An
+  opening that finds `K` windows open ends G2c only; exhausting the budget or
+  the output partition ends every later segment and leaves the item due.
+- **Parliament's owner.** Every item is applied in one World transaction over
+  the family's tables, so an attempt, its board and their outputs change
+  together and a refused item changes nothing.
+  - The prelude establishes the clock of every board opened in the parent
+    block, in `(governance_attempt_id, body)` order. A board that opened
+    earlier and has no clock is refused: no block skips the prelude.
+  - A draw consumes the supplied pulse of its exact slot for one generation.
+  - A binding jury's `CloseInvitations` stores the sealed board under its own
+    scope and emits the complete canonical list. A scope that already holds a
+    board refuses the item.
+  - The `AdvancePhase` that enters a binding jury's Reflection fixes the
+    board's opening time in the same item, so G2c of that pass lists it.
+  - A closure closes the board and applies its record to the attempt in one
+    step. The Confirmation snapshot, read only for a narrow Policy approval,
+    is every citizen whose bond is at least the attempt's frozen minimum, in
+    account order.
+  - An opening is listed only while its attempt is active at that jury's
+    stage. The board of an attempt that ended before its ballot opened never
+    opens and never counts as open.
+- **`K`.** A window is open from its opening until its closure is processed.
+  The bound is `max_nonterminal_attempts` of the committed
+  `gov.parliament_ballot` parameter, or of its default while none is
+  committed. A committed value that does not decode or is out of range
+  abandons the block.
+- **Refusals.** An item whose attempt ended or whose occurrence passed lapses.
+  Any other refusal of a listed item is an error of the pass. A refusal the
+  node cannot decide (storage admission, its proof profile, a pinned frame or
+  the verifier backend) defers the block and is never a verdict. Tables that
+  disagree with one another are an error and never a lapse.
+- **Due predicate.** Parliament's terms of `governance_due`
+  ([sccp.md](sccp.md) section 4.7.3) are computed from the same listing: a
+  window opened in the parent block awaits its clock, a generation awaits a
+  slot at or below the height whose pulse is available, the height-progress
+  ticket of the height is due, a lifecycle item or a closure is due, or an
+  opening is due while fewer than `K` windows are open. Whenever it holds,
+  that block's pass establishes a clock or processes an item; an opening
+  without a slot makes no block. Admission also counts the candidate height's
+  own slot, whose pulse rule K4 requires in the block.
+- **Restore.** A restored cut holds no realized anchor, pulse, result or
+  corpus entry above its height, every board opened below the cut has its
+  clock, a board's opening time is the one its attempt's Reflection gives,
+  its opening follows that Reflection, and its closure is the one the attempt
+  recorded as a result or a rejection. The tests run every block on a World
+  rebuilt from the rows the previous block left and check those rows as a
+  restored cut.
+- **Dispatch.** The block-start sequence runs the pass once per block, after
+  S0 and the pause-panel draw and before the G4 lapse cleanup, on the global
+  chain's ordinary carrier only (`state/governance_start.rs`). A lane block, an
+  independent root and a probe scope run the baseline enactments alone. The
+  baseline Parliament enactments, which are height-indexed and unpositioned,
+  run between G2c and G3. One cursor holds Parliament's items and SCCP's
+  rank-three and pause-enactment items, so they share its budget and positions;
+  SCCP supplies its items through `sccp::parliament_iface`. A root whose
+  selection does not install the family has no Parliament item, no partition
+  and no Parliament due work.
+- **Committed outputs.** Each output is one `ExecutionOutputV1::GovernanceBlockStart`
+  row. The rows of a block precede its Network, Pipeline and Time rows, in
+  emission order: the prelude's casting clocks, then each positioned item's
+  rows.
+  - **Partition.** A block of a root that installs the family reserves
+    1,048,576 complete row bytes in at most 256 rows before the pass mutates
+    anything. The partition is separate from the execution output policy:
+    governance rows count towards neither its row limit nor its byte limits,
+    so the Network input capacity of a block does not change, and the
+    complete executed wire bounds both. A selection that installs the family
+    is supported only under a policy whose wire ceiling exceeds its
+    execution-row byte total by the partition. The partition keeps sixteen
+    1,024-byte casting-clock rows for the mandatory prelude until the prelude
+    has run. Every limit is measured on the complete row frame.
+  - **Reservation.** Before an item is charged its owner asks whether its
+    rows fit: one receipt of at most 16,384 bytes, and for a binding jury's
+    seal, a closure and an opening one ballot output of at most 262,144 bytes
+    more. An item that does not fit stays due, takes no position or charge,
+    and ends the pass. An item's rows enter the partition before its World
+    transaction is applied, so a refused item leaves neither.
+  - **Receipts.** Every positioned Parliament item emits `LifecycleApplied`
+    first: the item and its occurrence, the attempt's status and stage after
+    it, the digest of the attempt State it left and, when it stored or changed
+    a board, the board's scope and record digest. The height-progress ticket
+    emits `NativeSlotAdvanced`. A receipt never carries a candidate snapshot.
+  - **Validation.** The block result is refused unless its governance rows
+    lead it, name its height and one block time, fit their caps and the
+    partition, list the casting clocks first with one row per scope, and give
+    each position its receipt first and at most one output more. Genesis
+    holds no governance row. A Network output is located after the leading
+    rows (`network_output_at`).
+  - **Commit.** The rows stay with the block overlay that ran the pass. The
+    output seal moves them ahead of the execution rows; dropping the block
+    discards them with its State.
+- **Pulse.** A draw consumes the pulse World keeps for its exact slot: the one
+  the block carries at its own height, which enters World before the pass, or
+  one an earlier block committed. The pulse is verified again against the key
+  session retained for its height. A slot whose pulse is absent or does not
+  verify has none, and its generation keeps waiting.
+- **Height-progress ticket** (section 9). The ticket of a block is derived
+  from its parent and never stored: the step to the nearest slot an active
+  attempt awaits at or above the block's height, due once the parent's time
+  plus the committed block cadence is reached. It is G1's first item, costs
+  one unit and changes no row. The block of the slot consumes the last ticket,
+  so a slot that passed without its pulse leaves none.
+- **K2 and K4.** A keepalive block is valid when an SCCP term holds on its
+  parent or its own pass applied work (`governance_due_applied`). Admission,
+  the proposer and CT5 evaluate Parliament's terms on the committed tip of the
+  global chain; another root has none. There the slot of the candidate height
+  counts only where consensus requires the native pulse at that height, so
+  every valid candidate block carries it; a later block counts a slot once its
+  pulse is committed.
+- **Due index.** `world.parliament_anonymous_due` lists every nonterminal
+  attempt with the scopes of its boards. Listing, the due predicate, the
+  keeper's deadline and the admission cap read it, so a block reads at most
+  `K` attempts and their boards whatever the tables keep of terminal ones; an
+  open ballot never outlives its attempt. Every write of an attempt or a
+  board keeps the index, and restore refuses a cut whose index is not the one
+  its attempts and boards give.
+- **Local refusals.** A refusal the node cannot decide (World storage
+  admission, its proof profile, a pinned frame, the verifier backend or an
+  allocation) defers the block. Any other refusal of a listed item abandons it.
+- **Attempt creation.** `CreateAnonymousParliamentAttemptV1` and
+  `SubmitAnonymousParliamentTransitionV1` are tolerant instructions of the
+  addition, beside the credential registration.
+  - Any signer may create an attempt while fewer than `K` anonymous attempts
+    are nonterminal: the same committed `max_nonterminal_attempts` that bounds
+    open casting windows, so every admitted attempt has its casting position.
+    An attempt beyond the cap is refused before anything is written.
+  - Core selects the purpose: the release's qualification, the deployment's
+    activated network-bootstrap authority (runtime upgrades only,
+    [taira_parliament_bootstrap_v1.md](runtime/taira_parliament_bootstrap_v1.md)),
+    or the genesis candidate-testing selection, or none, which refuses the
+    creation. A production purpose also requires the selected G3 result owner.
+    The identifier is the family's own derivation. A retry needs its exact
+    predecessor, terminal and not enacted (`Rejected`, `Superseded` or
+    `ExecutionFailed`), inherits the redraw units it used, and keeps its
+    purpose while that authority still holds.
+  - The pipeline is the proposal kind's baseline bodies followed by the
+    conditional Confirmation Jury, with the kind's risk tier. The policy is
+    frozen from the committed `gov.parliament_lifecycle` and
+    `gov.parliament_ballot` values, or their defaults while none is committed,
+    at the committed block cadence and the native pulse cadence; a chain
+    without that cadence creates no attempt. Core derives the proposal digest,
+    the effect hash and the compare-and-set head. `StartQualification` is due
+    at the creating block's time.
+  - The attempt State stores the admitted proposal itself, in the attempt's
+    own row. The reducer derives the proposal digest and the effect hash from
+    it. At creation and at every restore it recomputes the content
+    identifier, the family's attempt identifier for the stored sequence, the
+    proposal digest and the effect hash from the stored proposal, and refuses
+    a State in which one differs, whose expected head names another subject
+    than the proposal governs, or whose proposal the first release cannot
+    represent exactly. The head's presence, version and root stay as Core
+    read them at creation: a restore does not compare them with the subject's
+    current head, which G3 compares and sets when the effect executes.
+    Production enactment (slice 5) will execute this stored proposal.
+- **Transitions.** Each transition passes its static rules first. Risk
+  escalation and the two early-close intents need `CanManageParliament`. The
+  two sortition registrations are permissionless; their snapshot is every
+  citizen whose bond is at least the attempt's frozen minimum, in account
+  order, at the containing height. A response, an absence or an endorsement is
+  the signer's own, and a binding seat is accepted only with its credential.
+  Creation and transitions cost their encoded bytes, as their baseline
+  counterparts do.
+- **Confirmation capacity.** A narrow Policy approval whose Confirmation
+  snapshot leaves fewer than three citizens, exceeds the V1 snapshot bounds or
+  finds the redraw budget spent ends the attempt
+  `ConfirmationJuryCapacityUnavailable`. The registration runs inside a
+  block-start closure, so it is never an error that would abandon every block
+  while the closure stays due.
+- **Idle-chain progress.** A keepalive that Parliament's terms alone make due
+  is fee-exempt (K3). Admission, fee quoting, the proposer and the queue's
+  quotas evaluate Parliament's due predicate on the committed tip at the
+  candidate height; execution and block validation take the executing block's
+  own `governance_due_applied` (K2). The two agree because the predicate
+  lists exactly what the pass applies.
+  - The keeper wakes at Parliament's next-governance-progress time: the least
+    block time at which the due predicate holds for the next height. A casting
+    clock, or a draw whose pulse is available, is due at any time (zero).
+    Otherwise it is the earliest of the height-progress ticket (the parent's
+    time plus the committed block cadence), the earliest live lifecycle item,
+    the earliest closing time and, while fewer than `K` windows are open, the
+    earliest opening. The predicate holds from then on for the same parent.
+  - The keeper staggers it by `rank · 1 000 ms`, like other governance work.
+    With no such time it waits for a pulse or a transaction; an unavailable
+    Parliament observation is never a deadline.
+- **Open.**
+  - A real-peer test of the pass (seal, opening, successor-block clock and
+    closure with identical committed rows on every peer and across a restart):
+    it belongs with the slice 4 corridor below.
+  - The public attempt read includes the reducer's schedule. Selective ballot
+    execution evidence is described under slice 5.
+  - Real-peer qualification of G3 runtime-upgrade enactment under the activated
+    Taira bootstrap plan (section 12.3).
+
+**Slice 4: signerless execution.** Implemented in Core. Its component tests
+run genuine fixture ballots through the ballot input owner on World rows,
+the queue's partition, the routing, the block-validation budget, the
+protocol crate's independent replay and the Network output owner inside a
+block (`state/output_network_ballot_tests.rs`: accepted, `DuplicateNullifier`,
+`OutsideCastingWindow`, an invalid ballot and a block whose pass did not run
+invalidating the block, and a local deferral). That carrier is a component
+fixture: the governance pass is run on it directly, because fixture proofs
+and stamps bind the fixture's network id and a block-start pass needs an
+authenticated native schedule. No real-peer run exists (see "Open"). No
+network has activated the family, and binding production use stays disabled
+(section 12.2). The rules have mutation controls HC812 to HC815
+(`specs/sumeragi.md` section 13.4).
+
+- **Identity.** A ballot is identified by `(scope, nullifier)`, never by the
+  hash of its carrier (section 3.5; section 5 item 3). Its carrier joins no
+  committed replay membership: the same bytes may be relayed by anyone and may
+  reach a later block, where the window and the corpus decide them again. A
+  ballot a block recorded as outside its window before the window opened is
+  therefore still good when the window opens.
+- **Route.** A ballot has one route: lane zero of the global chain, on a root
+  whose selection installs the family. A private root, a native lane and a
+  root without the family give it none, so a block or a lane batch that
+  carries one there is refused, exactly as on a release without the family.
+  Routing reads the root's selection alone; no consensus path reads the State
+  a ballot is decided on.
+- **Execution.** The Network output owner executes a ballot input in input
+  order after the block's governance pass, in its own overlay
+  (`governance::parliament_anonymous::ballot_input`). Only a block whose pass
+  ran Parliament's items executes ballots. The board is recomputed from its
+  stored record and decides the input with the protocol crate's block
+  decision (section 3.6):
+  - an invalid encoding, network, scope, profile, stamp or proof makes the
+    block invalid and records nothing;
+  - a valid ballot outside its window is recorded as `OutsideCastingWindow`,
+    and one whose nullifier the corpus holds as `DuplicateNullifier`; the
+    window is decided first, and neither changes anything;
+  - an accepted ballot's entry joins the board's corpus at `(height, input
+    index)` and the board is written back with the input's row, so the next
+    input of the block sees it and a dropped block forgets it.
+
+  The only rows of a ballot input are an empty success and those two
+  rejections. It runs no instruction, trigger or callback, pays no fee and
+  spends no ordinary gas; a generic limit that would give it another row
+  abandons the block instead. A board that does not recompute, a verifier the
+  node cannot run and a frame it cannot produce defer the block and are never
+  a verdict.
+- **Per-block budget.** A block carries at most `B_work` ballots and `B_bytes`
+  verifier-input bytes, read from the `gov.parliament_ballot` value its
+  parent commits or its default. Every ballot input is charged one whole
+  reservation and its copied bytes (the canonical envelope and the canonical
+  authenticated context of its scope), whatever execution then records.
+  Block validation checks the budget against the parent State before
+  execution; the proposer is offered ballots under the same budget against
+  the same parent.
+- **One carrier per block.** A block carries a byte-identical carrier at most
+  once: every Network input owns one FASTPQ source invocation under its
+  execution call, and an honest queue holds a carrier once. Distinct carriers
+  under one nullifier are decided in canonical order.
+- **Queue.** Ballots are residents of the transaction queue in a partition of
+  their own (`queue::anonymous_ballots`). Admission runs the seven ordered
+  checks of section 3.6 against the committed board and the node's clock,
+  then verifies the proof under the partition's verifier bound, then repeats
+  the state checks atomically with claiming `(scope, nullifier)`. A
+  nullifier is never reserved for an unverified ballot, a verified pending
+  ballot blocks rerandomized copies before their verification, and only
+  verified ballots become resident, so gossip forwards nothing else;
+  receivers run the same pipeline. Committed State decides a resident ballot
+  for good when its nullifier is in the corpus, its ballot closed or its
+  board is gone; it is then retired. The proposer is offered only ballots
+  whose window committed State has opened and the local clock has not
+  closed. Queue residence ends by the queue's own time to live, as for a
+  sealed commitment; a ballot carries no creation time and never moves the
+  clock.
+- **Lanes.** A lane's stateless admission refuses a batch that carries a
+  ballot, and a merged ballot fails the route check and is dropped like any
+  other inadmissible merged input.
+- **Replay.** The test corridor replays the opening-to-closure interval with
+  the protocol crate's independent full verification (section 3.9): from the
+  seal, the anchors, the recorded closure and exactly the inputs the blocks
+  carried, every stamp and proof verifies again and the rebuilt corpus,
+  counts and closure record are the ones World recorded.
+- **Open.**
+  - The real-peer corridor: four validators taking a ballot through Torii,
+    gossip, proposal, validation, execution and commit, with identical corpus
+    rows on every peer and across a restart. It needs a genesis that
+    activates the family with candidate testing, enrolled citizens, the
+    exact-slot pulse of the sortition draw and genuine registration and vote
+    proofs with mined stamps.
+  - Node-local bounds (section 3.10): the partition's own budget is
+    configured in `[queue.anonymous_ballots]` (resident ballots and their
+    retained bytes, verifier concurrency, verification rate and burst over
+    every local source) and is separate from the ordinary queue's capacity,
+    bytes and age pressure: the resident ledger counts a ballot only in the
+    partition, from the reservation of its shell to the refund of its last
+    reader, so the ordinary back-pressure, Torii's ingress check and the
+    queue telemetry never count one, and the gossip backlog keeps a slot for
+    every possible resident of either. The defaults are unqualified working
+    values.
+    Priority by stamp work and the exact-payload verification cache are not
+    implemented. Ballot ingress is isolated (slice 5 below).
+  - Capacity rule (section 3.6): the reserved ballot slots and wire bytes are
+    not subtracted from the block's ordinary input-count and wire limits, and
+    an update of `gov.parliament_ballot` is not validated against
+    outstanding capacity commitments.
+  - Evidence reader (section 3.9): reading the interval's inputs, results and
+    seal from finalized blocks against external finality evidence.
+  - A root whose family a change set retires while ballots are pending: the
+    route follows the parent's selection, the pass the block's.
+
+**Slice 5: clients.** Partly implemented. Production enactment is not
+implemented and stays disabled.
+
+- **Submission.** `POST /v1/gov/anonymous-ballots`
+  (`governance.anonymous_ballot.submit`) takes one canonical envelope frame
+  as `application/x-norito`, at most 262,144 bytes. Its catalog admission is
+  `anonymous_ballot_proof`: no principal, an unauthenticated public mutation
+  that only this route may claim. The handler reads no token, account,
+  cookie or caller address, and on a global root the deployment API token is
+  not required for it. It takes a permit and one global submission rate of
+  its own before it buffers the body
+  (`[torii.anonymous_ballot_ingress]`: `max_concurrent_compute_jobs`,
+  `max_body_bytes`, `submissions_per_sec`, `submission_burst`) and never an
+  ordinary transaction permit. An admitted ballot, a pending nullifier and a
+  committed nullifier are the same empty `202`. A rejected ballot is `400`
+  with one stable code and no reason text. Local bounds and deferrals are
+  `429`; a failed worker is `503`. The account-authenticated
+  `/v1/pipeline/transaction-entrypoints` route refuses a ballot before it
+  reads any token. Listener pre-authentication, request tracing and the
+  remote address the listener sees are unchanged: network metadata stays
+  unprotected until a transport profile is qualified (section 6).
+- **Reads.** `GET /v1/gov/anonymous-ballots/boards/{scope}` returns the
+  canonical Norito bytes of the scope's board record: the sealed context,
+  the casting window and the whole corpus. `GET
+  /v1/gov/anonymous-ballots/attempts/{governance_attempt_id}` returns the
+  attempt's reducer state: the stored proposal, elections, assignments,
+  bodies and the committed schedule. Both are ordinary public reads of whole
+  records; neither takes a credential, an assignment or a nullifier as a
+  selector.
+- **Clients.** The Rust SDK submits a ballot with none of the client's
+  configured headers (`Client::submit_anonymous_ballot`) and reads both
+  records (`Client::anonymous_ballot_board`,
+  `Client::anonymous_parliament_attempt`); the CLI exposes them as `iroha
+  gov anonymous-ballot submit|board|attempt`. `submit` transports an
+  envelope a wallet produced. Kotlin's `AnonymousBallotToriiClientV1` and
+  the dedicated `AnonymousBallotClientV1` in Swift, JavaScript
+  (`@iroha/iroha-js/anonymous-ballot`) and Python
+  (`iroha_torii_client`) support both whole-record reads and credential-free
+  submission. The clients return opaque board and attempt bytes. The wallet
+  checks its authenticated seal and accepted corpus.
+- **Rust wallet.** The `parliament_ballot_wallet` example reads the whole
+  public board over a dedicated connection, checks it against the
+  credential owner's independently authenticated seal and displays the
+  disclosure and proposal digest. It atomically records the choice in the
+  credential directory and confirms the bytes read back before starting the
+  native proof and stamp job. Cancellation discards the job result. A retry
+  recovers the same choice. A `202` reports peer handling.
+- **Selective execution evidence.** Given an independently verified compact
+  certificate and authenticated ballot state at the chosen input, the
+  ballot crate's `verify_selective_ballot_v1` authenticates the two Merkle
+  paths and the source index in the typed Network row. It reruns the ordinary
+  ballot decision and compares the entire recorded result. Corpus completeness
+  and closure verification require the full interval.
+- **Full-interval execution evidence.** The Rust example
+  `parliament_ballot_verify` reads the complete executed proof for every height
+  from its configured genesis through closure over the existing public SDK
+  finality route. The reader verifies each original certificate, the seal's
+  canonical credential list, the opening, the next-height casting clock, and the
+  closure at their certified positions. It locates every ballot by physical input
+  index and compares its complete recorded result before independent proof and
+  corpus replay. The result reports the outcome relative to the authenticated
+  board. Other scope contexts and voter eligibility require independent evidence.
+- **Rust seat registration.** The offline example `parliament_credential_draft`
+  accepts the selected network, account, authenticated body context and assignment.
+  It publishes a create-only enrollment and credential in the wallet's private
+  directory, then confirms the exact saved proof against that body, account and
+  assignment. Retries emit the same public instruction JSON for the credential
+  draft route. The voter uses the ordinary account signing flow after checking
+  the draft. The casting wallet uses the same credential after the board seals.
+- **Account-authenticated drafts.** The three POST routes under
+  `/v1/gov/anonymous-parliament/{attempts,transitions,credentials}/draft`
+  accept the strict JSON form of the corresponding V1 instruction. Each
+  returns its registered `wire_id` and canonical framed `payload_hex` for
+  local signing. The credential route takes a public registration proof.
+  Casting remains a separate account-free operation.
+- **Service test.** The signed-origin public vectors in
+  `fixtures/governance/anonymous_ballot_http_v1/` carry the candidate
+  reducer's opening board, stored attempt, registrations and a genuine
+  ballot with a 28-bit admission stamp. The Core parity test reproduces
+  them. Torii's `anonymous_ballot_http_reads_open_records_and_admits_the_genuine_envelope`
+  reads both complete records and submits that envelope twice to the socket,
+  requiring the same empty 202 and one queue resident.
+- **Open.**
+  - Native credential generation, registration and ballot-preparation bindings
+    for Kotlin, Swift, JavaScript and Python.
+  - Swift, JavaScript and Python transports for the two whole-record reads
+    and signerless submission.
+  - A real-peer run through G3 and activation of the runtime change that
+    Parliament schedules (slice 3, "Attempt creation").
+  - A qualified anonymity transport (section 6).
+
 ## 13. Required validation
+
+The Lean model checks turnout and approval against immutable seat counts, Confirmation for
+narrow approvals, public-finding quorum, and the connection from a validated runtime decision
+to its receipt and validator-authorized activation. Lean checks the compiled Rust jury arithmetic
+on every typed tally and the source-derived proposal, closure and finding checks. Ballot-proof
+soundness and privacy remain
+separate qualification requirements. [Proof scope and commands](../formal/lean/README.md#sora-parliament-and-governed-runtime-upgrades)
 
 These are obligations for the implementation, not tests this document passed.
 

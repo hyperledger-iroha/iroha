@@ -1,4 +1,4 @@
-#![cfg(feature = "zk-stark")]
+#![cfg(feature = "stark-network-tests")]
 //! Cross-dataspace STARK verification tests that validate proof outcomes while
 //! ensuring proof payload details are not exposed to other dataspaces.
 use super::localnet_npos::npos_override_transactions;
@@ -122,8 +122,12 @@ fn expected_lane_binding_for_peer(index: usize, peer_id: &PeerId) -> ExpectedLan
 fn stake_asset_definition_id() -> AssetDefinitionId {
     nexus_fee_asset_definition_id()
 }
-fn stake_asset_id_literal() -> String {
-    stake_asset_definition_id().to_string()
+fn genesis_staking_policy() -> iroha_data_model::block::consensus::PublicLaneStakingPolicy {
+    iroha_genesis::default_staking_policy(
+        stake_asset_definition_id(),
+        ALICE_ID.clone(),
+        ALICE_ID.clone(),
+    )
 }
 fn nexus_fee_asset_definition_id() -> AssetDefinitionId {
     AssetDefinitionId::derive_from_components(
@@ -139,9 +143,7 @@ enum CommittedTxOutcome {
     Applied,
     Rejected(String),
 }
-fn render_rejection_reason(
-    reason: &iroha::data_model::transaction::error::TransactionRejectionReason,
-) -> String {
+fn render_rejection_reason(reason: &(impl std::fmt::Display + std::fmt::Debug)) -> String {
     let display = reason.to_string();
     let debug = format!("{reason:?}");
     if display == debug {
@@ -166,9 +168,15 @@ fn query_committed_tx_outcome(
         .with_fetch_size(FetchSize::new(Some(one)))
         .execute_all()
         .map(|snapshot| {
-            snapshot.first().map(|tx| match &tx.result().0 {
+            use iroha::data_model::block::execution_output::TransactionRejectionRef;
+            snapshot.first().map(|tx| match tx.result().as_ref() {
                 Ok(_) => CommittedTxOutcome::Applied,
-                Err(reason) => CommittedTxOutcome::Rejected(render_rejection_reason(reason)),
+                Err(TransactionRejectionRef::Baseline(reason)) => {
+                    CommittedTxOutcome::Rejected(render_rejection_reason(reason))
+                }
+                Err(TransactionRejectionRef::C10(reason)) => {
+                    CommittedTxOutcome::Rejected(render_rejection_reason(reason))
+                }
             })
         })
 }
@@ -217,25 +225,7 @@ async fn wait_for_committed_success(
         "{context}: timed out waiting for committed transaction outcome for transaction {entry_hash}{suffix}"
     ))
 }
-fn has_test_network_feature(feature: &str) -> bool {
-    std::env::var("TEST_NETWORK_IROHAD_FEATURES")
-        .ok()
-        .map(|value| {
-            value
-                .split([',', ' ', '\t', '\n'])
-                .any(|item| item.trim() == feature)
-        })
-        .unwrap_or(false)
-}
-fn require_test_network_feature(feature: &str, test_name: &str) -> Result<()> {
-    ensure!(
-        has_test_network_feature(feature),
-        "{test_name}: TEST_NETWORK_IROHAD_FEATURES must include `{feature}` to execute the runtime path"
-    );
-    Ok(())
-}
 fn localnet_builder() -> NetworkBuilder {
-    let gas_account_str = ALICE_ID.to_string();
     NetworkBuilder::new()
         .with_peers(TOTAL_PEERS)
         .without_npos_genesis_bootstrap()
@@ -249,6 +239,7 @@ fn localnet_builder() -> NetworkBuilder {
                 post_topology,
                 topology,
                 topology_entries,
+                genesis_staking_policy(),
             );
             genesis
                 .0
@@ -285,7 +276,10 @@ fn localnet_builder() -> NetworkBuilder {
             lane_ds2.insert("metadata".into(), TomlValue::Table(Table::new()));
             let mut ds_nexus = Table::new();
             ds_nexus.insert("alias".into(), TomlValue::String(NEXUS_ALIAS.to_owned()));
-            ds_nexus.insert("id".into(), TomlValue::Integer(NEXUS_ID_U64 as i64));
+            ds_nexus.insert(
+                "id".into(),
+                TomlValue::Integer(i64::try_from(NEXUS_ID_U64).expect("data space id fits i64")),
+            );
             ds_nexus.insert(
                 "description".into(),
                 TomlValue::String("main nexus dataspace".to_owned()),
@@ -293,7 +287,10 @@ fn localnet_builder() -> NetworkBuilder {
             ds_nexus.insert("fault_tolerance".into(), TomlValue::Integer(1));
             let mut ds1 = Table::new();
             ds1.insert("alias".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            ds1.insert("id".into(), TomlValue::Integer(DS1_ID_U64 as i64));
+            ds1.insert(
+                "id".into(),
+                TomlValue::Integer(i64::try_from(DS1_ID_U64).expect("data space id fits i64")),
+            );
             ds1.insert(
                 "manifest_hash".into(),
                 TomlValue::String(DS1_MANIFEST_HASH.to_owned()),
@@ -305,7 +302,10 @@ fn localnet_builder() -> NetworkBuilder {
             ds1.insert("fault_tolerance".into(), TomlValue::Integer(1));
             let mut ds2 = Table::new();
             ds2.insert("alias".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            ds2.insert("id".into(), TomlValue::Integer(DS2_ID_U64 as i64));
+            ds2.insert(
+                "id".into(),
+                TomlValue::Integer(i64::try_from(DS2_ID_U64).expect("data space id fits i64")),
+            );
             ds2.insert(
                 "manifest_hash".into(),
                 TomlValue::String(DS2_MANIFEST_HASH.to_owned()),
@@ -369,18 +369,9 @@ fn localnet_builder() -> NetworkBuilder {
                     "stake_elected",
                 )
                 .write(
-                    ["nexus", "staking", "stake_asset_id"],
-                    stake_asset_id_literal(),
-                )
-                .write(
-                    ["nexus", "staking", "stake_escrow_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(
-                    ["nexus", "staking", "slash_sink_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(["nexus", "staking", "max_validators"], TOTAL_PEERS as i64);
+                    ["nexus", "staking", "max_validators"],
+                    i64::try_from(TOTAL_PEERS).expect("peer count fits i64"),
+                );
         })
 }
 fn npos_multilane_genesis_post_topology_transactions(
@@ -506,7 +497,40 @@ fn multilane_da_proof_policy_bundle() -> DaProofPolicyBundle {
 #[test]
 fn cross_dataspace_zk_stark_localnet_genesis_preexecution_smoke() {
     let _guard = sandbox::serial_guard();
-    let _network = localnet_builder().build();
+    let network = localnet_builder().build();
+    let genesis = network.genesis();
+    let authority = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
+    iroha_core::block::check_genesis_block(&genesis.0, &authority)
+        .expect("configured STARK genesis authenticates after executing its staking plans");
+    let policies = genesis
+        .0
+        .external_transactions()
+        .filter_map(|tx| match tx.instructions() {
+            iroha_data_model::transaction::Executable::Instructions(instructions) => {
+                Some(instructions.iter())
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|instruction| {
+            let set = instruction
+                .as_any()
+                .downcast_ref::<iroha_data_model::isi::SetParameter>()?;
+            let iroha_data_model::parameter::Parameter::Custom(custom) = set.inner() else {
+                return None;
+            };
+            use iroha_data_model::block::consensus::PublicLaneStakingPolicy;
+            (custom.id() == &PublicLaneStakingPolicy::parameter_id()).then(|| {
+                PublicLaneStakingPolicy::from_custom_parameter(custom)
+                    .expect("canonical original signed staking policy")
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        policies,
+        vec![genesis_staking_policy()],
+        "one signed staking policy preserves the fixture's XOR and ALICE custody"
+    );
 }
 fn expected_lane_validators(
     network: &sandbox::SerializedNetwork,
@@ -1179,10 +1203,6 @@ async fn wait_for_absent_proof_record(
 #[tokio::test]
 #[ignore = "native STARK/FRI V1 proving fails closed until AIR openings are implemented"]
 async fn stark_cross_dataspace_verifyproof_validity_without_payload_leak() -> Result<()> {
-    require_test_network_feature(
-        "zk-stark",
-        stringify!(stark_cross_dataspace_verifyproof_validity_without_payload_leak),
-    )?;
     let Some(network) = sandbox::start_network_async_or_skip(
         localnet_builder(),
         stringify!(stark_cross_dataspace_verifyproof_validity_without_payload_leak),
@@ -1308,10 +1328,6 @@ async fn stark_cross_dataspace_verifyproof_validity_without_payload_leak() -> Re
 #[ignore = "native STARK/FRI V1 proving fails closed until AIR openings are implemented"]
 async fn stark_cross_dataspace_verifyproof_validity_ds2_submission_without_payload_leak()
 -> Result<()> {
-    require_test_network_feature(
-        "zk-stark",
-        stringify!(stark_cross_dataspace_verifyproof_validity_ds2_submission_without_payload_leak),
-    )?;
     let Some(network) = sandbox::start_network_async_or_skip(
         localnet_builder(),
         stringify!(stark_cross_dataspace_verifyproof_validity_ds2_submission_without_payload_leak),
@@ -1436,10 +1452,6 @@ async fn stark_cross_dataspace_verifyproof_validity_ds2_submission_without_paylo
 #[tokio::test]
 #[ignore = "native STARK/FRI V1 proving fails closed until AIR openings are implemented"]
 async fn stark_cross_dataspace_verifyproof_rejection_without_payload_leak() -> Result<()> {
-    require_test_network_feature(
-        "zk-stark",
-        stringify!(stark_cross_dataspace_verifyproof_rejection_without_payload_leak),
-    )?;
     let Some(network) = sandbox::start_network_async_or_skip(
         localnet_builder(),
         stringify!(stark_cross_dataspace_verifyproof_rejection_without_payload_leak),
@@ -1586,12 +1598,6 @@ async fn stark_cross_dataspace_verifyproof_rejection_without_payload_leak() -> R
 #[ignore = "native STARK/FRI V1 proving fails closed until AIR openings are implemented"]
 async fn stark_cross_dataspace_verifyproof_tampered_payload_rejected_without_payload_leak()
 -> Result<()> {
-    require_test_network_feature(
-        "zk-stark",
-        stringify!(
-            stark_cross_dataspace_verifyproof_tampered_payload_rejected_without_payload_leak
-        ),
-    )?;
     let Some(network) = sandbox::start_network_async_or_skip(
         localnet_builder(),
         stringify!(

@@ -22,11 +22,15 @@ type Attempt<T> = Result<T, ExecutionAttemptError<schedule::ScheduleError>>;
 #[derive(Default)]
 pub struct SuccessorContextPreparation {
     parent: Option<Parent>,
+    portable_parent: Option<iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1>,
     genesis_authentication: Option<OriginalGenesisRead>,
     genesis: Option<Carrier>,
     authenticated: Option<(Hash32, SumeragiRootScope)>,
     original: Option<Original>,
     continuation: schedule::continuation::ContinuationPreparation,
+    /// A parent carrier adopted from this attempt's parent-service preparation, consumed when
+    /// the parent acquisition is created (`adopt_parent`).
+    adopted_parent: Option<Carrier>,
 }
 
 struct Original {
@@ -152,6 +156,30 @@ impl Carrier {
 }
 
 impl SuccessorContextPreparation {
+    /// Adopt the parent body that the same attempt's parent-service preparation already read and
+    /// decoded from the parent's original slot, instead of reading and decoding that frame again.
+    ///
+    /// Only the carrier is adopted. `prepare` still captures and checks the original State cut,
+    /// uses the carrier only when its storage owner, height, hash and pool are those of this
+    /// preparation's own parent, initializes and links the parent frame itself, and rechecks the
+    /// slot on every later lend. Nothing changes once the parent acquisition exists, and a
+    /// portable cut discards the adopted carrier.
+    pub(crate) fn adopt_parent(&mut self, donor: &super::ParentServicePreparation) {
+        if self.parent.is_some() || self.adopted_parent.is_some() {
+            return;
+        }
+        let Some((acquisition, body)) = donor.completed_parent() else {
+            return;
+        };
+        let Some(acquisition) = acquisition.adopt_delivered(usize::MAX) else {
+            return;
+        };
+        self.adopted_parent = Some(Carrier {
+            body: Some(body.clone()),
+            acquisition,
+        });
+    }
+
     /// Complete original parent and signed-genesis work, then check the current proposal context.
     /// Every local refusal leaves successful physical stages attached to this same attempt.
     pub(crate) fn authenticate(
@@ -178,11 +206,40 @@ impl SuccessorContextPreparation {
         let original = self.original.as_ref().expect("original State cut captured");
         original.require_view(state)?;
         let height = original.tip.height();
+        if original.kura.checkpoint_prefix_height() == Some(height) {
+            self.adopted_parent = None;
+            if self.parent.is_some() {
+                return Err(unavailable(height));
+            }
+            if self.portable_parent.is_none() {
+                self.portable_parent = Some(
+                    super::portable_resume::portable_checkpoint_for_state(state)
+                        .map_err(source)?
+                        .ok_or_else(|| unavailable(height))?,
+                );
+            }
+            return Ok(());
+        }
+        if self.portable_parent.is_some() {
+            return Err(unavailable(height));
+        }
         if self.parent.is_none() {
+            let adopted = self.adopted_parent.take().filter(|carrier| {
+                carrier.acquisition.matches_owner(
+                    &original.kura,
+                    height,
+                    original.tip.iroha_hash(),
+                    &original.budget,
+                )
+            });
+            let carrier = match adopted {
+                Some(carrier) => carrier,
+                None => Carrier::new(original, height, original.tip.iroha_hash())?,
+            };
             self.parent = Some(Parent {
                 frame: AdmittedFrameRead::default(),
                 complete: false,
-                carrier: Carrier::new(original, height, original.tip.iroha_hash())?,
+                carrier,
             });
         }
         let parent = self.parent.as_mut().expect("original parent acquisition");
@@ -246,8 +303,9 @@ impl SuccessorContextPreparation {
         Ok(())
     }
 
-    /// Prepare ordinary schedule custody before World acquisition, within the same observed
-    /// State generation as native header authentication. This grants no cached State authority.
+    /// Prepare ordinary schedule custody after authenticated lane expansion and before World
+    /// acquisition, within the State generation of native header authentication. The retained
+    /// graph binds the expanded execution header; this grants no cached State authority.
     pub(crate) fn prepare_continuation(
         &mut self,
         state: &(impl StateReadOnly + ?Sized),
@@ -285,6 +343,21 @@ impl SuccessorContextPreparation {
             .as_ref()
             .ok_or_else(|| unavailable(header.height().get() - 1))?;
         original.require_view(state)?;
+        if let Some(retained) = &self.portable_parent {
+            // The original sealed result survives every refusal. Reverify the immutable
+            // installed source on each lend; no current State observation inherits authority.
+            let fresh = super::portable_resume::portable_checkpoint_for_state(state)
+                .map_err(source)?
+                .ok_or_else(|| unavailable(original.tip.height()))?;
+            if fresh.checkpoint().header() != retained.checkpoint().header()
+                || fresh.checkpoint().certified_result() != retained.checkpoint().certified_result()
+                || fresh.successor_header() != retained.successor_header()
+                || fresh.successor_result() != retained.successor_result()
+            {
+                return Err(unavailable(original.tip.height()));
+            }
+            return schedule::compare_portable_successor_context(state, header, expected, &fresh);
+        }
         let parent = self
             .parent
             .as_ref()

@@ -38,7 +38,7 @@ use iroha_data_model::{
     prelude::{AccountId, AssetDefinitionId, NetworkId},
     privacy::{
         PrivacyActionRoleV1, PrivacyCompiledProfileSnapshotV1, PrivacyPolicyIdV1, PrivacyPoolIdV1,
-        PrivacyProofEnvelopeV1, PrivacyProtocolIdV1, PrivacyProtocolLimitsV1,
+        PrivacyRuntimeProofEnvelopeV1, PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1,
         TAIRA_PRIVACY_MAX_ACTION_BYTES_V1,
     },
     transaction::{Executable, FeePaymentIntent, SignedTransaction},
@@ -193,7 +193,8 @@ fn require_canonical_role_submission_v1(
         .as_any()
         .downcast_ref::<SubmitPrivacyProofV1>()
         .ok_or_else(|| "action-driver instruction is not SubmitPrivacyProofV1".to_owned())?;
-    let envelope = &submission.envelope;
+    let runtime_envelope: PrivacyRuntimeProofEnvelopeV1 = submission.envelope.clone().into();
+    let envelope = &runtime_envelope;
     let resolved = envelope
         .action_role_v1()
         .map_err(|error| format!("action-driver envelope selects no single role: {error}"))?;
@@ -203,7 +204,7 @@ fn require_canonical_role_submission_v1(
         ));
     }
     let canonical =
-        PrivacyProofEnvelopeV1::bind_v1(envelope.statement.clone(), envelope.proof.clone())
+        PrivacyRuntimeProofEnvelopeV1::bind_v1(envelope.statement.clone(), envelope.proof.clone())
             .map_err(|error| format!("action-driver envelope cannot be rebound: {error}"))?;
     if &canonical != envelope {
         return Err("action-driver envelope is not the canonical binding".to_owned());
@@ -385,13 +386,16 @@ fn derive_nonzero_verange_setup_seed(candidate: &[u8; 32]) -> [u8; 32] {
     }
     seed
 }
+/// The bounded account-ID literal of a VeRange authority and the bytes of its one Ed25519
+/// key. The caller passes the key it derived the authority from; it must bind the authority.
 fn bounded_ed25519_authority_v1(
     authority: &AccountId,
+    public_key: &PublicKey,
     label: &str,
 ) -> Result<(String, Vec<u8>), String> {
     let public_key = authority
-        .try_signatory()
-        .ok_or_else(|| format!("VeRange {label} authority is not single-signature"))?;
+        .bind_signer_key(public_key)
+        .map_err(|error| format!("VeRange {label} key does not bind its authority: {error}"))?;
     let (algorithm, public_key_bytes) = public_key
         .try_to_bytes()
         .map_err(|error| format!("cannot expose VeRange {label} public key: {error}"))?;
@@ -403,22 +407,23 @@ fn bounded_ed25519_authority_v1(
             "VeRange {label} public key is not one nonzero Ed25519 key"
         ));
     }
+    // The canonical I105 literal carries half-width kana digits, so the account ID is
+    // bounded UTF-8, not ASCII.
     let account_id = authority.to_string();
-    if account_id.is_empty()
-        || !account_id.is_ascii()
-        || account_id.len() > MAX_ASSET_DEFINITION_ID_BYTES
-    {
+    if account_id.is_empty() || account_id.len() > MAX_ASSET_DEFINITION_ID_BYTES {
         return Err(format!(
-            "VeRange {label} authority account ID is not bounded ASCII"
+            "VeRange {label} authority account ID is outside its byte bound"
         ));
     }
     Ok((account_id, public_key_bytes.to_vec()))
 }
-fn verange_setup_authority_v1(candidate: &[u8; 32]) -> Result<AccountId, String> {
+/// The candidate-bound VeRange qualification setup authority and its key.
+fn verange_setup_authority_v1(candidate: &[u8; 32]) -> Result<(AccountId, PublicKey), String> {
     let seed = Zeroizing::new(derive_nonzero_verange_setup_seed(candidate));
     let private_key = PrivateKey::from_bytes(Algorithm::Ed25519, seed.as_ref())
         .map_err(|error| format!("cannot derive VeRange qualification setup identity: {error}"))?;
-    Ok(AccountId::new(PublicKey::from(private_key)))
+    let public_key = PublicKey::from(private_key);
+    Ok((AccountId::new(public_key.clone()), public_key))
 }
 fn verange_setup_identity_binding_v1(
     candidate: &[u8; 32],
@@ -439,22 +444,24 @@ fn verange_setup_identity_binding_v1(
 }
 fn verange_public_admission_artifacts_v1(
     authority: &AccountId,
+    authority_public_key: &PublicKey,
     policy_id: [u8; 32],
     candidate: &[u8; 32],
     asset_definition_id: &AssetDefinitionId,
 ) -> Result<VeRangePublicAdmissionArtifactsV1, String> {
     let (authority_account_id, public_key_bytes) =
-        bounded_ed25519_authority_v1(authority, "action")?;
-    let setup_authority = verange_setup_authority_v1(candidate)?;
+        bounded_ed25519_authority_v1(authority, authority_public_key, "action")?;
+    let (setup_authority, setup_public_key) = verange_setup_authority_v1(candidate)?;
     let (setup_authority_account_id, setup_public_key_bytes) =
-        bounded_ed25519_authority_v1(&setup_authority, "qualification setup")?;
-    let compiled = compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
-        .map_err(|error| format!("native VeRange compiled profile is unavailable: {error}"))?;
+        bounded_ed25519_authority_v1(&setup_authority, &setup_public_key, "qualification setup")?;
+    let compiled =
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
+            .map_err(|error| format!("native VeRange compiled profile is unavailable: {error}"))?;
     let compiled_profile = PrivacyCompiledProfileSnapshotV1::from(compiled);
     compiled_profile
         .validate()
         .map_err(|error| format!("native VeRange compiled profile is invalid: {error}"))?;
-    let PrivacyProtocolLimitsV1::VeRangeTransparentRangeV1(limits) =
+    let PrivacyRuntimeProtocolLimitsV1::VeRangeTransparentRangeV1(limits) =
         compiled_profile.protocol_limits
     else {
         return Err("native VeRange compiled profile has the wrong limit tag".to_owned());
@@ -479,7 +486,7 @@ fn verange_public_admission_artifacts_v1(
         candidate_binding_sha256: hex::encode(candidate),
         compiled_profile_sha256: compiled_profile_sha256.clone(),
         domain_id: VERANGE_QUALIFICATION_DOMAIN_ID.to_owned(),
-        protocol_id: PrivacyProtocolIdV1::VeRangeTransparentRangeV1
+        protocol_id: PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1
             .canonical_label()
             .to_owned(),
         schema: VERANGE_SETUP_REQUIREMENTS_SCHEMA.to_owned(),
@@ -503,7 +510,7 @@ fn verange_public_admission_artifacts_v1(
         parameter_id_hex: hex::encode(compiled_profile.parameter_id.as_bytes()),
         policy_id_hex: hex::encode(policy_id),
         proof_system_id: "iroha-verange-p256".to_owned(),
-        protocol_id: PrivacyProtocolIdV1::VeRangeTransparentRangeV1
+        protocol_id: PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1
             .canonical_label()
             .to_owned(),
         schema: VERANGE_PUBLIC_ADMISSION_ARTIFACT_SCHEMA.to_owned(),
@@ -616,7 +623,8 @@ fn build_response(request: BuildActionRequestV1) -> Result<BuildActionResponseV1
     let counterparty_key =
         PrivateKey::from_bytes(Algorithm::Ed25519, counterparty_seed.as_ref())
             .map_err(|error| format!("cannot derive action-driver counterparty key: {error}"))?;
-    let authority = AccountId::new(PublicKey::from(private_key.clone()));
+    let authority_public_key = PublicKey::from(private_key.clone());
+    let authority = AccountId::new(authority_public_key.clone());
     let counterparty = AccountId::new(PublicKey::from(counterparty_key));
     let network_id = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
         Hash::prehashed(network_id_bytes),
@@ -635,6 +643,7 @@ fn build_response(request: BuildActionRequestV1) -> Result<BuildActionResponseV1
         .then(|| {
             verange_public_admission_artifacts_v1(
                 &authority,
+                &authority_public_key,
                 policy_seed,
                 &candidate,
                 &asset_definition_id,
@@ -849,21 +858,26 @@ mod tests {
     #[test]
     fn verange_public_setup_binds_identity_asset_and_native_profile() {
         let candidate = [0x11; 32];
-        let authority = verange_setup_authority_v1(&[0x22; 32]).unwrap();
+        let (authority, authority_public_key) = verange_setup_authority_v1(&[0x22; 32]).unwrap();
         let asset = AssetDefinitionId::derive_from_components(
             iroha_model_base::domain::DomainId::try_new("privacy", "universal").unwrap(),
             "range_value".parse().unwrap(),
         );
-        let artifacts =
-            verange_public_admission_artifacts_v1(&authority, [0x33; 32], &candidate, &asset)
-                .unwrap();
+        let artifacts = verange_public_admission_artifacts_v1(
+            &authority,
+            &authority_public_key,
+            [0x33; 32],
+            &candidate,
+            &asset,
+        )
+        .unwrap();
         let profile_bytes = hex::decode(&artifacts.compiled_profile_norito_hex).unwrap();
         let profile: PrivacyCompiledProfileSnapshotV1 =
             norito::decode_from_bytes(&profile_bytes).unwrap();
         assert_eq!(
             profile,
             PrivacyCompiledProfileSnapshotV1::from(
-                compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
+                compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
                     .unwrap()
             )
         );
@@ -887,7 +901,10 @@ mod tests {
         );
         assert_eq!(
             requirements.setup_authority_account_id,
-            verange_setup_authority_v1(&candidate).unwrap().to_string()
+            verange_setup_authority_v1(&candidate)
+                .unwrap()
+                .0
+                .to_string()
         );
         assert_eq!(
             requirements.setup_identity_binding_sha256,
@@ -929,6 +946,18 @@ mod tests {
         );
     }
     #[test]
+    fn verange_authority_key_must_bind_its_account() {
+        let (authority, authority_public_key) = verange_setup_authority_v1(&[0x22; 32]).unwrap();
+        let (_, other_public_key) = verange_setup_authority_v1(&[0x23; 32]).unwrap();
+        let (literal, key_bytes) =
+            bounded_ed25519_authority_v1(&authority, &authority_public_key, "action").unwrap();
+        assert_eq!(literal, authority.to_string());
+        assert_eq!(key_bytes, authority_public_key.to_bytes().1.to_vec());
+        let error =
+            bounded_ed25519_authority_v1(&authority, &other_public_key, "action").unwrap_err();
+        assert!(error.contains("does not bind its authority"), "{error}");
+    }
+    #[test]
     fn verange_setup_identity_is_candidate_only() {
         let candidate = [0x11; 32];
         let different_candidate = [0x22; 32];
@@ -937,12 +966,15 @@ mod tests {
         assert_ne!(network_id_before, network_id_after);
         let before = verange_setup_authority_v1(&candidate)
             .expect("derive candidate-bound setup identity")
+            .0
             .to_string();
         let after = verange_setup_authority_v1(&candidate)
             .expect("rederive setup identity after NetworkId change")
+            .0
             .to_string();
         let substituted = verange_setup_authority_v1(&different_candidate)
             .expect("derive another candidate setup identity")
+            .0
             .to_string();
         assert_eq!(before, after);
         assert_ne!(before, substituted);
@@ -1090,7 +1122,7 @@ mod tests {
         );
         assert_eq!(
             object["protocol"].as_str(),
-            Some(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1.canonical_label())
+            Some(PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1.canonical_label())
         );
         assert_eq!(
             object["missing_evidence"],
@@ -1148,14 +1180,17 @@ mod tests {
             .as_any()
             .downcast_ref::<SubmitPrivacyProofV1>()
             .expect("the single instruction is SubmitPrivacyProofV1");
-        assert_eq!(submission.envelope.action_role_v1(), Ok(role));
+        // The signed instruction carries the frozen Exact12 envelope; its execution form
+        // is the canonical binding of its own statement and proof.
+        let runtime: PrivacyRuntimeProofEnvelopeV1 = submission.envelope.clone().into();
+        assert_eq!(runtime.action_role_v1(), Ok(role));
         assert_eq!(
-            PrivacyProofEnvelopeV1::bind_v1(
-                submission.envelope.statement.clone(),
-                submission.envelope.proof.clone()
+            PrivacyRuntimeProofEnvelopeV1::bind_v1(
+                runtime.statement.clone(),
+                runtime.proof.clone()
             )
             .as_ref(),
-            Ok(&submission.envelope)
+            Ok(&runtime)
         );
         // The same transaction is not a submission of any other role.
         for other in PrivacyActionRoleV1::ALL {
@@ -1198,7 +1233,8 @@ mod tests {
 
         // A relabelled protocol no longer resolves to one role.
         let mut relabelled = submission.clone();
-        relabelled.envelope.protocol_id = PrivacyProtocolIdV1::VeRangeTransparentRangeV1;
+        relabelled.envelope.protocol_id =
+            iroha_data_model::privacy::PrivacyProtocolIdV1::VeRangeTransparentRangeV1;
         let error = require_canonical_role_submission_v1(&rebuild(vec![relabelled.into()]), role)
             .expect_err("protocol substitution");
         assert!(error.contains("selects no single role"), "{error}");

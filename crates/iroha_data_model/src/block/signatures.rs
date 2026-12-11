@@ -331,7 +331,7 @@ impl<'de> norito::core::DeserializePayload<'de> for BlockSignatures {
         Self::try_deserialize(archive).expect("canonical ordered block signatures")
     }
     fn try_deserialize(archive: &'de norito::Archived<Self>) -> Result<Self, norito::Error> {
-        norito::core::with_context_fields(std::ptr::from_ref(archive).cast::<u8>(), |bytes| {
+        norito::core::with_context_fields(archive, |bytes| {
             Self::decode_from_slice(bytes).map(|(value, _)| value)
         })?
     }
@@ -443,13 +443,13 @@ impl Identity {
         Self {
             address: bytes.as_ptr().addr(),
             length: bytes.len(),
-            hash: Hash::new(bytes),
+            hash: crate::block::prepared_source::hash(bytes),
         }
     }
     fn matches(&self, bytes: &[u8]) -> bool {
         self.address == bytes.as_ptr().addr()
             && self.length == bytes.len()
-            && self.hash == Hash::new(bytes)
+            && self.hash == crate::block::prepared_source::hash(bytes)
     }
 }
 /// Source-bound exact collection/ledger/leaf owners retained through every refusal.

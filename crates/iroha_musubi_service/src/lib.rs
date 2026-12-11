@@ -10,7 +10,7 @@ use iroha::client::Client;
 use iroha_crypto::{KeyPair, PublicKey, SignatureOf};
 use iroha_data_model::{
     NetworkId,
-    account::{AccountController, AccountId, MultisigPolicy},
+    account::{AccountController, AccountId, MultisigPolicy, SignerKeyError, SignerPolicyError},
     musubi::{
         ArchiveId, MUSUBI_MAX_ARCHIVE_LOCATIONS_V1, MUSUBI_MAX_BUNDLE_PAYLOAD_BYTES_V1,
         MUSUBI_MAX_CAR_BYTES_V1, MUSUBI_MAX_CHUNKS_V1, MUSUBI_MAX_FILES_V1,
@@ -252,6 +252,26 @@ pub struct MusubiPublicationRuntimeAuthorizationV1 {
     pub approvals: Vec<MusubiPublicationRuntimeAuthorizationApprovalV1>,
 }
 impl MusubiPublicationRuntimeAuthorizationV1 {
+    /// The publisher's multisig policy, bound to the publisher: `None` for a
+    /// single-key publisher, the policy for a multisig one
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// TODO(account-id cutover): return the carried `signer_policy` field
+    /// checked with `AccountId::bind_signer_policy`, so a protocol publisher,
+    /// a policy present for a single-key publisher or absent for a multisig
+    /// one, and a policy that does not bind the publisher are refused. Until
+    /// then the policy is the one embedded in the publisher's ID and this never
+    /// fails.
+    ///
+    /// # Errors
+    ///
+    /// None until the cutover; then the [`SignerPolicyError`] of the binding.
+    pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        Ok(match self.payload.publisher.controller() {
+            AccountController::Single(_) => None,
+            AccountController::Multisig(policy) => Some(policy),
+        })
+    }
     /// Verify the exact operation, request digest, validity window, and account controller.
     ///
     /// # Errors
@@ -318,20 +338,30 @@ impl MusubiPublicationRuntimeAuthorizationV1 {
                 "MUSUBI_RUNTIME_AUTHORIZATION_APPROVALS_INVALID",
             ));
         }
-        if !controller_fits_publication_approval_bound(&self.payload.publisher) {
+        let signer_policy = self.signer_policy().map_err(|_| {
+            MusubiPublicationRuntimeTransportErrorV1::permanent(
+                "MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH",
+            )
+        })?;
+        if !policy_fits_publication_approval_bound(&self.payload.publisher, signer_policy) {
             return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                 "MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED",
             ));
         }
         let signing_hash = iroha_crypto::HashOf::new(&self.payload);
-        match self.payload.publisher.controller() {
-            AccountController::Single(expected_key) => {
+        match signer_policy {
+            None => {
                 let [approval] = self.approvals.as_slice() else {
                     return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                         "MUSUBI_RUNTIME_AUTHORIZATION_APPROVALS_INVALID",
                     ));
                 };
-                if expected_key != &approval.public_key {
+                if self
+                    .payload
+                    .publisher
+                    .bind_signer_key(&approval.public_key)
+                    .is_err()
+                {
                     return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                         "MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH",
                     ));
@@ -345,7 +375,7 @@ impl MusubiPublicationRuntimeAuthorizationV1 {
                         )
                     })
             }
-            AccountController::Multisig(policy) => {
+            Some(policy) => {
                 let mut approved_weight = 0_u32;
                 for approval in &self.approvals {
                     let Some(member) = policy
@@ -1230,19 +1260,28 @@ pub enum MusubiPublicationRuntimeTransportFailureClassV1 {
 pub struct MusubiPublicationRuntimeTransportErrorV1 {
     class: MusubiPublicationRuntimeTransportFailureClassV1,
     code: &'static str,
+    operation_busy: bool,
 }
 impl MusubiPublicationRuntimeTransportErrorV1 {
     const fn retryable(code: &'static str) -> Self {
         Self {
             class: MusubiPublicationRuntimeTransportFailureClassV1::Retryable,
             code,
+            operation_busy: false,
         }
     }
     const fn permanent(code: &'static str) -> Self {
         Self {
             class: MusubiPublicationRuntimeTransportFailureClassV1::Permanent,
             code,
+            operation_busy: false,
         }
+    }
+    /// Whether the authenticated service returned HTTP 425 and the exact retryable
+    /// version-one Norito response for an already active identical operation.
+    #[must_use]
+    pub const fn is_operation_busy(&self) -> bool {
+        self.operation_busy
     }
     /// Return whether an identical idempotent call may be retried.
     #[must_use]
@@ -1569,11 +1608,33 @@ impl MusubiPublicationServiceJournalBindingV1 {
         Ok(())
     }
 }
+/// Whether `account`'s embedded policy fits one bounded publication approval
+/// set (see [`policy_fits_publication_approval_bound`]).
+///
+/// TODO(account-id cutover): an ID no longer embeds its policy. The publisher
+/// check in `validate_configuration` reads the policy its authorization
+/// signing provider attaches, and the ingress broker's service configuration
+/// and journal binding carry the broker's policy, bound with
+/// `AccountId::bind_signer_policy`; this function is then deleted.
 fn controller_fits_publication_approval_bound(account: &AccountId) -> bool {
+    let policy = match account.controller() {
+        AccountController::Single(_) => None,
+        AccountController::Multisig(policy) => Some(policy),
+    };
+    policy_fits_publication_approval_bound(account, policy)
+}
+/// Whether `account` has a bounded canonical encoding and `policy`, the
+/// account's bound multisig policy (`None` for a single-key account), is
+/// structurally valid and can reach its threshold within one bounded
+/// publication approval set.
+fn policy_fits_publication_approval_bound(
+    account: &AccountId,
+    policy: Option<&MultisigPolicy>,
+) -> bool {
     if validate_musubi_account_id_v1(account).is_err() {
         return false;
     }
-    let AccountController::Multisig(policy) = account.controller() else {
+    let Some(policy) = policy else {
         return true;
     };
     // `AccountId`'s generic Norito decode reconstructs its controller directly. Re-run the
@@ -1609,6 +1670,10 @@ fn controller_fits_publication_approval_bound(account: &AccountId) -> bool {
 /// Backend failure class deliberately carrying no provider diagnostics or secrets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MusubiPublicationServiceBackendErrorV1 {
+    /// An admitted storage operation awaits an independently observed native receipt.
+    StoragePending,
+    /// An authenticated provider acknowledged the exact paid readback and is issuing its token.
+    ReadbackPending,
     /// A newly authorized identical request may succeed later.
     Retryable,
     /// Deployment configuration or immutable backend state must change.
@@ -1617,6 +1682,8 @@ pub enum MusubiPublicationServiceBackendErrorV1 {
 impl fmt::Display for MusubiPublicationServiceBackendErrorV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::ReadbackPending => "Musubi provider readback awaits its original account token",
+            Self::StoragePending => "Musubi storage operation is awaiting a native receipt",
             Self::Retryable => "Musubi publication backend is temporarily unavailable",
             Self::Permanent => "Musubi publication backend requires configuration or state changes",
         })
@@ -1680,6 +1747,19 @@ pub trait MusubiStorageCoordinationBackendV1: Send {
         &self,
         request: &MusubiStorageCoordinationRequestV1,
     ) -> Result<(), MusubiPublicationServiceBackendErrorV1>;
+    /// Check the original registration and local operation selection before starting or
+    /// resuming storage work. Backends using the same gate for dispatch and replay inherit
+    /// their existing check. A backend may accept unfinished work here while requiring
+    /// completed, current replication in [`Self::verify_current_registration`] for replay.
+    ///
+    /// # Errors
+    /// Refuses invalid or unavailable registration, source or local custody.
+    fn verify_coordination_source(
+        &self,
+        request: &MusubiStorageCoordinationRequestV1,
+    ) -> Result<(), MusubiPublicationServiceBackendErrorV1> {
+        self.verify_current_registration(request)
+    }
     /// Coordinate or idempotently return evidence for one exact immutable request.
     ///
     /// The backend must independently retrieve the exact transaction, prove that its sole
@@ -2320,12 +2400,11 @@ impl SoftwareMusubiSeedIngressReceiptSignerV1 {
         broker: AccountId,
         key_pair: KeyPair,
     ) -> Result<Self, MusubiPublicationServiceErrorCodeV1> {
-        let AccountController::Single(expected_key) = broker.controller() else {
-            return Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch);
-        };
-        if expected_key != key_pair.public_key() {
-            return Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch);
-        }
+        // The broker signs seed-ingress receipts with its one key
+        // (`specs/account_id_commitment.md` section 6.2).
+        broker
+            .bind_signer_key(key_pair.public_key())
+            .map_err(|_| MusubiPublicationServiceErrorCodeV1::IdentityMismatch)?;
         Ok(Self { broker, key_pair })
     }
 }
@@ -3522,7 +3601,23 @@ fn service_backend_error(
     error: MusubiPublicationServiceBackendErrorV1,
 ) -> MusubiPublicationServiceErrorV1 {
     match error {
-        MusubiPublicationServiceBackendErrorV1::Retryable => {
+        MusubiPublicationServiceBackendErrorV1::StoragePending
+            if code == MusubiPublicationServiceErrorCodeV1::StorageCoordinationUnavailable =>
+        {
+            MusubiPublicationServiceErrorV1::retryable(
+                MusubiPublicationServiceErrorCodeV1::OperationBusy,
+            )
+        }
+        MusubiPublicationServiceBackendErrorV1::ReadbackPending
+            if code == MusubiPublicationServiceErrorCodeV1::ProviderReadbackUnavailable =>
+        {
+            MusubiPublicationServiceErrorV1::retryable(
+                MusubiPublicationServiceErrorCodeV1::OperationBusy,
+            )
+        }
+        MusubiPublicationServiceBackendErrorV1::ReadbackPending
+        | MusubiPublicationServiceBackendErrorV1::StoragePending
+        | MusubiPublicationServiceBackendErrorV1::Retryable => {
             MusubiPublicationServiceErrorV1::retryable(code)
         }
         MusubiPublicationServiceBackendErrorV1::Permanent => {
@@ -3641,15 +3736,18 @@ impl SoftwareMusubiPublicationRuntimeAuthorizationSignerV1 {
         publisher: AccountId,
         key_pair: KeyPair,
     ) -> Result<Self, MusubiPublicationRuntimeTransportErrorV1> {
-        let AccountController::Single(expected_key) = publisher.controller() else {
-            return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
-                "MUSUBI_RUNTIME_MULTISIG_AUTH_PROVIDER_REQUIRED",
-            ));
-        };
-        if expected_key != key_pair.public_key() {
-            return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
-                "MUSUBI_RUNTIME_SIGNER_MISMATCH",
-            ));
+        match publisher.bind_signer_key(key_pair.public_key()) {
+            Ok(_) => {}
+            Err(SignerKeyError::NotSingleKey(_)) => {
+                return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
+                    "MUSUBI_RUNTIME_MULTISIG_AUTH_PROVIDER_REQUIRED",
+                ));
+            }
+            Err(SignerKeyError::KeyMismatch | SignerKeyError::MalformedKey) => {
+                return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
+                    "MUSUBI_RUNTIME_SIGNER_MISMATCH",
+                ));
+            }
         }
         Ok(Self {
             publisher,
@@ -4199,6 +4297,15 @@ impl AuthenticatedMusubiPublicationRuntimeClientV1 {
         current_time_ms: u64,
     ) -> Result<MusubiPublicationRuntimeAuthorizationV1, MusubiPublicationRuntimeTransportErrorV1>
     {
+        // The generated paid pin journals its first signed ceiling across several finalized
+        // Check and Advance transactions. Select its complete bounded window before signing.
+        let lifetime_ms = match (&self.http, operation) {
+            (
+                PublicationHttpTransport::Generated(_),
+                MusubiPublicationRuntimeOperationV1::StorageCoordination,
+            ) => MAX_AUTHORIZATION_LIFETIME_MS,
+            _ => DEFAULT_AUTHORIZATION_LIFETIME_MS,
+        };
         let payload = MusubiPublicationRuntimeAuthorizationPayloadV1 {
             domain: AUTH_DOMAIN_V1,
             version: 1,
@@ -4208,13 +4315,9 @@ impl AuthenticatedMusubiPublicationRuntimeClientV1 {
             publisher: self.publisher.clone(),
             request_digest: digest,
             issued_at_ms: current_time_ms,
-            expires_at_ms: current_time_ms
-                .checked_add(DEFAULT_AUTHORIZATION_LIFETIME_MS)
-                .ok_or_else(|| {
-                    MusubiPublicationRuntimeTransportErrorV1::permanent(
-                        "MUSUBI_RUNTIME_CLOCK_INVALID",
-                    )
-                })?,
+            expires_at_ms: current_time_ms.checked_add(lifetime_ms).ok_or_else(|| {
+                MusubiPublicationRuntimeTransportErrorV1::permanent("MUSUBI_RUNTIME_CLOCK_INVALID")
+            })?,
         };
         payload.validate()?;
         let approvals = self
@@ -4568,7 +4671,11 @@ fn remote_transport_error(
         && error.version == 1
     {
         return if error.retryable {
-            MusubiPublicationRuntimeTransportErrorV1::retryable(error.code.as_str())
+            MusubiPublicationRuntimeTransportErrorV1 {
+                operation_busy: status == StatusCode::TOO_EARLY
+                    && error.code == MusubiPublicationServiceErrorCodeV1::OperationBusy,
+                ..MusubiPublicationRuntimeTransportErrorV1::retryable(error.code.as_str())
+            }
         } else {
             MusubiPublicationRuntimeTransportErrorV1::permanent(error.code.as_str())
         };

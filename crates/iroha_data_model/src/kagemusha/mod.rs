@@ -1,10 +1,14 @@
 //! KAGEMUSHA wallet wire data model.
 //!
-//! The sole KAGEMUSHA family is the split-lineage wallet wire in [`kagemusha_wallet_v1`]
+//! The sole KAGEMUSHA family is the split-lineage wallet wire in [`crate::kagemusha::kagemusha_wallet_v1`]
 //! (`specs/kagemusha_wallet_wire_v1.md`). Decoding a wallet object grants no money.
 
 pub mod kagemusha_wallet_v1;
 pub use kagemusha_wallet_v1::*;
+
+/// Native-suffix Unload stage carriage: the Begin/Append/Finalize frames of an Unload whose
+/// latest head is not folded. Imported by path; nothing is glob-reexported.
+pub mod kagemusha_wallet_suffix_unload_v1;
 
 /// Issuer-authenticated pre-key authorization, separate from monetary wallet objects.
 pub mod kagemusha_enrollment_permit_v1;

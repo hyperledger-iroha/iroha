@@ -2,6 +2,127 @@
 
 use super::*;
 
+#[cfg(feature = "app_api")]
+#[test]
+fn da_ingest_openapi_authored_responses_match_the_served_cache_policy() {
+    use iroha_torii_shared::route_catalog::data_availability::{INGEST, INGEST_PARTS};
+
+    let authored = canonical_document();
+    let served = compiled_spec();
+    for route in [INGEST, INGEST_PARTS] {
+        let path = route.path();
+        let responses = &authored["paths"][path]["post"]["responses"];
+        assert_eq!(
+            responses, &served["paths"][path]["post"]["responses"],
+            "{path}"
+        );
+        let responses = responses.as_object().expect("authored DA responses");
+        assert!(responses.contains_key("202"));
+        assert_eq!(responses.contains_key("200"), path == INGEST_PARTS.path());
+        let required_errors = [
+            "400", "401", "403", "406", "408", "409", "413", "415", "429", "500", "503", "507",
+        ];
+        for status in required_errors {
+            assert!(responses.contains_key(status), "{path} {status}");
+        }
+        if path == INGEST_PARTS.path() {
+            assert!(responses.contains_key("404") && responses.contains_key("422"));
+        }
+        for (status, response) in responses {
+            let header = &response["headers"]["Cache-Control"];
+            assert_eq!(header["required"].as_bool(), Some(true), "{path} {status}");
+            assert_eq!(
+                header["schema"]["const"].as_str(),
+                Some("private, no-store"),
+                "{path} {status}"
+            );
+            if status.starts_with('4') || status.starts_with('5') {
+                let content = response["content"]
+                    .as_object()
+                    .expect("error representations");
+                assert_eq!(
+                    content["application/json"]["schema"]["$ref"].as_str(),
+                    Some("#/components/schemas/ErrorEnvelope"),
+                    "{path} {status}"
+                );
+                if status == "406" {
+                    assert_eq!(content.len(), 1, "{path} {status}");
+                } else {
+                    assert_eq!(
+                        content["application/x-norito"]["schema"]["format"].as_str(),
+                        Some("binary"),
+                        "{path} {status}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "app_api")]
+#[test]
+fn wallet_call_and_original_reads_survive_compiled_openapi_projection() {
+    use iroha_torii_shared::route_catalog::{
+        application_api as calls, contracts_and_verification_keys as originals,
+    };
+
+    let authored = canonical_document();
+    let compiled = compiled_spec();
+    for route in [
+        calls::KAIGI_CALLS_BY_CALL_ID_GET,
+        calls::KAIGI_CALLS_BY_CALL_ID_SIGNALS_GET,
+        originals::KAGEMUSHA_LOAD_ISSUANCE_GET,
+        originals::KAGEMUSHA_LOAD_FINALITY_GET,
+        originals::KAGEMUSHA_LOAD_EPOCH_GET,
+        originals::KAGEMUSHA_LEDGER_FINALITY_GET,
+        originals::KAGEMUSHA_LEDGER_EPOCH_GET,
+    ] {
+        assert!(route.projections().openapi(), "{}", route.path());
+        assert!(route.projections().sdk(), "{}", route.path());
+        for document in [&authored, compiled] {
+            let operation = &document["paths"][route.path()]["get"];
+            assert!(operation.is_object(), "{}", route.path());
+            assert_eq!(operation[ROUTE_AUTH_EXTENSION], route_auth_metadata(route));
+            assert_eq!(operation[TOOL_EFFECT_EXTENSION].as_str(), Some("read"));
+        }
+    }
+
+    for (route, maximum) in [
+        (originals::KAGEMUSHA_LOAD_ISSUANCE_GET, 512),
+        (
+            originals::KAGEMUSHA_LOAD_FINALITY_GET,
+            iroha_data_model::kagemusha::KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1,
+        ),
+        (
+            originals::KAGEMUSHA_LOAD_EPOCH_GET,
+            iroha_data_model::sumeragi_finality::MAX_COMMIT_CERTIFICATE_BYTES_V1,
+        ),
+        (
+            originals::KAGEMUSHA_LEDGER_FINALITY_GET,
+            iroha_data_model::kagemusha::KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1,
+        ),
+        (
+            originals::KAGEMUSHA_LEDGER_EPOCH_GET,
+            iroha_data_model::sumeragi_finality::MAX_COMMIT_CERTIFICATE_BYTES_V1,
+        ),
+    ] {
+        let response = &compiled["paths"][route.path()]["get"]["responses"]["200"];
+        let content = response["content"].as_object().unwrap();
+        assert_eq!(content.len(), 1);
+        let schema = &content["application/x-norito"]["schema"];
+        assert_eq!(schema["format"].as_str(), Some("binary"));
+        assert_eq!(schema["minLength"].as_u64(), Some(1));
+        assert_eq!(
+            schema["maxLength"].as_u64(),
+            Some(u64::try_from(maximum).unwrap())
+        );
+        assert_eq!(
+            response["headers"]["Cache-Control"]["schema"]["const"].as_str(),
+            Some("private, no-store")
+        );
+    }
+}
+
 #[test]
 fn account_inspection_contract_is_public_bounded_and_syntax_only() {
     use iroha_torii_shared::route_catalog::{AdmissionPolicy, AuthenticationPolicy};
@@ -557,8 +678,8 @@ fn openapi_operations_equal_the_enabled_catalog_projection() {
     ))]
     assert_eq!(
         expected.len(),
-        572,
-        "the supported full Torii documentation profile must remain exactly 572 cataloged operations"
+        655,
+        "the supported full Torii documentation profile must contain all 655 cataloged operations"
     );
     let spec = generate_spec();
     let paths = spec
@@ -870,6 +991,7 @@ fn content_route_documents_conditional_cache_and_auth_contract() {
         BTreeSet::from([
             ("X-Iroha-Account", Some(false)),
             ("X-Iroha-Nonce", Some(false)),
+            ("X-Iroha-Public-Key", Some(false)),
             ("X-Iroha-Signature", Some(false)),
             ("X-Iroha-Timestamp-Ms", Some(false)),
             ("X-Iroha-Witness", Some(false)),
@@ -1132,7 +1254,32 @@ fn generated_spec_includes_documented_paths() {
         .and_then(Value::as_object)
         .expect("DA ingest response map");
     assert!(da_ingest_responses.contains_key("202"));
+    assert!(da_ingest_responses.contains_key("507"));
     assert!(!da_ingest_responses.contains_key("200"));
+    #[cfg(feature = "app_api")]
+    {
+        let path = route_catalog::data_availability::INGEST_PARTS.path();
+        let parts = &paths.get(path).expect("compiled multipart DA route")["post"];
+        assert_eq!(
+            parts["x-iroha-route-auth"]["stableRouteId"].as_str(),
+            Some("data_availability.ingest.parts")
+        );
+        let responses = parts["responses"].as_object().unwrap();
+        for status in ["200", "202", "409", "413", "422", "429", "503", "507"] {
+            assert!(
+                responses.contains_key(status),
+                "missing DA upload status {status}"
+            );
+        }
+        let schema = &parts["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(
+            schema["properties"]["next_part"]["maximum"].as_u64(),
+            Some(
+                (iroha_torii_shared::da::upload::DA_UPLOAD_MAX_BYTES
+                    / iroha_torii_shared::da::upload::DA_UPLOAD_PART_BYTES) as u64
+            )
+        );
+    }
     #[cfg(feature = "connect")]
     assert!(paths.contains_key("/v1/connect/session"));
     #[cfg(not(feature = "connect"))]
@@ -1405,8 +1552,15 @@ fn openapi_authorities_preserve_native_enrollment_and_retire_wallet_transport_in
                 .map(String::as_str)
                 .filter(|path| path.starts_with("/v1/kagemusha/"))
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["/v1/kagemusha/enrollment"]),
-            "only current native enrollment remains in {variant} OpenAPI"
+            BTreeSet::from([
+                "/v1/kagemusha/enrollment",
+                "/v1/kagemusha/{scheme}/wallets/{wallet}/ledger/{entrypoint}/epochs/{boundary}",
+                "/v1/kagemusha/{scheme}/wallets/{wallet}/ledger/{entrypoint}/finality",
+                "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}",
+                "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}/epochs/{boundary}",
+                "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}/finality",
+            ]),
+            "only native enrollment and the authenticated wallet reads remain in {variant} OpenAPI"
         );
         let enrollment = &paths["/v1/kagemusha/enrollment"]["post"];
         assert_eq!(
@@ -2848,6 +3002,7 @@ fn signed_transaction_reject_code_inventory_matches_runtime_metadata() {
             SignatureRejectionCode::MissingSignatures,
             SignatureRejectionCode::UnknownSigner,
             SignatureRejectionCode::InsufficientWeight,
+            SignatureRejectionCode::AuthorityWitnessMismatch,
         ]
         .map(SignatureRejectionCode::as_str),
     );
@@ -3189,4 +3344,61 @@ fn sumeragi_evidence_model_hex_fields_match_json_codec() {
             .insert("admission_parent_hash".to_owned(), Value::String(malformed));
         assert!(norito::json::from_value::<LaneEvidenceScope>(scope).is_err());
     }
+}
+
+#[test]
+fn runtime_checkpoint_routes_publish_exact_bounded_operator_contracts() {
+    use iroha_torii_shared::route_catalog::{
+        AuthenticationPolicy, RouteEffect, runtime_governance as routes,
+    };
+    let authored = canonical_document();
+    for (route, method, success) in [
+        (routes::RUNTIME_CHECKPOINT_PACKAGE, "get", "200"),
+        (routes::RUNTIME_CHECKPOINT_ARTIFACT, "post", "200"),
+        (routes::RUNTIME_CHECKPOINT_RANGE, "post", "200"),
+        (routes::RUNTIME_CHECKPOINT_FINISH, "post", "204"),
+    ] {
+        assert_eq!(
+            route.authentication(),
+            AuthenticationPolicy::OperatorSignature
+        );
+        assert_eq!(route.effect(), RouteEffect::ReadOnly);
+        assert!(route.requires_private_no_store());
+        for document in [&authored, compiled_spec()] {
+            let operation = &document["paths"][route.path()][method];
+            assert!(operation.is_object());
+            assert_eq!(operation[ROUTE_AUTH_EXTENSION], route_auth_metadata(route));
+            assert_eq!(
+                operation["responses"][success]["headers"]["Cache-Control"]["schema"]["const"]
+                    .as_str(),
+                Some("private, no-store")
+            );
+            if method == "post" {
+                assert!(
+                    operation["requestBody"]["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("1024")
+                );
+            }
+        }
+    }
+    let document = compiled_spec();
+    let request = &document["components"]["schemas"]["RuntimeCheckpointRangeRequestV1"];
+    assert_eq!(request["additionalProperties"].as_bool(), Some(false));
+    assert_eq!(
+        request["properties"]["length"]["maximum"].as_u64(),
+        Some(4 * 1024 * 1024)
+    );
+    assert_eq!(
+        request["properties"]["inventory_sha256"]["minItems"].as_u64(),
+        Some(32)
+    );
+    let range = &document["paths"][routes::RUNTIME_CHECKPOINT_RANGE.path()]["post"]["responses"]["200"]
+        ["content"];
+    assert_eq!(range.as_object().unwrap().len(), 1);
+    assert_eq!(
+        range["application/octet-stream"]["schema"]["maxLength"].as_u64(),
+        Some(4 * 1024 * 1024)
+    );
 }

@@ -52,9 +52,12 @@ fn pointer_abi_daily_limit_rejects_noncanonical_options() {
     assert!(matches!(
         (
             &(CoreHost::decode_optional_amount(&vm, invalid_tag)),
-            &(ivm::VMError::DecodeError)
+            &(ivm::VMError::Trap(VmTrap::DecodeError))
         ),
-        (Err(ivm::VMError::DecodeError), ivm::VMError::DecodeError)
+        (
+            Err(ivm::VMError::Trap(VmTrap::DecodeError)),
+            ivm::VMError::Trap(VmTrap::DecodeError)
+        )
     ));
     let noncanonical_none = vm.alloc_heap(layout.allocation_bytes().unwrap()).unwrap();
     vm.store_u64(noncanonical_none, 0).unwrap();
@@ -62,9 +65,12 @@ fn pointer_abi_daily_limit_rejects_noncanonical_options() {
     assert!(matches!(
         (
             &(CoreHost::decode_optional_amount(&vm, noncanonical_none)),
-            &(ivm::VMError::DecodeError)
+            &(ivm::VMError::Trap(VmTrap::DecodeError))
         ),
-        (Err(ivm::VMError::DecodeError), ivm::VMError::DecodeError)
+        (
+            Err(ivm::VMError::Trap(VmTrap::DecodeError)),
+            ivm::VMError::Trap(VmTrap::DecodeError)
+        )
     ));
     let wrong_payload = store_tlv(
         &mut vm,
@@ -180,17 +186,17 @@ fn nft_mint_enqueues_register_and_transfer() {
     let owner_tlv = make_tlv(PointerType::AccountId as u16, &norito_blob(&owner));
     let mut code = Vec::new();
     code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_NFT_MINT_ASSET).expect("syscall id fits in u8"),
-        )
-        .to_le_bytes(),
+        &encoding::wide::encode_scall(ivm_sys::SYSCALL_NFT_MINT_ASSET).to_le_bytes(),
     );
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let program = build_program(&code, 4);
+    let program = build_program(&code);
     let mut vm = IVM::new(u64::MAX);
     vm.set_host(CoreHost::new(authority_clone));
-    vm.load_program(&program).unwrap();
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .unwrap();
     vm.memory
         .preload_input(0, &nft_tlv)
         .expect("preload nft tlv");
@@ -238,21 +244,19 @@ fn sm3_syscall_records_success_metric() {
         .preload_input(0, &tlv)
         .expect("preload SM3 input TLV");
     let mut code = Vec::new();
-    code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_SM3_HASH).expect("syscall id fits in u8"),
-        )
-        .to_le_bytes(),
-    );
+    code.extend_from_slice(&encoding::wide::encode_scall(ivm_sys::SYSCALL_SM3_HASH).to_le_bytes());
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let program = build_program(&code, 4);
+    let program = build_program(&code);
     let accounts = Arc::new(vec![authority.clone()]);
     let mut host = CoreHost::with_accounts(authority, accounts);
     let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
     host.set_telemetry(StateTelemetry::new(Arc::clone(&metrics), true));
     vm.set_host(host);
-    vm.load_program(&program).expect("load SM3 program");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load SM3 program");
     vm.set_register(10, ivm::Memory::INPUT_START);
     vm.run().expect("SM3 syscall must succeed");
     assert_eq!(
@@ -275,26 +279,24 @@ fn sm3_syscall_failure_records_failure_metric() {
         .preload_input(0, &tlv)
         .expect("preload SM3 input TLV");
     let mut code = Vec::new();
-    code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_SM3_HASH).expect("syscall id fits in u8"),
-        )
-        .to_le_bytes(),
-    );
+    code.extend_from_slice(&encoding::wide::encode_scall(ivm_sys::SYSCALL_SM3_HASH).to_le_bytes());
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let program = build_program(&code, 4);
+    let program = build_program(&code);
     let accounts = Arc::new(vec![authority.clone()]);
     let mut host = CoreHost::with_accounts(authority, accounts);
     let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
     host.set_telemetry(StateTelemetry::new(Arc::clone(&metrics), true));
     vm.set_host(host);
-    vm.load_program(&program).expect("load SM3 program");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load SM3 program");
     vm.set_register(10, ivm::Memory::INPUT_START);
     let err = vm
         .run()
         .expect_err("SM3 must be rejected when TLV carries the wrong type");
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
     assert_eq!(
         metrics
             .sm_syscall_failures_total
@@ -397,7 +399,7 @@ fn sm_syscalls_ignore_local_crypto_preferences() {
             }
             vm.set_register(14, 16);
             let quote = host
-                .prepare_syscall(*number, &vm)
+                .prepare_syscall(*number, vm.syscall_quote())
                 .expect("mandatory SM quote");
             let actual = host
                 .syscall(*number, &mut vm)
@@ -451,8 +453,8 @@ fn sm_quotes_validate_pointer_types_without_node_opt_in() {
         );
         vm.set_register(10, pointer);
         assert!(matches!(
-            host.prepare_syscall(number, &vm),
-            Err(ivm::VMError::NoritoInvalid)
+            host.prepare_syscall(number, vm.syscall_quote()),
+            Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
         ));
         assert!(
             host.drain_instructions()

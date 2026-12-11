@@ -2,7 +2,7 @@
 //!
 //! Proofs carry the canonical block and its embedded commit certificate. A structural
 //! decode is never an authenticated execution capability: only the contiguous verifier
-//! constructs [`VerifiedSumeragiBlock`]. The receipt proves exact-quorum execution finality;
+//! constructs [`crate::sumeragi_finality::VerifiedSumeragiBlock`]. The receipt proves exact-quorum execution finality;
 //! with the signed RS16 availability binding. Genesis has no quorum certificate; its
 //! execution result is authenticated by a successor's parent-result binding or independent node
 //! attestations, not by inventing a genesis quorum certificate.
@@ -12,6 +12,7 @@
 //! and publishes these same results; portable readers authenticate the
 //! resulting commit-finality chain without introducing another result layout or authority source.
 
+mod checked_wire;
 mod schedule;
 pub use schedule::{
     GenesisCommitteeError, ScheduleError, ScheduleSourceError, consensus_key,
@@ -42,6 +43,8 @@ pub use genesis_dataspace::{
     GenesisDataspaceSelectorV1, VerifiedGenesisDataspaceCutV1, verify_genesis_dataspace_v1,
 };
 mod lane_state_commitment;
+/// Native runtime-selection anchors under the existing certified ordinary-write root.
+pub mod lifecycle_runtime;
 mod native_lanes;
 pub use lane_state_commitment::SumeragiLaneStateCommitment;
 pub use native_lanes::{
@@ -60,19 +63,38 @@ pub use checkpoint::{
     MAX_FINALITY_CHECKPOINT_BYTES, SumeragiCheckpointAdvanceError, SumeragiFinalityCheckpoint,
 };
 mod compact;
+mod portable_prefix;
 pub use compact::{
     CertifiedTransactionInclusionV1, MAX_COMMIT_CERTIFICATE_BYTES_V1, MAX_COMMIT_CHECKPOINT_BYTES,
     SumeragiCommitCertificateV1, SumeragiCommitCheckpointV1, SumeragiCommitVerifierV1,
     VerifiedSumeragiCommitV1,
 };
+pub use portable_prefix::{
+    MAX_PORTABLE_PREFIX_FRAME_BYTES, PortableCertifiedBlockV1, PortablePrefixAcquisitionV1,
+    PortablePrefixFrameV1, PortablePrefixRowV1, PortablePrefixVerifierV1,
+    VerifiedPortableCheckpointV1,
+};
 mod page;
 pub use page::{VerifiedFinalityPage, certified_block_context_id, verify_checkpoint_page};
+pub mod keyed_schema;
+pub use keyed_schema::{CarrierStateSchemaError, SelectedStateSchemaV1};
+mod keyed_rows;
+pub use keyed_rows::{
+    KeyedStateRowV1, KeyedStateRowsV1, MAX_STATE_PROOF_KEY_BYTES_V1, MAX_STATE_PROOF_ROWS_V1,
+    MAX_STATE_PROOF_TABLE_BYTES_V1, MAX_STATE_ROWS_FRAME_BYTES_V1,
+};
+mod keyed_root;
+pub use keyed_root::KeyedStateRoot;
+pub mod keyed_state;
 mod world_state;
 pub use world_state::{
     MAX_WORLD_STATE_SNAPSHOT_BYTES_V1, MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1,
     VerifiedWorldStateSnapshotV1, WORLD_STATE_ACCUMULATOR_LANES_V1, WorldStateElementKindV1,
-    WorldStateSnapshotEntryV1, WorldStateSnapshotV1, world_state_element_v1,
-    world_state_path_hash_v1, world_state_root_from_accumulator_v1, world_state_value_hash_v1,
+    WorldStateSchemaPolicyV1, WorldStateSnapshotEntryV1, WorldStateSnapshotV1,
+    ironwood_world_schema_v1, lthash16_world_profile_v1, native_world_schema_family_v1,
+    native_world_schemas_for_anchor_v1, world_state_element_v1, world_state_path_hash_v1,
+    world_state_root_from_accumulator_v1, world_state_selection_schema_v1,
+    world_state_value_hash_v1,
 };
 
 use std::collections::BTreeMap;
@@ -350,6 +372,13 @@ fn malformed(error: impl std::fmt::Display) -> FinalityError {
 // Stream the exact borrowed resultless view; never clone the executed block graph.
 fn proposal_wire(block: &SignedBlock) -> Result<Vec<u8>, FinalityReadError> {
     let length = block.resultless_proposal_wire_len().map_err(malformed)?;
+    collect_proposal(length, |bytes| block.write_resultless_proposal_wire(bytes))
+}
+
+fn collect_proposal(
+    length: usize,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<(), norito::Error>,
+) -> Result<Vec<u8>, FinalityReadError> {
     need(
         length <= MAX_FINALITY_BLOCK_BYTES,
         "proposal exceeds portable reader bound",
@@ -362,9 +391,7 @@ fn proposal_wire(block: &SignedBlock) -> Result<Vec<u8>, FinalityReadError> {
             original, layout,
         ))
     })?;
-    block
-        .write_resultless_proposal_wire(&mut bytes)
-        .map_err(malformed)?;
+    write(&mut bytes).map_err(malformed)?;
     need(bytes.len() == length, "canonical proposal length differs")?;
     Ok(bytes)
 }
@@ -610,6 +637,51 @@ impl DecodedSumeragiBlock {
     }
 }
 
+/// An owned candidate whose original frame, proposal and proof keys have been checked together.
+/// It confers no authority. Only the selected verifier can authenticate its parent, schedule,
+/// availability and chain. Keeping all fields private prevents swapping the proof after decoding.
+pub struct PreparedSumeragiProof {
+    scope: crate::block::consensus::SumeragiRootScope,
+    proof: SumeragiFinalityProof,
+    decoded: DecodedSumeragiBlock,
+    proposal: Option<Vec<u8>>,
+    crypto: ProofCrypto,
+}
+
+impl PreparedSumeragiProof {
+    /// Authenticate this candidate in prefix order and return its exact proof and verified block.
+    /// A refused final check leaves the prefix unchanged.
+    ///
+    /// # Errors
+    /// Refuses a different scope, gap, invalid successor, unavailable payload or failed final check.
+    pub fn verify_before_publish<E: From<FinalityReadError>>(
+        self,
+        verifier: &mut SumeragiFinalityVerifier,
+        final_check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(SumeragiFinalityProof, VerifiedSumeragiBlock), E> {
+        let Self {
+            scope,
+            proof,
+            decoded,
+            proposal,
+            crypto,
+        } = self;
+        let verified = verifier.publish_successor(
+            proof.height(),
+            |selected| {
+                need(
+                    scope == selected.root_scope(),
+                    "prepared proof scope differs from the verifier",
+                )?;
+                selected.check_trusted(&proof, &decoded, proposal.as_deref(), &crypto, None)?;
+                Ok(decoded)
+            },
+            final_check,
+        )?;
+        Ok((proof, verified))
+    }
+}
+
 impl SumeragiFinalityProof {
     /// One-based height claimed by the proof; a verifier checks its frame binding.
     #[must_use]
@@ -627,6 +699,26 @@ impl SumeragiFinalityProof {
         scope: CertifiedResultScope,
     ) -> Result<DecodedSumeragiBlock, FinalityReadError> {
         self.decode_parts(scope).map(|(decoded, _, _)| decoded)
+    }
+
+    /// Check the independent part of a candidate before its parent is ready.
+    /// Callers can prepare a bounded number concurrently, then authenticate in height order.
+    /// Preparation and publication each use the codec allowances of their calling thread.
+    ///
+    /// # Errors
+    /// Returns the original structural, resource or candidate certificate refusal.
+    pub fn prepare(
+        self,
+        scope: crate::block::consensus::SumeragiRootScope,
+    ) -> Result<PreparedSumeragiProof, FinalityReadError> {
+        let (decoded, proposal, crypto) = self.decode_parts(scope.into())?;
+        Ok(PreparedSumeragiProof {
+            scope,
+            proof: self,
+            decoded,
+            proposal,
+            crypto,
+        })
     }
 
     // Preserve the exact proposal image and admitted proof-key context until the trusted
@@ -650,11 +742,11 @@ impl SumeragiFinalityProof {
             !self.block_wire.is_empty() && self.block_wire.len() <= MAX_FINALITY_BLOCK_BYTES,
             "block frame exceeds its finite bound",
         )?;
-        let block = norito::core::classify_decode_attempt(|| {
+        let checked = norito::core::classify_decode_attempt(|| {
             norito::core::with_decode_limits_scope(
                 norito::canonical_decode_limits(self.block_wire.len()),
                 || {
-                    decode_framed_signed_block(&self.block_wire)
+                    checked_wire::CheckedWire::decode(&self.block_wire)
                         .map_err(norito::core::DecodeAttemptError::into_error)
                 },
             )
@@ -664,12 +756,14 @@ impl SumeragiFinalityProof {
         // limits. Retire payload/layout state before the independent certificate decoders,
         // without materializing another complete block frame.
         norito::core::reset_decode_state();
+        let block = checked.block();
         need(
             block.header() == self.block_header && block.has_results(),
             "header or execution-result binding differs",
         )?;
-        block.validate_proposal_commitments().map_err(malformed)?;
-        block.validate_output_merkle_cache().map_err(malformed)?;
+        let checked_inputs = block
+            .validate_finality_merkle_commitments()
+            .map_err(malformed)?;
         let (crypto, committee) = ProofCrypto::new(&self.committee)?;
         let committee_digest = chain_hash(&committee_digest_preimage(&committee)).0;
         let certificate = block
@@ -722,15 +816,18 @@ impl SumeragiFinalityProof {
             .map_err(malformed)?;
         let result = result_of_preimage(certificate.result_preimage())
             .ok_or_else(|| FinalityError("invalid certified result preimage".into()))?;
-        let (len, hash) = block.executed_block_wire_identity().map_err(malformed)?;
+        let (len, hash) = checked.executed_identity().map_err(malformed)?;
+        let mismatch = "execution commitment differs from canonical result-bearing block";
         need(
             commitment.execution.executed_block_wire_len == len
-                && commitment.execution.executed_block_wire_hash == hash
-                && commitment.execution.transaction_input_commitment
-                    == block.network_input_merkle_commitment()
+                && commitment.execution.executed_block_wire_hash == hash,
+            mismatch,
+        )?;
+        need(
+            commitment.execution.transaction_input_commitment == checked_inputs()
                 && commitment.execution.transaction_output_commitment
                     == block.output_merkle_commitment(),
-            "execution commitment differs from canonical result-bearing block",
+            mismatch,
         )?;
         let (header, core_hash, availability, payload) = if self.height() == 1 {
             need(
@@ -761,7 +858,7 @@ impl SumeragiFinalityProof {
                 availability.has_valid_structure(),
                 "availability table structure is invalid",
             )?;
-            let payload = proposal_wire(&block)?;
+            let payload = checked.proposal()?;
             let core_hash = header.hash(&crypto);
             need(
                 header.height == self.height()
@@ -794,7 +891,7 @@ impl SumeragiFinalityProof {
         };
         Ok((
             DecodedSumeragiBlock {
-                block,
+                block: checked.into_block(),
                 header,
                 availability,
                 core_hash,
@@ -1017,7 +1114,7 @@ impl VerifiedSumeragiBlock {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Decision {
     block_hash: HashOf<BlockHeader>,
     core_hash: Hash32,
@@ -1060,10 +1157,32 @@ fn authenticated_genesis_instance(
         .map_err(malformed)
 }
 
+/// One native proof and its own authenticated graph from the same verification.
+#[derive(Debug, Clone)]
+pub struct SumeragiCheckpointWitness {
+    tip: SumeragiFinalityProof,
+    verified: VerifiedSumeragiBlock,
+}
+
+impl SumeragiCheckpointWitness {
+    /// Exact immutable proof that produced this result.
+    pub fn proof(&self) -> &SumeragiFinalityProof {
+        &self.tip
+    }
+    /// Native decision authenticated from that original proof.
+    pub fn verified(&self) -> &VerifiedSumeragiBlock {
+        &self.verified
+    }
+    /// Move the native result out after the observer closes.
+    pub fn into_verified(self) -> VerifiedSumeragiBlock {
+        self.verified
+    }
+}
+
 /// Independent current-certificate verifier retaining only authenticated prefix decisions.
 #[derive(Debug, Clone)]
 pub struct SumeragiFinalityVerifier {
-    genesis: SignedBlock,
+    genesis: std::sync::Arc<SignedBlock>,
     chain_id: String,
     genesis_committee: Vec<FinalityValidator>,
     instance: Hash32,
@@ -1071,6 +1190,7 @@ pub struct SumeragiFinalityVerifier {
     genesis_epoch: crate::sumeragi::epoch::ValidatorEpochContextV1,
     genesis_metadata: crate::parameter::system::ConsensusHandshakeMetadata,
     decisions: BTreeMap<u64, Decision>,
+    export_witness: std::sync::Weak<SumeragiCheckpointWitness>,
 }
 impl SumeragiFinalityVerifier {
     /// Begin with a caller-authenticated signed genesis and its independently selected roster.
@@ -1109,7 +1229,7 @@ impl SumeragiFinalityVerifier {
             root_scope,
         )?;
         Ok(Self {
-            genesis: trusted_genesis.clone(),
+            genesis: std::sync::Arc::new(trusted_genesis.clone()),
             chain_id: chain_id.to_owned(),
             genesis_committee: validators,
             genesis_epoch,
@@ -1117,6 +1237,7 @@ impl SumeragiFinalityVerifier {
             instance,
             genesis_committee_digest: chain_hash(&committee_digest_preimage(&committee)).0,
             decisions: BTreeMap::new(),
+            export_witness: std::sync::Weak::new(),
         })
     }
     /// Exact chain label selected with this owner's authenticated signed genesis.
@@ -1219,20 +1340,76 @@ impl SumeragiFinalityVerifier {
         &mut self,
         proof: &SumeragiFinalityProof,
     ) -> Result<VerifiedSumeragiBlock, FinalityReadError> {
-        let next = match self.decisions.last_key_value() {
-            None => 1,
-            Some((height, _)) => height
-                .checked_add(1)
-                .ok_or_else(|| FinalityError("authenticated height exhausted".into()))?,
-        };
-        need(
-            proof.height() == next,
-            "proof must immediately extend the authenticated prefix",
-        )?;
-        let decoded = self.check(proof)?;
-        self.decisions.insert(next, Self::decision(&decoded));
-        Ok(VerifiedSumeragiBlock(decoded, self.root_scope()))
+        self.verify_before_publish(proof, || Ok(()))
     }
+
+    /// Verify the immediate successor and run a caller's final check before publishing it.
+    /// The check can refuse an expired operation after cryptographic verification. Only
+    /// the new decision is staged, regardless of the length of the authenticated prefix.
+    ///
+    /// # Errors
+    /// Returns the original verification or final-check error with the prefix intact.
+    pub fn verify_before_publish<E: From<FinalityReadError>>(
+        &mut self,
+        proof: &SumeragiFinalityProof,
+        final_check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<VerifiedSumeragiBlock, E> {
+        self.publish_successor(
+            proof.height(),
+            |selected| selected.check(proof),
+            final_check,
+        )
+    }
+
+    fn publish_successor<E: From<FinalityReadError>>(
+        &mut self,
+        height: u64,
+        check: impl FnOnce(&Self) -> Result<DecodedSumeragiBlock, FinalityReadError>,
+        final_check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<VerifiedSumeragiBlock, E> {
+        let next = self
+            .authenticated_height()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                FinalityReadError::from(FinalityError("authenticated height exhausted".into()))
+            })?;
+        need(
+            height == next,
+            "proof must immediately extend the authenticated prefix",
+        )
+        .map_err(FinalityReadError::from)?;
+        let decoded = check(self)?;
+        let decision = Self::decision(&decoded);
+        let verified = VerifiedSumeragiBlock(decoded, self.root_scope());
+        final_check()?;
+        self.decisions.insert(next, decision);
+        Ok(verified)
+    }
+    /// Verify the next original proof and retain its exact witness for checkpoint export.
+    /// The mutable prefix owns admission; an observer can only borrow the authenticated
+    /// proof and decision. Every independently supplied proof keeps full verification.
+    ///
+    /// # Errors
+    /// Returns the ordinary contiguous native verification refusal.
+    pub fn verify_checkpoint_witness(
+        &mut self,
+        proof: &SumeragiFinalityProof,
+    ) -> Result<std::sync::Arc<SumeragiCheckpointWitness>, FinalityReadError> {
+        let active = norito::core::decode_limits_active();
+        let verified = self.verify(proof)?;
+        let witness = std::sync::Arc::new(SumeragiCheckpointWitness {
+            tip: proof.clone(),
+            verified,
+        });
+        self.export_witness = if active {
+            std::sync::Weak::new()
+        } else {
+            std::sync::Arc::downgrade(&witness)
+        };
+        Ok(witness)
+    }
+
     /// Re-verify an alternate certificate witness for a decision already in this prefix.
     /// Equal inputs still undergo cryptographic verification and prefix-membership checks.
     ///
@@ -1670,33 +1847,42 @@ impl ProofCrypto {
     pub(crate) fn new(
         validators: &[FinalityValidator],
     ) -> Result<(Self, Committee), FinalityError> {
+        Self::from_keys(
+            validators
+                .iter()
+                .map(|member| (&member.public_key, member.proof_of_possession.as_slice())),
+        )
+    }
+
+    /// Verify the original key/PoP pairs in their supplied consensus order.
+    pub(crate) fn from_keys<'a>(
+        validators: impl ExactSizeIterator<Item = (&'a PublicKey, &'a [u8])>,
+    ) -> Result<(Self, Committee), FinalityError> {
         need(
             iroha_model_base::topology::is_valid_committee_size(validators.len()),
             "committee must have exact first-release global voting geometry",
         )?;
         let mut keys = BTreeMap::new();
-        let mut ordered = Vec::new();
-        for validator in validators {
-            let (algorithm, bytes) = validator.public_key.try_to_bytes().map_err(malformed)?;
+        let mut ordered = Vec::with_capacity(validators.len());
+        for (public_key, proof) in validators {
+            let (algorithm, bytes) = public_key.try_to_bytes().map_err(malformed)?;
             need(
                 algorithm == Algorithm::BlsNormal,
                 "committee key is not BLS-normal",
             )?;
             let key = CoreKey::new(bytes.to_vec()).map_err(malformed)?;
-            let verified =
-                BlsNormalPopVerifiedKey::new(&validator.public_key, &validator.proof_of_possession)
-                    .map_err(malformed)?;
+            let verified = BlsNormalPopVerifiedKey::new(public_key, proof).map_err(malformed)?;
             need(
                 keys.insert(key.clone(), verified).is_none(),
                 "duplicate committee key",
             )?;
             ordered.push(key);
         }
-        let committee = Committee::new(ordered.clone()).map_err(malformed)?;
         need(
-            ordered == committee.members(),
+            ordered.is_sorted(),
             "committee is not in canonical consensus key order",
         )?;
+        let committee = Committee::new(ordered).map_err(malformed)?;
         Ok((Self { keys }, committee))
     }
 }
@@ -1711,6 +1897,9 @@ impl Crypto for ProofCrypto {
         let Some(digest) = ConsensusDigest::from_preimage(msg) else {
             return false;
         };
+        if let Some(admitted) = self.keys.get(pk) {
+            return consensus::verify(admitted, &digest, &signature.0);
+        }
         let Ok(key) = <&[u8; 48]>::try_from(pk.as_bytes()) else {
             return false;
         };

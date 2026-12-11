@@ -16,7 +16,7 @@ use iroha::{
     config::Config,
     data_model::{
         NetworkId,
-        account::{AccountId, address::ChainDiscriminantGuard},
+        account::{AccountClass, AccountId, address::ChainDiscriminantGuard},
         alias_setup::AccountAliasName,
         asset::AssetDefinitionId,
         prelude::SignedTransaction,
@@ -450,7 +450,7 @@ fn prepare_onboarding(
 ) -> Result<OperationReport> {
     budget.ensure_active()?;
     let issuer = args.issuer.clone();
-    if issuer.try_signatory().is_none() {
+    if issuer.class() != AccountClass::SingleKey {
         eyre::bail!("onboarding issuer must be single-signatory");
     }
     let request = AccountOnboardingPlanRequestV1::try_new(
@@ -986,7 +986,7 @@ mod tests;
 pub fn canonical_issuer(value: &str) -> Result<AccountId> {
     let issuer =
         AccountId::parse_encoded(value).wrap_err("issuer must be a canonical account ID")?;
-    if issuer.to_string() != value || issuer.try_signatory().is_none() {
+    if issuer.to_string() != value || issuer.class() != AccountClass::SingleKey {
         eyre::bail!("issuer must be an exact canonical single-signatory account ID");
     }
     Ok(issuer)

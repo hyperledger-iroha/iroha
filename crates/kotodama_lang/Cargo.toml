@@ -22,8 +22,17 @@ iroha_primitives = { path = "../iroha_primitives", default-features = false }
 ivm_abi = { path = "../ivm_abi" }
 ivm_artifact_admission = { path = "../ivm_artifact_admission" }
 kotodama_surface = { path = "../kotodama_surface" }
+kotodama_verify = { path = "../kotodama_verify" }
 norito = { path = "../norito", default-features = false, features = ["node-codec"] }
 
 [[test]]
 name = "kotodama_integration"
 path = "tests/kotodama_integration.rs"
+
+[lints.clippy]
+# Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the
+# flagged sites and remove each allow.
+chunks_exact_to_as_chunks = "allow"
+collapsible_match = "allow"
+unnecessary_sort_by = "allow"
+while_let_loop = "allow"

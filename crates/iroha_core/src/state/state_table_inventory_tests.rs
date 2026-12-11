@@ -78,6 +78,17 @@
 //! and review the difference. The tracked file describes the shipping `node` feature set,
 //! whose `State` has the `state.telemetry` field.
 //!
+//! The classification tables are compiled into the test executable, while every scanned
+//! source is read from disk when it runs. An executable older than its sources would
+//! therefore write its older tables over a newer inventory, so a stale generator refuses
+//! to write ([`generator_staleness`]): the three generator sources ([`GENERATOR_SOURCES`])
+//! must be, byte for byte, the text this executable was compiled from, and no source of
+//! [`SCAN_SCOPE`] may have been modified after the executable was built. The first rule is
+//! exact and the comparison test applies it as well. The second is Cargo's own timestamp
+//! rule: it does not see an edit made while the executable was being built, nor a copied
+//! executable or a tree copied with its timestamps. Running the command above always
+//! rebuilds first.
+//!
 //! The contract these facts are measured against is `specs/sumeragi.md` §16. The tests
 //! below also pin the as-built premises of its §16.5 and §16.6, and they are the evidence
 //! for "every table mutation affects the appropriate root": each inventoried field is
@@ -116,14 +127,14 @@ const CONTRACT: &str = "specs/sumeragi.md §16";
 const CONTRACT_PATH: &str = "specs/sumeragi.md";
 const INTERFACE: &str = "crates/iroha_core/src/state/authority_registry/keyed_commitment.rs";
 
-/// How a field relates to the certified roots today.
+/// Coverage under the LtHash predecessor; keyed-profile coverage is classified separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Commitment {
     /// A nested owner: its children are classified, it holds no row itself.
     Owner,
     /// Canonical and bound by the certified World state root.
     Certified,
-    /// Canonical but bound by no certified State root (open defect G1-D2).
+    /// Canonical State row outside the LtHash predecessor; included when installed by the keyed profile.
     Uncommitted,
     /// Secondary state: excluded as independent authority, rebuilt from its sources.
     Derived,
@@ -170,7 +181,7 @@ impl WorldProjection for ShapeRecorder {
         Ok(())
     }
 
-    fn append_cell_with<V: Value, C: Send + Sync + 'static>(
+    fn append_cell_with<V: mv::CellValue, C: Send + Sync + 'static>(
         &mut self,
         name: &'static str,
         _cell: &CellField<'_, V, C>,
@@ -504,11 +515,11 @@ const ROOTS: &[Root] = &[
         class: RootClass::CertifiedStateRoot,
         carrier: "ExecutionCommitment.parent_world_state_root, ExecutionCommitment.world_state_root",
         keyed: false,
-        scope: "every canonical World table and cell the root's selection installs, trigger stores included",
+        scope: "LtHash profile: every installed canonical World table and cell, including trigger stores",
         construction: "LtHash16 multiset hash over field, key and value hashes",
         witnesses: "none: a multiset hash has no inclusion, absence or range witness",
         owner: "G.3",
-        disposition: "replaced in place by parent_keyed_state_root and keyed_state_root; the accumulator, its World cell and the World-element snapshot format are deleted",
+        disposition: "Past and current LtHash selections use this profile. Adoption replaces it in the same result slots; retire it after the checkpoint startup floor and outstanding uses permit deletion.",
         defect: Some("G1-D1"),
         domains: &[
             r"iroha 2026-09-30 world-state lthash16 element v1",
@@ -527,15 +538,51 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_data_model/src/sumeragi_finality/commitment.rs",
-                "pub parent_world_state_root: Hash,",
+                "pub parent_world_state_root: super::KeyedStateRoot,",
             ),
             (
                 "crates/iroha_data_model/src/sumeragi_finality/commitment.rs",
-                "pub world_state_root: Hash,",
+                "pub world_state_root: super::KeyedStateRoot,",
             ),
             (
                 "specs/sumeragi.md",
                 "| E51 | Application `R` (node integration, §4.1) |",
+            ),
+        ],
+    },
+    Root {
+        id: "keyed_state_root",
+        class: RootClass::CertifiedStateRoot,
+        carrier: "ExecutionCommitment.parent_world_state_root, ExecutionCommitment.world_state_root under the governed radix profile",
+        keyed: true,
+        scope: "all canonical bytes of installed State and World tables and cells at one execution cut",
+        construction: "ordered, path-compressed binary radix tree with raw BLAKE3 digests, split positions and subtree cardinalities; the root binds the selected profile and table schemas",
+        witnesses: "exact membership or absence; complete half-open raw-key ranges with consecutive authenticated ranks",
+        owner: "G.3",
+        disposition: "Retained as the governed keyed profile in the same two result slots as its predecessor. Native publication retains execution and published versions; restart rebuilds and cross-checks them by certified replay.",
+        defect: None,
+        domains: &[
+            r"iroha carrier keyed State profile and schema v1",
+            r"iroha keyed State profile and schema v1",
+            r"iroha:keyed-state:radix:blake3:v1\0",
+            r"iroha:state-keyed-commitment:schema:v1\0",
+        ],
+        evidence: &[
+            (
+                "crates/iroha_data_model/src/sumeragi_finality/keyed_state.rs",
+                "pub struct KeyedStateTreeV1 {",
+            ),
+            (
+                "crates/iroha_core/src/state/keyed_state.rs",
+                "world_state_root: self.tree.root().into(),",
+            ),
+            (
+                "crates/iroha_core/src/state/publication.rs",
+                ".install(keyed_cut.take())",
+            ),
+            (
+                "crates/iroha_core/src/state/keyed_state/recovery.rs",
+                "fn verify_replayed_state_commitment(",
             ),
         ],
     },
@@ -1360,6 +1407,69 @@ const ROOTS: &[Root] = &[
         ],
     },
     Root {
+        id: "runtime_checkpoint_transfer_inventory",
+        class: RootClass::LocalBindingDigest,
+        carrier: "the checkpoint transport package descriptor and pinned artifact/range requests",
+        keyed: false,
+        scope: "the descriptor and ordered lengths and SHA-256 digests of the complete snapshot, sparse Kura store, portable proof files and completion marker",
+        construction: "domain-separated SHA-256 over framed descriptor fields and the fixed ordered artifact inventory",
+        witnesses: "none for State: artifact hashes check transferred file bytes",
+        owner: "Runtime checkpoint transport",
+        disposition: "kept as immutable transfer identity and file integrity, never State authentication or startup authority; consumers independently verify the pinned signed genesis, portable ancestry, complete restored State root and actual successor replay",
+        defect: None,
+        domains: &[r"iroha-runtime-checkpoint-transfer-inventory-v1"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/snapshot/transfer/transport.rs",
+                "fn inventory_start(descriptor: &PackageDescriptorV1) -> Sha256 {",
+            ),
+            (
+                "crates/iroha_core/src/snapshot/transfer/transport.rs",
+                "fn inventory_add(hash: &mut Sha256, artifact: ArtifactV1) {",
+            ),
+        ],
+    },
+    Root {
+        id: "runtime_retirement_root_coverage",
+        class: RootClass::LocalBindingDigest,
+        carrier: "the in-memory RetirementCoverage evidence owner",
+        keyed: false,
+        scope: "one original parent tip, its canonical private data space registry and the parent and every registered child root's original retirement receipt proof",
+        construction: "domain-separated hash of the definition, authenticated parent tip and canonical registry followed by the ordered canonical original proof graphs",
+        witnesses: "none: the original certified ordinary-write inclusion proofs authenticate receipt statements",
+        owner: "Runtime retirement coverage verifier",
+        disposition: "kept as a local binding of independently authenticated receipt coverage at one exact registry cut; it authenticates no State read and grants no source-code deletion authority",
+        defect: None,
+        domains: &[r"iroha:runtime:retirement-coverage:v1\0"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/runtime/retirement.rs",
+                "pub(crate) fn verify_coverage(",
+            ),
+            (
+                "crates/iroha_core/src/runtime/retirement.rs",
+                "fn append_evidence(",
+            ),
+        ],
+    },
+    Root {
+        id: "runtime_retirement_native_code_coverage",
+        class: RootClass::LocalBindingDigest,
+        carrier: "the in-memory NativeCodeCoverage evidence owner",
+        keyed: false,
+        scope: "one exact native module and reference closure, every matching compiled or retained parent definition alias and each alias's original authenticated root coverage",
+        construction: "domain-separated native code identity hash folded with ordered alias identities and their retirement coverage digests",
+        witnesses: "none: each alias requires its original authenticated retirement proofs",
+        owner: "Runtime retirement coverage verifier",
+        disposition: "kept as a local binding of verified coverage for the enumerated aliases; it authenticates no State read and grants no source-code deletion authority, which still requires child-local historical alias coverage and reviewed retained-storage, reader and proof dependencies",
+        defect: None,
+        domains: &[r"iroha:runtime:native-code-coverage:v1\0"],
+        evidence: &[(
+            "crates/iroha_core/src/runtime/retirement/code_coverage.rs",
+            "pub(crate) fn verify_native_code_coverage(",
+        )],
+    },
+    Root {
         id: "sorafs_reputation_archive_digest",
         class: RootClass::LocalBindingDigest,
         carrier: "records of the node-local durable SoraFS reputation archive",
@@ -1802,7 +1912,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/smartcontracts/isi/sccp/commitment.rs",
-        uses: &[("HistoryAccumulator", 3)],
+        uses: &[("HistoryAccumulator", 4)],
         owner: UseOwner::Accumulator("sccp_message_accumulator"),
     },
     ConstructionUse {
@@ -1883,19 +1993,11 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         ),
     },
     ConstructionUse {
-        path: "crates/iroha_core/src/state/output_seal.rs",
+        path: "crates/iroha_core/src/state/repair_rehearsal.rs",
         uses: &[("MerkleTree", 1)],
         owner: UseOwner::Other(
             Use::BlockContent,
-            "Merkle commitment of a block's network inputs: block content bound by R's input commitment, not State content",
-        ),
-    },
-    ConstructionUse {
-        path: "crates/iroha_core/src/state/output_source.rs",
-        uses: &[("MerkleTree", 1)],
-        owner: UseOwner::Other(
-            Use::BlockContent,
-            "Merkle commitment of a block's network inputs: block content bound by R's input commitment, not State content",
+            "Merkle root of a rehearsal block's single supplied transaction: block content bound by the header of that local block, no State content.",
         ),
     },
     ConstructionUse {
@@ -1930,6 +2032,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         path: "crates/iroha_core/src/state/zk_asset_state.rs",
         uses: &[("ConfidentialTree", 7)],
         owner: UseOwner::Accumulator("confidential_note_tree"),
+    },
+    ConstructionUse {
+        path: "crates/iroha_core/src/sumeragi/block_store/execution.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Rebuilds the transaction input commitment from the checked block header root and network entrypoint count for comparison with the certified result",
+        ),
     },
     ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/commitment.rs",
@@ -1996,7 +2106,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/payload.rs",
-        uses: &[("MerkleTree", 7)],
+        uses: &[("MerkleTree", 9)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
@@ -2895,6 +3005,40 @@ fn test_only_control_end(code: &[u8], from: usize) -> Option<usize> {
     }
 }
 
+/// The end of the macro invocation with a braced body that starts at `from`
+/// (`path::name! { .. }`), or `None` when the code at `from` is anything else. An
+/// invocation with parentheses or square brackets ends at its own separator, like any
+/// other expression.
+fn braced_macro_end(code: &[u8], from: usize) -> Option<usize> {
+    let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut at = from;
+    if code[at..].starts_with(b"::") {
+        at += 2;
+    }
+    loop {
+        let segment = at;
+        while at < code.len() && is_identifier(code[at]) {
+            at += 1;
+        }
+        if at == segment {
+            return None;
+        }
+        if code[at..].starts_with(b"::") {
+            at += 2;
+        } else {
+            break;
+        }
+    }
+    if code.get(at) != Some(&b'!') {
+        return None;
+    }
+    at += 1;
+    while at < code.len() && code[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    (code.get(at) == Some(&b'{')).then(|| closing(code, at))
+}
+
 /// The end of an attributed item, argument, field, statement or expression. Only a
 /// literal item keyword uses the item-header scan: non-items stop at their own separator
 /// or enclosing close, so an attribute on a call argument cannot consume a later item.
@@ -2948,6 +3092,12 @@ fn test_only_target_end(code: &[u8], from: usize) -> usize {
     // Rust permits a following local item without a semicolon after this block.
     if code.get(at) == Some(&b'{') {
         return closing(code, at);
+    }
+    // A macro invocation with a braced body is complete at its closing brace: Rust takes no
+    // separator after it in item or statement position, so the separator scan below would
+    // run on into the items that follow it.
+    if let Some(end) = braced_macro_end(code, at) {
+        return end;
     }
     // Keep nested groups inside the same target. At this level a close belongs to its
     // enclosing owner; it must never be crossed in search of the next item's body.
@@ -3286,6 +3436,35 @@ const VALIDATION_FEE_MODEL: &str = "crates/iroha_data_model/src/validation_fee.r
 /// reserved families and nothing else: no table is committed row by row. A family whose
 /// value digests State content names the listed commitment under `digests`.
 const WITNESS_FAMILIES: &[WitnessFamily] = &[
+    WitnessFamily {
+        id: "native_lifecycle_runtime_selection",
+        tags: &["TriggerLifecycleSelection"],
+        key: "fixed key 0xDD followed by iroha:runtime:lifecycle-selection:v1; invalid as a UTF-8 StatePath",
+        value: "104 raw bytes: network identity, little-endian block height, frozen execution SelectionId and final SelectionId",
+        reads: false,
+        fields: &["world.runtime_selection"],
+        source: "selected successor only; frozen and final immutable runtime-selection record identities, not a new State table digest",
+        derivation: &[],
+        accessors: &[],
+        digests: &[],
+        value_types: &[],
+        hashes: &[],
+        opaque: &[],
+        evidence: &[
+            (
+                "crates/iroha_core/src/state/native_lifecycle_state.rs",
+                "pub(super) fn lifecycle_runtime_anchor(",
+            ),
+            (
+                "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs",
+                "let lifecycle = self",
+            ),
+            (
+                "crates/iroha_data_model/src/sumeragi_finality/lifecycle_runtime.rs",
+                "pub fn lifecycle_runtime_anchor(",
+            ),
+        ],
+    },
     WitnessFamily {
         id: "validation_fee_policy",
         tags: &["ValidationFeePolicy"],
@@ -3679,6 +3858,31 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
             (
                 "crates/iroha_core/src/sumeragi/private_dataspace.rs",
                 "crate::exec_witness::record_write_private_dataspace(record).map_err(invalid)",
+            ),
+        ],
+    },
+    WitnessFamily {
+        id: "game_unit_export",
+        tags: &[],
+        key: "the domain-separated witness key of the export receipt",
+        value: "canonical GameUnitExportV1 of an export",
+        reads: false,
+        fields: &["world.game_partitions"],
+        source: "",
+        derivation: &[],
+        accessors: &[],
+        digests: &[],
+        value_types: &[],
+        hashes: &[],
+        opaque: &[],
+        evidence: &[
+            (
+                "crates/iroha_core/src/exec_witness.rs",
+                "pub(crate) fn record_write_game_unit_export(",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+                "crate::exec_witness::record_write_game_unit_export(&record)",
             ),
         ],
     },
@@ -4447,6 +4651,7 @@ const PAYLOAD_MODEL: &str = "crates/iroha_data_model/src/block/payload.rs";
 const DA_COMMITMENT_MODEL: &str = "crates/iroha_data_model/src/da/commitment.rs";
 const DA_BUNDLE_MODEL: &str = "crates/iroha_data_model/src/da/commitment/commitment_bundle.rs";
 const DA_POLICY_MODEL: &str = "crates/iroha_data_model/src/da/commitment/proof_policy.rs";
+const DA_PIN_BUNDLE_MODEL: &str = "crates/iroha_data_model/src/da/pin_intent/bundle.rs";
 const DA_PIN_MODEL: &str = "crates/iroha_data_model/src/da/pin_intent.rs";
 const CONTEXT_MODEL: &str = "crates/iroha_data_model/src/block/execution_context.rs";
 const LANE_MODEL: &str = "crates/iroha_data_model/src/sumeragi_lanes.rs";
@@ -4567,8 +4772,6 @@ const CARRIERS: &[Carrier] = &[
             (DA_POLICY_MODEL, "enum Storage {"),
             (DA_POLICY_MODEL, "struct CanonicalParts {"),
             (DA_COMMITMENT_MODEL, "pub struct DaProofPolicy {"),
-            (DA_PIN_MODEL, "pub struct DaPinIntentBundle {"),
-            (DA_PIN_MODEL, "pub struct DaPinIntent {"),
             (BEACON_MODEL, "pub struct NposConsensusEffects {"),
             (CONTEXT_MODEL, "pub struct BlockExecutionContextBundle {"),
             (CONTEXT_MODEL, "pub struct ExternalExecutionContext {"),
@@ -4583,6 +4786,14 @@ const CARRIERS: &[Carrier] = &[
             (FASTPQ_MODEL, "pub struct TransferDeltaTranscript {"),
             (FASTPQ_MODEL, "pub struct TransferSmtWitness {"),
             (OUTPUT_MODEL, "pub enum ExecutionOutputV1 {"),
+            (
+                "crates/iroha_data_model/src/block/execution_output/c10.rs",
+                "pub struct ExecutionOutputC10V1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/block/execution_output/c10.rs",
+                "pub enum ExecutionSourceC10V1 {",
+            ),
             (OUTPUT_MODEL, "pub struct NetworkExecutionOutputV1 {"),
             (OUTPUT_MODEL, "pub struct PipelineExecutionOutputV1 {"),
             (OUTPUT_MODEL, "pub struct TimeExecutionOutputV1 {"),
@@ -4654,10 +4865,6 @@ const CARRIERS: &[Carrier] = &[
             (
                 "CanonicalParts.policy_hash",
                 HashUse::State("da_proof_policy_bundle_hash"),
-            ),
-            (
-                "DaPinIntent.manifest_hash",
-                HashUse::Block("digest of the DA manifest that the pin intent registers"),
             ),
             (
                 "ExternalExecutionContext.entrypoint_hash",
@@ -4784,7 +4991,11 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "BlockResult.outputs",
-                "one typed output per executed input or internal invocation: execution results, whose hashes are the leaves of output_merkle",
+                "one typed output per governance block-start item, executed input or internal invocation: block-start records and execution results, whose hashes are the leaves of output_merkle",
+            ),
+            (
+                "BlockResult.lifecycle_custody",
+                "local allocation charges for the original output graph; skipped by codecs, schema, equality and cloning, with no State content or digest",
             ),
             (
                 "BlockResult.committed_fragment_count",
@@ -4802,12 +5013,20 @@ const CARRIERS: &[Carrier] = &[
         exhaustive: &["SignedBlock", "BlockPayload", "BlockResult"],
         opaque: &[
             (
+                "LifecycleOutputCustody",
+                "non-wire allocation ledgers for the original locally produced lifecycle graph; contains only allocation charges, no State content or digest",
+            ),
+            (
                 "BlockHeader",
                 "the block header: walked under the block_header carrier",
             ),
             (
                 "DaCommitmentBundle",
                 "the immutable DA commitment bundle: its exact custody wrapper, canonical contents and record hashes are walked under the da_commitment_bundle carrier",
+            ),
+            (
+                "DaPinIntentBundle",
+                "the ordered DA pin intents and their local allocation custody are walked under da_pin_intent_bundle",
             ),
             (
                 "BlockSignatures",
@@ -4836,18 +5055,6 @@ const CARRIERS: &[Carrier] = &[
             ("LaneId", "lane identifier"),
             ("DataSpaceId", "dataspace identifier"),
             ("DaProofScheme", "enumeration without a hash payload"),
-            (
-                "StorageTicketId",
-                "identifier of the storage ticket of the blob",
-            ),
-            (
-                "DaIngestAuthorizationV1",
-                "account authorization and quota charge identity of the DA ingest, signed by the account: proposal input",
-            ),
-            (
-                "DaPinScopeAuthorizationV1",
-                "producer signatures over the ticket, manifest and alias scope of the pin intent: proposal input",
-            ),
             (
                 "Evidence",
                 "consensus evidence as admitted: the signed messages of the offence. Proposal input",
@@ -4890,6 +5097,14 @@ const CARRIERS: &[Carrier] = &[
             (
                 "TransactionResult",
                 "result of one executed input or invocation: its data trigger sequence or its rejection reason",
+            ),
+            (
+                "TransactionResultC10V1",
+                "complete C10 outcome of one input or trigger invocation, including its data trigger sequence or rejection, per-leg receipts, fee and contract emissions",
+            ),
+            (
+                "GovernanceBlockStartOutputV1",
+                "one committed output of the governance block-start pass: where the casting-clock prelude or a positioned item happened and what it did. Its digests identify the attempt State, ballot board, sealed list, roster or closure record that the item left or published (record domains PARL/ATTEMPT-STATE/v1, PARL/BOARD-RECORD/v1, PARL/REGMAP/v1, PARL/ROSTER/v1 and PARL/RESULT/v1), each recomputable from that record; none is a State root or State-read authority",
             ),
             (
                 "TriggerId",
@@ -5915,6 +6130,10 @@ const CARRIERS: &[Carrier] = &[
                 "gossiped transactions with their routes and routing plans: admission input, no consensus object",
             ),
             (
+                "NetworkMessage.DaProposal",
+                "bounded producer-authorized DA commitment and pin scope submitted to route validators",
+            ),
+            (
                 "NetworkMessage.PeersGossiper",
                 "peer addresses and transport capabilities",
             ),
@@ -6062,6 +6281,111 @@ const CARRIERS: &[Carrier] = &[
             ("RetentionClass", "retention policy without a hash payload"),
             ("StorageTicketId", "storage ticket identifier"),
             ("Signature", "signature"),
+        ],
+    },
+    Carrier {
+        id: "da_pin_intent_bundle",
+        object: "the ordered DA pin intents in BlockPayload.da_pin_intents, committed by BlockHeader.da_pin_intents_hash",
+        types: &[
+            (DA_PIN_BUNDLE_MODEL, "pub struct DaPinIntentBundle {"),
+            (DA_PIN_BUNDLE_MODEL, "enum Storage {"),
+            (DA_PIN_BUNDLE_MODEL, "struct CanonicalParts {"),
+            (DA_PIN_BUNDLE_MODEL, "struct Funded {"),
+            (DA_PIN_MODEL, "pub struct DaPinIntent {"),
+        ],
+        hashes: &[(
+            "DaPinIntent.manifest_hash",
+            HashUse::Block("digest of the DA manifest that the pin intent registers"),
+        )],
+        embeds: &[],
+        reviewed: &[],
+        content: &[
+            (
+                "DaPinIntentBundle.storage",
+                "the transport or admitted owner of the same ordered pin intents",
+            ),
+            (
+                "Storage.Untrusted",
+                "canonical fields held by the untrusted transport",
+            ),
+            (
+                "Storage.Admitted",
+                "immutable pin intents retained with their original allocation charges",
+            ),
+            (
+                "CanonicalParts.version",
+                "advertised pin-intent bundle version",
+            ),
+            (
+                "CanonicalParts.intents",
+                "ordered signed pin intents carried by the block",
+            ),
+            (
+                "Funded.parts",
+                "the original canonical version and intent sequence",
+            ),
+            (
+                "Funded.entries_charge",
+                "the allocation charge for the original intent entries",
+            ),
+            (
+                "Funded.owners",
+                "allocation custody for each intent's alias and authorization data",
+            ),
+            ("DaPinIntent.lane_id", "lane of the DA blob"),
+            ("DaPinIntent.epoch", "epoch of the DA blob"),
+            (
+                "DaPinIntent.sequence",
+                "sequence of the DA blob within its lane and epoch",
+            ),
+            (
+                "DaPinIntent.storage_ticket",
+                "storage ticket of the DA blob",
+            ),
+            ("DaPinIntent.alias", "optional SoraFS registry alias"),
+            (
+                "DaPinIntent.authorization",
+                "signed account authorization for the DA ingest",
+            ),
+            (
+                "DaPinIntent.pin_scope_authorization",
+                "producer authorization for the pinned scope",
+            ),
+        ],
+        exhaustive: &[
+            "DaPinIntentBundle",
+            "Storage",
+            "CanonicalParts",
+            "Funded",
+            "DaPinIntent",
+        ],
+        opaque: &[
+            (
+                "ChargedShared",
+                "shared control block retaining the original admitted intent graph",
+            ),
+            (
+                "ChargedBuffer",
+                "typed buffer retaining per-intent allocation custody",
+            ),
+            (
+                "AllocationCharge",
+                "reservation from the original allocation pool",
+            ),
+            (
+                "IntentCustody",
+                "local reservations for aliases, account controllers and signature witnesses",
+            ),
+            ("LaneId", "lane identifier"),
+            ("StorageTicketId", "storage ticket identifier"),
+            (
+                "DaIngestAuthorizationV1",
+                "account authorization and quota charge identity of the DA ingest, signed by the account: proposal input",
+            ),
+            (
+                "DaPinScopeAuthorizationV1",
+                "producer signatures over the ticket, manifest, complete commitment digest and alias of the pin intent: proposal input",
+            ),
         ],
     },
     Carrier {
@@ -6470,11 +6794,11 @@ const PREMISES: &[Premise] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/state/world_state_accumulator.rs",
-                ".root(self.world.runtime_selection.get_before_block())?,",
+                ".root(self.world.runtime_selection.get_before_block())?",
             ),
             (
                 "crates/iroha_core/src/state/world_state_accumulator.rs",
-                "world_state_root: post.root(self.world.runtime_selection.get())?,",
+                "world_state_root: post.root(self.world.runtime_selection.get())?",
             ),
             (
                 "crates/iroha_core/src/sumeragi/commitment.rs",
@@ -6545,7 +6869,7 @@ struct Defect {
 const DEFECTS: &[Defect] = &[
     Defect {
         id: "G1-D1",
-        title: "The certified World state root is an unkeyed multiset hash",
+        title: "Retire the LtHash World profile after governed adoption and the checkpoint startup floor",
         assigned: "G.3",
         related: &["G.2", "G.4", "G.5"],
         required: "Replace parent_world_state_root and world_state_root by the selected keyed commitment in one cutover and delete the LtHash16 accumulator and the World-element snapshot format. A second calculation may exist only as a test differential.",
@@ -6566,10 +6890,10 @@ const DEFECTS: &[Defect] = &[
     },
     Defect {
         id: "G1-D2",
-        title: "Canonical State-level tables and cells affect no certified root",
+        title: "Qualify complete coverage of State-level rows under the governed keyed profile",
         assigned: "G.3",
         related: &["G.4"],
-        required: "Commit every listed field in the keyed State root: transaction membership, commit topologies, the canonical runtime, chain and network identity, lane manifests and compliance, and the policy cells.",
+        required: "The keyed profile includes these original sources when installed. Qualify per-field mutations, crash boundaries and four-validator replay agreement before retiring the LtHash profile, which excludes them.",
         evidence: &[
             (
                 "crates/iroha_core/src/state/world_projection.rs",
@@ -6868,6 +7192,12 @@ fn field_line(
         Role::Local(_) => "local",
     };
     write!(line, ",\"role\":\"{role}\"").expect("write to a String");
+    if matches!(
+        row.field.role,
+        Role::Canonical(Canonical::Table { .. } | Canonical::Cell(_))
+    ) {
+        write!(line, ",\"keyed_profile_if_installed\":true").expect("write to a String");
+    }
     if !matches!(row.commitment, Commitment::Owner) {
         write!(line, ",\"shape\":{}", shape_name(row.shape)).expect("write to a String");
     }
@@ -7568,12 +7898,285 @@ fn without_line_numbers(text: &str) -> String {
     out
 }
 
+/// The generator's own sources, each with the text this executable was compiled from.
+/// Their tables ([`ROOTS`], [`CARRIERS`], [`OTHER_DOMAINS`], [`STATE_HASH_FUNCTIONS`] and
+/// the classification rules) are compiled in, so the inventory is only as current as they
+/// were at build time.
+const GENERATOR_SOURCES: &[(&str, &str)] = &[
+    (
+        "crates/iroha_core/src/state/state_table_inventory_tests.rs",
+        include_str!("state_table_inventory_tests.rs"),
+    ),
+    (
+        "crates/iroha_core/src/state/state_table_inventory_domains.rs",
+        include_str!("state_table_inventory_domains.rs"),
+    ),
+    (
+        "crates/iroha_core/src/state/state_table_inventory_functions.rs",
+        include_str!("state_table_inventory_functions.rs"),
+    ),
+];
+
+/// One reason per source of `compiled` whose text under `read` is not the text the
+/// executable was compiled from. A source that cannot be read is stale as well: the
+/// executable cannot show that it was built from it.
+fn changed_generator_sources(
+    compiled: &[(&str, &str)],
+    read: impl Fn(&str) -> std::io::Result<String>,
+) -> Vec<String> {
+    compiled
+        .iter()
+        .filter_map(|(path, built)| match read(path) {
+            Ok(current) if current == *built => None,
+            Ok(_) => Some(format!(
+                "{path} is not the text this executable was compiled from"
+            )),
+            Err(error) => Some(format!("{path} cannot be read: {error}")),
+        })
+        .collect()
+}
+
+/// One reason per source modified after the executable was built at `built`.
+fn sources_modified_after(
+    built: std::time::SystemTime,
+    sources: impl IntoIterator<Item = (String, std::io::Result<std::time::SystemTime>)>,
+) -> Vec<String> {
+    sources
+        .into_iter()
+        .filter_map(|(path, modified)| match modified {
+            Ok(modified) if modified <= built => None,
+            Ok(_) => Some(format!(
+                "{path} was modified after this executable was built"
+            )),
+            Err(error) => Some(format!(
+                "the modification time of {path} is unknown: {error}"
+            )),
+        })
+        .collect()
+}
+
+/// The generator sources on disk that differ from this executable's compiled text.
+fn generator_source_drift() -> Vec<String> {
+    let root = repository();
+    changed_generator_sources(GENERATOR_SOURCES, |path| {
+        std::fs::read_to_string(root.join(path))
+    })
+}
+
+/// Why this executable is a stale generator; empty when it may write the inventory.
+///
+/// The exact rule is [`generator_source_drift`]. The timestamp rule covers what else is
+/// compiled in, the registry and the data model: every Rust source of [`SCAN_SCOPE`], test
+/// sources included, must be no newer than the executable.
+fn generator_staleness() -> Vec<String> {
+    let mut reasons = generator_source_drift();
+    let built = std::env::current_exe()
+        .and_then(std::fs::metadata)
+        .and_then(|metadata| metadata.modified());
+    match built {
+        Ok(built) => {
+            let root = repository();
+            reasons.extend(sources_modified_after(
+                built,
+                rust_sources(SCAN_SCOPE).into_iter().map(|path| {
+                    let modified = std::fs::metadata(root.join(&path))
+                        .and_then(|metadata| metadata.modified());
+                    (path, modified)
+                }),
+            ));
+        }
+        Err(error) => reasons.push(format!(
+            "the build time of this executable is unknown: {error}"
+        )),
+    }
+    reasons
+}
+
+/// The refusal of a stale executable, naming every reason and the remedy.
+fn stale_generator_refusal(action: &str, reasons: &[String]) -> String {
+    format!(
+        "this test executable is older than its sources and must not {action}:\n  {}\n\
+         Rebuild it from the current sources by running\n\
+         cargo test -p iroha_core --lib regenerate_state_table_inventory -- --ignored",
+        reasons.join("\n  ")
+    )
+}
+
+/// The refusal of a stale executable to write the tracked inventory.
+fn inventory_write_refusal(reasons: &[String]) -> String {
+    stale_generator_refusal(&format!("write {INVENTORY_PATH}"), reasons)
+}
+
+/// Write `generated` to the tracked inventory at `path` unless the generator is stale.
+/// Returns whether the file was rewritten; a stale generator changes nothing.
+fn write_inventory(path: &Path, generated: &str, staleness: &[String]) -> Result<bool, String> {
+    if !staleness.is_empty() {
+        return Err(inventory_write_refusal(staleness));
+    }
+    // A canonical no-op must preserve the fixture timestamp and Cargo's input
+    // identity; only an actual inventory change needs to rewrite the fixture.
+    if std::fs::read(path).ok().as_deref() == Some(generated.as_bytes()) {
+        return Ok(false);
+    }
+    std::fs::write(path, generated)
+        .map_err(|error| format!("write the tracked inventory: {error}"))?;
+    Ok(true)
+}
+
+#[test]
+fn generator_sources_are_the_text_this_executable_was_compiled_from() {
+    // Every module of the generator is pinned: this file and the two tables it includes.
+    let pinned: Vec<&str> = GENERATOR_SOURCES.iter().map(|(path, _)| *path).collect();
+    assert_eq!(
+        pinned,
+        [
+            "crates/iroha_core/src/state/state_table_inventory_tests.rs",
+            "crates/iroha_core/src/state/state_table_inventory_domains.rs",
+            "crates/iroha_core/src/state/state_table_inventory_functions.rs",
+        ]
+    );
+    for path in SELF_PATHS {
+        assert!(pinned.contains(path), "{path} is not pinned");
+    }
+    let included: Vec<String> = GENERATOR_SOURCES[0]
+        .1
+        .lines()
+        .filter_map(|line| line.strip_prefix("#[path = \""))
+        .filter_map(|rest| rest.strip_suffix("\"]"))
+        .map(|file| format!("crates/iroha_core/src/state/{file}"))
+        .collect();
+    assert_eq!(included, pinned[1..]);
+    // A current executable finds its own sources on disk unchanged.
+    let drift = generator_source_drift();
+    assert!(
+        drift.is_empty(),
+        "{}",
+        stale_generator_refusal("check the inventory", &drift)
+    );
+}
+
+#[test]
+fn changed_or_unreadable_generator_sources_are_stale() {
+    let compiled = &[("tables.rs", "old order\n"), ("rules.rs", "rules\n")];
+    let current = |path: &str| -> std::io::Result<String> {
+        Ok(compiled
+            .iter()
+            .find(|(name, _)| *name == path)
+            .expect("a pinned source")
+            .1
+            .to_owned())
+    };
+    assert!(changed_generator_sources(compiled, current).is_empty());
+    // The executable was built before `tables.rs` was corrected.
+    let corrected = |path: &str| -> std::io::Result<String> {
+        if path == "tables.rs" {
+            Ok("new order\n".to_owned())
+        } else {
+            current(path)
+        }
+    };
+    assert_eq!(
+        changed_generator_sources(compiled, corrected),
+        ["tables.rs is not the text this executable was compiled from"]
+    );
+    // A single changed byte counts, and so does a source that is gone.
+    let trailing = |path: &str| current(path).map(|text| text + " ");
+    assert_eq!(changed_generator_sources(compiled, trailing).len(), 2);
+    let missing = |path: &str| -> std::io::Result<String> {
+        if path == "rules.rs" {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        } else {
+            current(path)
+        }
+    };
+    assert_eq!(
+        changed_generator_sources(compiled, missing),
+        ["rules.rs cannot be read: gone"]
+    );
+}
+
+#[test]
+fn sources_modified_after_the_build_are_stale() {
+    use std::time::{Duration, SystemTime};
+    let built = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let at = |seconds| Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+    assert!(
+        sources_modified_after(
+            built,
+            [
+                ("older.rs".to_owned(), at(999)),
+                ("same.rs".to_owned(), at(1_000))
+            ]
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        sources_modified_after(
+            built,
+            [
+                ("older.rs".to_owned(), at(1)),
+                ("newer.rs".to_owned(), at(1_001)),
+                (
+                    "unknown.rs".to_owned(),
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+                ),
+            ]
+        ),
+        [
+            "newer.rs was modified after this executable was built",
+            "the modification time of unknown.rs is unknown: gone",
+        ]
+    );
+}
+
+#[test]
+fn a_stale_generator_leaves_the_tracked_inventory_untouched() {
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let path = directory.path().join("inventory.json");
+    std::fs::write(&path, "tracked\n").expect("write the tracked text");
+    let before = std::fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .expect("the tracked timestamp");
+
+    let stale = ["tables.rs is not the text this executable was compiled from".to_owned()];
+    let refusal = write_inventory(&path, "older tables\n", &stale)
+        .expect_err("a stale generator must not write");
+    assert!(refusal.contains("must not write specs/state_table_inventory.json"));
+    assert!(refusal.contains(&stale[0]));
+    assert!(refusal.contains("cargo test -p iroha_core --lib regenerate_state_table_inventory"));
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read the tracked text"),
+        "tracked\n"
+    );
+    // Not even the tracked bytes it already agrees with are rewritten or approved.
+    write_inventory(&path, "tracked\n", &stale).expect_err("stale whatever it would write");
+    let after = std::fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .expect("the tracked timestamp");
+    assert_eq!(before, after);
+
+    // A current generator keeps an unchanged fixture and rewrites a changed one.
+    assert_eq!(write_inventory(&path, "tracked\n", &[]), Ok(false));
+    assert_eq!(write_inventory(&path, "current tables\n", &[]), Ok(true));
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read the tracked text"),
+        "current tables\n"
+    );
+}
+
 #[test]
 #[cfg_attr(
     not(feature = "telemetry"),
     ignore = "the tracked inventory describes the node feature set, which has state.telemetry"
 )]
 fn tracked_inventory_matches_the_source() {
+    // A comparison by an executable built from other tables says nothing about the source.
+    let drift = generator_source_drift();
+    assert!(
+        drift.is_empty(),
+        "{}",
+        stale_generator_refusal(&format!("check {INVENTORY_PATH}"), &drift)
+    );
     let generated = generate();
     let parsed = norito::json::from_str::<norito::json::Value>(&generated)
         .expect("the generated inventory is JSON");
@@ -7618,12 +8221,22 @@ fn regenerate_state_table_inventory() {
             "regenerate with the node feature set: the tracked inventory lists state.telemetry"
         );
     }
-    let path = repository().join(INVENTORY_PATH);
+    // Decide staleness before generating: a stale executable can also fail `generate` on
+    // evidence its tables no longer cite, which would hide the actual cause.
+    let staleness = generator_staleness();
+    assert!(
+        staleness.is_empty(),
+        "{}",
+        inventory_write_refusal(&staleness)
+    );
     let generated = generate();
-    // A canonical no-op must preserve the fixture timestamp and Cargo's input
-    // identity; only an actual inventory change needs to rewrite the fixture.
-    if std::fs::read(&path).ok().as_deref() != Some(generated.as_bytes()) {
-        std::fs::write(path, generated).expect("write the tracked inventory");
+    // A source that changed while the inventory was generated belongs to no single text.
+    if let Err(refusal) = write_inventory(
+        &repository().join(INVENTORY_PATH),
+        &generated,
+        &generator_staleness(),
+    ) {
+        panic!("{refusal}");
     }
 }
 
@@ -9478,6 +10091,30 @@ fn privacy_request_inventory_pins_exact_domains_and_source_uses() {
     }
 }
 
+#[test]
+fn ironwood_inventory_classifies_only_the_explicit_protocol_and_cutover_domains() {
+    let owners = domain_owners();
+    for (literal, usage) in [
+        ("ironwood-halo2-actions-v1", Use::Name),
+        ("iroha.privacy.bootstrap_ironwood_pool.v1", Use::Record),
+        ("iroha:privacy:ironwood-pool-bootstrap:v1", Use::Record),
+        ("iroha.events.data.ironwood.v1", Use::Record),
+        ("iroha.ironwood.v1", Use::Record),
+        ("iroha.ironwood.identity-cutover.v1", Use::Record),
+        (r"iroha:runtime:ironwood:v1\0", Use::Record),
+    ] {
+        assert_eq!(owners.get(literal), Some(&DomainOwner::Other(usage)));
+        let changed = literal.replace("v1", "v2");
+        let probe = format!("const DOMAIN: &str = \"{changed}\";");
+        let scan = scan_sources([("ironwood-domain-negative.rs", probe.as_str())]);
+        assert_eq!(
+            scan.unlisted_domains,
+            BTreeSet::from([format!("{changed} in ironwood-domain-negative.rs")])
+        );
+        assert!(std::panic::catch_unwind(|| scan.require_complete()).is_err());
+    }
+}
+
 /// The immutable root projection remains owned by the confidential-note accumulator.
 #[test]
 fn ivm_zk_roots_inventory_tracks_current_owner_and_refuses_extra_constructions() {
@@ -9515,9 +10152,11 @@ fn ivm_zk_roots_inventory_tracks_current_owner_and_refuses_extra_constructions()
     }
 }
 
-/// Restored World verification serves the same root as the State startup verifier.
+/// The State startup verifier and its cold-capture comparison serve the World state root. A
+/// World-only snapshot is refused before State construction, so no restored-World verifier
+/// exists.
 #[test]
-fn restored_world_accumulator_inventory_tracks_current_verifiers() {
+fn world_accumulator_inventory_tracks_current_verifiers() {
     let path = "crates/iroha_core/src/state/world_state_accumulator.rs";
     let text = source(path);
     let scan = scan_sources([(path, text.as_str())]);
@@ -9526,9 +10165,14 @@ fn restored_world_accumulator_inventory_tracks_current_verifiers() {
         "{:?}",
         scan.unlisted_functions
     );
+    assert!(
+        !scan
+            .state_hash_functions
+            .contains_key(&(path.to_owned(), "verify_state_accumulator".to_owned())),
+        "the restored-World verifier was deleted with World-only restore"
+    );
     for name in [
         "verify_captured_accumulator",
-        "verify_state_accumulator",
         "verify_world_state_accumulator",
     ] {
         assert_eq!(
@@ -9540,7 +10184,7 @@ fn restored_world_accumulator_inventory_tracks_current_verifiers() {
         let listed = STATE_HASH_FUNCTIONS
             .iter()
             .find(|listed| listed.path == path && listed.name == name)
-            .expect("every restored and startup verifier is listed");
+            .expect("every startup verifier is listed");
         assert!(matches!(
             listed.owner,
             UseOwner::Roots(["world_state_root"])
@@ -9628,6 +10272,37 @@ fn state_hash_scan_cfg_nonitems_preserve_later_production_functions() {
     );
 }
 
+/// A test-only macro invocation with a braced body ends at its closing brace, so the
+/// production functions after it stay in the scan.
+#[test]
+fn state_hash_scan_cfg_braced_macros_preserve_later_production_functions() {
+    for text in [
+        "#[cfg(test)] std::thread_local! { static PROBE: Cell<usize> = const { Cell::new(0) }; } struct Held<'a> { a: &'a A } impl State { fn visible(&self) -> Hash { todo!() } }",
+        "#[cfg(test)] thread_local! { static PROBE: Cell<usize> = const { Cell::new(0) }; } fn visible(s: &State) -> Hash { todo!() }",
+        "#[cfg(test)] ::std::thread_local! { static PROBE: Cell<usize> = const { Cell::new(0) }; } fn visible(s: &State) -> Hash { todo!() }",
+        "#[cfg(test)] define! { fn hidden(s: &State) -> Hash { todo!() } } impl World { fn visible(&self) -> Hash { todo!() } }",
+        "fn outer() { #[cfg(test)] probe! { fn hidden(s: &State) -> Hash { todo!() } } fn visible(s: &State) -> Hash { todo!() } }",
+        "#[cfg(test)] probe!(fn hidden(s: &State) -> Hash { todo!() }); fn visible(s: &State) -> Hash { todo!() }",
+        "#[cfg(test)] macro_rules! probe { () => { fn hidden(s: &State) -> Hash { todo!() } }; } fn visible(s: &State) -> Hash { todo!() }",
+    ] {
+        let (_, code) = split_source(text);
+        let matched: Vec<_> = fn_signatures(&code)
+            .into_iter()
+            .filter(|signature| signature.reads_state && signature.returns_hash)
+            .map(|signature| signature.name)
+            .collect();
+        assert_eq!(
+            matched,
+            ["visible"],
+            "test-only macro swallowed a later owner: {text}"
+        );
+    }
+    assert_eq!(braced_macro_end(b"std::probe! { a } b", 0), Some(17));
+    assert_eq!(braced_macro_end(b"probe!(a); b", 0), None);
+    assert_eq!(braced_macro_end(b"probe != { a }", 0), None);
+    assert_eq!(braced_macro_end(b"{ a }", 0), None);
+}
+
 /// Real test-only items remain excluded, including associated items and generic headers.
 #[test]
 fn state_hash_scan_cfg_items_preserve_exact_item_exclusion() {
@@ -9695,12 +10370,15 @@ fn anonymous_ballot_domains_keep_record_roles_and_exact_source_occurrences() {
     let digests = "crates/iroha_data_model/src/governance/anonymous_ballot/digests.rs";
     let ballot = "crates/iroha_data_model/src/governance/anonymous_ballot/ballot.rs";
     let qualification = "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs";
-    let texts = [digests, ballot, qualification].map(|path| (path, source(path)));
+    let board = "crates/iroha_data_model/src/governance/anonymous_ballot/board_record.rs";
+    let texts = [digests, ballot, qualification, board].map(|path| (path, source(path)));
     let scan = scan_sources(texts.iter().map(|(path, text)| (*path, text.as_str())));
     assert!(scan.unlisted_domains.is_empty());
     let owners = domain_owners();
     for literal in [
+        "PARL/ATTEMPT-STATE/v1",
         "PARL/AUTHORITY/v1",
+        "PARL/BOARD-RECORD/v1",
         "PARL/CORPUS-APPEND/v1",
         "PARL/CORPUS-EMPTY/v1",
         "PARL/CORPUS-ENTRY/v1",
@@ -9717,7 +10395,7 @@ fn anonymous_ballot_domains_keep_record_roles_and_exact_source_occurrences() {
         // Production tags and independent inline formula controls are both scanned.
         let mut expected = BTreeMap::from([(
             digests.to_owned(),
-            if literal == "PARL/QUALIFICATION/v1" {
+            if matches!(literal, "PARL/QUALIFICATION/v1" | "PARL/BOARD-RECORD/v1") {
                 1
             } else {
                 2
@@ -9729,6 +10407,10 @@ fn anonymous_ballot_domains_keep_record_roles_and_exact_source_occurrences() {
             }
             "PARL/QUALIFICATION/v1" => {
                 expected.insert(qualification.to_owned(), 1);
+            }
+            // The board digest's formula control sits beside the record's own fixture.
+            "PARL/BOARD-RECORD/v1" => {
+                expected.insert(board.to_owned(), 1);
             }
             _ => {}
         }
@@ -9856,9 +10538,35 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// requires no registered authoritative ballot State owner. Admission refusal paths and
 /// their fixtures may name the model without creating that owner. A new canonical ballot
 /// table or cell requires review of its corpus, roster and result commitments.
+///
+/// The node links `iroha_parliament_ballot` for the anonymous family alone (design §12.3,
+/// slices 2 and 3): its reducer drives the board's registration ledger and seal, its
+/// lifecycle adapters and its positioned pass drive the board's schedule, opening, casting
+/// clock and closure, and the `iroha.governance.parliament.anonymous.v1` addition keeps its
+/// attempts, credentials and boards in exactly three tables. Every tag above hashes one
+/// record or message those tables keep as content (a roster, a registration mapping, a corpus
+/// entry, a closure, and in a lifecycle receipt an attempt State or a board record); none
+/// computes a State commitment, which remains the World root, so every tag keeps its record
+/// role. The N14 receipt table keeps each committed G3 `RuntimeEnactmentReceiptV1`, whose
+/// attempt State digest is the existing `PARL/ATTEMPT-STATE/v1` record digest; it adds no tag
+/// and computes no commitment of its own, so the certified World state root binds it as a
+/// row. The registration custody in `parliament_registration.rs` writes no State and has one
+/// consumer, the credential handler. Ballot State outside those three tables, another node
+/// use of a ballot crate, a State write in the custody or another consumer requires this
+/// review again.
 #[test]
-fn anonymous_ballot_tags_hash_records_without_an_authoritative_state_owner() {
+fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     const MODULE: &str = "crates/iroha_data_model/src/governance/anonymous_ballot";
+    const CUSTODY: &str = "crates/iroha_core/src/state/parliament_registration.rs";
+    const HANDLER: &str = "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs";
+    const TABLES: [&str; 5] = [
+        "world.parliament_anonymous_attempts",
+        "world.parliament_anonymous_boards",
+        "world.parliament_anonymous_due",
+        "world.parliament_anonymous_registrations",
+        "world.parliament_anonymous_runtime_enactments",
+    ];
+    const REVIEW: &str = "review the anonymous-ballot tag classification";
     let record = DomainOwner::Other(Use::Record);
     let fixture_use = DomainOwner::Other(Use::Test);
     let tags: Vec<(&str, DomainOwner)> = domain_owners()
@@ -9868,7 +10576,9 @@ fn anonymous_ballot_tags_hash_records_without_an_authoritative_state_owner() {
     assert_eq!(
         tags,
         [
+            ("PARL/ATTEMPT-STATE/v1", record),
             ("PARL/AUTHORITY/v1", record),
+            ("PARL/BOARD-RECORD/v1", record),
             ("PARL/CORPUS-APPEND/v1", record),
             ("PARL/CORPUS-EMPTY/v1", record),
             ("PARL/CORPUS-ENTRY/v1", record),
@@ -9931,29 +10641,127 @@ fn anonymous_ballot_tags_hash_records_without_an_authoritative_state_owner() {
     ));
     let mut fields = Vec::new();
     flatten(STATE_FIELDS, &mut fields);
+    let mut ballot_fields = Vec::new();
     for field in fields {
         let schemas = match field.role {
             Role::Canonical(Canonical::Table { key, value }) => vec![key, value],
             Role::Canonical(Canonical::Cell(value)) => vec![value],
             _ => continue,
         };
-        assert!(
-            !field.id.contains("ballot"),
-            "{} introduces ballot State: classify its corpus, roster and result commitments",
-            field.id,
-        );
-        for schema in schemas {
-            let identity = codec_identity(field.id, schema).expect("the registry is complete");
-            assert!(
-                !names_ballot_schema(&identity),
-                "{} retains ballot schema {identity}: review the anonymous-ballot commitments",
-                field.id,
-            );
+        let names_ballot = field.id.contains("ballot")
+            || schemas.into_iter().any(|schema| {
+                names_ballot_schema(
+                    &codec_identity(field.id, schema).expect("the registry is complete"),
+                )
+            });
+        if names_ballot {
+            ballot_fields.push(field.id);
         }
     }
-    assert!(
-        !source("crates/iroha_core/Cargo.toml").contains("iroha_parliament_ballot"),
-        "the node depends on a ballot crate: review the anonymous-ballot tag classification"
+    ballot_fields.sort_unstable();
+    assert_eq!(
+        ballot_fields, TABLES,
+        "ballot State outside the anonymous family's tables: classify its corpus, roster and result commitments"
+    );
+    // The node depends on the ballot crate without features; its tests add the fixed-tape
+    // fixtures, whose only tags are the `PARL/TEST/*` test uses classified above.
+    let manifest = source("crates/iroha_core/Cargo.toml");
+    assert_eq!(
+        manifest
+            .lines()
+            .filter(|line| line.contains("iroha_parliament_ballot"))
+            .collect::<Vec<_>>(),
+        [
+            "iroha_parliament_ballot = { workspace = true }",
+            "iroha_parliament_ballot = { workspace = true, features = [\"test-fixtures\"] }",
+        ],
+        "the node's ballot-crate dependency changed: {REVIEW}"
+    );
+    let node_sources: Vec<(String, String)> = rust_sources(&["crates/iroha_core/src"])
+        .into_iter()
+        .filter(|path| !is_test_source(path))
+        .map(|path| {
+            let code = split_source(&source(&path)).1;
+            (path, code)
+        })
+        .collect();
+    let node_uses: Vec<(&str, &str)> = node_sources
+        .iter()
+        .flat_map(|(path, code)| {
+            code.lines()
+                .filter(|line| line.contains("iroha_parliament_ballot"))
+                .map(move |line| (path.as_str(), line.trim()))
+        })
+        .collect();
+    // The anonymous family's reducer drives the board's registration ledger and seal
+    // (design §12.3, slice 2); the node verifies registrations only through it. Its
+    // lifecycle adapters and its World pass (slice 3) advance a stored board with the
+    // attempt that owns it, and write it back to the boards table alone. The Network output
+    // owner (slice 4) decides each signerless ballot of a block against the board recomputed
+    // from World, through the board's own block execution, and the queue's ballot partition
+    // admits a ballot through the board's own admission checks before claiming its nullifier.
+    // The codec refusal adapter borrows the original local cause through typed ballot errors.
+    assert_eq!(
+        node_uses,
+        [
+            (
+                "crates/iroha_core/src/governance/parliament_anonymous.rs",
+                "use iroha_parliament_ballot::board::{BoardErrorV1, RegistrationLedgerErrorV1, SealErrorV1};"
+            ),
+            (
+                "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs",
+                "use iroha_parliament_ballot::{"
+            ),
+            (
+                "crates/iroha_core/src/governance/parliament_anonymous/ballot_lifecycle.rs",
+                "use iroha_parliament_ballot::board::BallotBoardV1;"
+            ),
+            (
+                "crates/iroha_core/src/governance/parliament_anonymous/codec_refusal.rs",
+                "use iroha_parliament_ballot::{"
+            ),
+            (
+                "crates/iroha_core/src/governance/parliament_anonymous/credentials.rs",
+                "use iroha_parliament_ballot::board::{"
+            ),
+            (
+                "crates/iroha_core/src/governance/parliament_anonymous/world_pass.rs",
+                "use iroha_parliament_ballot::board::BallotBoardV1;"
+            ),
+            (
+                "crates/iroha_core/src/queue/anonymous_ballots.rs",
+                "use iroha_parliament_ballot::{"
+            ),
+        ],
+        "the node uses a ballot crate differently: {REVIEW}"
+    );
+    let custody = &node_sources
+        .iter()
+        .find(|(path, _)| path == CUSTODY)
+        .expect("the reviewed custody source")
+        .1;
+    for write in [".insert(", ".remove(", ".get_mut(", ".set("] {
+        assert!(
+            !custody.contains(write),
+            "registration custody may write State through {write}: {REVIEW}"
+        );
+    }
+    // The definition and its one consumer.
+    let consumers: Vec<(&str, usize)> = node_sources
+        .iter()
+        .map(|(path, code)| {
+            (
+                path.as_str(),
+                code.matches("consume_direct_parliament_registration(")
+                    .count(),
+            )
+        })
+        .filter(|(_, count)| *count != 0)
+        .collect();
+    assert_eq!(
+        consumers,
+        [(HANDLER, 1), (CUSTODY, 1)],
+        "the registration original gained another consumer: {REVIEW}"
     );
 }
 
@@ -10023,6 +10831,89 @@ fn configured_lane_catalog_domain_is_a_nested_policy_fingerprint() {
             .unlisted_domains
             .contains(&format!("{shadow} in {path}"))
     );
+}
+
+/// Runtime transfer and retirement summaries retain their precise, non-authoritative roles.
+#[test]
+fn runtime_checkpoint_and_retirement_domains_keep_exact_owners() {
+    let owners = domain_owners();
+    let groups: &[(DomainOwner, &[&str])] = &[
+        (
+            DomainOwner::Other(Use::LocalArtifact),
+            &[r"iroha-checkpoint-prefix-files-v1"],
+        ),
+        (
+            DomainOwner::Other(Use::Name),
+            &[
+                r"iroha.game_partition.acknowledge_import.v1",
+                r"iroha.game_partition.cancel_export_request.v1",
+                r"iroha.game_partition.cancel_import_reservation.v1",
+                r"iroha.game_partition.export_reserved.v1",
+                r"iroha.game_partition.import_reserved.v1",
+                r"iroha.game_partition.request_export.v1",
+                r"iroha.game_partition.reserve_import.v1",
+                r"iroha.runtime.contract_lifecycle.v1",
+                r"iroha.runtime.native_game_capture.v1",
+                r"iroha.runtime.obligation.contract.register.v1",
+                r"iroha.runtime.retirement.finalize.v1",
+                r"iroha.runtime.retirement.v1",
+            ],
+        ),
+        (
+            DomainOwner::Other(Use::WitnessKey),
+            &[
+                r"iroha/game-partition/cancel-intent/v1/",
+                r"iroha/game-partition/export-intent/v1/",
+                r"iroha/game-partition/import-ack/v1/",
+                r"iroha/game-partition/reservation/v1/",
+                r"iroha/game-partition/reserved-export/v1/",
+                r"iroha:runtime:retirement:v1\0",
+            ],
+        ),
+        (
+            DomainOwner::Other(Use::Record),
+            &[
+                r"iroha/game-reserved-export/v1",
+                r"iroha/game-reserved-transfer/v1",
+                r"iroha:runtime:native-game-capture:v1:source-intent-destination-reservation-export-import-ack-preexport-certified-cancel",
+                r"iroha:runtime:retirement:v1:published-history-code-needed-highwater-permanent-exclusion-effective-floor-empty-live-closure-retained-readers",
+            ],
+        ),
+        (
+            DomainOwner::Root("runtime_checkpoint_transfer_inventory"),
+            &[r"iroha-runtime-checkpoint-transfer-inventory-v1"],
+        ),
+        (
+            DomainOwner::Root("runtime_retirement_root_coverage"),
+            &[r"iroha:runtime:retirement-coverage:v1\0"],
+        ),
+        (
+            DomainOwner::Root("runtime_retirement_native_code_coverage"),
+            &[r"iroha:runtime:native-code-coverage:v1\0"],
+        ),
+    ];
+    for (owner, literals) in groups {
+        for literal in *literals {
+            assert_eq!(owners.get(literal), Some(owner), "{literal}");
+            let shadow = format!("{literal}:shadow");
+            let text = format!("const SHADOW: &str = r\"{shadow}\";\n");
+            assert!(
+                scan_sources([("runtime_domain_shadow.rs", text.as_str())])
+                    .unlisted_domains
+                    .contains(&format!("{shadow} in runtime_domain_shadow.rs")),
+                "a new domain must not inherit {literal}'s classification"
+            );
+        }
+        if let DomainOwner::Root(id) = owner {
+            let root = ROOTS.iter().find(|root| root.id == *id).unwrap();
+            assert_eq!(root.class, RootClass::LocalBindingDigest);
+            assert!(!root.keyed && !root.class.certified());
+            assert_eq!(root_anchors(root), ["domain_literal"]);
+            for (path, marker) in root.evidence {
+                let _ = evidence(path, marker);
+            }
+        }
+    }
 }
 
 /// Receipt identifiers remain records; the private State-byte comparison is a local digest.
@@ -10556,7 +11447,12 @@ fn every_listed_commitment_has_one_owner_and_disposition() {
             "{}",
             root.id
         );
-        if root.class.kept() {
+        // Superseded State roots track cutover defects. The selected profile
+        // remains the root over all installed State entries.
+        let retained_state_root = root.class == RootClass::CertifiedStateRoot
+            && root.id == "keyed_state_root"
+            && root.keyed;
+        if root.class.kept() || retained_state_root {
             assert_eq!(root.defect, None, "{}", root.id);
             assert!(
                 root.disposition.starts_with("kept ") || root.disposition.starts_with("Retained "),
@@ -10833,9 +11729,8 @@ fn every_listed_commitment_has_one_owner_and_disposition() {
             .disposition
             .contains("still pending")
     );
-    // Two commitments are certified State roots today: the complete World state root, and
-    // the retail fee receipt-head root, a per-table State root that rule P1 forbids and
-    // that open defect G1-D9 removes.
+    // LtHash and the governed keyed construction occupy the same result slots at
+    // different cuts. G1-D9 tracks the separate retail receipt-head commitment.
     assert_eq!(
         ROOTS
             .iter()
@@ -10844,6 +11739,7 @@ fn every_listed_commitment_has_one_owner_and_disposition() {
             .collect::<Vec<_>>(),
         [
             ("world_state_root", Some("G1-D1")),
+            ("keyed_state_root", None),
             ("retail_fee_receipt_head_root", Some("G1-D9"))
         ]
     );
@@ -10972,6 +11868,7 @@ fn witness_families_cover_every_witness_key_tag() {
         "AssetBalance",
         "FeeRecord",
         "RewardExposureArchive",
+        "TriggerLifecycleSelection",
     ] {
         assert!(tags.iter().any(|known| known == tag), "{tag}");
     }
@@ -10984,6 +11881,10 @@ fn witness_families_cover_every_witness_key_tag() {
         require_witnessed_commitment(row.field, row.commitment, families);
     }
     assert_eq!(witnessed["world.sumeragi_lanes"], ["sumeragi_lane_state"]);
+    assert_eq!(
+        witnessed["world.runtime_selection"],
+        ["native_lifecycle_runtime_selection"]
+    );
     assert_eq!(witnessed["world.sccp_parameters"], [SCCP_FAMILY]);
     // The table that the permission-table root digests is mapped to its family, and the
     // two families that named only a function now name their fields.
@@ -11450,7 +12351,13 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
     let envelope = carrier("node_network_envelope");
     let mut network = carrier_types(envelope);
     assert_eq!(network[0].0, "NetworkMessage");
-    assert_eq!(network[0].1.len(), 11);
+    assert_eq!(network[0].1.len(), 12);
+    assert!(
+        network[0]
+            .1
+            .iter()
+            .any(|(name, kind)| name == "DaProposal" && kind == "Arc<Vec<u8>>")
+    );
     assert!(state_fields("node_network_envelope").is_empty());
     network[0]
         .1
@@ -11722,6 +12629,22 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
         ["unclassified field BlockPayload.shadow_epoch: u64"]
     );
     body_types[payload_at].1.pop();
+    // Pin-intent custody has its own Funded owner; new digest fields must be classified.
+    let pins = carrier("da_pin_intent_bundle");
+    let mut pin_types = carrier_types(pins);
+    let funded = position(&pin_types, "Funded");
+    pin_types[funded]
+        .1
+        .push(("shadow_root".to_owned(), "Hash".to_owned()));
+    assert_eq!(
+        unclassified_value_fields(&pin_types, pins.hashes, pins.opaque),
+        ["unclassified hash field Funded.shadow_root: Hash"]
+    );
+    assert_eq!(
+        unlisted_carrier_fields(pins, &pin_types),
+        ["unclassified field Funded.shadow_root: Hash"]
+    );
+
     // The commitment bundle has its own carrier so its private Storage/CanonicalParts
     // declarations cannot alias the proof-policy wrapper's identically named types.
     let da = carrier("da_commitment_bundle");
@@ -12364,8 +13287,10 @@ fn contract_section_states_every_publication_and_binding_rule_once() {
         .split_once("\n## Appendix E. As-built reconciliation\n")
         .expect("section 16 precedes Appendix E");
     assert!(
-        section.contains("**Status: specified by ZK delivery plan task G.1, built by G.3;"),
-        "the section states that it is not built"
+        section.contains(
+            "The governed profile `iroha.keyed-state.radix-blake3.v1` selects a path-compressed"
+        ),
+        "the section identifies the governed profile and construction"
     );
     for number in 1..=8 {
         assert_eq!(
@@ -12545,6 +13470,16 @@ fn contract_section_states_every_publication_and_binding_rule_once() {
                     "Storage",
                     "CanonicalParts",
                     "DaCommitmentRecord"
+                ][..]
+            ),
+            (
+                "da_pin_intent_bundle",
+                &[
+                    "DaPinIntentBundle",
+                    "Storage",
+                    "CanonicalParts",
+                    "Funded",
+                    "DaPinIntent"
                 ][..]
             ),
             (

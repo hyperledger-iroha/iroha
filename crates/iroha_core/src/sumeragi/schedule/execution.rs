@@ -91,10 +91,52 @@ impl CompletedExecution {
             Self::Retained(value) => value.get(),
         }
     }
-    pub(crate) fn into_inputs(self) -> RetainedPayload<NativeExecutionInputs> {
+    /// Preserve the original allocation graph and its rollback lease through result creation.
+    ///
+    /// # Safety
+    /// The mapping must retain every schedule/beacon allocation and add only fixed-size fields.
+    #[allow(
+        unsafe_code,
+        reason = "the caller maps the original fields without allocating"
+    )]
+    pub(crate) unsafe fn map_result(
+        self,
+        map: impl FnOnce(
+            NativeExecutionInputs,
+        ) -> iroha_data_model::sumeragi_finality::CertifiedResultV1,
+    ) -> CompletedResult {
+        match self {
+            // SAFETY: both branches preserve the caller's original allocation ledger.
+            Self::Standalone(value) => {
+                CompletedResult::Standalone(unsafe { value.map_payload(map) })
+            }
+            Self::Retained(value) => CompletedResult::Retained(unsafe { value.map_result(map) }),
+        }
+    }
+}
+impl std::ops::Deref for CompletedExecution {
+    type Target = RetainedPayload<NativeExecutionInputs>;
+
+    fn deref(&self) -> &Self::Target {
         match self {
             Self::Standalone(value) => value,
-            Self::Retained(value) => value.into_inputs(),
+            Self::Retained(value) => value.retained(),
+        }
+    }
+}
+
+/// A completed result retains the exact ordinary schedule lease until publication or rollback.
+pub(crate) enum CompletedResult {
+    Standalone(RetainedPayload<iroha_data_model::sumeragi_finality::CertifiedResultV1>),
+    Retained(super::continuation::ContinuationResultLease),
+}
+impl std::ops::Deref for CompletedResult {
+    type Target = RetainedPayload<iroha_data_model::sumeragi_finality::CertifiedResultV1>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Standalone(value) => value,
+            Self::Retained(value) => value.retained(),
         }
     }
 }
@@ -204,6 +246,14 @@ pub fn authenticate_successor_context(
 ) -> Result<(), ExecutionAttemptError<ScheduleError>> {
     require_successor_cut(state, header)?;
     let height = header.height().get();
+    if state.kura().checkpoint_prefix_height() == Some(height - 1) {
+        let portable = crate::sumeragi::certified_chain::portable_checkpoint_for_state(state)
+            .map_err(|error| error.map_rejection(ScheduleError::from))?
+            .ok_or_else(|| {
+                ScheduleError::Epoch("original portable predecessor disappeared".into())
+            })?;
+        return compare_portable_successor_context(state, header, expected, &portable);
+    }
     // Canonical committed reads exclude differences in local QC signer subsets.
     let parent = crate::sumeragi::certified_chain::committed_block(state, height - 1)
         .map_err(|error| error.map_rejection(ScheduleError::from))?;
@@ -259,14 +309,66 @@ pub fn compare_successor_context(
     parent: &crate::sumeragi::certified_chain::CommittedBlock,
     instance: iroha_sumeragi::types::Hash32,
 ) -> Result<(), ExecutionAttemptError<ScheduleError>> {
+    compare_successor_context_values(
+        state,
+        header,
+        expected,
+        parent.core_hash(),
+        parent.result(),
+        instance,
+    )
+}
+
+/// Compare only a separately verified portable parent, never a caller-authored parent DTO.
+pub(crate) fn compare_portable_successor_context(
+    state: &(impl StateReadOnly + ?Sized),
+    header: &iroha_data_model::block::BlockHeader,
+    expected: &GlobalThresholdBeaconPulseContextV1,
+    portable: &iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1,
+) -> Result<(), ExecutionAttemptError<ScheduleError>> {
+    let parent = portable.checkpoint();
+    let tip = state.native_execution_tip().ok_or_else(|| {
+        ScheduleError::Epoch("portable parent lacks native execution identity".into())
+    })?;
+    if parent.header().height().get().checked_add(1) != Some(header.height().get())
+        || header.prev_block_hash() != Some(parent.header().hash())
+        || tip.height() != parent.header().height().get()
+        || tip.iroha_hash() != parent.header().hash()
+        || tip.core_hash() != parent.core_hash()
+        || tip.result() != parent.result()
+        || tip.root_scope() != parent.root_scope()
+    {
+        return Err(ScheduleError::Epoch(
+            "portable successor differs from the exact original predecessor".into(),
+        )
+        .into());
+    }
+    compare_successor_context_values(
+        state,
+        header,
+        expected,
+        parent.core_hash(),
+        parent.result(),
+        portable.successor_header().instance,
+    )
+}
+
+fn compare_successor_context_values(
+    state: &(impl StateReadOnly + ?Sized),
+    header: &iroha_data_model::block::BlockHeader,
+    expected: &GlobalThresholdBeaconPulseContextV1,
+    parent_hash: iroha_sumeragi::types::Hash32,
+    parent_result: iroha_sumeragi::types::Hash32,
+    instance: iroha_sumeragi::types::Hash32,
+) -> Result<(), ExecutionAttemptError<ScheduleError>> {
     let height = header.height().get();
     let current = &state.world().consensus_schedule().ready(height)?.epoch;
     expected
         .validate()
         .map_err(|error| ScheduleError::Epoch(error.into()))?;
     if expected.instance != instance.0
-        || expected.parent_consensus_hash != parent.core_hash().0
-        || expected.parent_result != parent.result().0
+        || expected.parent_consensus_hash != parent_hash.0
+        || expected.parent_result != parent_result.0
         || expected.epoch != current.authorization.epoch
         || expected.epoch_context_id != current.context_id().map_err(ScheduleError::Epoch)?
     {
@@ -431,6 +533,9 @@ impl StateBlock<'_> {
                 })?;
                 CapturedExecution::Boundary(frozen)
             } else if let Some(original) = successor {
+                // The bank was prepared after certified lane expansion against this exact
+                // expanded execution header (`specs/sumeragi_lanes.md` §4.3); parent-service
+                // custody, not this continuation, keeps the original proposal-header identity.
                 CapturedExecution::Retained(original.lend_continuation(
                     self,
                     &self._curr_block,

@@ -513,8 +513,11 @@ fn terminal_decode_retry(expired: bool) {
                             &test_id(&network_id, &account, &hash),
                         )
                         .expect("the funded retained row read completes first");
-                        let child = proposal_instruction_attempt(&exact.instructions[0])
-                            .expect_err("the child proposal instruction must defer");
+                        let child = proposal_instruction_attempt(
+                            &exact.instructions[0],
+                            tx.world.runtime_selection.get(),
+                        )
+                        .expect_err("the child proposal instruction must defer");
                         let ExecutionAttemptError::Deferred(actual) = child else {
                             panic!("expected an unfinished local attempt");
                         };
@@ -729,7 +732,7 @@ fn terminal_decode_retry(expired: bool) {
 
 #[test]
 fn outstanding_occurrence_invalidation_preserves_original_decode_refusal() {
-    with_occurrence_fixture(|tx, first, _, account, _| {
+    with_occurrence_fixture(|tx, first, _, account, _, _| {
         let nonce = MultisigProposalNonce::new([0x55; 32]).unwrap();
         let id = MultisigProposalId::derive(&tx.network_id, account, &nonce);
         execute_propose(

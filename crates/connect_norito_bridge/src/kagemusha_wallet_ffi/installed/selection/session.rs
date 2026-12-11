@@ -6,7 +6,9 @@ use p256::{
 };
 use zeroize::Zeroizing;
 
+mod boi;
 mod bpng;
+pub(super) use boi::{Authority as BoiAuthority, authorities as boi_authorities};
 pub(super) use bpng::{Authority as BpngAuthority, authority as bpng_authority};
 
 const FIS: [&str; 6] = ["anz", "bred", "bsp", "ezipei", "m-selen", "pob"];
@@ -382,6 +384,9 @@ impl Selection {
         if let Some(selected) = &self.bpng_session {
             return bpng::authenticate(self, selected, android, originals);
         }
+        if !self.boi_sessions.is_empty() {
+            return boi::authenticate(self, &self.boi_sessions, android, originals);
+        }
         let [token, proof, root] = originals;
         let (h, c, s) = compact(token, 16_384)?;
         let header = json(&segment(h)?, 1024, false)?;
@@ -522,6 +527,7 @@ impl Selection {
                 fi: selected.dataspace.as_bytes().to_vec(),
                 actor,
                 release: selected.release.clone(),
+                previous_enrollment_releases: Vec::new(),
                 session_valid_from_ms: valid_from,
                 session_expires_at_ms: valid_until,
             },

@@ -11,6 +11,7 @@ use iroha_primitives::{
     numeric_abi::{IntValueV1, QuantityValueV1},
 };
 use ivm::{CoreHost, IVM, PointerType, ProgramMetadata, VMError, host::DefaultHost};
+use ivm_abi::error::VmTrap;
 use std::collections::BTreeMap;
 
 fn tlv(kind: PointerType, payload: &[u8]) -> Vec<u8> {
@@ -35,7 +36,7 @@ fn quantity_result(vm: &IVM) -> String {
 #[test]
 fn compact_schema_validates_an_unused_numeric_root_argument_before_its_constant_body() {
     let source = "seiyaku UnusedRoot { view fn main(quantity value) authorize(anyone) -> quantity { let quantity constant=7; return constant; } }";
-    let program = kotodama_lang::compiler::Compiler::new()
+    let program = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(source)
         .unwrap();
     let parsed = ProgramMetadata::parse(&program).unwrap();
@@ -76,7 +77,7 @@ fn compact_schema_validates_an_unused_numeric_root_argument_before_its_constant_
             assert!(matches!(result, Ok(())));
             assert_eq!(quantity_result(&vm), "7");
         } else {
-            assert!(matches!(result, Err(VMError::DecodeError)));
+            assert!(matches!(result, Err(VMError::Trap(VmTrap::DecodeError))));
             assert!(vm.call_result_word_count().is_err());
         }
     }
@@ -84,7 +85,7 @@ fn compact_schema_validates_an_unused_numeric_root_argument_before_its_constant_
 #[test]
 fn compact_schema_rejects_a_genuine_invalid_durable_quantity_before_an_unused_private_body() {
     let source = "seiyaku UnusedDurable { state quantity source; hajimari(){ source=9; } fn unused(quantity value)->quantity { let quantity constant=7; return constant; } view fn main() authorize(anyone) ->quantity { let first=unused(value:source); return unused(value:first); } }";
-    let program = kotodama_lang::compiler::Compiler::new()
+    let program = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(source)
         .unwrap();
     let mut host = CoreHost::new();
@@ -113,7 +114,7 @@ fn compact_schema_rejects_a_genuine_invalid_durable_quantity_before_an_unused_pr
     common::select_kotodama_entrypoint(&mut vm, &program, "main");
     assert!(matches!(
         vm.run_with_host(&mut host),
-        Err(VMError::DecodeError)
+        Err(VMError::Trap(VmTrap::DecodeError))
     ));
     assert!(vm.call_result_word_count().is_err());
     assert!(vm.remaining_gas() < 4_000_000);

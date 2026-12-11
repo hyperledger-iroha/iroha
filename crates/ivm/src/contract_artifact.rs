@@ -10,7 +10,9 @@ use crate::{
 };
 pub use ivm_artifact_admission::{
     ContractArtifactError, VerifiedContractArtifact, verify_contract_artifact,
-    verify_contract_artifact_with_memory_budget,
+    verify_contract_artifact_for_policy, verify_contract_artifact_for_profile,
+    verify_contract_artifact_with_declared_profile, verify_contract_artifact_with_memory_budget,
+    verify_contract_artifact_with_memory_budget_for_profile,
 };
 use std::sync::Arc;
 /// Prepare a validated self-describing contract for repeated VM loading.
@@ -19,6 +21,40 @@ use std::sync::Arc;
 /// and execution structures after that shared policy has accepted the immutable artifact bytes.
 pub fn prepare_contract(artifact: Arc<[u8]>) -> Result<PreparedContract, ContractArtifactError> {
     PreparedContract::prepare(artifact)
+}
+/// Prepare an immutable contract under one explicitly selected named ABI V1 profile.
+pub fn prepare_contract_for_policy(
+    artifact: Arc<[u8]>,
+    policy: SyscallPolicy,
+) -> Result<PreparedContract, ContractArtifactError> {
+    PreparedContract::prepare_for_policy(artifact, policy)
+}
+/// Prepare an immutable contract under one explicitly resolved profile, including the frozen
+/// baseline profile.
+///
+/// # Errors
+/// Returns the profile engine's admission rejection or a local preparation refusal.
+pub fn prepare_contract_for_profile(
+    artifact: Arc<[u8]>,
+    profile: crate::IvmProfileId,
+) -> Result<PreparedContract, ContractArtifactError> {
+    let verified =
+        ivm_artifact_admission::verify_contract_artifact_for_profile(artifact.as_ref(), profile)?;
+    PreparedContract::prepare_shared_verified(artifact.as_ref(), verified, None)
+}
+/// Prepare under an explicitly resolved profile with original State custody.
+///
+/// # Errors
+/// Returns the profile engine's admission rejection or a local preparation refusal.
+pub fn prepare_contract_with_memory_budget_for_profile(
+    artifact: &[u8],
+    budget: &iroha_allocation::AllocationBudget,
+    profile: crate::IvmProfileId,
+) -> Result<PreparedContract, ContractArtifactError> {
+    let verified = ivm_artifact_admission::verify_contract_artifact_with_memory_budget_for_profile(
+        artifact, budget, profile,
+    )?;
+    PreparedContract::prepare_shared_verified(artifact, verified, Some(budget))
 }
 /// Prepare immutable instructions, runtime indexes and artifact bytes in the original State pool.
 ///
@@ -75,6 +111,14 @@ impl PreparedContract {
         let verified = ivm_artifact_admission::verify_contract_artifact(artifact.as_ref())?;
         Self::prepare_shared_verified(artifact.as_ref(), verified, None)
     }
+    /// Admit under an explicit named policy before constructing any native runtime cache.
+    pub fn prepare_for_policy(
+        artifact: Arc<[u8]>,
+        policy: SyscallPolicy,
+    ) -> Result<Self, ContractArtifactError> {
+        let verified = verify_contract_artifact_for_policy(artifact.as_ref(), policy)?;
+        Self::prepare_shared_verified(artifact.as_ref(), verified, None)
+    }
     fn prepare_koto_test_harness(
         artifact: Arc<[u8]>,
         contract_interface: EmbeddedContractInterfaceV1,
@@ -100,7 +144,7 @@ impl PreparedContract {
             artifact,
             verified.header_len,
             verified.literal_section(),
-            SyscallPolicy::AbiV1,
+            verified.syscall_policy,
             budget,
         )
         .map_err(|error| {
@@ -130,12 +174,17 @@ impl PreparedContract {
             instruction_entry_pc,
             literal_table.entries(),
             budget,
+            verified.profile.engine(),
         )
         .map_err(|error| ContractArtifactError::preparation("instruction preparation", error))?;
         let control_flow =
-            PreparedControlFlow::from_decoded(decoded.as_ref(), budget).map_err(|error| {
-                ContractArtifactError::preparation("control-flow preparation", error)
-            })?;
+            PreparedControlFlow::from_decoded(decoded.as_ref(), budget, verified.profile.engine())
+                .map_err(|error| {
+                    ContractArtifactError::preparation("control-flow preparation", error)
+                })?;
+        // All persistent instruction consumers borrow the verified artifact or share
+        // the priced operations. Release the temporary decoder before copying the artifact.
+        drop(decoded);
         PreparedContract::from_parts(PreparedContractParts {
             // Take our own byte allocation; an input Arc may have unrelated owners
             // whose lifetimes cannot be governed by this preparation reservation.
@@ -154,6 +203,8 @@ impl PreparedContract {
                 .map_err(|error| ContractArtifactError::preparation("artifact backing", error))?,
             },
             metadata: verified.metadata,
+            profile: verified.profile,
+            vector_length: verified.vector_length,
             manifest: verified.manifest,
             header_len: verified.header_len,
             code_offset: verified.code_offset,
@@ -167,7 +218,6 @@ impl PreparedContract {
                 crate::prepared::shared_metadata(verified.contract_interface, exclusively_owned)
             },
             literal_table,
-            decoded,
             prepared_program,
             control_flow,
         }, budget)
@@ -196,6 +246,7 @@ fn decode_instruction_stream(
 #[cfg(test)]
 mod preparation_deferral_tests {
     use super::*;
+    use crate::error::VmDeferral;
     use crate::{VMError, error::ExecutionDeferral};
     use std::{
         future::Future,
@@ -205,7 +256,7 @@ mod preparation_deferral_tests {
 
     #[test]
     fn cold_native_preparation_defers_allocator_refusal_then_retries_same_artifact() {
-        let artifact: Arc<[u8]> = kotodama_lang::compiler::Compiler::new()
+        let artifact: Arc<[u8]> = kotodama_lang::compiler::Compiler::new_c10()
             .compile_source(r#"seiyaku PreparationRefusal { permission Entry;  kotoage fn main() authorize(Entry) -> int { return 701; } }"#)
             .expect("compile an admitted first-release artifact")
             .into();
@@ -221,7 +272,7 @@ mod preparation_deferral_tests {
         .expect_err("cold native decode must expose local allocator refusal");
         let error = error.into_vm_error();
         assert!(
-            matches!(error, VMError::ExecutionDeferred(__actual_error_field) if __actual_error_field == (ExecutionDeferral::AllocationUnavailable))
+            matches!(error, VMError::Deferred(VmDeferral::ExecutionDeferred(__actual_error_field)) if __actual_error_field == (ExecutionDeferral::AllocationUnavailable))
         );
         assert_eq!(error.metered_gas(), None);
         let retried =
@@ -244,22 +295,23 @@ mod preparation_deferral_tests {
         assert!(registration.belongs_to(&budget));
         let occupied = budget.try_reserve_bytes(8).unwrap();
         let original = budget.try_reserve_bytes(1).unwrap_err();
-        let deferred = VMError::Metered {
-            gas: 31,
-            source: Box::new(VMError::AllocationDeferred(original.clone())),
-        };
+        let deferred = VMError::metered(
+            31,
+            VMError::Deferred(VmDeferral::AllocationDeferred(original.clone())),
+        );
         let error =
             ContractArtifactError::preparation("prepared instructions", deferred).into_vm_error();
-        assert!(matches!(&error, VMError::AllocationDeferred(actual) if actual == &original));
+        assert!(
+            matches!(&error, VMError::Deferred(VmDeferral::AllocationDeferred(actual)) if actual == &original)
+        );
         assert_eq!(
             error.execution_deferral(),
             Some(ExecutionDeferral::ActiveMemoryCapacity)
         );
         assert_eq!(error.metered_gas(), None);
-        let VMError::AllocationDeferred(iroha_allocation::AllocationRefusal::Capacity {
-            release,
-            ..
-        }) = error
+        let VMError::Deferred(VmDeferral::AllocationDeferred(
+            iroha_allocation::AllocationRefusal::Capacity { release, .. },
+        )) = error
         else {
             panic!("preparation must preserve the capacity owner's observation");
         };
@@ -283,6 +335,7 @@ mod preparation_deferral_tests {
 #[cfg(test)]
 mod koto_test_harness_tests {
     use super::*;
+    use crate::error::VmTrap;
     use crate::{IVM, IVMHost, VMError};
     use kotodama_lang::{
         compiler::{CompilerMode, CompilerOptions},
@@ -293,10 +346,18 @@ mod koto_test_harness_tests {
     /// Host that accepts every syscall, so only the VM capability gate can refuse one.
     struct AcceptAllHost;
     impl IVMHost for AcceptAllHost {
-        fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, VMError> {
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            _vm: crate::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
             Ok(0)
         }
-        fn syscall(&mut self, _number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
+        fn syscall(
+            &mut self,
+            _number: u32,
+            _vm: &mut dyn crate::host::SyscallContext,
+        ) -> Result<u64, VMError> {
             Ok(0)
         }
         fn allows_syscall(&self, _policy: SyscallPolicy, _number: u32) -> bool {
@@ -313,7 +374,7 @@ mod koto_test_harness_tests {
     fn compile_suite() -> TestCompileOutput {
         let options = CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         };
         let target = TestSourceUnit {
             source_name: "harness_demo.ko".to_owned(),
@@ -346,14 +407,14 @@ mod koto_test_harness_tests {
         vm.load_koto_test_harness(&harness)
             .expect("harness contract loads with the test capability");
         assert!(
-            !matches!(koto_test_syscall_result(&mut vm), Err(VMError::UnknownSyscall(actual)) if actual == number)
+            !matches!(koto_test_syscall_result(&mut vm), Err(VMError::Trap(VmTrap::UnknownSyscall(actual))) if actual == number)
         );
 
         let mut vm = IVM::new(u64::MAX);
         vm.load_prepared(harness.prepared())
             .expect("the borrowed prepared contract loads as an ordinary program");
         assert!(
-            matches!(koto_test_syscall_result(&mut vm), Err(VMError::UnknownSyscall(actual)) if actual == number)
+            matches!(koto_test_syscall_result(&mut vm), Err(VMError::Trap(VmTrap::UnknownSyscall(actual))) if actual == number)
         );
 
         let runtime = outputs
@@ -390,11 +451,17 @@ mod koto_test_harness_tests {
             retired[5] = 0;
             assert!(matches!(
                 IVM::validate_program(&retired),
-                Err(VMError::UnsupportedProgramVersion { major: 1, minor: 0 })
+                Err(VMError::Trap(VmTrap::UnsupportedProgramVersion {
+                    major: 1,
+                    minor: 0
+                }))
             ));
             assert!(matches!(
                 vm.load_program(&retired),
-                Err(VMError::UnsupportedProgramVersion { major: 1, minor: 0 })
+                Err(VMError::Trap(VmTrap::UnsupportedProgramVersion {
+                    major: 1,
+                    minor: 0
+                }))
             ));
             assert_eq!(
                 (

@@ -18,7 +18,7 @@ use iroha_model_base::{error::ParseError, name::Name};
 use iroha_primitives::numeric::{NumericSpec, Quantity};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-use std::{format, str::FromStr, string::String, vec::Vec};
+use std::{str::FromStr, string::String, vec::Vec};
 /// Identifier of a single canonical RWA lot.
 #[derive(
     Debug,
@@ -175,6 +175,7 @@ pub type RwaEntry<'world> = Ref<'world, RwaId, RwaValue>;
 #[norito(no_fast_from_json)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::rwa::RwaData")]
+#[derive(iroha_schema::IntoSchema)]
 pub struct RwaData {
     /// Current lot quantity.
     pub quantity: Quantity,
@@ -443,6 +444,12 @@ mod tests {
 impl norito::json::JsonKeyCodec for RwaId {
     fn encode_json_key(&self, out: &mut String) {
         norito::json::write_json_string(&self.to_string(), out);
+    }
+    fn encode_json_key_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::write_json_display_to(self, out)
     }
     fn decode_json_key(encoded: &str) -> Result<Self, norito::json::Error> {
         encoded

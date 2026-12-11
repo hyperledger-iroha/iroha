@@ -300,7 +300,8 @@ def _assert_quarantine_restart_contract(source: str, parent: str) -> None:
         ".ingest_manifest(&manifest, &plan, &mut primary_reader)",
         ".provider_ingest_outbox_policy(Some(outbox_policy))",
         ".provider_ingest_checkpoint_provider(Some(CrashRestartCheckpointRuntimeV1::binding()))",
-        "NodeRuntimeDeps::default().with_provider_ingest_checkpoint_runtime(checkpoint.clone())",
+        "PreparedProviderIngestOutboxV1::open(&outbox_config, checkpoint.clone())",
+        "with_prepared_provider_ingest_outbox",
         "let node = NodeHandle::try_new_with_runtime_deps(configured.clone(), runtime_deps())",
         ".build_provider_ingest_runtime(",
         "Arc::clone(&fetch), storage, Arc::new(NeverBuildCompletionV1), "
@@ -645,40 +646,64 @@ def test_provider_ingest_uses_one_canonical_owned_completion_codec() -> None:
     )[0]
     assert "norito::decode_canonical_with_limits(bytes, limits)" in checkpoint_decoder
     norito_source = _read(REPO_ROOT / "crates/norito/src/lib.rs")
+    # The public decoder only retains one output slot; every check belongs to its delegate.
     canonical_decoder = _body(
         norito_source,
         r"\bpub\s+fn\s+decode_canonical_with_limits\s*<\s*T\s*>\s*\(",
     )
+    assert _code(canonical_decoder) == _code(
+        "let mut slot = core::TypedFieldSlot::<T>::new();"
+        "decode_canonical_with_limits_into_slot(bytes, limits, &mut slot)?;"
+        "slot.into_value()"
+    )
+    # The delegate refuses the header before any decoding; its result is the scoped decode.
+    slot_decoder = _code(
+        _body(norito_source, r"\bfn\s+decode_canonical_with_limits_into_slot\s*<\s*T\s*>\s*\(")
+    )
+    assert slot_decoder.startswith("letheader=checked_canonical_header(bytes)?;")
+    assert slot_decoder.rsplit(";", 1)[1].startswith(
+        "decode_canonical_with_scopes_into_slot(bytes,header,slot,"
+    )
+    # The scoped decode ends with an exact canonical re-encoding of the retained value.
+    scoped_decoder = _code(
+        _body(norito_source, r"\bfn\s+decode_canonical_with_scopes_into_slot\s*<\s*T\s*>\s*\(")
+    )
+    assert slot_decoder.endswith("core::default_encode_flags(),)")
+    assert scoped_decoder.endswith("verify_exact_frame_with_layout_code(slot.value()?,bytes,layout_code)})")
+    exact_frame = _code(
+        _body(norito_source, r"\bfn\s+verify_exact_frame_with_layout_code\s*<\s*T\s*>\s*\(")
+    )
     canonical_header = _body(
         norito_source, r"\bfn\s+checked_canonical_header\s*\("
     )
-    assert _code(canonical_decoder).startswith("checked_canonical_header(bytes)?;")
     assert "header.compression != Compression::None" in canonical_header
     assert "core::validate_header_flags(header.flags).is_err()" in canonical_header
     assert "returnErr(Error::NonCanonicalEncoding);" in _code(canonical_header)
-    assert "core::write_canonical_to_writer(&value, &mut exact)" in canonical_decoder
-    assert "!exact.is_complete()" in canonical_decoder
+    assert exact_frame == _code(
+        "let (encode_result, exact) = core::compare_typed_frame::<T, T>(value, expected, layout_code);"
+        "if exact.mismatched() { return Err(Error::NonCanonicalEncoding); }"
+        "encode_result?;"
+        "if !exact.is_complete() { return Err(Error::NonCanonicalEncoding); } Ok(())"
+    )
     assert "pub type FinalizedProviderIngestRuntimeResultV1<" in node_lib
     assert ") -> FinalizedProviderIngestRuntimeResultV1<" in node_lib
 
 
-@pytest.mark.parametrize("contract", (
-    "core::validate_header_flags(header.flags).is_err()",
-    "core::write_canonical_to_writer(&value, &mut exact)",
-    "!exact.is_complete()",
+@pytest.mark.parametrize("declaration,contract", (
+    ("fn checked_canonical_header(", "core::validate_header_flags(header.flags).is_err()"),
+    ("fn decode_canonical_with_scopes_into_slot<T>(", "verify_exact_frame_with_layout_code(slot.value()?, bytes, layout_code)"),
+    ("fn verify_exact_frame_with_layout_code<T>(", "core::compare_typed_frame::<T, T>(value, expected, layout_code)"),
+    ("fn verify_exact_frame_with_layout_code<T>(", "if exact.mismatched()"),
+    ("fn verify_exact_frame_with_layout_code<T>(", "!exact.is_complete()"),
 ))
 def test_completion_guard_rejects_shared_canonical_decoder_bypasses(
-    monkeypatch: pytest.MonkeyPatch, contract: str,
+    monkeypatch: pytest.MonkeyPatch, declaration: str, contract: str,
 ) -> None:
+    """Removing the flag refusal or exact canonical re-encoding from its owner must fail."""
     test_provider_ingest_uses_one_canonical_owned_completion_codec()
     path = REPO_ROOT / "crates/norito/src/lib.rs"
     original_read = _read
     source = original_read(path)
-    declaration = (
-        "fn checked_canonical_header("
-        if contract == "core::validate_header_flags(header.flags).is_err()"
-        else "pub fn decode_canonical_with_limits<T>("
-    )
     start = source.index(declaration)
     mutated = source[:start] + source[start:].replace(contract, "REMOVED_CANONICAL_CONTRACT", 1)
     assert mutated != source
@@ -687,24 +712,21 @@ def test_completion_guard_rejects_shared_canonical_decoder_bypasses(
         test_provider_ingest_uses_one_canonical_owned_completion_codec()
 
 
-@pytest.mark.parametrize("contract", (
-    "checked_canonical_header(bytes)?;",
-    "fn checked_canonical_header(",
-    "header.compression != Compression::None",
+@pytest.mark.parametrize("declaration,contract", (
+    ("pub fn decode_canonical_with_limits<T>(", "decode_canonical_with_limits_into_slot(bytes, limits, &mut slot)?;"),
+    ("fn decode_canonical_with_limits_into_slot<T>(", "checked_canonical_header(bytes)?;"),
+    ("fn decode_canonical_with_limits_into_slot<T>(", "decode_canonical_with_scopes_into_slot("),
+    ("fn checked_canonical_header(", "fn checked_canonical_header("),
+    ("fn checked_canonical_header(", "header.compression != Compression::None"),
 ))
 def test_completion_guard_rejects_disconnected_canonical_header(
-    monkeypatch: pytest.MonkeyPatch, contract: str,
+    monkeypatch: pytest.MonkeyPatch, declaration: str, contract: str,
 ) -> None:
-    """The actual decoder must invoke its real header refusal before decoding."""
+    """The actual decoder must reach its real header refusal before decoding, via each delegate."""
     test_provider_ingest_uses_one_canonical_owned_completion_codec()
     path = REPO_ROOT / "crates/norito/src/lib.rs"
     original_read = _read
     original = original_read(path)
-    declaration = (
-        "pub fn decode_canonical_with_limits<T>("
-        if contract == "checked_canonical_header(bytes)?;"
-        else "fn checked_canonical_header("
-    )
     start = original.index(declaration)
     end = original.index('include!("canonical_codec_tests.rs");', start)
     target = original[start:end]

@@ -30,9 +30,9 @@ use iroha_data_model::{
 use iroha_model_base::chain::ChainId;
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::name::Name;
+use iroha_primitives::nonzero;
 use iroha_primitives::numeric::Quantity;
 use iroha_test_samples::ALICE_ID;
-use nonzero_ext::nonzero;
 use std::sync::Arc;
 const ACCOUNT_AUTHORITY: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
 const ACCOUNT_OWNER_ALT: &str = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
@@ -683,8 +683,8 @@ seiyaku GovernedReadFixture { permission CanTransferGovernedFixture;
 ",
         )
         .expect("compile governed contract fixture");
-    let verified =
-        ivm::verify_contract_artifact(&artifact).expect("verify governed contract fixture");
+    let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
+        .expect("verify governed contract fixture");
     assert!(
         manifest.same_signed_content(&verified.manifest),
         "compiler and independently verified artifact must expose exactly the same signed content",
@@ -1155,12 +1155,53 @@ async fn protected_namespaces_set_returns_checked_signable_payload_for_authority
         .decode(signable_payload.as_bytes())
         .expect("decode signable payload");
     let payload: iroha_data_model::transaction::signed::TransactionPayload = {
-        let _guard = norito::core::PayloadCtxGuard::enter(&tx_bytes);
-        let mut cursor = std::io::Cursor::new(tx_bytes.as_slice());
-        norito::codec::Decode::decode(&mut cursor).expect("decode transaction payload")
+        norito::core::with_payload_ctx(&tx_bytes, || {
+            let mut cursor = std::io::Cursor::new(tx_bytes.as_slice());
+            norito::codec::Decode::decode(&mut cursor).expect("decode transaction payload")
+        })
     };
     assert_eq!(payload.authority, harness.authority);
     assert_eq!(payload.instructions.instruction_count(), 1);
+}
+#[tokio::test]
+async fn propose_deploy_named_host_profile_requires_committed_selection() {
+    let named = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1RuntimeLifecycle);
+    for selected in [false, true] {
+        let world = World::default();
+        if selected {
+            iroha_core::runtime::activate_additions_for_testing(
+                &world,
+                "iroha.runtime.lifecycle.v1",
+            )
+            .unwrap();
+            iroha_core::runtime::activate_additions_for_testing(
+                &world,
+                "iroha.runtime.contract_lifecycle.v1",
+            )
+            .unwrap();
+        }
+        let state = Arc::new(State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let dto = DeployContractProposalDraftRequestV1 {
+            proposal_operator: ALICE_ID.clone(),
+            contract_address: Some(sample_contract_address()),
+            contract_alias: None,
+            abi_version: AbiVersion::new(1),
+            code_hash: ContractCodeHash::new([0x31; 32]),
+            abi_hash: ContractAbiHash::new(named),
+            manifest_provenance: None,
+        };
+        let result = handle_gov_propose_deploy(state, NoritoJson(dto)).await;
+        assert_eq!(
+            result.is_ok(),
+            selected,
+            "selected={selected}: {:?}",
+            result.as_ref().err()
+        );
+    }
 }
 #[tokio::test]
 async fn propose_deploy_builds_instruction_skeleton() {
@@ -1488,9 +1529,10 @@ async fn ministry_agenda_draft_returns_instruction_skeleton_and_signable_payload
         .decode(body.signable_transaction_b64.as_bytes())
         .expect("decode signable payload");
     let payload: iroha_data_model::transaction::signed::TransactionPayload = {
-        let _guard = norito::core::PayloadCtxGuard::enter(&tx_bytes);
-        let mut cursor = std::io::Cursor::new(tx_bytes.as_slice());
-        norito::codec::Decode::decode(&mut cursor).expect("decode transaction payload")
+        norito::core::with_payload_ctx(&tx_bytes, || {
+            let mut cursor = std::io::Cursor::new(tx_bytes.as_slice());
+            norito::codec::Decode::decode(&mut cursor).expect("decode transaction payload")
+        })
     };
     assert_eq!(payload.authority, harness.authority);
     assert_eq!(payload.instructions.instruction_count(), 1);
@@ -3175,3 +3217,121 @@ async fn ballot_zk_v1_rejects_partial_lock_hints() {
 include!("ballot_v1_strictness_tests.rs");
 include!("ballotproof_shape_tests.rs");
 include!("norito_frame_tests.rs");
+
+#[tokio::test]
+async fn anonymous_parliament_drafts_frame_only_the_requested_registered_instructions() {
+    use crate::tests_runtime_handlers::mk_native_app_state_for_tests;
+    use axum::{
+        extract::{ConnectInfo, State},
+        http::HeaderMap,
+    };
+    use iroha_data_model::governance::{
+        anonymous_ballot::{
+            AnonymousParliamentTransitionV1, CreateAnonymousParliamentAttemptV1,
+            CredentialCommitmentV1, CredentialRegistrationV1, RegisterParliamentCredentialV1,
+            RegistrationAuthorizationV1, RegistrationProofBytesV1,
+            SubmitAnonymousParliamentTransitionV1,
+        },
+        types::{BodyElectionAttemptId, GovernanceAttemptId},
+    };
+    let app = mk_native_app_state_for_tests();
+    let remote = ConnectInfo("127.0.0.1:44123".parse().unwrap());
+    let attempt = CreateAnonymousParliamentAttemptV1 {
+        proposal: ProposalKind::DeployContract(DeployContractProposal {
+            proposal_operator: ALICE_ID.clone(),
+            contract_address: sample_contract_address(),
+            code_hash: ContractCodeHash::new([1; 32]),
+            abi_hash: ContractAbiHash::new([2; 32]),
+            abi_version: AbiVersion::new(1),
+            manifest_provenance: None,
+        }),
+        attempt_sequence: 0,
+    };
+    let attempt_id = attempt.governance_attempt_id();
+    let transition = SubmitAnonymousParliamentTransitionV1 {
+        governance_attempt_id: attempt_id,
+        transition: AnonymousParliamentTransitionV1::RegisterInitialSortition,
+    };
+    let registration = RegisterParliamentCredentialV1 {
+        governance_attempt_id: attempt_id,
+        election_attempt_id: BodyElectionAttemptId::new([3; 32]),
+        registration: CredentialRegistrationV1 {
+            commitment: CredentialCommitmentV1::new([4; 128]),
+            authorization: RegistrationAuthorizationV1::new([5; 64]),
+            proof: RegistrationProofBytesV1::new(vec![6; 160_148]).unwrap(),
+        },
+    };
+    let attempts = anonymous_drafts::attempt(
+        State(app.clone()),
+        HeaderMap::new(),
+        remote,
+        NoritoJson(attempt.clone()),
+    )
+    .await
+    .unwrap()
+    .0;
+    let transitions = anonymous_drafts::transition(
+        State(app.clone()),
+        HeaderMap::new(),
+        remote,
+        NoritoJson(transition.clone()),
+    )
+    .await
+    .unwrap()
+    .0;
+    let registrations = anonymous_drafts::credential(
+        State(app.clone()),
+        HeaderMap::new(),
+        remote,
+        NoritoJson(registration.clone()),
+    )
+    .await
+    .unwrap()
+    .0;
+    for (draft, expected) in [
+        (attempts, InstructionBox::from(attempt.clone())),
+        (transitions, transition.clone().into()),
+        (registrations, registration.clone().into()),
+    ] {
+        let (wire_id, frame) =
+            iroha_data_model::isi::framed_instruction_payload(&expected).unwrap();
+        assert_eq!(draft.wire_id, wire_id);
+        assert_eq!(hex::decode(draft.payload_hex).unwrap(), frame);
+    }
+    let mut bad_attempt = attempt;
+    bad_attempt.attempt_sequence = MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1 + 1;
+    assert!(
+        anonymous_drafts::attempt(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            NoritoJson(bad_attempt)
+        )
+        .await
+        .is_err()
+    );
+    let mut bad_transition = transition;
+    bad_transition.governance_attempt_id = GovernanceAttemptId::new([0; 32]);
+    assert!(
+        anonymous_drafts::transition(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            NoritoJson(bad_transition)
+        )
+        .await
+        .is_err()
+    );
+    let mut bad_registration = registration;
+    bad_registration.election_attempt_id = BodyElectionAttemptId::new([0; 32]);
+    assert!(
+        anonymous_drafts::credential(
+            State(app),
+            HeaderMap::new(),
+            remote,
+            NoritoJson(bad_registration)
+        )
+        .await
+        .is_err()
+    );
+}

@@ -8,7 +8,11 @@ use iroha_data_model::nexus::{
 pub(in crate::state) mod musubi_availability_policy;
 pub(in crate::state) mod musubi_universal_policy;
 
-use super::{Canonical, DerivationCheck, Field, Role, Schema, V1_LAYOUT, schema};
+#[cfg(not(test))]
+use super::schema;
+#[cfg(test)]
+use super::schema_with_structure as schema;
+use super::{Canonical, DerivationCheck, Field, Role, Schema, V1_LAYOUT};
 use crate::state::*;
 use iroha_data_model::block::consensus::EvidenceRecord;
 
@@ -166,6 +170,64 @@ classified_owner!(WorldData, check_world_fields, WORLD_FIELDS, readers = WorldRe
         Role::Canonical(Canonical::Table { key: schema::<Hash>(), value: schema::<GameSessionRecordV1>() })), release = game_sessions;
     game_partitions: Storage<Hash, GamePartitionStateV1> => ("world.game_partitions",
         Role::Canonical(Canonical::Table { key: schema::<Hash>(), value: schema::<GamePartitionStateV1>() })), release = game_partitions;
+    account_signing_keys: Storage<AccountId, AccountSigningKeyRecordV1> => ("world.account_signing_keys",
+        Role::Canonical(Canonical::Table { key: schema::<AccountId>(), value: schema::<AccountSigningKeyRecordV1>() })), release = account_signing_keys;
+    account_signing_key_reservations: Storage<AccountId, AccountSigningKeyReservationV1> => ("world.account_signing_key_reservations",
+        Role::Canonical(Canonical::Table { key: schema::<AccountId>(), value: schema::<AccountSigningKeyReservationV1>() })), release = account_signing_key_reservations;
+    private_swap_pools: Storage<SwapPoolIdV1, SwapPoolRecordV1> => ("world.private_swap_pools",
+        Role::Canonical(Canonical::Table { key: schema::<SwapPoolIdV1>(), value: schema::<SwapPoolRecordV1>() })), release = private_swap_pools;
+    priced_settlement_bundles: Storage<PricedBundleIdV1, PricedBundleStateV1> => ("world.priced_settlement_bundles",
+        Role::Canonical(Canonical::Table { key: schema::<PricedBundleIdV1>(), value: schema::<PricedBundleStateV1>() })), release = priced_settlement_bundles;
+    private_swap_head_locks: Storage<SwapPoolIdV1, SwapHeadLockV1> => ("world.private_swap_head_locks",
+        Role::Canonical(Canonical::Table { key: schema::<SwapPoolIdV1>(), value: schema::<SwapHeadLockV1>() })), release = private_swap_head_locks;
+    private_swap_transitions: Storage<SwapTransitionKeyV1, SwapTransitionRecordV1> => ("world.private_swap_transitions",
+        Role::Canonical(Canonical::Table { key: schema::<SwapTransitionKeyV1>(), value: schema::<SwapTransitionRecordV1>() })), release = private_swap_transitions;
+    runtime_obligations: Storage<iroha_data_model::runtime::obligation::ObligationId, iroha_data_model::runtime::obligation::ObligationRecordV1> => ("world.runtime_obligations",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::runtime::obligation::ObligationId>(), value: schema::<iroha_data_model::runtime::obligation::ObligationRecordV1>() })), release = runtime_obligations;
+    runtime_deferred_consents: Storage<iroha_data_model::runtime::deferred::DeferredConsentKeyV1, iroha_data_model::runtime::deferred::DeferredConsentRecordV1> => ("world.runtime_deferred_consents",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::runtime::deferred::DeferredConsentKeyV1>(), value: schema::<iroha_data_model::runtime::deferred::DeferredConsentRecordV1>() })), release = runtime_deferred_consents;
+    runtime_amx_captures: Storage<iroha_data_model::runtime::obligation::ObligationId, iroha_data_model::runtime::native_amx::NativeAmxCaptureV1> => ("world.runtime_amx_captures",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::runtime::obligation::ObligationId>(), value: schema::<iroha_data_model::runtime::native_amx::NativeAmxCaptureV1>() })), release = runtime_amx_captures;
+    runtime_game_transfers: Storage<iroha_crypto::Hash, iroha_data_model::runtime::native_game::NativeGameTransferV1> => ("world.runtime_game_transfers",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_crypto::Hash>(), value: schema::<iroha_data_model::runtime::native_game::NativeGameTransferV1>() })), release = runtime_game_transfers;
+    c10_contract_manifests: Storage<iroha_data_model::smart_contract::ContractArtifactId, iroha_data_model::ivm_c10::ContractManifestC10V1> => ("world.c10_contract_manifests",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::smart_contract::ContractArtifactId>(), value: schema::<iroha_data_model::ivm_c10::ContractManifestC10V1>() })), release = c10_contract_manifests;
+    c10_contract_profiles: Storage<iroha_data_model::smart_contract::ContractArtifactId, iroha_data_model::runtime::definition::DefinitionId> => ("world.c10_contract_profiles",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::smart_contract::ContractArtifactId>(), value: schema::<iroha_data_model::runtime::definition::DefinitionId>() })), release = c10_contract_profiles;
+    c10_triggers: Storage<iroha_data_model::trigger::TriggerId, iroha_data_model::ivm_c10::StoredC10TriggerV1> => ("world.c10_triggers",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::trigger::TriggerId>(), value: schema::<iroha_data_model::ivm_c10::StoredC10TriggerV1>() })), release = c10_triggers;
+    c10_trigger_candidates: Storage<iroha_data_model::trigger::TriggerId, iroha_data_model::events::TriggeringEventType> => ("world.c10_trigger_candidates",
+        Role::Derived { sources: &["world.c10_triggers"], check: DerivationCheck::Rebuild("state::deserialize_world::c10_trigger_candidates; current and predecessor rebuild") }), release = c10_trigger_candidates;
+    kagemusha_spartan_programs: Storage<[u8; 32], iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1> => ("world.kagemusha_spartan_programs",
+        Role::Canonical(Canonical::Table { key: schema::<[u8; 32]>(), value: schema::<iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1>() })), release = kagemusha_spartan_programs;
+    runtime_retirements: Storage<iroha_data_model::runtime::definition::DefinitionId, iroha_data_model::runtime::retirement::RuntimeRetirementStateV1> => ("world.runtime_retirements",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::runtime::definition::DefinitionId>(), value: schema::<iroha_data_model::runtime::retirement::RuntimeRetirementStateV1>() })), release = runtime_retirements;
+    runtime_generic_values: CarrierStorage => ("world.runtime_generic_values",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::runtime::carrier::CarrierStorageKeyV1>(), value: schema::<Vec<u8>>() })), release = runtime_generic_values;
+    runtime_generic_artifacts: ArtifactStorage => ("world.runtime_generic_artifacts",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::smart_contract::ContractArtifactId>(), value: schema::<Vec<u8>>() })), release = runtime_generic_artifacts;
+    runtime_escrow_captures: Storage<iroha_data_model::escrow::EscrowId, iroha_data_model::runtime::native_escrow::NativeEscrowCaptureV1> => ("world.runtime_escrow_captures",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::escrow::EscrowId>(), value: schema::<iroha_data_model::runtime::native_escrow::NativeEscrowCaptureV1>() })), release = runtime_escrow_captures;
+    runtime_migrations: Storage<iroha_data_model::runtime::definition::DefinitionId, iroha_data_model::runtime::obligation::MigrationRecordV1> => ("world.runtime_migrations",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::runtime::definition::DefinitionId>(), value: schema::<iroha_data_model::runtime::obligation::MigrationRecordV1>() })), release = runtime_migrations;
+    runtime_boundaries: Storage<u64, iroha_data_model::runtime::checkpoint::RuntimeBoundaryV1> => ("world.runtime_boundaries",
+        Role::Canonical(Canonical::Table { key: schema::<u64>(), value: schema::<iroha_data_model::runtime::checkpoint::RuntimeBoundaryV1>() })), release = runtime_boundaries;
+    sorafs_authority_proposals: Storage<[u8; 32], SorafsAuthorityProposalRecordV1> => ("world.sorafs_authority_proposals",
+        Role::Canonical(Canonical::Table { key: schema::<[u8; 32]>(), value: schema::<SorafsAuthorityProposalRecordV1>() })), release = sorafs_authority_proposals;
+    sorafs_authority_heads: Storage<[u8; 32], SorafsAuthorityHeadV1> => ("world.sorafs_authority_heads",
+        Role::Canonical(Canonical::Table { key: schema::<[u8; 32]>(), value: schema::<SorafsAuthorityHeadV1>() })), release = sorafs_authority_heads;
+    sorafs_authority_leases: Storage<[u8; 32], SorafsAuthorityLeaseV1> => ("world.sorafs_authority_leases",
+        Role::Canonical(Canonical::Table { key: schema::<[u8; 32]>(), value: schema::<SorafsAuthorityLeaseV1>() })), release = sorafs_authority_leases;
+    parliament_anonymous_attempts: Storage<iroha_data_model::governance::types::GovernanceAttemptId, crate::governance::parliament_anonymous::AnonymousParliamentAttemptStateV1> => ("world.parliament_anonymous_attempts",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::governance::types::GovernanceAttemptId>(), value: schema::<crate::governance::parliament_anonymous::AnonymousParliamentAttemptStateV1>() })), release = parliament_anonymous_attempts;
+    parliament_anonymous_registrations: Storage<iroha_data_model::governance::types::AssignmentId, iroha_data_model::governance::anonymous_ballot::ParliamentCredentialRecordV1> => ("world.parliament_anonymous_registrations",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::governance::types::AssignmentId>(), value: schema::<iroha_data_model::governance::anonymous_ballot::ParliamentCredentialRecordV1>() })), release = parliament_anonymous_registrations;
+    parliament_anonymous_boards: Storage<iroha_data_model::governance::anonymous_ballot::BallotScopeV1, iroha_data_model::governance::anonymous_ballot::ParliamentBallotBoardRecordV1> => ("world.parliament_anonymous_boards",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::governance::anonymous_ballot::BallotScopeV1>(), value: schema::<iroha_data_model::governance::anonymous_ballot::ParliamentBallotBoardRecordV1>() })), release = parliament_anonymous_boards;
+    parliament_anonymous_due: Storage<iroha_data_model::governance::types::GovernanceAttemptId, Vec<iroha_data_model::governance::anonymous_ballot::BallotScopeV1>> => ("world.parliament_anonymous_due",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::governance::types::GovernanceAttemptId>(), value: schema::<Vec<iroha_data_model::governance::anonymous_ballot::BallotScopeV1>>() })), release = parliament_anonymous_due;
+    parliament_anonymous_runtime_enactments: Storage<iroha_data_model::governance::types::GovernanceAttemptId, iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1> => ("world.parliament_anonymous_runtime_enactments",
+        Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::governance::types::GovernanceAttemptId>(), value: schema::<iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1>() })), release = parliament_anonymous_runtime_enactments;
     nft_sale_offers: Storage<Hash, NftSaleRecordV1> => ("world.nft_sale_offers",
         Role::Canonical(Canonical::Table { key: schema::<Hash>(), value: schema::<NftSaleRecordV1>() })), release = nft_sale_offers;
     nft_custody_records: Storage<AccountId, NftCustodyRecordV1> => ("world.nft_custody_records",
@@ -248,6 +310,8 @@ classified_owner!(WorldData, check_world_fields, WORLD_FIELDS, readers = WorldRe
         Role::Canonical(Canonical::Table { key: schema::<iroha_data_model::runtime::definition::DefinitionId>(), value: schema::<iroha_data_model::runtime::definition::DefinitionDescriptorV1>() })), release = runtime_definitions;
     runtime_selection: Cell<iroha_data_model::runtime::definition::RootSelectionV1> => ("world.runtime_selection",
         Role::Canonical(Canonical::Cell(schema::<iroha_data_model::runtime::definition::RootSelectionV1>()))), release = runtime_selection;
+    runtime_child_admin_state: Cell<Option<iroha_data_model::runtime::child_admin::ChildRuntimeAdminStateV1>> => ("world.runtime_child_admin_state",
+        Role::Canonical(Canonical::Cell(schema::<Option<iroha_data_model::runtime::child_admin::ChildRuntimeAdminStateV1>>()))), release = runtime_child_admin_state;
     privacy_consensus_policy: Cell<iroha_data_model::privacy::PrivacyConsensusPolicyV1> => ("world.privacy_consensus_policy",
         Role::Canonical(Canonical::Cell(schema::<iroha_data_model::privacy::PrivacyConsensusPolicyV1>()))), release = privacy_consensus_policy;
     privacy_protocol_policies: Storage< iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1, iroha_data_model::privacy::PrivacyProtocolPolicyV1, > => ("world.privacy_protocol_policies",
@@ -268,6 +332,10 @@ classified_owner!(WorldData, check_world_fields, WORLD_FIELDS, readers = WorldRe
         Role::Derived { sources: &["world.private_settlement_outputs"], check: DerivationCheck::Rebuild("private_settlement::global_state::rebuild_private_settlement_recipient_index_v1; deserialize_world current and predecessor rebuild") }), release = private_settlement_recipient_index;
     private_settlement_staged_locks: Storage<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1> => ("world.private_settlement_staged_locks",
         Role::Canonical(Canonical::Table { key: schema::<PrivateSettlementStagedLockKeyV1>(), value: schema::<PrivateSettlementStagedLockRecordV1>() })), release = private_settlement_staged_locks;
+    private_settlement_lock_counts: Storage<Hash, usize> => ("world.private_settlement_lock_counts",
+        Role::Derived { sources: &["world.private_settlement_staged_locks"], check: DerivationCheck::Rebuild("state::private_settlement_lock_index_storage; current and predecessor rebuild") }), release = private_settlement_lock_counts;
+    private_settlement_lock_expiries: Storage<(u64, Hash), ()> => ("world.private_settlement_lock_expiries",
+        Role::Derived { sources: &["world.private_settlement_staged_locks"], check: DerivationCheck::Rebuild("state::private_settlement_lock_index_storage; current and predecessor rebuild") }), release = private_settlement_lock_expiries;
     private_settlement_receipts: Storage<Hash, iroha_data_model::nexus::PrivateSettlementReceiptV1> => ("world.private_settlement_receipts",
         Role::Canonical(Canonical::Table { key: schema::<Hash>(), value: schema::<iroha_data_model::nexus::PrivateSettlementReceiptV1>() })), release = private_settlement_receipts;
     private_settlement_aborts: Storage<Hash, iroha_data_model::nexus::PrivateSettlementAbortReceiptV1> => ("world.private_settlement_aborts",

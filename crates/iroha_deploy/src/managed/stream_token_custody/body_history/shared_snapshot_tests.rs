@@ -45,6 +45,16 @@ fn counted<T>(action: impl FnOnce() -> T) -> (T, Counts) {
     (result, counts)
 }
 
+// Parser equivalence fixtures need time for genuine proof and wallet preparation on loaded
+// debug builds: their setup predecessor signs under half the selected validity plus its
+// midpoint lead. These original finite intervals do not change the separate short-expiry or
+// deep-history latency controls, and are never extended after signing or authorization.
+pub(super) fn ready_fixture(renewal_validity_ms: u64) -> Fixture {
+    let fixture = Fixture::predecessor_with_renewal_validity(renewal_validity_ms);
+    fixture.wait_renewable();
+    fixture
+}
+
 // Two genuine signed bodies, one naturally expired and canonically retired request, and
 // unchanged native custody. No forged History, proof, signature or synthetic expiry clock.
 pub(super) fn history() -> (Fixture, BodyHistory) {
@@ -92,11 +102,7 @@ fn build_history_with_bodies(
     >,
 ) -> (Fixture, BodyHistory) {
     assert!((2..=3).contains(&count), "small genuine parser fixture");
-    let fixture = Fixture::enrolled_with_renewal_validity(4_000, 8_000);
-    wait_until(
-        fixture.initial.issued_at_unix_ms + 2_000,
-        Duration::from_secs(4),
-    );
+    let fixture = ready_fixture(30_000);
     let mut retained: Option<BodyHistory> = None;
     for ordinal in 1..=count {
         if let Some(history) = retained.as_ref() {
@@ -109,7 +115,7 @@ fn build_history_with_bodies(
                     .unsigned
                     .statement
                     .expires_at_unix_ms,
-                Duration::from_secs(10),
+                Duration::from_millis(fixture.policy.max_validity_ms + 2_000),
             );
         }
         drop(retained.take());
@@ -120,9 +126,13 @@ fn build_history_with_bodies(
                 .unwrap()
                 .unwrap();
             let authorization = turn
-                .authorize_retained(&fixture.owner, &previous, fixture.options.deadline)
+                .authorize_retained(&fixture.owner, &previous, fixture.deadline())
                 .unwrap();
-            let terms = Terms::new(now_ms().unwrap() + 8_000, &fixture.options).unwrap();
+            let terms = Terms::new(
+                now_ms().unwrap() + fixture.policy.max_validity_ms,
+                &fixture.options(),
+            )
+            .unwrap();
             let unsigned = fixture
                 .owner
                 .select_renewal_unsigned(
@@ -131,7 +141,7 @@ fn build_history_with_bodies(
                     &current,
                     &checkpoint,
                     &terms,
-                    fixture.options.deadline,
+                    fixture.deadline(),
                 )
                 .unwrap();
             let selected = previous
@@ -140,7 +150,7 @@ fn build_history_with_bodies(
                     unsigned,
                     &current,
                     authorization,
-                    fixture.options.deadline,
+                    fixture.deadline(),
                 )
                 .unwrap();
             let finished = selected
@@ -148,13 +158,17 @@ fn build_history_with_bodies(
                     &fixture.owner,
                     &current,
                     &SigningTurn::Generated(authorization),
-                    fixture.options.deadline,
+                    fixture.deadline(),
                     &NativeEnrollmentReads(&fixture.native),
                 )
                 .unwrap();
             (finished, authorization)
         } else {
-            let terms = Terms::new(now_ms().unwrap() + 8_000, &fixture.options).unwrap();
+            let terms = Terms::new(
+                now_ms().unwrap() + fixture.policy.max_validity_ms,
+                &fixture.options(),
+            )
+            .unwrap();
             let unsigned = fixture
                 .owner
                 .select_renewal_unsigned(
@@ -163,27 +177,27 @@ fn build_history_with_bodies(
                     &current,
                     &checkpoint,
                     &terms,
-                    fixture.options.deadline,
+                    fixture.deadline(),
                 )
                 .unwrap();
             let selected = BodyHistory::initialize(
                 &fixture.owner,
                 CustodyPurpose::Renewal(2),
                 unsigned,
-                &Fees::from_options(&fixture.options).unwrap(),
+                &Fees::from_options(&fixture.options()).unwrap(),
                 &SigningTurn::RenewalSelection(&turn),
-                fixture.options.deadline,
+                fixture.deadline(),
             )
             .unwrap();
             let authorization = turn
-                .authorize_retained(&fixture.owner, &selected, fixture.options.deadline)
+                .authorize_retained(&fixture.owner, &selected, fixture.deadline())
                 .unwrap();
             let finished = selected
                 .finish_pending_with_reads(
                     &fixture.owner,
                     &current,
                     &SigningTurn::Generated(authorization),
-                    fixture.options.deadline,
+                    fixture.deadline(),
                     &NativeEnrollmentReads(&fixture.native),
                 )
                 .unwrap();
@@ -217,6 +231,8 @@ fn build_history_with_bodies(
             retained = Some(finished.reopen(&fixture.owner).unwrap());
         }
     }
+    // Each body above was its own startup turn; the caller's reads are their own operation.
+    fixture.begin_operation();
     (fixture, retained.unwrap())
 }
 

@@ -596,7 +596,7 @@ fn verify_onboarding_authority_key(
         file: FILE,
         detail: "the key is not the signatory of torii.account_onboarding.authority",
     };
-    if onboarding.authority.try_signatory() != Some(&public_key)
+    if onboarding.authority.bind_signer_key(&public_key).is_err()
         || onboarding.signer.public_key() != &public_key
     {
         return Err(mismatch());

@@ -22,4 +22,5 @@ public enum AccountAddressErrorCode
     InvalidMultisigPolicy,
     NativeBridgeUnavailable,
     DecodeResourceLimit,
+    UnexpectedExtensionFlag,
 }

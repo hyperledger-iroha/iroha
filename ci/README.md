@@ -5,6 +5,14 @@ This directory hosts the developer-facing shell helpers that gate CI jobs
 `target/`, so keep that layout unchanged unless the entire toolchain is updated
 as part of a coordinated migration.
 
+## Function coverage
+
+`ci/check_tests_guard.sh` requires unit-test references for changed Rust
+functions. A complete file with identical parsed `rustfmt` output before and
+after the edit is formatting-only. String literals and attributes remain
+significant. If rustfmt is missing, fails to parse either version, or exceeds
+its bounded runtime, the ordinary coverage requirement remains in force.
+
 ## Affected Rust lanes
 
 `ci/rust_lanes.toml` assigns every Cargo workspace package to exactly one
@@ -13,6 +21,13 @@ the package that owns each changed path, and expands that seed through the
 workspace reverse-dependency graph. The PR workflow runs locked Clippy, build,
 test, and documentation commands for the resulting package sets, then exposes
 one required aggregate result.
+
+Binary-free execution packages run in separate data-model, IVM/Kotodama,
+KAGEMUSHA proof, and general execution jobs. Each selected package keeps its
+supported feature plan and all four checks. These jobs and binary-free jobs
+containing `iroha_core` use the qualified CI image after the host provisions
+16 GiB of additional swap. One selected execution job enforces the data-model
+compile-unit budget even when the selection omits the model itself.
 
 Torii integration tests require its explicit `test-fixtures` feature. The routed
 test command enables it whenever Torii is selected; a direct full Torii run uses
@@ -59,7 +74,7 @@ declares its existing `qualified_runner` and retains that runner's owned binary
 construction and provenance checks. It does not download the PR shipping
 bundle. Ordinary prose and foundation-only changes do not run this corridor;
 direct corridor inputs, affected non-foundation owners and full selection do.
-The required result checks both Rust matrices, binary production,
+The required result checks the repository source guards, both Rust matrices, binary production,
 and every selected consumer, accepting a skipped job only when classification
 explicitly did not select it. Classifier failure never becomes a passing skip.
 
@@ -137,9 +152,8 @@ provide the required history locally. The PR workflow and
 limits in `ci/dependency_budget.json`. The checked-in scopes cover source
 graphs rooted at the shipping crates `iroha_model_base`, `iroha`, `iroha_data_model`, `irohad`, and
 `iroha_cli`, plus a whole-workspace/all-targets scope whose roots include
-development dependencies. CI runs this source-only check before classifying
-affected Rust lanes, so it does not fetch crates, invoke Cargo, depend on the
-host target, or rewrite `Cargo.lock`.
+development dependencies. The repository source guard job measures the manifests
+independently of lane classification. The measurement uses local files only.
 
 The ratchet resolves workspace inheritance, local path dependencies, and root
 path patches directly from the Cargo manifests. “Required” metrics count
@@ -210,7 +224,7 @@ does not refresh the source seal or the release pipeline's helper pins; those
 require review of the complete final source.
 
 `python3 scripts/sdk_operation_inventory.py` checks the complete Torii route
-inventory before lane classification. It compiles only the `std`-based route
+inventory in the repository source guard job. It compiles only the `std`-based route
 descriptors and requires no node binaries. The [SDK inventory guide](../docs/sdk_inventory.md)
 describes the authentication, transport, and feature metadata used for migration.
 
@@ -252,7 +266,7 @@ Five fast, read-only checks keep structural and provisioning debt from returning
   exact-network identities.
 
 Their focused regression tests live under `scripts/tests/` and
-`pytests/scripts/`; the PR classifier runs them before selecting Rust lanes.
+`pytests/scripts/`. The repository source guard job runs them alongside the Rust lanes.
 
 ## Reproducible Cargo profiling
 
@@ -324,7 +338,6 @@ baselines, pinned-runner scheduling and real candidate measurements remain open.
 See [the profiling guide](../docs/profile_build.md#measured-memory-acceptance).
 
 ### Featured checks
-- `check_rust_1_92_lints.sh` – runs `cargo check` with the Rust 1.92 lint set (including the new never-type fallback and macro-export checks) so stricter diagnostics surface before CI.
 - `check_swift_spm_validation.sh` – exercises `IrohaSwift/Package.swift` with the bridge present and with the bridge intentionally missing. The complete artifact must build and the missing-artifact case must fail with the mandatory-bridge diagnostic. Writes a summary + logs under `artifacts/swift_spm_validation`.
 - SwiftPM is the sole supported Swift packaging path. The mobile artifact
   workflow authenticates the final XCFramework ZIP, checksum inventory and
@@ -397,3 +410,12 @@ fixture helpers, simulator coverage and explicitly isolated test-network feature
 remain selected; this diagnostic matrix does not qualify a shipping feature graph.
 A supported feature or dependency that forwards a mutation selector fails before
 Cargo starts and requires an explicit ownership review.
+
+## Environment toggle attribution
+
+When the base environment inventory omits a reference, the environment guard
+reconstructs it from original Git source blobs using the unchanged classifier.
+Every current production reference must match the base path, context and
+production scope, including duplicate counts. Unrelated source edits do not
+create a new toggle; new reads, changed contexts, test-to-production moves and
+classifier edits require ordinary review.

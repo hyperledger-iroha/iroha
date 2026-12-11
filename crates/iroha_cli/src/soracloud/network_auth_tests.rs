@@ -46,6 +46,14 @@ fn build_soracloud_mutation_auth_headers_adds_single_sig_freshness_headers() {
     assert!(header_map.contains_key(HEADER_IROHA_TIMESTAMP_MS));
     assert!(header_map.contains_key(HEADER_IROHA_NONCE));
     assert!(!header_map.contains_key(HEADER_IROHA_WITNESS));
+    assert_eq!(
+        header_map.get(HEADER_IROHA_PUBLIC_KEY),
+        Some(
+            &canonical_request_public_key_header_value(config.key_pair.public_key())
+                .expect("fixture key has a canonical header value")
+        ),
+        "a single-key account names its signing key"
+    );
     let signature = Signature::try_from_bytes(
         &base64::engine::general_purpose::STANDARD
             .decode(
@@ -311,6 +319,7 @@ fn build_soracloud_mutation_auth_headers_uses_witness_file_when_configured() {
     assert!(!header_map.contains_key(HEADER_IROHA_SIGNATURE));
     assert!(!header_map.contains_key(HEADER_IROHA_TIMESTAMP_MS));
     assert!(!header_map.contains_key(HEADER_IROHA_NONCE));
+    assert!(!header_map.contains_key(HEADER_IROHA_PUBLIC_KEY));
 }
 
 #[test]

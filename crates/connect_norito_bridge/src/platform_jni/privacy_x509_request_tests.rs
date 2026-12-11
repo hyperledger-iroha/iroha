@@ -17,7 +17,7 @@ fn fixture() -> (
         .expect("maintained fixtures")
         .rows
         .into_iter()
-        .find(|row| row.protocol_id == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1)
+        .find(|row| row.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1)
         .expect("X509 row");
     let request = norito::decode_canonical(&row.submit_proof_instruction_norito)
         .expect("canonical proof-free request");
@@ -35,7 +35,7 @@ fn fixture() -> (
 fn request_admitted(
     archive: &[u8],
     profile: &PrivacyCompiledProfileSnapshotV1,
-    protocol_limits: &PrivacyProtocolLimitsV1,
+    protocol_limits: &PrivacyRuntimeProtocolLimitsV1,
     limits: &PrivacyConsensusLimitsV1,
     expected_network: &[u8; 32],
 ) -> bool {
@@ -116,6 +116,14 @@ fn request_boundary_rejects_materialized_inline_wrong_type_and_malformed_frames(
         "caller-derived intent is forbidden"
     );
     assert!(inspect_request(&materialized).is_none());
+    let runtime_statement = norito::encode_canonical(
+        &PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(request.statement.clone()),
+    )
+    .unwrap();
+    assert!(
+        create_request(&runtime_statement, 0).is_none(),
+        "internal runtime schema is not the SDK statement wire format"
+    );
     let mut trailing = canonical.clone();
     trailing.push(0);
     for bad in [
@@ -151,7 +159,7 @@ fn request_boundary_rejects_materialized_inline_wrong_type_and_malformed_frames(
     assert!(inspect_request(&norito::encode_canonical(&bad).unwrap()).is_none());
     for row in privacy_exact12_fixture_bundle_v1().unwrap().rows {
         assert!(inspect_request(&row.envelope_norito).is_none());
-        if row.protocol_id != PrivacyProtocolIdV1::IrohaZkX509StarkP256V1 {
+        if row.protocol_id != PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 {
             assert!(inspect_request(&row.submit_proof_instruction_norito).is_none());
             assert!(create_request(&row.statement_norito, 0).is_none());
         }
@@ -338,7 +346,9 @@ fn request_admission_checks_network_all_five_identities_and_resource_limits() {
     let sample = privacy_action_role_samples_v1()
         .unwrap()
         .into_iter()
-        .find(|sample| sample.envelope.protocol_id == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1)
+        .find(|sample| {
+            sample.envelope.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1
+        })
         .unwrap();
     let profile = PrivacyCompiledProfileSnapshotV1 {
         protocol_id: sample.envelope.protocol_id,
@@ -349,9 +359,10 @@ fn request_admission_checks_network_all_five_identities_and_resource_limits() {
         verifier_digest: sample.envelope.verifier_digest,
         statement_schema_digest: sample.envelope.statement_schema_digest,
         engine_manifest_digest: sample.envelope.engine_manifest_digest,
-        protocol_limits: PrivacyProtocolLimitsV1::IrohaZkX509StarkP256V1,
+        protocol_limits: PrivacyRuntimeProtocolLimitsV1::IrohaZkX509StarkP256V1,
     };
-    let PrivacyStatementV1::IrohaZkX509StarkP256V1(mut statement) = sample.envelope.statement
+    let PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(mut statement) =
+        sample.envelope.statement
     else {
         unreachable!()
     };
@@ -411,7 +422,7 @@ fn request_admission_checks_network_all_five_identities_and_resource_limits() {
         ));
     }
     let mut wrong_profile = profile;
-    wrong_profile.protocol_id = PrivacyProtocolIdV1::VeRangeTransparentRangeV1;
+    wrong_profile.protocol_id = PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1;
     assert!(!request_admitted(
         &archive,
         &wrong_profile,
@@ -428,9 +439,9 @@ fn request_admission_checks_network_all_five_identities_and_resource_limits() {
         &reduced_limits,
         &network,
     ));
-    let index = PrivacyProtocolIdV1::ALL
+    let index = PrivacyRuntimeProtocolIdV1::ALL
         .iter()
-        .position(|protocol| *protocol == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1)
+        .position(|protocol| *protocol == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1)
         .unwrap();
     assert!(!super::super::java_privacy_exact12_submit_proof_admitted(
         b"unqualified",
@@ -438,4 +449,48 @@ fn request_admission_checks_network_all_five_identities_and_resource_limits() {
         &archive,
         &network,
     ));
+}
+
+/// SDK ordered-intent projection passes each tracked X509 frame to this inspection unchanged.
+#[test]
+fn shared_ordered_intent_x509_frames_are_inspectable_proof_free_requests() {
+    let vectors: norito::json::Value = norito::json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/zk/signed_attachments_v1/vectors.json"
+    )))
+    .expect("shared signed attachment vectors");
+    let frame = |row: &norito::json::Value, key: &str| {
+        let text = row.get(key).and_then(norito::json::Value::as_str);
+        hex::decode(text.expect("vector frame field")).expect("vector frame hex")
+    };
+    let (request, _, _, _) = fixture();
+    let canonical = norito::encode_canonical(&request).unwrap();
+    let rows: Vec<_> = vectors
+        .get("privacy_intents")
+        .and_then(norito::json::Value::as_array)
+        .expect("privacy intent rows")
+        .iter()
+        .filter(|row| frame(row, "instruction_frame_hex") == canonical)
+        .collect();
+    assert_eq!(rows.len(), 2, "one direct and one batch X509 row");
+    for row in rows {
+        let inspect = |key: &str| {
+            let bytes = frame(row, key);
+            let Some(fields) = inspect_request(&bytes) else {
+                let refusal = norito::decode_canonical::<SubmitPrivacyZkX509CertificateV1>(&bytes)
+                    .map(|request| {
+                        request.validate_proof_free_v1(&PrivacyConsensusLimitsV1::taira_default())
+                    });
+                panic!("{key} is not an inspectable proof-free request: {refusal:?}");
+            };
+            assert_eq!(fields[0], bytes);
+            fields
+        };
+        let original = inspect("instruction_frame_hex");
+        assert_eq!(inspect("instruction_projection_hex"), original);
+        assert_eq!(inspect("generated_fields_changed_frame_hex"), original);
+        let independent = inspect("independent_context_changed_frame_hex");
+        assert_ne!(independent[2], original[2], "independent public inputs");
+        assert_eq!(independent[1], original[1], "attachment action ordinal");
+    }
 }

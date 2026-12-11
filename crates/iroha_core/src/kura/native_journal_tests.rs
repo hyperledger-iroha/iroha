@@ -16,6 +16,106 @@ fn journal_image(store: &BlockStore) -> Vec<Vec<u8>> {
     .to_vec()
 }
 
+const JOURNAL_NAMES: [&str; 4] = [
+    DATA_FILE_NAME,
+    INDEX_FILE_NAME,
+    HASHES_FILE_NAME,
+    COUNT_FILE_NAME,
+];
+
+fn journal_directory_fixture() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("canonical");
+    std::fs::create_dir(&directory).unwrap();
+    for name in JOURNAL_NAMES {
+        std::fs::write(directory.join(name), name.as_bytes()).unwrap();
+    }
+    (root, directory)
+}
+
+#[test]
+fn canonical_sidecar_directory_binds_the_direct_store_root() {
+    let (_root, directory) = journal_directory_fixture();
+    let (path, metadata) = Kura::canonical_sidecar_directory_for(&directory, &directory)
+        .unwrap()
+        .unwrap();
+    assert_eq!(path, directory.canonicalize().unwrap());
+    assert!(Kura::sidecar_directory_binding_unchanged(
+        &metadata,
+        &secure_file_metadata::from_path(&directory).unwrap(),
+    ));
+    #[cfg(unix)]
+    {
+        let alias = directory.with_file_name("alias");
+        std::os::unix::fs::symlink(&directory, &alias).unwrap();
+        assert!(
+            matches!(Kura::canonical_sidecar_directory_for(&alias, &alias),
+            Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData)
+        );
+    }
+}
+
+#[test]
+fn canonical_journal_snapshot_shares_directory_resolution_and_matches_individual_leaves() {
+    let (root, directory) = journal_directory_fixture();
+    SIDECAR_DIRECTORY_CANONICALIZATIONS.with(|probe| probe.set(Some(0)));
+    let result = Kura::canonical_block_store_metadata_with_observer(root.path(), &directory, || {});
+    assert_eq!(
+        SIDECAR_DIRECTORY_CANONICALIZATIONS.with(|probe| probe.take()),
+        Some(2)
+    );
+    let journals = result.unwrap();
+    for (name, actual) in JOURNAL_NAMES.into_iter().zip([
+        &journals.data,
+        &journals.index,
+        &journals.hashes,
+        &journals.commit_marker,
+    ]) {
+        let individual =
+            Kura::regular_sidecar_metadata_for(root.path(), &directory.join(name), &directory)
+                .unwrap()
+                .unwrap();
+        assert!(Kura::stable_sidecar_metadata_unchanged(actual, &individual));
+    }
+}
+
+#[test]
+fn canonical_journal_snapshot_accepts_sibling_publication_and_rejects_a_replaced_directory() {
+    let (root, directory) = journal_directory_fixture();
+    Kura::canonical_block_store_metadata_with_observer(root.path(), &directory, || {
+        std::fs::write(directory.join("other-publication"), b"sibling").unwrap();
+    })
+    .unwrap();
+    let replaced =
+        Kura::canonical_block_store_metadata_with_observer(root.path(), &directory, || {
+            std::fs::rename(&directory, root.path().join("original")).unwrap();
+            std::fs::create_dir(&directory).unwrap();
+            for name in JOURNAL_NAMES {
+                std::fs::write(directory.join(name), name.as_bytes()).unwrap();
+            }
+        });
+    assert!(
+        matches!(replaced, Err(Error::IO(error, path)) if error.kind() == ErrorKind::InvalidData && path == directory)
+    );
+}
+
+#[test]
+fn canonical_journal_snapshot_rejects_missing_and_multiply_linked_markers() {
+    let (root, directory) = journal_directory_fixture();
+    let marker = directory.join(COUNT_FILE_NAME);
+    let original = directory.join("original-marker");
+    std::fs::rename(&marker, &original).unwrap();
+    let snapshot =
+        || Kura::canonical_block_store_metadata_with_observer(root.path(), &directory, || {});
+    assert!(
+        matches!(snapshot(), Err(Error::IO(error, path)) if error.kind() == ErrorKind::NotFound && path == marker)
+    );
+    std::fs::hard_link(&original, &marker).unwrap();
+    assert!(
+        matches!(snapshot(), Err(Error::IO(error, path)) if error.kind() == ErrorKind::InvalidData && path == marker)
+    );
+}
+
 #[test]
 fn strict_native_journal_audit_preserves_valid_original_bytes() {
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
@@ -30,6 +130,49 @@ fn strict_native_journal_audit_preserves_valid_original_bytes() {
     let original = journal_image(&store);
     let validated = Kura::init_canonical_chain(&mut store, 2).unwrap();
     assert_eq!(validated.hashes, expected);
+    assert!(validated.transaction_entrypoint_index.complete);
+    assert_eq!(
+        validated.transaction_entrypoint_index.indexed_heights.len(),
+        2
+    );
+    assert!(
+        validated
+            .transaction_entrypoint_index
+            .incomplete_heights
+            .is_empty()
+    );
+    Kura::validate_committed_block_prefix(&mut store, &expected, None).unwrap();
+    assert_eq!(journal_image(&store), original);
+}
+
+#[test]
+fn strict_native_journal_audit_keeps_missing_original_index_incomplete() {
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    chain.commit(Vec::new());
+    let missing = NonZeroUsize::MIN;
+    let mut store = chain.kura().block_store.lock();
+    // A valid evicted slot retains its original nonzero length. A zero-length
+    // corruption is rejected before the missing-availability branch is reached.
+    let slot = store.read_block_index(0).unwrap();
+    assert!(slot.length > 0);
+    assert!(store.read_optional_da_cache(1).unwrap().is_none());
+    store
+        .write_block_index(0, EVICTED_BLOCK_START, slot.length)
+        .unwrap();
+    let original = journal_image(&store);
+    let validated = Kura::init_canonical_chain(&mut store, 2).unwrap();
+    let index = validated.transaction_entrypoint_index;
+    assert!(
+        !index.complete,
+        "absence cannot authorize an empty signal page"
+    );
+    assert!(index.incomplete_heights.contains(&missing));
+    assert!(!index.indexed_heights.contains(&missing));
+    assert!(
+        index
+            .indexed_heights
+            .contains(&NonZeroUsize::new(2).unwrap())
+    );
     assert_eq!(journal_image(&store), original);
 }
 
@@ -54,17 +197,91 @@ fn strict_native_journal_audit_rejects_corrupt_occupied_frame_without_mutation()
 }
 
 #[test]
+fn recovery_scan_finds_the_maximum_retained_end_across_index_windows() {
+    let directory = tempfile::tempdir().unwrap();
+    let canonical = Kura::canonical_storage_path(directory.path());
+    let mut store = BlockStore::new(&canonical);
+    store.create_files_if_they_do_not_exist().unwrap();
+    let window = journal_scan::BATCH_BYTES / BlockIndex::SIZE_USIZE;
+    let mut slots = vec![
+        BlockIndex {
+            start: 100,
+            length: 5
+        };
+        window + 2
+    ];
+    slots[window - 1] = BlockIndex {
+        start: 200,
+        length: 10,
+    };
+    slots[window] = BlockIndex {
+        start: EVICTED_BLOCK_START,
+        length: 70,
+    };
+    slots[window + 1] = BlockIndex {
+        start: u64::MAX - 8,
+        length: 16,
+    };
+    let wire: Vec<_> = slots.into_iter().flat_map(BlockIndex::encode).collect();
+    std::fs::write(canonical.join(INDEX_FILE_NAME), wire).unwrap();
+
+    assert_eq!(store.data_end_for_index_prefix(0).unwrap(), 0);
+    assert_eq!(
+        store.data_end_for_index_prefix(window as u64 - 1).unwrap(),
+        105
+    );
+    assert_eq!(
+        store.data_end_for_index_prefix(window as u64 + 1).unwrap(),
+        210
+    );
+    assert!(matches!(
+        store.data_end_for_index_prefix(window as u64 + 2),
+        Err(Error::CorruptedBlockRange {
+            length: 16,
+            data_len: 0,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn strict_open_rejects_an_interior_corruption_before_trimming_any_suffix() {
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    chain.commit(Vec::new());
+    let mut store = chain.kura().block_store.lock();
+    let slot = store.read_block_index(0).unwrap();
+    let mut first = [0];
+    store.read_block_data(slot.start, &mut first).unwrap();
+    first[0] ^= 1;
+    store.write_block_data(slot.start, &first).unwrap();
+
+    // Both the clean-length path and the recovery path must inspect genesis,
+    // even though the tip frame and its published hash remain intact.
+    for trailing_bytes in [false, true] {
+        if trailing_bytes {
+            let end = store.data_file_len().unwrap();
+            store.write_block_data(end, b"unpublished").unwrap();
+        }
+        let original = journal_image(&store);
+        let mut reopened = BlockStore::new(&store.path_to_blockchain);
+        let result = reopened
+            .prepare_strict_journals(true)
+            .and_then(|()| Kura::init(&mut reopened, InitMode::Strict));
+        assert!(result.is_err());
+        assert_eq!(journal_image(&store), original);
+    }
+}
+
+#[test]
 fn strict_native_journal_audit_rejects_hash_mismatch_without_rewriting_hashes() {
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
     chain.commit(Vec::new());
     let mut store = chain.kura().block_store.lock();
-    let mut slots = vec![BlockIndex::default(); 2];
-    store.read_block_indices(0, &mut slots).unwrap();
     let mut expected = store.read_block_hashes(0, 2).unwrap();
     expected[1] = expected[0];
     let original = journal_image(&store);
     assert!(matches!(
-        Kura::validate_block_chain(&mut store, &slots, Some(&expected)),
+        Kura::validate_committed_block_prefix(&mut store, &expected, None),
         Err(Error::CanonicalBlockWireMismatch { height: 2 })
     ));
     assert_eq!(journal_image(&store), original);

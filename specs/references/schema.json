@@ -979,6 +979,14 @@
       {
         "discriminant": 10,
         "tag": "Sm2"
+      },
+      {
+        "discriminant": 11,
+        "tag": "MlDsa87"
+      },
+      {
+        "discriminant": 12,
+        "tag": "AigisSig2Sm3"
       }
     ]
   },
@@ -1146,6 +1154,14 @@
       }
     ]
   },
+  "ApplySorafsRepairV1": {
+    "Struct": [
+      {
+        "name": "certificate",
+        "type": "SorafsRepairCertificateV1"
+      }
+    ]
+  },
   "ArchiveId": "Array<u8, 32>",
   "Array<Hash, 256>": {
     "Array": {
@@ -1157,6 +1173,18 @@
     "Array": {
       "len": 4,
       "type": "PrivateSettlementCommitteeKeyProofV1"
+    }
+  },
+  "Array<PublicKey, 4>": {
+    "Array": {
+      "len": 4,
+      "type": "PublicKey"
+    }
+  },
+  "Array<Signature, 4>": {
+    "Array": {
+      "len": 4,
+      "type": "Signature"
     }
   },
   "Array<u16, 8>": {
@@ -2830,6 +2858,64 @@
       }
     ]
   },
+  "AuthorityWitness": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Single",
+        "type": "AuthorityWitness::Single"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Multisig",
+        "type": "AuthorityWitnessPolicy"
+      }
+    ]
+  },
+  "AuthorityWitness::Single": {
+    "Struct": [
+      {
+        "name": "algorithm",
+        "type": "Algorithm"
+      },
+      {
+        "name": "key",
+        "type": "Vec<u8>"
+      }
+    ]
+  },
+  "AuthorityWitnessMember": {
+    "Struct": [
+      {
+        "name": "algorithm",
+        "type": "Algorithm"
+      },
+      {
+        "name": "key",
+        "type": "Vec<u8>"
+      },
+      {
+        "name": "weight",
+        "type": "u16"
+      }
+    ]
+  },
+  "AuthorityWitnessPolicy": {
+    "Struct": [
+      {
+        "name": "version",
+        "type": "u8"
+      },
+      {
+        "name": "threshold",
+        "type": "u16"
+      },
+      {
+        "name": "members",
+        "type": "Vec<AuthorityWitnessMember>"
+      }
+    ]
+  },
   "AxtAnchoredSpendDraftV1": {
     "Struct": [
       {
@@ -3436,6 +3522,151 @@
       }
     ]
   },
+  "BallotBodyContextV1": {
+    "Struct": [
+      {
+        "name": "network_id",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "governance_attempt_id",
+        "type": "GovernanceAttemptId"
+      },
+      {
+        "name": "election_attempt_id",
+        "type": "BodyElectionAttemptId"
+      },
+      {
+        "name": "body_role",
+        "type": "ParliamentBody"
+      }
+    ]
+  },
+  "BallotClosureRecordV1": {
+    "Struct": [
+      {
+        "name": "network_id",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "proposal_content_id",
+        "type": "ProposalContentId"
+      },
+      {
+        "name": "proposal_digest",
+        "type": "Digest512"
+      },
+      {
+        "name": "governance_attempt_id",
+        "type": "GovernanceAttemptId"
+      },
+      {
+        "name": "election_attempt_id",
+        "type": "BodyElectionAttemptId"
+      },
+      {
+        "name": "body_instance_id",
+        "type": "BodyInstanceId"
+      },
+      {
+        "name": "body_role",
+        "type": "ParliamentBody"
+      },
+      {
+        "name": "scope",
+        "type": "BallotScopeV1"
+      },
+      {
+        "name": "seats",
+        "type": "u16"
+      },
+      {
+        "name": "profile_id",
+        "type": "ProofProfileIdV1"
+      },
+      {
+        "name": "policy_hash",
+        "type": "Digest512"
+      },
+      {
+        "name": "list_digest",
+        "type": "Digest512"
+      },
+      {
+        "name": "registration_mapping_digest",
+        "type": "Digest512"
+      },
+      {
+        "name": "opening_anchor",
+        "type": "GovernanceAnchorV1"
+      },
+      {
+        "name": "casting_clock_height",
+        "type": "u64"
+      },
+      {
+        "name": "casting_clock_timestamp_ms",
+        "type": "u64"
+      },
+      {
+        "name": "casting_window_ms",
+        "type": "u64"
+      },
+      {
+        "name": "closing_ms",
+        "type": "u64"
+      },
+      {
+        "name": "closure_anchor",
+        "type": "GovernanceAnchorV1"
+      },
+      {
+        "name": "corpus_root",
+        "type": "Digest512"
+      },
+      {
+        "name": "accepted_ballots",
+        "type": "u32"
+      },
+      {
+        "name": "aye",
+        "type": "u32"
+      },
+      {
+        "name": "nay",
+        "type": "u32"
+      },
+      {
+        "name": "abstain",
+        "type": "u32"
+      },
+      {
+        "name": "outcome",
+        "type": "BallotOutcomeV1"
+      },
+      {
+        "name": "narrow",
+        "type": "bool"
+      }
+    ]
+  },
+  "BallotOutcomeV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "approved"
+      },
+      {
+        "discriminant": 1,
+        "tag": "rejected"
+      },
+      {
+        "discriminant": 2,
+        "tag": "no_quorum"
+      }
+    ]
+  },
+  "BallotScopeV1": "Array<u8, 64>",
   "BeaconEpochBindingV1": {
     "Enum": [
       {
@@ -3475,6 +3706,22 @@
   },
   "BigInt": {
     "Struct": []
+  },
+  "BindingV1": {
+    "Struct": [
+      {
+        "name": "wire_id",
+        "type": "String"
+      },
+      {
+        "name": "interface",
+        "type": "DefinitionId"
+      },
+      {
+        "name": "implementation",
+        "type": "DefinitionId"
+      }
+    ]
   },
   "BlobDigest": "Array<u8, 32>",
   "BlockEvent": {
@@ -3819,6 +4066,8 @@
     ]
   },
   "BlockSubscriptionRequest": "NonZero<u64>",
+  "BodyElectionAttemptId": "Array<u8, 32>",
+  "BodyInstanceId": "Array<u8, 32>",
   "BondCallTerms": {
     "Struct": [
       {
@@ -5145,6 +5394,233 @@
       }
     ]
   },
+  "CarrierFieldV1": {
+    "Struct": [
+      {
+        "name": "name",
+        "type": "String"
+      },
+      {
+        "name": "node",
+        "type": "u32"
+      }
+    ]
+  },
+  "CarrierNodeV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Unit"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Bool"
+      },
+      {
+        "discriminant": 2,
+        "tag": "U8"
+      },
+      {
+        "discriminant": 3,
+        "tag": "U16"
+      },
+      {
+        "discriminant": 4,
+        "tag": "U32"
+      },
+      {
+        "discriminant": 5,
+        "tag": "U64"
+      },
+      {
+        "discriminant": 6,
+        "tag": "U128"
+      },
+      {
+        "discriminant": 7,
+        "tag": "I64"
+      },
+      {
+        "discriminant": 8,
+        "tag": "String",
+        "type": "CarrierNodeV1::String"
+      },
+      {
+        "discriminant": 9,
+        "tag": "Bytes",
+        "type": "CarrierNodeV1::Bytes"
+      },
+      {
+        "discriminant": 10,
+        "tag": "AccountId"
+      },
+      {
+        "discriminant": 11,
+        "tag": "AssetDefinitionId"
+      },
+      {
+        "discriminant": 12,
+        "tag": "Hash"
+      },
+      {
+        "discriminant": 13,
+        "tag": "Option",
+        "type": "CarrierNodeV1::Option"
+      },
+      {
+        "discriminant": 14,
+        "tag": "Vec",
+        "type": "CarrierNodeV1::Vec"
+      },
+      {
+        "discriminant": 15,
+        "tag": "Map",
+        "type": "CarrierNodeV1::Map"
+      },
+      {
+        "discriminant": 16,
+        "tag": "Struct",
+        "type": "CarrierNodeV1::Struct"
+      },
+      {
+        "discriminant": 17,
+        "tag": "Enum",
+        "type": "CarrierNodeV1::Enum"
+      }
+    ]
+  },
+  "CarrierNodeV1::Bytes": {
+    "Struct": [
+      {
+        "name": "max_bytes",
+        "type": "u32"
+      }
+    ]
+  },
+  "CarrierNodeV1::Enum": {
+    "Struct": [
+      {
+        "name": "variants",
+        "type": "Vec<CarrierVariantV1>"
+      }
+    ]
+  },
+  "CarrierNodeV1::Map": {
+    "Struct": [
+      {
+        "name": "key",
+        "type": "u32"
+      },
+      {
+        "name": "value",
+        "type": "u32"
+      },
+      {
+        "name": "max_len",
+        "type": "u32"
+      }
+    ]
+  },
+  "CarrierNodeV1::Option": {
+    "Struct": [
+      {
+        "name": "inner",
+        "type": "u32"
+      }
+    ]
+  },
+  "CarrierNodeV1::String": {
+    "Struct": [
+      {
+        "name": "max_bytes",
+        "type": "u32"
+      }
+    ]
+  },
+  "CarrierNodeV1::Struct": {
+    "Struct": [
+      {
+        "name": "fields",
+        "type": "Vec<CarrierFieldV1>"
+      }
+    ]
+  },
+  "CarrierNodeV1::Vec": {
+    "Struct": [
+      {
+        "name": "element",
+        "type": "u32"
+      },
+      {
+        "name": "max_len",
+        "type": "u32"
+      }
+    ]
+  },
+  "CarrierSchemaV1": {
+    "Struct": [
+      {
+        "name": "nodes",
+        "type": "Vec<CarrierNodeV1>"
+      }
+    ]
+  },
+  "CarrierVariantV1": {
+    "Struct": [
+      {
+        "name": "discriminant",
+        "type": "u32"
+      },
+      {
+        "name": "name",
+        "type": "String"
+      },
+      {
+        "name": "node",
+        "type": "u32"
+      }
+    ]
+  },
+  "CastingClockEstablishedV1": {
+    "Struct": [
+      {
+        "name": "scope",
+        "type": "BallotScopeV1"
+      },
+      {
+        "name": "casting_window_ms",
+        "type": "u64"
+      },
+      {
+        "name": "closing_ms",
+        "type": "u64"
+      }
+    ]
+  },
+  "CastingOpenedV1": {
+    "Struct": [
+      {
+        "name": "body_context",
+        "type": "BallotBodyContextV1"
+      },
+      {
+        "name": "body_instance_id",
+        "type": "BodyInstanceId"
+      },
+      {
+        "name": "scope",
+        "type": "BallotScopeV1"
+      },
+      {
+        "name": "policy_hash",
+        "type": "Digest512"
+      },
+      {
+        "name": "opening_at_ms",
+        "type": "u64"
+      }
+    ]
+  },
   "CertifiedResultScope": {
     "Enum": [
       {
@@ -5203,6 +5679,42 @@
     ]
   },
   "ChangeSetId": "Array<u8, 32>",
+  "ChangeSetV1": {
+    "Struct": [
+      {
+        "name": "network",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "root",
+        "type": "RootScopeV1"
+      },
+      {
+        "name": "predecessor",
+        "type": "SelectionId"
+      },
+      {
+        "name": "successor",
+        "type": "SelectionId"
+      },
+      {
+        "name": "effective_height",
+        "type": "u64"
+      },
+      {
+        "name": "publish",
+        "type": "Vec<DefinitionDescriptorV1>"
+      },
+      {
+        "name": "transitions",
+        "type": "Vec<SelectionTransitionV1>"
+      },
+      {
+        "name": "qualification",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
   "CheckMusubiPinOutboxV1": {
     "Struct": [
       {
@@ -5387,6 +5899,18 @@
       }
     ]
   },
+  "CommitmentProfileDescriptorV1": {
+    "Struct": [
+      {
+        "name": "scheme",
+        "type": "String"
+      },
+      {
+        "name": "parameters",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
   "CommittedTransaction": {
     "Struct": [
       {
@@ -5422,6 +5946,18 @@
   "CommittedTxPredicate": null,
   "Compact<u32>": {
     "Int": "Compact"
+  },
+  "CompletionClosureV1": {
+    "Struct": [
+      {
+        "name": "obligation",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "definitions",
+        "type": "Vec<DefinitionId>"
+      }
+    ]
   },
   "ConditionalEscrowAttestation": {
     "Struct": [
@@ -6454,7 +6990,7 @@
       },
       {
         "name": "chunk_root",
-        "type": "Hash"
+        "type": "BlobDigest"
       },
       {
         "name": "proof_digest",
@@ -6555,6 +7091,10 @@
       {
         "name": "queued_at_unix",
         "type": "u64"
+      },
+      {
+        "name": "retention_policy",
+        "type": "RetentionPolicy"
       },
       {
         "name": "rent_quote",
@@ -6742,7 +7282,7 @@
     "Enum": [
       {
         "discriminant": 0,
-        "tag": "MerkleSha256"
+        "tag": "SorafsPorBlake3"
       }
     ]
   },
@@ -7248,7 +7788,98 @@
       }
     ]
   },
+  "DefinitionDescriptorV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Interface",
+        "type": "InterfaceDescriptorV1"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Implementation",
+        "type": "ImplementationDescriptorV1"
+      },
+      {
+        "discriminant": 2,
+        "tag": "Storage",
+        "type": "StorageDescriptorV1"
+      },
+      {
+        "discriminant": 3,
+        "tag": "Event",
+        "type": "EventDescriptorV1"
+      },
+      {
+        "discriminant": 4,
+        "tag": "Permission",
+        "type": "PermissionDescriptorV1"
+      },
+      {
+        "discriminant": 5,
+        "tag": "Parameter",
+        "type": "ParameterDescriptorV1"
+      },
+      {
+        "discriminant": 6,
+        "tag": "HostProfile",
+        "type": "HostProfileDescriptorV1"
+      },
+      {
+        "discriminant": 7,
+        "tag": "ServicesProfile",
+        "type": "ServicesProfileDescriptorV1"
+      },
+      {
+        "discriminant": 8,
+        "tag": "CommitmentProfile",
+        "type": "CommitmentProfileDescriptorV1"
+      },
+      {
+        "discriminant": 9,
+        "tag": "Kernel",
+        "type": "KernelDescriptorV1"
+      },
+      {
+        "discriminant": 10,
+        "tag": "Migration",
+        "type": "MigrationDescriptorV1"
+      }
+    ]
+  },
   "DefinitionId": "Array<u8, 32>",
+  "DeliberationPhaseV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Orientation"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Evidence"
+      },
+      {
+        "discriminant": 2,
+        "tag": "Questions"
+      },
+      {
+        "discriminant": 3,
+        "tag": "Responses"
+      },
+      {
+        "discriminant": 4,
+        "tag": "Deliberation"
+      },
+      {
+        "discriminant": 5,
+        "tag": "Reflection"
+      },
+      {
+        "discriminant": 6,
+        "tag": "Vote"
+      }
+    ]
+  },
   "DiagnosticTraceStatus": {
     "Struct": [
       {
@@ -7269,6 +7900,7 @@
       }
     ]
   },
+  "Digest512": "Array<u8, 64>",
   "DirectContractDeploymentOriginV1": {
     "Struct": [
       {
@@ -8002,6 +8634,25 @@
       }
     ]
   },
+  "EntrypointV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Instructions",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Hook",
+        "type": "String"
+      },
+      {
+        "discriminant": 2,
+        "tag": "Query",
+        "type": "String"
+      }
+    ]
+  },
   "EntrypointValueAtomV1": {
     "Enum": [
       {
@@ -8310,6 +8961,18 @@
       }
     ]
   },
+  "EventDescriptorV1": {
+    "Struct": [
+      {
+        "name": "name",
+        "type": "String"
+      },
+      {
+        "name": "schema",
+        "type": "SchemaV1"
+      }
+    ]
+  },
   "EventFilterBox": {
     "Enum": [
       {
@@ -8495,6 +9158,26 @@
       }
     ]
   },
+  "ExecutionOutputC10V1": {
+    "Struct": [
+      {
+        "name": "source",
+        "type": "ExecutionSourceC10V1"
+      },
+      {
+        "name": "result",
+        "type": "TransactionResultC10V1"
+      },
+      {
+        "name": "completions",
+        "type": "Vec<InvocationCompletionV1>"
+      },
+      {
+        "name": "trigger_lifecycle",
+        "type": "Option<TriggerLifecycleEffectsV1>"
+      }
+    ]
+  },
   "ExecutionOutputPolicyV1": {
     "Struct": [
       {
@@ -8558,6 +9241,16 @@
         "discriminant": 5,
         "tag": "time_with_lifecycle",
         "type": "TimeExecutionOutputV2"
+      },
+      {
+        "discriminant": 6,
+        "tag": "governance_block_start",
+        "type": "GovernanceBlockStartOutputV1"
+      },
+      {
+        "discriminant": 7,
+        "tag": "c10",
+        "type": "ExecutionOutputC10V1"
       }
     ]
   },
@@ -8578,6 +9271,49 @@
       {
         "name": "verified_at_height",
         "type": "u64"
+      }
+    ]
+  },
+  "ExecutionSourceC10V1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "network",
+        "type": "u32"
+      },
+      {
+        "discriminant": 1,
+        "tag": "pipeline",
+        "type": "ExecutionSourceC10V1::Pipeline"
+      },
+      {
+        "discriminant": 2,
+        "tag": "time",
+        "type": "ExecutionSourceC10V1::Time"
+      }
+    ]
+  },
+  "ExecutionSourceC10V1::Pipeline": {
+    "Struct": [
+      {
+        "name": "invocation",
+        "type": "PipelineInvocationV1"
+      },
+      {
+        "name": "failure_root",
+        "type": "Option<TriggerFailureRootV1>"
+      }
+    ]
+  },
+  "ExecutionSourceC10V1::Time": {
+    "Struct": [
+      {
+        "name": "invocation",
+        "type": "TimeInvocationV1"
+      },
+      {
+        "name": "failure_root",
+        "type": "Option<TriggerFailureRootV1>"
       }
     ]
   },
@@ -12517,7 +13253,51 @@
     ]
   },
   "GoldilocksDigest384V1": "Array<u8, 48>",
+  "GovernanceAnchorV1": {
+    "Struct": [
+      {
+        "name": "height",
+        "type": "u64"
+      },
+      {
+        "name": "position",
+        "type": "u32"
+      },
+      {
+        "name": "timestamp_ms",
+        "type": "u64"
+      }
+    ]
+  },
   "GovernanceAttemptId": "Array<u8, 32>",
+  "GovernanceAttemptStatusV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Active"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Certified"
+      },
+      {
+        "discriminant": 2,
+        "tag": "Rejected"
+      },
+      {
+        "discriminant": 3,
+        "tag": "Enacted"
+      },
+      {
+        "discriminant": 4,
+        "tag": "Superseded"
+      },
+      {
+        "discriminant": 5,
+        "tag": "ExecutionFailed"
+      }
+    ]
+  },
   "GovernanceBallotAccepted": {
     "Struct": [
       {
@@ -12555,6 +13335,52 @@
       {
         "name": "reason",
         "type": "String"
+      }
+    ]
+  },
+  "GovernanceBlockStartEventV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "sealed_credential_list_published",
+        "type": "SealedCredentialListPublishedV1"
+      },
+      {
+        "discriminant": 1,
+        "tag": "casting_opened",
+        "type": "CastingOpenedV1"
+      },
+      {
+        "discriminant": 2,
+        "tag": "casting_clock_established",
+        "type": "CastingClockEstablishedV1"
+      },
+      {
+        "discriminant": 3,
+        "tag": "ballot_closed",
+        "type": "BallotClosureRecordV1"
+      },
+      {
+        "discriminant": 4,
+        "tag": "lifecycle_applied",
+        "type": "LifecycleAppliedV1"
+      },
+      {
+        "discriminant": 5,
+        "tag": "native_slot_advanced",
+        "type": "NativeSlotAdvancedV1"
+      }
+    ]
+  },
+  "GovernanceBlockStartOutputV1": {
+    "Struct": [
+      {
+        "name": "anchor",
+        "type": "GovernanceOutputAnchorV1"
+      },
+      {
+        "name": "event",
+        "type": "GovernanceBlockStartEventV1"
       }
     ]
   },
@@ -12810,6 +13636,121 @@
       }
     ]
   },
+  "GovernanceLifecycleItemV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "draw_generation",
+        "type": "GovernanceLifecycleItemV1::DrawGeneration"
+      },
+      {
+        "discriminant": 1,
+        "tag": "start_qualification"
+      },
+      {
+        "discriminant": 2,
+        "tag": "end_qualification"
+      },
+      {
+        "discriminant": 3,
+        "tag": "advance_phase",
+        "type": "GovernanceLifecycleItemV1::AdvancePhase"
+      },
+      {
+        "discriminant": 4,
+        "tag": "reject_exhausted",
+        "type": "GovernanceLifecycleItemV1::RejectExhausted"
+      },
+      {
+        "discriminant": 5,
+        "tag": "close_invitations",
+        "type": "GovernanceLifecycleItemV1::CloseInvitations"
+      },
+      {
+        "discriminant": 6,
+        "tag": "conclude_finding",
+        "type": "GovernanceLifecycleItemV1::ConcludeFinding"
+      },
+      {
+        "discriminant": 7,
+        "tag": "close_ballot",
+        "type": "GovernanceLifecycleItemV1::CloseBallot"
+      },
+      {
+        "discriminant": 8,
+        "tag": "open_ballot",
+        "type": "GovernanceLifecycleItemV1::OpenBallot"
+      }
+    ]
+  },
+  "GovernanceLifecycleItemV1::AdvancePhase": {
+    "Struct": [
+      {
+        "name": "body",
+        "type": "ParliamentBody"
+      },
+      {
+        "name": "phase",
+        "type": "DeliberationPhaseV1"
+      }
+    ]
+  },
+  "GovernanceLifecycleItemV1::CloseBallot": {
+    "Struct": [
+      {
+        "name": "body",
+        "type": "ParliamentBody"
+      }
+    ]
+  },
+  "GovernanceLifecycleItemV1::CloseInvitations": {
+    "Struct": [
+      {
+        "name": "body",
+        "type": "ParliamentBody"
+      },
+      {
+        "name": "election",
+        "type": "BodyElectionAttemptId"
+      }
+    ]
+  },
+  "GovernanceLifecycleItemV1::ConcludeFinding": {
+    "Struct": [
+      {
+        "name": "body",
+        "type": "ParliamentBody"
+      },
+      {
+        "name": "instance",
+        "type": "BodyInstanceId"
+      }
+    ]
+  },
+  "GovernanceLifecycleItemV1::DrawGeneration": {
+    "Struct": [
+      {
+        "name": "slot",
+        "type": "u64"
+      }
+    ]
+  },
+  "GovernanceLifecycleItemV1::OpenBallot": {
+    "Struct": [
+      {
+        "name": "body",
+        "type": "ParliamentBody"
+      }
+    ]
+  },
+  "GovernanceLifecycleItemV1::RejectExhausted": {
+    "Struct": [
+      {
+        "name": "slot",
+        "type": "u64"
+      }
+    ]
+  },
   "GovernanceLockCreated": {
     "Struct": [
       {
@@ -12986,6 +13927,32 @@
       },
       {
         "name": "rejected",
+        "type": "u64"
+      }
+    ]
+  },
+  "GovernanceOutputAnchorV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "casting_clock_prelude",
+        "type": "GovernanceOutputAnchorV1::CastingClockPrelude"
+      },
+      {
+        "discriminant": 1,
+        "tag": "pass",
+        "type": "GovernanceAnchorV1"
+      }
+    ]
+  },
+  "GovernanceOutputAnchorV1::CastingClockPrelude": {
+    "Struct": [
+      {
+        "name": "height",
+        "type": "u64"
+      },
+      {
+        "name": "timestamp_ms",
         "type": "u64"
       }
     ]
@@ -13210,6 +14177,62 @@
       }
     ]
   },
+  "GovernanceStageV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Qualification"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Rules"
+      },
+      {
+        "discriminant": 2,
+        "tag": "Agenda"
+      },
+      {
+        "discriminant": 3,
+        "tag": "Interest"
+      },
+      {
+        "discriminant": 4,
+        "tag": "Review"
+      },
+      {
+        "discriminant": 5,
+        "tag": "Coordination"
+      },
+      {
+        "discriminant": 6,
+        "tag": "Mpc"
+      },
+      {
+        "discriminant": 7,
+        "tag": "Fma"
+      },
+      {
+        "discriminant": 8,
+        "tag": "Oversight"
+      },
+      {
+        "discriminant": 9,
+        "tag": "PolicyJury"
+      },
+      {
+        "discriminant": 10,
+        "tag": "ConfirmationJury"
+      },
+      {
+        "discriminant": 11,
+        "tag": "Certification"
+      },
+      {
+        "discriminant": 12,
+        "tag": "Enactment"
+      }
+    ]
+  },
   "GovernanceStatus": {
     "Struct": [
       {
@@ -13325,6 +14348,22 @@
   "HashOf<TransactionResult>": "Hash",
   "HashOf<Vec<InstructionBox>>": "Hash",
   "HeightContextId": "HashOf<ChainParamsRecord>",
+  "HostProfileDescriptorV1": {
+    "Struct": [
+      {
+        "name": "abi_version",
+        "type": "u16"
+      },
+      {
+        "name": "abi_hash",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "metering",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
   "IdBox": {
     "Enum": [
       {
@@ -13391,6 +14430,96 @@
         "discriminant": 12,
         "tag": "RepoAgreementId",
         "type": "RepoAgreementId"
+      }
+    ]
+  },
+  "ImplementationCodeV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Native",
+        "type": "ImplementationCodeV1::Native"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Ivm",
+        "type": "ImplementationCodeV1::Ivm"
+      }
+    ]
+  },
+  "ImplementationCodeV1::Ivm": {
+    "Struct": [
+      {
+        "name": "code_hash",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "entrypoint",
+        "type": "String"
+      }
+    ]
+  },
+  "ImplementationCodeV1::Native": {
+    "Struct": [
+      {
+        "name": "module",
+        "type": "String"
+      },
+      {
+        "name": "reference_closure",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
+  "ImplementationDescriptorV1": {
+    "Struct": [
+      {
+        "name": "entrypoint",
+        "type": "EntrypointV1"
+      },
+      {
+        "name": "code",
+        "type": "ImplementationCodeV1"
+      },
+      {
+        "name": "reads",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "writes",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "scans",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "events",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "permissions",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "parameters",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "invokes",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "host_profile",
+        "type": "Option<DefinitionId>"
+      },
+      {
+        "name": "services_profile",
+        "type": "DefinitionId"
+      },
+      {
+        "name": "limits",
+        "type": "ResourceLimitsV1"
       }
     ]
   },
@@ -13618,6 +14747,34 @@
       }
     ]
   },
+  "InterfaceDescriptorV1": {
+    "Struct": [
+      {
+        "name": "wire_id",
+        "type": "String"
+      },
+      {
+        "name": "payload",
+        "type": "SchemaV1"
+      },
+      {
+        "name": "rejection_codes",
+        "type": "Vec<String>"
+      },
+      {
+        "name": "events",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "metering_class",
+        "type": "String"
+      },
+      {
+        "name": "contract_statement",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
   "InvalidParameterError": {
     "Enum": [
       {
@@ -13740,7 +14897,222 @@
       }
     ]
   },
+  "IvmAdmissionErrorC10V1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "MissingMaxCycles"
+      },
+      {
+        "discriminant": 1,
+        "tag": "UnsupportedVersion",
+        "type": "UnsupportedVersionInfo"
+      },
+      {
+        "discriminant": 2,
+        "tag": "UnsupportedFeatureBits",
+        "type": "u8"
+      },
+      {
+        "discriminant": 3,
+        "tag": "UnsupportedAbiVersion",
+        "type": "u8"
+      },
+      {
+        "discriminant": 4,
+        "tag": "AbiVersionNotActive",
+        "type": "u8"
+      },
+      {
+        "discriminant": 5,
+        "tag": "MaxCyclesExceedsUpperBound",
+        "type": "MaxCyclesExceedsUpperBoundInfo"
+      },
+      {
+        "discriminant": 6,
+        "tag": "MaxCyclesWithoutZk",
+        "type": "u64"
+      },
+      {
+        "discriminant": 7,
+        "tag": "DecodedInstructionCountExceeded",
+        "type": "DecodedInstructionLimitInfo"
+      },
+      {
+        "discriminant": 8,
+        "tag": "DecodedCodeSizeExceeded",
+        "type": "DecodedCodeSizeLimitInfo"
+      },
+      {
+        "discriminant": 9,
+        "tag": "BytecodeDecodingFailed",
+        "type": "String"
+      },
+      {
+        "discriminant": 10,
+        "tag": "ManifestCodeHashMismatch",
+        "type": "ManifestCodeHashMismatchInfo"
+      },
+      {
+        "discriminant": 11,
+        "tag": "ManifestAbiHashMismatch",
+        "type": "ManifestAbiHashMismatchInfo"
+      },
+      {
+        "discriminant": 12,
+        "tag": "ManifestCodeHashMissing"
+      },
+      {
+        "discriminant": 13,
+        "tag": "ManifestAbiHashMissing"
+      },
+      {
+        "discriminant": 14,
+        "tag": "ManifestMalformed"
+      },
+      {
+        "discriminant": 15,
+        "tag": "ArtifactAbiHashMismatch",
+        "type": "ArtifactAbiHashMismatchInfo"
+      },
+      {
+        "discriminant": 16,
+        "tag": "GenericSyscallNotAllowed",
+        "type": "u32"
+      }
+    ]
+  },
   "IvmBytecode": "Vec<u8>",
+  "IvmFaultC10V1": {
+    "Struct": [
+      {
+        "name": "kind",
+        "type": "IvmFaultKindC10V1"
+      },
+      {
+        "name": "site",
+        "type": "IvmFaultSiteV1"
+      }
+    ]
+  },
+  "IvmFaultKindC10V1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "OutOfGas"
+      },
+      {
+        "discriminant": 1,
+        "tag": "MemoryLimitExceeded"
+      },
+      {
+        "discriminant": 2,
+        "tag": "MemoryAccessViolation"
+      },
+      {
+        "discriminant": 3,
+        "tag": "MisalignedAccess"
+      },
+      {
+        "discriminant": 4,
+        "tag": "MemoryOutOfBounds"
+      },
+      {
+        "discriminant": 5,
+        "tag": "DecodeError"
+      },
+      {
+        "discriminant": 6,
+        "tag": "InvalidOpcode"
+      },
+      {
+        "discriminant": 7,
+        "tag": "UnknownSyscall"
+      },
+      {
+        "discriminant": 8,
+        "tag": "UnsupportedSyscall"
+      },
+      {
+        "discriminant": 9,
+        "tag": "GasCostOverflow"
+      },
+      {
+        "discriminant": 10,
+        "tag": "Numeric",
+        "type": "NumericFaultC10V1"
+      },
+      {
+        "discriminant": 11,
+        "tag": "PointerAbi",
+        "type": "PointerAbiFaultV1"
+      },
+      {
+        "discriminant": 12,
+        "tag": "AssertionFailed"
+      },
+      {
+        "discriminant": 13,
+        "tag": "ExceededMaxCycles"
+      },
+      {
+        "discriminant": 14,
+        "tag": "InvalidMetadata"
+      },
+      {
+        "discriminant": 15,
+        "tag": "MissingHalt"
+      },
+      {
+        "discriminant": 16,
+        "tag": "NullifierAlreadyUsed"
+      },
+      {
+        "discriminant": 17,
+        "tag": "PermissionDenied"
+      },
+      {
+        "discriminant": 18,
+        "tag": "PrivacyViolation"
+      },
+      {
+        "discriminant": 19,
+        "tag": "RegisterOutOfBounds"
+      },
+      {
+        "discriminant": 20,
+        "tag": "NoritoInvalid"
+      },
+      {
+        "discriminant": 21,
+        "tag": "AbiTypeNotAllowed"
+      },
+      {
+        "discriminant": 22,
+        "tag": "HostOutputItemsExceeded"
+      },
+      {
+        "discriminant": 23,
+        "tag": "HostOutputBytesExceeded"
+      },
+      {
+        "discriminant": 24,
+        "tag": "AmxBudgetExceeded"
+      },
+      {
+        "discriminant": 25,
+        "tag": "ReentrantCall"
+      },
+      {
+        "discriminant": 26,
+        "tag": "CallDepthExceeded"
+      },
+      {
+        "discriminant": 27,
+        "tag": "ControlFlowViolation"
+      }
+    ]
+  },
   "IvmFaultKindV1": {
     "Enum": [
       {
@@ -14038,6 +15410,21 @@
         "discriminant": 10,
         "tag": "retain_request",
         "type": "Vec<u8>"
+      },
+      {
+        "discriminant": 11,
+        "tag": "suffix_unload_begin",
+        "type": "KagemushaWalletLedgerActionV1::SuffixUnloadBegin"
+      },
+      {
+        "discriminant": 12,
+        "tag": "suffix_unload_append",
+        "type": "KagemushaWalletLedgerActionV1::SuffixUnloadAppend"
+      },
+      {
+        "discriminant": 13,
+        "tag": "suffix_unload_finalize",
+        "type": "KagemushaWalletLedgerActionV1::SuffixUnloadFinalize"
       }
     ]
   },
@@ -14125,6 +15512,82 @@
       },
       {
         "name": "certificates",
+        "type": "Vec<u8>"
+      }
+    ]
+  },
+  "KagemushaWalletLedgerActionV1::SuffixUnloadAppend": {
+    "Struct": [
+      {
+        "name": "wallet",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "authority",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "account",
+        "type": "AccountId"
+      },
+      {
+        "name": "ordinal",
+        "type": "u128"
+      },
+      {
+        "name": "chunk",
+        "type": "Vec<u8>"
+      }
+    ]
+  },
+  "KagemushaWalletLedgerActionV1::SuffixUnloadBegin": {
+    "Struct": [
+      {
+        "name": "wallet",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "authority",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "account",
+        "type": "AccountId"
+      },
+      {
+        "name": "ordinal",
+        "type": "u128"
+      },
+      {
+        "name": "header",
+        "type": "Vec<u8>"
+      },
+      {
+        "name": "anchor",
+        "type": "Vec<u8>"
+      }
+    ]
+  },
+  "KagemushaWalletLedgerActionV1::SuffixUnloadFinalize": {
+    "Struct": [
+      {
+        "name": "wallet",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "authority",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "account",
+        "type": "AccountId"
+      },
+      {
+        "name": "ordinal",
+        "type": "u128"
+      },
+      {
+        "name": "unload",
         "type": "Vec<u8>"
       }
     ]
@@ -14468,6 +15931,18 @@
       }
     ]
   },
+  "KernelDescriptorV1": {
+    "Struct": [
+      {
+        "name": "name",
+        "type": "String"
+      },
+      {
+        "name": "reference_closure",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
   "KeyedHash": {
     "Struct": [
       {
@@ -14505,6 +15980,46 @@
     ]
   },
   "LaneId": "u32",
+  "LifecycleAppliedV1": {
+    "Struct": [
+      {
+        "name": "governance_attempt_id",
+        "type": "GovernanceAttemptId"
+      },
+      {
+        "name": "item",
+        "type": "GovernanceLifecycleItemV1"
+      },
+      {
+        "name": "status",
+        "type": "GovernanceAttemptStatusV1"
+      },
+      {
+        "name": "stage",
+        "type": "GovernanceStageV1"
+      },
+      {
+        "name": "attempt_state_digest",
+        "type": "Digest512"
+      },
+      {
+        "name": "board",
+        "type": "Option<LifecycleBoardDigestV1>"
+      }
+    ]
+  },
+  "LifecycleBoardDigestV1": {
+    "Struct": [
+      {
+        "name": "scope",
+        "type": "BallotScopeV1"
+      },
+      {
+        "name": "record_digest",
+        "type": "Digest512"
+      }
+    ]
+  },
   "ManifestAbiHashMismatchInfo": {
     "Struct": [
       {
@@ -14801,6 +16316,38 @@
       }
     ]
   },
+  "MigrationDescriptorV1": {
+    "Struct": [
+      {
+        "name": "code",
+        "type": "ImplementationCodeV1"
+      },
+      {
+        "name": "from",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "to",
+        "type": "Vec<DefinitionId>"
+      },
+      {
+        "name": "cursor",
+        "type": "SchemaV1"
+      },
+      {
+        "name": "host_profile",
+        "type": "Option<DefinitionId>"
+      },
+      {
+        "name": "services_profile",
+        "type": "DefinitionId"
+      },
+      {
+        "name": "limits",
+        "type": "ResourceLimitsV1"
+      }
+    ]
+  },
   "MintabilityError": {
     "Enum": [
       {
@@ -14822,7 +16369,7 @@
     "Struct": [
       {
         "name": "value",
-        "type": "u32"
+        "type": "NonZero<u32>"
       }
     ]
   },
@@ -16106,8 +17653,8 @@
   "MultisigSignature": {
     "Struct": [
       {
-        "name": "signer",
-        "type": "PublicKey"
+        "name": "member",
+        "type": "u16"
       },
       {
         "name": "signature",
@@ -18422,6 +19969,22 @@
       }
     ]
   },
+  "NativeSlotAdvancedV1": {
+    "Struct": [
+      {
+        "name": "target_height",
+        "type": "u64"
+      },
+      {
+        "name": "cursor_height",
+        "type": "u64"
+      },
+      {
+        "name": "ticket_height",
+        "type": "u64"
+      }
+    ]
+  },
   "NetworkExecutionOutputV1": {
     "Struct": [
       {
@@ -19236,6 +20799,66 @@
       }
     ]
   },
+  "NumericFaultC10V1": {
+    "Enum": [
+      {
+        "discriminant": 1,
+        "tag": "MantissaOverflow"
+      },
+      {
+        "discriminant": 2,
+        "tag": "ScaleOverflow"
+      },
+      {
+        "discriminant": 3,
+        "tag": "DivisionByZero"
+      },
+      {
+        "discriminant": 4,
+        "tag": "RepeatingDecimal"
+      },
+      {
+        "discriminant": 5,
+        "tag": "ExactDivisionScaleOverflow"
+      },
+      {
+        "discriminant": 6,
+        "tag": "InvalidScale"
+      },
+      {
+        "discriminant": 7,
+        "tag": "InexactConversion"
+      },
+      {
+        "discriminant": 8,
+        "tag": "NegativeQuantity"
+      },
+      {
+        "discriminant": 9,
+        "tag": "QuantityUnderflow"
+      },
+      {
+        "discriminant": 10,
+        "tag": "InvalidRoundingMode"
+      },
+      {
+        "discriminant": 11,
+        "tag": "InvalidFailureMode"
+      },
+      {
+        "discriminant": 12,
+        "tag": "ReservedRegisterNonZero"
+      },
+      {
+        "discriminant": 13,
+        "tag": "NegativeSquareRoot"
+      },
+      {
+        "discriminant": 14,
+        "tag": "RegisterIntegerOverflow"
+      }
+    ]
+  },
   "NumericFaultV1": {
     "Enum": [
       {
@@ -19522,6 +21145,9 @@
   "Option<DataSpaceId>": {
     "Option": "DataSpaceId"
   },
+  "Option<DefinitionId>": {
+    "Option": "DefinitionId"
+  },
   "Option<DomainId>": {
     "Option": "DomainId"
   },
@@ -19617,6 +21243,9 @@
   },
   "Option<LaneId>": {
     "Option": "LaneId"
+  },
+  "Option<LifecycleBoardDigestV1>": {
+    "Option": "LifecycleBoardDigestV1"
   },
   "Option<ManifestAliasBinding>": {
     "Option": "ManifestAliasBinding"
@@ -19893,6 +21522,9 @@
   },
   "Option<TriggerId>": {
     "Option": "TriggerId"
+  },
+  "Option<TriggerLifecycleEffectsV1>": {
+    "Option": "TriggerLifecycleEffectsV1"
   },
   "Option<TriggerLifecycleRetryStateV1>": {
     "Option": "TriggerLifecycleRetryStateV1"
@@ -21209,6 +22841,22 @@
       }
     ]
   },
+  "ParameterDescriptorV1": {
+    "Struct": [
+      {
+        "name": "name",
+        "type": "String"
+      },
+      {
+        "name": "schema",
+        "type": "SchemaV1"
+      },
+      {
+        "name": "initial",
+        "type": "Vec<u8>"
+      }
+    ]
+  },
   "Parameters": {
     "Struct": [
       {
@@ -21272,6 +22920,50 @@
       {
         "name": "observed_head",
         "type": "GovernanceExpectedHeadV1"
+      }
+    ]
+  },
+  "ParliamentBody": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "RulesCommittee"
+      },
+      {
+        "discriminant": 1,
+        "tag": "AgendaCouncil"
+      },
+      {
+        "discriminant": 2,
+        "tag": "InterestPanel"
+      },
+      {
+        "discriminant": 3,
+        "tag": "ReviewPanel"
+      },
+      {
+        "discriminant": 4,
+        "tag": "CoordinationCouncil"
+      },
+      {
+        "discriminant": 5,
+        "tag": "MpcCommittee"
+      },
+      {
+        "discriminant": 6,
+        "tag": "FmaCommittee"
+      },
+      {
+        "discriminant": 7,
+        "tag": "OversightCommittee"
+      },
+      {
+        "discriminant": 8,
+        "tag": "PolicyJury"
+      },
+      {
+        "discriminant": 9,
+        "tag": "ConfirmationJury"
       }
     ]
   },
@@ -21613,6 +23305,18 @@
       {
         "name": "payload",
         "type": "Json"
+      }
+    ]
+  },
+  "PermissionDescriptorV1": {
+    "Struct": [
+      {
+        "name": "name",
+        "type": "String"
+      },
+      {
+        "name": "payload",
+        "type": "SchemaV1"
       }
     ]
   },
@@ -22614,6 +24318,58 @@
       }
     ]
   },
+  "PortablePrefixFrameV1": {
+    "Struct": [
+      {
+        "name": "certificate",
+        "type": "SumeragiCommitCertificateV1"
+      },
+      {
+        "name": "availability",
+        "type": "Vec<u8>"
+      },
+      {
+        "name": "executed_parent_header",
+        "type": "BlockHeader"
+      },
+      {
+        "name": "parent_da_commitments",
+        "type": "Option<DaCommitmentBundle>"
+      },
+      {
+        "name": "parent_da_pin_intents",
+        "type": "Option<DaPinIntentBundle>"
+      },
+      {
+        "name": "rows",
+        "type": "Vec<PortablePrefixRowV1>"
+      }
+    ]
+  },
+  "PortablePrefixRowV1": {
+    "Struct": [
+      {
+        "name": "instance",
+        "type": "Hash32"
+      },
+      {
+        "name": "height",
+        "type": "u64"
+      },
+      {
+        "name": "block_hash",
+        "type": "Hash32"
+      },
+      {
+        "name": "index",
+        "type": "u32"
+      },
+      {
+        "name": "bytes",
+        "type": "Vec<u8>"
+      }
+    ]
+  },
   "PotrOutcomeProjectionV1": {
     "Struct": [
       {
@@ -23067,6 +24823,26 @@
       }
     ]
   },
+  "PrivacyIronwoodPoolBootstrapV1": {
+    "Struct": [
+      {
+        "name": "pool_id",
+        "type": "PrivacyPoolIdV1"
+      },
+      {
+        "name": "asset_definition_id",
+        "type": "AssetDefinitionId"
+      },
+      {
+        "name": "public_balance_scope",
+        "type": "AssetBalanceScope"
+      },
+      {
+        "name": "reserve_account",
+        "type": "AccountId"
+      }
+    ]
+  },
   "PrivacyParameterDigestV1": "Array<u8, 32>",
   "PrivacyParameterIdV1": "Array<u8, 32>",
   "PrivacyPoolIdV1": "Array<u8, 32>",
@@ -23110,58 +24886,6 @@
       }
     ]
   },
-  "PrivacyProtocolIdV1": {
-    "Enum": [
-      {
-        "discriminant": 0,
-        "tag": "zk-ace-pq-authorization-v1"
-      },
-      {
-        "discriminant": 1,
-        "tag": "anonymous-pgc-k-out-of-n-v1"
-      },
-      {
-        "discriminant": 2,
-        "tag": "verange-transparent-range-v1"
-      },
-      {
-        "discriminant": 3,
-        "tag": "iroha-zk-ams-v1"
-      },
-      {
-        "discriminant": 4,
-        "tag": "vega-existing-credential-zk-v1"
-      },
-      {
-        "discriminant": 5,
-        "tag": "iroha-zk-x509-stark-p256-v1"
-      },
-      {
-        "discriminant": 6,
-        "tag": "iroha-jindo-polynomial-commitment-v1"
-      },
-      {
-        "discriminant": 7,
-        "tag": "iroha-bootle-lantern-anoncred-v1"
-      },
-      {
-        "discriminant": 8,
-        "tag": "orchard-halo2-actions-v1"
-      },
-      {
-        "discriminant": 9,
-        "tag": "monero-fcmp-plus-plus-v1"
-      },
-      {
-        "discriminant": 10,
-        "tag": "iroha-ivm-private-note-stark-v1"
-      },
-      {
-        "discriminant": 11,
-        "tag": "pq-masp-stark-v1"
-      }
-    ]
-  },
   "PrivacyProtocolLimitsUpdateV1": {
     "Struct": [
       {
@@ -23174,67 +24898,7 @@
       },
       {
         "name": "next_limits",
-        "type": "PrivacyProtocolLimitsV1"
-      }
-    ]
-  },
-  "PrivacyProtocolLimitsV1": {
-    "Enum": [
-      {
-        "discriminant": 0,
-        "tag": "zk-ace-pq-authorization-v1"
-      },
-      {
-        "discriminant": 1,
-        "tag": "anonymous-pgc-k-out-of-n-v1",
-        "type": "AnonymousPgcLimitsV1"
-      },
-      {
-        "discriminant": 2,
-        "tag": "verange-transparent-range-v1",
-        "type": "VeRangeLimitsV1"
-      },
-      {
-        "discriminant": 3,
-        "tag": "iroha-zk-ams-v1",
-        "type": "ZkAmsLimitsV1"
-      },
-      {
-        "discriminant": 4,
-        "tag": "vega-existing-credential-zk-v1"
-      },
-      {
-        "discriminant": 5,
-        "tag": "iroha-zk-x509-stark-p256-v1"
-      },
-      {
-        "discriminant": 6,
-        "tag": "iroha-jindo-polynomial-commitment-v1",
-        "type": "JindoLimitsV1"
-      },
-      {
-        "discriminant": 7,
-        "tag": "iroha-bootle-lantern-anoncred-v1"
-      },
-      {
-        "discriminant": 8,
-        "tag": "orchard-halo2-actions-v1",
-        "type": "OrchardLimitsV1"
-      },
-      {
-        "discriminant": 9,
-        "tag": "monero-fcmp-plus-plus-v1",
-        "type": "FcmpLimitsV1"
-      },
-      {
-        "discriminant": 10,
-        "tag": "iroha-ivm-private-note-stark-v1",
-        "type": "IvmPrivateNoteLimitsV1"
-      },
-      {
-        "discriminant": 11,
-        "tag": "pq-masp-stark-v1",
-        "type": "PqMaspLimitsV1"
+        "type": "PrivacyRuntimeProtocolLimitsV1"
       }
     ]
   },
@@ -23242,7 +24906,7 @@
     "Struct": [
       {
         "name": "protocol_id",
-        "type": "PrivacyProtocolIdV1"
+        "type": "PrivacyRuntimeProtocolIdV1"
       }
     ]
   },
@@ -23250,11 +24914,11 @@
     "Struct": [
       {
         "name": "protocol_id",
-        "type": "PrivacyProtocolIdV1"
+        "type": "PrivacyRuntimeProtocolIdV1"
       },
       {
         "name": "current_limits",
-        "type": "PrivacyProtocolLimitsV1"
+        "type": "PrivacyRuntimeProtocolLimitsV1"
       },
       {
         "name": "pending_update",
@@ -23411,7 +25075,7 @@
     "Struct": [
       {
         "name": "protocol_id",
-        "type": "PrivacyProtocolIdV1"
+        "type": "PrivacyRuntimeProtocolIdV1"
       },
       {
         "name": "stage",
@@ -23451,7 +25115,7 @@
     "Struct": [
       {
         "name": "protocol_id",
-        "type": "PrivacyProtocolIdV1"
+        "type": "PrivacyRuntimeProtocolIdV1"
       },
       {
         "name": "proof_system_id",
@@ -23635,7 +25299,7 @@
       },
       {
         "name": "protocol_id",
-        "type": "PrivacyProtocolIdV1"
+        "type": "PrivacyRuntimeProtocolIdV1"
       },
       {
         "name": "stage",
@@ -23684,6 +25348,127 @@
     ]
   },
   "PrivacyRootV1": "Array<u8, 32>",
+  "PrivacyRuntimeProtocolIdV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "zk-ace-pq-authorization-v1"
+      },
+      {
+        "discriminant": 1,
+        "tag": "anonymous-pgc-k-out-of-n-v1"
+      },
+      {
+        "discriminant": 2,
+        "tag": "verange-transparent-range-v1"
+      },
+      {
+        "discriminant": 3,
+        "tag": "iroha-zk-ams-v1"
+      },
+      {
+        "discriminant": 4,
+        "tag": "vega-existing-credential-zk-v1"
+      },
+      {
+        "discriminant": 5,
+        "tag": "iroha-zk-x509-stark-p256-v1"
+      },
+      {
+        "discriminant": 6,
+        "tag": "iroha-jindo-polynomial-commitment-v1"
+      },
+      {
+        "discriminant": 7,
+        "tag": "iroha-bootle-lantern-anoncred-v1"
+      },
+      {
+        "discriminant": 8,
+        "tag": "orchard-halo2-actions-v1"
+      },
+      {
+        "discriminant": 9,
+        "tag": "monero-fcmp-plus-plus-v1"
+      },
+      {
+        "discriminant": 10,
+        "tag": "iroha-ivm-private-note-stark-v1"
+      },
+      {
+        "discriminant": 11,
+        "tag": "pq-masp-stark-v1"
+      },
+      {
+        "discriminant": 12,
+        "tag": "ironwood-halo2-actions-v1"
+      }
+    ]
+  },
+  "PrivacyRuntimeProtocolLimitsV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "zk-ace-pq-authorization-v1"
+      },
+      {
+        "discriminant": 1,
+        "tag": "anonymous-pgc-k-out-of-n-v1",
+        "type": "AnonymousPgcLimitsV1"
+      },
+      {
+        "discriminant": 2,
+        "tag": "verange-transparent-range-v1",
+        "type": "VeRangeLimitsV1"
+      },
+      {
+        "discriminant": 3,
+        "tag": "iroha-zk-ams-v1",
+        "type": "ZkAmsLimitsV1"
+      },
+      {
+        "discriminant": 4,
+        "tag": "vega-existing-credential-zk-v1"
+      },
+      {
+        "discriminant": 5,
+        "tag": "iroha-zk-x509-stark-p256-v1"
+      },
+      {
+        "discriminant": 6,
+        "tag": "iroha-jindo-polynomial-commitment-v1",
+        "type": "JindoLimitsV1"
+      },
+      {
+        "discriminant": 7,
+        "tag": "iroha-bootle-lantern-anoncred-v1"
+      },
+      {
+        "discriminant": 8,
+        "tag": "orchard-halo2-actions-v1",
+        "type": "OrchardLimitsV1"
+      },
+      {
+        "discriminant": 9,
+        "tag": "monero-fcmp-plus-plus-v1",
+        "type": "FcmpLimitsV1"
+      },
+      {
+        "discriminant": 10,
+        "tag": "iroha-ivm-private-note-stark-v1",
+        "type": "IvmPrivateNoteLimitsV1"
+      },
+      {
+        "discriminant": 11,
+        "tag": "pq-masp-stark-v1",
+        "type": "PqMaspLimitsV1"
+      },
+      {
+        "discriminant": 12,
+        "tag": "ironwood-halo2-actions-v1",
+        "type": "OrchardLimitsV1"
+      }
+    ]
+  },
   "PrivacySecurityClaimDigestV1": "Array<u8, 32>",
   "PrivacySecurityClaimV1": {
     "Struct": [
@@ -23693,7 +25478,7 @@
       },
       {
         "name": "protocol_id",
-        "type": "PrivacyProtocolIdV1"
+        "type": "PrivacyRuntimeProtocolIdV1"
       },
       {
         "name": "security_model",
@@ -24200,7 +25985,7 @@
     "Struct": [
       {
         "name": "protocol_id",
-        "type": "PrivacyProtocolIdV1"
+        "type": "PrivacyRuntimeProtocolIdV1"
       },
       {
         "name": "scheduled_at_height",
@@ -24281,6 +26066,19 @@
       {
         "name": "min_auditor_approvals",
         "type": "u16"
+      }
+    ]
+  },
+  "ProjectionV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "BareNorito"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Semantic",
+        "type": "String"
       }
     ]
   },
@@ -27058,6 +28856,42 @@
     ]
   },
   "ResolvedSettlementMovements": "Vec<ResolvedSettlementMovement>",
+  "ResourceLimitsV1": {
+    "Struct": [
+      {
+        "name": "max_gas",
+        "type": "u64"
+      },
+      {
+        "name": "max_effects",
+        "type": "u32"
+      },
+      {
+        "name": "max_call_depth",
+        "type": "u16"
+      }
+    ]
+  },
+  "RestrictionKindV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Deprecated"
+      },
+      {
+        "discriminant": 1,
+        "tag": "AdmissionClosed"
+      },
+      {
+        "discriminant": 2,
+        "tag": "CompletionOnly"
+      },
+      {
+        "discriminant": 3,
+        "tag": "Disabled"
+      }
+    ]
+  },
   "RestrictionV1": {
     "Enum": [
       {
@@ -27085,6 +28919,12 @@
   "Result<Vec<DataTriggerStep>, TransactionRejectionReason>": {
     "Result": {
       "err": "TransactionRejectionReason",
+      "ok": "Vec<DataTriggerStep>"
+    }
+  },
+  "Result<Vec<DataTriggerStep>, TransactionRejectionReasonC10V1>": {
+    "Result": {
+      "err": "TransactionRejectionReasonC10V1",
       "ok": "Vec<DataTriggerStep>"
     }
   },
@@ -27289,6 +29129,35 @@
       {
         "name": "per_gas_unit_fee",
         "type": "Quantity"
+      }
+    ]
+  },
+  "RootScopeV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Universal"
+      },
+      {
+        "discriminant": 1,
+        "tag": "DataSpace",
+        "type": "DataSpaceId"
+      }
+    ]
+  },
+  "RuntimeNoticeV1": {
+    "Struct": [
+      {
+        "name": "blocks",
+        "type": "u64"
+      },
+      {
+        "name": "ms",
+        "type": "u64"
+      },
+      {
+        "name": "approval_cushion_ms",
+        "type": "u64"
       }
     ]
   },
@@ -29116,6 +30985,10 @@
       {
         "discriminant": 68,
         "tag": "ton_mainnet"
+      },
+      {
+        "discriminant": 69,
+        "tag": "ton_testnet"
       }
     ]
   },
@@ -29563,6 +31436,38 @@
       }
     ]
   },
+  "ScheduleTairaKeyedStateV1": {
+    "Struct": [
+      {
+        "name": "certificate",
+        "type": "TairaKeyedStateCertificateV1"
+      }
+    ]
+  },
+  "ScheduleTairaParliamentBootstrapV1": {
+    "Struct": [
+      {
+        "name": "certificate",
+        "type": "TairaParliamentBootstrapCertificateV1"
+      }
+    ]
+  },
+  "ScheduleTairaReadScopeV1": {
+    "Struct": [
+      {
+        "name": "certificate",
+        "type": "TairaReadScopeCertificateV1"
+      }
+    ]
+  },
+  "ScheduleTairaTimeIronwoodV1": {
+    "Struct": [
+      {
+        "name": "certificate",
+        "type": "TairaActivationCertificateV1"
+      }
+    ]
+  },
   "ScheduledConfig": {
     "Struct": [
       {
@@ -29601,6 +31506,20 @@
       }
     ]
   },
+  "SchemaV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Codec",
+        "type": "String"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Carrier",
+        "type": "CarrierSchemaV1"
+      }
+    ]
+  },
   "ScopedAccount": {
     "Struct": [
       {
@@ -29634,6 +31553,42 @@
       {
         "name": "event",
         "type": "AssetDefinitionEvent"
+      }
+    ]
+  },
+  "SealedCredentialListBytesV1": {
+    "Struct": [
+      {
+        "name": "bytes",
+        "type": "Vec<u8>"
+      }
+    ]
+  },
+  "SealedCredentialListPublishedV1": {
+    "Struct": [
+      {
+        "name": "body_context",
+        "type": "BallotBodyContextV1"
+      },
+      {
+        "name": "body_instance_id",
+        "type": "BodyInstanceId"
+      },
+      {
+        "name": "roster_root",
+        "type": "Digest512"
+      },
+      {
+        "name": "list_digest",
+        "type": "Digest512"
+      },
+      {
+        "name": "registration_mapping_digest",
+        "type": "Digest512"
+      },
+      {
+        "name": "sealed_list_bytes",
+        "type": "SealedCredentialListBytesV1"
       }
     ]
   },
@@ -29682,6 +31637,107 @@
     ]
   },
   "SelectionId": "Array<u8, 32>",
+  "SelectionTransitionV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "InstallStorage",
+        "type": "DefinitionId"
+      },
+      {
+        "discriminant": 1,
+        "tag": "RetireStorage",
+        "type": "DefinitionId"
+      },
+      {
+        "discriminant": 2,
+        "tag": "Activate",
+        "type": "DefinitionId"
+      },
+      {
+        "discriminant": 3,
+        "tag": "Deactivate",
+        "type": "DefinitionId"
+      },
+      {
+        "discriminant": 4,
+        "tag": "Bind",
+        "type": "BindingV1"
+      },
+      {
+        "discriminant": 5,
+        "tag": "Unbind",
+        "type": "String"
+      },
+      {
+        "discriminant": 6,
+        "tag": "Restrict",
+        "type": "SelectionTransitionV1::Restrict"
+      },
+      {
+        "discriminant": 7,
+        "tag": "Lift",
+        "type": "DefinitionId"
+      },
+      {
+        "discriminant": 8,
+        "tag": "SetKernel",
+        "type": "DefinitionId"
+      },
+      {
+        "discriminant": 9,
+        "tag": "SetCommitmentProfile",
+        "type": "DefinitionId"
+      },
+      {
+        "discriminant": 10,
+        "tag": "SetServicesProfile",
+        "type": "DefinitionId"
+      },
+      {
+        "discriminant": 11,
+        "tag": "RetainCompletion",
+        "type": "CompletionClosureV1"
+      },
+      {
+        "discriminant": 12,
+        "tag": "ReleaseCompletion",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
+  "SelectionTransitionV1::Restrict": {
+    "Struct": [
+      {
+        "name": "definition",
+        "type": "DefinitionId"
+      },
+      {
+        "name": "restriction",
+        "type": "RestrictionKindV1"
+      }
+    ]
+  },
+  "ServiceEntryV1": {
+    "Struct": [
+      {
+        "name": "name",
+        "type": "String"
+      },
+      {
+        "name": "reference_closure",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
+  "ServicesProfileDescriptorV1": {
+    "Struct": [
+      {
+        "name": "services",
+        "type": "Vec<ServiceEntryV1>"
+      }
+    ]
+  },
   "SetAssetFiLinkAttestationV1": {
     "Struct": [
       {
@@ -29974,6 +32030,10 @@
       {
         "name": "multisig_signatures",
         "type": "Option<MultisigSignatures>"
+      },
+      {
+        "name": "authority_witness",
+        "type": "AuthorityWitness"
       }
     ]
   },
@@ -31520,6 +33580,50 @@
       "repr": "u32"
     }
   },
+  "SorafsBootstrapGrantV1": {
+    "Struct": [
+      {
+        "name": "account",
+        "type": "AccountId"
+      },
+      {
+        "name": "permission",
+        "type": "Permission"
+      }
+    ]
+  },
+  "SorafsBootstrapPayloadV1": {
+    "Struct": [
+      {
+        "name": "council",
+        "type": "Vec<u8>"
+      },
+      {
+        "name": "providers",
+        "type": "Vec<SorafsBootstrapProviderV1>"
+      },
+      {
+        "name": "grants",
+        "type": "Vec<SorafsBootstrapGrantV1>"
+      },
+      {
+        "name": "compliance_operators",
+        "type": "Vec<AccountId>"
+      }
+    ]
+  },
+  "SorafsBootstrapProviderV1": {
+    "Struct": [
+      {
+        "name": "owner",
+        "type": "AccountId"
+      },
+      {
+        "name": "envelope",
+        "type": "Vec<u8>"
+      }
+    ]
+  },
   "SorafsCitizenBondExitPendingV1": {
     "Struct": [
       {
@@ -32091,6 +34195,18 @@
       }
     ]
   },
+  "SorafsRepairCertificateV1": {
+    "Struct": [
+      {
+        "name": "plan",
+        "type": "SorafsRepairPlanV1"
+      },
+      {
+        "name": "signatures",
+        "type": "Array<Signature, 4>"
+      }
+    ]
+  },
   "SorafsRepairLedgerEvent": {
     "Struct": [
       {
@@ -32156,6 +34272,66 @@
       {
         "discriminant": 6,
         "tag": "appealed"
+      }
+    ]
+  },
+  "SorafsRepairPlanV1": {
+    "Struct": [
+      {
+        "name": "version",
+        "type": "u16"
+      },
+      {
+        "name": "chain_id",
+        "type": "ChainId"
+      },
+      {
+        "name": "network_id",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "operation_id",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "parent_height",
+        "type": "u64"
+      },
+      {
+        "name": "parent_block_hash",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "parent_result_hash",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "change_set",
+        "type": "ChangeSetV1"
+      },
+      {
+        "name": "committee",
+        "type": "Array<PublicKey, 4>"
+      },
+      {
+        "name": "expires_at_unix_ms",
+        "type": "u64"
+      },
+      {
+        "name": "authorization_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "release_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "source_closure_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "payload",
+        "type": "SorafsBootstrapPayloadV1"
       }
     ]
   },
@@ -32809,6 +34985,55 @@
       {
         "discriminant": 2,
         "tag": "Cold"
+      }
+    ]
+  },
+  "StorageDescriptorV1": {
+    "Struct": [
+      {
+        "name": "namespace",
+        "type": "String"
+      },
+      {
+        "name": "shape",
+        "type": "StorageShapeV1"
+      },
+      {
+        "name": "value",
+        "type": "SchemaV1"
+      },
+      {
+        "name": "initial",
+        "type": "Option<Vec<u8>>"
+      },
+      {
+        "name": "invariants",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "projection",
+        "type": "ProjectionV1"
+      }
+    ]
+  },
+  "StorageShapeV1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Table",
+        "type": "StorageShapeV1::Table"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Cell"
+      }
+    ]
+  },
+  "StorageShapeV1::Table": {
+    "Struct": [
+      {
+        "name": "key",
+        "type": "SchemaV1"
       }
     ]
   },
@@ -35154,6 +37379,254 @@
       }
     ]
   },
+  "TairaActivationCertificateV1": {
+    "Struct": [
+      {
+        "name": "plan",
+        "type": "TairaActivationPlanV1"
+      },
+      {
+        "name": "signatures",
+        "type": "Array<Signature, 4>"
+      }
+    ]
+  },
+  "TairaActivationPlanV1": {
+    "Struct": [
+      {
+        "name": "version",
+        "type": "u16"
+      },
+      {
+        "name": "chain_id",
+        "type": "ChainId"
+      },
+      {
+        "name": "network_id",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "operation_id",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "change_set",
+        "type": "ChangeSetV1"
+      },
+      {
+        "name": "notice",
+        "type": "RuntimeNoticeV1"
+      },
+      {
+        "name": "committee",
+        "type": "Array<PublicKey, 4>"
+      },
+      {
+        "name": "expires_at_unix_ms",
+        "type": "u64"
+      },
+      {
+        "name": "authorization_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "release_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "source_closure_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "pool",
+        "type": "PrivacyIronwoodPoolBootstrapV1"
+      }
+    ]
+  },
+  "TairaKeyedStateCertificateV1": {
+    "Struct": [
+      {
+        "name": "plan",
+        "type": "TairaKeyedStatePlanV1"
+      },
+      {
+        "name": "signatures",
+        "type": "Array<Signature, 4>"
+      }
+    ]
+  },
+  "TairaKeyedStatePlanV1": {
+    "Struct": [
+      {
+        "name": "version",
+        "type": "u16"
+      },
+      {
+        "name": "chain_id",
+        "type": "ChainId"
+      },
+      {
+        "name": "network_id",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "operation_id",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "change_set",
+        "type": "ChangeSetV1"
+      },
+      {
+        "name": "notice",
+        "type": "RuntimeNoticeV1"
+      },
+      {
+        "name": "committee",
+        "type": "Array<PublicKey, 4>"
+      },
+      {
+        "name": "expires_at_unix_ms",
+        "type": "u64"
+      },
+      {
+        "name": "authorization_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "release_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "source_closure_digest",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
+  "TairaParliamentBootstrapCertificateV1": {
+    "Struct": [
+      {
+        "name": "plan",
+        "type": "TairaParliamentBootstrapPlanV1"
+      },
+      {
+        "name": "signatures",
+        "type": "Array<Signature, 4>"
+      }
+    ]
+  },
+  "TairaParliamentBootstrapPlanV1": {
+    "Struct": [
+      {
+        "name": "version",
+        "type": "u16"
+      },
+      {
+        "name": "chain_id",
+        "type": "ChainId"
+      },
+      {
+        "name": "network_id",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "operation_id",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "change_set",
+        "type": "ChangeSetV1"
+      },
+      {
+        "name": "notice",
+        "type": "RuntimeNoticeV1"
+      },
+      {
+        "name": "committee",
+        "type": "Array<PublicKey, 4>"
+      },
+      {
+        "name": "expires_at_unix_ms",
+        "type": "u64"
+      },
+      {
+        "name": "authorization_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "release_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "source_closure_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "runtime_proposer",
+        "type": "AccountId"
+      }
+    ]
+  },
+  "TairaReadScopeCertificateV1": {
+    "Struct": [
+      {
+        "name": "plan",
+        "type": "TairaReadScopePlanV1"
+      },
+      {
+        "name": "signatures",
+        "type": "Array<Signature, 4>"
+      }
+    ]
+  },
+  "TairaReadScopePlanV1": {
+    "Struct": [
+      {
+        "name": "version",
+        "type": "u16"
+      },
+      {
+        "name": "chain_id",
+        "type": "ChainId"
+      },
+      {
+        "name": "network_id",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "operation_id",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "change_set",
+        "type": "ChangeSetV1"
+      },
+      {
+        "name": "notice",
+        "type": "RuntimeNoticeV1"
+      },
+      {
+        "name": "committee",
+        "type": "Array<PublicKey, 4>"
+      },
+      {
+        "name": "expires_at_unix_ms",
+        "type": "u64"
+      },
+      {
+        "name": "authorization_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "release_digest",
+        "type": "Array<u8, 32>"
+      },
+      {
+        "name": "source_closure_digest",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
   "ThresholdKeyLifecycleActionV1": {
     "Enum": [
       {
@@ -35965,9 +38438,51 @@
       }
     ]
   },
+  "TransactionRejectionReasonC10V1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "AccountDoesNotExist",
+        "type": "FindError"
+      },
+      {
+        "discriminant": 1,
+        "tag": "LimitCheck",
+        "type": "TransactionLimitError"
+      },
+      {
+        "discriminant": 2,
+        "tag": "Validation",
+        "type": "ValidationFailC10V1"
+      },
+      {
+        "discriminant": 3,
+        "tag": "InstructionExecution",
+        "type": "InstructionExecutionFail"
+      },
+      {
+        "discriminant": 4,
+        "tag": "TriggerExecution",
+        "type": "TriggerExecutionFail"
+      },
+      {
+        "discriminant": 5,
+        "tag": "AnonymousBallot",
+        "type": "AnonymousBallotRejectionV1"
+      }
+    ]
+  },
   "TransactionResult": {
     "Tuple": [
       "Result<Vec<DataTriggerStep>, TransactionRejectionReason>",
+      "Vec<AssetBatchTransferOutcome>",
+      "Option<NexusFeeReceipt>",
+      "ContractEmissionsV1"
+    ]
+  },
+  "TransactionResultC10V1": {
+    "Tuple": [
+      "Result<Vec<DataTriggerStep>, TransactionRejectionReasonC10V1>",
       "Vec<AssetBatchTransferOutcome>",
       "Option<NexusFeeReceipt>",
       "ContractEmissionsV1"
@@ -36532,6 +39047,10 @@
       {
         "discriminant": 5,
         "tag": "quarantine_pipeline"
+      },
+      {
+        "discriminant": 6,
+        "tag": "consume_time_progress"
       }
     ]
   },
@@ -36919,6 +39438,59 @@
       }
     ]
   },
+  "ValidationFailC10V1": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "NotPermitted",
+        "type": "String"
+      },
+      {
+        "discriminant": 1,
+        "tag": "IvmAdmission",
+        "type": "IvmAdmissionErrorC10V1"
+      },
+      {
+        "discriminant": 2,
+        "tag": "InstructionFailed",
+        "type": "InstructionExecutionError"
+      },
+      {
+        "discriminant": 3,
+        "tag": "ContractRejected",
+        "type": "ContractRejection"
+      },
+      {
+        "discriminant": 4,
+        "tag": "IvmFault",
+        "type": "IvmFaultC10V1"
+      },
+      {
+        "discriminant": 5,
+        "tag": "QueryFailed",
+        "type": "QueryExecutionFail"
+      },
+      {
+        "discriminant": 6,
+        "tag": "AxtReject",
+        "type": "AxtRejectContext"
+      },
+      {
+        "discriminant": 7,
+        "tag": "SettlementReplay",
+        "type": "SettlementReplayV1"
+      },
+      {
+        "discriminant": 8,
+        "tag": "TooComplex"
+      },
+      {
+        "discriminant": 9,
+        "tag": "InternalError",
+        "type": "String"
+      }
+    ]
+  },
   "ValidatorCommitteeMemberV1": {
     "Struct": [
       {
@@ -37218,6 +39790,9 @@
   "Vec<AttachmentReferenceV1>": {
     "Vec": "AttachmentReferenceV1"
   },
+  "Vec<AuthorityWitnessMember>": {
+    "Vec": "AuthorityWitnessMember"
+  },
   "Vec<AxtAnchoredSpendV1>": {
     "Vec": "AxtAnchoredSpendV1"
   },
@@ -37253,6 +39828,15 @@
   },
   "Vec<BondRecord>": {
     "Vec": "BondRecord"
+  },
+  "Vec<CarrierFieldV1>": {
+    "Vec": "CarrierFieldV1"
+  },
+  "Vec<CarrierNodeV1>": {
+    "Vec": "CarrierNodeV1"
+  },
+  "Vec<CarrierVariantV1>": {
+    "Vec": "CarrierVariantV1"
   },
   "Vec<CheckpointDecision>": {
     "Vec": "CheckpointDecision"
@@ -37322,6 +39906,12 @@
   },
   "Vec<DefiOracleAttestationSource>": {
     "Vec": "DefiOracleAttestationSource"
+  },
+  "Vec<DefinitionDescriptorV1>": {
+    "Vec": "DefinitionDescriptorV1"
+  },
+  "Vec<DefinitionId>": {
+    "Vec": "DefinitionId"
   },
   "Vec<Domain>": {
     "Vec": "Domain"
@@ -37656,6 +40246,9 @@
   "Vec<PipelineEventBox>": {
     "Vec": "PipelineEventBox"
   },
+  "Vec<PortablePrefixRowV1>": {
+    "Vec": "PortablePrefixRowV1"
+  },
   "Vec<PrivacyAcceptedMediumDispositionV1>": {
     "Vec": "PrivacyAcceptedMediumDispositionV1"
   },
@@ -37782,11 +40375,23 @@
   "Vec<SccpGovernanceSubjectV1>": {
     "Vec": "SccpGovernanceSubjectV1"
   },
+  "Vec<SelectionTransitionV1>": {
+    "Vec": "SelectionTransitionV1"
+  },
+  "Vec<ServiceEntryV1>": {
+    "Vec": "ServiceEntryV1"
+  },
   "Vec<SignedAttachmentOccurrenceV1>": {
     "Vec": "SignedAttachmentOccurrenceV1"
   },
   "Vec<SignedBlock>": {
     "Vec": "SignedBlock"
+  },
+  "Vec<SorafsBootstrapGrantV1>": {
+    "Vec": "SorafsBootstrapGrantV1"
+  },
+  "Vec<SorafsBootstrapProviderV1>": {
+    "Vec": "SorafsBootstrapProviderV1"
   },
   "Vec<StateDescriptor>": {
     "Vec": "StateDescriptor"

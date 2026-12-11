@@ -60,7 +60,7 @@ iroha_crypto::define_soranet_record_io_adapters!(soranet_record_io);
 #[cfg(any(target_os = "linux", test))]
 use iroha_data_model::soranet::vpn::{
     VPN_DEFAULT_TUNNEL_MTU_BYTES, VPN_USAGE_VOUCHER_CONTROL_MAGIC, VpnCellClassV1, VpnCellFlagsV1,
-    VpnCellHeaderV1, VpnCellV1, VpnFlowLabelV1, VpnHelperTicketV1, VpnPaddedCellV1,
+    VpnCellHeaderV1, VpnCellV1, VpnCellViewV1, VpnFlowLabelV1, VpnHelperTicketV1, VpnPaddedCellV1,
     VpnUsageVoucherBodyV1, VpnUsageVoucherEnvelopeV1, VpnUsageVoucherV1,
     derive_vpn_session_address_plan_v1, vpn_helper_network_policy_hash_v1,
 };
@@ -1716,12 +1716,13 @@ impl Drop for NetworkWorkerProcess {
     }
 }
 #[derive(Clone, Copy)]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 struct TunnelTrafficConfig {
     circuit_id: [u8; 16],
     flow_label: VpnFlowLabelV1,
     padding_budget_ms: u16,
     packet_read_mtu: usize,
+    expiry_deadline: tokio::time::Instant,
 }
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1791,7 +1792,7 @@ impl UsageVoucherCounters {
         self.remaining_ingress_credit()
             < USAGE_VOUCHER_BYTE_REFRESH_THRESHOLD.saturating_add(packet_bytes)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     async fn refresh_requested(&self) {
         self.refresh_notify.notified().await;
     }
@@ -1809,6 +1810,7 @@ struct UsageVoucherSigner {
 #[cfg(any(target_os = "linux", test))]
 struct PacketStreamDecoder {
     buffer: Vec<u8>,
+    consumed: usize,
     expected_len: Option<usize>,
     max_packet_len: usize,
 }
@@ -1838,9 +1840,11 @@ struct NetworkIpcSocket {
 #[cfg(target_os = "linux")]
 impl NetworkIpcSocket {
     fn new(fd: OwnedFd) -> Result<Self, ControllerError> {
-        Ok(Self {
-            fd: AsyncFd::new(fd)?,
-        })
+        // SAFETY: `OwnedFd` retains this valid, stable descriptor until the
+        // private socket is deregistered/dropped; its I/O methods only borrow it.
+        // Converting a registration error drops the original descriptor owner.
+        let fd = unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)?;
+        Ok(Self { fd })
     }
 
     async fn send(
@@ -2615,7 +2619,7 @@ fn write_child_stdin_until(
                 }
             }
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -3319,7 +3323,7 @@ fn ed25519_public_key_bytes(public_key: &PublicKey) -> Result<[u8; 32], Controll
         ));
     }
     let mut encoded = [0_u8; 32];
-    encoded.copy_from_slice(&bytes);
+    encoded.copy_from_slice(bytes);
     Ok(encoded)
 }
 #[cfg(target_os = "linux")]
@@ -4675,8 +4679,8 @@ async fn run_network_worker_session(
             flow_label,
             padding_budget_ms: payload.padding_budget_ms,
             packet_read_mtu: usize::from(expected_mtu),
+            expiry_deadline: ticket_expiry_deadline,
         },
-        ticket_expiry_deadline,
         voucher_signer,
         voucher_counters.clone(),
         control,
@@ -5019,12 +5023,12 @@ fn build_tls_client_config(relay_tls_spki_sha256: [u8; 32]) -> rustls::ClientCon
     let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PinnedSpkiVerifier {
         relay_tls_spki_sha256,
     });
-    // Match Quinn's Ring provider without consulting a process-wide default.
+    // Match Quinn's AWS-LC provider without consulting a process-wide default.
     let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("Ring supports the default TLS protocol versions")
+    .expect("AWS-LC supports the default TLS protocol versions")
     .dangerous()
     .with_custom_certificate_verifier(verifier)
     .with_no_client_auth();
@@ -5690,7 +5694,6 @@ async fn tunnel_packet_loop<W, R, C>(
     send: &mut W,
     recv: &mut R,
     traffic: TunnelTrafficConfig,
-    expiry_deadline: tokio::time::Instant,
     voucher_signer: UsageVoucherSigner,
     voucher_counters: UsageVoucherCounters,
     control: C,
@@ -5700,7 +5703,7 @@ where
     R: AsyncRead + Unpin,
     C: Future<Output = Result<TunnelShutdown, ControllerError>>,
 {
-    let expiry = tokio::time::sleep_until(expiry_deadline);
+    let expiry = tokio::time::sleep_until(traffic.expiry_deadline);
     let upstream = tun_to_vpn_loop(
         Arc::clone(&device),
         send,
@@ -5735,7 +5738,7 @@ where
         },
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 async fn tun_to_vpn_loop<W>(
     device: Arc<LinuxTunDevice>,
     send: &mut W,
@@ -5753,7 +5756,7 @@ where
         packet_read_mtu,
         ..
     } = traffic;
-    let mut packet_buf = vec![0u8; packet_read_mtu.max(512)];
+    let mut frame_buf = vec![0u8; PACKET_LEN_PREFIX_BYTES + packet_read_mtu.max(512)];
     let mut sequence = 0u64;
     send_usage_voucher_control_cell(
         send,
@@ -5773,7 +5776,7 @@ where
     voucher_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            packet = device.recv(&mut packet_buf) => {
+            packet = device.recv(&mut frame_buf[PACKET_LEN_PREFIX_BYTES..]) => {
                 let packet_len = packet?;
                 if packet_len == 0 {
                     continue;
@@ -5790,8 +5793,9 @@ where
                         &mut sequence,
                     ).await?;
                 }
-                let encoded = encode_packet_stream_frame(&packet_buf[..packet_len])?;
-                for chunk in encoded.chunks(VpnCellV1::max_payload_len()) {
+                let frame = &mut frame_buf[..PACKET_LEN_PREFIX_BYTES + packet_len];
+                prefix_packet_stream_frame(frame)?;
+                for chunk in frame.chunks(VpnCellV1::max_payload_len()) {
                     let cell = VpnCellV1 {
                         header: VpnCellHeaderV1 {
                             version: 1,
@@ -5894,13 +5898,14 @@ where
         let mut frame = VpnPaddedCellV1::zeroed();
         match read_exact_or_eof(recv, frame.as_mut()).await {
             Ok(true) => {
-                let cell = frame.parse_with_flow_label_bits(VpnFlowLabelV1::MAX_BITS)?;
-                drop(frame);
+                let cell = VpnCellViewV1::parse(frame.as_ref(), VpnFlowLabelV1::MAX_BITS)?;
                 if cell.header.class != VpnCellClassV1::Data {
                     continue;
                 }
-                for packet in decoder.ingest(&cell.payload)? {
-                    let written = device.send(&packet).await?;
+                let packets = decoder.ingest(cell.payload)?;
+                drop(frame);
+                for packet in packets {
+                    let written = device.send(packet).await?;
                     record_relay_packet_after_tun_write(&voucher_counters, packet.len(), written)?;
                 }
             }
@@ -6075,38 +6080,47 @@ impl PacketStreamDecoder {
         }
         Ok(Self {
             buffer: Vec::new(),
+            consumed: 0,
             expected_len: None,
             max_packet_len,
         })
     }
 
-    fn ingest(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, ControllerError> {
+    fn ingest(&mut self, bytes: &[u8]) -> Result<Vec<&[u8]>, ControllerError> {
+        // The previous batch's packets were borrowed. Compact its incomplete tail once.
+        if self.consumed == self.buffer.len() {
+            self.buffer.clear();
+        } else if self.consumed != 0 {
+            self.buffer.drain(..self.consumed);
+        }
+        self.consumed = 0;
         self.buffer.extend_from_slice(bytes);
         let mut packets = Vec::new();
         loop {
-            if self.expected_len.is_none() {
-                if self.buffer.len() < PACKET_LEN_PREFIX_BYTES {
+            let len = if let Some(len) = self.expected_len {
+                len
+            } else {
+                let remaining = &self.buffer[self.consumed..];
+                let Some(prefix) = remaining.first_chunk::<PACKET_LEN_PREFIX_BYTES>() else {
                     break;
-                }
-                let len = usize::from(u16::from_be_bytes([self.buffer[0], self.buffer[1]]));
+                };
+                let len = usize::from(u16::from_be_bytes(*prefix));
                 if len == 0 || len > self.max_packet_len {
                     return Err(ControllerError::State(format!(
                         "packet-stream frame length {len} is outside 1..={} negotiated MTU bytes",
                         self.max_packet_len
                     )));
                 }
-                self.buffer.drain(..PACKET_LEN_PREFIX_BYTES);
+                self.consumed += PACKET_LEN_PREFIX_BYTES;
+                len
+            };
+            let Some(packet) = self.buffer[self.consumed..].get(..len) else {
                 self.expected_len = Some(len);
-            }
-            let Some(expected_len) = self.expected_len else {
                 break;
             };
-            if self.buffer.len() < expected_len {
-                break;
-            }
-            let packet = self.buffer.drain(..expected_len).collect::<Vec<_>>();
-            self.expected_len = None;
             packets.push(packet);
+            self.consumed += len;
+            self.expected_len = None;
         }
         Ok(packets)
     }
@@ -6165,7 +6179,13 @@ impl LinuxTunDevice {
             return Err(error);
         }
         let file = unsafe { fs::File::from_raw_fd(fd) };
-        let file = AsyncFd::new(file)?;
+        Self::from_owned_file(file, name).map_err(ControllerError::Io)
+    }
+    fn from_owned_file(file: fs::File, name: String) -> io::Result<Self> {
+        // SAFETY: `File` owns a valid, stable descriptor. This private device
+        // retains it in `AsyncFd` until deregistration/drop, and its I/O methods
+        // only borrow it. Registration failure conversion drops that file owner.
+        let file = unsafe { AsyncFd::register(file) }.map_err(io::Error::from)?;
         Ok(Self { file, name })
     }
     #[cfg(target_os = "linux")]
@@ -6189,25 +6209,15 @@ impl LinuxTunDevice {
                     .to_owned(),
             ));
         }
-        // SAFETY: `stat` is writable storage for the metadata of the owned descriptor.
-        let mut stat = unsafe { std::mem::zeroed::<nix::libc::stat>() };
-        if unsafe { nix::libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let tun_metadata = fs::metadata("/dev/net/tun")?;
-        if stat.st_mode & nix::libc::S_IFMT != nix::libc::S_IFCHR
-            || !tun_metadata.file_type().is_char_device()
-            || stat.st_rdev != tun_metadata.rdev()
-            || stat.st_dev != tun_metadata.dev()
-            || stat.st_ino != tun_metadata.ino()
-        {
+        let file = fs::File::from(fd);
+        if !same_linux_character_device(&file.metadata()?, &fs::metadata("/dev/net/tun")?) {
             return Err(ControllerError::State(
                 "received descriptor is not the expected /dev/net/tun character device".to_owned(),
             ));
         }
         let mut request = unsafe { std::mem::zeroed::<nix::libc::ifreq>() };
         // SAFETY: `TUNGETIFF` writes one initialized ifreq for this live TUN descriptor.
-        if unsafe { nix::libc::ioctl(fd.as_raw_fd(), LINUX_TUNGETIFF as _, &mut request) } < 0 {
+        if unsafe { nix::libc::ioctl(file.as_raw_fd(), LINUX_TUNGETIFF as _, &mut request) } < 0 {
             return Err(io::Error::last_os_error().into());
         }
         // SAFETY: the kernel NUL-terminates the fixed-size interface-name field.
@@ -6229,17 +6239,13 @@ impl LinuxTunDevice {
                 "received interface {kernel_name} MTU {kernel_mtu} does not match signed MTU {expected_mtu}"
             )));
         }
-        let file: fs::File = fd.into();
-        Ok(Self {
-            file: AsyncFd::new(file)?,
-            name: kernel_name,
-        })
+        Self::from_owned_file(file, kernel_name).map_err(ControllerError::Io)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn name(&self) -> &str {
         &self.name
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.file.readable().await?;
@@ -6252,7 +6258,7 @@ impl LinuxTunDevice {
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     async fn send(&self, buf: &[u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.file.writable().await?;
@@ -6265,6 +6271,14 @@ impl LinuxTunDevice {
             }
         }
     }
+}
+#[cfg(target_os = "linux")]
+fn same_linux_character_device(received: &fs::Metadata, expected: &fs::Metadata) -> bool {
+    received.file_type().is_char_device()
+        && expected.file_type().is_char_device()
+        && received.rdev() == expected.rdev()
+        && received.dev() == expected.dev()
+        && received.ino() == expected.ino()
 }
 #[cfg(target_os = "linux")]
 fn linux_interface_mtu(interface_name: &str) -> Result<u16, ControllerError> {
@@ -6341,17 +6355,20 @@ fn ensure_exact_tun_interface_name(
     Ok(())
 }
 #[cfg(any(target_os = "linux", test))]
-fn encode_packet_stream_frame(packet: &[u8]) -> Result<Vec<u8>, ControllerError> {
+fn prefix_packet_stream_frame(frame: &mut [u8]) -> Result<(), ControllerError> {
+    let (prefix, packet) = frame
+        .split_first_chunk_mut::<PACKET_LEN_PREFIX_BYTES>()
+        .ok_or_else(|| {
+            ControllerError::State("packet stream frame lacks prefix space".to_owned())
+        })?;
     let packet_len = u16::try_from(packet.len()).map_err(|_| {
         ControllerError::State(format!(
             "packet length {} exceeds u16 packet-stream limit",
             packet.len()
         ))
     })?;
-    let mut encoded = Vec::with_capacity(PACKET_LEN_PREFIX_BYTES + packet.len());
-    encoded.extend_from_slice(&packet_len.to_be_bytes());
-    encoded.extend_from_slice(packet);
-    Ok(encoded)
+    *prefix = packet_len.to_be_bytes();
+    Ok(())
 }
 trait NetworkCleanupOps {
     fn persist(&mut self, state: &State) -> Result<(), ControllerError>;
@@ -11085,7 +11102,7 @@ fn verifier_for_signature_cert(
     roots.add(CertificateDer::from(cert.as_ref().to_vec()))?;
     WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .map_err(|error| rustls::Error::General(format!("TLS verifier config error: {error}")))
@@ -11224,6 +11241,177 @@ mod tests {
         string.push_str("sensitive credential");
         wipe_secret_string(&mut string);
         assert!(string.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tun_file_registration_retains_io_and_closes_on_drop() {
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        socket.set_nonblocking(true).expect("nonblocking device");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bounded peer read");
+        let file = fs::File::from(std::os::fd::OwnedFd::from(socket));
+        let descriptor = file.as_raw_fd();
+        let device = LinuxTunDevice::from_owned_file(file, "fixture".to_owned())
+            .expect("register owned descriptor");
+        assert_eq!(device.name(), "fixture");
+        for payload in [b"first", b"again"] {
+            peer.write_all(payload).expect("write inbound bytes");
+            let mut received = [0; 5];
+            let mut count = 0;
+            while count < received.len() {
+                let read = timeout(Duration::from_secs(5), device.recv(&mut received[count..]))
+                    .await
+                    .expect("bounded device read")
+                    .expect("read inbound bytes");
+                assert_ne!(read, 0);
+                count += read;
+            }
+            assert_eq!(&received, payload);
+            assert_eq!(device.file.get_ref().as_raw_fd(), descriptor);
+        }
+        let mut count = 0;
+        while count < b"reply".len() {
+            let written = timeout(Duration::from_secs(5), device.send(&b"reply"[count..]))
+                .await
+                .expect("bounded device write")
+                .expect("write outbound bytes");
+            assert_ne!(written, 0);
+            count += written;
+        }
+        let mut received = [0; 5];
+        peer.read_exact(&mut received).expect("read outbound bytes");
+        assert_eq!(&received, b"reply");
+        drop(device);
+        assert_eq!(peer.read(&mut received).expect("peer observes close"), 0);
+    }
+    #[test]
+    fn tun_file_registration_preserves_failure_and_closes_original_owner() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("registration runtime");
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        let _entered = handle.enter();
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        socket.set_nonblocking(true).expect("nonblocking device");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bounded peer read");
+        let file = fs::File::from(std::os::fd::OwnedFd::from(socket));
+        let Err(error) = LinuxTunDevice::from_owned_file(file, "fixture".to_owned()) else {
+            panic!("a closed reactor must refuse registration");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("being shutdown"));
+        assert_eq!(peer.read(&mut [0; 1]).expect("original owner closed"), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn network_ipc_registration_retains_descriptor_until_drop() {
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        socket.set_nonblocking(true).expect("nonblocking IPC");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bounded peer read");
+        let descriptor = socket.as_raw_fd();
+        let ipc = NetworkIpcSocket::new(OwnedFd::from(socket)).expect("register IPC owner");
+        assert_eq!(ipc.fd.get_ref().as_raw_fd(), descriptor);
+        drop(ipc);
+        assert_eq!(peer.read(&mut [0; 1]).expect("original owner closed"), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_ipc_registration_failure_preserves_io_error_and_closes_owner() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("registration runtime");
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        let _entered = handle.enter();
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        socket.set_nonblocking(true).expect("nonblocking IPC");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bounded peer read");
+        let Err(ControllerError::Io(error)) = NetworkIpcSocket::new(OwnedFd::from(socket)) else {
+            panic!("a closed reactor must return the original I/O error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("being shutdown"));
+        assert_eq!(peer.read(&mut [0; 1]).expect("original owner closed"), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tunnel_packet_loop_preserves_exact_expiry_and_control_shutdown() {
+        for control_ready in [false, true] {
+            let (socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+            socket.set_nonblocking(true).expect("nonblocking device");
+            peer.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("bounded peer read");
+            let device = Arc::new(
+                LinuxTunDevice::from_owned_file(
+                    fs::File::from(OwnedFd::from(socket)),
+                    "fixture".to_owned(),
+                )
+                .expect("register device"),
+            );
+            let ticket = test_helper_ticket(TEST_SESSION_ID);
+            let raw_payload = test_connect_payload_json(TEST_SESSION_ID, &ticket, None);
+            let payload = parse_connect_payload(Some(&raw_payload)).expect("payload");
+            let traffic = TunnelTrafficConfig {
+                circuit_id: ticket.session_id,
+                flow_label: vpn_flow_label_from_session_id(ticket.session_id).expect("flow label"),
+                padding_budget_ms: payload.padding_budget_ms,
+                packet_read_mtu: usize::from(VPN_DEFAULT_TUNNEL_MTU_BYTES),
+                expiry_deadline: if control_ready {
+                    tokio::time::Instant::now() + Duration::from_secs(60)
+                } else {
+                    tokio::time::Instant::now() - Duration::from_secs(1)
+                },
+            };
+            let signer = UsageVoucherSigner::from_payload(&payload, ticket).expect("signer");
+            let counters = UsageVoucherCounters::default();
+            let mut send = tokio::io::sink();
+            let (mut recv, _keep_receive_open) = tokio::io::duplex(64);
+            let control = async move {
+                if control_ready {
+                    Ok(TunnelShutdown {
+                        repair_required: true,
+                        message: "exact controller shutdown".to_owned(),
+                    })
+                } else {
+                    std::future::pending().await
+                }
+            };
+            let result = timeout(
+                Duration::from_secs(5),
+                tunnel_packet_loop(
+                    device,
+                    &mut send,
+                    &mut recv,
+                    traffic,
+                    signer,
+                    counters.clone(),
+                    control,
+                ),
+            )
+            .await
+            .expect("the exact expired deadline or ready control must terminate the loop")
+            .expect("authenticated shutdown");
+            assert_eq!(result.repair_required, control_ready);
+            assert_eq!(
+                result.message,
+                if control_ready {
+                    "exact controller shutdown"
+                } else {
+                    "authenticated helper ticket expired"
+                }
+            );
+            assert_eq!(counters.snapshot(), (0, 0));
+            assert_eq!(peer.read(&mut [0; 1]).expect("both loop owners retired"), 0);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -11873,7 +12061,27 @@ mod tests {
             Ok(_) => panic!("only the exact /dev/net/tun device is accepted"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("/dev/net/tun"));
+        match fs::metadata("/dev/net/tun") {
+            Ok(_) => assert!(matches!(error, ControllerError::State(ref message)
+                if message == "received descriptor is not the expected /dev/net/tun character device")),
+            Err(missing) => {
+                assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+                assert!(matches!(error, ControllerError::Io(ref source)
+                    if source.raw_os_error() == missing.raw_os_error()));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn character_device_identity_requires_the_same_device_node() {
+        let received = fs::File::open("/dev/null").unwrap().metadata().unwrap();
+        let same = fs::metadata("/dev/null").unwrap();
+        let different = fs::metadata("/dev/zero").unwrap();
+        let regular = fs::metadata(env::current_exe().unwrap()).unwrap();
+        assert!(same_linux_character_device(&received, &same));
+        assert!(!same_linux_character_device(&received, &different));
+        assert!(!same_linux_character_device(&regular, &regular));
     }
 
     #[derive(Default)]
@@ -13574,8 +13782,7 @@ mod tests {
             .await
             .expect("the initial voucher must not wait for another write")
             .expect("read protected voucher cell");
-        let cell = frame
-            .parse_with_flow_label_bits(VpnFlowLabelV1::MAX_BITS)
+        let cell = VpnCellViewV1::parse(frame.as_ref(), VpnFlowLabelV1::MAX_BITS)
             .expect("parse voucher cell");
         assert_eq!(cell.header.class, VpnCellClassV1::Control);
         assert_eq!(cell.header.sequence, 0);
@@ -13684,23 +13891,147 @@ mod tests {
     }
     #[test]
     fn packet_stream_round_trips_fragmented_payload() {
-        let packet = vec![0xAB; 1500];
-        let encoded = encode_packet_stream_frame(&packet).expect("encode");
+        let mut encoded = vec![0xAB; PACKET_LEN_PREFIX_BYTES + 1500];
+        prefix_packet_stream_frame(&mut encoded).expect("write prefix");
+        assert_eq!(&encoded[..2], &1500u16.to_be_bytes());
         let mut decoder = PacketStreamDecoder::new(1500).expect("bounded decoder");
         let first = decoder.ingest(&encoded[..700]).expect("first fragment");
         assert!(first.is_empty());
         let second = decoder.ingest(&encoded[700..]).expect("second fragment");
-        assert_eq!(second, vec![packet]);
+        assert_eq!(second, vec![vec![0xAB; 1500]]);
+    }
+    #[test]
+    fn packet_stream_prefix_checks_length_before_updating_headroom() {
+        let limit = PACKET_LEN_PREFIX_BYTES + usize::from(u16::MAX);
+        let mut frame = vec![0xAA; limit + 1];
+        assert!(prefix_packet_stream_frame(&mut frame[..1]).is_err());
+        assert!(prefix_packet_stream_frame(&mut frame).is_err());
+        assert_eq!(&frame[..2], &[0xAA; 2]);
+        prefix_packet_stream_frame(&mut frame[..limit]).expect("maximum stream packet");
+        assert_eq!(&frame[..2], &[0xFF; 2]);
+        prefix_packet_stream_frame(&mut frame[..3]).expect("one-byte packet");
+        assert_eq!(&frame[..3], &[0, 1, 0xAA]);
+        assert!(frame[3..].iter().all(|byte| *byte == 0xAA));
+    }
+    #[tokio::test]
+    async fn tun_to_vpn_frames_consecutive_packets_and_counts_only_completed_payloads() {
+        let (socket, peer) = std::os::unix::net::UnixDatagram::pair().expect("datagram pair");
+        socket.set_nonblocking(true).expect("nonblocking device");
+        let device = Arc::new(
+            LinuxTunDevice::from_owned_file(
+                fs::File::from(std::os::fd::OwnedFd::from(socket)),
+                "fixture".to_owned(),
+            )
+            .expect("register device"),
+        );
+        let ticket = test_helper_ticket(TEST_SESSION_ID);
+        let raw_payload = test_connect_payload_json(TEST_SESSION_ID, &ticket, None);
+        let payload = parse_connect_payload(Some(&raw_payload)).expect("payload");
+        let size = VpnCellV1::max_payload_len();
+        let test_timeout = Duration::from_secs(30);
+        let traffic = TunnelTrafficConfig {
+            circuit_id: ticket.session_id,
+            flow_label: vpn_flow_label_from_session_id(ticket.session_id).expect("flow label"),
+            padding_budget_ms: payload.padding_budget_ms,
+            packet_read_mtu: size,
+            expiry_deadline: tokio::time::Instant::now() + test_timeout,
+        };
+        let mut signer = UsageVoucherSigner::from_payload(&payload, ticket).expect("signer");
+        // Keep periodic voucher refresh outside the data-cell sequence under test.
+        signer.interval = test_timeout;
+        let counters = UsageVoucherCounters::default();
+        let (mut writer, mut reader) = tokio::io::duplex(31);
+        let send = tun_to_vpn_loop(device, &mut writer, traffic, signer, counters.clone());
+        let receive = async move {
+            let large = vec![0xAB; size];
+            peer.send(&large).expect("queue full packet");
+            peer.send(&[1, 2, 3]).expect("queue short packet");
+            let framed = [&(size as u16).to_be_bytes()[..], &large].concat();
+            let mut padded = VpnPaddedCellV1::zeroed();
+            for (sequence, expected) in [
+                None,
+                Some(&framed[..size]),
+                Some(&framed[size..]),
+                Some(&[0, 3, 1, 2, 3][..]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                reader.read_exact(padded.as_mut()).await.expect("read cell");
+                let cell = VpnCellViewV1::parse(padded.as_ref(), VpnFlowLabelV1::MAX_BITS)
+                    .expect("valid padded cell");
+                assert_eq!(cell.header.sequence, sequence as u64);
+                if let Some(bytes) = expected {
+                    assert_eq!(cell.header.class, VpnCellClassV1::Data);
+                    assert_eq!(cell.payload, bytes);
+                } else {
+                    assert_eq!(cell.header.class, VpnCellClassV1::Control);
+                    assert!(cell.payload.starts_with(VPN_USAGE_VOUCHER_CONTROL_MAGIC));
+                }
+            }
+            drop(reader);
+            peer.send(&[4]).expect("queue packet for closed stream");
+        };
+        let (result, ()) = tokio::time::timeout_at(traffic.expiry_deadline, async {
+            tokio::join!(send, receive)
+        })
+        .await
+        .expect("bounded packet loop");
+        assert!(matches!(result, Err(ControllerError::Io(_))));
+        assert_eq!(counters.snapshot(), ((size + 3) as u64, 0));
     }
     #[test]
     fn decoder_handles_multiple_packets_in_single_chunk() {
-        let first = encode_packet_stream_frame(&[1, 2, 3]).expect("first");
-        let second = encode_packet_stream_frame(&[4, 5]).expect("second");
+        let mut first = [0, 0, 1, 2, 3];
+        prefix_packet_stream_frame(&mut first).expect("first");
+        let mut second = [0, 0, 4, 5];
+        prefix_packet_stream_frame(&mut second).expect("second");
         let mut decoder = PacketStreamDecoder::new(1280).expect("bounded decoder");
         let packets = decoder
             .ingest(&[first.as_slice(), second.as_slice()].concat())
             .expect("decode");
         assert_eq!(packets, vec![vec![1, 2, 3], vec![4, 5]]);
+    }
+    #[test]
+    fn packet_stream_preserves_packet_boundaries_at_every_pair_of_splits() {
+        let stream = [0, 3, 1, 2, 3, 0, 1, 4, 0, 2, 5, 6];
+        for first in 0..=stream.len() {
+            for second in first..=stream.len() {
+                let mut decoder = PacketStreamDecoder::new(3).expect("bounded decoder");
+                let mut packets = Vec::new();
+                for part in [&stream[..first], &stream[first..second], &stream[second..]] {
+                    packets.extend(
+                        decoder
+                            .ingest(part)
+                            .expect("valid stream")
+                            .into_iter()
+                            .map(<[u8]>::to_vec),
+                    );
+                }
+                assert_eq!(
+                    packets,
+                    [vec![1, 2, 3], vec![4], vec![5, 6]],
+                    "splits {first}, {second}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn packet_stream_rejects_whole_batch_and_retains_invalid_suffix_on_retry() {
+        let mut decoder = PacketStreamDecoder::new(3).expect("bounded decoder");
+        // A complete packet precedes the over-MTU header in this call.
+        let error = decoder
+            .ingest(&[0, 1, 8, 0, 4])
+            .expect_err("reject the entire batch");
+        assert!(
+            error
+                .to_string()
+                .contains("frame length 4 is outside 1..=3")
+        );
+        let retry = decoder
+            .ingest(&[0, 1, 9])
+            .expect_err("invalid header remains pending");
+        assert_eq!(retry.to_string(), error.to_string());
     }
     #[test]
     fn packet_stream_rejects_zero_and_over_mtu_lengths_before_buffering() {

@@ -6,6 +6,11 @@
   "main": "./dist/index.js",
   "types": "./index.d.ts",
   "exports": {
+    "./anonymous-ballot": {
+      "types": "./anonymous-ballot.d.ts",
+      "browser": "./dist/anonymousBallot.js",
+      "import": "./dist/anonymousBallot.js"
+    },
     ".": {
       "import": "./dist/index.js",
       "types": "./index.d.ts"
@@ -130,6 +135,11 @@
       "browser": "./dist/classedRace.js",
       "import": "./dist/classedRace.js"
     },
+    "./game-proof-worker": {
+      "types": "./game-proof-worker.d.ts",
+      "browser": "./dist/gameProofWorker.js",
+      "import": "./dist/gameProofWorker.js"
+    },
     "./game": {
       "types": "./game.d.ts",
       "browser": "./dist/game.js",
@@ -151,6 +161,9 @@
   },
   "typesVersions": {
     "*": {
+      "anonymous-ballot": [
+        "./anonymous-ballot.d.ts"
+      ],
       "nft": [
         "./nft.d.ts"
       ],
@@ -226,6 +239,9 @@
       "classed-race": [
         "./classed-race.d.ts"
       ],
+      "game-proof-worker": [
+        "./game-proof-worker.d.ts"
+      ],
       "game": [
         "./game.d.ts"
       ],
@@ -299,6 +315,9 @@
     "sorafs.d.ts",
     "crypto.d.ts",
     "index.d.ts",
+    "sccp-read.d.ts",
+    "anonymous-ballot.d.ts",
+    "kagemusha-wallet-read.d.ts",
     "repo-agreement.d.ts",
     "privacy-capabilities.d.ts",
     "bootle-lantern-issuance.d.ts",
@@ -323,6 +342,7 @@
     "race.d.ts",
     "classed-race.d.ts",
     "game.d.ts",
+    "game-proof-worker.d.ts",
     "game-resources.d.ts",
     "nft.d.ts",
     "petal.d.ts",
@@ -342,11 +362,14 @@
   "license": "Apache-2.0",
   "private": false,
   "dependencies": {
+    "@li0ard/gost": "0.3.4",
     "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "0.7.1",
     "@scure/bip39": "^2.4.0",
-    "buffer": "^6.0.3"
+    "buffer": "^6.0.3",
+    "sm-crypto-v2": "2.0.2"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

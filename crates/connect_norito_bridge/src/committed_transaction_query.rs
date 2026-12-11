@@ -5,7 +5,7 @@ use std::{num::NonZeroU64, ptr, slice};
 use iroha_crypto::{Algorithm, Hash, HashOf, Signature, SignatureOf};
 use iroha_data_model::{
     NetworkId,
-    account::AccountId,
+    account::{AccountAlgorithmError, AccountId},
     query::{
         CommittedTransaction, CommittedTxFilters, QueryItemKind, QueryRequest,
         QueryRequestWithAuthority, QuerySignature, QueryWithParams, SignedQuery,
@@ -34,11 +34,16 @@ pub(crate) fn exact_query_payload(
     if creation_time_ms == 0 || nonce == [0; 32] {
         return Err("query creation time and nonce must be nonzero".into());
     }
-    let signer = authority
-        .try_signatory()
-        .ok_or("query authority must have one signer")?;
-    if signer.algorithm() != Algorithm::Ed25519 {
-        return Err("query signer must be Ed25519".into());
+    // The signer's algorithm is read from the authority's curve, not from a
+    // key in the ID (`specs/account_id_commitment.md` section 6.2).
+    match authority.single_key_algorithm() {
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err("query authority must have one signer".into());
+        }
+        Ok(Algorithm::Ed25519) => {}
+        Ok(_) | Err(AccountAlgorithmError::UnassignedCurve(_)) => {
+            return Err("query signer must be Ed25519".into());
+        }
     }
     let predicate = CompoundPredicate::<CommittedTransaction>::from_filters(CommittedTxFilters {
         authority_eq: Some(authority.clone()),
@@ -335,6 +340,33 @@ mod tests {
         assert!(finalize_query(altered_transaction, signature.payload()).is_err());
         assert!(
             exact_query_payload(network, account, transaction_hash, 1_234_567, [0; 32]).is_err()
+        );
+    }
+
+    #[test]
+    fn exact_wallet_query_requires_one_ed25519_signer() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let (key, network, _, transaction_hash) = fixture();
+        let member = MultisigMember::new(key.public_key().clone(), 1).unwrap();
+        let multisig = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+        assert_eq!(
+            exact_query_payload(network, multisig, transaction_hash, 1_234_567, [0x79; 32])
+                .err()
+                .as_deref(),
+            Some("query authority must have one signer")
+        );
+        let secp256k1 = KeyPair::try_from_seed(vec![0x44; 32], Algorithm::Secp256k1).unwrap();
+        assert_eq!(
+            exact_query_payload(
+                network,
+                AccountId::new(secp256k1.public_key().clone()),
+                transaction_hash,
+                1_234_567,
+                [0x79; 32],
+            )
+            .err()
+            .as_deref(),
+            Some("query signer must be Ed25519")
         );
     }
 }

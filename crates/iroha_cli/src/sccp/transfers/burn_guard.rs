@@ -2,7 +2,7 @@
 
 use super::*;
 use iroha::data_model::{
-    account::{AccountId, controller::AccountController},
+    account::{AccountClass, AccountId},
     crypto_admission_policy::CryptoAdmissionPolicyV1,
     parameter::Parameters,
     prelude::FindParameters,
@@ -69,20 +69,26 @@ fn require_controller(recipient: &[u8], policy: &CryptoAdmissionPolicyV1) -> Res
         address.canonical_bytes()? == recipient,
         "recipient is not canonical"
     );
-    let check = |key: &iroha_crypto::PublicKey| -> Result<()> {
-        let algorithm = key.try_algorithm()?;
+    let check = |algorithm: iroha_crypto::Algorithm| -> Result<()> {
         ensure!(
             policy.allows(algorithm),
             "recipient signing algorithm is not admitted"
         );
         Ok(())
     };
-    match account.controller() {
-        AccountController::Single(key) => check(key)?,
-        AccountController::Multisig(policy) => {
-            for member in policy.members() {
-                check(member.public_key())?;
+    match account.class() {
+        // TODO(account-id cutover): a multisig recipient's member algorithms are
+        // not in its ID; they come from the recipient's controller record.
+        AccountClass::Multisig => {
+            let members = account
+                .multisig_policy()
+                .ok_or_else(|| eyre!("multisig recipient has no controller policy"))?;
+            for member in members.members() {
+                check(member.public_key().try_algorithm()?)?;
             }
+        }
+        AccountClass::SingleKey | AccountClass::Protocol => {
+            check(account.single_key_algorithm()?)?;
         }
     }
     Ok(account)
@@ -93,19 +99,24 @@ fn weak_subjectivity_bound(
     client: &SccpLightClientV1,
     newest: &SccpLcConsensusSetV1,
 ) -> Result<u64> {
-    if client.params.network != SccpNetworkV1::TonMainnet {
+    if !client.params.network.is_ton() {
         return Ok(client.params.ws_bound_ms);
     }
-    let SccpLcSetDataV1::Ton(epoch) = SccpLcSetDataV1::from_frame(&newest.set_bytes)? else {
+    let set = SccpLcSetDataV1::from_frame(&newest.set_bytes)?;
+    set.expect_network(client.params.network)?;
+    let (SccpLcSetDataV1::Ton(epoch) | SccpLcSetDataV1::TonTestnet(epoch)) = set else {
         return Err(eyre!("TON light client retains another signing-set family"));
     };
     ensure!(
         u64::from(epoch.key_block_seqno) == newest.set_id,
         "TON signing set identity mismatch"
     );
+    let profile = profiles
+        .ton_for(client.params.network)
+        .ok_or_else(|| eyre!("missing TON profile"))?;
     u64::from(epoch.stake_held_for)
         .checked_mul(1000)
-        .and_then(|held| held.checked_sub(profiles.ton.freshness_margin_ms))
+        .and_then(|held| held.checked_sub(profile.freshness_margin_ms))
         .filter(|bound| *bound > 0)
         .ok_or_else(|| eyre!("TON retained stake does not cover its freshness margin"))
 }

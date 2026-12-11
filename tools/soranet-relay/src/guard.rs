@@ -576,14 +576,14 @@ mod tests {
     };
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
-    use tempfile::NamedTempFile;
     struct SnapshotFixture {
         config: GuardDirectoryConfig,
         relay_id: [u8; 32],
         descriptor_commit: [u8; 32],
         at_unix: i64,
         valid_until_unix: i64,
-        _temp: NamedTempFile,
+        snapshot_file: NamedTempFile,
+        _directory: tempfile::TempDir,
     }
     #[test]
     fn load_guard_entry_validates_snapshot() {
@@ -605,7 +605,7 @@ mod tests {
     fn load_guard_entry_rejects_oversized_snapshot_before_decode() {
         let fixture = snapshot_fixture();
         fixture
-            ._temp
+            .snapshot_file
             .as_file()
             .set_len(
                 u64::try_from(GUARD_DIRECTORY_SNAPSHOT_MAX_BYTES_V1)
@@ -640,7 +640,10 @@ mod tests {
             fixture.at_unix,
         )
         .expect_err("mismatched descriptor commit should fail validation");
-        matches!(err, GuardDirectoryError::DescriptorCommitMismatch { .. });
+        assert!(matches!(
+            err,
+            GuardDirectoryError::DescriptorCommitMismatch { .. }
+        ));
     }
     #[test]
     fn load_guard_entry_rejects_invalid_expected_digest_without_panic() {
@@ -955,10 +958,10 @@ mod tests {
             GuardDirectorySnapshotV2::inspect_bytes(&snapshot_bytes).expect("snapshot decodes");
         let err = verify_guard_pinning_proof(&snapshot, &proof)
             .expect_err("descriptor mismatch must be rejected");
-        matches!(
+        assert!(matches!(
             err,
             GuardPinningProofValidationError::DescriptorCommitMismatch { .. }
-        );
+        ));
     }
     fn empty_guard_pinning_proof() -> GuardPinningProof {
         GuardPinningProof {
@@ -1053,7 +1056,8 @@ mod tests {
         let bytes = snapshot
             .to_bytes()
             .expect("guard directory snapshot encodes");
-        let mut temp = NamedTempFile::new().expect("temp file");
+        let directory = crate::tests::private_test_tempdir_in(std::env::temp_dir());
+        let mut temp = NamedTempFile::new_in(directory.path()).expect("temp file");
         temp.write_all(&bytes).expect("write snapshot");
         let config = GuardDirectoryConfig {
             snapshot_path: temp.path().to_path_buf(),
@@ -1066,7 +1070,8 @@ mod tests {
             descriptor_commit,
             at_unix: snapshot.valid_after_unix,
             valid_until_unix: snapshot.valid_until_unix,
-            _temp: temp,
+            snapshot_file: temp,
+            _directory: directory,
         }
     }
     #[allow(clippy::too_many_arguments)]

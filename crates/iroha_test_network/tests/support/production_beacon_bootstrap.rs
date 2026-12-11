@@ -1015,6 +1015,8 @@ async fn spawn_provider_broker(
         .ok_or_else(|| eyre!("stock broker stdin handoff absent"))?;
     stdin.write_all(credentials).await?;
     stdin.shutdown().await?;
+    // The broker waits for EOF before it publishes readiness.
+    drop(stdin);
     let mut stdout = child
         .stdout
         .take()

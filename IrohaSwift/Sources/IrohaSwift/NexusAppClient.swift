@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 public let NexusSignatureAlgorithmEd25519 = "ed25519"
 
@@ -178,7 +177,7 @@ public struct NexusSignableTransaction: Sendable {
                 payloadHashHex: String,
                 authority: String,
                 signingPublicKey: Data,
-                signatureAlgorithm: String = NexusSignatureAlgorithmEd25519) {
+                signatureAlgorithm: String) {
         self.payloadBytes = payloadBytes
         self.payloadHashHex = payloadHashHex
         self.authority = authority
@@ -201,7 +200,7 @@ public struct NexusWalletSignature: Sendable {
     public let signature: Data
     public let algorithm: String
 
-    public init(signature: Data, algorithm: String = NexusSignatureAlgorithmEd25519) {
+    public init(signature: Data, algorithm: String) {
         self.signature = signature
         self.algorithm = algorithm
     }
@@ -360,40 +359,14 @@ public struct SwiftNexusTransactionCodec: NexusTransactionCodec {
 
     public func finalizeSignedTransaction(signable: NexusSignableTransaction,
                                           signature: NexusWalletSignature) throws -> SignedTransactionEnvelope {
-        var signedTransaction = CompactNoritoWriter()
-        signedTransaction.writeField(Self.encodeSignatureOf(signature.signature))
-        signedTransaction.writeField(signable.payloadBytes)
-        signedTransaction.writeField(Data([0]))
-        let signedBytes = signedTransaction.data
-        let transactionHash = IrohaHash.hash(
-            Self.encodeTransactionEntrypoint(signable.payloadBytes)
+        let envelope = SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: signable.payloadBytes, signature: signature.signature
         )
-        var versioned = Data([1])
-        versioned.append(signedBytes)
-        return SignedTransactionEnvelope(norito: versioned,
-                                         signedTransaction: signedBytes,
-                                         payload: signable.payloadBytes,
-                                         transactionHash: transactionHash)
-    }
-
-    private static func encodeTransactionEntrypoint(_ transactionPayload: Data) -> Data {
-        var entrypoint = CompactNoritoWriter()
-        entrypoint.writeUInt32LE(0)
-        entrypoint.writeField(transactionPayload)
-        return entrypoint.data
-    }
-
-    private static func encodeSignatureOf(_ signature: Data) -> Data {
-        var writer = CompactNoritoWriter()
-        writer.writeField(encodeSignature(signature))
-        return writer.data
-    }
-
-    private static func encodeSignature(_ signature: Data) -> Data {
-        var writer = CompactNoritoWriter()
-        writer.writeUInt64LE(UInt64(signature.count))
-        writer.writeByteFields(signature)
-        return writer.data
+        guard NoritoNativeBridge.shared.decodeSignedTransaction(envelope.norito) != nil else {
+            throw NexusAppError(code: "invalid_signature", message: "Wallet response cannot form a canonical signed transaction.")
+        }
+        return SignedTransactionEnvelope(norito: envelope.norito, signedTransaction: envelope.signedTransaction,
+                                         payload: signable.payloadBytes, transactionHash: envelope.transactionHash)
     }
 }
 
@@ -453,7 +426,7 @@ public final class NexusAppClient {
                 }
             }
         }
-        let signingPublicKey = try requireAccountSigningKey(
+        let controller = try requireAccountSigningKey(
             approved.accountID,
             context: "Wallet approval account",
             sources: [
@@ -463,9 +436,9 @@ public final class NexusAppClient {
             ]
         )
         let approvedSession = session.withApproval(account: approved.accountID,
-                                                   signingPublicKey: signingPublicKey)
+                                                   signingPublicKey: controller.publicKey)
         return NexusApprovedAccount(accountID: approved.accountID,
-                                    signingPublicKey: signingPublicKey,
+                                    signingPublicKey: controller.publicKey,
                                     session: approvedSession)
     }
 
@@ -484,7 +457,7 @@ public final class NexusAppClient {
                                       context: "Transfer destination account")
         try requireCanonicalAccountID(Self.sourceAssetOwner(input.sourceAssetID),
                                       context: "Transfer source asset owner")
-        let signingPublicKey = try requireAccountSigningKey(
+        let controller = try requireAccountSigningKey(
             authority,
             context: "Transfer authority",
             sources: [
@@ -500,7 +473,7 @@ public final class NexusAppClient {
             destinationAccountID: input.destinationAccountID,
             feePayment: input.feePayment,
             authority: authority,
-            signingPublicKey: signingPublicKey,
+            signingPublicKey: controller.publicKey,
             creationTimeMs: input.creationTimeMs,
             ttlMs: input.ttlMs,
             nonce: input.nonce,
@@ -512,7 +485,8 @@ public final class NexusAppClient {
         let signable = NexusSignableTransaction(payloadBytes: payloadBytes,
                                                 payloadHashHex: IrohaHash.hash(payloadBytes).hexLowercase(),
                                                 authority: authority,
-                                                signingPublicKey: signingPublicKey)
+                                                signingPublicKey: controller.publicKey,
+                                                signatureAlgorithm: controller.algorithm.wireName)
         return NexusTransferDraft(input: normalized, signable: signable)
     }
 
@@ -542,7 +516,7 @@ public final class NexusAppClient {
                 )
             }
         }
-        _ = try requireAccountSigningKey(
+        let controller = try requireAccountSigningKey(
             signable.authority,
             context: "Signable authority",
             sources: [
@@ -551,19 +525,18 @@ public final class NexusAppClient {
                 ("Config signingPublicKey", config.signingPublicKey),
             ]
         )
-        try ensureEd25519(signable.signatureAlgorithm)
+        try requireSignableAuthority(signable, controller: controller)
         let signature = try await connectTransport.requestSignature(session: session,
                                                                     signable: signable,
                                                                     config: config)
-        try ensureEd25519(signature.algorithm)
-        try validateEd25519Signature(signature.signature)
-        return NexusWalletSignature(signature: signature.signature)
+        try verifyWalletTransactionSignature(signature, controller: controller, payload: signable.payloadBytes)
+        return signature
     }
 
     public func finalizeAndSubmit(signable: NexusSignableTransaction,
                                   signature: NexusWalletSignature,
                                   options: NexusFinalizeOptions = NexusFinalizeOptions()) async throws -> NexusTransferReceipt {
-        _ = try requireAccountSigningKey(
+        let controller = try requireAccountSigningKey(
             signable.authority,
             context: "Signable authority",
             sources: [
@@ -571,13 +544,8 @@ public final class NexusAppClient {
                 ("Config signingPublicKey", config.signingPublicKey),
             ]
         )
-        try ensureEd25519(signable.signatureAlgorithm)
-        try ensureEd25519(signature.algorithm)
-        try validateEd25519PublicKey(signable.signingPublicKey)
-        try validateEd25519Signature(signature.signature)
-        try validateEd25519SignatureForPayload(publicKey: signable.signingPublicKey,
-                                               payloadBytes: signable.payloadBytes,
-                                               signature: signature.signature)
+        try requireSignableAuthority(signable, controller: controller)
+        try verifyWalletTransactionSignature(signature, controller: controller, payload: signable.payloadBytes)
         let envelope = try transactionCodec.finalizeSignedTransaction(signable: signable,
                                                                       signature: signature)
         guard let toriiSubmitter else {
@@ -645,7 +613,7 @@ public final class NexusAppClient {
             throw NexusAppError(code: "approval_account_mismatch",
                                 message: "Transfer authority does not match the approved wallet account.")
         }
-        let signingPublicKey = try requireAccountSigningKey(
+        let controller = try requireAccountSigningKey(
             authority,
             context: "Transfer authority",
             sources: [
@@ -655,7 +623,7 @@ public final class NexusAppClient {
             ]
         )
         let draft = try buildTransferDraft(input: input.with(authority: authority,
-                                                            signingPublicKey: signingPublicKey))
+                                                            signingPublicKey: controller.publicKey))
         let walletSignature = try await requestSignature(session: session, signable: draft.signable)
         return try await finalizeAndSubmit(signable: draft.signable,
                                            signature: walletSignature,
@@ -693,7 +661,7 @@ public final class NexusAppClient {
         _ accountID: String,
         context: String,
         sources: [(String, Data?)]
-    ) throws -> Data {
+    ) throws -> AccountAddress.ControllerInfo {
         try requireCanonicalAccountID(accountID, context: context)
         let address: AccountAddress
         do {
@@ -704,22 +672,23 @@ public final class NexusAppClient {
         } catch {
             throw NexusAppError(
                 code: "missing_signing_public_key",
-                message: "\(context) must encode one Ed25519 controller."
+                message: "\(context) must encode a single signing key."
             )
         }
-        guard let controller = address.singleControllerInfo(),
-              controller.algorithm == .ed25519 else {
+        guard let controller = AccountIdCodec.singleKey(of: address) else {
             throw NexusAppError(
                 code: "missing_signing_public_key",
-                message: "\(context) must encode one Ed25519 controller."
+                message: "\(context) must encode a single signing key."
             )
         }
-        try validateEd25519PublicKey(controller.publicKey)
         var supplied = false
         for (field, value) in sources {
             guard let value else { continue }
             supplied = true
-            try validateEd25519PublicKey(value)
+            guard value.count == controller.publicKey.count else {
+                throw NexusAppError(code: "invalid_signing_public_key",
+                                    message: "\(field) has the wrong length for the account controller.")
+            }
             guard value == controller.publicKey else {
                 throw NexusAppError(
                     code: "approval_account_mismatch",
@@ -733,7 +702,21 @@ public final class NexusAppClient {
                 message: "\(context) did not provide a signing public key."
             )
         }
-        return controller.publicKey
+        return controller
+    }
+
+    private func requireSignableAuthority(_ signable: NexusSignableTransaction,
+                                          controller: AccountAddress.ControllerInfo) throws {
+        try requireSignatureAlgorithm(signable.signatureAlgorithm, controller.algorithm)
+        guard config.authority == nil || config.authority == signable.authority else {
+            throw NexusAppError(code: "approval_account_mismatch", message: "Signable authority differs from the configured authority.")
+        }
+        guard signable.payloadHashHex == IrohaHash.hash(signable.payloadBytes).hexLowercase() else {
+            throw NexusAppError(code: "invalid_signature", message: "Transaction payload hash does not match its bytes.")
+        }
+        try SwiftNexusTransferPayloadEncoder.requireIdentity(in: signable.payloadBytes,
+                                                            authority: signable.authority,
+                                                            config: config)
     }
 
     private static func sourceAssetOwner(_ sourceAssetID: String) throws -> String {
@@ -877,6 +860,15 @@ private enum SwiftNexusTransferPayloadEncoder {
         return instruction.data
     }
 
+    static func requireIdentity(in payload: Data, authority: String, config: NexusAppConfig) throws {
+        var reader = CanonicalNoritoReader(data: payload)
+        guard try reader.readCompactField() == encodeNetworkId(config.networkId),
+              try reader.readCompactField() == encodeAccountId(authority, accountChainDiscriminant: config.accountChainDiscriminant) else {
+            throw NexusAppError(code: "approval_account_mismatch",
+                                message: "Transaction payload does not match the authorized account and network.")
+        }
+    }
+
     private static func encodeNetworkId(_ value: NetworkId) -> Data {
         var writer = CompactNoritoWriter()
         writer.writeUInt32LE(0)
@@ -900,7 +892,7 @@ private enum SwiftNexusTransferPayloadEncoder {
                 .elementsEqual(trimmed.utf8) else {
                 throw CanonicalNoritoError.invalidAccountId(value)
             }
-            return try address.compactNoritoAccountControllerPayload()
+            return try AccountIdCodec.encode(address)
         } catch {
             throw CanonicalNoritoError.invalidAccountId(value)
         }
@@ -982,45 +974,23 @@ private enum SwiftNexusTransferPayloadEncoder {
 
 }
 
-private func ensureEd25519(_ algorithm: String) throws {
-    guard algorithm.allSatisfy({ scalar in
-        guard let ascii = scalar.asciiValue else { return false }
-        return ascii >= 0x20 && ascii <= 0x7E
-    }), algorithm == NexusSignatureAlgorithmEd25519 || algorithm == "0" else {
+private func requireSignatureAlgorithm(_ label: String, _ expected: SigningAlgorithm) throws {
+    guard label == expected.wireName else {
         throw NexusAppError(code: "unsupported_signature_algorithm",
-                            message: "Nexus App Facade V1 supports Ed25519 signatures only.")
+                            message: "Signature algorithm must match the authority's registered algorithm.")
     }
 }
 
-private func validateEd25519PublicKey(_ publicKey: Data) throws {
-    guard publicKey.count == 32 else {
-        throw NexusAppError(code: "invalid_signing_public_key",
-                            message: "Ed25519 signing public key must be 32 bytes.")
-    }
-}
-
-private func validateEd25519Signature(_ signature: Data) throws {
-    guard signature.count == 64 else {
+private func verifyWalletTransactionSignature(_ signature: NexusWalletSignature,
+                                              controller: AccountAddress.ControllerInfo,
+                                              payload: Data) throws {
+    try requireSignatureAlgorithm(signature.algorithm, controller.algorithm)
+    guard NoritoNativeBridge.shared.verifyDetached(algorithm: controller.algorithm,
+                                                  publicKey: controller.publicKey,
+                                                  message: IrohaHash.hash(payload),
+                                                  signature: signature.signature) == true else {
         throw NexusAppError(code: "invalid_signature",
-                            message: "Ed25519 signature must be 64 bytes.")
-    }
-}
-
-private func validateEd25519SignatureForPayload(publicKey: Data,
-                                                payloadBytes: Data,
-                                                signature: Data) throws {
-    do {
-        let key = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
-        let message = IrohaHash.hash(payloadBytes)
-        guard key.isValidSignature(signature, for: message) else {
-            throw NexusAppError(code: "invalid_signature",
-                                message: "Ed25519 signature does not verify for the signable payload.")
-        }
-    } catch let error as NexusAppError {
-        throw error
-    } catch {
-        throw NexusAppError(code: "invalid_signature",
-                            message: "Ed25519 signature does not verify for the signable payload.")
+                            message: "Wallet signature does not verify for this authority and transaction payload.")
     }
 }
 

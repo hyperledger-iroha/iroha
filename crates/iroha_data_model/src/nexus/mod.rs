@@ -31,12 +31,14 @@ mod axt;
 mod committee;
 mod committee_status;
 mod compliance;
+mod dataspace_retirement;
 mod endorsement;
 mod fee_sponsor_program;
 mod manifest;
 mod native_lane_manifest;
 mod privacy;
 mod private_settlement;
+mod private_swap;
 mod relay;
 mod runtime_catalog;
 pub use amx_context::*;
@@ -44,6 +46,7 @@ pub use axt::*;
 pub use committee::*;
 pub use committee_status::*;
 pub use compliance::*;
+pub use dataspace_retirement::*;
 pub use endorsement::*;
 pub use fee_sponsor_program::*;
 pub use manifest::*;
@@ -52,6 +55,9 @@ pub use privacy::*;
 #[cfg(test)]
 pub(crate) use private_settlement::tests::measured_receipt as measured_private_settlement_receipt;
 pub use private_settlement::*;
+#[cfg(test)]
+pub(crate) use private_swap::tests::fixtures as private_swap_fixtures;
+pub use private_swap::*;
 pub mod portfolio;
 pub use portfolio::*;
 pub mod staking;
@@ -2141,7 +2147,12 @@ mod tests {
                 "non-canonical manifest policy `{retired_alias}` must fail closed"
             );
         }
-        for retired_alias in ["MerkleSha256", "merkle-sha256", "MERKLE_SHA256"] {
+        for retired_alias in [
+            "SorafsPorBlake3",
+            "sorafs-por-blake3",
+            "SORAFS_POR_BLAKE3",
+            "merkle_sha256",
+        ] {
             assert!(
                 retired_alias.parse::<DaProofScheme>().is_err(),
                 "non-canonical proof scheme `{retired_alias}` must fail closed"
@@ -2704,7 +2715,7 @@ mod tests {
             governance: Some("governance-v2".into()),
             settlement: Some("settlement-v3".into()),
             storage: LaneStorageProfile::SplitReplica,
-            proof_scheme: DaProofScheme::MerkleSha256,
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
             manifest_policy: DaManifestPolicy::Strict,
             confidential_compute: None,
             scheduler: Some(LaneSchedulerPolicy::new(

@@ -742,6 +742,22 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
     }
     assert_eq!(queue.queued_len(), cap + 2);
     let budget = usize::try_from(INCLUDABLE).unwrap();
+    for (input_limit, merged, expected_fresh) in [(1, 0, 1), (4, 2, 2), (1, 3, 0)] {
+        let fresh = select_with_input_limit(
+            &chain.state().view(),
+            &queue,
+            budget,
+            input_limit,
+            &MergeProposal {
+                transactions: merged,
+                ..MergeProposal::default()
+            },
+            iroha_primitives::time::TimeSource::new_system().now(),
+        )
+        .unwrap();
+        assert_eq!(fresh.len(), expected_fresh);
+        assert_eq!(queue.queued_len(), cap + 2);
+    }
     assert_eq!(
         select(
             &chain.state().view(),

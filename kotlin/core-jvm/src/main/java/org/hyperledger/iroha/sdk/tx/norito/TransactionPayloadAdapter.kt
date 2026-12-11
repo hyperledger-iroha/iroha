@@ -8,17 +8,13 @@ import org.hyperledger.iroha.sdk.privacy.PrivacyNativeBridge
 import java.math.BigInteger
 import java.util.LinkedHashMap
 import java.util.Optional
-import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
-import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
-import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
-import org.hyperledger.iroha.sdk.address.PublicKeyPayload
-import org.hyperledger.iroha.sdk.address.algorithmForCurveId
-import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
-import org.hyperledger.iroha.sdk.address.decodeCompactPublicKeyPayload
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
+import org.hyperledger.iroha.sdk.address.AccountIdController
 import org.hyperledger.iroha.sdk.core.model.ContractInvocation
+import org.hyperledger.iroha.sdk.core.model.DenseWirePayload
 import org.hyperledger.iroha.sdk.core.model.Executable
 import org.hyperledger.iroha.sdk.core.model.ExecutableBatchItem
 import org.hyperledger.iroha.sdk.core.model.FeeChargeKind
@@ -49,6 +45,7 @@ import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoEncoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
+import org.hyperledger.iroha.sdk.norito.WireLayout
 import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
 
 internal class TransactionPayloadAdapter private constructor(
@@ -64,6 +61,7 @@ internal class TransactionPayloadAdapter private constructor(
 
     private fun encodePayload(encoder: NoritoEncoder, value: TransactionPayload, normalized: Boolean) {
         withChainContext(chainDiscriminant) {
+            requireDenseWithoutAttachments(encoder, value)
             if (!normalized) validateSignedAttachments(value)
             if (!normalized) when (val executable = value.executable) {
                 is Executable.Instructions -> executable.instructions.forEach {
@@ -100,6 +98,7 @@ internal class TransactionPayloadAdapter private constructor(
     /** Re-encode a payload decoded only by the closed canonical-byte inspector below. */
     private fun encodeCanonicalInspection(encoder: NoritoEncoder, value: TransactionPayload) {
         withChainContext(chainDiscriminant) {
+            requireDenseWithoutAttachments(encoder, value)
             validateSignedAttachments(value)
             require(!value.executable.requiresTransactionGasLimit() || value.feePayment.gasLimit != null) {
                 "feePayment.gasLimit is required for IVM and contract-call executables"
@@ -170,8 +169,13 @@ internal class TransactionPayloadAdapter private constructor(
 
     private class InspectionInstructionAdapter(private val networkId: NetworkId) : TypeAdapter<InstructionBox> {
         override fun encode(encoder: NoritoEncoder, value: InstructionBox) {
+            // Typed checks read the instruction's frame, which every layout's envelope derives
+            // from; an opaque dense envelope has no frame and is left to the envelope writer.
             val wire = value.payload as? WirePayload
-                ?: throw IllegalArgumentException("Instruction payload must be wire-framed")
+            if (wire == null) {
+                encodeWireInstruction(encoder, value)
+                return
+            }
             when (wire.wireName) {
                 "iroha.privacy.submit_proof.v1" -> {
                     // Inspect every generic submission even with no attachments. This refuses
@@ -204,7 +208,9 @@ internal class TransactionPayloadAdapter private constructor(
 
             val metadata = LinkedHashMap(decodeSizedField(decoder, METADATA_ADAPTER))
             val attachments: Optional<SignedAttachmentsV1> =
-                decodeBoundedSizedField(decoder, ATTACHMENTS_OPTION_ADAPTER,
+                decodeBoundedSizedField(
+                    decoder,
+                    if (decoder.denseLayoutActive()) DENSE_ATTACHMENTS_OPTION_ADAPTER else ATTACHMENTS_OPTION_ADAPTER,
                     SignedAttachmentLimitsV1.MAX_FRAME_BYTES.toLong(), "signed attachments")
 
             TransactionPayload(
@@ -619,7 +625,7 @@ internal class TransactionPayloadAdapter private constructor(
         }
 
         override fun decode(decoder: NoritoDecoder): List<ByteArray> {
-            val countValue = decoder.readLength(false)
+            val countValue = decoder.readCount()
             require(countValue in 1L..LanePrivacyMerkleWitness.MAX_DEPTH.toLong()) {
                 "lane privacy audit path depth must be between 1 and ${LanePrivacyMerkleWitness.MAX_DEPTH}"
             }
@@ -994,6 +1000,7 @@ internal class TransactionPayloadAdapter private constructor(
         override fun decode(decoder: NoritoDecoder): InstructionBox {
             val payload = decoder.readBytes(decoder.remaining())
             require(payload.isNotEmpty()) { "Instruction payload must not be empty" }
+            if (decoder.denseLayoutActive()) return decodeDenseWireInstruction(payload, decoder.flags)
             return tryDecodeWireInstruction(payload, decoder.flags)
                 ?: throw IllegalArgumentException("Instruction payload must be wire-framed")
         }
@@ -1050,7 +1057,7 @@ internal class TransactionPayloadAdapter private constructor(
         }
 
         override fun decode(decoder: NoritoDecoder): ByteArray {
-            val length = decoder.readLength(false)
+            val length = decoder.readCount()
             require(length in 0L..ContractInvocation.MAX_ARGUMENT_BYTES.toLong()) {
                 "Contract argument record exceeds ${ContractInvocation.MAX_ARGUMENT_BYTES} bytes"
             }
@@ -1122,9 +1129,13 @@ internal class TransactionPayloadAdapter private constructor(
         }
     }
 
+    /**
+     * A transaction `AccountId` as canonical I105 text on the configured chain. [AccountIdCodec]
+     * owns the wire form and every read out of the account.
+     */
     private class AccountIdAdapter : TypeAdapter<String> {
         override fun encode(encoder: NoritoEncoder, value: String) {
-            CONTROLLER_ADAPTER.encode(encoder, parseAuthority(value))
+            AccountIdCodec.encode(encoder, parseAuthority(value))
         }
 
         override fun decode(decoder: NoritoDecoder): String {
@@ -1133,182 +1144,26 @@ internal class TransactionPayloadAdapter private constructor(
         }
 
         companion object {
-            private const val SINGLE_CONTROLLER_TAG = 0L
-            private const val MULTISIG_CONTROLLER_TAG = 1L
-            private val CONTROLLER_ADAPTER: TypeAdapter<ControllerPayload> = AccountControllerAdapter()
-            private val MULTISIG_POLICY_ADAPTER: TypeAdapter<MultisigPolicyPayload> = MultisigPolicyNoritoAdapter()
-            private val MULTISIG_MEMBER_ADAPTER: TypeAdapter<MultisigMemberPayload> = MultisigMemberNoritoAdapter()
-            private val MULTISIG_MEMBER_LIST_ADAPTER: TypeAdapter<List<MultisigMemberPayload>> =
-                NoritoAdapters.sequence(MULTISIG_MEMBER_ADAPTER)
+            fun decodePayload(payload: ByteArray, flags: Int): String =
+                renderAuthority(AccountIdCodec.decodePayload(payload, flags))
 
-            fun decodePayload(payload: ByteArray, flags: Int): String {
-                val decoder = NoritoDecoder(payload, flags)
-                val controller = decodeControllerPayload(decoder)
-                require(decoder.remaining() == 0) { "Trailing bytes after authority payload" }
-                return renderAuthority(controller)
-            }
-
-            private fun decodeControllerPayload(decoder: NoritoDecoder): ControllerPayload {
-                val controllerTag = ENUM_TAG_ADAPTER.decode(decoder)
-                return when (controllerTag) {
-                    SINGLE_CONTROLLER_TAG -> {
-                        val publicKeyPayload = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER)
-                        ControllerPayload.single(publicKeyPayload)
-                    }
-                    MULTISIG_CONTROLLER_TAG -> {
-                        val policy = decodeSizedField(decoder, MULTISIG_POLICY_ADAPTER)
-                        ControllerPayload.multisig(policy)
-                    }
-                    else -> throw IllegalArgumentException("Unsupported AccountController tag: $controllerTag")
-                }
-            }
-
-            private fun parseAuthority(authority: String): ControllerPayload {
+            private fun parseAuthority(authority: String): AccountIdController {
                 val canonicalAuthority = requireCanonicalI105Address(authority, "authority")
                 val parsed = try {
-                    AccountAddress.parseEncoded(
-                        canonicalAuthority,
-                        requiredChainDiscriminant(),
-                    )
+                    AccountIdCodec.parse(canonicalAuthority, requiredChainDiscriminant())
                 } catch (e: AccountAddressException) {
                     throw IllegalArgumentException("authority must use canonical I105 encoding", e)
                 }
-                return parseAddressToController(parsed)
+                return AccountIdCodec.controllerOf(parsed)
             }
 
-            private fun parseAddressToController(address: AccountAddress): ControllerPayload {
-                try {
-                    val singlePayload = address.singleKeyPayload()
-                    if (singlePayload != null) {
-                        val publicKeyPayload = compactPublicKeyPayload(singlePayload.curveId, singlePayload.publicKey)
-                        return ControllerPayload.single(publicKeyPayload)
-                    }
-                    val multisigPayload = address.multisigPolicyPayload()
-                    if (multisigPayload != null) {
-                        return ControllerPayload.multisig(multisigPayload)
-                    }
-                } catch (e: AccountAddressException) {
-                    throw IllegalArgumentException(
-                        "Failed to extract controller from canonical I105 account id",
-                        e,
-                    )
-                }
-                throw IllegalArgumentException(
-                    "Address contains neither single-key nor multisig controller"
-                )
-            }
-
-            private fun renderAuthority(controller: ControllerPayload): String {
-                if (controller.isSingle) {
-                    val publicKeyPayload = controller.publicKeyPayload()
-                    val payload = decodeCompactPublicKeyPayload(publicKeyPayload)
-                        ?: throw IllegalArgumentException("Invalid single-key AccountController payload")
-                    return renderSingleAuthority(payload)
-                }
-                return renderMultisigAuthority(controller.multisigPolicy!!)
-            }
-
-            private fun renderSingleAuthority(payload: PublicKeyPayload): String {
-                val algorithm = algorithmForCurveId(payload.curveId)
-                    ?: throw IllegalArgumentException(
-                        "Unsupported curve id in AccountController payload: ${payload.curveId}"
-                    )
+            private fun renderAuthority(controller: AccountIdController): String {
+                val account = AccountIdCodec.accountOf(controller)
                 return try {
-                    val address = AccountAddress.fromAccount(payload.keyBytes, algorithm)
-                    address.toI105(requiredChainDiscriminant())
+                    account.toI105(requiredChainDiscriminant())
                 } catch (e: AccountAddressException) {
-                    throw IllegalArgumentException("Invalid single-key AccountController payload", e)
+                    throw IllegalArgumentException("Invalid AccountController payload", e)
                 }
-            }
-
-            private fun renderMultisigAuthority(policy: MultisigPolicyPayload): String {
-                try {
-                    val address = AccountAddress.fromMultisigPolicy(policy)
-                    return address.toI105(requiredChainDiscriminant())
-                } catch (ex: AccountAddressException) {
-                    throw IllegalArgumentException("Invalid multisig policy for AccountId", ex)
-                }
-            }
-        }
-
-        private class ControllerPayload private constructor(
-            publicKeyPayload: ByteArray?,
-            val multisigPolicy: MultisigPolicyPayload?,
-        ) {
-            private val publicKeyPayload: ByteArray? = publicKeyPayload?.copyOf()
-
-            val isSingle: Boolean get() = multisigPolicy == null
-
-            fun publicKeyPayload(): ByteArray = publicKeyPayload!!.copyOf()
-
-            companion object {
-                fun single(publicKeyPayload: ByteArray): ControllerPayload {
-                    require(publicKeyPayload.isNotEmpty()) { "public key payload must not be empty" }
-                    return ControllerPayload(publicKeyPayload, null)
-                }
-
-                fun multisig(multisigPolicy: MultisigPolicyPayload): ControllerPayload =
-                    ControllerPayload(null, multisigPolicy)
-            }
-        }
-
-        private class AccountControllerAdapter : TypeAdapter<ControllerPayload> {
-            override fun encode(encoder: NoritoEncoder, value: ControllerPayload) {
-                if (value.isSingle) {
-                    ENUM_TAG_ADAPTER.encode(encoder, SINGLE_CONTROLLER_TAG)
-                    encodeSizedField(encoder, BYTE_VECTOR_ADAPTER, value.publicKeyPayload())
-                    return
-                }
-                ENUM_TAG_ADAPTER.encode(encoder, MULTISIG_CONTROLLER_TAG)
-                encodeSizedField(encoder, MULTISIG_POLICY_ADAPTER, value.multisigPolicy!!)
-            }
-
-            override fun decode(decoder: NoritoDecoder): ControllerPayload {
-                val controllerTag = ENUM_TAG_ADAPTER.decode(decoder)
-                val controller = when (controllerTag) {
-                    SINGLE_CONTROLLER_TAG -> {
-                        val publicKeyPayload = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER)
-                        ControllerPayload.single(publicKeyPayload)
-                    }
-                    MULTISIG_CONTROLLER_TAG -> {
-                        val policy = decodeSizedField(decoder, MULTISIG_POLICY_ADAPTER)
-                        ControllerPayload.multisig(policy)
-                    }
-                    else -> throw IllegalArgumentException("Unsupported AccountController tag: $controllerTag")
-                }
-                require(decoder.remaining() == 0) { "Trailing bytes after AccountController payload" }
-                return controller
-            }
-        }
-
-        private class MultisigPolicyNoritoAdapter : TypeAdapter<MultisigPolicyPayload> {
-            override fun encode(encoder: NoritoEncoder, value: MultisigPolicyPayload) {
-                UINT8_ADAPTER.encode(encoder, value.version.toLong())
-                UINT16_ADAPTER.encode(encoder, value.threshold.toLong())
-                MULTISIG_MEMBER_LIST_ADAPTER.encode(encoder, value.members)
-            }
-
-            override fun decode(decoder: NoritoDecoder): MultisigPolicyPayload {
-                val version = Math.toIntExact(UINT8_ADAPTER.decode(decoder))
-                val threshold = Math.toIntExact(UINT16_ADAPTER.decode(decoder))
-                val members = MULTISIG_MEMBER_LIST_ADAPTER.decode(decoder)
-                return MultisigPolicyPayload.of(version, threshold, members)
-            }
-        }
-
-        private class MultisigMemberNoritoAdapter : TypeAdapter<MultisigMemberPayload> {
-            override fun encode(encoder: NoritoEncoder, value: MultisigMemberPayload) {
-                val publicKeyPayload = compactPublicKeyPayload(value.curveId, value.publicKey)
-                BYTE_VECTOR_ADAPTER.encode(encoder, publicKeyPayload)
-                UINT16_ADAPTER.encode(encoder, value.weight.toLong())
-            }
-
-            override fun decode(decoder: NoritoDecoder): MultisigMemberPayload {
-                val publicKeyPayload = BYTE_VECTOR_ADAPTER.decode(decoder)
-                val weight = Math.toIntExact(UINT16_ADAPTER.decode(decoder))
-                val payload = decodeCompactPublicKeyPayload(publicKeyPayload)
-                    ?: throw IllegalArgumentException("Invalid multisig member public key")
-                return MultisigMemberPayload(payload.curveId, weight, payload.keyBytes)
             }
         }
     }
@@ -1338,7 +1193,7 @@ internal class TransactionPayloadAdapter private constructor(
             NoritoAdapters.sequence(INSTRUCTION_ADAPTER).encode(encoder, value)
 
         override fun decode(decoder: NoritoDecoder): List<InstructionBox> {
-            val count = decoder.readLength(false)
+            val count = decoder.readCount()
             require(count in 0..decoder.remaining().toLong()) { "instruction count exceeds the encoded field" }
             return List(count.toInt()) { decodeSizedField(decoder, INSTRUCTION_ADAPTER) }
         }
@@ -1449,10 +1304,17 @@ internal class TransactionPayloadAdapter private constructor(
             return TransactionPayloadAdapter(chainDiscriminant)
         }
 
-        fun validateCanonicalPayloadBytes(encoded: ByteArray): TransactionPayload {
+        /**
+         * Decode and re-encode `encoded` as the bare payload of a transaction in `layout`; any
+         * other encoding, including the bytes of the other layout, is refused.
+         */
+        fun validateCanonicalPayloadBytes(
+            encoded: ByteArray,
+            layout: WireLayout = WireLayout.COMPACT,
+        ): TransactionPayload {
             val snapshot = encoded.copyOf()
             val validator = forChain(CANONICAL_VALIDATION_DISCRIMINANT)
-            val decoded = NoritoCodec.decodeAdaptive(snapshot, validator)
+            val decoded = decodeBare(snapshot, validator, layout)
             // This adapter is created only after decoding supplied bytes and never escapes.
             // It grants no admission: callers receive the same unadmitted decoded boxes.
             val inspection = object : TypeAdapter<TransactionPayload> {
@@ -1461,11 +1323,41 @@ internal class TransactionPayloadAdapter private constructor(
                 override fun decode(decoder: NoritoDecoder): TransactionPayload =
                     throw UnsupportedOperationException("canonical inspection is encode-only")
             }
-            val reencoded = NoritoCodec.encodeAdaptive(decoded, inspection).payload()
+            val reencoded = encodeBare(decoded, inspection, layout)
             require(snapshot.contentEquals(reencoded)) {
                 "transaction payload bytes are not the exact canonical encoding"
             }
             return decoded
+        }
+
+        /**
+         * Bare transaction-layer payload in the layout its owner names.
+         *
+         * A transaction travels in the current compact layout or in the dense layout; no
+         * transaction wire uses fixed-width lengths.
+         */
+        internal fun <T> encodeBare(value: T, adapter: TypeAdapter<T>, layout: WireLayout): ByteArray =
+            when (layout) {
+                WireLayout.COMPACT -> NoritoCodec.encodeAdaptive(value, adapter).payload()
+                WireLayout.DENSE -> NoritoCodec.encodeBare(value, adapter, layout)
+                WireLayout.FIXED -> throw IllegalArgumentException(TRANSACTION_LAYOUTS)
+            }
+
+        /** Inverse of [encodeBare]; bytes of another layout are refused, never reinterpreted. */
+        internal fun <T> decodeBare(payload: ByteArray, adapter: TypeAdapter<T>, layout: WireLayout): T =
+            when (layout) {
+                WireLayout.COMPACT -> NoritoCodec.decodeAdaptive(payload, adapter)
+                WireLayout.DENSE -> NoritoCodec.decodeBare(payload, adapter, layout)
+                WireLayout.FIXED -> throw IllegalArgumentException(TRANSACTION_LAYOUTS)
+            }
+
+        private const val TRANSACTION_LAYOUTS =
+            "Transactions are encoded in the compact or the dense Norito layout"
+
+        private fun requireDenseWithoutAttachments(encoder: NoritoEncoder, value: TransactionPayload) {
+            require(!encoder.denseLayoutActive() || value.attachments == null) {
+                DENSE_ATTACHMENTS_UNSUPPORTED
+            }
         }
 
         private fun requiredChainDiscriminant(): Int =
@@ -1541,7 +1433,8 @@ internal class TransactionPayloadAdapter private constructor(
             ExecutableBatchItemAdapter()
         private val BATCH_ADAPTER: TypeAdapter<List<ExecutableBatchItem>> =
             NoritoAdapters.sequence(BATCH_ITEM_ADAPTER)
-        private val ENUM_TAG_ADAPTER: TypeAdapter<Long> = NoritoAdapters.uint(32)
+        // A `u32` word in the minor-0 layouts, a varint in the dense layout.
+        private val ENUM_TAG_ADAPTER: TypeAdapter<Long> = NoritoAdapters.enumTag()
         private const val TRANSACTION_DOMAIN_NETWORK_TAG = 0L
         private const val TRANSACTION_DOMAIN_GENESIS_TAG = 1L
 
@@ -1588,6 +1481,18 @@ internal class TransactionPayloadAdapter private constructor(
                 override fun encode(encoder: NoritoEncoder, value: SignedAttachmentsV1) = SIGNED_ATTACHMENTS_ADAPTER.encodeValue(encoder, value, true)
                 override fun decode(decoder: NoritoDecoder): SignedAttachmentsV1 =
                     throw UnsupportedOperationException("a proof-free projection is not a signed attachment payload")
+            })
+        // TODO(dense-activation): the action and statement digests bind framed minor-0 projections
+        // and the carriers are framed proof attachments. Their dense forms have no shared vector
+        // yet, so a dense payload carries no signed attachments until one is published.
+        private const val DENSE_ATTACHMENTS_UNSUPPORTED =
+            "Signed attachments are not supported in the dense Norito layout yet"
+        private val DENSE_ATTACHMENTS_OPTION_ADAPTER: TypeAdapter<Optional<SignedAttachmentsV1>> =
+            NoritoAdapters.option(object : TypeAdapter<SignedAttachmentsV1> {
+                override fun encode(encoder: NoritoEncoder, value: SignedAttachmentsV1) =
+                    throw IllegalArgumentException(DENSE_ATTACHMENTS_UNSUPPORTED)
+                override fun decode(decoder: NoritoDecoder): SignedAttachmentsV1 =
+                    throw IllegalArgumentException(DENSE_ATTACHMENTS_UNSUPPORTED)
             })
         private const val INSTRUCTION_BOX_SCHEMA =
             "(alloc::string::String, alloc::vec::Vec<u8>)"
@@ -1740,7 +1645,12 @@ internal class TransactionPayloadAdapter private constructor(
             return value
         }
 
+        /** A `[u8; N]`: per-byte `[len = 1][byte]` in the minor-0 layouts, raw in the dense layout. */
         private fun encodeFixedByteArray(encoder: NoritoEncoder, bytes: ByteArray) {
+            if (encoder.denseLayoutActive()) {
+                encoder.writeBytes(bytes)
+                return
+            }
             val compact = (encoder.flags and NoritoHeader.COMPACT_LEN) != 0
             for (byte in bytes) {
                 encoder.writeLength(1, compact)
@@ -1749,6 +1659,7 @@ internal class TransactionPayloadAdapter private constructor(
         }
 
         private fun decodeFixedByteArray(decoder: NoritoDecoder, length: Int, fieldName: String): ByteArray {
+            if (decoder.denseLayoutActive()) return decoder.readBytes(length)
             val compact = (decoder.flags and NoritoHeader.COMPACT_LEN) != 0
             return ByteArray(length) { index ->
                 require(decoder.readLength(compact) == 1L) {
@@ -1811,8 +1722,29 @@ internal class TransactionPayloadAdapter private constructor(
             return AccountIdAdapter.decodePayload(payload, decoder.flags)
         }
 
+        /**
+         * Write one instruction envelope `(wire_id, payload)` in the encoder's layout.
+         *
+         * The current layout carries the instruction's Norito frame. The dense layout carries its
+         * bare dense payload with no nested header (`norito.md`, "Dense layout"), which the native
+         * bridge transcodes from the frame after the same typed checks.
+         */
         private fun encodeWireInstruction(encoder: NoritoEncoder, value: InstructionBox) {
             val payload = value.payload
+            if (payload is DenseWirePayload) {
+                // An opaque dense envelope keeps an unregistered wire ID's bytes uninterpreted,
+                // so it encodes only in the dense layout it was decoded from.
+                require(encoder.denseLayoutActive()) {
+                    "Dense instruction envelope cannot be encoded in the current layout; " +
+                        "an opaque envelope encodes only in the layout it was decoded from"
+                }
+                require(NativeInstructionLayoutBridge.frameFromDense(payload.wireName, payload.payloadBytes) == null) {
+                    "Instruction ${payload.wireName} is registered; build it from its typed frame"
+                }
+                encodeSizedField(encoder, STRING_ADAPTER, payload.wireName)
+                encodeSizedField(encoder, RAW_BYTE_VEC_ADAPTER, payload.payloadBytes)
+                return
+            }
             if (payload is WirePayload) {
                 require(isWirePayloadCandidate(payload.wireName, payload.payloadBytes)) {
                     "Wire payload must include a valid Norito header"
@@ -1822,8 +1754,17 @@ internal class TransactionPayloadAdapter private constructor(
                     payload.wireName,
                     payload.payloadBytes,
                 )
+                val envelopePayload = if (encoder.denseLayoutActive()) {
+                    NativeInstructionLayoutBridge.denseFromFrame(payload.wireName, payload.payloadBytes)
+                        ?: throw IllegalArgumentException(
+                            "Instruction ${payload.wireName} has no registered dense encoding; " +
+                                "an opaque envelope encodes only in the layout it was decoded from",
+                        )
+                } else {
+                    payload.payloadBytes
+                }
                 encodeSizedField(encoder, STRING_ADAPTER, payload.wireName)
-                encodeSizedField(encoder, RAW_BYTE_VEC_ADAPTER, payload.payloadBytes)
+                encodeSizedField(encoder, RAW_BYTE_VEC_ADAPTER, envelopePayload)
                 return
             }
             throw IllegalArgumentException("Instruction payload must be wire-framed")
@@ -1874,6 +1815,25 @@ internal class TransactionPayloadAdapter private constructor(
                 EXECUTABLE_IVM_PROVED_TAG -> decodeSizedField(decoder, IVM_PROVED_ADAPTER)
                 else -> throw IllegalArgumentException("Unknown Executable discriminant: $tag")
             }
+        }
+
+        /**
+         * One dense instruction envelope: the wire ID and the bare dense payload.
+         *
+         * A wire ID the native bridge registers decodes into the instruction's canonical Norito
+         * frame, the same typed value the current layout yields, and passes the same checks. Any
+         * other wire ID stays an opaque dense envelope, as in the data model.
+         */
+        private fun decodeDenseWireInstruction(payload: ByteArray, flags: Int): InstructionBox {
+            val wireDecoder = NoritoDecoder(payload, flags)
+            val wireName = decodeSizedField(wireDecoder, STRING_ADAPTER)
+            val densePayload = decodeSizedField(wireDecoder, RAW_BYTE_VEC_ADAPTER)
+            require(wireDecoder.remaining() == 0) { "Trailing bytes after dense instruction envelope" }
+            val frame = NativeInstructionLayoutBridge.frameFromDense(wireName, densePayload)
+                ?: return InstructionBox.fromDenseWirePayload(wireName, densePayload)
+            KaigiWirePayloadEncoderV1.requireCanonicalIfKnown(wireName, frame)
+            UpdatePlainConvictionWirePayloadEncoder.requireCanonicalIfKnown(wireName, frame)
+            return InstructionBox.fromWirePayload(wireName, frame)
         }
 
         private fun tryDecodeWireInstruction(payload: ByteArray, flags: Int): InstructionBox? {

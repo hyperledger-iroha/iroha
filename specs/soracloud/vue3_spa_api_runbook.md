@@ -146,10 +146,9 @@ currently qualified PortableVM V1 validator.
 For deployment qualification, run the ignored privileged Inrou V1 smoke
 against a verified guest asset class on the target Linux/KVM host:
 
-The preparer requires `gpgv` or `gpg`, a trusted Debian keyring, the detached
-`SHA512SUMS.sign`, and agreement between both the authenticated Debian digest
-and the repository-pinned SHA512. Select a keyring with `--debian-keyring` or
-`DEBIAN_ARCHIVE_KEYRING` when no system Debian keyring is installed.
+Install e2fsprogs for guest filesystem preparation. The preparer checks the
+architecture-specific archive against both Debian's HTTPS checksum manifest
+and the repository SHA-512 pin. [Guest asset preparation](cli_local_control_plane.md#inrou-smoke)
 
 ```bash
 eval "$(python3 scripts/ci/prepare_inrou_portable_guest_assets.py --print-env)"
@@ -322,6 +321,7 @@ For static site packaging through SoraFS:
 
 ```bash
 iroha app sorafs toolkit pack .soracloud-docs/site/dist \
+  --pin-retention-epoch "$SORAFS_RETENTION_EPOCH" --pin-min-replicas 3 \
   --manifest-out .soracloud-docs/sorafs/site_manifest.to \
   --car-out .soracloud-docs/sorafs/site_payload.car \
   --json-out .soracloud-docs/sorafs/site_pack_report.json

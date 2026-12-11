@@ -93,7 +93,7 @@ fn attestation_refusal_reason(error: &AttestationBuildError) -> &'static str {
     }
 }
 
-fn snapshot_refusal_reason(error: &WorldStateSnapshotError) -> &'static str {
+pub(crate) fn snapshot_refusal_reason(error: &WorldStateSnapshotError) -> &'static str {
     match error {
         WorldStateSnapshotError::Encoding(_) => "encoding",
         WorldStateSnapshotError::View(_) => "view",
@@ -123,7 +123,7 @@ fn refused(stage: &'static str, reason: &'static str) -> Error {
 // No failed StateView or World overlay is retained while parked. Acquire the
 // immutable original before proof work; every retry retains the same deadline
 // and finite budget, and never retries invalid source content or a changed cut.
-fn snapshot_after_busy<T>(
+pub(crate) fn snapshot_after_busy<T>(
     budget: &AllocationBudget,
     deadline: std::time::Instant,
     mut capture: impl FnMut() -> Result<T, WorldStateSnapshotError>,
@@ -225,9 +225,10 @@ async fn handle(
         .ok_or_else(capacity)?;
     let memory = QueryFanoutMemoryReservation::new(memory);
     let budget = AllocationBudget::new(bytes);
-    let max_response = app
-        .torii_proxy_max_response_bytes
-        .min(NATIVE_RESOURCE_NAMES_STATE_MAX_BYTES_V1);
+    // The names state carries every certified World row and contract-state key,
+    // so it grows with the World, not with request bodies. Bound it by its own
+    // wire limit, which every reader enforces, not by the proxy content length.
+    let max_response = NATIVE_RESOURCE_NAMES_STATE_MAX_BYTES_V1;
     let driver = app
         .sumeragi
         .as_ref()
@@ -410,13 +411,14 @@ async fn handle(
     // Authorization is current, not an archived grant. A revocation while
     // work was queued or encoded refuses before any private body is delivered.
     require_permission(&app, &account)?;
-    let mut response = proof_response_with_exact_egress(
+    let mut response = proof_response_with_exact_egress_bounded(
         app.as_ref(),
         &headers,
         Some(remote.ip()),
         ROUTE,
         response,
         true,
+        NATIVE_RESOURCE_NAMES_STATE_MAX_BYTES_V1,
     )
     .await?;
     require_permission(&app, &account)?;

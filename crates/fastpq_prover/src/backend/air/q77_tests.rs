@@ -529,17 +529,17 @@ fn process_observer_sees_committed_rejections_and_cannot_change_them() {
 
 #[test]
 fn process_observer_sees_producer_admission_and_rejection() {
+    use rand::{SeedableRng, rngs::StdRng};
+
     let _guard = OBSERVER_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (statement, mut witness) = physical_fixture();
-    // One inconsistent verifier-known cell: the producer refuses the source
-    // before any masking, commitment or transcript challenge.
+    // A verifier-known cell is inconsistent. Projection must refuse the source
+    // inside the observed attempt before masking or committing any column.
     let mut cells = smt_row_cells(&witness.rows()[0]);
     cells[300] = cells[300].add(1);
     witness.rows_mut()[0] = smt_row_from_cells(&cells);
-    let source = OwnedTraceSource::from_rows(witness.rows()).unwrap();
-    drop(witness);
     let air = CompactTransferAir::new(&statement, Some(b"producer-observer")).unwrap();
     let identity = "fastpq:air:test:q77-producer-observer:v1";
     let tagged = Tagged {
@@ -548,9 +548,18 @@ fn process_observer_sees_producer_admission_and_rejection() {
     };
     let recorder = Arc::new(Recorder::default());
     set_observer(recorder.clone());
-    let result = deep_fixture::prove(&tagged, source, 0x00b1_0001);
+    let result = ProducerPlan::new(&tagged, ProducerLimits::default())
+        .unwrap()
+        .build(
+            move || OwnedTraceSource::from_rows(witness.rows()),
+            &mut StdRng::seed_from_u64(0x00b1_0001),
+        );
     clear_observer();
-    assert!(matches!(result, Err(Error::InvalidTraceShape { .. })));
+    assert!(matches!(
+        result,
+        Err(Error::InvalidTraceShape { details })
+            if details == "compact public column 300 differs at physical row 0"
+    ));
     assert_eq!(
         recorder.for_identity(identity),
         [

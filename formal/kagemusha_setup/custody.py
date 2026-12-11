@@ -19,7 +19,8 @@ FILES = frozenset(('README.md', 'CURRENT_SOURCE.md', '__init__.py', 'bounded.py'
 # Exact delegated owners introduced since the prior source review. These pins
 # are consistency inputs, not a claim to qualify the compiled registry or SDKs.
 DELEGATED_SOURCES = frozenset((
-    'crates/iroha_plonk/build.rs',
+    'crates/iroha_pasta/src/field/sqrt.rs',
+    'crates/iroha_plonk/src/contract.rs',
     'crates/iroha_plonk/build_support/source_identity.rs',
     'crates/iroha_plonk/src/cs/descriptor.rs',
     'crates/iroha_plonk/src/cs/descriptor_v2.rs',

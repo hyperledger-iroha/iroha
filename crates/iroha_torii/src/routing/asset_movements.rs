@@ -5,9 +5,10 @@
 //! account. This index folds each committed block once instead, as blocks commit, into the rows
 //! of `/v1/assets/{definition_id}/movements`: one row per movement, kept in chain order per asset
 //! definition. Instruction legs, applied batch receipts and executed multisig movements use
-//! exactly the account-history projection. KAGEMUSHA Loads, Unloads and fee claims move value
-//! inside the executor, so they come from their immutable ledger records, and only for the
-//! transaction a record names: a retry in a later transaction moved nothing. A quoted online
+//! exactly the account-history projection. KAGEMUSHA Loads, Unloads (of either wallet family:
+//! the original ledger instruction or the Spartan Unload) and fee claims move value inside the
+//! executor, so they come from their immutable ledger records, and only for the transaction a
+//! record names: a retry in a later transaction moved nothing. A quoted online
 //! charge of a Load or an Unload is its own `OFFLINE_CHARGE` row, so `OFFLINE_LOAD` is only the
 //! payer-to-reserve leg and `OFFLINE_UNLOAD` only the reserve-to-account leg. A failed
 //! transaction keeps its attempted instruction legs, with `result_ok: false`.
@@ -35,10 +36,15 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use iroha_core::{
-    kagemusha_wallet_v1::{Issuance, Registration, validate_row},
+    kagemusha_wallet_v1::{
+        Issuance, Registration,
+        suffix::{SuffixFinal, final_key},
+        validate_row,
+    },
     smartcontracts::isi::tx::transaction_history_byte_limit,
     state::{State as CoreState, WorldReadOnly},
 };
+use iroha_core_zk::kagemusha_spartan_native::native::NativeEngine;
 use iroha_crypto::HashOf;
 use iroha_data_model::{
     NetworkId,
@@ -47,11 +53,15 @@ use iroha_data_model::{
     block::{BlockHeader, SignedBlock},
     isi::{
         InstructionBox,
-        kagemusha_wallet::{KagemushaWalletLedgerActionV1, KagemushaWalletLedgerV1},
+        kagemusha_wallet::{
+            KagemushaWalletLedgerActionV1, KagemushaWalletLedgerV1,
+            spartan::UnloadKagemushaSpartanV1,
+        },
     },
     kagemusha::{
         KagemushaWalletFeeClaimV1, KagemushaWalletLedgerKeyV1, KagemushaWalletPayoutKeyV1,
         KagemushaWalletPayoutRecordV1, KagemushaWalletUnloadChargeV1, KagemushaWalletUnloadClaimV1,
+        kagemusha_wallet_unload_account_payout_v1,
     },
     transaction::signed::TransactionEntrypoint,
 };
@@ -622,6 +632,35 @@ impl PayoutClaim {
         })
     }
 
+    /// The payout of a Spartan Unload from its exact claim original: the same account payout
+    /// (`OFFLINE_UNLOAD`) and quoted online charge (`OFFLINE_CHARGE`) as an original-family
+    /// Unload. The ledger settles both families in one place (`settle_unload`), keyed by the
+    /// claim's nullifier with the claim digest as source; the quote splits the face amount there
+    /// exactly as it does here.
+    fn spartan_unload(unload: &UnloadKagemushaSpartanV1) -> Result<Self, crate::Error> {
+        let (source, nullifier, amount, destinations) =
+            NativeEngine::unload_payout_terms(&unload.claim)
+                .map_err(|error| record_error(format!("Spartan Unload claim: {error}")))?;
+        let online_charge = destinations
+            .charge
+            .quote()
+            .map_or(0, |quote| quote.body.online_charge);
+        let account_payout = kagemusha_wallet_unload_account_payout_v1(amount, online_charge)
+            .map_err(|error| record_error(format!("Spartan Unload payout: {error}")))?;
+        let mut payees = vec![(destinations.account, account_payout, Kind::OfflineUnload)];
+        if let Some(beneficiary) = destinations.charge.beneficiary() {
+            payees.push((beneficiary.clone(), online_charge, Kind::OfflineCharge));
+        }
+        Ok(Self {
+            scheme: unload.scheme,
+            asset: unload.asset,
+            key: KagemushaWalletPayoutKeyV1::Unload(nullifier),
+            source,
+            amount,
+            payees,
+        })
+    }
+
     /// The payout of a canonical fee claim: the fee to its fixed beneficiary.
     fn fee(bytes: &[u8], scheme: &[u8; 32]) -> Result<Self, crate::Error> {
         let claim = KagemushaWalletFeeClaimV1::decode_canonical(bytes, scheme)
@@ -642,6 +681,49 @@ impl PayoutClaim {
             amount: request.body.fee,
             payees: vec![(claim.beneficiary, request.body.fee, Kind::OfflineFee)],
         })
+    }
+
+    /// The payout of a native-suffix Finalize, from its immutable Final row: the account
+    /// payout (`OFFLINE_UNLOAD`) and a quoted online charge (`OFFLINE_CHARGE`). A Final row
+    /// exists only after a successful Finalize; Begin and Append move nothing.
+    fn suffix(
+        ledger: &impl LedgerRecords,
+        scheme: [u8; 32],
+        wallet: [u8; 32],
+        authority: [u8; 32],
+        account: &AccountId,
+        ordinal: u128,
+        unload: &[u8],
+    ) -> Result<Option<Self>, crate::Error> {
+        use iroha_data_model::kagemusha::kagemusha_wallet_suffix_unload_v1::{
+            KagemushaWalletSuffixDigestRoleV1, kagemusha_wallet_suffix_digest_v1,
+        };
+        let Some(row) = read_record::<SuffixFinal>(ledger, &final_key(scheme, authority))? else {
+            return Ok(None);
+        };
+        if row.wallet != wallet
+            || row.account != *account
+            || row.ordinal != ordinal
+            || row.unload
+                != kagemusha_wallet_suffix_digest_v1(
+                    KagemushaWalletSuffixDigestRoleV1::Unload,
+                    unload,
+                )
+        {
+            return Err(record_error("suffix Final row differs from its Finalize"));
+        }
+        let mut payees = vec![(row.account, row.account_payout, Kind::OfflineUnload)];
+        if let Some(charge) = row.charge {
+            payees.push((charge.beneficiary, charge.amount, Kind::OfflineCharge));
+        }
+        Ok(Some(Self {
+            scheme,
+            asset: row.asset,
+            key: row.payout.key,
+            source: row.payout.source,
+            amount: row.payout.amount,
+            payees,
+        }))
     }
 
     /// Rows of this payout when its immutable record names `entrypoint`; a claim the record
@@ -720,11 +802,26 @@ fn offline_instruction_movements(
         KagemushaWalletLedgerActionV1::ClaimFee(bytes) => {
             PayoutClaim::fee(bytes, &scheme)?.movements(entrypoint, ledger, credited, out)
         }
+        KagemushaWalletLedgerActionV1::SuffixUnloadFinalize {
+            wallet,
+            authority,
+            account,
+            ordinal,
+            unload,
+        } => match PayoutClaim::suffix(
+            ledger, scheme, *wallet, *authority, account, *ordinal, unload,
+        )? {
+            Some(claim) => claim.movements(entrypoint, ledger, credited, out),
+            None => Ok(()),
+        },
+        // Register, retention, Begin and Append stages move no value.
         _ => Ok(()),
     }
 }
 
-/// KAGEMUSHA movements of a successful transaction's top-level instructions, in order.
+/// KAGEMUSHA movements of a successful transaction's top-level instructions, in order: original
+/// ledger instructions and Spartan Unloads. The other Spartan instructions (program installation
+/// and Activate) move no value.
 fn offline_movements(
     transaction: &impl HistoryTransaction,
     height: u64,
@@ -750,13 +847,18 @@ fn offline_movements(
     let entrypoint: [u8; 32] = *transaction.entrypoint_hash().as_ref();
     let mut credited = BTreeSet::new();
     for instruction in instructions {
-        if let Some(ledger_instruction) = instruction
-            .as_any()
-            .downcast_ref::<KagemushaWalletLedgerV1>()
-        {
+        let instruction = instruction.as_any();
+        if let Some(ledger_instruction) = instruction.downcast_ref::<KagemushaWalletLedgerV1>() {
             offline_instruction_movements(
                 ledger_instruction,
                 (entrypoint, height),
+                ledger,
+                &mut credited,
+                out,
+            )?;
+        } else if let Some(unload) = instruction.downcast_ref::<UnloadKagemushaSpartanV1>() {
+            PayoutClaim::spartan_unload(unload)?.movements(
+                entrypoint,
                 ledger,
                 &mut credited,
                 out,

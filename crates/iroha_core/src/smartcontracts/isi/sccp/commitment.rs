@@ -13,7 +13,7 @@ use iroha_data_model::sccp::{
     control::SccpLeafRefV1,
     events::{SccpBlockCommittedV1, SccpEvent},
 };
-use iroha_sccp::v1::{history::HistoryAccumulatorV1, merkle::block_root};
+use iroha_sccp::v1::history::{HistoryAccumulatorV1, HistoryError};
 
 /// Build the execution-invariant error of a malformed block outbox.
 fn invariant(message: &str) -> BlockValidationError {
@@ -68,52 +68,49 @@ pub fn commit_block(
     state_transaction: &mut StateTransaction<'_, '_>,
     height: u64,
 ) -> Result<Option<SccpBlockCommitmentV1>, BlockValidationError> {
-    let refs: Vec<(u32, SccpLeafRefV1)> =
-        store::block_leaves::range(&*state_transaction.world, (height, 0)..=(height, u32::MAX))
-            .map(|((_, index), leaf)| (*index, *leaf))
-            .collect();
-    if refs.is_empty() {
+    let entries =
+        || store::block_leaves::range(&*state_transaction.world, (height, 0)..=(height, u32::MAX));
+    let mut rows = entries();
+    let Some(((_, last), _)) = rows.next_back() else {
         return Ok(None);
-    }
-    for (expected, (index, _)) in refs.iter().enumerate() {
-        if usize::try_from(*index).ok() != Some(expected) {
-            return Err(invariant(
-                &(format!(
-                    "leaf indices of block {height} are not exactly 0..{}",
-                    refs.len()
-                )),
-            ));
-        }
-    }
-    if refs.len() > usize::try_from(leaves::MAX_LEAVES_PER_BLOCK).unwrap_or(usize::MAX) {
-        return Err(invariant(
-            &(format!("block {height} exceeds the leaf limit")),
-        ));
-    }
-    let hashes = refs
-        .iter()
-        .map(|(_, leaf)| leaf_hash(state_transaction, height, leaf))
-        .collect::<Result<Vec<_>, _>>()?;
-    let root = block_root(&hashes)
-        .map_err(|error| invariant(&(format!("block root of {height}: {error}"))))?;
-    let count = u32::try_from(hashes.len())
-        .map_err(|_| invariant(&(format!("block {height} leaf count overflows"))))?;
-
-    let stored = store::history::get(&*state_transaction.world).clone();
-    let mut accumulator =
-        HistoryAccumulatorV1::from_parts(stored.size, stored.peaks).map_err(|error| {
-            invariant(&(format!("stored history accumulator is malformed: {error}")))
-        })?;
-    let history_index = accumulator.size();
-    let history_leaf = iroha_sccp::v1::hashes::history_leaf(height, &root, count);
-    accumulator
-        .append(&history_leaf)
-        .map_err(|error| invariant(&(format!("history accumulator cannot grow: {error}"))))?;
-    let history = SccpHistoryStateV1 {
-        size: accumulator.size(),
-        peaks: accumulator.peaks().to_vec(),
     };
-    let history_size = history.size;
+    // Within a height the keys are distinct unsigned indices. An inclusive range
+    // ending at k is dense from zero exactly when it contains k + 1 entries.
+    let count = rows.count() as u64 + 1;
+    if u64::from(*last) + 1 != count {
+        return Err(invariant(&format!(
+            "leaf indices of block {height} are not exactly 0..{count}"
+        )));
+    }
+    if count > u64::from(leaves::MAX_LEAVES_PER_BLOCK) {
+        return Err(invariant(&format!("block {height} exceeds the leaf limit")));
+    }
+    let count = *last + 1;
+    // The same right-bagged peaks give the block's promote-odd root. At most
+    // nine peaks are live while streaming a block of up to 512 leaves.
+    let mut block_tree = HistoryAccumulatorV1::new();
+    for (_, leaf_ref) in entries() {
+        let hash = leaf_hash(state_transaction, height, leaf_ref)?;
+        block_tree
+            .append(&hash)
+            .expect("bounded block fits the history accumulator");
+    }
+    let root = block_tree.root();
+
+    let stored = store::history::get(&*state_transaction.world);
+    let history_index = stored.size;
+    let history_leaf = iroha_sccp::v1::hashes::history_leaf(height, &root, count);
+    let next_peaks =
+        HistoryAccumulatorV1::appended_peaks(history_index, &stored.peaks, &history_leaf);
+    let peaks = next_peaks.map_err(|error| match error {
+        HistoryError::Full => invariant(&format!("history accumulator cannot grow: {error}")),
+        _ => invariant(&format!("stored history accumulator is malformed: {error}")),
+    })?;
+    let history_size = history_index + 1;
+    let history = SccpHistoryStateV1 {
+        size: history_size,
+        peaks,
+    };
     store::history::set(state_transaction, history);
     store::history_leaves::insert(state_transaction, history_index, (height, history_leaf))
         .map_err(|error| invariant(&(format!("history leaf of {height}: {error}"))))?;
@@ -141,13 +138,10 @@ pub fn history_root_and_size(
     world: &(impl crate::state::WorldReadOnly + ?Sized),
 ) -> ([u8; 32], u64) {
     let stored = store::history::get(world);
-    if stored.size == 0 {
-        return ([0; 32], 0);
-    }
-    HistoryAccumulatorV1::from_parts(stored.size, stored.peaks.clone())
-        .map_or(([0; 32], stored.size), |accumulator| {
-            (accumulator.root(), stored.size)
-        })
+    (
+        HistoryAccumulatorV1::root_from_parts(stored.size, &stored.peaks).unwrap_or([0; 32]),
+        stored.size,
+    )
 }
 
 #[cfg(test)]
@@ -221,6 +215,76 @@ mod tests {
             store::history_leaves::get(&*stx.world, &0),
             Some(&(5, history_leaf(5, &root, 3)))
         );
+    }
+
+    #[test]
+    fn a_full_block_streams_the_same_root_across_transaction_layers() {
+        let state = blank_state();
+        let mut block = state.block(header(5));
+        let mut hashes = Vec::new();
+        for half in 0..2 {
+            let mut stx = block.transaction();
+            let half_limit = leaves::MAX_LEAVES_PER_BLOCK / 2;
+            for index in half * half_limit..(half + 1) * half_limit {
+                let nonce = u64::from(index) + 1;
+                let mut hash = [0; 32];
+                hash[..4].copy_from_slice(&index.to_be_bytes());
+                hashes.push(hash);
+                store::control_messages::insert(
+                    &mut stx,
+                    (SccpNetworkV1::EthereumMainnet, 1, nonce),
+                    control_record(hash, index),
+                )
+                .unwrap();
+                store::block_leaves::insert(
+                    &mut stx,
+                    (5, index),
+                    SccpLeafRefV1::control(SccpNetworkV1::EthereumMainnet, 1, nonce),
+                )
+                .unwrap();
+            }
+            if half == 1 {
+                let commitment = commit_block(&mut stx, 5).unwrap().unwrap();
+                assert_eq!(commitment.message_count, leaves::MAX_LEAVES_PER_BLOCK);
+                assert_eq!(commitment.root, reference_root(&hashes).unwrap());
+                assert_eq!(
+                    history_root_and_size(&*stx.world),
+                    (
+                        history_leaf(5, &commitment.root, commitment.message_count),
+                        1
+                    )
+                );
+            }
+            stx.apply();
+        }
+    }
+
+    #[test]
+    fn malformed_history_is_refused_before_commitment_or_history_leaf_writes() {
+        let state = blank_state();
+        let mut block = state.block(header(5));
+        let mut stx = block.transaction();
+        let network = SccpNetworkV1::EthereumMainnet;
+        store::control_messages::insert(&mut stx, (network, 1, 1), control_record([5; 32], 0))
+            .unwrap();
+        store::block_leaves::insert(&mut stx, (5, 0), SccpLeafRefV1::control(network, 1, 1))
+            .unwrap();
+        let stored = SccpHistoryStateV1 {
+            size: 3,
+            peaks: vec![[1; 32]],
+        };
+        store::history::set(&mut stx, stored.clone());
+        assert_eq!(history_root_and_size(&*stx.world), ([0; 32], 3));
+        let error = commit_block(&mut stx, 5).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("stored history accumulator is malformed"),
+            "{error}"
+        );
+        assert_eq!(store::history::get(&*stx.world), &stored);
+        assert!(store::history_leaves::is_empty(&*stx.world));
+        assert!(store::block_commitments::is_empty(&*stx.world));
     }
 
     #[test]

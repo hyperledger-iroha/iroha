@@ -61,7 +61,7 @@ public final class ConnectWalletRequest: @unchecked Sendable, CustomStringConver
             throw ConnectSessionError.protocolViolation("Wallet launch is missing a required field.")
         }
         let sessionID = try decodeConnectBase64URL(sid, byteCount: 32, field: "sid")
-        let appPublicKey = try decodeConnectBase64URL(appKeyLiteral, byteCount: 32, field: "app_pk")
+        let appPublicKey = try decodeConnectBase64URL(appKeyLiteral, byteCount: 1184, field: "app_pk")
         let nonce = try decodeConnectBase64URL(nonceLiteral, byteCount: 16, field: "nonce")
         _ = try decodeConnectBase64URL(token, byteCount: 32, field: "token")
         _ = try decodeConnectBase64URL(relayToken, byteCount: 32, field: "relay")
@@ -104,7 +104,7 @@ public final class ConnectWalletRequest: @unchecked Sendable, CustomStringConver
 
     /// Builds the canonical approval preimage after this request has consumed its original Open.
     /// No signature, account authority, or approval is produced by this operation.
-    public func buildApprovalPreimage(walletPublicKey: Data, accountID: String,
+    public func buildApprovalPreimage(walletCiphertext: Data, accountID: String,
                                       permissions: ConnectPermissions?, proof: ConnectSignInProof?) throws -> Data {
         lock.lock()
         let accepted = openAccepted
@@ -113,7 +113,7 @@ public final class ConnectWalletRequest: @unchecked Sendable, CustomStringConver
             throw ConnectSessionError.protocolViolation("Connect Open must be accepted before approval.")
         }
         return try ConnectCrypto.buildApprovalPreimage(networkID: networkID,
-            sessionID: sessionID, appPublicKey: appPublicKey, walletPublicKey: walletPublicKey,
+            sessionID: sessionID, appPublicKey: appPublicKey, walletCiphertext: walletCiphertext,
             accountID: accountID, permissions: permissions, proof: proof,
             relayAuthHash: ConnectCrypto.relayAuthHash(sessionID: sessionID, relayToken: relayToken))
     }
@@ -128,7 +128,7 @@ public final class ConnectWalletRequest: @unchecked Sendable, CustomStringConver
             throw ConnectSessionError.protocolViolation("Approval requires one accepted Open and may be prepared once.")
         }
         try ConnectCrypto.verifyApprovalSignature(networkID: networkID, sessionID: sessionID,
-            appPublicKey: appPublicKey, walletPublicKey: approval.walletPublicKey,
+            appPublicKey: appPublicKey, walletCiphertext: approval.walletCiphertext,
             accountID: approval.accountID, permissions: approval.permissions, proof: approval.proof,
             relayAuthHash: ConnectCrypto.relayAuthHash(sessionID: sessionID, relayToken: relayToken),
             walletSignature: approval.walletSignature)

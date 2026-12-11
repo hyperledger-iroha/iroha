@@ -4,7 +4,7 @@
 //! The functions exposed here are safe wrappers around unsafe NEON intrinsics.
 //! They return `None` when NEON is unavailable so upstream callers can fall
 //! back to the scalar RustCrypto implementation without panicking.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 const CK: [u32; 32] = [
     0x0007_0E15,
     0x1C23_2A31,
@@ -61,10 +61,11 @@ const SM4_SBOX: [u8; 256] = [
 ];
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{CK, SM4_SBOX};
-    use std::sync::OnceLock;
-    type NeonTable = core::arch::aarch64::uint8x16x4_t;
-    static SBOX_TABLES: OnceLock<[NeonTable; 4]> = OnceLock::new();
+    mod ctr32;
+    pub use ctr32::{ccm_initial_blocks, gcm_initial_blocks, xor_ctr32_groups};
+
+    use super::SM4_SBOX;
+    use core::arch::aarch64::*;
     #[inline]
     pub fn is_supported() -> bool {
         cfg!(feature = "force-neon") || std::arch::is_aarch64_feature_detected!("neon")
@@ -74,6 +75,7 @@ mod neon {
         if !is_supported() {
             return None;
         }
+        // SAFETY: is_supported checked NEON availability before entering the backend.
         Some(unsafe { encrypt_block_neon(key, block) })
     }
     #[allow(unsafe_code)]
@@ -81,95 +83,65 @@ mod neon {
         if !is_supported() {
             return None;
         }
+        // SAFETY: is_supported checked NEON availability before entering the backend.
         Some(unsafe { decrypt_block_neon(key, block) })
     }
-    #[allow(unsafe_code)]
     #[target_feature(enable = "neon")]
-    unsafe fn encrypt_block_neon(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
-        let round_keys = expand_round_keys(key);
-        unsafe { apply_round_keys(block, &round_keys) }
+    fn encrypt_block_neon(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
+        apply_round_keys(block, round_keys(key))
     }
-    #[allow(unsafe_code)]
     #[target_feature(enable = "neon")]
-    unsafe fn decrypt_block_neon(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
-        let mut round_keys = expand_round_keys(key);
-        round_keys.reverse();
-        unsafe { apply_round_keys(block, &round_keys) }
+    fn decrypt_block_neon(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
+        let mut expanded = [0; 32];
+        for (slot, word) in expanded.iter_mut().zip(round_keys(key)) {
+            *slot = word;
+        }
+        apply_round_keys(block, expanded.iter().rev().copied())
     }
-    #[allow(unsafe_code)]
     #[target_feature(enable = "neon")]
-    unsafe fn apply_round_keys(block: &[u8; 16], rk: &[u32; 32]) -> [u8; 16] {
-        let mut x0 = u32::from_be_bytes(block[0..4].try_into().expect("SM4 block"));
-        let mut x1 = u32::from_be_bytes(block[4..8].try_into().expect("SM4 block"));
-        let mut x2 = u32::from_be_bytes(block[8..12].try_into().expect("SM4 block"));
-        let mut x3 = u32::from_be_bytes(block[12..16].try_into().expect("SM4 block"));
-        for &rk_i in rk {
-            let tmp = x1 ^ x2 ^ x3 ^ rk_i;
-            let transformed = unsafe { round_transform(tmp) };
-            let new = x0 ^ transformed;
+    fn apply_round_keys(block: &[u8; 16], rk: impl Iterator<Item = u32>) -> [u8; 16] {
+        let (words, _) = block.as_chunks::<4>();
+        let [mut x0, mut x1, mut x2, mut x3] =
+            core::array::from_fn(|i| vdupq_n_u32(u32::from_be_bytes(words[i])));
+        let tables = sbox_tables();
+        for round_key in rk {
+            let tmp = veorq_u32(veorq_u32(x1, x2), veorq_u32(x3, vdupq_n_u32(round_key)));
+            let transformed = round_transform(tmp, &tables);
+            let new = veorq_u32(x0, transformed);
             x0 = x1;
             x1 = x2;
             x2 = x3;
             x3 = new;
         }
         let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&x3.to_be_bytes());
-        out[4..8].copy_from_slice(&x2.to_be_bytes());
-        out[8..12].copy_from_slice(&x1.to_be_bytes());
-        out[12..16].copy_from_slice(&x0.to_be_bytes());
+        for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip([x3, x2, x1, x0]) {
+            *slot = vgetq_lane_u32::<0>(word).to_be_bytes();
+        }
         out
     }
-    #[allow(unsafe_code)]
+    #[inline]
     #[target_feature(enable = "neon")]
-    unsafe fn round_transform(value: u32) -> u32 {
-        let broadcast = core::arch::aarch64::vdupq_n_u32(value);
-        let bytes = core::arch::aarch64::vreinterpretq_u8_u32(broadcast);
-        let substituted = unsafe { sub_bytes(bytes) };
-        let substituted_u32 = core::arch::aarch64::vreinterpretq_u32_u8(substituted);
-        let scalar = core::arch::aarch64::vgetq_lane_u32(substituted_u32, 0);
-        unsafe { linear_transform(scalar) }
-    }
-    #[allow(unsafe_code)]
-    #[target_feature(enable = "neon")]
-    unsafe fn sub_bytes(bytes: core::arch::aarch64::uint8x16_t) -> core::arch::aarch64::uint8x16_t {
-        let tables = sbox_tables();
-        let selector = core::arch::aarch64::vshrq_n_u8(bytes, 6);
-        let indices = core::arch::aarch64::vandq_u8(bytes, core::arch::aarch64::vdupq_n_u8(0x3F));
-        let mut result = core::arch::aarch64::vdupq_n_u8(0);
-        for (idx, table) in tables.iter().enumerate() {
-            let mask =
-                core::arch::aarch64::vceqq_u8(selector, core::arch::aarch64::vdupq_n_u8(idx as u8));
-            let values = core::arch::aarch64::vqtbl4q_u8(*table, indices);
-            result = core::arch::aarch64::vbslq_u8(mask, values, result);
-        }
-        result
-    }
-    #[allow(unsafe_code)]
-    #[target_feature(enable = "neon")]
-    unsafe fn linear_transform(value: u32) -> u32 {
-        let v = core::arch::aarch64::vdupq_n_u32(value);
-        let rotl2 = unsafe { rotl32(v, 2) };
-        let rotl10 = unsafe { rotl32(v, 10) };
-        let rotl18 = unsafe { rotl32(v, 18) };
-        let rotl24 = unsafe { rotl32(v, 24) };
-        let combined = core::arch::aarch64::veorq_u32(
-            core::arch::aarch64::veorq_u32(v, rotl2),
-            core::arch::aarch64::veorq_u32(core::arch::aarch64::veorq_u32(rotl10, rotl18), rotl24),
-        );
-        core::arch::aarch64::vgetq_lane_u32(combined, 0)
-    }
-    #[allow(unsafe_code)]
-    #[target_feature(enable = "neon")]
-    unsafe fn rotl32(
-        value: core::arch::aarch64::uint32x4_t,
-        n: i32,
-    ) -> core::arch::aarch64::uint32x4_t {
-        let left = core::arch::aarch64::vshlq_u32(value, core::arch::aarch64::vdupq_n_s32(n));
-        let right = core::arch::aarch64::vshlq_u32(value, core::arch::aarch64::vdupq_n_s32(n - 32));
-        core::arch::aarch64::vorrq_u32(left, right)
+    fn round_transform(value: uint32x4_t, tables: &[uint8x16x4_t; 4]) -> uint32x4_t {
+        let b = vreinterpretq_u32_u8(sub_bytes(vreinterpretq_u8_u32(value), tables));
+        let r2 = vsriq_n_u32::<30>(vshlq_n_u32::<2>(b), b);
+        let r10 = vsriq_n_u32::<22>(vshlq_n_u32::<10>(b), b);
+        let r18 = vsriq_n_u32::<14>(vshlq_n_u32::<18>(b), b);
+        let r24 = vsriq_n_u32::<8>(vshlq_n_u32::<24>(b), b);
+        veorq_u32(b, veorq_u32(veorq_u32(r2, r10), veorq_u32(r18, r24)))
     }
     #[inline]
-    fn expand_round_keys(key: &[u8; 16]) -> [u32; 32] {
+    #[target_feature(enable = "neon")]
+    fn sub_bytes(indices: uint8x16_t, tables: &[uint8x16x4_t; 4]) -> uint8x16_t {
+        // TBL returns zero outside a 64-byte table. Exactly one lookup contributes
+        // to each byte, so the four independent results combine with XOR.
+        let q0 = vqtbl4q_u8(tables[0], indices);
+        let q1 = vqtbl4q_u8(tables[1], vsubq_u8(indices, vdupq_n_u8(64)));
+        let q2 = vqtbl4q_u8(tables[2], veorq_u8(indices, vdupq_n_u8(128)));
+        let q3 = vqtbl4q_u8(tables[3], vaddq_u8(indices, vdupq_n_u8(64)));
+        veorq_u8(veorq_u8(q0, q1), veorq_u8(q2, q3))
+    }
+    #[inline]
+    fn round_keys(key: &[u8; 16]) -> impl Iterator<Item = u32> {
         const FK: [u32; 4] = [0xA3B1_BAC6, 0x56AA_3350, 0x677D_9197, 0xB270_22DC];
         let mut k = [0u32; 4];
         for (slot, chunk) in k.iter_mut().zip(key.as_chunks::<4>().0) {
@@ -178,15 +150,16 @@ mod neon {
         for (slot, fk) in k.iter_mut().zip(FK) {
             *slot ^= fk;
         }
-        let mut rk = [0u32; 32];
-        for (i, entry) in rk.iter_mut().enumerate() {
-            let temp = k[1] ^ k[2] ^ k[3] ^ CK[i];
-            let transformed = key_schedule_transform(temp);
-            k[0] ^= transformed;
-            *entry = k[0];
-            k.rotate_left(1);
-        }
-        rk
+        // CK[i][j] = 7 * (4*i + j) mod 256. Each byte advances by 28.
+        let mut constant = 0x0007_0e15;
+        (0..32).map(move |_| {
+            let temp = k[1] ^ k[2] ^ k[3] ^ constant;
+            let round_key = k[0] ^ key_schedule_transform(temp);
+            // Removing bit 7 before the addition prevents carries between bytes.
+            constant = ((constant & 0x7f7f_7f7f) + 0x1c1c_1c1c) ^ (constant & 0x8080_8080);
+            k = [k[1], k[2], k[3], round_key];
+            round_key
+        })
     }
     #[inline]
     fn key_schedule_transform(value: u32) -> u32 {
@@ -201,18 +174,71 @@ mod neon {
         let b3 = u32::from(SM4_SBOX[(value & 0xFF) as usize]);
         (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
     }
-    fn sbox_tables() -> &'static [NeonTable; 4] {
-        SBOX_TABLES.get_or_init(|| {
-            let mut chunks = [[0u8; 64]; 4];
-            for (i, &value) in SM4_SBOX.iter().enumerate() {
-                chunks[i >> 6][i & 0x3F] = value;
-            }
-            chunks.map(|chunk| unsafe { core::arch::aarch64::vld1q_u8_x4(chunk.as_ptr()) })
+    // Load one copy of the S-box for the forward, reverse and bulk kernels.
+    #[inline(never)]
+    #[target_feature(enable = "neon")]
+    fn sbox_tables() -> [uint8x16x4_t; 4] {
+        let (quarters, _) = SM4_SBOX.as_chunks::<64>();
+        core::array::from_fn(|i| {
+            // SAFETY: each quarter contains exactly four contiguous 16-byte vectors.
+            unsafe { vld1q_u8_x4(quarters[i].as_ptr()) }
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn generated_keys_match_the_literal_round_constants() {
+            for seed in 0..=u8::MAX {
+                let (key, _) = crate::tests::render_case(seed);
+                assert!(round_keys(&key).eq(crate::tests::scalar_round_keys(&key)));
+            }
+        }
+
+        #[test]
+        fn register_lookup_matches_all_sbox_entries() {
+            if !is_supported() {
+                return;
+            }
+            // SAFETY: NEON is available and both arrays are exactly 16 bytes.
+            unsafe {
+                let tables = sbox_tables();
+                for base in 0..=u8::MAX {
+                    let bytes: [u8; 16] =
+                        core::array::from_fn(|i| base.wrapping_add((i * 31) as u8));
+                    let mut result = [0; 16];
+                    vst1q_u8(
+                        result.as_mut_ptr(),
+                        sub_bytes(vld1q_u8(bytes.as_ptr()), &tables),
+                    );
+                    assert_eq!(result, bytes.map(|b| SM4_SBOX[usize::from(b)]));
+                }
+            }
+        }
     }
 }
 #[cfg(target_arch = "aarch64")]
-pub use neon::{decrypt_block, encrypt_block, is_supported};
+pub use neon::{
+    ccm_initial_blocks, decrypt_block, encrypt_block, gcm_initial_blocks, is_supported,
+    xor_ctr32_groups,
+};
+#[cfg(not(target_arch = "aarch64"))]
+/// Initial CCM blocks are unavailable on this architecture.
+pub fn ccm_initial_blocks(_: &[u8; 16], _: &[u8; 16], _: &[u8; 16]) -> Option<[[u8; 16]; 4]> {
+    None
+}
+#[cfg(not(target_arch = "aarch64"))]
+/// Initial GCM blocks are unavailable on this architecture.
+pub fn gcm_initial_blocks(_: &[u8; 16], _: &[u8; 12]) -> Option<[[u8; 16]; 4]> {
+    None
+}
+#[cfg(not(target_arch = "aarch64"))]
+/// Return `None` when ARM NEON is unavailable.
+pub fn xor_ctr32_groups(_: &[u8; 16], _: &[u8; 12], _: u32, _: &mut [[u8; 64]]) -> Option<u32> {
+    None
+}
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 pub fn is_supported() -> bool {
@@ -237,7 +263,7 @@ mod tests {
             eprintln!("skipping NEON SM4 test: NEON not available");
             return;
         }
-        for seed in render_seeds() {
+        for seed in 0..=u8::MAX {
             let (key, block) = render_case(seed);
             let scalar_enc = sm4_scalar_encrypt(&key, &block);
             let neon_enc = encrypt_block(&key, &block).expect("NEON encrypt");
@@ -258,12 +284,92 @@ mod tests {
             );
         }
     }
-    fn render_seeds() -> [u8; 12] {
-        [
-            0x00, 0x01, 0x02, 0x10, 0x22, 0x45, 0x7F, 0x80, 0xA5, 0xC3, 0xEE, 0xFF,
-        ]
+    #[test]
+    fn single_and_repeated_pairs_can_end_on_the_last_counter() {
+        if !is_supported() {
+            return;
+        }
+        let (key, seed) = render_case(0x6b);
+        let prefix: [u8; 12] = seed[..12].try_into().unwrap();
+        for count in [2, 3, 4, 5] {
+            let blocks = (4 * count) as u32;
+            let first = u32::MAX - (blocks - 1);
+            let mut groups = [[0u8; 64]; 5];
+            let data = &mut groups[..count];
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &prefix, first, data),
+                Some(blocks)
+            );
+            for (i, actual) in data.as_flattened().as_chunks::<16>().0.iter().enumerate() {
+                let mut counter = [0; 16];
+                counter[..12].copy_from_slice(&prefix);
+                counter[12..].copy_from_slice(&(first + i as u32).to_be_bytes());
+                assert_eq!(*actual, sm4_scalar_encrypt(&key, &counter));
+            }
+            let before = groups;
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &prefix, first + 1, &mut groups[..count]),
+                None
+            );
+            assert_eq!(groups, before);
+        }
     }
-    fn render_case(seed: u8) -> ([u8; 16], [u8; 16]) {
+
+    #[test]
+    fn ctr32_groups_match_scalar_at_carries_and_the_final_counter() {
+        if !is_supported() {
+            return;
+        }
+        let (key, seed) = render_case(0xc7);
+        let prefix: [u8; 12] = seed[..12].try_into().unwrap();
+        let input: [[u8; 64]; 66] = core::array::from_fn(|i| {
+            core::array::from_fn(|j| (i as u8).wrapping_mul(37).wrapping_add(j as u8))
+        });
+        for first in [1, 2, 0xbac0_0001, u32::MAX - 263] {
+            let mut groups = input;
+            let mut expected = input;
+            for (index, block) in expected
+                .as_flattened_mut()
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let mut counter = [0; 16];
+                counter[..12].copy_from_slice(&prefix);
+                counter[12..].copy_from_slice(&(first + index as u32).to_be_bytes());
+                for (byte, mask) in block.iter_mut().zip(sm4_scalar_encrypt(&key, &counter)) {
+                    *byte ^= mask;
+                }
+            }
+            for count in [0, 1, 2, 3, 65, 66] {
+                groups.copy_from_slice(&input);
+                assert_eq!(
+                    super::xor_ctr32_groups(&key, &prefix, first, &mut groups[..count]),
+                    Some(4 * count as u32)
+                );
+                assert_eq!(groups[..count], expected[..count]);
+                assert_eq!(groups[count..], input[count..]);
+            }
+        }
+        let mut groups = input;
+        assert_eq!(
+            super::xor_ctr32_groups(&key, &prefix, u32::MAX - 262, &mut groups),
+            None
+        );
+        assert_eq!(groups, input);
+    }
+    #[test]
+    fn standard_single_block_vector() {
+        if !is_supported() {
+            return;
+        }
+        let key = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210_u128.to_be_bytes();
+        let expected = 0x681E_DF34_D206_965E_86B3_E94F_536E_4246_u128.to_be_bytes();
+        assert_eq!(encrypt_block(&key, &key), Some(expected));
+        assert_eq!(decrypt_block(&key, &expected), Some(key));
+    }
+    pub(super) fn render_case(seed: u8) -> ([u8; 16], [u8; 16]) {
         let mut key = [0u8; 16];
         let mut block = [0u8; 16];
         for (idx, slot) in key.iter_mut().enumerate() {
@@ -287,7 +393,55 @@ mod tests {
         round_keys.reverse();
         scalar_apply_rounds(block, &round_keys)
     }
-    fn scalar_round_keys(key: &[u8; 16]) -> [u32; 32] {
+    #[test]
+    fn initial_ccm_lanes_match_scalar_blocks_for_every_nonce_width() {
+        if !is_supported() {
+            return;
+        }
+        for seed in 0..32u8 {
+            let key = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(seed));
+            let rk = scalar_round_keys(&key);
+            for n in 7..=13 {
+                let mut a0 = [0; 16];
+                a0[0] = (14 - n) as u8;
+                for (i, byte) in a0[1..=n].iter_mut().enumerate() {
+                    *byte = (i as u8).wrapping_mul(51).wrapping_sub(seed);
+                }
+                let mut b0 = a0;
+                b0[0] |= 0x78;
+                b0[15] = seed;
+                let encrypted = super::ccm_initial_blocks(&key, &b0, &a0).unwrap();
+                assert_eq!(encrypted[0], scalar_apply_rounds(&b0, &rk));
+                for (index, actual) in encrypted[1..].iter().enumerate() {
+                    a0[15] = index as u8;
+                    assert_eq!(*actual, scalar_apply_rounds(&a0, &rk));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn initial_gcm_lanes_match_scalar_blocks() {
+        if !is_supported() {
+            return;
+        }
+        for seed in 0..64u8 {
+            let key = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(seed));
+            let nonce = core::array::from_fn(|i| (i as u8).wrapping_mul(51).wrapping_sub(seed));
+            let rk = scalar_round_keys(&key);
+            let initial = super::gcm_initial_blocks(&key, &nonce).unwrap();
+            for (i, block) in initial.iter().enumerate() {
+                let mut counter = [0; 16];
+                if i != 0 {
+                    counter[..12].copy_from_slice(&nonce);
+                    counter[15] = i as u8;
+                }
+                assert_eq!(*block, scalar_apply_rounds(&counter, &rk));
+            }
+        }
+    }
+
+    pub(super) fn scalar_round_keys(key: &[u8; 16]) -> [u32; 32] {
         const FK: [u32; 4] = [0xA3B1_BAC6, 0x56AA_3350, 0x677D_9197, 0xB270_22DC];
         let mut k = [0u32; 4];
         for (slot, chunk) in k.iter_mut().zip(key.as_chunks::<4>().0) {

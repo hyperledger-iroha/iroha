@@ -23,6 +23,74 @@ use norito::{DecodeLimits, core::DecodeBudgetContext};
 const WORK: u64 = 500;
 const BYTES: u64 = 1 << 30;
 
+#[test]
+fn lifecycle_committed_outcome_joins_both_carriers_without_changing_source_checks() {
+    use iroha_data_model::block::execution_output::{
+        NetworkExecutionOutputV2, TriggerLifecycleEffectsV1,
+    };
+    for lifecycle in [false, true] {
+        for applied in [false, true] {
+            let mut output = ExecutionOutputV1::network_output_limit_rejection(3);
+            let ExecutionOutputV1::Network(row) = &mut output else {
+                unreachable!()
+            };
+            if applied {
+                row.result = iroha_data_model::transaction::TransactionResult::new(Ok(Vec::new()));
+            }
+            let expected = row
+                .result
+                .0
+                .clone()
+                .map(drop)
+                .map_err(ProfiledTransactionRejection::Baseline);
+            if lifecycle {
+                let ExecutionOutputV1::Network(execution) = output else {
+                    unreachable!()
+                };
+                output = ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 {
+                    execution,
+                    trigger_lifecycle: TriggerLifecycleEffectsV1::Complete {
+                        effects: Vec::new(),
+                    },
+                });
+            }
+            assert_eq!(matched_network_result(output.clone(), 3).unwrap(), expected);
+            assert_eq!(
+                conversion(matched_network_result(output, 2).unwrap_err()),
+                "matched Network output names another input"
+            );
+        }
+    }
+}
+
+#[test]
+fn committed_c10_outcome_keeps_its_rejection_and_refuses_another_source() {
+    use iroha_data_model::{
+        block::execution_output::ExecutionOutputC10V1,
+        ivm_c10::{
+            IvmAdmissionErrorC10V1, TransactionRejectionReasonC10V1, TransactionResultC10V1,
+            ValidationFailC10V1,
+        },
+    };
+    let reason = TransactionRejectionReasonC10V1::Validation(ValidationFailC10V1::IvmAdmission(
+        IvmAdmissionErrorC10V1::MaxCyclesWithoutZk(17),
+    ));
+    let output = ExecutionOutputV1::C10(ExecutionOutputC10V1 {
+        source: ExecutionSourceC10V1::Network(2),
+        result: TransactionResultC10V1(Err(reason.clone()), vec![], None, Default::default()),
+        completions: vec![],
+        trigger_lifecycle: None,
+    });
+    assert_eq!(
+        matched_network_result(output.clone(), 2).unwrap(),
+        Err(ProfiledTransactionRejection::C10(reason))
+    );
+    assert_eq!(
+        conversion(matched_network_result(output, 1).unwrap_err()),
+        "matched Network output names another input"
+    );
+}
+
 fn read_budget(frames: usize, decoded: usize) -> CanonicalHistoryReadBudget {
     CanonicalHistoryReadBudget::new(
         AllocationBudget::new(frames),
@@ -73,7 +141,7 @@ fn full_results(
     state: &State,
     height: NonZeroUsize,
     identity: &HashOf<TransactionEntrypoint>,
-) -> Vec<Result<(), TransactionRejectionReason>> {
+) -> Vec<Result<(), iroha_data_model::block::execution_output::ProfiledTransactionRejection>> {
     let budget = generous();
     let carrier = state
         .read_executed_carrier_from_checkpoints(height, WORK, BYTES, &budget)
@@ -87,7 +155,7 @@ fn full_results(
                     if &reveal.signed_transaction().hash_as_entrypoint() == identity
             );
             if &entrypoint.hash() == identity || alias {
-                results.push(result.0.as_ref().map(drop).map_err(Clone::clone));
+                results.push(result.as_ref().map(drop).map_err(|r| r.into_owned()));
             }
         })
         .unwrap();
@@ -932,4 +1000,132 @@ fn bounded_outcome_untrusted_sequence_counts_do_not_establish_permanent_work() {
             "an unverified prefix must not become a permanent work claim: {refused:?}"
         );
     }
+}
+
+#[test]
+fn original_header_windows_fit_one_sccp_request_without_replenishing_its_owner() {
+    use crate::{
+        state::StateReadOnly,
+        sumeragi::finality::{NativeCommitCertificateReadErrorV1, read_commit_certificate},
+    };
+    use std::{
+        num::NonZeroU64,
+        time::{Duration, Instant},
+    };
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).unwrap();
+    chain.commit(Vec::new());
+    let view = chain.state().view();
+    // The actual unchanged ordinary bodyless native route profile. Its fixed
+    // allowance and fifteen phases are asserted independently by Torii's tests.
+    let working =
+        iroha_config::parameters::defaults::torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES.0 as usize;
+    let fixed =
+        iroha_config::parameters::defaults::torii::QUERY_FANOUT_FIXED_OVERHEAD_BYTES_V1 as usize;
+    let phase = (working - fixed) / 15;
+    let allocated = working - phase - fixed;
+    let limits = DecodeLimits::new(
+        phase,
+        phase,
+        allocated,
+        allocated,
+        norito::core::MAX_VALUE_NESTING_DEPTH,
+    );
+    let old_owner = DecodeBudgetContext::new(limits);
+    let pool = AllocationBudget::new(phase);
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut old_completed = 0;
+    for _ in 0..4096 {
+        match old_owner
+            .with(|| read_commit_certificate(&view, NonZeroU64::new(2).unwrap(), &pool, deadline))
+        {
+            Ok(original) => {
+                drop(original);
+                old_completed += 1;
+            }
+            Err(NativeCommitCertificateReadErrorV1::Frame(error))
+                if error.decode_resource_error().is_some() =>
+            {
+                break;
+            }
+            Err(other) => panic!("expected the actual cumulative decoder refusal: {other:?}"),
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+    assert!(old_completed > 0 && old_completed < 4096);
+    let original = read_commit_certificate(
+        &view,
+        NonZeroU64::new(2).unwrap(),
+        &pool,
+        Instant::now() + Duration::from_secs(30),
+    )
+    .unwrap();
+    let expected: iroha_sumeragi::message::BlockHeader =
+        norito::decode_canonical(&original.certificate().consensus_header).unwrap();
+    drop(original);
+    let owner = DecodeBudgetContext::new(limits);
+    let history = view.canonical_history();
+    let height = NonZeroUsize::new(2).unwrap();
+    for _ in 0..4096 {
+        let actual = owner
+            .with(|| history.original_consensus_header(height, &pool))
+            .unwrap();
+        assert_eq!(actual.header(), &expected);
+        assert!(pool.reserved_bytes() > 0);
+        drop(actual);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+    let spent = owner.consumed_allocated_bytes();
+    assert!(spent > 0 && spent < allocated as u64);
+    owner
+        .with(|| norito::core::reserve_decode_allocation(allocated - spent as usize))
+        .unwrap();
+    assert!(matches!(
+        owner.with(|| history.original_consensus_header(height, &pool)),
+        Err(ReadError::Execution(ExecutionAttemptError::Deferred(_)))
+    ));
+    assert_eq!(owner.consumed_allocated_bytes(), allocated as u64);
+    assert!(
+        history
+            .original_consensus_header(NonZeroUsize::MIN, &pool)
+            .is_err()
+    );
+    assert!(
+        history
+            .original_consensus_header(NonZeroUsize::new(3).unwrap(), &pool)
+            .is_err()
+    );
+    // The daemon keeper calls without a decoder context; graph custody remains
+    // explicit in its original physical pool until the returned DATA is dropped.
+    let unscoped = history.original_consensus_header(height, &pool).unwrap();
+    let graph_bytes = pool.reserved_bytes();
+    assert!(graph_bytes > 0);
+    assert_eq!(unscoped.header(), &expected);
+    drop(unscoped);
+    assert_eq!(pool.reserved_bytes(), 0);
+    let small_graph = AllocationBudget::new(graph_bytes - 1);
+    assert!(matches!(
+        history.original_consensus_header(height, &small_graph),
+        Err(ReadError::Execution(ExecutionAttemptError::Deferred(_)))
+    ));
+    assert_eq!(small_graph.reserved_bytes(), 0);
+    let no_frames = AllocationBudget::new(0);
+    assert!(matches!(
+        history.original_consensus_header(height, &no_frames),
+        Err(ReadError::Execution(ExecutionAttemptError::Deferred(_)))
+    ));
+    assert_eq!(no_frames.reserved_bytes(), 0);
+    drop(history);
+    drop(view);
+    chain
+        .kura()
+        .corrupt_commit_header_for_testing(height, vec![0])
+        .unwrap();
+    assert!(
+        chain
+            .state()
+            .view()
+            .canonical_history()
+            .original_consensus_header(height, &pool)
+            .is_err()
+    );
 }

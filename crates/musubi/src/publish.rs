@@ -25,7 +25,7 @@
 use crate::atomic_io::{AtomicWriteError, AtomicWriteRoot};
 use iroha_data_model::{
     NetworkId,
-    account::AccountId,
+    account::{AccountId, AuthorityWitnessRef},
     isi::{
         InstructionBox,
         musubi::{AddMusubiArchiveLocationV1, PublishMusubiReleaseV1, RegisterMusubiArchiveV1},
@@ -1662,6 +1662,36 @@ impl PublicationReleaseSignedEnvelopeV1 {
         let signed_transaction = builder.build_with_signature(self.signature.payload().clone());
         validate_release_signed_transaction_shape(request, &signed_transaction)?;
         Ok(signed_transaction)
+    }
+    /// The authority witness of the release transaction this envelope
+    /// rebuilds, bound to `request.publisher`
+    /// (`specs/account_id_commitment.md` section 6.2): a single key or the
+    /// publisher's multisig policy, as algorithm-tagged key bytes.
+    ///
+    /// TODO(account-id cutover): the envelope gains an `authority_witness:
+    /// AuthorityWitness` field after `multisig_signatures`, which
+    /// [`Self::try_from_signed_transaction`] copies from the signed
+    /// transaction and [`Self::reconstruct_signed_transaction`] attaches to the
+    /// rebuilt one; this borrows that field and refuses a witness that does not
+    /// bind the publisher, and the rebuilt transaction then passes section 5.3.
+    /// Until then the witness is the controller embedded in `request.publisher`,
+    /// so it always binds.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicationError::InvalidEvidence`] when the publisher's witness is
+    /// malformed, and from the cutover when it does not bind the publisher.
+    pub fn authority_witness<'a>(
+        &'a self,
+        request: &'a PublicationRequestV1,
+    ) -> Result<AuthorityWitnessRef<'a>, PublicationError> {
+        AuthorityWitnessRef::try_from_controller(request.publisher.controller())
+            .ok()
+            .filter(|witness| witness.binds(&request.publisher))
+            .ok_or_else(|| PublicationError::InvalidEvidence {
+                phase: PublicationPhaseV1::ReleaseSubmission,
+                reason: "compact release envelope witness does not bind the publisher".to_owned(),
+            })
     }
 }
 /// Durable compact intent for one exact fee-quoted release transaction.
@@ -3600,6 +3630,7 @@ pub enum PublicationBackendFailureClass {
 pub struct PublicationBackendError {
     class: PublicationBackendFailureClass,
     code: String,
+    pending_native_operation: bool,
 }
 impl PublicationBackendError {
     /// Construct a retryable backend failure from a bounded stable code.
@@ -3624,7 +3655,20 @@ impl PublicationBackendError {
         } else {
             "MUSUBI_BACKEND_FAILURE".to_owned()
         };
-        Self { class, code }
+        Self {
+            class,
+            code,
+            pending_native_operation: false,
+        }
+    }
+    pub(crate) fn pending_native_operation() -> Self {
+        Self {
+            pending_native_operation: true,
+            ..Self::retryable("MUSUBI_PUBLICATION_OPERATION_BUSY")
+        }
+    }
+    pub(crate) fn is_pending_native_operation(&self) -> bool {
+        self.pending_native_operation
     }
     /// Return whether the same idempotent call may be retried.
     #[must_use]

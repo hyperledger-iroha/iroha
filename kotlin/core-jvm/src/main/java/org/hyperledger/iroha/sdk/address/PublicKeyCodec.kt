@@ -58,7 +58,7 @@ fun decodePublicKeyLiteral(literal: String?): PublicKeyPayload? {
     if (algorithmPrefix != null && algorithmPrefix != algorithmForCurveId(curveId)) return null
     val keyBytes = bytes.copyOfRange(payloadOffset, payloadOffset + payloadLength)
     if (curveId == 0x01 && !Ed25519PublicKeyAdmission.isValid(keyBytes)) return null
-    if (curveId == 0x02 && !MlDsaPublicKeyAdmission.isValid(keyBytes)) return null
+    if (MlDsaPublicKeyAdmission.rejection(curveId, keyBytes) != null) return null
     return admitDecodedPublicKey(curveId, keyBytes)
 }
 
@@ -98,7 +98,7 @@ fun decodeCompactPublicKeyPayload(payload: ByteArray?): PublicKeyPayload? {
     if (curveId < 0) return null
     val keyBytes = payload.copyOfRange(1, payload.size)
     if (curveId == 0x01 && !Ed25519PublicKeyAdmission.isValid(keyBytes)) return null
-    if (curveId == 0x02 && !MlDsaPublicKeyAdmission.isValid(keyBytes)) return null
+    if (MlDsaPublicKeyAdmission.rejection(curveId, keyBytes) != null) return null
     return admitDecodedPublicKey(curveId, keyBytes)
 }
 
@@ -115,6 +115,8 @@ fun algorithmForCurveId(curveId: Int): String? = when (curveId) {
     0x0D -> "gost3410-2012-512-paramset-a"
     0x0E -> "gost3410-2012-512-paramset-b"
     0x0F -> "sm2"
+    0x10 -> "ml-dsa-87"
+    0x11 -> "aigis-sig2-sm3"
     else -> null
 }
 
@@ -123,9 +125,7 @@ private fun requireValidPublicKeyForEncoding(curveId: Int, keyBytes: ByteArray) 
     require(curveId != 0x01 || Ed25519PublicKeyAdmission.isValid(keyBytes)) {
         "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup"
     }
-    require(curveId != 0x02 || MlDsaPublicKeyAdmission.isValid(keyBytes)) {
-        "invalid ML-DSA-65 public key: expected ${MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH} nonzero bytes"
-    }
+    MlDsaPublicKeyAdmission.rejection(curveId, keyBytes)?.let { throw IllegalArgumentException(it) }
 }
 
 private fun admitDecodedPublicKey(curveId: Int, keyBytes: ByteArray): PublicKeyPayload? = try {
@@ -147,6 +147,8 @@ private fun compactAlgorithmTagForCurveId(curveId: Int): Int = when (curveId) {
     0x0D -> 8
     0x0E -> 9
     0x0F -> 10
+    0x10 -> 11
+    0x11 -> 12
     else -> throw IllegalArgumentException("Unsupported curve id: $curveId")
 }
 
@@ -162,6 +164,8 @@ private fun curveIdForCompactAlgorithmTag(tag: Int): Int = when (tag) {
     8 -> 0x0D
     9 -> 0x0E
     10 -> 0x0F
+    11 -> 0x10
+    12 -> 0x11
     else -> -1
 }
 
@@ -177,6 +181,8 @@ private fun curveIdForMultihashCode(code: Long): Int = when (code) {
     0x1203L -> 0x0D
     0x1204L -> 0x0E
     0x1306L -> 0x0F
+    0x1212L -> 0x10
+    0x300011L -> 0x11
     else -> -1
 }
 
@@ -192,6 +198,8 @@ private fun multihashCodeForCurveId(curveId: Int): Long = when (curveId) {
     0x0D -> 0x1203L
     0x0E -> 0x1204L
     0x0F -> 0x1306L
+    0x10 -> 0x1212L
+    0x11 -> 0x300011L
     else -> throw IllegalArgumentException("Unsupported curve id: $curveId")
 }
 

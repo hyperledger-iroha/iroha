@@ -2,7 +2,7 @@ use super::*;
 use blake3::{Hasher, hash as blake3_hash};
 use iroha_crypto::Hash;
 use iroha_data_model::{
-    content::{ContentBundleManifest, ContentCachePolicy},
+    content::{ContentAuthMode, ContentBundleManifest, ContentCachePolicy},
     da::types::{BlobClass, RetentionPolicy},
 };
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
@@ -15,17 +15,9 @@ impl Execute for iroha_data_model::isi::content::PublishContentBundle {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
+        // Who may publish is the executor's admission decision; this handler
+        // holds no publisher list.
         let config = &state_transaction.content;
-        if !config.publish_allow_accounts.is_empty()
-            && !config
-                .publish_allow_accounts
-                .iter()
-                .any(|id| id == authority)
-        {
-            return Err(Error::InvariantViolation(
-                "content publishing not permitted for this account".into(),
-            ));
-        }
         let tar_len = self.tarball.len() as u64;
         if tar_len == 0 {
             return Err(Error::InvariantViolation(
@@ -209,7 +201,8 @@ fn build_manifest(
             blob_class: BlobClass::GovernanceArtifact,
             retention: RetentionPolicy::default(),
             cache: default_cache,
-            auth: config.default_auth_mode.clone(),
+            // A publisher that wants gated reads states the mode in its manifest.
+            auth: ContentAuthMode::Public,
             stripe_layout: config.stripe_layout,
             mime_overrides: BTreeMap::new(),
         }
@@ -395,7 +388,7 @@ mod tests {
         isi::content::{PublishContentBundle, RetireContentBundle},
         prelude::*,
     };
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     fn make_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
         const HEADER_LEN: usize = 512;
         let mut out = Vec::new();
@@ -418,17 +411,14 @@ mod tests {
         out
     }
     fn checked_account_id() -> AccountId {
-        let key_pair =
-            KeyPair::try_random().expect("content fixture key generation should succeed");
+        let key_pair = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("content fixture key generation should succeed");
         AccountId::new(key_pair.public_key().clone())
     }
     #[test]
-    fn checked_account_id_preserves_default_algorithm() {
+    fn checked_account_id_uses_an_admitted_algorithm() {
         let account_id = checked_account_id();
-        assert_eq!(
-            account_id.expect_single_signatory().algorithm(),
-            Algorithm::default()
-        );
+        assert_eq!(account_id.single_key_algorithm(), Ok(Algorithm::Ed25519));
     }
     #[test]
     fn publish_and_retire_content_bundle() {

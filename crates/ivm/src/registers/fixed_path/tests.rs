@@ -1,6 +1,7 @@
 //! All-register root/path parity and fixed-depth public API rejection.
 
 use super::*;
+use crate::error::VmTrap;
 use crate::parallel::REGISTER_COUNT;
 use iroha_crypto::{Hash, MerkleProof};
 
@@ -11,7 +12,10 @@ fn every_fixed_register_path_matches_canonical_tree_and_authenticates_its_origin
         registers.set(index, (index as u64).wrapping_mul(0x0102_0304_0506_0708));
         registers.set_tag(index, index % 3 == 0);
     }
-    let digests = super::super::register_leaf_digests(&registers.gpr, &registers.tags);
+    let digests = super::super::register_leaf_digests(
+        super::super::narrow(&registers.gpr),
+        super::super::narrow(&registers.tags),
+    );
     let canonical = MerkleTree::from_hashed_leaves_sha256(digests);
     for (index, digest) in digests.into_iter().enumerate() {
         let (root, path) = registers.merkle_root_and_path(index).unwrap();
@@ -38,19 +42,19 @@ fn every_fixed_register_path_matches_canonical_tree_and_authenticates_its_origin
 #[test]
 fn fixed_register_paths_reject_outside_indices_without_changing_original_state() {
     let mut registers = Registers::new();
-    registers.set(255, 17);
-    registers.set_tag(255, true);
+    registers.set(REGISTER_COUNT - 1, 17);
+    registers.set_tag(REGISTER_COUNT - 1, true);
     let values = registers.snapshot();
     let tags = registers.snapshot_tags();
     let root = registers.merkle_root();
     for index in [REGISTER_COUNT, usize::MAX] {
         assert!(matches!(
             registers.merkle_path(index),
-            Err(VMError::RegisterOutOfBounds)
+            Err(VMError::Trap(VmTrap::RegisterOutOfBounds))
         ));
         assert!(matches!(
             registers.merkle_root_and_path(index),
-            Err(VMError::RegisterOutOfBounds)
+            Err(VMError::Trap(VmTrap::RegisterOutOfBounds))
         ));
     }
     assert_eq!(registers.snapshot(), values);

@@ -32,6 +32,8 @@ pub(crate) enum LocalnetPerfProfileArg {
     Throughput10kPermissioned,
     #[value(name = "10k-npos")]
     Throughput10kNpos,
+    #[value(name = "20k-transfers")]
+    Transfer20k,
 }
 impl From<LocalnetPerfProfileArg> for LocalnetPerfProfile {
     fn from(value: LocalnetPerfProfileArg) -> Self {
@@ -40,10 +42,16 @@ impl From<LocalnetPerfProfileArg> for LocalnetPerfProfile {
                 LocalnetPerfProfile::Throughput10kPermissioned
             }
             LocalnetPerfProfileArg::Throughput10kNpos => LocalnetPerfProfile::Throughput10kNpos,
+            LocalnetPerfProfileArg::Transfer20k => LocalnetPerfProfile::Transfer20k,
         }
     }
 }
 /// Generate a bare-metal developer localnet (no Docker): genesis, per-peer configs, start/stop scripts.
+///
+/// Every validator owns the node data directory `nodes/peerN`, which `peerN.toml` names as
+/// `data_dir`: its keys are the owner-only files of `nodes/peerN/secrets/` and its state lives
+/// under `nodes/peerN/state/`, so no peer config holds a private key. `kagami docker
+/// --config-dir <DIR>` renders the same network as Docker Compose.
 ///
 /// Sora networks, including the public Taira chain, come from `kagami sora-network generate`.
 #[derive(ClapArgs)]
@@ -63,7 +71,7 @@ pub struct Args {
     /// Account-address chain prefix written into genesis and client/peer configs.
     #[arg(long, value_name = "PREFIX")]
     chain_discriminant: Option<u16>,
-    /// Apply a localnet performance profile (10k TPS / 1s finality presets).
+    /// Sign the selected throughput profile into the generated developer genesis.
     #[arg(long, value_enum, value_name = "PROFILE")]
     perf_profile: Option<LocalnetPerfProfileArg>,
     /// Host to bind P2P and Torii listeners to (host/IP only, no port).
@@ -94,9 +102,12 @@ pub struct Args {
     #[arg(long, value_name = "ASSET_DEFINITION_ID")]
     asset_definition_id: Vec<String>,
     /// Override the immutable signed block cadence in milliseconds.
-    /// Leave unset to use the one-second localnet cadence.
+    /// Defaults to 100 ms with a throughput profile, or one second without a profile.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_cadence_ms: Option<u64>,
+    /// Signed NPoS epoch length in blocks. NPoS requires at least three blocks per epoch.
+    #[arg(long, value_name = "BLOCKS")]
+    npos_epoch_blocks: Option<std::num::NonZeroU64>,
     /// Consensus mode to emit in genesis/configs.
     /// Defaults to `permissioned`; perf profiles select their own mode.
     #[arg(long, value_enum, value_name = "MODE")]
@@ -132,6 +143,7 @@ impl<T: Write> RunArgs<T> for Args {
             sample_asset,
             asset_definition_id,
             block_cadence_ms,
+            npos_epoch_blocks,
             consensus_mode,
         } = self;
         // Own the CLI seed in a zeroizing guard before any fallible request
@@ -166,6 +178,7 @@ impl<T: Write> RunArgs<T> for Args {
             out_dir,
             extra_accounts,
             assets,
+            npos_epoch_blocks,
             consensus_mode,
             block_cadence_ms,
         };
@@ -177,7 +190,7 @@ impl<T: Write> RunArgs<T> for Args {
 mod tests {
     use super::*;
     use clap::Parser as _;
-    use iroha_config::{base::toml::TomlSource, parameters::actual};
+    use iroha_config::node_config::{NodeConfigOptions, NodeFile, open_node_config};
     use iroha_data_model::prelude::NetworkId;
     use iroha_deploy::genesis::profile::{PUBLIC_NEXUS_CHAIN_ID, PUBLIC_TAIRA_CHAIN_ID};
     use iroha_genesis::{RawGenesisTransaction, read_signed_genesis};
@@ -258,9 +271,46 @@ mod tests {
 
     #[test]
     fn localnet_perf_profile_keeps_matching_consensus_mode() {
-        let mode =
-            resolve_requested_consensus_mode(None, Some(LocalnetPerfProfile::Throughput10kNpos));
-        assert_eq!(mode, SumeragiConsensusMode::Npos);
+        for (name, expected, mode, explicit) in [
+            (
+                "20k-transfers",
+                LocalnetPerfProfile::Transfer20k,
+                "permissioned",
+                SumeragiConsensusMode::Permissioned,
+            ),
+            (
+                "10k-permissioned",
+                LocalnetPerfProfile::Throughput10kPermissioned,
+                "permissioned",
+                SumeragiConsensusMode::Permissioned,
+            ),
+            (
+                "10k-npos",
+                LocalnetPerfProfile::Throughput10kNpos,
+                "npos",
+                SumeragiConsensusMode::Npos,
+            ),
+        ] {
+            for override_mode in [false, true] {
+                let mut args = vec![
+                    "kagami-localnet-test",
+                    "--out-dir",
+                    "/tmp/kagami-localnet-test",
+                    "--perf-profile",
+                    name,
+                ];
+                if override_mode {
+                    args.extend(["--consensus-mode", mode]);
+                }
+                let parsed = TestArgs::try_parse_from(args).unwrap().localnet;
+                let selected = parsed.perf_profile.map(LocalnetPerfProfile::from);
+                assert_eq!(selected, Some(expected));
+                assert_eq!(
+                    resolve_requested_consensus_mode(parsed.consensus_mode, selected),
+                    explicit
+                );
+            }
+        }
     }
     #[test]
     fn localnet_defaults_to_permissioned_without_perf_preset() {
@@ -352,21 +402,39 @@ mod tests {
                 peer.get("gov").is_none(),
                 "default governance accounts stay valid for every chain prefix"
             );
-            let config = actual::Root::from_toml_source(
-                TomlSource::from_file(&path).expect("read native peer config"),
-            )
-            .expect("native config accepts generated genesis and account prefix");
+            // The peer file names its node data directory and no private key; the node-file
+            // loader completes the keys and state paths exactly as `iroha3d --config` does.
+            let data_dir = output.join("nodes").join(format!("peer{index}"));
+            assert_eq!(peer["data_dir"].as_str(), data_dir.to_str());
+            assert!(!peer.contains_key("private_key"));
+            let _chain_discriminant =
+                iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
+            let (user, _) = open_node_config(NodeFile::Path(path), NodeConfigOptions::default())
+                .expect("open native peer config")
+                .read()
+                .expect("read native peer config");
+            let config = user
+                .parse()
+                .expect("native config accepts generated genesis and account prefix");
             assert_eq!(config.genesis.expected_hash, signed.hash());
             assert_eq!(
                 config.gov.bond_escrow_account,
                 iroha_config::parameters::defaults::governance::bond_escrow_account_id()
             );
-            assert!(
-                !peer["soracloud_runtime"]
-                    .get("production_mode")
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false)
+            assert_eq!(
+                config.data_dir.as_ref().map(|data_dir| data_dir.root()),
+                Some(data_dir.as_path())
             );
+            assert_eq!(
+                Some(config.common.key_pair.public_key().to_string().as_str()),
+                peer["public_key"].as_str()
+            );
+            assert_eq!(
+                config.kura.store_dir.resolve_relative_path(),
+                data_dir.join("state/kura")
+            );
+            assert!(!config.soracloud_runtime.production_mode);
+            assert!(!peer.contains_key("soracloud_runtime"));
         }
     }
 }

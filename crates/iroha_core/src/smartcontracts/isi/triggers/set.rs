@@ -8,6 +8,9 @@
 #[path = "invocation_identity.rs"]
 pub(crate) mod invocation_identity;
 
+#[path = "set_artifact.rs"]
+mod artifact;
+
 #[path = "set_acquisition.rs"]
 mod acquisition;
 #[path = "set_action_relation.rs"]
@@ -23,6 +26,8 @@ mod contract_capture;
 mod contract_relation;
 #[path = "set_detachment.rs"]
 mod detachment;
+#[path = "set_lifecycle_journal.rs"]
+pub(crate) mod lifecycle_journal;
 #[cfg(test)]
 #[path = "set_scheduled_progress.rs"]
 mod scheduled_progress_tests;
@@ -222,42 +227,59 @@ fn scheduled_progress_at_ms<'a>(
     since_ms: u64,
     next_height: u64,
 ) -> Option<u64> {
+    actions
+        .filter_map(|action| {
+            scheduled_action_deadline(
+                &action.filter,
+                action.metadata(),
+                action.repeats,
+                action.retry_state.map(|retry| retry.next_retry_at_ms),
+                since_ms,
+                next_height,
+            )
+        })
+        .min()
+}
+
+/// Earliest ledger-clock deadline for a single declared, funded scheduled action.
+pub(crate) fn scheduled_action_deadline(
+    filter: &TimeEventFilter,
+    metadata: &Metadata,
+    repeats: Repeats,
+    retry_ms: Option<u64>,
+    since_ms: u64,
+    next_height: u64,
+) -> Option<u64> {
     let registration_height = if next_height == 0 {
         u64::MAX
     } else {
         next_height
     };
-    actions
-        .filter_map(|action| {
-            let ExecutionTime::Schedule(schedule) = action.filter.0 else {
-                // PreCommit must never manufacture an idle block.
-                return None;
-            };
-            if !trigger_is_enabled(action.metadata())
-                || action.repeats.is_depleted()
-                || !trigger_was_registered_before_block(action.metadata(), registration_height)
-                || super::progress::remaining(action.metadata()) == 0
-            {
-                return None;
-            }
-            if let Some(retry) = action.retry_state {
-                return Some(retry.next_retry_at_ms);
-            }
-            let first = match schedule.period_ms {
-                Some(0) => return None,
-                Some(period) if since_ms > schedule.start_ms => {
-                    let periods = (since_ms - schedule.start_ms).div_ceil(period);
-                    schedule
-                        .start_ms
-                        .checked_add(periods.checked_mul(period)?)?
-                }
-                _ if schedule.start_ms >= since_ms => schedule.start_ms,
-                None => return None,
-                Some(_) => return None,
-            };
-            first.checked_add(1)
-        })
-        .min()
+    let ExecutionTime::Schedule(schedule) = filter.0 else {
+        return None;
+    };
+    if !trigger_is_enabled(metadata)
+        || repeats.is_depleted()
+        || !trigger_was_registered_before_block(metadata, registration_height)
+        || super::progress::remaining(metadata) == 0
+    {
+        return None;
+    }
+    if let Some(due) = retry_ms {
+        return Some(due);
+    }
+    let first = match schedule.period_ms {
+        Some(0) => return None,
+        Some(period) if since_ms > schedule.start_ms => {
+            let periods = (since_ms - schedule.start_ms).div_ceil(period);
+            schedule
+                .start_ms
+                .checked_add(periods.checked_mul(period)?)?
+        }
+        _ if schedule.start_ms >= since_ms => schedule.start_ms,
+        _ => return None,
+    };
+    first.checked_add(1)
 }
 /// Revalidate a time-trigger action immediately before invocation.
 pub(crate) fn time_trigger_action_is_due(
@@ -358,6 +380,7 @@ struct BorrowedWorldAction<'a> {
 impl<'a> BorrowedWorldAction<'a> {
     fn new<F: norito::core::SerializePayload>(action: &'a LoadedAction<F>) -> Self {
         let LoadedAction {
+            lifecycle_executable_digest: _,
             executable,
             repeats,
             authority,
@@ -394,7 +417,7 @@ impl<'a> From<&'a IvmBytecodeEntry> for BorrowedWorldContract<'a> {
             original_contract, ..
         } = entry;
         Self {
-            original_contract: WorldDeltaFieldRef(original_contract),
+            original_contract: WorldDeltaFieldRef(original_contract.bytecode()),
         }
     }
 }
@@ -541,9 +564,15 @@ pub(crate) struct DataTriggerMatchSnapshot {
 fn validate_data_trigger_capacities<'a>(
     triggers: impl IntoIterator<Item = (&'a TriggerId, &'a LoadedAction<DataEventFilter>)>,
 ) -> core::result::Result<(), String> {
+    validate_data_trigger_authorities(triggers.into_iter().map(|(_, a)| &a.authority))
+}
+/// Check the single total and per-authority capacity across all data-trigger families.
+pub(crate) fn validate_data_trigger_authorities<'a>(
+    authorities: impl IntoIterator<Item = &'a AccountId>,
+) -> core::result::Result<(), String> {
     let mut total = 0_usize;
     let mut per_authority = BTreeMap::<&AccountId, usize>::new();
-    for (_, action) in triggers {
+    for authority in authorities {
         total = total.saturating_add(1);
         if total > super::isi::MAX_DATA_TRIGGERS_TOTAL {
             return Err(format!(
@@ -551,12 +580,12 @@ fn validate_data_trigger_capacities<'a>(
                 super::isi::MAX_DATA_TRIGGERS_TOTAL
             ));
         }
-        let count = per_authority.entry(&action.authority).or_default();
+        let count = per_authority.entry(authority).or_default();
         *count = count.saturating_add(1);
         if *count > super::isi::MAX_DATA_TRIGGERS_PER_AUTHORITY {
             return Err(format!(
                 "data trigger authority `{}` exceeds first-release maximum {}",
-                action.authority,
+                authority,
                 super::isi::MAX_DATA_TRIGGERS_PER_AUTHORITY
             ));
         }
@@ -1013,6 +1042,46 @@ pub struct Set {
     contracts: TriggerContractStore,
 }
 impl Set {
+    /// Validate original current and retained predecessor instruction bodies against the selected
+    /// payload grammar. This borrows coherent histories without cloning actions or consuming undo.
+    pub(crate) fn validate_privacy_payload_grammar(
+        &mut self,
+        selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
+        fn actions<F: mv::Value>(
+            store: &mut Storage<TriggerId, LoadedAction<F>>,
+            selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+        ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
+            use crate::runtime::ironwood::admission;
+            let history = store.history();
+            for action in history.current().iter().map(|(_, action)| action).chain(
+                history
+                    .revert_map()
+                    .iter()
+                    .filter_map(|(_, action)| action.as_ref()),
+            ) {
+                match &action.executable {
+                    ExecutableRef::Instructions(values) => {
+                        admission::instructions(values, selection)?
+                    }
+                    ExecutableRef::Batch(values) => {
+                        for value in values.iter() {
+                            if let ExecutableBatchItem::Instruction(value) = value {
+                                admission::instruction(value, selection)?;
+                            }
+                        }
+                    }
+                    ExecutableRef::Ivm(_) | ExecutableRef::ContractCall(_) => {}
+                }
+            }
+            Ok(())
+        }
+        actions(&mut self.data_triggers, selection)?;
+        actions(&mut self.pipeline_triggers, selection)?;
+        actions(&mut self.time_triggers, selection)?;
+        actions(&mut self.by_call_triggers, selection)
+    }
+
     fn action_is_active<F>(action: &LoadedAction<F>) -> bool {
         !action.repeats.is_depleted() && trigger_is_enabled(&action.metadata)
     }
@@ -1029,6 +1098,35 @@ impl Set {
 
 impl json::JsonDeserialize for Set {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        Self::json_deserialize_through_selection(parser, &[])
+    }
+}
+
+impl Set {
+    /// Decode a native snapshot's trigger set whose runtime selection does not install the
+    /// members named in `uninstalled` (`specs/live_runtime_upgrades.md` §5.5): the writer leaves
+    /// each out ([`Self::write_json_through_selection`]), so a present one is refused and an
+    /// absent one reads as empty.
+    ///
+    /// # Errors
+    /// The object is malformed, carries an uninstalled member, lacks an installed one, or holds
+    /// triggers outside the first-release limits.
+    pub(crate) fn json_deserialize_through_selection(
+        parser: &mut json::Parser<'_>,
+        uninstalled: &[&'static str],
+    ) -> Result<Self, json::Error> {
+        /// A member the snapshot must hold, or the empty store of one its selection leaves out.
+        fn installed<T: Default>(
+            value: Option<T>,
+            member: &'static str,
+            uninstalled: &[&'static str],
+        ) -> Result<T, json::Error> {
+            match value {
+                Some(value) => Ok(value),
+                None if uninstalled.contains(&member) => Ok(T::default()),
+                None => Err(json::MapVisitor::missing_field(member)),
+            }
+        }
         let mut visitor = json::MapVisitor::new(parser)?;
         let mut data_triggers: Option<Storage<TriggerId, LoadedAction<DataEventFilter>>> = None;
         let mut pipeline_triggers: Option<
@@ -1041,6 +1139,13 @@ impl json::JsonDeserialize for Set {
         let mut ids: Option<Storage<TriggerId, TriggeringEventType>> = None;
         let mut contracts: Option<Storage<HashOf<IvmBytecode>, IvmBytecodeEntry>> = None;
         while let Some(key) = visitor.next_key()? {
+            if uninstalled.contains(&key.as_str()) {
+                return Err(json::Error::InvalidField {
+                    field: format!("triggers.{}", key.as_str()),
+                    message: "unknown field is not permitted in a signed first-release snapshot"
+                        .to_owned(),
+                });
+            }
             match key.as_str() {
                 "data_triggers" => {
                     data_triggers = Some(visitor.parse_value()?);
@@ -1067,16 +1172,12 @@ impl json::JsonDeserialize for Set {
             }
         }
         visitor.finish()?;
-        let mut data_triggers =
-            data_triggers.ok_or_else(|| json::MapVisitor::missing_field("data_triggers"))?;
-        let mut pipeline_triggers = pipeline_triggers
-            .ok_or_else(|| json::MapVisitor::missing_field("pipeline_triggers"))?;
-        let mut time_triggers =
-            time_triggers.ok_or_else(|| json::MapVisitor::missing_field("time_triggers"))?;
-        let mut by_call_triggers =
-            by_call_triggers.ok_or_else(|| json::MapVisitor::missing_field("by_call_triggers"))?;
+        let mut data_triggers = installed(data_triggers, "data_triggers", uninstalled)?;
+        let mut pipeline_triggers = installed(pipeline_triggers, "pipeline_triggers", uninstalled)?;
+        let mut time_triggers = installed(time_triggers, "time_triggers", uninstalled)?;
+        let mut by_call_triggers = installed(by_call_triggers, "by_call_triggers", uninstalled)?;
         let ids = ids.ok_or_else(|| json::MapVisitor::missing_field("ids"))?;
-        let contracts = contracts.ok_or_else(|| json::MapVisitor::missing_field("contracts"))?;
+        let contracts = installed(contracts, "contracts", uninstalled)?;
         {
             let history = time_triggers.history();
             if history.current().len() > MAX_TIME_TRIGGERS_TOTAL
@@ -1158,10 +1259,49 @@ impl json::JsonDeserialize for Set {
 }
 #[cfg(feature = "json")]
 impl FastJsonWrite for Set {
+    fn write_json_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.push('{')?;
+        let mut first = true;
+        macro_rules! field { ($($name:ident),*) => {$(
+            if !first { out.push(',')?; }
+            first = false;
+            out.push_str(concat!("\"", stringify!($name), "\":"))?;
+            JsonSerializeTrait::json_serialize_to(&self.$name, out)?;
+        )*}; }
+        field!(
+            data_triggers,
+            pipeline_triggers,
+            time_triggers,
+            by_call_triggers,
+            ids,
+            contracts
+        );
+        let _ = first;
+        out.push('}')
+    }
     fn write_json(&self, out: &mut String) {
+        self.write_json_through_selection(&[], out);
+    }
+}
+#[cfg(feature = "json")]
+impl Set {
+    /// Write the trigger set as a native snapshot holds it under a runtime selection that does
+    /// not install the members named in `uninstalled`: every other member, in the fixed order
+    /// (`specs/live_runtime_upgrades.md` §5.5).
+    pub(crate) fn write_json_through_selection(
+        &self,
+        uninstalled: &[&'static str],
+        out: &mut String,
+    ) {
         out.push('{');
         let mut first = true;
         let mut write = |name: &str, serialize: &dyn Fn(&mut String)| {
+            if uninstalled.contains(&name) {
+                return;
+            }
             if first {
                 first = false;
             } else {
@@ -1194,6 +1334,7 @@ impl FastJsonWrite for Set {
 }
 /// Original trigger journals with one aggregate writer-release boundary.
 pub struct SetBlock<'set> {
+    lifecycle_work: std::cell::Cell<lifecycle_journal::LifecycleWorkBudget>,
     publication: AggregatePublication,
     fields: Option<SetBlockFields<'set>>,
 }
@@ -1236,6 +1377,29 @@ pub struct SetBlockFields<'set> {
 }
 #[cfg(feature = "json")]
 impl FastJsonWrite for SetBlock<'_> {
+    fn write_json_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.push('{')?;
+        let mut first = true;
+        macro_rules! field { ($($name:ident),*) => {$(
+            if !first { out.push(',')?; }
+            first = false;
+            out.push_str(concat!("\"", stringify!($name), "\":"))?;
+            JsonSerializeTrait::json_serialize_to(&self.$name, out)?;
+        )*}; }
+        field!(
+            data_triggers,
+            pipeline_triggers,
+            time_triggers,
+            by_call_triggers,
+            ids,
+            contracts
+        );
+        let _ = first;
+        out.push('}')
+    }
     fn write_json(&self, out: &mut String) {
         out.push('{');
         let mut first = true;
@@ -1552,6 +1716,12 @@ mod merge_write_set_tests {
 }
 /// Trigger set for transaction's aggregated changes
 pub struct SetTransaction<'block> {
+    lifecycle_block_work: &'block std::cell::Cell<lifecycle_journal::LifecycleWorkBudget>,
+    /// Enabled only by the committed lifecycle services selection (or test admission).
+    lifecycle_journal: Option<lifecycle_journal::LifecycleJournal>,
+    // None before transfer; false once sealed; true if a later mutation attempted capture.
+    lifecycle_sealed: Option<bool>,
+    lifecycle_requires_transfer: bool,
     /// Last transaction-local trigger lifecycle generation allocated.
     next_registration_generation: u64,
     /// Per-ID registration generation within this transaction overlay.
@@ -1617,7 +1787,7 @@ pub struct SetView<'set> {
 #[derive(Debug, Clone)]
 pub struct IvmBytecodeEntry {
     /// Original smart contract binary blob
-    original_contract: IvmBytecode,
+    original_contract: artifact::ImmutableArtifact,
     /// Canonical complete-deployable hash retained for prepared-contract lookup.
     code_hash: Hash,
     /// Number of times this contract is used
@@ -1664,7 +1834,7 @@ impl json::JsonDeserialize for IvmBytecodeEntry {
             });
         }
         Ok(Self {
-            original_contract,
+            original_contract: original_contract.into(),
             code_hash,
             count,
         })
@@ -1672,6 +1842,7 @@ impl json::JsonDeserialize for IvmBytecodeEntry {
 }
 // Norito DTOs for Set serialization
 #[derive(norito::NoritoSchema)]
+#[cfg_attr(test, derive(iroha_schema::IntoSchema))]
 #[norito_schema(name = "iroha_core::smartcontracts::isi::triggers::set::ExecutableRefDto")]
 #[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
 enum ExecutableRefDto {
@@ -1714,7 +1885,7 @@ struct IvmBytecodeEntryDto {
 impl From<&IvmBytecodeEntry> for IvmBytecodeEntryDto {
     fn from(e: &IvmBytecodeEntry) -> Self {
         IvmBytecodeEntryDto {
-            original_contract: e.original_contract.clone(),
+            original_contract: e.original_contract.bytecode().clone(),
             code_hash: e.code_hash,
             count: e.count.get(),
         }
@@ -1730,13 +1901,14 @@ impl TryFrom<IvmBytecodeEntryDto> for IvmBytecodeEntry {
             );
         }
         Ok(IvmBytecodeEntry {
-            original_contract: dto.original_contract,
+            original_contract: dto.original_contract.into(),
             code_hash: dto.code_hash,
             count: nz,
         })
     }
 }
 #[derive(norito::NoritoSchema)]
+#[cfg_attr(test, derive(iroha_schema::IntoSchema))]
 #[norito_schema(name = "iroha_core::smartcontracts::isi::triggers::set::LoadedActionDto")]
 #[derive(Encode, Decode, Clone)]
 struct LoadedActionDto<F> {
@@ -1747,6 +1919,31 @@ struct LoadedActionDto<F> {
     retry_policy: Option<TimeTriggerRetryPolicy>,
     retry_state: Option<TimeTriggerRetryState>,
     metadata: Metadata,
+}
+
+/// Owned counterpart of the contract projection, shared by byte conformance and schema evidence.
+#[cfg(test)]
+#[derive(Encode, iroha_schema::IntoSchema)]
+struct WorldContractDto {
+    original_contract: IvmBytecode,
+}
+
+/// Exact owned DTO shapes implemented by the borrowed World projections.
+#[cfg(test)]
+pub(crate) fn world_authority_structure(identity: &str) -> Option<iroha_schema::MetaMap> {
+    use iroha_schema::IntoSchema as _;
+    match identity {
+        "iroha:state:trigger-data-action:v1" => Some(LoadedActionDto::<DataEventFilter>::schema()),
+        "iroha:state:trigger-pipeline-action:v1" => {
+            Some(LoadedActionDto::<PipelineEventFilterBox>::schema())
+        }
+        "iroha:state:trigger-time-action:v1" => Some(LoadedActionDto::<TimeEventFilter>::schema()),
+        "iroha:state:trigger-by-call-action:v1" => {
+            Some(LoadedActionDto::<ExecuteTriggerEventFilter>::schema())
+        }
+        "iroha:state:trigger-contract-bytecode:v1" => Some(WorldContractDto::schema()),
+        _ => None,
+    }
 }
 impl<F: Clone> From<&LoadedAction<F>> for LoadedActionDto<F> {
     fn from(a: &LoadedAction<F>) -> Self {
@@ -1764,8 +1961,10 @@ impl<F: Clone> From<&LoadedAction<F>> for LoadedActionDto<F> {
 impl<F> TryFrom<LoadedActionDto<F>> for LoadedAction<F> {
     type Error = String;
     fn try_from(dto: LoadedActionDto<F>) -> Result<Self, Self::Error> {
+        let executable = ExecutableRef::try_from(dto.executable)?;
         Ok(LoadedAction {
-            executable: ExecutableRef::try_from(dto.executable)?,
+            lifecycle_executable_digest: invocation_identity::inline_executable_digest(&executable),
+            executable,
             repeats: dto.repeats,
             authority: dto.authority,
             filter: dto.filter,
@@ -1833,7 +2032,7 @@ pub trait SetReadOnly {
     fn get_original_contract(&self, hash: &HashOf<IvmBytecode>) -> Option<&IvmBytecode> {
         self.contracts()
             .get(hash)
-            .map(|entry| &entry.original_contract)
+            .map(|entry| entry.original_contract.bytecode())
     }
     /// Borrow original trigger bytecode together with its validated deployable hash.
     #[inline]
@@ -1843,8 +2042,17 @@ pub trait SetReadOnly {
     ) -> Option<(&IvmBytecode, Hash)> {
         self.contracts()
             .get(hash)
-            .map(|entry| (&entry.original_contract, entry.code_hash))
+            .map(|entry| (entry.original_contract.bytecode(), entry.code_hash))
     }
+    /// Immutable artifact identity prepared when the private byte owner was constructed.
+    /// Returns None for a missing row or disagreement with the authoritative map/code identity.
+    fn verified_original_contract(&self, hash: &HashOf<IvmBytecode>) -> Option<(Hash, u64)> {
+        let entry = self.contracts().get(hash)?;
+        let source = &entry.original_contract;
+        (source.blob_hash() == *hash && source.code_hash() == entry.code_hash)
+            .then(|| (entry.code_hash, source.as_ref().len() as u64))
+    }
+
     /// Convert [`LoadedAction`] to original [`Action`] by retrieving original
     /// [`IvmBytecode`] if applicable.
     ///
@@ -1855,6 +2063,7 @@ pub trait SetReadOnly {
         F: Clone + EnsureTriggerAuthority + Into<EventFilterBox>,
     {
         let LoadedAction {
+            lifecycle_executable_digest: _,
             executable,
             repeats,
             authority,
@@ -2482,6 +2691,10 @@ impl SetBlock<'_> {
         let data_trigger_index = DataTriggerIndex::from_triggers(&self.data_triggers);
         let fields = self.fields.as_mut().expect("original trigger block fields");
         SetTransaction {
+            lifecycle_block_work: &self.lifecycle_work,
+            lifecycle_journal: None,
+            lifecycle_sealed: None,
+            lifecycle_requires_transfer: false,
             next_registration_generation: 0,
             registration_generations: BTreeMap::new(),
             data_trigger_eligibility_generations: BTreeMap::new(),
@@ -2555,6 +2768,16 @@ impl<'block> SetTransaction<'block> {
     pub(crate) fn registration_generation(&self, id: &TriggerId) -> u64 {
         self.registration_generations.get(id).copied().unwrap_or(0)
     }
+    /// A C10 registration shares the transaction-local incarnation counter used by callback traversal.
+    pub(crate) fn register_c10_incarnation(&mut self, id: &TriggerId) {
+        let generation = self.advance_registration_generation();
+        self.registration_generations.insert(id.clone(), generation);
+    }
+    /// Discard an incarnation when its C10 action is removed.
+    pub(crate) fn remove_c10_incarnation(&mut self, id: &TriggerId) {
+        self.registration_generations.remove(id);
+        self.data_trigger_eligibility_generations.remove(id);
+    }
     fn advance_registration_generation(&mut self) -> u64 {
         self.next_registration_generation = self
             .next_registration_generation
@@ -2576,6 +2799,29 @@ impl<'block> SetTransaction<'block> {
     pub(crate) fn data_trigger_candidates(&self, event: &DataEvent) -> Vec<TriggerId> {
         self.data_trigger_index.candidates(event)
     }
+    /// Return the registration generation only for a continuously eligible incarnation.
+    pub(crate) fn eligible_data_generation(
+        &self,
+        snapshot: DataTriggerMatchSnapshot,
+        id: &TriggerId,
+    ) -> Option<u64> {
+        let generation = self.registration_generation(id);
+        let since = self
+            .data_trigger_eligibility_generations
+            .get(id)
+            .copied()
+            .unwrap_or(0);
+        (generation <= snapshot.generation_watermark && since <= snapshot.generation_watermark)
+            .then_some(generation)
+    }
+
+    /// A re-enabled data trigger cannot match an event captured while it was suspended.
+    pub(crate) fn data_trigger_reenabled(&mut self, id: &TriggerId) {
+        let generation = self.advance_registration_generation();
+        self.data_trigger_eligibility_generations
+            .insert(id.clone(), generation);
+    }
+
     /// Match a live candidate only if it was continuously eligible at capture.
     pub(crate) fn data_trigger_matching_generation(
         &self,
@@ -2583,17 +2829,7 @@ impl<'block> SetTransaction<'block> {
         id: &TriggerId,
         event: &DataEvent,
     ) -> Option<u64> {
-        let generation = self.registration_generation(id);
-        let eligible_since = self
-            .data_trigger_eligibility_generations
-            .get(id)
-            .copied()
-            .unwrap_or(0);
-        if generation > snapshot.generation_watermark
-            || eligible_since > snapshot.generation_watermark
-        {
-            return None;
-        }
+        let generation = self.eligible_data_generation(snapshot, id)?;
         let action = self.data_triggers.get(id)?;
         (trigger_is_enabled(action.metadata())
             && !action.repeats.is_depleted()
@@ -2634,6 +2870,9 @@ impl<'block> SetTransaction<'block> {
     }
     /// Apply transaction's changes
     pub fn apply(self) {
+        if !self.lifecycle_allows_apply() {
+            return;
+        }
         // NOTE: apply in reverse order
         self.contracts.apply();
         self.active_by_call_trigger_ids.apply();
@@ -2720,6 +2959,40 @@ impl<'block> SetTransaction<'block> {
             let Some(event_type) = self.ids.get(&trigger_id).copied() else {
                 continue;
             };
+            // Inspect the fields that the rekey actually mutates before funding
+            // any Action frame. Unrelated persistent entries are not witnesses.
+            let affected = self.lifecycle_enabled()
+                && match event_type {
+                    TriggeringEventType::Data => {
+                        self.data_triggers.get(&trigger_id).is_some_and(|action| {
+                            action.authority == *old
+                                || action.filter.references_account_id(old)
+                                || data_trigger_global_permission_grantee(action.metadata())
+                                    .expect("data-trigger authorization was preflighted")
+                                    .as_ref()
+                                    == Some(old)
+                        })
+                    }
+                    TriggeringEventType::Pipeline => self
+                        .pipeline_triggers
+                        .get(&trigger_id)
+                        .is_some_and(|action| action.authority == *old),
+                    TriggeringEventType::Time => self
+                        .time_triggers
+                        .get(&trigger_id)
+                        .is_some_and(|action| action.authority == *old),
+                    TriggeringEventType::ExecuteTrigger => self
+                        .by_call_triggers
+                        .get(&trigger_id)
+                        .is_some_and(|action| {
+                            action.authority == *old
+                                || action.filter.authority() == Some(old)
+                                || (action.filter.authority().is_none() && action.authority == *new)
+                        }),
+                };
+            let lifecycle_before = affected
+                .then(|| self.lifecycle_snapshot(&trigger_id))
+                .flatten();
             let mut replacement_filter = None;
             let mut replacement_filter_is_active = false;
             let updated = match event_type {
@@ -2765,6 +3038,9 @@ impl<'block> SetTransaction<'block> {
                     .get_mut(&trigger_id)
                     .map(|action| replace_by_call_authority(action, old, new)),
             };
+            if updated == Some(true) {
+                self.lifecycle_updated(&trigger_id, lifecycle_before);
+            }
             if updated.is_none() {
                 warn!(
                     trigger_id = %trigger_id,
@@ -2910,10 +3186,13 @@ impl<'block> SetTransaction<'block> {
                     );
                 } else {
                     let code_hash = ivm::contract_code_hash(bytes.as_ref());
+                    if let Some(journal) = &mut self.lifecycle_journal {
+                        journal.forget_ivm_in_block(&hash, self.lifecycle_block_work);
+                    }
                     self.contracts.insert(
                         hash,
                         IvmBytecodeEntry {
-                            original_contract: bytes,
+                            original_contract: bytes.into(),
                             code_hash,
                             count: NonZeroU64::MIN,
                         },
@@ -2929,6 +3208,9 @@ impl<'block> SetTransaction<'block> {
         map(self).insert(
             trigger_id.clone(),
             LoadedAction {
+                lifecycle_executable_digest: invocation_identity::inline_executable_digest(
+                    &loaded_executable,
+                ),
                 executable: loaded_executable,
                 repeats,
                 authority,
@@ -2943,6 +3225,7 @@ impl<'block> SetTransaction<'block> {
         let generation = self.advance_registration_generation();
         self.registration_generations
             .insert(trigger_id.clone(), generation);
+        self.lifecycle_inserted(&trigger_id);
         if event_type == TriggeringEventType::Data {
             self.data_trigger_eligibility_generations
                 .insert(trigger_id, if active { generation } else { u64::MAX });
@@ -2956,7 +3239,20 @@ impl<'block> SetTransaction<'block> {
     where
         F: Fn(&mut dyn LoadedActionTrait) -> R,
     {
+        self.try_inspect_by_id_mut(id, |action| Ok::<R, core::convert::Infallible>(f(action)))
+            .map(|result| match result {
+                Ok(value) => value,
+                Err(never) => match never {},
+            })
+    }
+    /// Mutate one action, recording successful touches and changes retained on error.
+    /// An error which leaves the persistent state unchanged creates no effect.
+    pub fn try_inspect_by_id_mut<F, R, E>(&mut self, id: &TriggerId, f: F) -> Option<Result<R, E>>
+    where
+        F: Fn(&mut dyn LoadedActionTrait) -> Result<R, E>,
+    {
         let event_type = self.ids.get(id).copied()?;
+        let lifecycle_before = self.lifecycle_snapshot(id);
         let mut prior_active = None;
         let mut active = None;
         let result = match event_type {
@@ -2997,6 +3293,11 @@ impl<'block> SetTransaction<'block> {
                 "trigger id missing from typed map while mutating trigger"
             );
         }
+        self.lifecycle_update_result(
+            id,
+            lifecycle_before,
+            result.as_ref().is_some_and(Result::is_ok),
+        );
         result
     }
     /// Remove a trigger from the [`Set`].
@@ -3004,6 +3305,7 @@ impl<'block> SetTransaction<'block> {
     /// Return `false` if [`Set`] doesn't contain the trigger with the given `id`.
     /// Logs and continues if the internal storage is inconsistent.
     pub fn remove(&mut self, id: &TriggerId) -> bool {
+        let lifecycle_before = self.lifecycle_snapshot(id);
         let Some(event_type) = self.ids.remove(id.clone()) else {
             return false;
         };
@@ -3013,17 +3315,39 @@ impl<'block> SetTransaction<'block> {
         let removed = match event_type {
             TriggeringEventType::Data => {
                 self.data_trigger_index.remove(id);
-                Self::remove_from(&mut self.contracts, &mut self.data_triggers, id.clone())
+                Self::remove_from(
+                    &mut self.contracts,
+                    &mut self.data_triggers,
+                    id.clone(),
+                    self.lifecycle_journal
+                        .as_mut()
+                        .map(|j| (j, self.lifecycle_block_work)),
+                )
             }
-            TriggeringEventType::Pipeline => {
-                Self::remove_from(&mut self.contracts, &mut self.pipeline_triggers, id.clone())
-            }
-            TriggeringEventType::Time => {
-                Self::remove_from(&mut self.contracts, &mut self.time_triggers, id.clone())
-            }
-            TriggeringEventType::ExecuteTrigger => {
-                Self::remove_from(&mut self.contracts, &mut self.by_call_triggers, id.clone())
-            }
+            TriggeringEventType::Pipeline => Self::remove_from(
+                &mut self.contracts,
+                &mut self.pipeline_triggers,
+                id.clone(),
+                self.lifecycle_journal
+                    .as_mut()
+                    .map(|j| (j, self.lifecycle_block_work)),
+            ),
+            TriggeringEventType::Time => Self::remove_from(
+                &mut self.contracts,
+                &mut self.time_triggers,
+                id.clone(),
+                self.lifecycle_journal
+                    .as_mut()
+                    .map(|j| (j, self.lifecycle_block_work)),
+            ),
+            TriggeringEventType::ExecuteTrigger => Self::remove_from(
+                &mut self.contracts,
+                &mut self.by_call_triggers,
+                id.clone(),
+                self.lifecycle_journal
+                    .as_mut()
+                    .map(|j| (j, self.lifecycle_block_work)),
+            ),
         };
         if !removed {
             warn!(
@@ -3032,6 +3356,7 @@ impl<'block> SetTransaction<'block> {
                 "`Set` ids referenced a missing trigger while removing"
             );
         }
+        self.lifecycle_removed(id, lifecycle_before);
         true
     }
     /// Modify repetitions of the hook identified by [`TriggerId`].
@@ -3046,13 +3371,32 @@ impl<'block> SetTransaction<'block> {
         id: &TriggerId,
         f: impl Fn(u32) -> Result<u32, RepeatsOverflowError>,
     ) -> Result<(), ModRepeatsError> {
-        self.inspect_by_id_mut(id, |action| match action.repeats() {
-            Repeats::Exactly(repeats) => {
-                let new_repeats = f(*repeats)?;
-                action.set_repeats(Repeats::Exactly(new_repeats));
-                Ok(())
-            }
-            _ => Err(ModRepeatsError::RepeatsOverflow(RepeatsOverflowError)),
+        if !self.lifecycle_enabled() {
+            // Preserve predecessor overlay touches, diagnostics and active-index
+            // maintenance even for an unchanged failed arithmetic operation.
+            return self
+                .try_inspect_by_id_mut(id, |action| match action.repeats() {
+                    Repeats::Exactly(repeats) => {
+                        let new_repeats = f(*repeats)?;
+                        action.set_repeats(Repeats::Exactly(new_repeats));
+                        Ok(())
+                    }
+                    _ => Err(ModRepeatsError::RepeatsOverflow(RepeatsOverflowError)),
+                })
+                .ok_or_else(|| ModRepeatsError::NotFound(id.clone()))
+                .and_then(std::convert::identity);
+        }
+        // Refused arithmetic and indefinite repetitions have no executed effect.
+        // Decide them before the mutation seam asks for a before-image.
+        let next = self
+            .inspect_by_id(id, |action| match action.repeats() {
+                Repeats::Exactly(repeats) => f(*repeats).map_err(ModRepeatsError::RepeatsOverflow),
+                _ => Err(ModRepeatsError::RepeatsOverflow(RepeatsOverflowError)),
+            })
+            .ok_or_else(|| ModRepeatsError::NotFound(id.clone()))??;
+        self.try_inspect_by_id_mut(id, |action| {
+            action.set_repeats(Repeats::Exactly(next));
+            Ok(())
         })
         .ok_or_else(|| ModRepeatsError::NotFound(id.clone()))
         // .flatten() -- unstable
@@ -3067,30 +3411,41 @@ impl<'block> SetTransaction<'block> {
         contracts: &mut TriggerContractStoreTransaction<'block>,
         triggers: &mut StorageTransaction<'block, TriggerId, LoadedAction<F>>,
         trigger_id: TriggerId,
+        journal: Option<(
+            &mut lifecycle_journal::LifecycleJournal,
+            &std::cell::Cell<lifecycle_journal::LifecycleWorkBudget>,
+        )>,
     ) -> bool {
         triggers
             .remove(trigger_id)
             .map(|loaded_action| {
-                if let Some(blob_hash) = loaded_action.extract_blob_hash() {
-                    Self::remove_original_trigger(contracts, blob_hash);
+                if let Some(blob_hash) = loaded_action.extract_blob_hash()
+                    && Self::remove_original_trigger(contracts, blob_hash)
+                    && let Some((journal, block_work)) = journal
+                {
+                    journal.forget_ivm_in_block(&blob_hash, block_work);
                 }
             })
             .is_some()
     }
     /// Decrease the counter of the original [`IvmBytecode`] by `blob_hash` or remove it if the
-    /// counter reaches zero. Logs and skips removal if the bytecode entry is missing.
+    /// counter reaches zero. Returns whether that entry lifetime ended, including
+    /// an already missing entry, so selected capture can invalidate its capability.
+    /// Logs and skips removal if the bytecode entry is missing.
     fn remove_original_trigger(
         contracts: &mut TriggerContractStoreTransaction,
         blob_hash: HashOf<IvmBytecode>,
-    ) {
+    ) -> bool {
         #[allow(clippy::option_if_let_else)] // More readable this way
         match contracts.get_mut(&blob_hash) {
             Some(entry) => {
                 let count = &mut entry.count;
                 if let Some(new_count) = NonZeroU64::new(count.get() - 1) {
                     *count = new_count;
+                    false
                 } else {
                     contracts.remove(blob_hash);
+                    true
                 }
             }
             None => {
@@ -3098,6 +3453,7 @@ impl<'block> SetTransaction<'block> {
                     ?blob_hash,
                     "`Set` contracts missing entry for trigger bytecode; skipping removal"
                 );
+                true
             }
         }
     }
@@ -3109,6 +3465,9 @@ impl<'block> SetTransaction<'block> {
         for id in triggers {
             // Ignoring error if trigger has not `Repeats::Exact(_)` but something else
             let _mod_repeats_res = self.mod_repeats(id, |n| Ok(n.saturating_sub(1)));
+        }
+        if self.lifecycle_enabled() {
+            return self.lifecycle_remove_depleted();
         }
         let mut removed = Vec::new();
         let Self {
@@ -3162,18 +3521,63 @@ impl<'block> SetTransaction<'block> {
         }
         removed
     }
+    /// Consume an available native Time attempt without emitting an unchanged touch.
+    pub(crate) fn consume_time_progress(&mut self, id: &TriggerId) -> bool {
+        if self
+            .time_triggers
+            .get(id)
+            .is_none_or(|action| super::progress::remaining(&action.metadata) == 0)
+        {
+            return false;
+        }
+        self.inspect_by_id_mut(id, |action| super::progress::consume(action.metadata_mut()))
+            .unwrap_or(false)
+    }
+
+    /// Commit retry advancement and the attempt debit as one native policy mutation.
+    pub(crate) fn advance_time_retry(
+        &mut self,
+        id: &TriggerId,
+        retry: TimeTriggerRetryState,
+    ) -> bool {
+        let before = self.lifecycle_snapshot(id);
+        let Some(action) = self.time_triggers.get_mut(id) else {
+            return false;
+        };
+        super::progress::consume(&mut action.metadata);
+        action.retry_state = Some(retry);
+        self.lifecycle_updated(id, before);
+        true
+    }
+
     /// Update internal retry runtime state for a time trigger.
     pub fn set_time_trigger_retry_state(
         &mut self,
         id: &TriggerId,
         retry_state: Option<TimeTriggerRetryState>,
     ) -> bool {
-        self.time_triggers
+        if self.lifecycle_enabled() {
+            let Some(action) = self.time_triggers.get(id) else {
+                return false;
+            };
+            // Native retry clearing is an idempotent policy operation, not a
+            // guest-visible metadata touch. Preserve predecessor overlay behavior.
+            if action.retry_state.is_none() && retry_state.is_none() {
+                return true;
+            }
+        }
+        let before = self.lifecycle_snapshot(id);
+        let updated = self
+            .time_triggers
             .get_mut(id)
             .map(|action| {
                 action.retry_state = retry_state;
             })
-            .is_some()
+            .is_some();
+        if updated {
+            self.lifecycle_updated(id, before);
+        }
+        updated
     }
     /// Remove actions with zero execution count from `triggers`
     fn remove_zeros<F: mv::Value + EventFilter>(
@@ -3191,7 +3595,7 @@ impl<'block> SetTransaction<'block> {
         for id in &to_remove {
             let removed_id = ids.remove(id.clone()).is_some();
             active_ids.remove(id.clone());
-            let removed_trigger = Self::remove_from(contracts, triggers, id.clone());
+            let removed_trigger = Self::remove_from(contracts, triggers, id.clone(), None);
             if !removed_id || !removed_trigger {
                 warn!(
                     trigger_id = %id,
@@ -3261,6 +3665,31 @@ impl core::fmt::Debug for ExecutableRef {
 }
 #[cfg(feature = "json")]
 impl FastJsonWrite for ExecutableRef {
+    fn write_json_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.push('{')?;
+        match self {
+            Self::Ivm(value) => {
+                out.push_str("\"Ivm\":")?;
+                value.json_serialize_to(out)?;
+            }
+            Self::ContractCall(value) => {
+                out.push_str("\"ContractCall\":")?;
+                value.json_serialize_to(out)?;
+            }
+            Self::Instructions(value) => {
+                out.push_str("\"Instructions\":")?;
+                value.json_serialize_to(out)?;
+            }
+            Self::Batch(value) => {
+                out.push_str("\"Batch\":")?;
+                value.json_serialize_to(out)?;
+            }
+        }
+        out.push('}')
+    }
     fn write_json(&self, out: &mut String) {
         out.push('{');
         match self {
@@ -3343,15 +3772,18 @@ mod tests {
         let bytecode = IvmBytecode::from_compiled(vec![0x01, 0x02, 0x03]);
         HashOf::new(&bytecode)
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("trigger-set JSON fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("trigger-set JSON fixture key generation should succeed")
     }
     fn sample_authority() -> AccountId {
         AccountId::new(checked_keypair().public_key().clone())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[test]
     fn borrowed_enum_variants_preserve_the_owned_frame_identity() {
@@ -3460,6 +3892,14 @@ mod tests {
     fn executable_ref_json_roundtrip_ivm() {
         let original = ExecutableRef::Ivm(sample_hash());
         let json = norito::json::to_json(&original).expect("serialize ExecutableRef::Ivm");
+        assert_eq!(
+            norito::json::to_json_bounded(&original, json.len()).unwrap(),
+            json
+        );
+        assert_eq!(
+            norito::json::to_json_bounded(&original, json.len() - 1),
+            Err(norito::json::BoundedJsonError::BodyTooLarge)
+        );
         let reparsed: ExecutableRef =
             norito::json::from_json(&json).expect("deserialize ExecutableRef::Ivm");
         match reparsed {
@@ -3473,6 +3913,14 @@ mod tests {
         let instructions = ConstVec::from(vec![instruction]);
         let original = ExecutableRef::Instructions(instructions.clone());
         let json = norito::json::to_json(&original).expect("serialize ExecutableRef::Instructions");
+        assert_eq!(
+            norito::json::to_json_bounded(&original, json.len()).unwrap(),
+            json
+        );
+        assert_eq!(
+            norito::json::to_json_bounded(&original, json.len() - 1),
+            Err(norito::json::BoundedJsonError::BodyTooLarge)
+        );
         let reparsed: ExecutableRef =
             norito::json::from_json(&json).expect("deserialize ExecutableRef::Instructions");
         match reparsed {
@@ -3506,6 +3954,14 @@ mod tests {
         ]);
         let original = ExecutableRef::Batch(items.clone());
         let json = norito::json::to_json(&original).expect("serialize ExecutableRef::Batch");
+        assert_eq!(
+            norito::json::to_json_bounded(&original, json.len()).unwrap(),
+            json
+        );
+        assert_eq!(
+            norito::json::to_json_bounded(&original, json.len() - 1),
+            Err(norito::json::BoundedJsonError::BodyTooLarge)
+        );
         let reparsed: ExecutableRef =
             norito::json::from_json(&json).expect("deserialize ExecutableRef::Batch");
         match reparsed {
@@ -4230,7 +4686,7 @@ impl TryFrom<SetDto> for Set {
         let mut duplicate_contracts = 0usize;
         for (hash, entry) in contracts {
             let entry = IvmBytecodeEntry::try_from(entry)?;
-            if HashOf::new(&entry.original_contract) != hash {
+            if HashOf::new(entry.original_contract.bytecode()) != hash {
                 return Err(
                     "trigger contract lookup hash does not match its original bytecode".to_owned(),
                 );
@@ -4528,15 +4984,18 @@ mod dto_tests {
     use norito::json;
     use std::collections::BTreeMap;
     use std::num::NonZeroU64;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("trigger-set DTO fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("trigger-set DTO fixture key generation should succeed")
     }
     fn checked_account_id() -> dm::AccountId {
         dm::AccountId::new(checked_keypair().public_key().clone())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     fn sample_set() -> Set {
         let authority = checked_account_id();
@@ -4825,6 +5284,7 @@ mod dto_tests {
         );
     }
     include!("set_snapshot_predecessor_tests.rs");
+    include!("set_privacy_payload_tests.rs");
 
     #[test]
     fn set_roundtrips_rebuild_active_trigger_ids() {
@@ -4867,6 +5327,21 @@ mod dto_tests {
             .expect("restore dto");
         assert_eq!(active_trigger_ids(&dto_restored), vec![active_id.clone()]);
         let json_repr = json::to_json(&set).expect("serialize set json");
+        assert_eq!(
+            json::to_json_bounded(&set, json_repr.len()).unwrap(),
+            json_repr
+        );
+        let block = set.block();
+        let block_json = json::to_json(&block).unwrap();
+        assert_eq!(
+            json::to_json_bounded(&block, block_json.len()).unwrap(),
+            block_json
+        );
+        assert_eq!(
+            json::to_json_bounded(&block, block_json.len() - 1),
+            Err(json::BoundedJsonError::BodyTooLarge)
+        );
+        drop(block);
         let json_restored: Set = json::from_json(&json_repr).expect("restore set json");
         assert_eq!(active_trigger_ids(&json_restored), vec![active_id]);
     }

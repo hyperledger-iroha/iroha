@@ -1,18 +1,45 @@
 //! Ed25519 signing, strict verification, and bounded ordinary caches.
+//!
+//! Single verification uses the uncofactored equation in [RFC 8032 §5.1.7].
+//! The distinction between this equation and comparison modulo the cofactor
+//! matters for consensus. See [Cinal and Sobolewski (2025)].
+//!
+//! [RFC 8032 §5.1.7]: https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7
+//! [Cinal and Sobolewski (2025)]: https://doi.org/10.24425/ijet.2025.153592
 
-use crate::{Error, KeyGenOption, ParseError};
+#[cfg(test)]
+use crate::KeyGenOption;
+use crate::{Error, ParseError};
 use blake2::{Blake2b, digest::consts::U32};
 use core::convert::TryFrom;
-use curve25519_dalek::edwards::CompressedEdwardsY;
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use ed25519_dalek::Signature;
 #[cfg(feature = "rand")]
 use rand::rngs::SysRng;
 #[cfg(feature = "rand")]
 use rand_core::TryCryptoRng;
 use sha2::{Digest, Sha256};
+#[cfg(not(all(
+    feature = "ed25519-native",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 use signature::Signer as _;
 use zeroize::{Zeroize, Zeroizing};
 pub type PublicKey = ed25519_dalek::VerifyingKey;
+#[cfg(all(
+    feature = "ed25519-native",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod native;
+#[cfg(all(
+    feature = "ed25519-native",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) use native::PrivateKey;
+#[cfg(not(all(
+    feature = "ed25519-native",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 pub type PrivateKey = ed25519_dalek::SigningKey;
 use std::{
     cell::RefCell,
@@ -21,8 +48,21 @@ use std::{
     string::ToString as _,
     vec::Vec,
 };
+mod comb;
+mod equation_evidence;
+pub use equation_evidence::Ed25519EquationEvidence;
 mod public_key;
+mod strict_point;
 pub(crate) use public_key::KeyRejection;
+pub(crate) use strict_point::is_strict_encoding;
+/// Rejection from [`Ed25519Sha512::verify_uncached_with_strict_key`], in check order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UncachedRejection {
+    /// The key failed the strict key relation.
+    Key(KeyRejection),
+    /// The signature failed the strict signature relation.
+    Signature,
+}
 #[cfg(test)]
 #[path = "ed25519/candidate_tests.rs"]
 mod candidate_tests;
@@ -34,7 +74,8 @@ const VERIFY_OK_EXACT_CACHE_SIZE: usize = VERIFY_OK_CACHE_LIMIT / 2;
 const VERIFY_OK_MAP_INITIAL_CAPACITY: usize = VERIFY_OK_CACHE_LIMIT;
 const PUBLIC_KEY_PARSE_CACHE_LIMIT: usize = 32768;
 const PUBLIC_KEY_PARSE_FAST_CACHE_SIZE: usize = 16384;
-const PUBLIC_KEY_PARSE_MAP_INITIAL_CAPACITY: usize = 8192;
+const EMPTY_PARSE_SLOT: u16 = u16::MAX;
+const _: () = assert!(PUBLIC_KEY_PARSE_CACHE_LIMIT <= EMPTY_PARSE_SLOT as usize);
 #[inline]
 fn masked_cache_index(mixed: u64, cache_size: usize) -> usize {
     let Some(mask) = cache_size.checked_sub(1) else {
@@ -61,7 +102,6 @@ fn u64_from_le_chunk(bytes: &[u8], offset: usize) -> u64 {
     };
     u64::from_le_bytes(chunk)
 }
-#[derive(Clone)]
 enum PublicKeyParseOutcome {
     Valid(Box<PublicKey>),
     Invalid(KeyRejection),
@@ -80,14 +120,16 @@ impl PublicKeyParseOutcome {
         }
     }
 }
-#[derive(Clone)]
 struct PublicKeyParseEntry {
     bytes: [u8; 32],
     outcome: PublicKeyParseOutcome,
 }
 struct PublicKeyParseCache {
-    fast: Box<[Option<PublicKeyParseEntry>]>,
-    map: HashMap<[u8; 32], PublicKeyParseOutcome>,
+    // Both lookup tables refer to the same outcome. Entries never move to a
+    // different index until a reset clears both tables.
+    fast: Box<[u16]>,
+    map: HashMap<[u8; 32], u16>,
+    entries: Vec<PublicKeyParseEntry>,
     #[cfg(test)]
     hits: usize,
     #[cfg(test)]
@@ -98,8 +140,9 @@ struct PublicKeyParseCache {
 impl PublicKeyParseCache {
     fn new() -> Self {
         Self {
-            fast: vec![None; PUBLIC_KEY_PARSE_FAST_CACHE_SIZE].into_boxed_slice(),
-            map: HashMap::with_capacity(PUBLIC_KEY_PARSE_MAP_INITIAL_CAPACITY),
+            fast: vec![EMPTY_PARSE_SLOT; PUBLIC_KEY_PARSE_FAST_CACHE_SIZE].into_boxed_slice(),
+            map: HashMap::new(),
+            entries: Vec::new(),
             #[cfg(test)]
             hits: 0,
             #[cfg(test)]
@@ -110,7 +153,7 @@ impl PublicKeyParseCache {
     }
     fn get(&mut self, bytes: &[u8; 32]) -> Option<Result<PublicKey, KeyRejection>> {
         let slot = public_key_parse_fast_index(bytes);
-        if let Some(entry) = &self.fast[slot]
+        if let Some(entry) = self.entries.get(usize::from(self.fast[slot]))
             && entry.bytes == *bytes
         {
             #[cfg(test)]
@@ -119,42 +162,40 @@ impl PublicKeyParseCache {
             }
             return Some(entry.outcome.as_result());
         }
-        let outcome = self.map.get(bytes).cloned();
-        if let Some(outcome) = &outcome {
-            self.fast[slot] = Some(PublicKeyParseEntry {
-                bytes: *bytes,
-                outcome: outcome.clone(),
-            });
-        }
+        let index = self.map.get(bytes).copied();
         #[cfg(test)]
         {
-            if outcome.is_some() {
+            if index.is_some() {
                 self.hits = self.hits.saturating_add(1);
             } else {
                 self.misses = self.misses.saturating_add(1);
             }
         }
-        outcome.map(|outcome| outcome.as_result())
+        let index = index?;
+        self.fast[slot] = index;
+        Some(self.entries[usize::from(index)].outcome.as_result())
     }
     fn insert(&mut self, bytes: [u8; 32], outcome: PublicKeyParseOutcome) {
-        if self.map.len() >= PUBLIC_KEY_PARSE_CACHE_LIMIT {
-            self.map.clear();
-            self.fast.fill(None);
+        if self.entries.len() >= PUBLIC_KEY_PARSE_CACHE_LIMIT {
+            self.clear();
         }
-        self.fast[public_key_parse_fast_index(&bytes)] = Some(PublicKeyParseEntry {
-            bytes,
-            outcome: outcome.clone(),
-        });
-        self.map.insert(bytes, outcome);
+        let index = u16::try_from(self.entries.len()).expect("bounded public-key parse cache");
+        self.entries.push(PublicKeyParseEntry { bytes, outcome });
+        self.map.insert(bytes, index);
+        self.fast[public_key_parse_fast_index(&bytes)] = index;
         #[cfg(test)]
         {
             self.inserts = self.inserts.saturating_add(1);
         }
     }
+    fn clear(&mut self) {
+        self.fast.fill(EMPTY_PARSE_SLOT);
+        self.map.clear();
+        self.entries.clear();
+    }
     #[cfg(test)]
     fn reset(&mut self) {
-        self.fast.fill(None);
-        self.map.clear();
+        self.clear();
         self.hits = 0;
         self.misses = 0;
         self.inserts = 0;
@@ -368,7 +409,7 @@ fn verify_ok_cache_key(pk: &PublicKey, message: &[u8], signature: &[u8]) -> [u8;
     h.update(signature);
     h.finalize().into()
 }
-fn remember_verify_ok(pk: &PublicKey, message: &[u8], signature: &[u8]) {
+pub(crate) fn remember_verify_ok(pk: &PublicKey, message: &[u8], signature: &[u8]) {
     VERIFY_OK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if !cache.insert_exact_32(pk, message, signature) {
@@ -407,30 +448,193 @@ fn validate_ed25519_seed_not_all_zero(seed: &[u8; 32]) -> Result<(), ParseError>
     }
     Ok(())
 }
+/// Canonical, non-identity Ed25519 public key in the prime-order subgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ed25519ParsedPublicKey(PublicKey);
+
+impl Ed25519ParsedPublicKey {
+    pub(crate) fn parse_cached(bytes: &[u8]) -> Result<Self, ParseError> {
+        Ed25519Sha512::parse_public_key(bytes).map(Self)
+    }
+
+    /// Raw canonical Ed25519 public-key bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    pub(crate) fn as_dalek(&self) -> &PublicKey {
+        &self.0
+    }
+
+    fn verification_point(&self) -> ValidatedPublicPoint<'_> {
+        ValidatedPublicPoint {
+            bytes: self.as_bytes(),
+            point: self.0.to_edwards(),
+        }
+    }
+
+    pub(crate) fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+        if is_verify_ok_cached(&self.0, message, signature) {
+            return Ok(());
+        }
+        // The ordinary API reports a parse error for incorrect signature length.
+        let parsed =
+            Signature::try_from(signature).map_err(|e| ParseError::Invalid(e.to_string()))?;
+        self.verification_point()
+            .verify_equation::<false, true>(message, &parsed)?;
+        remember_verify_ok(&self.0, message, signature);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn verify_uncached(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+        let parsed = Signature::try_from(signature).map_err(|_| Error::BadSignature)?;
+        self.verification_point()
+            .verify_equation::<false, false>(message, &parsed)
+    }
+
+    /// Verify the only uncached tuple left in a deterministic batch.
+    pub(crate) fn verify_batch_singleton(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Error> {
+        let parsed = Signature::try_from(signature).map_err(|_| Error::BadSignature)?;
+        self.verification_point()
+            .verify_equation::<true, true>(message, &parsed)?;
+        remember_verify_ok(&self.0, message, signature);
+        Ok(())
+    }
+}
+
+/// The first 128-bit weight of ed25519-dalek 3.0.0's singleton batch transcript.
+/// Keep field framing, deterministic RNG finalization, and the single 16-byte
+/// draw in sync with its `batch.rs` and `batch/transcript.rs`.
+#[cfg(feature = "ecc-batch")]
+fn singleton_weight(hram: &[u8; 64], s: &[u8; 32]) -> u128 {
+    use strobe_rs::{SecParam, Strobe};
+
+    let mut transcript = Strobe::new(b"Merlin v1.0", SecParam::B128);
+    for (label, value) in [
+        (
+            b"dom-sep".as_slice(),
+            b"ed25519 batch verification".as_slice(),
+        ),
+        (b"hram".as_slice(), hram.as_slice()),
+        (b"sig.s".as_slice(), s.as_slice()),
+    ] {
+        transcript.meta_ad(label, false);
+        let len = u32::try_from(value.len()).expect("fixed transcript field length fits in u32");
+        transcript.meta_ad(&len.to_le_bytes(), true);
+        transcript.ad(value, false);
+    }
+    transcript.meta_ad(b"rng", false);
+    transcript.key(&[0; 32], false);
+    let mut weight = [0; 16];
+    transcript.meta_ad(&16_u32.to_le_bytes(), false);
+    transcript.prf(&mut weight, false);
+    u128::from_le_bytes(weight)
+}
+
+/// For an admissible R, the residual is in the prime-order subgroup. A nonzero
+/// weight cannot annihilate a nonzero residual. A zero weight still requires
+/// canonical, nonidentity, prime-order R, as in the multi-signature parser.
+#[cfg(feature = "ecc-batch")]
+fn singleton_mismatch_is_valid(weight: u128, r: &[u8; 32]) -> bool {
+    weight == 0 && strict_point::is_strict_encoding(r)
+}
+
+/// The admitted point and its original canonical encoding, borrowed for one
+/// equation. Only the strict parser and an already admitted key construct it.
+struct ValidatedPublicPoint<'a> {
+    bytes: &'a [u8; 32],
+    point: EdwardsPoint,
+}
+
+impl ValidatedPublicPoint<'_> {
+    fn verify_equation<const BATCH_SINGLETON: bool, const REUSE_KEY: bool>(
+        &self,
+        message: &[u8],
+        signature: &Signature,
+    ) -> Result<(), Error> {
+        use curve25519_dalek::{scalar::Scalar, traits::Identity};
+        use sha2::Sha512;
+
+        // A and B belong to the prime-order subgroup, so [s]B - [k]A does too.
+        // Comparing its canonical encoding to the supplied R bytes proves that R
+        // is canonical and belongs to that same subgroup.
+        // Identity is the only small-order point in this subgroup and needs an
+        // explicit exclusion even when the equation holds. The batch parser
+        // validates each R separately before the combined equation.
+        if signature.r_bytes() == CompressedEdwardsY::identity().as_bytes() {
+            return Err(Error::BadSignature);
+        }
+        let scalar = Option::<Scalar>::from(Scalar::from_canonical_bytes(*signature.s_bytes()))
+            .ok_or(Error::BadSignature)?;
+        let digest: [u8; 64] = Sha512::new()
+            .chain_update(signature.r_bytes())
+            .chain_update(self.bytes)
+            .chain_update(message)
+            .finalize()
+            .into();
+        let challenge = Scalar::from_bytes_mod_order_wide(&digest);
+        let matches = if REUSE_KEY {
+            comb::matches(
+                self.bytes,
+                &self.point,
+                &challenge,
+                &scalar,
+                signature.r_bytes(),
+            )
+        } else {
+            EdwardsPoint::vartime_double_scalar_mul_basepoint(&challenge, &-self.point, &scalar)
+                .compress()
+                .as_bytes()
+                == signature.r_bytes()
+        };
+        if matches {
+            return Ok(());
+        }
+        #[cfg(feature = "ecc-batch")]
+        if BATCH_SINGLETON
+            && singleton_mismatch_is_valid(
+                singleton_weight(&digest, signature.s_bytes()),
+                signature.r_bytes(),
+            )
+        {
+            return Ok(());
+        }
+        Err(Error::BadSignature)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Ed25519Sha512;
 impl Ed25519Sha512 {
+    #[cfg(test)]
     pub fn keypair(option: KeyGenOption<PrivateKey>) -> (PublicKey, PrivateKey) {
-        Self::try_keypair(option).expect("Ed25519 key generation should succeed")
-    }
-    pub fn try_keypair(option: KeyGenOption<PrivateKey>) -> Result<(PublicKey, PrivateKey), Error> {
-        let signing_key = match option {
+        match option {
             #[cfg(feature = "rand")]
-            KeyGenOption::Random => Self::random_private_key()?,
-            KeyGenOption::UseSeed(mut seed) => {
-                let seed_bytes = ed25519_seed_from_material(&seed);
-                seed.zeroize();
-                validate_ed25519_seed_not_all_zero(&seed_bytes)
-                    .map_err(|err| Error::KeyGen(err.to_string()))?;
-                PrivateKey::from_bytes(&seed_bytes)
+            KeyGenOption::Random => Self::random_keypair().expect("random key generation"),
+            KeyGenOption::UseSeed(seed) => {
+                Self::keypair_from_seed(seed).expect("seeded key generation")
             }
-            KeyGenOption::FromPrivateKey(ref s) => PrivateKey::clone(s),
-        };
-        Ok((signing_key.verifying_key(), signing_key))
+            KeyGenOption::FromPrivateKey(key) => (key.verifying_key(), key),
+        }
+    }
+    pub(crate) fn keypair_from_seed(mut seed: Vec<u8>) -> Result<(PublicKey, PrivateKey), Error> {
+        let seed_bytes = ed25519_seed_from_material(&seed);
+        seed.zeroize();
+        validate_ed25519_seed_not_all_zero(&seed_bytes)
+            .map_err(|err| Error::KeyGen(err.to_string()))?;
+        let key = PrivateKey::from_bytes(&seed_bytes);
+        Ok((key.verifying_key(), key))
     }
     #[cfg(feature = "rand")]
-    fn random_private_key() -> Result<PrivateKey, Error> {
-        Self::random_private_key_from_rng(&mut SysRng)
+    pub(crate) fn random_keypair() -> Result<(PublicKey, PrivateKey), Error> {
+        let key = Self::random_private_key_from_rng(&mut SysRng)?;
+        Ok((key.verifying_key(), key))
     }
     #[cfg(feature = "rand")]
     fn random_private_key_from_rng<R>(rng: &mut R) -> Result<PrivateKey, Error>
@@ -447,21 +651,26 @@ impl Ed25519Sha512 {
         let bytes = public_key::array(payload).map_err(KeyRejection::into_parse_error)?;
         #[cfg(test)]
         PUBLIC_KEY_PARSE_CACHE_CONSULTED.with(|consulted| consulted.set(true));
-        if let Some(result) = PUBLIC_KEY_PARSE_CACHE.with(|cache| cache.borrow_mut().get(&bytes)) {
+        if let Some(result) = PUBLIC_KEY_PARSE_CACHE.with(|cache| cache.borrow_mut().get(bytes)) {
             return result.map_err(KeyRejection::into_parse_error);
         }
-        let result = public_key::parse_array(&bytes);
+        let result = public_key::parse_array(bytes);
         let outcome = match &result {
             Ok(key) => PublicKeyParseOutcome::valid(*key),
             Err(err) => PublicKeyParseOutcome::invalid(*err),
         };
-        PUBLIC_KEY_PARSE_CACHE.with(|cache| cache.borrow_mut().insert(bytes, outcome));
+        PUBLIC_KEY_PARSE_CACHE.with(|cache| cache.borrow_mut().insert(*bytes, outcome));
         result.map_err(KeyRejection::into_parse_error)
     }
-    pub(crate) fn parse_public_key_uncached_for_decode(
+    /// Validate key bytes without recompressing the point into a dalek key.
+    pub(crate) fn validate_public_key_uncached(payload: &[u8]) -> Result<(), KeyRejection> {
+        public_key::validate(public_key::array(payload)?)
+    }
+    #[cfg(test)]
+    pub(crate) fn parse_public_key_uncached(
         payload: &[u8],
-    ) -> Result<PublicKey, KeyRejection> {
-        public_key::parse(payload)
+    ) -> Result<Ed25519ParsedPublicKey, KeyRejection> {
+        public_key::parse_array(public_key::array(payload)?).map(Ed25519ParsedPublicKey)
     }
     pub fn parse_private_key(payload: &[u8]) -> Result<PrivateKey, ParseError> {
         match payload.len() {
@@ -493,71 +702,26 @@ impl Ed25519Sha512 {
     pub fn sign(message: &[u8], sk: &PrivateKey) -> Vec<u8> {
         sk.sign(message).to_bytes().to_vec()
     }
-    pub fn verify(message: &[u8], signature: &[u8], pk: &PublicKey) -> Result<(), Error> {
-        if signature.len() == ed25519_dalek::SIGNATURE_LENGTH {
-            if message.len() == 32 {
-                if VERIFY_OK_CACHE
-                    .with(|cache| cache.borrow().contains_exact_32(pk, message, signature))
-                {
-                    return Ok(());
-                }
-            } else {
-                let key = verify_ok_cache_key(pk, message, signature);
-                if VERIFY_OK_CACHE.with(|cache| cache.borrow().contains(&key)) {
-                    return Ok(());
-                }
-            }
-            let s =
-                Signature::try_from(signature).map_err(|e| ParseError::Invalid(e.to_string()))?;
-            validate_signature_r_for_strict_batch(signature)?;
-            pk.verify_strict(message, &s)
-                .map_err(|_| Error::BadSignature)?;
-            remember_verify_ok(pk, message, signature);
-            return Ok(());
-        }
-        let s = Signature::try_from(signature).map_err(|e| ParseError::Invalid(e.to_string()))?;
-        validate_signature_r_for_strict_batch(signature)?;
-        pk.verify_strict(message, &s)
-            .map_err(|_| Error::BadSignature)
-    }
-
-    /// Verify one admission-bound signature without consulting or populating
-    /// the thread-local success cache.
-    pub(crate) fn verify_uncached(
+    /// Parse the strict key before checking the detached signature, preserving
+    /// the original rejection and bypassing the ordinary caches for admission.
+    pub(crate) fn verify_uncached_with_strict_key(
         message: &[u8],
         signature: &[u8],
-        pk: &PublicKey,
-    ) -> Result<(), Error> {
-        use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
-        use sha2::Sha512;
-
-        let parsed = Self::parse_signature(signature)?;
-        let scalar = Option::<Scalar>::from(Scalar::from_canonical_bytes(*parsed.s_bytes()))
-            .ok_or(Error::BadSignature)?;
-        let public = CompressedEdwardsY(pk.to_bytes())
-            .decompress()
-            .ok_or(Error::BadSignature)?;
-        if public.is_small_order() {
-            return Err(Error::BadSignature);
+        key_payload: &[u8],
+    ) -> Result<(), UncachedRejection> {
+        #[cfg(all(
+            feature = "ed25519-native",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        // Graviola's debug CPU probes allocate while checking environment overrides.
+        // Use the stack-only strict equation below for borrowed admission in debug builds.
+        if !cfg!(debug_assertions) && native::available() {
+            return native::verify_borrowed(key_payload, signature, message);
         }
-        // The strict dalek relation is R = [s]B - [H(R || A || M)]A.
-        // Its std error adapter boxes a diagnostic on rejection. Evaluate the
-        // same public-input relation with fixed owners so admission can retain
-        // BadSignature without an uncharged allocation. parse_signature above
-        // also enforces Iroha's canonical, prime-order R requirement.
-        let digest = Sha512::new()
-            .chain_update(parsed.r_bytes())
-            .chain_update(pk.as_bytes())
-            .chain_update(message)
-            .finalize();
-        let challenge = Scalar::from_bytes_mod_order_wide(&digest.into());
-        let expected =
-            EdwardsPoint::vartime_double_scalar_mul_basepoint(&challenge, &-public, &scalar);
-        if expected.compress().as_bytes() == parsed.r_bytes() {
-            Ok(())
-        } else {
-            Err(Error::BadSignature)
-        }
+        let key = public_key::parse(key_payload).map_err(UncachedRejection::Key)?;
+        let parsed = Signature::try_from(signature).map_err(|_| UncachedRejection::Signature)?;
+        key.verify_equation::<false, false>(message, &parsed)
+            .map_err(|_| UncachedRejection::Signature)
     }
     /// Deterministic batch verification helper using already parsed public keys.
     ///
@@ -566,51 +730,9 @@ impl Ed25519Sha512 {
     pub fn verify_batch_preparsed_deterministic(
         messages: &[&[u8]],
         signatures: &[&[u8]],
-        public_keys: &[PublicKey],
+        public_keys: &[Ed25519ParsedPublicKey],
     ) -> Result<(), Error> {
-        if messages.is_empty()
-            || !(messages.len() == signatures.len() && signatures.len() == public_keys.len())
-        {
-            return Err(Error::BadSignature);
-        }
-        let mut miss_messages = Vec::new();
-        let mut miss_raw_signatures = Vec::new();
-        let mut miss_public_keys = Vec::new();
-        let mut parsed_signatures = Vec::new();
-        miss_messages
-            .try_reserve(messages.len())
-            .map_err(|_| Error::BadSignature)?;
-        miss_raw_signatures
-            .try_reserve(signatures.len())
-            .map_err(|_| Error::BadSignature)?;
-        miss_public_keys
-            .try_reserve(public_keys.len())
-            .map_err(|_| Error::BadSignature)?;
-        parsed_signatures
-            .try_reserve(signatures.len())
-            .map_err(|_| Error::BadSignature)?;
-        for ((message, signature), public_key) in messages
-            .iter()
-            .zip(signatures.iter())
-            .zip(public_keys.iter())
-        {
-            if is_verify_ok_cached(public_key, message, signature) {
-                continue;
-            }
-            miss_messages.push(*message);
-            miss_raw_signatures.push(*signature);
-            miss_public_keys.push(*public_key);
-            parsed_signatures.push(Self::parse_signature(signature)?);
-        }
-        if miss_messages.is_empty() {
-            return Ok(());
-        }
-        Self::verify_batch_preparsed_signatures_uncached(
-            &miss_messages,
-            &miss_raw_signatures,
-            &parsed_signatures,
-            &miss_public_keys,
-        )
+        crate::ed25519_verify_batch_preparsed_deterministic(messages, signatures, public_keys)
     }
     pub(crate) fn parse_signature(signature: &[u8]) -> Result<Signature, Error> {
         #[cfg(test)]
@@ -619,12 +741,14 @@ impl Ed25519Sha512 {
             *calls = (*calls).saturating_add(1);
         });
         let parsed = Signature::try_from(signature).map_err(|_| Error::BadSignature)?;
-        validate_signature_r_for_strict_batch(signature)?;
-        Ok(parsed)
+        if strict_point::is_strict_encoding(parsed.r_bytes()) {
+            Ok(parsed)
+        } else {
+            Err(Error::BadSignature)
+        }
     }
     pub(crate) fn verify_batch_preparsed_signatures_uncached(
         messages: &[&[u8]],
-        raw_signatures: &[&[u8]],
         parsed_signatures: &[Signature],
         public_keys: &[PublicKey],
     ) -> Result<(), Error> {
@@ -648,10 +772,10 @@ impl Ed25519Sha512 {
         }
         for ((message, signature), public_key) in messages
             .iter()
-            .zip(raw_signatures.iter())
+            .zip(parsed_signatures.iter())
             .zip(public_keys.iter())
         {
-            remember_verify_ok(public_key, message, signature);
+            remember_verify_ok(public_key, message, &signature.to_bytes());
         }
         Ok(())
     }
@@ -673,26 +797,12 @@ impl Ed25519Sha512 {
         }
         let parsed_public_keys = public_keys
             .iter()
-            .map(|public_key| Self::parse_public_key(public_key).map_err(|_| Error::BadSignature))
+            .map(|public_key| {
+                Ed25519ParsedPublicKey::parse_cached(public_key).map_err(|_| Error::BadSignature)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         Self::verify_batch_preparsed_deterministic(messages, signatures, &parsed_public_keys)
     }
-}
-fn validate_signature_r_for_strict_batch(signature: &[u8]) -> Result<(), Error> {
-    let r_bytes: [u8; 32] = signature
-        .get(..32)
-        .ok_or(Error::BadSignature)?
-        .try_into()
-        .map_err(|_| Error::BadSignature)?;
-    let r_compressed = CompressedEdwardsY(r_bytes);
-    let r_point = r_compressed.decompress().ok_or(Error::BadSignature)?;
-    if r_point.is_small_order()
-        || !r_point.is_torsion_free()
-        || r_point.compress().as_bytes() != &r_bytes
-    {
-        return Err(Error::BadSignature);
-    }
-    Ok(())
 }
 #[cfg(test)]
 mod test {
@@ -703,7 +813,7 @@ mod test {
         PublicKey as CryptoPublicKey, secrecy::Secret, signature::ed25519,
     };
     use curve25519_dalek::{
-        edwards::EdwardsPoint,
+        edwards::{CompressedEdwardsY, EdwardsPoint},
         scalar::Scalar,
         traits::{Identity, IsIdentity},
     };
@@ -718,15 +828,113 @@ mod test {
     #[cfg(feature = "rand")]
     use rand_core::TryRng;
     use sha2::{Digest, Sha256, Sha512};
+    fn verify(message: &[u8], signature: &[u8], key: &PublicKey) -> Result<(), Error> {
+        Ed25519ParsedPublicKey::parse_cached(key.as_bytes())
+            .map_err(|_| Error::BadSignature)?
+            .verify(message, signature)
+    }
+
     const MESSAGE_1: &[u8] = b"This is a dummy message for use with tests";
     const SIGNATURE_1: &str = "451b5b8e8725321541954997781de51f4142e4a56bab68d24f6a6b92615de5eefb74134138315859a32c7cf5fe5a488bc545e2e08e5eedfd1fb10188d532d808";
     const PRIVATE_KEY: &str = "1c1179a560d092b90458fe6ab8291215a427fcd6b3927cb240701778ef552019";
     const PUBLIC_KEY: &str = "27c96646f2d4632d4fc241f84cbc427fbc3ecaa95becba55088d6c7b81fc5bbf";
     #[test]
+    fn rfc8032_empty_message_matches_signing_and_both_single_verifiers() {
+        // RFC 8032 section 7.1, test 1.
+        let seed =
+            hex_literal::hex!("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        let key =
+            hex_literal::hex!("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let expected = hex_literal::hex!(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155
+             5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        let signer = PrivateKey::from_bytes(&seed);
+        assert_eq!(signer.verifying_key().as_bytes(), &key);
+        assert_eq!(Ed25519Sha512::sign(b"", &signer), expected);
+        let parsed = Ed25519ParsedPublicKey::parse_cached(&key).unwrap();
+        parsed.verify(b"", &expected).unwrap();
+        crate::verify_ed25519_signature_borrowed(&key, &expected, b"").unwrap();
+    }
+
+    #[cfg(feature = "ecc-batch")]
+    #[test]
+    fn singleton_weight_matches_dalek_transcript_vectors() {
+        // Generated by ed25519-dalek 3.0.0's Transcript, ZeroRng and gen_u128
+        // with the hram and sig.s fields below, before any scalar reduction.
+        for (hram, s, expected) in [
+            ([0; 64], [0; 32], 0x17a7_4b73_b482_d5f9_c011_f0b0_8552_8f21),
+            (
+                core::array::from_fn(|i| i as u8),
+                core::array::from_fn(|i| 31 - i as u8),
+                0xb47a_6eb9_fbbc_505c_2a69_f414_4474_f153,
+            ),
+            (
+                [0xff; 64],
+                [0x51; 32],
+                0xc0fd_8743_a6bb_6437_f714_1621_4bfd_a946,
+            ),
+        ] {
+            assert_eq!(singleton_weight(&hram, &s), expected);
+        }
+    }
+
+    #[cfg(feature = "ecc-batch")]
+    #[test]
+    fn singleton_zero_weight_still_requires_strict_r() {
+        use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION};
+
+        let valid = ED25519_BASEPOINT_POINT.compress().to_bytes();
+        assert!(singleton_mismatch_is_valid(0, &valid));
+        for nonzero in [1, 8, u128::MAX] {
+            assert!(!singleton_mismatch_is_valid(nonzero, &valid));
+        }
+        for r in [
+            EIGHT_TORSION[0].compress().to_bytes(),
+            EIGHT_TORSION[1].compress().to_bytes(),
+            (ED25519_BASEPOINT_POINT + EIGHT_TORSION[1])
+                .compress()
+                .to_bytes(),
+            [0xff; 32],
+        ] {
+            assert!(!singleton_mismatch_is_valid(0, &r));
+        }
+    }
+
+    #[test]
+    fn strict_single_verification_excludes_identity_even_when_the_equation_holds() {
+        use curve25519_dalek::constants::ED25519_BASEPOINT_COMPRESSED;
+
+        // With A = B and R = identity, choosing s = H(R || A || M) satisfies
+        // the uncofactored equation exactly. Only the non-identity rule rejects it.
+        let message = b"strict identity boundary";
+        let key = ED25519_BASEPOINT_COMPRESSED.to_bytes();
+        let identity = CompressedEdwardsY::identity().to_bytes();
+        let scalar = Scalar::from_hash(
+            Sha512::new()
+                .chain_update(identity)
+                .chain_update(key)
+                .chain_update(message),
+        );
+        let signature = Signature::from_components(identity, scalar.to_bytes());
+        let public = Ed25519ParsedPublicKey::parse_cached(&key).unwrap();
+        public.as_dalek().verify(message, &signature).unwrap();
+        assert_eq!(
+            public.verify(message, &signature.to_bytes()),
+            Err(Error::BadSignature)
+        );
+        assert_eq!(
+            public.verify_uncached(message, &signature.to_bytes()),
+            Err(Error::BadSignature)
+        );
+    }
+
+    #[test]
     fn uncached_verification_matches_strict_dalek_without_rejection_allocations() {
         for seed in 1..=4 {
             let signer = PrivateKey::from_bytes(&[seed; 32]);
             let public = signer.verifying_key();
+            let validated = Ed25519ParsedPublicKey::parse_cached(public.as_bytes()).unwrap();
             let message = [seed + 1; 37];
             let signature = signer.sign(&message).to_bytes();
             let mut cases = vec![signature.to_vec(), vec![], vec![0; 64], vec![0; 65]];
@@ -740,9 +948,138 @@ mod test {
                     let expected = Ed25519Sha512::parse_signature(candidate)
                         .is_ok_and(|parsed| public.verify_strict(input, &parsed).is_ok());
                     let observed = crate::test_allocations::without_allocations(|| {
-                        Ed25519Sha512::verify_uncached(input, candidate, &public)
+                        validated.verify_uncached(input, candidate)
                     });
                     assert_eq!(observed.is_ok(), expected);
+                }
+            }
+        }
+    }
+    /// The strict relation previously spelled with dalek's constant-time torsion
+    /// ladder and a compress round trip for `R`, followed by dalek's `verify_strict`.
+    fn reference_strict_r(signature: &[u8]) -> bool {
+        let Some(r_bytes) = signature
+            .get(..32)
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        else {
+            return false;
+        };
+        let Some(r_point) = CompressedEdwardsY(r_bytes).decompress() else {
+            return false;
+        };
+        !(r_point.is_small_order()
+            || !r_point.is_torsion_free()
+            || r_point.compress().as_bytes() != &r_bytes)
+    }
+    fn reference_strict_verify(message: &[u8], signature: &[u8], public: &PublicKey) -> bool {
+        let Ok(parsed) = Signature::try_from(signature) else {
+            return false;
+        };
+        reference_strict_r(signature) && public.verify_strict(message, &parsed).is_ok()
+    }
+    /// A key with a torsion component and a signature whose `R` carries torsion but
+    /// satisfies the plain verification equation, which only the strict `R` relation rejects.
+    fn torsion_key_and_equation_satisfying_signature() -> (PublicKey, Vec<u8>, [u8; 64]) {
+        use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION};
+        let secret = Scalar::from(0x1234_5678_u64);
+        let public_point = ED25519_BASEPOINT_POINT * secret + EIGHT_TORSION[1];
+        let public = PublicKey::from(public_point);
+        for nonce in 1_u64..4096 {
+            if nonce % 8 == 0 {
+                continue;
+            }
+            let torsion = EIGHT_TORSION[usize::try_from(nonce % 8).expect("index fits")];
+            let r_point = ED25519_BASEPOINT_POINT * Scalar::from(nonce) + torsion;
+            let message = nonce.to_le_bytes().to_vec();
+            let challenge = Scalar::from_hash(
+                Sha512::new()
+                    .chain_update(r_point.compress().as_bytes())
+                    .chain_update(public.as_bytes())
+                    .chain_update(&message),
+            );
+            let s = Scalar::from(nonce) + challenge * secret;
+            // [s]B - [k]A = [nonce]B - [k]T must equal R, so the torsion parts must match.
+            if ED25519_BASEPOINT_POINT * s - public_point * challenge == r_point {
+                let mut signature = [0_u8; 64];
+                signature[..32].copy_from_slice(r_point.compress().as_bytes());
+                signature[32..].copy_from_slice(s.as_bytes());
+                return (public, message, signature);
+            }
+        }
+        panic!("no equation-satisfying torsion signature found");
+    }
+    #[test]
+    fn strict_verification_matches_reference_on_torsion_and_encoding_mutations() {
+        use curve25519_dalek::constants::EIGHT_TORSION;
+        let mut fixtures = Vec::new();
+        for seed in 1..=3_u8 {
+            let signer = PrivateKey::from_bytes(&[seed; 32]);
+            let message = vec![seed; 32];
+            let signature = signer.sign(&message).to_bytes();
+            fixtures.push((signer.verifying_key(), message, signature));
+        }
+        let (torsion_public, torsion_message, torsion_signature) =
+            torsion_key_and_equation_satisfying_signature();
+        assert!(
+            torsion_public
+                .verify_strict(&torsion_message, &Signature::from_bytes(&torsion_signature))
+                .is_ok(),
+            "dalek's strict relation alone accepts the torsion R"
+        );
+        fixtures.push((torsion_public, torsion_message, torsion_signature));
+        for (public, message, signature) in &fixtures {
+            let r_point = CompressedEdwardsY(signature[..32].try_into().expect("R bytes"))
+                .decompress()
+                .expect("fixture R decompresses");
+            let mut cases = vec![*signature];
+            let mut with_r = |r_bytes: [u8; 32]| {
+                let mut candidate = *signature;
+                candidate[..32].copy_from_slice(&r_bytes);
+                cases.push(candidate);
+                candidate[31] ^= 0x80;
+                cases.push(candidate);
+            };
+            for torsion in EIGHT_TORSION {
+                with_r((r_point + torsion).compress().to_bytes());
+                with_r(torsion.compress().to_bytes());
+            }
+            for low in 0xed..=0xff_u8 {
+                let mut noncanonical = [0xff; 32];
+                noncanonical[0] = low;
+                noncanonical[31] = 0x7f;
+                with_r(noncanonical);
+            }
+            let mut y_one = [0_u8; 32];
+            y_one[0] = 1;
+            with_r(y_one);
+            for index in (0..64).step_by(3) {
+                let mut candidate = *signature;
+                candidate[index] ^= 1 << (index % 8);
+                cases.push(candidate);
+            }
+            let mut high_s = *signature;
+            high_s[63] |= 0x10;
+            cases.push(high_s);
+            for candidate in &cases {
+                assert_eq!(
+                    Ed25519Sha512::parse_signature(candidate).is_ok(),
+                    reference_strict_r(candidate),
+                    "strict R parse differs for {candidate:02x?}"
+                );
+                for input in [message.as_slice(), b"another message".as_slice()] {
+                    let key = Ed25519Sha512::parse_public_key_uncached(public.as_bytes());
+                    let expected = public.to_edwards().is_torsion_free()
+                        && reference_strict_verify(input, candidate, public);
+                    assert_eq!(
+                        key.is_ok_and(|key| key.verify_uncached(input, candidate).is_ok()),
+                        expected,
+                        "uncached verdict differs for {candidate:02x?}"
+                    );
+                    assert_eq!(
+                        verify(input, candidate, public).is_ok(),
+                        expected,
+                        "cached verdict differs for {candidate:02x?}"
+                    );
                 }
             }
         }
@@ -811,11 +1148,10 @@ mod test {
     #[test]
     #[cfg(feature = "rand")]
     fn try_keypair_random_signs_and_verifies() {
-        let (pk, sk) =
-            Ed25519Sha512::try_keypair(KeyGenOption::Random).expect("checked random keypair");
+        let (pk, sk) = Ed25519Sha512::random_keypair().expect("checked random keypair");
         let message = b"ed25519 checked random keypair";
         let signature = Ed25519Sha512::sign(message, &sk);
-        Ed25519Sha512::verify(message, &signature, &pk).expect("signature verifies");
+        verify(message, &signature, &pk).expect("signature verifies");
     }
     #[cfg(feature = "rand")]
     #[test]
@@ -842,14 +1178,14 @@ mod test {
             CryptoPrivateKey::from_hex(Algorithm::Ed25519, PRIVATE_KEY).unwrap()
         );
         assert_eq!(
-            CryptoPublicKey::new(crate::PublicKeyFull::Ed25519(p1)),
+            CryptoPublicKey::from_bytes(Algorithm::Ed25519, p1.as_bytes()).unwrap(),
             CryptoPublicKey::from_hex(Algorithm::Ed25519, PUBLIC_KEY).unwrap()
         );
     }
     #[test]
     fn ed25519_verify() {
         let (p, _) = key_pair_factory();
-        Ed25519Sha512::verify(MESSAGE_1, hex::decode(SIGNATURE_1).unwrap().as_slice(), &p).unwrap();
+        verify(MESSAGE_1, hex::decode(SIGNATURE_1).unwrap().as_slice(), &p).unwrap();
         // Check if signatures produced here can be verified by OpenSSL.
         #[cfg(feature = "crypto-parity-tests")]
         {
@@ -868,18 +1204,18 @@ mod test {
         let msg2 = b"ed25519 verify-ok-cache msg2";
         let sig1 = Ed25519Sha512::sign(msg1, &sk);
         let sig2 = Ed25519Sha512::sign(msg2, &sk);
-        Ed25519Sha512::verify(msg1, &sig1, &pk).expect("valid signature 1");
+        verify(msg1, &sig1, &pk).expect("valid signature 1");
         assert!(
-            Ed25519Sha512::verify(msg1, &sig2, &pk).is_err(),
+            verify(msg1, &sig2, &pk).is_err(),
             "cache must not mix distinct signatures"
         );
-        Ed25519Sha512::verify(msg2, &sig2, &pk).expect("valid signature 2");
+        verify(msg2, &sig2, &pk).expect("valid signature 2");
         assert!(
-            Ed25519Sha512::verify(msg2, &sig1, &pk).is_err(),
+            verify(msg2, &sig1, &pk).is_err(),
             "cache must not mix distinct messages"
         );
         // Exercise cached hit path.
-        Ed25519Sha512::verify(msg1, &sig1, &pk).expect("cached signature 1");
+        verify(msg1, &sig1, &pk).expect("cached signature 1");
     }
     #[test]
     fn ed25519_verify_ok_cache_skips_blake2_for_transaction_hash_messages() {
@@ -891,7 +1227,7 @@ mod test {
             !verify_ok_exact_cache_allocated_for_tests(),
             "thread-local exact cache must start allocation-free"
         );
-        Ed25519Sha512::verify(&message, &signature, &pk).expect("valid signature");
+        verify(&message, &signature, &pk).expect("valid signature");
         assert_eq!(verify_ok_cache_key_calls_for_tests(), 0);
         assert!(
             verify_ok_exact_cache_allocated_for_tests(),
@@ -901,7 +1237,7 @@ mod test {
             !verify_ok_general_cache_allocated_for_tests(),
             "32-byte transaction hashes should only use the exact verify cache"
         );
-        Ed25519Sha512::verify(&message, &signature, &pk).expect("exact cache hit");
+        verify(&message, &signature, &pk).expect("exact cache hit");
         assert_eq!(verify_ok_cache_key_calls_for_tests(), 0);
         assert!(
             !verify_ok_general_cache_allocated_for_tests(),
@@ -931,14 +1267,14 @@ mod test {
         let (pk, sk) = Ed25519Sha512::keypair(KeyGenOption::UseSeed(vec![0x42; 32]));
         let message = b"general ed25519 cache lookup";
         let signature = Ed25519Sha512::sign(message, &sk);
-        Ed25519Sha512::verify(message, &signature, &pk).expect("valid signature");
+        verify(message, &signature, &pk).expect("valid signature");
         let after_insert = verify_ok_cache_key_calls_for_tests();
         assert!(after_insert > 0);
         assert!(
             verify_ok_general_cache_allocated_for_tests(),
             "non-32-byte messages should allocate the generic verify cache"
         );
-        Ed25519Sha512::verify(message, &signature, &pk).expect("hash cache hit");
+        verify(message, &signature, &pk).expect("hash cache hit");
         assert!(verify_ok_cache_key_calls_for_tests() > after_insert);
     }
     #[test]
@@ -996,8 +1332,8 @@ mod test {
                     .map(|previous| (previous, current, slot))
             })
             .expect("deterministic fixture should find an exact-cache collision");
-        Ed25519Sha512::verify(&msg_a, &sig_a, &pk_a).expect("first collision tuple verifies");
-        Ed25519Sha512::verify(&msg_b, &sig_b, &pk_b).expect("second collision tuple verifies");
+        verify(&msg_a, &sig_a, &pk_a).expect("first collision tuple verifies");
+        verify(&msg_b, &sig_b, &pk_b).expect("second collision tuple verifies");
         assert_eq!(
             verify_ok_exact_index(
                 pk_a.as_bytes(),
@@ -1025,7 +1361,8 @@ mod test {
         reset_batch_cache_counters_for_tests();
         let messages = [msg_a.as_slice(), msg_b.as_slice()];
         let signatures = [sig_a.as_slice(), sig_b.as_slice()];
-        let public_keys = [pk_a, pk_b];
+        let public_keys =
+            [pk_a, pk_b].map(|key| Ed25519ParsedPublicKey::parse_cached(key.as_bytes()).unwrap());
         Ed25519Sha512::verify_batch_preparsed_deterministic(&messages, &signatures, &public_keys)
             .expect("colliding all-cached batch verifies");
         assert_eq!(signature_parse_calls_for_tests(), 0);
@@ -1179,7 +1516,7 @@ mod test {
             (&mixed[..], KeyRejection::Torsion),
         ] {
             assert_eq!(
-                Ed25519Sha512::parse_public_key_uncached_for_decode(bytes).unwrap_err(),
+                Ed25519Sha512::parse_public_key_uncached(bytes).unwrap_err(),
                 reason
             );
             for _ in 0..2 {
@@ -1223,6 +1560,81 @@ mod test {
         assert!(cache.get(&first).is_some());
     }
     #[test]
+    fn public_key_parse_cache_reuses_the_same_decoded_key_after_a_collision() {
+        let mut cache = PublicKeyParseCache::new();
+        let (key, _) = Ed25519Sha512::keypair(KeyGenOption::UseSeed(vec![7; 32]));
+        let bytes = key.to_bytes();
+        let mut colliding = bytes;
+        colliding[0] ^= 1;
+        colliding[13] ^= 0x80;
+        assert_eq!(
+            public_key_parse_fast_index(&bytes),
+            public_key_parse_fast_index(&colliding)
+        );
+        cache.insert(bytes, PublicKeyParseOutcome::valid(key));
+        cache.insert(
+            colliding,
+            PublicKeyParseOutcome::invalid(KeyRejection::Encoding),
+        );
+        // Alternating these forces a map hit and fast-slot replacement every time.
+        crate::test_allocations::without_allocations(|| {
+            for _ in 0..3 {
+                assert_eq!(cache.get(&bytes), Some(Ok(key)));
+                assert_eq!(cache.get(&colliding), Some(Err(KeyRejection::Encoding)));
+            }
+        });
+    }
+    #[test]
+    fn public_key_parse_cache_clears_both_indices_before_reusing_an_entry() {
+        let mut cache = PublicKeyParseCache::new();
+        assert_eq!(std::mem::size_of_val(&*cache.fast), 32 * 1024);
+        assert_eq!(cache.map.capacity(), 0);
+        assert_eq!(cache.entries.capacity(), 0);
+        for idx in 0..=PUBLIC_KEY_PARSE_CACHE_LIMIT {
+            let mut bytes = [0; 32];
+            bytes[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+            cache.insert(
+                bytes,
+                PublicKeyParseOutcome::invalid(KeyRejection::Encoding),
+            );
+        }
+        let mut last = [0; 32];
+        last[..8].copy_from_slice(&(PUBLIC_KEY_PARSE_CACHE_LIMIT as u64).to_le_bytes());
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.map.len(), 1);
+        assert!(cache.get(&[0; 32]).is_none());
+        assert_eq!(cache.get(&last), Some(Err(KeyRejection::Encoding)));
+    }
+    #[test]
+    fn ordinary_verification_and_explicit_parse_share_the_decoded_key() {
+        reset_public_key_parse_cache_for_tests();
+        let (key, _) = Ed25519Sha512::keypair(KeyGenOption::UseSeed(vec![7; 32]));
+        let public = CryptoPublicKey(crate::PublicKeyCompact::new(
+            Algorithm::Ed25519,
+            key.as_bytes(),
+        ));
+        for _ in 0..2 {
+            let material = crate::signature::public_key_material_cached(&public).unwrap();
+            assert!(matches!(
+                material,
+                crate::PublicKeyMaterial::Decoded(crate::PublicKeyFull::Ed25519(full))
+                    if full.as_bytes() == key.as_bytes()
+            ));
+        }
+        assert_eq!(
+            Ed25519Sha512::parse_public_key(key.as_bytes()).unwrap(),
+            key
+        );
+        assert_eq!(
+            public_key_parse_cache_stats_for_tests(),
+            PublicKeyParseCacheStats {
+                hits: 2,
+                misses: 1,
+                inserts: 1,
+            }
+        );
+    }
+    #[test]
     fn public_key_parse_fast_slot_collision_compares_full_key_bytes() {
         let mut cache = PublicKeyParseCache::new();
         let first = [0u8; 32];
@@ -1264,12 +1676,15 @@ mod test {
     fn public_key_compact_to_full_ed25519_uses_parse_cache() {
         reset_public_key_parse_cache_for_tests();
         let (pk, _) = Ed25519Sha512::keypair(KeyGenOption::UseSeed(vec![0x6A; 32]));
-        let public_key = CryptoPublicKey::new(crate::PublicKeyFull::Ed25519(pk));
+        let public_key = CryptoPublicKey(crate::PublicKeyCompact::new(
+            Algorithm::Ed25519,
+            pk.as_bytes(),
+        ));
         let compact = public_key.0.clone();
         let first = crate::PublicKeyMaterial::try_from(&compact).expect("compact key converts");
         match first {
             crate::PublicKeyMaterial::Decoded(crate::PublicKeyFull::Ed25519(parsed)) => {
-                assert_eq!(parsed.to_bytes(), pk.to_bytes())
+                assert_eq!(parsed.as_bytes(), pk.as_bytes())
             }
             _ => panic!("compact Ed25519 key converted to a non-Ed25519 full key"),
         }
@@ -1284,7 +1699,7 @@ mod test {
         let second = crate::PublicKeyMaterial::try_from(&compact).expect("compact key converts");
         match second {
             crate::PublicKeyMaterial::Decoded(crate::PublicKeyFull::Ed25519(parsed)) => {
-                assert_eq!(parsed.to_bytes(), pk.to_bytes())
+                assert_eq!(parsed.as_bytes(), pk.as_bytes())
             }
             _ => panic!("compact Ed25519 key converted to a non-Ed25519 full key"),
         }
@@ -1353,7 +1768,7 @@ mod test {
     fn ed25519_sign() {
         let (p, s) = key_pair_factory();
         let sig = Ed25519Sha512::sign(MESSAGE_1, &s);
-        Ed25519Sha512::verify(MESSAGE_1, &sig, &p).unwrap();
+        verify(MESSAGE_1, &sig, &p).unwrap();
         assert_eq!(sig.len(), ed25519_dalek::SIGNATURE_LENGTH);
         assert_eq!(hex::encode(sig.as_slice()), SIGNATURE_1);
         // Check if OpenSSL signs the message and this module still can verify it.
@@ -1362,7 +1777,7 @@ mod test {
             let openssl_sk = openssl_private_key(&s);
             let mut signer = Signer::new_without_digest(&openssl_sk).unwrap();
             let signature = signer.sign_oneshot_to_vec(MESSAGE_1).unwrap();
-            Ed25519Sha512::verify(MESSAGE_1, &signature, &p).unwrap();
+            verify(MESSAGE_1, &signature, &p).unwrap();
         }
     }
     #[test]
@@ -1405,7 +1820,7 @@ mod test {
     }
     #[test]
     fn try_keypair_rejects_all_zero_seed_material() {
-        let err = Ed25519Sha512::try_keypair(KeyGenOption::UseSeed(vec![0u8; 32]))
+        let err = Ed25519Sha512::keypair_from_seed(vec![0u8; 32])
             .expect_err("all-zero seed material must fail");
         assert!(matches!(
             err,
@@ -1519,7 +1934,7 @@ mod test {
         for payload in cases {
             assert_eq!(
                 Ed25519Sha512::parse_public_key(payload).is_ok(),
-                Ed25519Sha512::parse_public_key_uncached_for_decode(payload).is_ok(),
+                Ed25519Sha512::parse_public_key_uncached(payload).is_ok(),
                 "cached and decode-only validation diverged for {payload:02x?}"
             );
         }
@@ -1528,10 +1943,10 @@ mod test {
     fn batch_verify_two_signatures_deterministic() {
         use crate::rng::rng_from_seed_slice;
         let mut rng1 = rng_from_seed_slice(b"ed25519 batch verification key one");
-        let sk1 = ed25519::PrivateKey::generate(&mut rng1);
+        let sk1 = PrivateKey::from(ed25519_dalek::SigningKey::generate(&mut rng1));
         let pk1 = sk1.verifying_key();
         let mut rng2 = rng_from_seed_slice(b"ed25519 batch verification key two");
-        let sk2 = ed25519::PrivateKey::generate(&mut rng2);
+        let sk2 = PrivateKey::from(ed25519_dalek::SigningKey::generate(&mut rng2));
         let pk2 = sk2.verifying_key();
         let m1 = b"msg1".as_ref();
         let m2 = b"msg2".as_ref();
@@ -1583,7 +1998,7 @@ mod test {
             .collect::<Vec<_>>();
         let public_keys = triples
             .iter()
-            .map(|(_, _, public_key)| *public_key)
+            .map(|(_, _, key)| Ed25519ParsedPublicKey::parse_cached(key.as_bytes()).unwrap())
             .collect::<Vec<_>>();
         Ed25519Sha512::verify_batch_preparsed_deterministic(&messages, &signatures, &public_keys)
             .expect("valid preparsed batch");
@@ -1598,7 +2013,7 @@ mod test {
             .collect::<Vec<_>>();
         let public_keys = reordered
             .iter()
-            .map(|(_, _, public_key)| *public_key)
+            .map(|(_, _, key)| Ed25519ParsedPublicKey::parse_cached(key.as_bytes()).unwrap())
             .collect::<Vec<_>>();
         Ed25519Sha512::verify_batch_preparsed_deterministic(&messages, &signatures, &public_keys)
             .expect("reordered valid preparsed batch");
@@ -1617,7 +2032,7 @@ mod test {
             .collect::<Vec<_>>();
         let public_keys = triples
             .iter()
-            .map(|(_, _, public_key)| *public_key)
+            .map(|(_, _, key)| Ed25519ParsedPublicKey::parse_cached(key.as_bytes()).unwrap())
             .collect::<Vec<_>>();
         let err = Ed25519Sha512::verify_batch_preparsed_deterministic(
             &messages,
@@ -1648,15 +2063,13 @@ mod test {
         let mut small_order = Ed25519Sha512::sign(MESSAGE_1, &private_key);
         small_order[..32].copy_from_slice(&ED25519_SMALL_ORDER_POINT);
         assert_eq!(
-            Ed25519Sha512::verify(MESSAGE_1, &small_order, &public_key)
-                .expect_err("small-order R must fail"),
+            verify(MESSAGE_1, &small_order, &public_key).expect_err("small-order R must fail"),
             Error::BadSignature
         );
         let mut noncanonical = Ed25519Sha512::sign(MESSAGE_1, &private_key);
         noncanonical[..32].copy_from_slice(&ED25519_NON_CANONICAL_IDENTITY);
         assert_eq!(
-            Ed25519Sha512::verify(MESSAGE_1, &noncanonical, &public_key)
-                .expect_err("noncanonical R must fail"),
+            verify(MESSAGE_1, &noncanonical, &public_key).expect_err("noncanonical R must fail"),
             Error::BadSignature
         );
     }
@@ -1675,7 +2088,7 @@ mod test {
             .collect::<Vec<_>>();
         let public_keys = triples
             .iter()
-            .map(|(_, _, public_key)| *public_key)
+            .map(|(_, _, key)| Ed25519ParsedPublicKey::parse_cached(key.as_bytes()).unwrap())
             .collect::<Vec<_>>();
         let err = Ed25519Sha512::verify_batch_preparsed_deterministic(
             &messages,
@@ -1719,7 +2132,7 @@ mod test {
             .collect::<Vec<_>>();
         let public_keys = triples
             .iter()
-            .map(|(_, _, public_key)| *public_key)
+            .map(|(_, _, key)| Ed25519ParsedPublicKey::parse_cached(key.as_bytes()).unwrap())
             .collect::<Vec<_>>();
         let err = Ed25519Sha512::verify_batch_preparsed_deterministic(
             &messages,
@@ -1739,7 +2152,7 @@ mod test {
             &triples[0].1
         ));
         assert_eq!(
-            Ed25519Sha512::verify(&triples[0].0, &triples[0].1, &triples[0].2)
+            verify(&triples[0].0, &triples[0].1, &triples[0].2)
                 .expect_err("mixed-torsion R must also fail strict verification"),
             Error::BadSignature
         );
@@ -1748,7 +2161,7 @@ mod test {
     fn ed25519_batch_rejects_empty_and_mismatched_inputs() {
         let empty_messages: [&[u8]; 0] = [];
         let empty_signatures: [&[u8]; 0] = [];
-        let empty_public_keys: [PublicKey; 0] = [];
+        let empty_public_keys: [Ed25519ParsedPublicKey; 0] = [];
         assert_eq!(
             Ed25519Sha512::verify_batch_preparsed_deterministic(
                 &empty_messages,
@@ -1770,7 +2183,7 @@ mod test {
         let public_keys = triples
             .iter()
             .take(1)
-            .map(|(_, _, public_key)| *public_key)
+            .map(|(_, _, key)| Ed25519ParsedPublicKey::parse_cached(key.as_bytes()).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(
             Ed25519Sha512::verify_batch_preparsed_deterministic(
@@ -1819,11 +2232,194 @@ mod test {
         .expect("preparsed batch API with scratch");
     }
     #[test]
+    fn ed25519_batch_scratch_tracks_only_misses() {
+        use crate::{
+            Ed25519BatchScratch, KeyPair, Signature as CryptoSignature, ed25519_parse_public_key,
+            ed25519_verify_batch_preparsed_deterministic_with_scratch, test_allocations,
+        };
+        let pair = KeyPair::try_from_seed(vec![79; 32], Algorithm::Ed25519).unwrap();
+        let key = ed25519_parse_public_key(pair.public_key().try_to_bytes().unwrap().1).unwrap();
+        let hashes = [[1_u8; 32], [2; 32], [3; 32], [4; 32]];
+        let proofs =
+            hashes.map(|hash| CryptoSignature::try_new(pair.private_key(), &hash).unwrap());
+        proofs[0].verify(pair.public_key(), &hashes[0]).unwrap();
+        let mut messages = [hashes[0].as_slice(); 256];
+        let mut signatures = [proofs[0].payload(); 256];
+        let keys = [key; 256];
+        let mut scratch = Ed25519BatchScratch::default();
+
+        for single_miss in [false, true] {
+            if single_miss {
+                messages[135] = &hashes[1];
+                signatures[135] = proofs[1].payload();
+            }
+            test_allocations::without_allocations(|| {
+                ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                    &messages,
+                    &signatures,
+                    &keys,
+                    &mut scratch,
+                )
+            })
+            .unwrap();
+            assert_eq!(scratch.signatures.capacity(), 0);
+        }
+
+        messages[135] = &hashes[2];
+        reset_batch_cache_counters_for_tests();
+        let rejection = test_allocations::without_allocations(|| {
+            ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            )
+        });
+        assert!(matches!(rejection, Err(Error::BadSignature)));
+        assert_eq!(uncached_batch_verify_calls_for_tests(), 0);
+        assert!(!is_verify_ok_cached(
+            key.as_dalek(),
+            &hashes[2],
+            proofs[1].payload()
+        ));
+        // The untouched cached tuples stay valid after a singleton mismatch.
+        messages[135] = &hashes[1];
+
+        messages[18] = &hashes[2];
+        signatures[18] = proofs[2].payload();
+        messages[240] = &hashes[3];
+        // A strict, correctly encoded signature over a different message.
+        signatures[240] = proofs[2].payload();
+        assert!(matches!(
+            ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            ),
+            Err(Error::BadSignature)
+        ));
+        assert!(!is_verify_ok_cached(
+            key.as_dalek(),
+            &hashes[2],
+            proofs[2].payload()
+        ));
+        signatures[240] = proofs[3].payload();
+        ed25519_verify_batch_preparsed_deterministic_with_scratch(
+            &messages,
+            &signatures,
+            &keys,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(scratch.signatures.len(), 2);
+        assert!(scratch.signatures.capacity() < messages.len());
+        assert!(scratch.public_keys.capacity() < messages.len());
+        assert!(scratch.miss_messages.capacity() < messages.len());
+        scratch.clear();
+        assert!(
+            scratch.signatures.is_empty()
+                && scratch.public_keys.is_empty()
+                && scratch.miss_messages.is_empty()
+        );
+    }
+
+    #[test]
+    fn ed25519_batch_scratch_refusal_is_local_and_the_bisection_still_finishes() {
+        use crate::{
+            Ed25519BatchScratch, KeyPair, Signature as CryptoSignature,
+            ed25519_first_bad_preparsed_deterministic_with_scratch, ed25519_parse_public_key,
+            ed25519_verify_batch_preparsed_deterministic_with_scratch, test_allocations,
+        };
+        reset_verify_ok_cache_for_tests();
+        let pair = KeyPair::try_from_seed(vec![83; 32], Algorithm::Ed25519).unwrap();
+        let key = ed25519_parse_public_key(pair.public_key().try_to_bytes().unwrap().1).unwrap();
+        let sign = |hash: &[u8; 32]| CryptoSignature::try_new(pair.private_key(), hash).unwrap();
+        // Allocate the thread's success cache before any request is refused.
+        let warm = [0x5c_u8; 32];
+        sign(&warm).verify(pair.public_key(), &warm).unwrap();
+        // The first scratch reservation, measured the way the verifier makes it.
+        let mut probe = Vec::<ed25519_dalek::Signature>::new();
+        probe.try_reserve(1).unwrap();
+        let refused = probe.capacity() * core::mem::size_of::<ed25519_dalek::Signature>();
+        drop(probe);
+        let keys = [key; 4];
+
+        // Four valid, uncached equations: the refused scratch gives no verdict,
+        // not a bad signature, and nothing is remembered as verified.
+        let hashes = [[21_u8; 32], [22; 32], [23; 32], [24; 32]];
+        let proofs = hashes.each_ref().map(sign);
+        let messages = hashes.each_ref().map(<[u8; 32]>::as_slice);
+        let signatures = proofs.each_ref().map(CryptoSignature::payload);
+        let mut scratch = Ed25519BatchScratch::default();
+        let refusal = test_allocations::with_allocation_failure(refused, || {
+            ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            )
+        });
+        assert_eq!(refusal, Err(Error::LocalAllocation));
+        for (message, signature) in messages.iter().zip(&signatures) {
+            assert!(!is_verify_ok_cached(key.as_dalek(), message, signature));
+        }
+        // Single tuples need no scratch, so the search finishes under the same
+        // refusal and establishes that no equation fails.
+        let first_bad = test_allocations::with_allocation_failure(refused, || {
+            ed25519_first_bad_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            )
+        });
+        assert_eq!(first_bad, None);
+
+        // A real bad equation behind the same refusal is still found at its index.
+        let hashes = [[31_u8; 32], [32; 32], [33; 32], [34; 32]];
+        let proofs = hashes.each_ref().map(sign);
+        let messages = hashes.each_ref().map(<[u8; 32]>::as_slice);
+        let mut signatures = proofs.each_ref().map(CryptoSignature::payload);
+        // A strict, correctly encoded signature over another message.
+        signatures[2] = proofs[3].payload();
+        let mut scratch = Ed25519BatchScratch::default();
+        let refusal = test_allocations::with_allocation_failure(refused, || {
+            ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            )
+        });
+        assert_eq!(refusal, Err(Error::LocalAllocation));
+        let first_bad = test_allocations::with_allocation_failure(refused, || {
+            ed25519_first_bad_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            )
+        });
+        assert_eq!(first_bad.map(|(index, _)| index), Some(2));
+        // With scratch the same batch reaches its completed verdict.
+        assert_eq!(
+            ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            ),
+            Err(Error::BadSignature)
+        );
+    }
+
+    #[test]
     fn ed25519_batch_all_cached_skips_signature_parse_and_verifier_setup() {
         reset_verify_ok_cache_for_tests();
         let triples = ed25519_hash_message_batch_fixture();
         for (message, signature, public_key) in &triples {
-            Ed25519Sha512::verify(message, signature, public_key).expect("seed verify-ok cache");
+            verify(message, signature, public_key).expect("seed verify-ok cache");
         }
         reset_batch_cache_counters_for_tests();
         let messages = triples
@@ -1859,7 +2455,7 @@ mod test {
             .into_iter()
             .map(|idx| (&triples[idx].0, &triples[idx].1, &triples[idx].2))
         {
-            Ed25519Sha512::verify(message, signature, public_key).expect("seed verify-ok cache");
+            verify(message, signature, public_key).expect("seed verify-ok cache");
         }
         reset_batch_cache_counters_for_tests();
         let messages = triples
@@ -1872,7 +2468,7 @@ mod test {
             .collect::<Vec<_>>();
         let public_keys = triples
             .iter()
-            .map(|(_, _, public_key)| *public_key)
+            .map(|(_, _, key)| Ed25519ParsedPublicKey::parse_cached(key.as_bytes()).unwrap())
             .collect::<Vec<_>>();
         Ed25519Sha512::verify_batch_preparsed_deterministic(&messages, &signatures, &public_keys)
             .expect("mixed cached batch verifies");
@@ -1891,7 +2487,7 @@ mod test {
         reset_verify_ok_cache_for_tests();
         let triples = ed25519_hash_message_batch_fixture();
         for (message, signature, public_key) in &triples {
-            Ed25519Sha512::verify(message, signature, public_key).expect("seed verify-ok cache");
+            verify(message, signature, public_key).expect("seed verify-ok cache");
         }
         reset_batch_cache_counters_for_tests();
         let messages = triples
@@ -1919,7 +2515,7 @@ mod test {
             .into_iter()
             .map(|idx| (&triples[idx].0, &triples[idx].1, &triples[idx].2))
         {
-            Ed25519Sha512::verify(message, signature, public_key).expect("seed verify-ok cache");
+            verify(message, signature, public_key).expect("seed verify-ok cache");
         }
         triples[1].1[0] ^= 0x01;
         triples[3].1[0] ^= 0x01;
@@ -1963,7 +2559,7 @@ mod test {
     fn ed25519_first_bad_preparsed_reports_lowest_original_index_with_cache_hits() {
         let mut triples = ed25519_batch_fixture();
         for (message, signature, public_key) in triples.iter().take(2) {
-            Ed25519Sha512::verify(message, signature, public_key).expect("seed verify-ok cache");
+            verify(message, signature, public_key).expect("seed verify-ok cache");
         }
         triples[3].1[0] ^= 0x80;
         let messages = triples
@@ -2040,7 +2636,7 @@ mod test {
         let signature = Signature::from_bytes(&sig_bytes);
         pk.verify(&message, &signature)
             .expect("non-strict verify accepts low-order key signature");
-        let err = Ed25519Sha512::verify(&message, &sig_bytes, &pk);
+        let err = verify(&message, &sig_bytes, &pk);
         assert!(matches!(err, Err(Error::BadSignature)));
     }
 }

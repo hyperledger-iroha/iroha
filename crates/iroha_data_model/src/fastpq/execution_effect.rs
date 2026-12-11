@@ -269,5 +269,25 @@ fn canonical_effect_digest<T: norito::NoritoSerialize>(
     encoding_error.map_or_else(|| digest.map_err(norito::Error::Io), Err)
 }
 
+/// [`canonical_effect_digest`] of an immutable model value, from one buffered canonical frame.
+///
+/// A value whose serializer emits the same bytes on every pass satisfies the stream's
+/// second-pass checks, so its digest is the hash of the domain followed by that one frame.
+/// Under a codec meter (decode limits or bounded encode work), and on any buffered encoding
+/// refusal, the stream itself runs and reports the original error in its original order.
+/// The transient buffer is bounded by the frame of the one effect or context.
+fn immutable_effect_digest<T: norito::NoritoSerialize>(
+    domain: &[u8],
+    value: &T,
+) -> Result<Hash, norito::Error> {
+    if !norito::core::decode_limits_active()
+        && !norito::core::encode_work_accounting_active()
+        && let Ok(frame) = norito::encode_canonical_with_prefix(value, domain)
+    {
+        return Ok(Hash::new(&frame));
+    }
+    canonical_effect_digest(domain, value)
+}
+
 #[cfg(test)]
 mod tests;

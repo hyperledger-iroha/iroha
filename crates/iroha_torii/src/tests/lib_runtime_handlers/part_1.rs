@@ -2598,6 +2598,9 @@ fn mk_app_state_for_tests_with_native_scope(
         iroha_core::da::ReplayCacheConfig::new(),
     ));
     let da_ingest = iroha_config::parameters::actual::DaIngest::default();
+    let da_upload_finishes = Arc::new(tokio::sync::Semaphore::new(
+        da_ingest.max_concurrent_compute_jobs.get(),
+    ));
     let da_ingest_compute_inflight = Arc::new(tokio::sync::Semaphore::new(
         da_ingest.max_concurrent_compute_jobs.get(),
     ));
@@ -2763,6 +2766,15 @@ fn mk_app_state_for_tests_with_native_scope(
         transaction_ingress_compute_inflight: Arc::new(tokio::sync::Semaphore::new(
             defaults::torii::TRANSACTION_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS.get(),
         )),
+        anonymous_ballot_ingress_inflight: Arc::new(tokio::sync::Semaphore::new(
+            defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS.get(),
+        )),
+        anonymous_ballot_rate_limiter: limits::RateLimiter::new(
+            Some(defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSIONS_PER_SEC.get()),
+            Some(defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSION_BURST.get()),
+        ),
+        anonymous_ballot_max_body_bytes: defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES
+            .get(),
         #[cfg(feature = "app_api")]
         verified_source_compile_inflight: Arc::new(tokio::sync::Semaphore::new(
             defaults::torii::VERIFIED_SOURCE_MAX_CONCURRENT_COMPILES.get(),
@@ -2844,6 +2856,7 @@ fn mk_app_state_for_tests_with_native_scope(
         mcp,
         mcp_rate_limiter,
         mcp_tools,
+        mcp_discovery_catalog: std::sync::OnceLock::new(),
         mcp_dispatch_inflight,
         mcp_long_poll_inflight,
         mcp_inflight_requests: Arc::new(mcp::McpInflightRegistry::default()),
@@ -2880,6 +2893,8 @@ fn mk_app_state_for_tests_with_native_scope(
         }),
         vpn_operator_signer: None,
         runtime_attestation_signer: None,
+        runtime_checkpoints: None,
+        runtime_checkpoint_package: None,
         #[cfg(feature = "app_api")]
         public_dataspace_upstreams: Arc::new(BTreeMap::new()),
         #[cfg(feature = "app_api")]
@@ -2893,6 +2908,7 @@ fn mk_app_state_for_tests_with_native_scope(
         ),
         da_ingest,
         da_ingest_compute_inflight,
+        da_upload_finishes,
         da_spooler: None,
         #[cfg(feature = "app_api")]
         sorafs_cache,

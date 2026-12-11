@@ -8,12 +8,12 @@ use futures_util::{
 };
 use integration_tests::sandbox;
 use iroha::{
-    crypto::{Algorithm, HashOf, KeyPair},
+    crypto::{Algorithm, KeyPair},
     data_model::{
         Level,
         account::{Account, AccountId, OpaqueAccountId},
         asset::{AssetDefinition, AssetDefinitionId, AssetId},
-        block::{Header, consensus::SumeragiDiagnosticsStatus},
+        block::consensus::SumeragiDiagnosticsStatus,
         domain::Domain,
         events::time::{ExecutionTime, TimeEventFilter},
         identifier::{
@@ -22,9 +22,11 @@ use iroha::{
         },
         isi::{InstructionBox, Log, Mint, Register, SetKeyValue, SetParameter, Transfer},
         nexus::UniversalAccountId,
-        parameter::{BlockParameter, Parameter, system::SumeragiNposParameters},
+        parameter::{
+            BlockParameter, Parameter,
+            system::{BlockParameters, SumeragiNposParameters},
+        },
         prelude::{Action, FindAssetById, Quantity, Repeats},
-        query::block::prelude::FindBlocks,
         ram_lfe::{
             RamLfeExecutionReceiptPayload, RamLfeOutputOpening, RamLfeOutputOpeningPayload,
             RamLfeProgramId, RamLfeReceiptAttestation,
@@ -36,16 +38,16 @@ use iroha_crypto::{
     Hash, RamLfeBackend, RamLfeVerificationMode, Signature, SignatureOf,
     identifier_hashes_from_output_hash, ram_lfe_output_hash,
 };
-use iroha_data_model::{HasMetadata, prelude::QueryBuilderExt};
+use iroha_data_model::HasMetadata;
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use iroha_primitives::json::Json;
+use iroha_primitives::nonzero;
 use iroha_test_network::{
     Network, NetworkBuilder, init_instruction_registry, read_on_dedicated_thread,
 };
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
-use nonzero_ext::nonzero;
 use norito::json::{Map, Value};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -68,6 +70,8 @@ use toml::{Table, Value as TomlValue};
 mod idle_chain;
 #[path = "../../crates/iroha_test_network/tests/support/multiroute.rs"]
 mod multiroute;
+#[path = "sumeragi_localnet_smoke/status_retry.rs"]
+mod status_retry;
 use multiroute::{ROUTE_VALIDATOR_FEE_SEED_AMOUNT, route_fee_asset_definition_id};
 static LOCALNET_SMOKE_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
 const SMOKE_PIPELINE_TIME: Duration = Duration::from_secs(2);
@@ -83,10 +87,9 @@ const SOAK_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SOAK_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const SOAK_STALL_THRESHOLD: Duration = Duration::from_secs(90);
 const SOAK_CLIENT_TTL: Duration = Duration::from_hours(2);
-const THROUGHPUT_PIPELINE_TIME: Duration = Duration::from_secs(2);
-const THROUGHPUT_BLOCK_CADENCE_MS: u64 = 1_000;
+const THROUGHPUT_BLOCK_CADENCE_MS: u64 = BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS;
 const THROUGHPUT_COMMIT_SLO_BASE_MS: u64 = 1_000;
-const THROUGHPUT_BLOCK_MAX_TXS: u64 = 10_000;
+const THROUGHPUT_BLOCK_MAX_TXS: u64 = BlockParameters::LOG_BENCHMARK_INPUTS.get() as u64;
 const THROUGHPUT_LANE_TEU_FLOOR: i64 = 1;
 const THROUGHPUT_LANE_TEU_CAPACITY: i64 = 1_000_000_000;
 const THROUGHPUT_SUBMIT_BATCH: u64 = 512;
@@ -95,8 +98,8 @@ const THROUGHPUT_QUEUE_SOFT_LIMIT: u64 = 20_000;
 const THROUGHPUT_STALL_THRESHOLD: Duration = Duration::from_secs(60);
 const THROUGHPUT_COMMIT_TIME_MAX_MULTIPLIER: u64 = 2;
 const THROUGHPUT_CLIENT_TTL: Duration = Duration::from_hours(2);
-const THROUGHPUT_WARMUP_BLOCKS: u64 = 10;
-const THROUGHPUT_STEADY_BLOCKS: u64 = 30;
+const THROUGHPUT_WARMUP_BLOCKS: u64 = 100;
+const THROUGHPUT_STEADY_BLOCKS: u64 = 300;
 const THROUGHPUT_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const THROUGHPUT_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const THROUGHPUT_METRICS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2225,7 +2228,7 @@ async fn run_realistic_30tps_localnet(
     let client_ttl = Duration::from_secs(duration_secs.saturating_add(120));
     set_env_var(
         "IROHA_TEST_CLIENT_TTL_MS",
-        client_ttl.as_millis().to_string(),
+        format!("{}ms", client_ttl.as_millis()),
     );
     let builder = NetworkBuilder::new()
         .with_peers(REALISTIC_30TPS_PEERS)
@@ -3046,7 +3049,7 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
     let previous_ttl = std::env::var_os("IROHA_TEST_CLIENT_TTL_MS");
     set_env_var(
         "IROHA_TEST_CLIENT_TTL_MS",
-        SOAK_CLIENT_TTL.as_millis().to_string(),
+        format!("{}ms", SOAK_CLIENT_TTL.as_millis()),
     );
     let builder = NetworkBuilder::new()
         .with_peers(4)
@@ -3079,6 +3082,10 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
         else {
             return Ok(());
         };
+        ensure!(
+            network.client().client().transaction_ttl() == Some(SOAK_CLIENT_TTL),
+            "permissioned probe must retain its authored two-hour transaction TTL"
+        );
         wait_for_status_responses(&network, Duration::from_secs(30)).await?;
         let baseline_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
         let baseline_height = baseline_statuses
@@ -3089,8 +3096,14 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
         let warmup_height = baseline_height.saturating_add(1);
         for peer in network.peers() {
             let message = format!("localnet warmup block {}", peer.mnemonic());
-            peer.client()
-                .submit::<InstructionBox>(Log::new(Level::INFO, message).into(), iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None))
+            let client = peer.client();
+            read_on_dedicated_thread(move || {
+                client.submit::<InstructionBox>(
+                    Log::new(Level::INFO, message).into(),
+                    iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                )
+            })
+                .await
                 .wrap_err_with(|| {
                     format!("failed to submit warmup log instruction to {}", peer.mnemonic())
                 })?;
@@ -3125,12 +3138,15 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
             let message = format!("localnet block {idx} via {}", peer.mnemonic());
             let mut metadata = Metadata::default();
             metadata.insert(sequence_key.clone(), idx.saturating_add(1));
-            peer.client()
-                .submit_with_metadata::<InstructionBox>(
+            let client = peer.client();
+            read_on_dedicated_thread(move || {
+                client.submit_with_metadata::<InstructionBox>(
                     Log::new(Level::INFO, message).into(),
                     iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
                     metadata,
                 )
+            })
+                .await
                 .wrap_err_with(|| {
                     format!(
                         "failed to submit log instruction {idx} to {}",
@@ -3278,7 +3294,7 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
     // Extend TTL so early transactions do not expire during the soak run.
     set_env_var(
         "IROHA_TEST_CLIENT_TTL_MS",
-        SOAK_CLIENT_TTL.as_millis().to_string(),
+        format!("{}ms", SOAK_CLIENT_TTL.as_millis()),
     );
     let builder = NetworkBuilder::new()
         .with_peers(4)
@@ -3335,12 +3351,16 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
             .ok_or_else(|| eyre!("network must have at least one peer"))?;
         let client = submit_peer.client();
         for idx in 0..target_blocks {
-            client
-                .submit::<InstructionBox>(
+            let client = client.clone();
+            // The blocking SDK refuses calls made inside this test's Tokio runtime.
+            read_on_dedicated_thread(move || {
+                client.submit::<InstructionBox>(
                     Log::new(Level::INFO, format!("localnet soak {idx}")).into(),
                     iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
                 )
-                .wrap_err_with(|| format!("failed to submit log instruction {idx}"))?;
+            })
+            .await
+            .wrap_err_with(|| format!("failed to submit log instruction {idx}"))?;
             if (idx + 1) % submit_batch == 0 {
                 wait_for_queue_depth(&network, queue_soft_limit, SOAK_STATUS_POLL_TIMEOUT).await?;
             }
@@ -3422,6 +3442,49 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
     }
     Ok(())
 }
+fn log_throughput_network() -> Result<NetworkBuilder> {
+    use iroha_config::parameters::defaults::network::{
+        LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS, benchmark_transaction_gossip,
+    };
+    let (period_ms, resend_ticks) = benchmark_transaction_gossip(
+        THROUGHPUT_BLOCK_CADENCE_MS,
+        BlockParameters::LOG_BENCHMARK_INPUTS,
+    );
+    let mut builder = NetworkBuilder::new()
+        .with_peers(7)
+        .with_auto_populated_trusted_peers()
+        .with_real_genesis_keypair()
+        .with_block_cadence(Duration::from_millis(THROUGHPUT_BLOCK_CADENCE_MS))
+        .with_config_layer(move |layer| {
+            let horizon = i64::try_from(LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS).unwrap();
+            layer
+                .write(
+                    ["network", "transaction_gossip_period_ms"],
+                    i64::try_from(period_ms).unwrap(),
+                )
+                .write(
+                    ["network", "transaction_gossip_resend_ticks"],
+                    i64::from(resend_ticks),
+                )
+                .write(
+                    ["network", "transaction_gossip_public_target_reshuffle_ms"],
+                    horizon,
+                )
+                .write(
+                    [
+                        "network",
+                        "transaction_gossip_restricted_target_reshuffle_ms",
+                    ],
+                    horizon,
+                );
+        });
+    let block = BlockParameters::throughput_benchmark(BlockParameters::LOG_BENCHMARK_INPUTS)
+        .map_err(|reason| eyre!(reason))?;
+    for parameter in block.parameters() {
+        builder = builder.with_genesis_instruction(SetParameter::new(Parameter::Block(parameter)));
+    }
+    Ok(builder)
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "long-running 7-peer localnet throughput regression (10k tps target)"]
 #[allow(clippy::too_many_lines)]
@@ -3435,20 +3498,12 @@ async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
     let previous_ttl = std::env::var_os("IROHA_TEST_CLIENT_TTL_MS");
     set_env_var(
         "IROHA_TEST_CLIENT_TTL_MS",
-        THROUGHPUT_CLIENT_TTL.as_millis().to_string(),
+        format!("{}ms", THROUGHPUT_CLIENT_TTL.as_millis()),
     );
-    let builder = NetworkBuilder::new()
-        .with_peers(7)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(THROUGHPUT_PIPELINE_TIME)
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)),
-        )))
+    let builder = log_throughput_network()?
         .with_permissioned_consensus()
         .with_config_layer(|layer| {
             let _ = layer
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
                 .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
                 .write(
                     ["network", "transaction_gossip_restricted_target_cap"],
@@ -3459,8 +3514,7 @@ async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
                 .write(["network", "p2p_queue_cap_low"], 65536_i64)
                 .write(["network", "disconnect_on_post_overflow"], false)
                 // Keep the generated-load run focused on consensus/network stability. The
-                // default Nexus lane TEU cap is sized for live economic scheduling, not
-                // synthetic 10k-log blocks.
+                // synthetic Log workload uses a high lane capacity.
                 .write(["nexus", "fusion", "floor_teu"], THROUGHPUT_LANE_TEU_FLOOR)
                 .write(
                     ["nexus", "fusion", "exit_teu"],
@@ -3974,24 +4028,16 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
     let previous_ttl = std::env::var_os("IROHA_TEST_CLIENT_TTL_MS");
     set_env_var(
         "IROHA_TEST_CLIENT_TTL_MS",
-        THROUGHPUT_CLIENT_TTL.as_millis().to_string(),
+        format!("{}ms", THROUGHPUT_CLIENT_TTL.as_millis()),
     );
     let npos_params = SumeragiNposParameters::default();
-    let builder = NetworkBuilder::new()
-        .with_peers(7)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(THROUGHPUT_PIPELINE_TIME)
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)),
-        )))
+    let builder = log_throughput_network()?
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             npos_params.into_custom_parameter(),
         )))
         .with_npos_consensus()
         .with_config_layer(|layer| {
             layer
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
                 .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
                 .write(
                     ["network", "transaction_gossip_restricted_target_cap"],
@@ -4002,8 +4048,7 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
                 .write(["network", "p2p_queue_cap_low"], 65536_i64)
                 .write(["network", "disconnect_on_post_overflow"], false)
                 // Keep the generated-load run focused on consensus/network stability. The
-                // default Nexus lane TEU cap is sized for live economic scheduling, not
-                // synthetic 10k-log blocks.
+                // synthetic Log workload uses a high lane capacity.
                 .write(["nexus", "fusion", "floor_teu"], THROUGHPUT_LANE_TEU_FLOOR)
                 .write(
                     ["nexus", "fusion", "exit_teu"],
@@ -4498,7 +4543,7 @@ async fn collect_statuses(
     status_timeout: Duration,
 ) -> Result<Vec<iroha_torii_shared::status::Status>> {
     try_join_all(network.peers().iter().map(|peer| async move {
-        tokio::time::timeout(status_timeout, peer.status())
+        tokio::time::timeout(status_timeout, status_retry::read(|| peer.status()))
             .await
             .map_or_else(
                 |_| {

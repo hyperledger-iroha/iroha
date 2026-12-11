@@ -1,20 +1,19 @@
 //! Genesis archive authority stays bound to actual independently executed source owners.
 
 use super::*;
+use crate::sumeragi::schedule::CompletedResult;
 use crate::{
     state::World,
     sumeragi::test_chain::{CertifiedTestChain, PreparedTestChainConfig, TestChainConfig},
 };
-use iroha_allocation::RetainedPayload;
 use iroha_data_model::{
-    block::consensus::SumeragiRootScope,
-    sumeragi_finality::{CertifiedResultV1, NativeLaneStateProof},
+    block::consensus::SumeragiRootScope, sumeragi_finality::NativeLaneStateProof,
 };
 
 struct ExecutedSource<'state> {
     valid: ValidBlock,
     overlay: Box<StateBlock<'state>>,
-    result: RetainedPayload<CertifiedResultV1>,
+    result: CompletedResult,
     scope: SumeragiRootScope,
 }
 
@@ -53,14 +52,13 @@ fn execute(prepared: &PreparedTestChainConfig) -> Box<ExecutedSource<'_>> {
         NativeLaneStateProof::from_witness(&witness, &prepared.state.ivm_execution_budget())
             .unwrap();
     let transition = overlay.world_state_transition().unwrap();
-    let header = overlay.sealed_sccp_finality_header(valid.as_ref()).unwrap();
+    let verified = overlay.verified_execution_output(valid.as_ref()).unwrap();
     let result = execution_result(
         &mut witness,
-        valid.as_ref(),
+        verified,
         &transition,
         inputs,
         lanes,
-        header,
         scope.into(),
     )
     .unwrap();

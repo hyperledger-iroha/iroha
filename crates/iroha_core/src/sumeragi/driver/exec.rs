@@ -733,6 +733,7 @@ impl ExecSched {
         if self.halted.is_some() {
             return;
         }
+        super::audit::commit_queued(&qc);
         self.commits.push_back(Arc::new(Commit { block, qc }));
     }
 
@@ -1059,7 +1060,7 @@ impl ExecSched {
         None
     }
 
-    /// `PayloadRejected` (once per block; the oldest go beyond [`MAX_REJECTS`]).
+    /// `PayloadRejected` (once per block; the oldest go beyond `MAX_REJECTS`).
     pub fn reject(&mut self, height: u64, view: u64, block_hash: Hash32) {
         if self.halted.is_some() {
             return;

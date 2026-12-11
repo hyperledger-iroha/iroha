@@ -22,6 +22,8 @@ private const val ALGO_TAG_GOST_256_C = 7
 private const val ALGO_TAG_GOST_512_A = 8
 private const val ALGO_TAG_GOST_512_B = 9
 private const val ALGO_TAG_SM2 = 10
+private const val ALGO_TAG_ML_DSA_87 = 11
+private const val ALGO_TAG_AIGIS_SIG2_SM3 = 12
 
 private val STRING_ADAPTER: TypeAdapter<String> = NoritoAdapters.stringAdapter()
 private val U8_ADAPTER: TypeAdapter<Long> = NoritoAdapters.uint(8)
@@ -148,6 +150,8 @@ object MultisigSeedHelper {
         0x0D -> ALGO_TAG_GOST_512_A
         0x0E -> ALGO_TAG_GOST_512_B
         0x0F -> ALGO_TAG_SM2
+        0x10 -> ALGO_TAG_ML_DSA_87
+        0x11 -> ALGO_TAG_AIGIS_SIG2_SM3
         else -> -1
     }
 

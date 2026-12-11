@@ -24,7 +24,9 @@ use iroha_torii_shared::{
 };
 use norito::json::{JsonDeserialize, JsonSerialize};
 
+mod upload;
 mod validation;
+pub use upload::submit_ingest_phase;
 
 pub(super) const MAX_MANIFEST_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MANIFEST: &str = "data_availability.manifest.read";
@@ -223,7 +225,13 @@ impl AccountDataAvailability<'_> {
                 operation: route.stable_route_id(),
                 details: error.to_string(),
             })?;
-        if client.account.controller.single_signatory() != Some(client.key_pair.public_key())
+        // The context key must be the single key of the account itself
+        // (`AccountId::new(key) == account`, `specs/account_id_commitment.md`
+        // section 6.2).
+        if client
+            .account
+            .bind_signer_key(client.key_pair.public_key())
+            .is_err()
             || client
                 .headers
                 .keys()

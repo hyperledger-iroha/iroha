@@ -47,6 +47,8 @@ mod rejected_payment;
 #[cfg(unix)]
 #[path = "native_payment_network/resource_bound.rs"]
 mod resource_bound;
+#[path = "native_payment_network/transfer_throughput.rs"]
+mod transfer_throughput;
 
 /// Successfully consume every collection page before treating an absent balance as zero.
 fn account_snapshot(
@@ -119,6 +121,8 @@ fn fee_asset() -> AssetDefinitionId {
     .unwrap()
 }
 
+const NATIVE_PAYMENT_STORAGE_BYTES: i64 = 1 << 30;
+
 fn builder(payer: &AccountId, recipient: &AccountId) -> NetworkBuilder {
     let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
     fees.fee_asset_id = fee_asset();
@@ -136,7 +140,7 @@ fn builder(payer: &AccountId, recipient: &AccountId) -> NetworkBuilder {
         .with_config_layer(|layer| {
             layer.write(
                 ["nexus", "storage", "local_budget_bytes"],
-                1024_i64 * 1024 * 1024,
+                NATIVE_PAYMENT_STORAGE_BYTES,
             );
         })
         .with_genesis_instruction(iroha_data_model::isi::SetParameter::new(

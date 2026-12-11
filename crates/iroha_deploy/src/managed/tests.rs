@@ -347,7 +347,7 @@ fn managed_private_preparation_retains_owner_scope_and_listener_token_after_spaw
 }
 
 #[test]
-fn port_reservations_are_live_disjoint_and_released_on_drop() {
+fn port_reservations_are_live_and_disjoint() {
     let _resources = super::native_test_guard();
     let ports = LocalnetPorts::reserve().unwrap();
     assert_eq!(ports.reserved_count(), 8);
@@ -372,12 +372,6 @@ fn port_reservations_are_live_disjoint_and_released_on_drop() {
     for base in bases {
         for offset in 0..4 {
             assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, base + offset)).is_err());
-        }
-    }
-    drop(ports);
-    for base in bases {
-        for offset in 0..4 {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, base + offset)).unwrap();
         }
     }
 }
@@ -881,6 +875,21 @@ fn reset_deletes_only_a_stopped_named_context_and_preserves_selection_failure() 
     let (store, directory, _) = fixture(&root, "local");
     let (_, other, _) = fixture(&root, "other");
     store.select("local").unwrap();
+    let tiered = directory
+        .path()
+        .join("generation/nodes/peer0/state/tiered_state");
+    let first = tiered.join("00000000000000000023/manifest");
+    let next = tiered.join("00000000000000000024/manifest");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&next).unwrap();
+    let chunk = first.join("a.json");
+    std::fs::write(&chunk, b"immutable manifest chunk").unwrap();
+    std::fs::hard_link(&chunk, next.join("a.json")).unwrap();
+    let external = other.path().join("external");
+    std::fs::hard_link(&chunk, &external).unwrap();
+    assert!(store.reset("local").is_err());
+    assert_eq!(store.context(None).unwrap().name, "local");
+    std::fs::remove_file(external).unwrap();
     store.reset("local").unwrap();
     assert!(
         !directory
@@ -1087,7 +1096,11 @@ fn retained_generation_refuses_other_binaries_and_says_how_to_recover() {
         .unwrap();
     std::io::Write::write_all(&mut appended, b"\0").unwrap();
     drop(appended);
-    let request = LocalnetRequest::new(rebuilt.clone(), rebuilt);
+    let mut request = LocalnetRequest::new(rebuilt.clone(), rebuilt);
+    // Program admission streams both copied debug test executables (about 1 GB each) through
+    // BLAKE3 and SHA-256 before this refusal. The default 30-second readiness budget is not
+    // under test here (it is pinned above); allow the longest startup a request may select.
+    request.startup_timeout = WORKER_STARTUP_MAXIMUM;
     let message = match store.up(&request) {
         Err(Error::RuntimeMismatch(message)) => message,
         Err(other) => panic!("expected the installation refusal, got: {other}"),

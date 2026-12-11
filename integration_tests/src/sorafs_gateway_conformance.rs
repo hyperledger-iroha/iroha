@@ -1208,7 +1208,9 @@ pub fn verify_attestation_envelope(
         hex::decode(signature_hex).wrap_err("attestation signature is not valid hex")?;
     let signature = match algorithm {
         Algorithm::Ed25519 => iroha_crypto::ed25519_parse_signature(&signature_bytes),
-        Algorithm::MlDsa => iroha_crypto::mldsa65_parse_signature(&signature_bytes),
+        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
+            iroha_crypto::mldsa_parse_signature(suite, &signature_bytes)
+        }
         _ => Signature::try_from_bytes(&signature_bytes).map_err(iroha_crypto::Error::from),
     }
     .wrap_err("invalid attestation signature material")?;
@@ -2387,7 +2389,7 @@ fn run_replay_scenario(id: &str, policy: &PinPolicyConstraints) -> GatewayResult
         "B4" => verify_full_replay(&CorruptedCarGatewayClient::new(), policy),
         "B5" => return GatewayResult::refusal(412),
         "B6" => return GatewayResult::refusal(429),
-        "C1" | "C2" | "C3" | "C4" | "C5" | "C6" | "C7" => {
+        "C1" | "C2" | "C3" | "C4" | "C5" | "C6" => {
             let detail = capability_refusal_detail(id)
                 .unwrap_or_else(|| panic!("no capability refusal detail for scenario {id}"));
             return GatewayResult::capability_refusal(detail);

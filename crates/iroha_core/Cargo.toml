@@ -17,6 +17,11 @@ keywords.workspace = true
 categories.workspace = true
 
 [[bin]]
+name = "trigger_lifecycle_preflight"
+path = "src/bin/trigger_lifecycle_preflight.rs"
+required-features = ["json", "dev-tools"]
+
+[[bin]]
 name = "fastpq_fixture_capture"
 path = "src/bin/fastpq_fixture_capture.rs"
 required-features = ["dev-tools"]
@@ -32,6 +37,11 @@ path = "src/bin/privacy_exact12_action_driver.rs"
 required-features = ["privacy-release-evidence"]
 
 [[bin]]
+name = "ironwood_activation_preflight"
+path = "src/bin/ironwood_activation_preflight.rs"
+required-features = ["node", "dev-tools"]
+
+[[bin]]
 name = "kagemusha_enrollment_journal_init"
 path = "src/bin/kagemusha_enrollment_journal_init.rs"
 required-features = ["node"]
@@ -41,8 +51,8 @@ workspace = true
 
 [features]
 # The node surface is selected explicitly by shipping leaves. `runtime` keeps
-# the mandatory first-release native proof policy intact; STARK support remains a
-# named proof aggregate rather than workspace-wide inheritance.
+# the mandatory first-release native proof policy intact. Native STARK/FRI
+# verification is compiled into every build and has no feature.
 # Portable node semantics are usable independently by integration and recovery
 # corridors; ordinary Core builds additionally select the optional accelerator.
 default = ["node", "simd"]
@@ -60,15 +70,12 @@ test-network-parliament-signers = []
 runtime = ["json", "bls", "zk-ipa-native"]
 node = [
     "runtime",
-    "proofs-stark",
     "app_api",
     "gost",
     "sm",
     "telemetry",
     "zk-preverify",
 ]
-proofs-stark = ["zk-stark"]
-proofs-full = ["proofs-stark", "zk-ipa-native"]
 # Enable QUIC transport helpers for Norito Streaming.
 quic = ["iroha_p2p/quic"]
 # Enable Norito-backed JSON helpers throughout the core crate.
@@ -112,8 +119,6 @@ fastpq-gpu = ["fastpq_prover/fastpq-gpu"]
 state-commitment-prototypes = ["fastpq_prover/dev-tools"]
 # Enable benchmark-only helpers used by this crate's Criterion targets.
 bench = []
-# ZK verifier feature flags ship enabled by default.
-zk-stark = ["iroha_core_zk/zk-stark", "iroha_core_privacy/zk-stark"]
 # Non-shipping native privacy release evidence. This is deliberately not a
 # default feature and is forwarded only by explicit release runners and
 # integration gates; it enables only the exact-12 conformance generator and
@@ -123,7 +128,6 @@ privacy-release-evidence = [
     "dep:orchard",
     "dep:incrementalmerkletree",
     "iroha_core_privacy/privacy-release-evidence",
-    "zk-stark",
     "json",
     "iroha_data_model/privacy-exact12-conformance",
 ]
@@ -167,7 +171,10 @@ maintenance = { status = "actively-developed" }
 [dependencies]
 arrayvec = "0.7.6"
 iroha_core_privacy = { workspace = true, default-features = false }
+iroha_private_swap_math = { path = "../iroha_private_swap_math" }
 iroha_core_timed_ovn = { workspace = true }
+# Private E2 registration preparation; no executable ballot selection is enabled.
+iroha_parliament_ballot = { workspace = true }
 iroha_allocation = { workspace = true }
 iroha_model_base = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["node-codec"] }
@@ -219,8 +226,6 @@ crossbeam-queue = { workspace = true }
 thiserror = { workspace = true }
 displaydoc = { workspace = true }
 parking_lot = { workspace = true, features = ["deadlock_detection"] }
-derive_more = { workspace = true }
-nonzero_ext = { workspace = true }
 hex = { workspace = true }
 tempfile = { workspace = true }
 blake3 = "1.8.2"
@@ -229,11 +234,14 @@ blake2 = { workspace = true }
 iroha_file_mmap = { path = "../iroha_file_mmap" }
 p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa", "pkcs8", "hash2curve"] }
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
-once_cell = { workspace = true }
 indexmap = "2.12.0"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+# APFS can allocate zero-filled extensions. F_PUNCHHOLE releases their full pages.
+libc = "0.2.177"
 
 [dev-dependencies]
 # Actual native verification cancellation and scratch-budget ownership controls.
@@ -242,13 +250,14 @@ iroha_pasta = { workspace = true }
 mv = { workspace = true, features = ["test"] }
 iroha_core_privacy = { workspace = true, default-features = false, features = ["test-utils"] }
 iroha_core_timed_ovn = { workspace = true, features = ["test-utils"] }
+# Fixed-tape ballots with pinned stamps for the signerless-execution tests.
+iroha_parliament_ballot = { workspace = true, features = ["test-fixtures"] }
 kotodama_lang = { workspace = true }
 iroha_core_zk = { workspace = true, default-features = false, features = ["test-utils"] }
 iroha_crypto = { workspace = true, default-features = false, features = ["bfv-test-fixtures"] }
 iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "test-fixtures", "privacy-exact12-conformance"] }
 crossbeam-epoch = "=0.9.21"
 futures = { workspace = true, features = ["std", "async-await"] }
-x509-parser = { version = "0.18.0", default-features = false, features = ["verify"] }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = { workspace = true }
 iroha_p2p = { workspace = true, features = ["test-fixtures"] }
@@ -322,6 +331,21 @@ harness = false
 required-features = ["bench", "iroha-core-tests"]
 
 [[example]]
+name = "makoto_world_execution"
+path = "examples/makoto_world_execution.rs"
+required-features = ["dev-tools", "iroha-core-tests"]
+
+[[example]]
+name = "makoto_certified_world_execution"
+path = "examples/makoto_certified_world_execution.rs"
+required-features = ["dev-tools", "iroha-core-tests"]
+
+[[example]]
+name = "makoto_epoch_execution"
+path = "examples/makoto_epoch_execution.rs"
+required-features = ["dev-tools", "iroha-core-tests"]
+
+[[example]]
 name = "apply_blocks"
 harness = false
 path = "benches/blocks/apply_blocks_oneshot.rs"
@@ -392,6 +416,22 @@ name = "iroha_core_group_05"
 path = "tests/grouped/group_05.rs"
 required-features = ["iroha-core-tests"]
 
+# The instruction handlers against the Lean models' conformance vectors (formal/lean/vectors).
+[[test]]
+name = "isi_conformance"
+path = "tests/isi_conformance.rs"
+required-features = ["iroha-core-tests"]
+
+[[test]]
+name = "makoto_peer_relay"
+path = "tests/makoto_peer_relay.rs"
+required-features = ["node"]
+
+[[test]]
+name = "sumeragi_driver_replay"
+path = "tests/sumeragi_driver_replay.rs"
+required-features = ["node"]
+
 # Isolated allocator injection must not affect the grouped integration harnesses.
 [[test]]
 name = "world_original_shell"
@@ -404,3 +444,8 @@ path = "tests/scalar_snapshot_allocation.rs"
 [[test]]
 name = "musubi_projection_rejection_allocation"
 path = "tests/musubi_projection_rejection_allocation.rs"
+
+[[test]]
+name = "isi_findings"
+path = "tests/isi_findings.rs"
+required-features = ["iroha-core-tests"]

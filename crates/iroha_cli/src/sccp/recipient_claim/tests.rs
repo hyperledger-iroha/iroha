@@ -223,6 +223,27 @@ fn recipient_bundle_verifies_dependent_proof_without_changing_original_state() {
             .clone(),
     );
     assert!(require_recipient(&other, &payload, 0).is_err());
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    KeyPair::from_seed(vec![0x5a; 32], Algorithm::Ed25519)
+                        .public_key()
+                        .clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        require_recipient(&multisig, &payload, 0)
+            .unwrap_err()
+            .to_string(),
+        "a multisig recipient cannot self-claim"
+    );
 }
 
 #[test]

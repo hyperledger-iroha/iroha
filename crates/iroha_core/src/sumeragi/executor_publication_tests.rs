@@ -276,6 +276,7 @@ fn with_worker_chain_erased(
         schedule,
     );
     let mut worker = Worker {
+        proposal_sizing: Default::default(),
         proposal_reads: None,
         incoming_lane_reads: None,
         payload_build: None,
@@ -308,6 +309,9 @@ pub(super) fn proposal(chain: &CertifiedTestChain, worker: &Worker<'_>) -> Avail
 fn payload_decode_refusal_retains_available_owner_without_negative_cache() {
     use iroha_data_model::block::BlockSignatures;
 
+    // Pin before constructing State: a later pin cannot retain generations
+    // already retired by the fixture while exact decode custody is measured.
+    let _state_retirement = crossbeam_epoch::pin();
     with_worker(|chain, worker, _blocks, events| {
         let block = proposal(chain, worker);
         let hash = block.hash(&**worker.context.crypto.as_ref().unwrap());
@@ -316,8 +320,8 @@ fn payload_decode_refusal_retains_available_owner_without_negative_cache() {
         let budget = worker.state.ivm_execution_budget();
         let state_height = worker.state.view().height();
         assert!(block.admitted_to(&budget));
-        // Pin only the refusal observations: unrelated MV reclamation must not change the
-        // baseline while this test measures the request's exact retained decode controls.
+        // Keep the refusal loop locally pinned as well; the outer fixture-wide pin
+        // also retains State generations retired before this worker was constructed.
         let epoch = crossbeam_epoch::pin();
         let retained = budget.reserved_bytes();
         let decoder_controls = norito::core::PreparedDecodeWorkspace::allocation_layouts()
@@ -715,6 +719,55 @@ pub(super) fn proposal_with_transactions(
         },
         payload,
     )
+}
+
+#[test]
+fn published_state_releases_only_its_certified_fees_before_archive_completion() {
+    use crate::queue::tests::reserve_unit_fee_for_visibility_test;
+    with_worker(|chain, worker, blocks, _events| {
+        let (block, qc) = executed(chain, worker);
+        worker.prepare(&block, &qc).unwrap();
+        blocks.append(&block, &qc).unwrap();
+        let queue = Arc::new(Queue::test(
+            iroha_config::parameters::actual::Queue::default(),
+            &worker.context.time_source,
+        ));
+        worker.queue = Some(Arc::clone(&queue));
+        let held = hash_fee_fixture(b"uncommitted");
+        let newcomer = hash_fee_fixture(b"newcomer");
+        let extra = hash_fee_fixture(b"overdraft");
+        worker
+            .commit_with(&block, &qc, |overlay, fees| {
+                let (_, hashes) = fees.expect("native apply carries the exact certified entries");
+                assert_eq!(hashes.len(), 1);
+                reserve_unit_fee_for_visibility_test(&queue, hashes[0], 3).unwrap();
+                reserve_unit_fee_for_visibility_test(&queue, held, 3).unwrap();
+                assert!(matches!(
+                    reserve_unit_fee_for_visibility_test(&queue, newcomer, 2),
+                    Err(crate::queue::Error::NexusFeeAdmissionRejected { .. })
+                ));
+                let outcome = overlay.try_publish_with_queue_fees(fees);
+                assert!(matches!(
+                    outcome,
+                    crate::state::StatePublicationOutcome::Published
+                ));
+                // The new State has two units left and normal queue cleanup has not run.
+                // Exactly one is available beyond the unrelated uncommitted reservation.
+                reserve_unit_fee_for_visibility_test(&queue, newcomer, 2).unwrap();
+                assert!(matches!(
+                    reserve_unit_fee_for_visibility_test(&queue, extra, 2),
+                    Err(crate::queue::Error::NexusFeeAdmissionRejected { .. })
+                ));
+                outcome
+            })
+            .unwrap();
+        // Post-archive retirement may run again and cannot release the other holds.
+        assert!(reserve_unit_fee_for_visibility_test(&queue, extra, 2).is_err());
+    });
+
+    fn hash_fee_fixture(bytes: &[u8]) -> iroha_crypto::HashOf<TransactionEntrypoint> {
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(bytes))
+    }
 }
 
 pub(super) fn executed(chain: &CertifiedTestChain, worker: &mut Worker<'_>) -> (AvailableBody, Qc) {
@@ -1129,6 +1182,123 @@ fn prepared_block_moves_original_graph_and_rejects_replaced_shared_control() {
 }
 
 #[test]
+fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append() {
+    use iroha_data_model::block::SharedSignedBlock;
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+
+    with_worker(|chain, worker, blocks, _| {
+        let (body, qc) = executed(chain, worker);
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let PublicationPhase::Prepared {
+            staged,
+            prepared_wire,
+            ..
+        } = &worker.live.as_ref().unwrap().phase
+        else {
+            panic!("original prepared owner");
+        };
+        let measured = staged.executed.executed_block_wire_identity().unwrap();
+        assert_eq!(prepared_wire.for_block(&staged.executed), Some(measured));
+        let independent = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+            .unwrap()
+            .initialize(staged.executed.as_ref().clone());
+        assert_eq!(
+            independent.executed_block_wire_identity().unwrap(),
+            measured
+        );
+        assert_eq!(prepared_wire.for_block(&independent), None);
+        norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+            || assert_eq!(prepared_wire.for_block(&staged.executed), None),
+        );
+        with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_frame_bytes: 4096,
+                max_byte_visits: 4096,
+                max_operations: 4096,
+                max_depth: 64,
+            },
+            || {
+                assert_eq!(prepared_wire.for_block(&staged.executed), None);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // Only the wire identity distinguishes this change to result metadata:
+        // the signed proposal, certificate and both Merkle commitments still match.
+        let mut changed = staged.executed.as_ref().clone();
+        changed
+            .set_execution_outputs(
+                changed.execution_outputs().to_vec(),
+                changed.committed_fragment_count().unwrap() + 1,
+                changed.fastpq_transcripts().clone(),
+                changed.axt_envelopes().unwrap_or_default().to_vec(),
+                changed.axt_policy_snapshot().cloned().unwrap_or_default(),
+                changed
+                    .axt_transitioned_dataspaces()
+                    .cloned()
+                    .unwrap_or_default(),
+                &iroha_data_model::block::output_budget::ExecutionOutputLimits {
+                    max_outputs: u32::MAX,
+                    max_output_bytes: u64::MAX,
+                    max_total_output_bytes: u64::MAX,
+                    max_executed_wire_bytes: u64::MAX,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            changed.commit_certificate(),
+            staged.executed.commit_certificate()
+        );
+        assert_eq!(
+            changed.output_merkle_commitment(),
+            staged.executed.output_merkle_commitment()
+        );
+        assert_eq!(changed.header(), staged.executed.header());
+        assert_ne!(changed.executed_block_wire_identity().unwrap(), measured);
+        let substituted = StagedBlock {
+            block_hash: qc.block_hash,
+            executed: SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+                .unwrap()
+                .initialize(changed),
+        };
+        let staging = worker.context.staging.clone();
+        staging.stage_prepared(substituted.clone(), prepared_wire);
+        assert!(
+            blocks
+                .append(&body, &qc)
+                .unwrap_err()
+                .to_string()
+                .contains("executed block differs from its certified result commitment")
+        );
+        assert!(staging.appended_identity(&substituted).is_none());
+
+        // A prepare retry restores the original owner even after independent staging.
+        staging.stage(StagedBlock {
+            block_hash: qc.block_hash,
+            executed: independent,
+        });
+        assert!(!SharedSignedBlock::ptr_eq(
+            &staging.get(&qc.block_hash).unwrap().executed,
+            &staged.executed
+        ));
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let restored = staging.get(&qc.block_hash).unwrap();
+        assert!(staging.appended_identity(&restored).is_none());
+        blocks.append(&body, &qc).unwrap();
+        let durable = staging.appended_identity(&restored).unwrap();
+        assert_eq!(durable.measurement().1, measured);
+        assert!(SharedSignedBlock::ptr_eq(
+            durable.measurement().0,
+            &restored.executed
+        ));
+        worker.commit(&body, &qc).unwrap();
+        assert_eq!(worker.state.committed_height(), 2);
+    });
+}
+
+#[test]
 fn reversible_publication_refusal_retains_original_overlay_capture_and_certified_frame() {
     with_worker(|chain, worker, blocks, events| {
         let (block, qc) = executed(chain, worker);
@@ -1374,10 +1544,10 @@ fn consuming_publication_failure_blocks_every_reexecution_path() {
         let original = worker.context.staging.get(&qc.block_hash).unwrap();
         let mut consumed = 0;
         let failure = worker
-            .commit_with(&block, &qc, |overlay| {
+            .commit_with(&block, &qc, |overlay, fees| {
                 consumed += 1;
                 StateBlock::fail_publication_after_preparation_for_test();
-                overlay.try_publish()
+                overlay.try_publish_with_queue_fees(fees)
             })
             .unwrap_err();
         assert_eq!(consumed, 1);
@@ -1413,10 +1583,10 @@ fn panic_after_actual_visibility_is_local_recovery_never_success_or_reexecution(
         let (block, qc) = executed(chain, worker);
         worker.prepare(&block, &qc).unwrap();
         blocks.append(&block, &qc).unwrap();
-        let result = worker.commit_with(&block, &qc, |overlay| {
+        let result = worker.commit_with(&block, &qc, |overlay, fees| {
             assert!(
                 matches!(
-                    overlay.try_publish(),
+                    overlay.try_publish_with_queue_fees(fees),
                     crate::state::StatePublicationOutcome::Published
                 ),
                 "actual State publication succeeds"
@@ -1551,9 +1721,9 @@ fn original_worker_consuming_failure_halts_driver_status_without_reexecution() {
                 .iter()
                 .any(|op| matches!(op, Op::Exec(ExecOp::Commit(_))))
         );
-        let result = worker.commit_with(&block, &qc, |overlay| {
+        let result = worker.commit_with(&block, &qc, |overlay, fees| {
             StateBlock::fail_publication_after_preparation_for_test();
-            overlay.try_publish()
+            overlay.try_publish_with_queue_fees(fees)
         });
         assert!(matches!(result, Err(PublicationError::RecoveryRequired(_))));
         kernel.complete(
@@ -4455,8 +4625,8 @@ fn original_worker_completed_world_cut_refuses_changed_publication_source() {
             assert_eq!(worker.state.state_view_generation(), generation + 2);
             observation.release_original_blocker();
             let mut exact_changed_source = false;
-            let retry = worker.commit_with(&block, &qc, |original| {
-                let outcome = original.try_publish();
+            let retry = worker.commit_with(&block, &qc, |original, fees| {
+                let outcome = original.try_publish_with_queue_fees(fees);
                 exact_changed_source = matches!(&outcome,
                     crate::state::StatePublicationOutcome::RecoveryRequired(
                         crate::state::storage_transactions::TransactionsBlockError::SnapshotObservationChanged));

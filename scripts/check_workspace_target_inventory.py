@@ -64,7 +64,10 @@ EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
         ("iroha_cli", "gov_instruction"),
         ("iroha_cli", "taira_fee_sponsor_program"),
         ("iroha_core", "fastpq_fixture_capture"),
+        # Read-only governance preflights run from a source checkout, never shipped.
+        ("iroha_core", "ironwood_activation_preflight"),
         ("iroha_core", "privacy_exact12_action_driver"),
+        ("iroha_core", "trigger_lifecycle_preflight"),
         ("iroha_core", "validation_fee_rewards_evidence_verify"),
         ("iroha_core_zk", "kagemusha_wallet_artifacts"),
         ("iroha_crypto", "gost_perf_check"),
@@ -79,7 +82,10 @@ EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
         ("iroha_genesis", "genesis_inspect"),
         ("iroha_genesis", "genesis_resign"),
         ("iroha_kagami", "iroha_authenticated_tool_controller"),
+        ("iroha_native_source_delivery", "iroha_native_source_delivery"),
+        ("iroha_release_bundle", "iroha_release_bundle"),
         ("iroha_test_network", "taira_beacon_bootstrap"),
+        ("iroha_torii", "iroha-verify-iso-native-payment"),
         ("irohad", "iroha_test_runtime_provider_broker"),
         ("irohad", "sorafs_external_software_signer"),
         ("ivm", "gas_probe"),
@@ -131,9 +137,8 @@ EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
 FORBIDDEN_COMPATIBILITY_BINS = frozenset(
     {"iroha2", "iroha2d", "iroha3", "iroha_cli", "irohad"}
 )
-BASELINE_DEFAULT_BIN_COUNT = 92
+# Ceiling on the shipping set: raising it is a reviewed release decision.
 MAX_DEFAULT_BIN_COUNT = 24
-BASELINE_DECLARED_BIN_COUNT = 116
 EXPECTED_DECLARED_BIN_COUNT = len(EXPECTED_DECLARED_BINS)
 
 
@@ -199,8 +204,7 @@ def check_metadata(metadata: dict[str, Any]) -> list[str]:
         errors.append(f"non-shipping binaries enabled by default: {unexpected!r}")
     if len(actual) > MAX_DEFAULT_BIN_COUNT:
         errors.append(
-            f"default binary count {len(actual)} exceeds {MAX_DEFAULT_BIN_COUNT} "
-            f"(pre-refactor baseline: {BASELINE_DEFAULT_BIN_COUNT})"
+            f"default binary count {len(actual)} exceeds {MAX_DEFAULT_BIN_COUNT}"
         )
 
     declared = all_workspace_bins(metadata)
@@ -213,8 +217,7 @@ def check_metadata(metadata: dict[str, Any]) -> list[str]:
     if len(declared) != EXPECTED_DECLARED_BIN_COUNT:
         errors.append(
             f"declared binary count {len(declared)} differs from the expected "
-            f"{EXPECTED_DECLARED_BIN_COUNT} in the reviewed first-release inventory "
-            f"(pre-refactor baseline: {BASELINE_DECLARED_BIN_COUNT})"
+            f"{EXPECTED_DECLARED_BIN_COUNT} in the reviewed first-release inventory"
         )
 
     forbidden = sorted(
@@ -248,11 +251,9 @@ def main() -> int:
             print(f"  - {error}")
         return 1
 
-    reduction = BASELINE_DEFAULT_BIN_COUNT - len(EXPECTED_DEFAULT_BINS)
     print(
         "Workspace target inventory passed: "
-        f"{len(EXPECTED_DEFAULT_BINS)} default binaries "
-        f"({reduction} fewer than the {BASELINE_DEFAULT_BIN_COUNT}-target baseline), "
+        f"{len(EXPECTED_DEFAULT_BINS)} default binaries, "
         f"{EXPECTED_DECLARED_BIN_COUNT} total declared binaries"
     )
     return 0

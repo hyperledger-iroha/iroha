@@ -11,16 +11,15 @@ fn hex(bytes: &[u8; 32]) -> Hex {
     result
 }
 fn definition(definition: &AssetDefinitionId) -> Result<Hex, norito::Error> {
-    let mut text = std::io::Cursor::new([0_u8; 64]);
-    write!(&mut text, "{definition}").map_err(|_| norito::Error::LengthMismatch)?;
-    Ok(hex(Hash::new(
-        &text.get_ref()
-            [..usize::try_from(text.position()).expect("fixed stack cursor position fits usize")],
-    )
-    .as_ref()))
+    super::canonical_text_digest::definition_within::<64>(definition)
+        .map(|digest| hex(digest.as_ref()))
+        .ok_or(norito::Error::LengthMismatch)
 }
 fn account(text: &str) -> Hex {
     hex(Hash::new(text.as_bytes()).as_ref())
+}
+fn account_id(account: &AccountId) -> Hex {
+    hex(super::canonical_text_digest::account(account).as_ref())
 }
 fn key_text(root: &str, components: &[Hex]) -> Result<std::io::Cursor<[u8; 384]>, norito::Error> {
     let mut text = std::io::Cursor::new([0_u8; 384]);
@@ -57,12 +56,12 @@ fn native_key(root: &str, components: &[Hex]) -> StatePath {
         .parse()
         .expect("fixed native key is valid")
 }
-pub fn uid_binding_native(def: &AssetDefinitionId, account_text: &str) -> StatePath {
+pub fn uid_binding_native(def: &AssetDefinitionId, account: &AccountId) -> StatePath {
     native_key(
         super::asset_uid::BINDING_ROOT,
         &[
             definition(def).expect("fixed definition fits"),
-            account(account_text),
+            account_id(account),
         ],
     )
 }
@@ -150,6 +149,22 @@ pub fn link(def: &AssetDefinitionId, account_text: &str) -> Result<StatePath, no
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_binding_key_from_account_id_matches_its_text_spelling() {
+        let (f, _) = super::super::asset_fi::FiLinkReaderFixture::new();
+        let wallet = f.wallet.to_string();
+        for _repeat in 0..2 {
+            assert_eq!(
+                uid_binding_native(&f.definition, &f.wallet),
+                uid_binding(&f.definition, &wallet).unwrap()
+            );
+            assert_eq!(
+                definition(&f.definition).unwrap(),
+                hex(Hash::new(f.definition.to_string().as_bytes()).as_ref())
+            );
+            assert_eq!(account_id(&f.wallet), account(&wallet));
+        }
+    }
     #[test]
     fn admitted_fi_context_keys_preserve_all_five_existing_native_spellings() {
         let (f, _) = super::super::asset_fi::FiLinkReaderFixture::new();

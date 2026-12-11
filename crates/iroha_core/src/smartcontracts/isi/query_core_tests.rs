@@ -144,7 +144,7 @@ async fn iterable_query_engines_reject_noncanonical_payloads_before_global_execu
 }
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     assert_eq!(
         checked_keypair_with_algorithm(Algorithm::Ed25519).algorithm(),
         Algorithm::Ed25519

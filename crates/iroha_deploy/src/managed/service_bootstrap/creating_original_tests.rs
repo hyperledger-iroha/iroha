@@ -74,6 +74,7 @@ impl Fixture {
             } else {
                 CheckpointImportScope::for_original(&self.authority)
             },
+            diagnostics: None,
         }
     }
     fn original_bytes(&self) -> Vec<u8> {

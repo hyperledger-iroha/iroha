@@ -29,6 +29,7 @@ fn fastpq_allocation_deferral(
 /// Iroha Special Instructions that have `World` as their target.
 #[allow(clippy::used_underscore_binding)]
 pub mod isi {
+    include!("world_authority_host.rs");
     use crate::governance::draw::body_committee_size;
     use crate::governance::parliament::{
         PARLIAMENT_GOVERNANCE_POLICY_VERSION_V1, ParliamentAttemptStateV1, ParliamentBodyStateV1,
@@ -98,7 +99,6 @@ pub mod isi {
     #[cfg(test)]
     use iroha_data_model::governance::types::GlobalDataTriggerPermissionGovernanceProposalV1;
     use iroha_data_model::isi::runtime_upgrade;
-    #[cfg(feature = "zk-stark")]
     use iroha_data_model::proof::VerifyingKeyBox;
     use iroha_data_model::smart_contract::ContractArtifactId;
     use iroha_data_model::{
@@ -150,7 +150,6 @@ pub mod isi {
         nexus::{
             AxtProofEnvelope, DomainCommittee, DomainEndorsement, DomainEndorsementPolicy,
             DomainEndorsementRecord, FeeSponsorProgramRevisionKey, FeeSponsorVaultAllocationClaim,
-            VERIFIED_FEE_SPONSOR_VAULT_ALLOCATION_STATE_KEY_PREFIX,
             VerifiedFeeSponsorVaultAllocation, fee_sponsor_vault_allocation_claim_digest,
             fee_sponsor_vault_policy_commitment, fee_sponsor_vault_source_state_root,
         },
@@ -728,13 +727,14 @@ pub mod isi {
         };
         let target_address =
             resolve_trigger_callback_contract_address(state_transaction, namespace)?;
-        let Some(record) = crate::smartcontracts::code::fetch_bound_contract_record(
-            state_transaction,
-            &target_address,
-        )
-        .map_err(|error| {
-            error.map_rejection(|error| invalid_smart_contract_parameter(error.to_string()))
-        })?
+        let Some((code_hash, code_bytes)) =
+            crate::smartcontracts::code::fetch_bound_contract_program(
+                state_transaction,
+                &target_address,
+            )
+            .map_err(|error| {
+                error.map_rejection(|error| invalid_smart_contract_parameter(error.to_string()))
+            })?
         else {
             return Err(invalid_smart_contract_parameter(format!(
                 "cross-contract trigger callback namespace `{}` resolved to inactive contract `{}`",
@@ -744,27 +744,117 @@ pub mod isi {
             .into());
         };
         Ok(TriggerCallbackContract {
-            contract_address: record.contract_address,
-            contract_alias: record.contract_alias,
-            code_hash: record.code_hash,
-            code_bytes: record.code_bytes,
+            contract_alias: state_transaction
+                .world
+                .contract_alias_bindings
+                .get(&target_address)
+                .map(|binding| binding.alias.clone()),
+            contract_address: target_address,
+            code_hash,
+            code_bytes,
         })
     }
     fn validate_trigger_callback_dispatch(
+        world: &impl crate::state::WorldReadOnly,
         trigger_id: &TriggerId,
         metadata: &Metadata,
         code_bytes: &[u8],
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
-        crate::executor::validate_trigger_call_execution_context(metadata, code_bytes).map_err(
-            |error| {
-                error.map_rejection(|err| {
-                    invalid_smart_contract_parameter(format!(
-                        "invalid trigger `{trigger_id}` callback dispatch metadata: {err}"
-                    ))
-                })
-            },
+        crate::executor::validate_trigger_call_execution_context_for_profile(
+            metadata,
+            code_bytes,
+            crate::smartcontracts::ivm::artifact_profile(world, code_bytes),
         )
+        .map_err(|error| {
+            error.map_rejection(|err| {
+                invalid_smart_contract_parameter(format!(
+                    "invalid trigger `{trigger_id}` callback dispatch metadata: {err}"
+                ))
+            })
+        })
     }
+    fn prepare_manifest_trigger_callback(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        contract_address: &iroha_data_model::smart_contract::ContractAddress,
+        code_hash: Hash,
+        code_bytes: &[u8],
+        trigger_id: &TriggerId,
+        callback: &iroha_data_model::smart_contract::manifest::TriggerCallback,
+        declared_metadata: &Metadata,
+    ) -> Result<(Executable, Metadata), Error> {
+        let callback_contract = resolve_trigger_callback_contract(
+            state_transaction,
+            callback.namespace.as_deref(),
+            contract_address,
+            code_hash,
+            code_bytes,
+        )
+        .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
+        let code_hash_string = callback_contract.code_hash.to_string();
+        let trigger_id_string = trigger_id.to_string();
+        let mut metadata = declared_metadata.clone();
+        let address_key = Name::from_str("contract_address").expect("static metadata key");
+        let alias_key = Name::from_str("contract_alias").expect("static metadata key");
+        let namespace_key =
+            Name::from_str("contract_callback_namespace").expect("static metadata key");
+        let ep_key = Name::from_str("contract_entrypoint").expect("static metadata key");
+        let code_key = Name::from_str("contract_code_hash").expect("static metadata key");
+        let trigger_key = Name::from_str("contract_trigger_id").expect("static metadata");
+        ensure_metadata_value(
+            &mut metadata,
+            &address_key,
+            iroha_primitives::json::Json::from(callback_contract.contract_address.as_str()),
+        )?;
+        if let Some(contract_alias) = callback_contract.contract_alias.as_ref() {
+            let alias_string = contract_alias.to_string();
+            ensure_metadata_value(
+                &mut metadata,
+                &alias_key,
+                iroha_primitives::json::Json::from(alias_string.as_str()),
+            )?;
+        }
+        if let Some(namespace) = callback.namespace.as_deref() {
+            ensure_metadata_value(
+                &mut metadata,
+                &namespace_key,
+                iroha_primitives::json::Json::from(namespace.trim()),
+            )?;
+        }
+        ensure_metadata_value(
+            &mut metadata,
+            &ep_key,
+            iroha_primitives::json::Json::from(callback.entrypoint.as_str()),
+        )?;
+        ensure_metadata_value(
+            &mut metadata,
+            &code_key,
+            iroha_primitives::json::Json::from(code_hash_string.as_str()),
+        )?;
+        ensure_metadata_value(
+            &mut metadata,
+            &trigger_key,
+            iroha_primitives::json::Json::from(trigger_id_string.as_str()),
+        )?;
+        validate_trigger_callback_dispatch(
+            &state_transaction.world,
+            trigger_id,
+            &metadata,
+            callback_contract.code_bytes.as_ref(),
+        )
+        .map_err(|error| state_transaction.attempt_error_to_instruction_error(error))?;
+        Ok((
+            Executable::ContractCall(
+                iroha_data_model::transaction::executable::ContractInvocation {
+                    contract_address: callback_contract.contract_address,
+                    expected_code_hash: callback_contract.code_hash,
+                    entrypoint: callback.entrypoint.clone(),
+                    arguments: None,
+                },
+            ),
+            metadata,
+        ))
+    }
+
     fn register_manifest_triggers(
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
@@ -789,78 +879,21 @@ pub mod isi {
         })?;
         for entrypoint in entrypoints {
             for descriptor in &entrypoint.triggers {
-                let callback_contract = resolve_trigger_callback_contract(
+                let (executable, metadata) = prepare_manifest_trigger_callback(
                     state_transaction,
-                    descriptor.callback.namespace.as_deref(),
                     contract_address,
                     code_hash,
                     code_bytes,
-                )
-                .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
-                let code_hash_string = callback_contract.code_hash.to_string();
-                let trigger_id_string = descriptor.id.to_string();
-                let mut metadata = descriptor.metadata.clone();
-                let address_key = Name::from_str("contract_address").expect("static metadata key");
-                let alias_key = Name::from_str("contract_alias").expect("static metadata key");
-                let namespace_key =
-                    Name::from_str("contract_callback_namespace").expect("static metadata key");
-                let ep_key = Name::from_str("contract_entrypoint").expect("static metadata key");
-                let code_key = Name::from_str("contract_code_hash").expect("static metadata key");
-                let trigger_key = Name::from_str("contract_trigger_id").expect("static metadata");
-                ensure_metadata_value(
-                    &mut metadata,
-                    &address_key,
-                    iroha_primitives::json::Json::from(callback_contract.contract_address.as_str()),
-                )?;
-                if let Some(contract_alias) = callback_contract.contract_alias.as_ref() {
-                    let alias_string = contract_alias.to_string();
-                    ensure_metadata_value(
-                        &mut metadata,
-                        &alias_key,
-                        iroha_primitives::json::Json::from(alias_string.as_str()),
-                    )?;
-                }
-                if let Some(namespace) = descriptor.callback.namespace.as_deref() {
-                    ensure_metadata_value(
-                        &mut metadata,
-                        &namespace_key,
-                        iroha_primitives::json::Json::from(namespace.trim()),
-                    )?;
-                }
-                ensure_metadata_value(
-                    &mut metadata,
-                    &ep_key,
-                    iroha_primitives::json::Json::from(descriptor.callback.entrypoint.as_str()),
-                )?;
-                ensure_metadata_value(
-                    &mut metadata,
-                    &code_key,
-                    iroha_primitives::json::Json::from(code_hash_string.as_str()),
-                )?;
-                ensure_metadata_value(
-                    &mut metadata,
-                    &trigger_key,
-                    iroha_primitives::json::Json::from(trigger_id_string.as_str()),
-                )?;
-                validate_trigger_callback_dispatch(
                     &descriptor.id,
-                    &metadata,
-                    callback_contract.code_bytes.as_ref(),
-                )
-                .map_err(|error| state_transaction.attempt_error_to_instruction_error(error))?;
+                    &descriptor.callback,
+                    &descriptor.metadata,
+                )?;
                 let trigger_authority = descriptor
                     .authority
                     .clone()
                     .unwrap_or_else(|| contract_subject.clone());
                 let action = iroha_data_model::trigger::action::Action::new(
-                    Executable::ContractCall(
-                        iroha_data_model::transaction::executable::ContractInvocation {
-                            contract_address: callback_contract.contract_address,
-                            expected_code_hash: callback_contract.code_hash,
-                            entrypoint: descriptor.callback.entrypoint.clone(),
-                            arguments: None,
-                        },
-                    ),
+                    executable,
                     descriptor.repeats,
                     trigger_authority,
                     descriptor.filter.clone(),
@@ -878,6 +911,74 @@ pub mod isi {
                 // must already exist. Explicit unrelated authorities continue
                 // through normal CanRegisterTrigger authorization.
                 register_trigger_internal(
+                    authority,
+                    state_transaction,
+                    trigger,
+                    Some(contract_subject),
+                )?;
+            }
+        }
+        Ok(())
+    }
+    fn register_c10_manifest_triggers(
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+        contract_address: &iroha_data_model::smart_contract::ContractAddress,
+        contract_subject: &AccountId,
+        code_bytes: &[u8],
+        manifest: &iroha_data_model::ivm_c10::ContractManifestC10V1,
+    ) -> Result<(), Error> {
+        let Some(entrypoints) = manifest.entrypoints.as_ref() else {
+            return Ok(());
+        };
+        let has_triggers = entrypoints
+            .iter()
+            .any(|entrypoint| !entrypoint.triggers.is_empty());
+        if !has_triggers {
+            return Ok(());
+        }
+        let code_hash = manifest.code_hash.ok_or_else(|| {
+            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
+                "contract manifest missing code_hash for trigger registration".into(),
+            ))
+        })?;
+        for entrypoint in entrypoints {
+            for descriptor in &entrypoint.triggers {
+                let (executable, metadata) = prepare_manifest_trigger_callback(
+                    state_transaction,
+                    contract_address,
+                    code_hash,
+                    code_bytes,
+                    &descriptor.id,
+                    &descriptor.callback,
+                    &descriptor.metadata,
+                )?;
+                let trigger_authority = descriptor
+                    .authority
+                    .clone()
+                    .unwrap_or_else(|| contract_subject.clone());
+                let action = iroha_data_model::ivm_c10::ActionC10V1::new(
+                    executable,
+                    descriptor.repeats,
+                    trigger_authority,
+                    descriptor.filter.clone(),
+                )
+                .map_err(|error| {
+                    invalid_smart_contract_parameter(format!(
+                        "invalid manifest trigger `{}` action: {error}",
+                        descriptor.id
+                    ))
+                })?
+                .with_metadata(metadata);
+                let trigger = iroha_data_model::ivm_c10::TriggerC10V1 {
+                    id: descriptor.id.clone(),
+                    action,
+                };
+                // The lifecycle path may register only a manifest trigger owned
+                // by this contract's exact derived subject. The subject account
+                // must already exist. Explicit unrelated authorities continue
+                // through normal CanRegisterTrigger authorization.
+                crate::smartcontracts::isi::triggers::isi::register_c10_trigger_internal(
                     authority,
                     state_transaction,
                     trigger,
@@ -944,12 +1045,16 @@ pub mod isi {
         norito::json::from_slice(json.get().as_bytes())
             .map_err(|err| format!("verified fee sponsor vault JSON materialization failed: {err}"))
     }
+    /// Whether `existing` holds the live lease on `candidate`'s route.
+    ///
+    /// Admission runs before verification, so `candidate` may lack its verifier
+    /// digests; the stored row of the same allocation is not a conflict.
     fn fee_sponsor_vault_allocation_conflicts_on_live_route(
         existing: &VerifiedFeeSponsorVaultAllocation,
         candidate: &VerifiedFeeSponsorVaultAllocation,
         at_height: u64,
     ) -> bool {
-        existing != candidate
+        !same_fee_sponsor_vault_allocation_apart_from_verifier_digests(existing, candidate)
             && existing.program_id == candidate.program_id
             && existing.program_revision == candidate.program_revision
             && existing.asset_definition_id == candidate.asset_definition_id
@@ -984,13 +1089,7 @@ pub mod isi {
         at_height: u64,
     ) -> Result<Quantity, String> {
         let mut locked = Quantity::zero();
-        for (key, payload) in world.smart_contract_state().iter() {
-            if !key
-                .to_string()
-                .starts_with(VERIFIED_FEE_SPONSOR_VAULT_ALLOCATION_STATE_KEY_PREFIX)
-            {
-                continue;
-            }
+        for (_, payload) in crate::state::verified_fee_sponsor_vault_allocation_rows(world) {
             let record = decode_verified_fee_sponsor_vault_allocation_state(payload)?;
             if &record.program_id != program_id
                 || &record.asset_definition_id != asset_definition_id
@@ -1020,13 +1119,7 @@ pub mod isi {
         world: &impl crate::state::WorldReadOnly,
         program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
     ) -> Result<bool, String> {
-        for (key, payload) in world.smart_contract_state().iter() {
-            if !key
-                .to_string()
-                .starts_with(VERIFIED_FEE_SPONSOR_VAULT_ALLOCATION_STATE_KEY_PREFIX)
-            {
-                continue;
-            }
+        for (_, payload) in crate::state::verified_fee_sponsor_vault_allocation_rows(world) {
             let record = decode_verified_fee_sponsor_vault_allocation_state(payload)?;
             if &record.program_id != program_id {
                 continue;
@@ -1454,10 +1547,7 @@ pub mod isi {
             )));
         }
         if let Some(vk) = &record.key {
-            #[cfg(feature = "zk-stark")]
             validate_soracloud_fhe_stark_verifying_key_payload(profile, vk, state_transaction)?;
-            #[cfg(not(feature = "zk-stark"))]
-            let _ = vk;
         }
         if record.status == ConfidentialStatus::Active && record.key.is_none() {
             return Err(invalid_smart_contract_parameter(format!(
@@ -1467,7 +1557,6 @@ pub mod isi {
         }
         Ok(())
     }
-    #[cfg(feature = "zk-stark")]
     fn validate_soracloud_fhe_stark_verifying_key_payload(
         profile: SoracloudFheStarkVerifierProfile,
         vk: &VerifyingKeyBox,
@@ -2480,84 +2569,42 @@ pub mod isi {
         world: &WorldTransaction<'_, '_>,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<&'manifest ManifestProvenance, InstructionExecutionError> {
-        use crate::execution_attempt::{
-            ExecutionAttemptError, ExecutionDeferred, norito_decode_attempt_error,
-        };
-        use norito::core::{BoundedEncodeError, DecodeBudgetContext};
-        let provenance = manifest.provenance.as_ref().ok_or_else(|| {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                "manifest.provenance missing".into(),
-            ))
-        })?;
-
-        let defer = |reason: ExecutionDeferred| {
-            world.attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(reason))
-        };
-        // The context and exact output frame belong to the same State execution pool.
-        // Local capacity limits never become a verdict about the signed content.
-        let max_frame_bytes = budget.limit_bytes();
-        let mut counter = budget
-            .try_reserve(DecodeBudgetContext::allocation_layout())
-            .map_err(|original| defer(original.into()))?;
-        let context = DecodeBudgetContext::from_reservation(
-            norito::DecodeLimits::new(
-                max_frame_bytes,
-                max_frame_bytes,
-                max_frame_bytes,
-                max_frame_bytes,
-                norito::core::MAX_VALUE_NESTING_DEPTH,
-            ),
-            &mut counter,
+        verify_manifest_provenance(
+            manifest.provenance.as_ref(),
+            world,
+            budget,
+            || norito::canonical_frame_len(&manifest.signature_payload()),
+            |context, limit| manifest.signature_payload_bytes(context, limit),
         )
-        .map_err(|error| {
-            let reason = match error {
-                iroha_allocation::PrepaidSharedError::Allocator { .. } => {
-                    ivm::error::ExecutionDeferral::AllocationUnavailable
-                }
-                iroha_allocation::PrepaidSharedError::Reservation(_) => {
-                    ivm::error::ExecutionDeferral::ActiveMemoryCapacity
-                }
-            };
-            defer(reason.into())
-        })?;
-        let encode_error = |error: BoundedEncodeError| match error {
-            BoundedEncodeError::Serialization(error) => world.attempt_error_to_instruction_error(
-                norito_decode_attempt_error(error, |error| {
-                    invalid_smart_contract_parameter(format!(
-                        "manifest signing payload encoding failed: {error}"
-                    ))
-                }),
-            ),
-            BoundedEncodeError::AllocationFailed { .. } => {
-                defer(ivm::error::ExecutionDeferral::AllocationUnavailable.into())
-            }
-            BoundedEncodeError::FrameTooLarge { .. } => {
-                defer(ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into())
-            }
-        };
-        // Count the borrowed canonical payload before reserving its real output.
-        // The reservation remains live until the payload has been verified and freed.
-        let encoded_bytes = context.with(|| {
-            norito::canonical_frame_len(&manifest.signature_payload())
-                .map_err(BoundedEncodeError::from)
-                .map_err(encode_error)
-        })?;
-        let _frame = budget
-            .try_reserve_bytes(encoded_bytes)
-            .map_err(|original| defer(original.into()))?;
-        let payload = context.with(|| {
-            manifest
-                .signature_payload_bytes(&context, max_frame_bytes)
-                .map_err(encode_error)
-        })?;
-        verify_signature_for_signer(&provenance.signature, &provenance.signer, &payload).map_err(
-            |_| {
-                InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                    "manifest signature verification failed".into(),
-                ))
-            },
-        )?;
-        Ok(provenance)
+    }
+
+    fn ensure_c10_manifest_signature<'manifest>(
+        manifest: &'manifest iroha_data_model::ivm_c10::ContractManifestC10V1,
+        tx: &StateTransaction<'_, '_>,
+    ) -> Result<&'manifest ManifestProvenance, InstructionExecutionError> {
+        verify_manifest_provenance(
+            manifest.provenance.as_ref(),
+            &tx.world,
+            &tx.execution_budget(),
+            || norito::canonical_frame_len(&manifest.signature_payload()),
+            |context, limit| manifest.signature_payload_bytes(context, limit),
+        )
+    }
+
+    fn verify_manifest_provenance<'manifest>(
+        provenance: Option<&'manifest ManifestProvenance>,
+        world: &WorldTransaction<'_, '_>,
+        budget: &iroha_allocation::AllocationBudget,
+        frame_len: impl FnOnce() -> Result<usize, norito::core::Error>,
+        encode: impl FnOnce(
+            &norito::core::DecodeBudgetContext,
+            usize,
+        ) -> Result<Vec<u8>, norito::core::BoundedEncodeError>,
+    ) -> Result<&'manifest ManifestProvenance, InstructionExecutionError> {
+        crate::smartcontracts::code::registered_manifest::verify_provenance(
+            provenance, budget, frame_len, encode,
+        )
+        .map_err(|error| world.attempt_error_to_instruction_error(error))
     }
     fn artifact_admission_instruction_error(
         world: &WorldTransaction<'_, '_>,
@@ -2590,9 +2637,12 @@ pub mod isi {
                     "contract bytecode for manifest.code_hash not found".into(),
                 ))
             })?;
-        let verified =
-            ivm::verify_contract_artifact_with_memory_budget(&code_bytes, execution_budget)
-                .map_err(|error| artifact_admission_instruction_error(world, error))?;
+        let verified = crate::smartcontracts::ivm::verify_contract_in_world(
+            world,
+            &code_bytes,
+            execution_budget,
+        )
+        .map_err(|error| artifact_admission_instruction_error(world, error))?;
         if verified.code_hash != artifact_id.code_hash {
             return Err(InstructionExecutionError::InvariantViolation(
                 "stored contract bytecode hash does not match manifest.code_hash".into(),
@@ -2856,8 +2906,10 @@ pub mod isi {
             }
             let contract_address = self.contract_address.clone();
             validate_governance_deploy_contract_input(&self)?;
-            let expected_abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-            if self.abi_hash.into_bytes() != expected_abi_hash {
+            if !crate::smartcontracts::ivm::known_selected_abi(
+                &state_transaction.world,
+                &self.abi_hash.into_bytes(),
+            ) {
                 return Err(InstructionExecutionError::InvalidParameter(
                     InvalidParameterError::SmartContract(format!(
                         "abi_hash does not match canonical hash for abi_version {}",
@@ -3007,9 +3059,10 @@ pub mod isi {
                             "abi_version must be exactly 1",
                         ));
                     }
-                    if action.abi_hash.into_bytes()
-                        != ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)
-                    {
+                    if !crate::smartcontracts::ivm::known_selected_abi(
+                        &state_transaction.world,
+                        &action.abi_hash.into_bytes(),
+                    ) {
                         return Err(invalid_governance_parameter(
                             "abi_hash does not match canonical ABI V1 hash",
                         ));
@@ -3337,7 +3390,7 @@ pub mod isi {
         }
         let payload = RuntimeUpgradeProposal {
             proposal_operator: authority.clone(),
-            action: action.clone(),
+            action,
             notice,
             proposed_ms,
         };
@@ -3388,6 +3441,15 @@ pub mod isi {
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
+            // A test network's genesis-fixed operator enacts at once, without the Parliament
+            // and its launch gate (`specs/sccp.md` §4.14.8). Nobody else is affected.
+            if super::sccp::governance::is_test_network_operator(state_transaction, authority)? {
+                return super::sccp::governance::enact_as_operator(
+                    state_transaction,
+                    authority,
+                    &self.proposal,
+                );
+            }
             ensure_sccp_route_governance_proposer(authority, state_transaction)?;
             self.proposal
                 .validate_static(&state_transaction.network_id)
@@ -4835,6 +4897,17 @@ pub mod isi {
         else {
             return Ok(None);
         };
+        if super::sorafs_authority::active(&state_transaction.world)?
+            && state_transaction
+                .world
+                .sorafs_authority_proposals
+                .get(&proposal_id)
+                .is_some()
+        {
+            return Err(invalid_governance_parameter(
+                "SoraFS authority proposals use only the authenticated Parliament lifecycle",
+            ));
+        }
         let Some(proposal) = state_transaction
             .world
             .governance_proposals
@@ -5499,12 +5572,14 @@ pub mod isi {
                         .into(),
                 ))
             })?;
-        let verified = ivm::verify_contract_artifact_with_memory_budget(
+        let verified = crate::smartcontracts::ivm::verify_contract_in_world(
+            &state_transaction.world,
             code_bytes,
             &state_transaction.execution_budget(),
         )
         .map_err(|error| artifact_admission_instruction_error(&state_transaction.world, error))?;
-        crate::smartcontracts::ivm::validate_cycle_ceiling(
+        crate::smartcontracts::ivm::validate_cycle_ceiling_for(
+            verified.profile.engine(),
             &verified.metadata,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
         )
@@ -5522,6 +5597,53 @@ pub mod isi {
                         .into(),
                 ),
             ));
+        }
+        if verified.profile == ivm::IvmProfileId::C10_ABI_V1 {
+            ensure_new_c10_registration(state_transaction)?;
+            state_transaction.mark_c10_execution();
+            let host =
+                crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_id(verified.profile)
+                    .definition_id();
+            let mut manifest =
+                iroha_data_model::ivm_c10::ContractManifestC10V1::try_from(verified.manifest)
+                    .map_err(invalid_smart_contract_parameter)?;
+            if state_transaction
+                .world
+                .contract_manifests
+                .get(&key)
+                .is_some()
+            {
+                return Err(invalid_smart_contract_parameter(
+                    "C10 artifact already has a baseline registration",
+                ));
+            }
+            let existing = state_transaction.world.c10_contract_manifests.get(&key);
+            let binding = state_transaction.world.c10_contract_profiles.get(&key);
+            if let Some(existing) = existing {
+                if binding != Some(&host) || !manifest.same_signed_content(existing) {
+                    return Err(invalid_smart_contract_parameter(
+                        "governance C10 manifest or captured profile differs from the verified artifact",
+                    ));
+                }
+                ensure_c10_manifest_signature(existing, state_transaction)?;
+                return Ok(false);
+            }
+            if binding.is_some() {
+                return Err(invalid_smart_contract_parameter(
+                    "orphan C10 profile binding",
+                ));
+            }
+            manifest.provenance = provenance.cloned();
+            ensure_c10_manifest_signature(&manifest, state_transaction)?;
+            state_transaction
+                .world
+                .c10_contract_manifests
+                .insert(key, manifest);
+            state_transaction
+                .world
+                .c10_contract_profiles
+                .insert(key, host);
+            return Ok(true);
         }
         if let Some(existing) = state_transaction.world.contract_manifests.get(&key) {
             if !existing.same_signed_content(&verified.manifest) {
@@ -5758,6 +5880,103 @@ pub mod isi {
         }
         Ok(contract_subject)
     }
+    /// Recheck the captured profile and authenticated artifact before creating an instance.
+    fn activation_manifest(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        address: &iroha_data_model::smart_contract::ContractAddress,
+        code_hash: iroha_crypto::Hash,
+    ) -> Result<
+        (
+            crate::smartcontracts::code::registered_manifest::RegisteredManifest<'static>,
+            Vec<u8>,
+        ),
+        Error,
+    > {
+        use crate::smartcontracts::code::registered_manifest::RegisteredManifest;
+        let key = ContractArtifactId::for_address(address, code_hash)
+            .map_err(|e| invalid_smart_contract_parameter(e.to_string()))?;
+        let manifest = RegisteredManifest::get(&state_transaction.world, &key)
+            .ok_or_else(|| invalid_smart_contract_parameter("manifest for code_hash not found"))?
+            .into_owned();
+        let bytes = match &manifest {
+            RegisteredManifest::Baseline(m) => verify_registered_contract_artifact_for_manifest(
+                &state_transaction.world,
+                &state_transaction.execution_budget(),
+                &key,
+                m,
+            )?,
+            RegisteredManifest::C10(_) => {
+                ensure_new_c10_registration(state_transaction)?;
+                state_transaction.mark_c10_execution();
+                let bytes = state_transaction
+                    .world
+                    .contract_code
+                    .get(&key)
+                    .ok_or_else(|| invalid_smart_contract_parameter("C10 bytecode not found"))?;
+                let verified = ivm::verify_contract_artifact_with_memory_budget_for_profile(
+                    bytes,
+                    &state_transaction.execution_budget(),
+                    ivm::IvmProfileId::C10_ABI_V1,
+                )
+                .map_err(|e| artifact_admission_instruction_error(&state_transaction.world, e))?;
+                if verified.code_hash != code_hash
+                    || !manifest.agrees_with(verified.profile, verified.manifest)
+                {
+                    return Err(invalid_smart_contract_parameter(
+                        "C10 activation disagrees with its immutable registration",
+                    ));
+                }
+                bytes.clone()
+            }
+        };
+        Ok((manifest, bytes))
+    }
+
+    fn enable_registered_manifest_triggers(
+        authority: &AccountId,
+        tx: &mut StateTransaction<'_, '_>,
+        address: &iroha_data_model::smart_contract::ContractAddress,
+        subject: &AccountId,
+        bytes: &[u8],
+        manifest: &crate::smartcontracts::code::registered_manifest::RegisteredManifest<'_>,
+    ) -> Result<(), Error> {
+        use crate::smartcontracts::code::registered_manifest::RegisteredManifest;
+        match manifest {
+            RegisteredManifest::Baseline(m) => {
+                register_manifest_triggers(authority, tx, address, subject, bytes, m)
+            }
+            RegisteredManifest::C10(m) => {
+                register_c10_manifest_triggers(authority, tx, address, subject, bytes, m)
+            }
+        }
+    }
+
+    fn remove_registered_manifest_triggers(
+        tx: &mut StateTransaction<'_, '_>,
+        address: &iroha_data_model::smart_contract::ContractAddress,
+        code_hash: iroha_crypto::Hash,
+    ) -> Result<(), Error> {
+        use crate::smartcontracts::code::registered_manifest::RegisteredManifest;
+        let key = ContractArtifactId::for_address(address, code_hash)
+            .map_err(|e| invalid_smart_contract_parameter(e.to_string()))?;
+        let Some(manifest) = RegisteredManifest::get(&tx.world, &key) else {
+            return Ok(());
+        };
+        let ids = manifest.trigger_ids();
+        let c10 = matches!(manifest, RegisteredManifest::C10(_));
+        for id in ids {
+            if c10 {
+                crate::smartcontracts::isi::triggers::isi::remove_c10_trigger(tx, &id);
+            } else if tx.world.triggers.remove(&id) {
+                crate::smartcontracts::isi::triggers::isi::remove_trigger_associated_permissions(
+                    tx, &id,
+                );
+                tx.world.emit_events(Some(TriggerEvent::Deleted(id)));
+            }
+        }
+        Ok(())
+    }
+
     fn bind_contract_instance(
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
@@ -5767,26 +5986,8 @@ pub mod isi {
         governance_attempt_id: [u8; 32],
     ) -> Result<bool, Error> {
         let contract_address = payload.contract_address.clone();
-        let manifest = state_transaction
-            .world
-            .contract_manifests
-            .get(
-                &ContractArtifactId::for_address(&contract_address, key)
-                    .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
-            )
-            .cloned()
-            .ok_or_else(|| {
-                InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                    "exact verified manifest must be registered before governance binding".into(),
-                ))
-            })?;
-        let code_bytes = verify_registered_contract_artifact_for_manifest(
-            &state_transaction.world,
-            &state_transaction.execution_budget(),
-            &ContractArtifactId::for_address(&contract_address, key)
-                .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
-            &manifest,
-        )?;
+        let (manifest, code_bytes) =
+            activation_manifest(state_transaction, &contract_address, key)?;
         if state_transaction
             .world
             .contract_subject_bindings
@@ -5815,12 +6016,8 @@ pub mod isi {
                 ),
             ),
         )?;
-        let declares_hajimari = manifest.entrypoints.as_ref().is_some_and(|entrypoints| {
-            entrypoints.iter().any(|entrypoint| {
-                entrypoint.kind
-                    == iroha_data_model::smart_contract::manifest::EntryPointKind::Hajimari
-            })
-        });
+        let declares_hajimari =
+            manifest.declares(iroha_data_model::smart_contract::manifest::EntryPointKind::Hajimari);
         let pending_lifecycle = declares_hajimari
             .then(|| {
                 crate::smartcontracts::code::new_pending_contract_lifecycle(
@@ -5835,7 +6032,7 @@ pub mod isi {
             .map_err(|error| {
                 InstructionExecutionError::InvariantViolation(error.to_owned().into())
             })?;
-        register_manifest_triggers(
+        enable_registered_manifest_triggers(
             authority,
             state_transaction,
             &contract_address,
@@ -5968,8 +6165,10 @@ pub mod isi {
                     ));
                 }
                 if action.abi_version != AbiVersion::new(1)
-                    || action.abi_hash.into_bytes()
-                        != ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)
+                    || !crate::smartcontracts::ivm::known_selected_abi(
+                        &state_transaction.world,
+                        &action.abi_hash.into_bytes(),
+                    )
                 {
                     return Err(invalid_governance_parameter(
                         "certified activation must retain the canonical ABI V1 hash",
@@ -6788,26 +6987,8 @@ pub mod isi {
         key: iroha_crypto::Hash,
         advance_revision: bool,
     ) -> Result<(), Error> {
-        let Some(manifest) = state_transaction
-            .world
-            .contract_manifests
-            .get(
-                &ContractArtifactId::for_address(&contract_address, key)
-                    .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
-            )
-            .cloned()
-        else {
-            return Err(InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract("manifest for code_hash not found".into()),
-            ));
-        };
-        let code_bytes = verify_registered_contract_artifact_for_manifest(
-            &state_transaction.world,
-            &state_transaction.execution_budget(),
-            &ContractArtifactId::for_address(&contract_address, key)
-                .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
-            &manifest,
-        )?;
+        let (manifest, code_bytes) =
+            activation_manifest(state_transaction, &contract_address, key)?;
         let contract_subject =
             ensure_contract_subject_binding(authority, state_transaction, &contract_address, None)?;
         let existing = state_transaction
@@ -6868,12 +7049,8 @@ pub mod isi {
             ));
         }
         let pending_lifecycle_kind = match retained {
-            None if manifest.entrypoints.as_ref().is_some_and(|entrypoints| {
-                entrypoints.iter().any(|entrypoint| {
-                    entrypoint.kind
-                        == iroha_data_model::smart_contract::manifest::EntryPointKind::Hajimari
-                })
-            }) =>
+            None if manifest
+                .declares(iroha_data_model::smart_contract::manifest::EntryPointKind::Hajimari) =>
             {
                 Some((
                     iroha_data_model::smart_contract::manifest::EntryPointKind::Hajimari,
@@ -6882,12 +7059,9 @@ pub mod isi {
             }
             Some(previous_code_hash)
                 if previous_code_hash != key
-                    && manifest.entrypoints.as_ref().is_some_and(|entrypoints| {
-                        entrypoints.iter().any(|entrypoint| {
-                            entrypoint.kind
-                            == iroha_data_model::smart_contract::manifest::EntryPointKind::Kaizen
-                        })
-                    }) =>
+                    && manifest.declares(
+                        iroha_data_model::smart_contract::manifest::EntryPointKind::Kaizen,
+                    ) =>
             {
                 Some((
                     iroha_data_model::smart_contract::manifest::EntryPointKind::Kaizen,
@@ -6911,53 +7085,20 @@ pub mod isi {
                 InstructionExecutionError::InvariantViolation(error.to_owned().into())
             })?);
         if let Some(previous_code_hash) = existing {
-            let previous_trigger_ids: Vec<TriggerId> = state_transaction
-                .world
-                .contract_manifests
-                .get(
-                    &ContractArtifactId::for_address(&contract_address, previous_code_hash)
-                        .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
-                )
-                .and_then(|previous_manifest| previous_manifest.entrypoints.as_ref())
-                .map(|entrypoints| {
-                    entrypoints
-                        .iter()
-                        .flat_map(|entrypoint| {
-                            entrypoint
-                                .triggers
-                                .iter()
-                                .map(|descriptor| descriptor.id.clone())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            for trigger_id in previous_trigger_ids {
-                if state_transaction.world.triggers.remove(&trigger_id) {
-                    crate::smartcontracts::isi::triggers::isi::remove_trigger_associated_permissions(
-                            state_transaction,
-                            &trigger_id,
-                        );
-                    state_transaction
-                        .world
-                        .emit_events(Some(TriggerEvent::Deleted(trigger_id)));
-                }
-            }
-        }
-        let needs_trigger_registration = manifest.entrypoints.as_ref().is_some_and(|entrypoints| {
-            entrypoints
-                .iter()
-                .any(|entrypoint| !entrypoint.triggers.is_empty())
-        });
-        if needs_trigger_registration {
-            register_manifest_triggers(
-                authority,
+            remove_registered_manifest_triggers(
                 state_transaction,
                 &contract_address,
-                &contract_subject,
-                &code_bytes,
-                &manifest,
+                previous_code_hash,
             )?;
         }
+        enable_registered_manifest_triggers(
+            authority,
+            state_transaction,
+            &contract_address,
+            &contract_subject,
+            &code_bytes,
+            &manifest,
+        )?;
         state_transaction
             .world
             .contract_instances
@@ -7488,28 +7629,8 @@ pub mod isi {
                 state_transaction,
                 &contract_alias,
             )?;
-            let manifest = state_transaction
-                .world
-                .contract_manifests
-                .get(
-                    &ContractArtifactId::for_address(&contract_address, code_hash)
-                        .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
-                )
-                .cloned()
-                .ok_or_else(|| {
-                    InstructionExecutionError::InvalidParameter(
-                        InvalidParameterError::SmartContract(
-                            "manifest for code_hash not found".into(),
-                        ),
-                    )
-                })?;
-            verify_registered_contract_artifact_for_manifest(
-                &state_transaction.world,
-                &state_transaction.execution_budget(),
-                &ContractArtifactId::for_address(&contract_address, code_hash)
-                    .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
-                &manifest,
-            )?;
+            // Verify the exact registered family before changing a subject or rotating its alias.
+            activation_manifest(state_transaction, &contract_address, code_hash)?;
             ensure_contract_subject_binding(
                 authority,
                 state_transaction,
@@ -7620,37 +7741,7 @@ pub mod isi {
                 Some(trimmed.to_owned())
             }
         });
-        let trigger_ids: Vec<TriggerId> = state_transaction
-            .world
-            .contract_manifests
-            .get(
-                &ContractArtifactId::for_address(&key, prev_hash)
-                    .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
-            )
-            .and_then(|manifest| manifest.entrypoints.as_ref())
-            .map(|entrypoints| {
-                entrypoints
-                    .iter()
-                    .flat_map(|entrypoint| {
-                        entrypoint
-                            .triggers
-                            .iter()
-                            .map(|descriptor| descriptor.id.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        for trigger_id in trigger_ids {
-            if state_transaction.world.triggers.remove(&trigger_id) {
-                crate::smartcontracts::isi::triggers::isi::remove_trigger_associated_permissions(
-                    state_transaction,
-                    &trigger_id,
-                );
-                state_transaction
-                    .world
-                    .emit_events(Some(TriggerEvent::Deleted(trigger_id)));
-            }
-        }
+        remove_registered_manifest_triggers(state_transaction, &key, prev_hash)?;
         let lifecycle = state_transaction
             .world
             .contract_subject_bindings
@@ -7885,6 +7976,11 @@ pub mod isi {
         code: Vec<u8>,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
+        let profile = crate::smartcontracts::ivm::artifact_profile(&state_transaction.world, &code);
+        if profile == ivm::IvmProfileId::C10_ABI_V1 {
+            ensure_new_c10_registration(state_transaction)?;
+            state_transaction.mark_c10_execution();
+        }
         let code_len = u64::try_from(code.len()).map_err(|_| {
             invalid_smart_contract_parameter("contract artifact length exceeds u64 representation")
         })?;
@@ -7902,12 +7998,21 @@ pub mod isi {
                 format!("code bytes exceed cap: {code_len} > {cap_bytes}").into(),
             ));
         }
-        let verified = ivm::verify_contract_artifact_with_memory_budget(
+        let verified = ivm::verify_contract_artifact_with_memory_budget_for_profile(
             &code,
             &state_transaction.execution_budget(),
+            profile,
         )
-        .map_err(|error| artifact_admission_instruction_error(&state_transaction.world, error))?;
-        crate::smartcontracts::ivm::validate_cycle_ceiling(
+        .map_err(|error| {
+            if profile == ivm::IvmProfileId::C10_ABI_V1
+                && let Some(original) = error.c10_header_error()
+            {
+                state_transaction.record_c10_admission_error(&original);
+            }
+            artifact_admission_instruction_error(&state_transaction.world, error)
+        })?;
+        crate::smartcontracts::ivm::validate_cycle_ceiling_for(
+            verified.profile.engine(),
             &verified.metadata,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
         )
@@ -8217,6 +8322,11 @@ pub mod isi {
                 .contract_manifests
                 .get(self.artifact_id())
                 .is_some()
+                || state_transaction
+                    .world
+                    .c10_contract_manifests
+                    .get(self.artifact_id())
+                    .is_some()
             {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "contract manifest referencing code_hash still exists".into(),
@@ -8362,7 +8472,7 @@ pub mod isi {
             )
     }
 
-    fn parliament_expected_head_v1(
+    pub(crate) fn parliament_expected_head_v1(
         proposal: &ProposalKind,
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<GovernanceExpectedHeadV1, crate::execution_attempt::ExecutionAttemptError<Error>>
@@ -8792,7 +8902,7 @@ pub mod isi {
         (
             crate::governance::parliament::ParliamentAttemptStateV1,
             [u8; 32],
-            crate::state::GovernanceProposalRecord,
+            ParliamentProposalHost,
             GovernanceCertificateV1,
         ),
         Error,
@@ -8830,25 +8940,19 @@ pub mod isi {
             ));
         }
         let proposal_id = *attempt.proposal_content_id().as_bytes();
-        let proposal = state_transaction
-            .world
-            .governance_proposals
-            .get(&proposal_id)
-            .cloned()
-            .ok_or_else(|| {
-                InstructionExecutionError::InvariantViolation(
-                    "due Parliament certificate proposal is missing".into(),
-                )
-            })?;
-        ensure_certificate_only_proposal_v1(proposal_id, &proposal, state_transaction)?;
-        attempt
-            .validate_proposal_bindings_v1(&proposal.kind)
+        let proposal = ParliamentProposalHost::resolve(&state_transaction.world, proposal_id)?;
+        proposal.validate_record(
+            crate::state::GovernanceProposalStatus::Proposed,
+            state_transaction,
+        )?;
+        proposal
+            .validate_bindings(&attempt)
             .map_err(parliament_reducer_error)?;
         if certificate.proposal_content_id != attempt.proposal_content_id()
             || certificate.governance_attempt_id != governance_attempt_id
             || certificate.governance_attempt_sequence != attempt.attempt().sequence
-            || certificate.effect_preimage_hash != proposal.kind.effect_preimage_hash_v1()
-            || proposal.kind.fingerprint() != proposal_id
+            || certificate.effect_preimage_hash != proposal.effect_hash()
+            || proposal.fingerprint() != proposal_id
         {
             return Err(InstructionExecutionError::InvariantViolation(
                 "due Parliament certificate differs from its exact stored proposal effect".into(),
@@ -8900,7 +9004,7 @@ pub mod isi {
         let (mut attempt, proposal_id, proposal, certificate) =
             exact_due_parliament_certificate_context_v1(governance_attempt_id, state_transaction)?;
         let current_height = state_transaction.block_height();
-        let observed_head = parliament_expected_head_v1(&proposal.kind, state_transaction)?;
+        let observed_head = proposal.expected_head(state_transaction)?;
         if observed_head != certificate.expected_head {
             attempt
                 .mark_superseded(governance_attempt_id, current_height, observed_head)
@@ -8908,12 +9012,10 @@ pub mod isi {
             let outcome = gov::ParliamentAutomaticExecutionOutcomeV1::Superseded(
                 gov::ParliamentAutomaticSupersededV1 { observed_head },
             );
-            let mut superseded = proposal;
-            superseded.status = crate::state::GovernanceProposalStatus::Superseded;
-            state_transaction
-                .world
-                .put_governance_proposal(proposal_id, superseded)
-                .map_err(governance_proposal_storage_error)?;
+            proposal.write_status(
+                crate::state::GovernanceProposalStatus::Superseded,
+                state_transaction,
+            )?;
             state_transaction
                 .world
                 .put_parliament_attempt(attempt)
@@ -8932,12 +9034,8 @@ pub mod isi {
             .mark_enacted(governance_attempt_id, current_height)
             .map_err(parliament_reducer_error)?;
         // The World write remains isolated until transaction apply.
-        let effect_result: Result<(), Error> = apply_parliament_proposal_effect_v1(
-            proposal_id,
-            &proposal,
-            &certificate,
-            state_transaction,
-        );
+        let effect_result: Result<(), Error> =
+            proposal.apply_effect(&certificate, state_transaction);
         state_transaction
             .ensure_execution_ready()
             .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?;
@@ -8951,15 +9049,16 @@ pub mod isi {
             });
         }
         let changes_fee_policy = matches!(
-            proposal.kind,
-            ProposalKind::ValidationFeePolicy(_) | ProposalKind::ValidationFeePayoutLifecycle(_)
+            proposal.baseline_kind(),
+            Some(
+                ProposalKind::ValidationFeePolicy(_)
+                    | ProposalKind::ValidationFeePayoutLifecycle(_)
+            )
         );
-        let mut enacted = proposal;
-        enacted.status = crate::state::GovernanceProposalStatus::Enacted;
-        state_transaction
-            .world
-            .put_governance_proposal(proposal_id, enacted)
-            .map_err(governance_proposal_storage_error)?;
+        proposal.write_status(
+            crate::state::GovernanceProposalStatus::Enacted,
+            state_transaction,
+        )?;
         state_transaction
             .world
             .put_parliament_attempt(attempt)
@@ -9010,10 +9109,10 @@ pub mod isi {
         expected_failure_root: [u8; 32],
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
-        let (mut attempt, proposal_id, proposal, certificate) =
+        let (mut attempt, _proposal_id, proposal, certificate) =
             exact_due_parliament_certificate_context_v1(governance_attempt_id, state_transaction)?;
         let current_height = state_transaction.block_height();
-        let observed_head = parliament_expected_head_v1(&proposal.kind, state_transaction)?;
+        let observed_head = proposal.expected_head(state_transaction)?;
         if observed_head != certificate.expected_head {
             return Err(InstructionExecutionError::InvariantViolation(
                 "Parliament compare-and-set head changed between isolated failure transactions"
@@ -9034,12 +9133,10 @@ pub mod isi {
             .world
             .put_parliament_attempt(attempt)
             .map_err(parliament_reducer_error)?;
-        let mut failed = proposal;
-        failed.status = crate::state::GovernanceProposalStatus::ExecutionFailed;
-        state_transaction
-            .world
-            .put_governance_proposal(proposal_id, failed)
-            .map_err(governance_proposal_storage_error)?;
+        proposal.write_status(
+            crate::state::GovernanceProposalStatus::ExecutionFailed,
+            state_transaction,
+        )?;
         emit_automatic_parliament_execution_transition_v1(
             state_transaction,
             certificate.proposal_content_id,
@@ -9165,7 +9262,7 @@ pub mod isi {
     /// A Permissioned chain has no `NPoS` policy and genesis execution has no schedule yet:
     /// both are rejected with [`PARLIAMENT_SORTITION_REQUIRES_NPOS_CADENCE_V1`]. Node-local
     /// configuration and the mutable Permissioned `epoch_length_blocks` are never read.
-    fn parliament_sortition_pulse_epoch_length_v1(
+    pub(crate) fn parliament_sortition_pulse_epoch_length_v1(
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<u64, Error> {
         let no_native_cadence = || {
@@ -9244,9 +9341,27 @@ pub mod isi {
                     "Parliament proposal storage key collides with different typed content".into(),
                 ));
             }
-            let proposal_content_id = self.proposal_content_id();
-            let previous = self
-                .attempt_sequence
+            create_parliament_host_attempt(
+                ParliamentProposalHost::Baseline(proposal_record),
+                self.attempt_sequence,
+                state_transaction,
+            )
+        }
+    }
+
+    fn create_parliament_host_attempt(
+        host: ParliamentProposalHost,
+        attempt_sequence: u32,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        if attempt_sequence > MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1 {
+            return Err(invalid_governance_parameter(
+                "Parliament governance attempt sequence exceeds the first-release retry limit",
+            ));
+        }
+        let proposal_content_id =
+            iroha_data_model::governance::types::ProposalContentId::new(host.fingerprint());
+        let previous = attempt_sequence
                 .checked_sub(1)
                 .map(|previous_sequence| {
                     let previous_id = GovernanceAttemptId::derive_v1(
@@ -9261,14 +9376,14 @@ pub mod isi {
                             InstructionExecutionError::InvariantViolation(
                                 format!(
                                     "Parliament attempt sequence {} requires exact predecessor {previous_sequence}",
-                                    self.attempt_sequence
+                                    attempt_sequence
                                 )
                                 .into(),
                             )
                         })
                 })
                 .transpose()?;
-            if previous.is_some_and(|state| {
+        if previous.is_some_and(|state| {
                 !matches!(
                     state.attempt().status,
                     iroha_data_model::governance::types::GovernanceAttemptStatusV1::Rejected
@@ -9280,65 +9395,71 @@ pub mod isi {
                     "a new Parliament retry requires a terminal non-enacted predecessor".into(),
                 ));
             }
-            let randomness_redraws_before_attempt = previous
-                .map(crate::governance::parliament::ParliamentAttemptStateV1::randomness_redraws_used_v1)
-                .transpose()
-                .map_err(parliament_reducer_error)?
-                .unwrap_or(0);
-            if previous.is_some()
-                && randomness_redraws_before_attempt
-                    >= crate::governance::parliament::MAX_PARLIAMENT_RANDOMNESS_REDRAWS_V1
-            {
-                return Err(parliament_reducer_error(
+        let randomness_redraws_before_attempt = previous
+            .map(
+                crate::governance::parliament::ParliamentAttemptStateV1::randomness_redraws_used_v1,
+            )
+            .transpose()
+            .map_err(parliament_reducer_error)?
+            .unwrap_or(0);
+        if previous.is_some()
+            && randomness_redraws_before_attempt
+                >= crate::governance::parliament::MAX_PARLIAMENT_RANDOMNESS_REDRAWS_V1
+        {
+            return Err(parliament_reducer_error(
                     crate::governance::parliament::ParliamentReducerErrorV1::RandomnessRedrawLimitExceeded,
                 ));
-            }
-            let expected_proposal_status = previous
-                .map_or(crate::state::GovernanceProposalStatus::Proposed, |state| {
-                    governance_proposal_status_for_attempt_v1(state.attempt().status)
-                });
-            ensure_certificate_only_proposal_status_v1(
-                proposal_id,
-                &proposal_record,
-                expected_proposal_status,
+        }
+        let expected_proposal_status = previous
+            .map_or(crate::state::GovernanceProposalStatus::Proposed, |state| {
+                governance_proposal_status_for_attempt_v1(state.attempt().status)
+            });
+        host.validate_record(expected_proposal_status, state_transaction)?;
+        if let Some(ProposalKind::ValidationFeePayoutLifecycle(payload)) = host.baseline_kind() {
+            validate_validation_fee_payout_lifecycle_runtime_before_effect_install(
+                &payload.payout_binding,
                 state_transaction,
+            )
+            .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
+        }
+        if let Some(ProposalKind::SccpRouteGovernance(payload)) = host.baseline_kind() {
+            crate::smartcontracts::isi::sccp::governance::preflight_attempt(
+                state_transaction,
+                &payload.proposal,
             )?;
-            if let ProposalKind::ValidationFeePayoutLifecycle(payload) = &self.proposal {
-                validate_validation_fee_payout_lifecycle_runtime_before_effect_install(
-                    &payload.payout_binding,
-                    state_transaction,
-                )
-                .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
-            }
-            if let ProposalKind::SccpRouteGovernance(payload) = &self.proposal {
-                crate::smartcontracts::isi::sccp::governance::preflight_attempt(
-                    state_transaction,
-                    &payload.proposal,
-                )?;
-            }
+        }
 
-            let governance_attempt_id = self.governance_attempt_id();
-            if state_transaction
-                .world
-                .parliament_attempts
-                .get(&governance_attempt_id)
-                .is_some()
-            {
-                return Err(InstructionExecutionError::InvariantViolation(
-                    "Parliament governance attempt already exists".into(),
-                ));
-            }
-            // Every sortition slot is a consensus-native pulse height derived from this
-            // frozen length. A chain without that cadence creates no attempt: nothing is
-            // stored and no bond or reference count is touched before this rejection.
-            let sortition_pulse_epoch_length_blocks =
-                parliament_sortition_pulse_epoch_length_v1(state_transaction)?;
-            let (risk_tier, required_bodies) = parliament_attempt_policy_v1(&self.proposal);
-            let effect_preimage_hash = self.proposal.effect_preimage_hash_v1();
-            let expected_head = parliament_expected_head_v1(&self.proposal, state_transaction)
-                .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
-            let attempt = crate::governance::parliament::ParliamentAttemptStateV1::try_new_with_randomness_redraws_before_attempt(
-                self.canonical_attempt(risk_tier),
+        let governance_attempt_id =
+            GovernanceAttemptId::derive_v1(proposal_content_id, attempt_sequence);
+        if state_transaction
+            .world
+            .parliament_attempts
+            .get(&governance_attempt_id)
+            .is_some()
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "Parliament governance attempt already exists".into(),
+            ));
+        }
+        // Every sortition slot is a consensus-native pulse height derived from this
+        // frozen length. A chain without that cadence creates no attempt: nothing is
+        // stored and no bond or reference count is touched before this rejection.
+        let sortition_pulse_epoch_length_blocks =
+            parliament_sortition_pulse_epoch_length_v1(state_transaction)?;
+        let (risk_tier, required_bodies) = match host.baseline_kind() {
+            Some(kind) => parliament_attempt_policy_v1(kind),
+            None => crate::governance::parliament::sorafs_authority_attempt_policy_v1(),
+        };
+        let effect_preimage_hash = host.effect_hash();
+        let expected_head = host
+            .attempt_expected_head(state_transaction)
+            .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
+        let attempt = crate::governance::parliament::ParliamentAttemptStateV1::try_new_with_randomness_redraws_before_attempt(
+                iroha_data_model::governance::types::GovernanceAttemptV1 {
+                    id: governance_attempt_id, proposal_content_id, sequence: attempt_sequence, risk_tier,
+                    stage: iroha_data_model::governance::types::GovernanceStageV1::Qualification,
+                    status: GovernanceAttemptStatusV1::Active,
+                },
                 randomness_redraws_before_attempt,
                 PARLIAMENT_GOVERNANCE_POLICY_VERSION_V1,(state_transaction
                     .gov
@@ -9348,35 +9469,32 @@ pub mod isi {
                 required_bodies,
             )
             .map_err(parliament_reducer_error)?;
-            if proposal_record.status != crate::state::GovernanceProposalStatus::Proposed {
-                let mut retried_proposal = proposal_record;
-                retried_proposal.status = crate::state::GovernanceProposalStatus::Proposed;
-                state_transaction
-                    .world
-                    .put_governance_proposal(proposal_id, retried_proposal)
-                    .map_err(governance_proposal_storage_error)?;
-            }
-            state_transaction
-                .world
-                .put_parliament_attempt(attempt)
-                .map_err(parliament_reducer_error)?;
-            let at_height = state_transaction.block_height();
-            state_transaction
-                .world
-                .emit_events(Some(GovernanceEvent::ParliamentAttemptCreated(
-                    GovernanceParliamentAttemptCreated {
-                        proposal_content_id,
-                        governance_attempt_id,
-                        attempt_sequence: self.attempt_sequence,
-                        risk_tier,
-                        policy_version: PARLIAMENT_GOVERNANCE_POLICY_VERSION_V1,
-                        effect_preimage_hash,
-                        expected_head,
-                        at_height,
-                    },
-                )));
-            Ok(())
+        if host.status() != crate::state::GovernanceProposalStatus::Proposed {
+            host.write_status(
+                crate::state::GovernanceProposalStatus::Proposed,
+                state_transaction,
+            )?;
         }
+        state_transaction
+            .world
+            .put_parliament_attempt(attempt)
+            .map_err(parliament_reducer_error)?;
+        let at_height = state_transaction.block_height();
+        state_transaction
+            .world
+            .emit_events(Some(GovernanceEvent::ParliamentAttemptCreated(
+                GovernanceParliamentAttemptCreated {
+                    proposal_content_id,
+                    governance_attempt_id,
+                    attempt_sequence,
+                    risk_tier,
+                    policy_version: PARLIAMENT_GOVERNANCE_POLICY_VERSION_V1,
+                    effect_preimage_hash,
+                    expected_head,
+                    at_height,
+                },
+            )));
+        Ok(())
     }
 
     fn confirmation_candidate_snapshot_v1(
@@ -10562,33 +10680,20 @@ pub mod isi {
             let proposal_status =
                 governance_proposal_status_for_attempt_v1(attempt.attempt().status);
             let proposal_id = proposal_content_id.into_bytes();
-            let mut proposal = state_transaction
-                .world
-                .governance_proposals
-                .get(&proposal_id)
-                .cloned()
-                .ok_or_else(|| {
-                    InstructionExecutionError::InvariantViolation(
-                        "Parliament attempt has no retained exact typed proposal".into(),
-                    )
-                })?;
-            if proposal.kind.fingerprint() != proposal_id {
+            let proposal = ParliamentProposalHost::resolve(&state_transaction.world, proposal_id)?;
+            if proposal.fingerprint() != proposal_id {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "Parliament attempt proposal key differs from its typed content".into(),
                 ));
             }
-            let rejected_now = proposal.status != proposal_status
+            let rejected_now = proposal.status() != proposal_status
                 && proposal_status == crate::state::GovernanceProposalStatus::Rejected;
-            proposal.status = proposal_status;
 
             state_transaction
                 .world
                 .put_parliament_attempt(attempt)
                 .map_err(parliament_reducer_error)?;
-            state_transaction
-                .world
-                .put_governance_proposal(proposal_id, proposal)
-                .map_err(governance_proposal_storage_error)?;
+            proposal.write_status(proposal_status, state_transaction)?;
             if rejected_now {
                 state_transaction
                     .world
@@ -14177,6 +14282,142 @@ pub mod isi {
             persist_finalized_standalone_election_v1(id, st, self.tally(), state_transaction)
         }
     }
+    /// Whether the manifest signer may act for `authority`: a single-key authority is compared as
+    /// `AccountId::new(signer) == authority`, and a multisig authority's members come from its
+    /// controller (`StateTransaction::authority_controller`); a protocol authority or a multisig
+    /// one without a controller has no signer (`specs/account_id_commitment.md` section 7.1).
+    fn ensure_manifest_signer_authority(
+        state_transaction: &StateTransaction<'_, '_>,
+        authority: &AccountId,
+        provenance: &ManifestProvenance,
+    ) -> Result<(), InstructionExecutionError> {
+        let signer_allowed = match authority.class() {
+            iroha_data_model::account::AccountClass::SingleKey => {
+                authority.bind_signer_key(&provenance.signer).is_ok()
+            }
+            iroha_data_model::account::AccountClass::Multisig
+            | iroha_data_model::account::AccountClass::Protocol => state_transaction
+                .authority_controller(authority)
+                .and_then(AccountController::multisig_policy)
+                .is_some_and(|policy| {
+                    policy
+                        .members()
+                        .iter()
+                        .any(|member| member.public_key() == &provenance.signer)
+                }),
+        };
+        if !signer_allowed {
+            return Err(InstructionExecutionError::InvalidParameter(
+                InvalidParameterError::SmartContract(
+                    "manifest signer is not authorised for the submitting account".into(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_new_c10_registration(tx: &StateTransaction<'_, '_>) -> Result<(), Error> {
+        crate::smartcontracts::ivm::host_profile::ensure_at_height(
+            &tx.world,
+            ivm::IvmProfileId::C10_ABI_V1,
+            tx.block_height(),
+        )
+        .map_err(|e| match e {
+            iroha_data_model::executor::ValidationFail::InstructionFailed(reason) => reason,
+            other => invalid_smart_contract_parameter(other.to_string()),
+        })
+    }
+    impl Execute for iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1 {
+        fn execute(
+            self,
+            authority: &AccountId,
+            state_transaction: &mut StateTransaction<'_, '_>,
+        ) -> Result<(), Error> {
+            use crate::smartcontracts::ivm::profile::ResolvedIvmProfile;
+            use iroha_data_model::ivm_c10::ContractManifestC10V1;
+            let profile = ivm::IvmProfileId::C10_ABI_V1;
+            ensure_new_c10_registration(state_transaction)?;
+            state_transaction.mark_c10_execution();
+            ensure_contract_artifact_creation_authority(authority, state_transaction)?;
+            let key = self.artifact_id;
+            let manifest = self.manifest;
+            if manifest.code_hash != Some(key.code_hash)
+                || manifest.abi_hash != Some(iroha_crypto::Hash::prehashed(profile.abi_hash()))
+            {
+                return Err(invalid_smart_contract_parameter(
+                    "C10 manifest must bind its exact artifact and C10 ABI",
+                ));
+            }
+            let budget = state_transaction.execution_budget();
+            let provenance = ensure_c10_manifest_signature(&manifest, state_transaction)?;
+            ensure_manifest_signer_authority(state_transaction, authority, provenance)?;
+            let bytes = state_transaction
+                .world
+                .contract_code
+                .get(&key)
+                .ok_or_else(|| {
+                    invalid_smart_contract_parameter("C10 contract bytecode not found")
+                })?;
+            let verified = ivm::verify_contract_artifact_with_memory_budget_for_profile(
+                bytes, &budget, profile,
+            )
+            .map_err(|error| {
+                artifact_admission_instruction_error(&state_transaction.world, error)
+            })?;
+            if verified.code_hash != key.code_hash || verified.profile != profile {
+                return Err(invalid_smart_contract_parameter(
+                    "stored C10 bytecode differs from the manifest binding",
+                ));
+            }
+            let expected = ContractManifestC10V1::try_from(verified.manifest)
+                .map_err(invalid_smart_contract_parameter)?;
+            if !expected.same_signed_content(&manifest) {
+                return Err(invalid_smart_contract_parameter(
+                    "C10 manifest differs from the authenticated compiler interface",
+                ));
+            }
+            if state_transaction
+                .world
+                .contract_manifests
+                .get(&key)
+                .is_some()
+            {
+                return Err(invalid_smart_contract_parameter(
+                    "contract already registered under another manifest family",
+                ));
+            }
+            let host = ResolvedIvmProfile::of_id(profile).definition_id();
+            if let Some(existing) = state_transaction.world.c10_contract_manifests.get(&key) {
+                if existing.same_signed_content(&manifest)
+                    && state_transaction.world.c10_contract_profiles.get(&key) == Some(&host)
+                {
+                    return Ok(());
+                }
+                return Err(invalid_smart_contract_parameter(
+                    "existing C10 registration differs from the manifest or host profile",
+                ));
+            }
+            if state_transaction
+                .world
+                .c10_contract_profiles
+                .get(&key)
+                .is_some()
+            {
+                return Err(invalid_smart_contract_parameter(
+                    "C10 profile binding has no registered manifest",
+                ));
+            }
+            state_transaction
+                .world
+                .c10_contract_manifests
+                .insert(key, manifest);
+            state_transaction
+                .world
+                .c10_contract_profiles
+                .insert(key, host);
+            Ok(())
+        }
+    }
     impl Execute for smart_contract_code::RegisterSmartContractCode {
         fn execute(
             self,
@@ -14201,25 +14442,24 @@ pub mod isi {
                     InvalidParameterError::SmartContract("manifest.abi_hash missing".into()),
                 ));
             }
+            if manifest.abi_hash
+                == Some(iroha_crypto::Hash::prehashed(
+                    ivm::IvmProfileId::C10_ABI_V1.abi_hash(),
+                ))
+                && crate::runtime::catalog::ivm_c10::selected(
+                    state_transaction.world.runtime_selection(),
+                )
+            {
+                return Err(invalid_smart_contract_parameter(
+                    "C10 artifacts require the C10 manifest registration interface",
+                ));
+            }
             let provenance = ensure_manifest_signature(
                 &manifest,
                 &state_transaction.world,
                 &state_transaction.execution_budget(),
             )?;
-            let signer_allowed = match authority.controller() {
-                AccountController::Single(signatory) => signatory == &provenance.signer,
-                AccountController::Multisig(policy) => policy
-                    .members()
-                    .iter()
-                    .any(|member| member.public_key() == &provenance.signer),
-            };
-            if !signer_allowed {
-                return Err(InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(
-                        "manifest signer is not authorised for the submitting account".into(),
-                    ),
-                ));
-            }
+            ensure_manifest_signer_authority(state_transaction, authority, provenance)?;
             let _code_bytes = verify_registered_contract_artifact_for_manifest(
                 &state_transaction.world,
                 &state_transaction.execution_budget(),
@@ -15448,6 +15688,34 @@ pub mod isi {
                     "verified fee sponsor vault proof asset binding mismatch",
                 ));
             }
+            // Every record field except the two verifier digests is known before
+            // verification. Admission ignores those two, so they stay zero here.
+            let candidate = VerifiedFeeSponsorVaultAllocation::new(
+                program_id.clone(),
+                *self.program_revision(),
+                self.asset_definition_id().clone(),
+                self.verified_allocation().clone(),
+                *self.source_dataspace_id(),
+                *self.source_height(),
+                *self.source_state_root(),
+                *self.expires_at_height(),
+                *self.lease_id(),
+                CryptoHash::new(&proof_blob.payload),
+                [0; 32],
+                CryptoHash::prehashed([0; 32]),
+                verified_at_height,
+                *self.manifest_root(),
+                binding,
+            );
+            // Every ledger refusal comes before the proof is verified: a replayed
+            // lease, a conflicting lease, a live route, a scheduled activation or
+            // missing capacity costs no verification.
+            let key = match fee_sponsor_vault_allocation_admission(state_transaction, &candidate)? {
+                // The stored row has this payload and height. It was verified when it
+                // was stored, and the same payload yields the same digests.
+                FeeSponsorVaultAllocationAdmission::Recorded => return Ok(()),
+                FeeSponsorVaultAllocationAdmission::Admissible(key) => key,
+            };
             let verified_fastpq = fastpq_prover::verify_axt_proof_envelope_with_outer_metadata(
                 &proof_envelope,
                 proof_blob.expiry_slot,
@@ -15465,50 +15733,122 @@ pub mod isi {
                     format!("verified fee sponsor vault FASTPQ verification failed: {err}").into(),
                 )
             })?;
-            let record = VerifiedFeeSponsorVaultAllocation::new(
-                program_id.clone(),
-                *self.program_revision(),
-                self.asset_definition_id().clone(),
-                self.verified_allocation().clone(),
-                *self.source_dataspace_id(),
-                *self.source_height(),
-                *self.source_state_root(),
-                *self.expires_at_height(),
-                *self.lease_id(),
-                CryptoHash::new(&proof_blob.payload),
-                verified_fastpq.statement_digest,
-                verified_fastpq.proof_digest,
-                verified_at_height,
-                *self.manifest_root(),
-                binding,
-            );
-            apply_verified_fee_sponsor_vault_allocation(state_transaction, record)
+            if let Some(field) = (FeeSponsorVaultProofStatement {
+                slot: verified_fastpq.slot,
+                tx_set_hash: verified_fastpq.tx_set_hash,
+            })
+            .mismatch(&expected_claim_digest, *self.source_height())
+            {
+                return Err(invalid_fee_sponsor_program(format!(
+                    "verified fee sponsor vault proof statement {field} does not match the allocation claim"
+                )));
+            }
+            let record = VerifiedFeeSponsorVaultAllocation {
+                fastpq_statement_digest: verified_fastpq.statement_digest,
+                fastpq_proof_digest: verified_fastpq.proof_digest,
+                ..candidate
+            };
+            store_fee_sponsor_vault_allocation(state_transaction, key, &record)
         }
     }
-    /// Apply the independent ledger limits after the native verifier has produced its record.
+    /// The statement fields of a verified vault-allocation proof that the claim fixes.
     ///
-    /// The sole production caller retains authority, frozen policy and proof verification above.
-    /// Reading capacity and scheduled activation here keeps the ledger checks observable with a
-    /// test-only faulty-verifier record, without replacing any production verifier result.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "Allocation consumes the verifier-produced capability bound to this execution height"
-    )]
-    fn apply_verified_fee_sponsor_vault_allocation(
-        state_transaction: &mut StateTransaction<'_, '_>,
-        record: VerifiedFeeSponsorVaultAllocation,
-    ) -> Result<(), Error> {
+    /// The unanchored AXT verifier checks a proof against the statement its own
+    /// envelope states, so every public input is the prover's choice until compared
+    /// with something authoritative. The claim fixes two of them: the slot is the
+    /// source height and the transaction set is the claim digest. The roots are the
+    /// proved transfer's own sparse-Merkle roots over its claimed balances, derived
+    /// from the statement's transfers rather than from ledger state, and the
+    /// permission root is a label; none of them is compared with anything here.
+    ///
+    /// Matching the two makes the verified statement this claim's own. It does not
+    /// authenticate the proved funding transfer against the ledger: registration's
+    /// monetary authority remains the owner check, the recomputed vault snapshot and
+    /// the capacity rules.
+    struct FeeSponsorVaultProofStatement {
+        slot: u64,
+        tx_set_hash: [u8; 32],
+    }
+    impl FeeSponsorVaultProofStatement {
+        /// The first statement field that differs from what the claim fixes, if any.
+        fn mismatch(&self, claim_digest: &CryptoHash, source_height: u64) -> Option<&'static str> {
+            if self.slot != source_height {
+                return Some("slot");
+            }
+            if self.tx_set_hash != *claim_digest.as_ref() {
+                return Some("tx_set_hash");
+            }
+            None
+        }
+    }
+    /// Where an allocation stands against the ledger before its proof is verified.
+    enum FeeSponsorVaultAllocationAdmission {
+        /// The same allocation is already stored at this height.
+        Recorded,
+        /// No ledger rule refuses the allocation; it is stored under this key.
+        Admissible(StatePath),
+    }
+    /// Whether two records describe the same allocation, ignoring the verifier digests.
+    ///
+    /// The FASTPQ statement and proof digests are the only fields the verifier adds.
+    /// Both are fixed by the proof payload, which `proof_payload_hash` commits, and by
+    /// the proof expiry, which equals `expires_at_height`. Records that agree on every
+    /// other field therefore carry the same digests once both are verified.
+    fn same_fee_sponsor_vault_allocation_apart_from_verifier_digests(
+        left: &VerifiedFeeSponsorVaultAllocation,
+        right: &VerifiedFeeSponsorVaultAllocation,
+    ) -> bool {
+        let VerifiedFeeSponsorVaultAllocation {
+            program_id,
+            program_revision,
+            asset_definition_id,
+            verified_allocation,
+            source_dataspace_id,
+            source_height,
+            source_state_root,
+            expires_at_height,
+            lease_id,
+            proof_payload_hash,
+            fastpq_statement_digest: _,
+            fastpq_proof_digest: _,
+            verified_at_height,
+            manifest_root,
+            fastpq_binding,
+        } = left;
+        *program_id == right.program_id
+            && *program_revision == right.program_revision
+            && *asset_definition_id == right.asset_definition_id
+            && *verified_allocation == right.verified_allocation
+            && *source_dataspace_id == right.source_dataspace_id
+            && *source_height == right.source_height
+            && *source_state_root == right.source_state_root
+            && *expires_at_height == right.expires_at_height
+            && *lease_id == right.lease_id
+            && *proof_payload_hash == right.proof_payload_hash
+            && *verified_at_height == right.verified_at_height
+            && *manifest_root == right.manifest_root
+            && *fastpq_binding == right.fastpq_binding
+    }
+    /// Decide everything the ledger decides about an allocation, before its proof is verified.
+    ///
+    /// Only the verifier digests of `candidate` may be unknown here; no rule reads them.
+    /// The height, lease, live-route, scheduled-activation and capacity rules read only
+    /// authoritative state and fields the instruction itself carries.
+    fn fee_sponsor_vault_allocation_admission(
+        state_transaction: &StateTransaction<'_, '_>,
+        candidate: &VerifiedFeeSponsorVaultAllocation,
+    ) -> Result<FeeSponsorVaultAllocationAdmission, Error> {
         let verified_at_height = state_transaction.block_height();
-        if record.verified_at_height != verified_at_height {
+        if candidate.verified_at_height != verified_at_height {
             return Err(invalid_fee_sponsor_program(
                 "verified fee sponsor vault allocation belongs to another execution height",
             ));
         }
-        let program_id = record.program_id.clone();
+        let program_id = &candidate.program_id;
         let program = state_transaction
             .world
             .fee_sponsor_programs
-            .get(&program_id)
+            .get(program_id)
             .ok_or_else(|| {
                 invalid_fee_sponsor_program(
                     "verified fee sponsor vault allocation references an unknown program",
@@ -15516,9 +15856,9 @@ pub mod isi {
             })?;
         let vault_key = iroha_data_model::nexus::FeeSponsorVaultKey {
             program_id: program_id.clone(),
-            asset_definition_id: record.asset_definition_id.clone(),
+            asset_definition_id: candidate.asset_definition_id.clone(),
         };
-        let vault_balance = state_transaction
+        let vault_balance = &state_transaction
             .world
             .fee_sponsor_vaults
             .get(&vault_key)
@@ -15527,25 +15867,22 @@ pub mod isi {
                     "verified fee sponsor vault allocation references an unfunded vault",
                 )
             })?
-            .balance
-            .clone();
+            .balance;
         let key = verified_fee_sponsor_vault_allocation_state_key(
-            &program_id,
-            &record.asset_definition_id,
-            &record.lease_id,
+            program_id,
+            &candidate.asset_definition_id,
+            &candidate.lease_id,
         )?;
-        let encoded = encode_verified_fee_sponsor_vault_allocation_state(&record)
-            .map_err(invalid_fee_sponsor_program)?;
-        for (existing_key, payload) in state_transaction.world.smart_contract_state.iter() {
-            if !existing_key
-                .to_string()
-                .starts_with(VERIFIED_FEE_SPONSOR_VAULT_ALLOCATION_STATE_KEY_PREFIX)
-            {
-                continue;
-            }
+        for (_, payload) in
+            crate::state::verified_fee_sponsor_vault_allocation_rows(&state_transaction.world)
+        {
             let existing = decode_verified_fee_sponsor_vault_allocation_state(payload)
                 .map_err(invalid_fee_sponsor_program)?;
-            if existing.lease_id == record.lease_id && existing != record {
+            if existing.lease_id == candidate.lease_id
+                && !same_fee_sponsor_vault_allocation_apart_from_verifier_digests(
+                    &existing, candidate,
+                )
+            {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "fee sponsor vault spend lease id is already bound to another allocation"
                         .into(),
@@ -15553,7 +15890,7 @@ pub mod isi {
             }
             if fee_sponsor_vault_allocation_conflicts_on_live_route(
                 &existing,
-                &record,
+                candidate,
                 verified_at_height,
             ) {
                 return Err(invalid_fee_sponsor_program(format!(
@@ -15565,15 +15902,15 @@ pub mod isi {
         if let Some(existing) = state_transaction.world.smart_contract_state.get(&key) {
             let existing = decode_verified_fee_sponsor_vault_allocation_state(existing)
                 .map_err(invalid_fee_sponsor_program)?;
-            if existing == record {
-                return Ok(());
+            if same_fee_sponsor_vault_allocation_apart_from_verifier_digests(&existing, candidate) {
+                return Ok(FeeSponsorVaultAllocationAdmission::Recorded);
             }
             return Err(InstructionExecutionError::InvariantViolation(
                 "conflicting verified fee sponsor vault allocation already exists".into(),
             ));
         }
         if let Some(activation) = program.scheduled_activation
-            && record.expires_at_height >= activation.activate_at_height
+            && candidate.expires_at_height >= activation.activate_at_height
         {
             return Err(invalid_fee_sponsor_program(format!(
                 "fee sponsor vault spend lease must expire before scheduled revision activation height {}",
@@ -15582,28 +15919,80 @@ pub mod isi {
         }
         let locked = locked_fee_sponsor_vault_capacity(
             &state_transaction.world,
-            &program_id,
-            &record.asset_definition_id,
+            program_id,
+            &candidate.asset_definition_id,
             verified_at_height,
         )
         .map_err(invalid_fee_sponsor_program)?;
         let required = locked
-            .checked_add(&record.verified_allocation)
+            .checked_add(&candidate.verified_allocation)
             .map_err(|_| {
                 invalid_fee_sponsor_program(
                     "verified fee sponsor vault allocation lock arithmetic overflow",
                 )
             })?;
-        if required > vault_balance {
+        if required > *vault_balance {
             return Err(invalid_fee_sponsor_program(format!(
                 "verified fee sponsor vault allocations exceed source capacity: requires {required}, available {vault_balance}"
             )));
         }
+        Ok(FeeSponsorVaultAllocationAdmission::Admissible(key))
+    }
+    /// Store a verified allocation under the key its admission returned.
+    fn store_fee_sponsor_vault_allocation(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        key: StatePath,
+        record: &VerifiedFeeSponsorVaultAllocation,
+    ) -> Result<(), Error> {
+        let encoded = encode_verified_fee_sponsor_vault_allocation_state(record)
+            .map_err(invalid_fee_sponsor_program)?;
         state_transaction
             .world
             .smart_contract_state
             .insert(key, encoded);
         Ok(())
+    }
+    /// Apply the ledger rules to a record a test-only faulty verifier supplies.
+    ///
+    /// This runs the production admission and store on a complete record, so the
+    /// capacity, identity and height rules stay observable without a real proof. Unlike
+    /// production, a stored row that differs from `record` only in its verifier
+    /// digests is a conflict here, because a faulty verifier can supply any digests.
+    #[cfg(test)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Allocation consumes the verifier-produced capability bound to this execution height"
+    )]
+    fn apply_verified_fee_sponsor_vault_allocation(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        record: VerifiedFeeSponsorVaultAllocation,
+    ) -> Result<(), Error> {
+        match fee_sponsor_vault_allocation_admission(state_transaction, &record)? {
+            FeeSponsorVaultAllocationAdmission::Recorded => {
+                let key = verified_fee_sponsor_vault_allocation_state_key(
+                    &record.program_id,
+                    &record.asset_definition_id,
+                    &record.lease_id,
+                )?;
+                let stored = state_transaction
+                    .world
+                    .smart_contract_state
+                    .get(&key)
+                    .map(|payload| decode_verified_fee_sponsor_vault_allocation_state(payload))
+                    .transpose()
+                    .map_err(invalid_fee_sponsor_program)?;
+                if stored.as_ref() == Some(&record) {
+                    Ok(())
+                } else {
+                    Err(InstructionExecutionError::InvariantViolation(
+                        "conflicting verified fee sponsor vault allocation already exists".into(),
+                    ))
+                }
+            }
+            FeeSponsorVaultAllocationAdmission::Admissible(key) => {
+                store_fee_sponsor_vault_allocation(state_transaction, key, &record)
+            }
+        }
     }
     fn invalid_fee_sponsor_program(message: impl Into<String>) -> Error {
         InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
@@ -17374,6 +17763,25 @@ pub mod isi {
             let new_role = self.object().clone();
             let initial_owner = new_role.grant_to().clone();
             let mut role = new_role.build(authority);
+            super::sorafs_authority::guard_role_mutation(&state_transaction.world, role.id())?;
+            for token in role.permissions() {
+                crate::runtime::state_row_permission::guard_role_grant(
+                    &state_transaction.world,
+                    token,
+                )?;
+                crate::runtime::state_scope_permission::guard_role_grant(
+                    &state_transaction.world,
+                    token,
+                )?;
+                crate::runtime::content_publish_permission::guard_role_grant(
+                    &state_transaction.world,
+                    token,
+                )?;
+                super::sorafs_authority::guard_permission_mutation(
+                    &state_transaction.world,
+                    token,
+                )?;
+            }
             role.ensure_permission_epochs(state_transaction.block_height());
             if role.permissions().any(|permission| {
                 !crate::alias::asset_definition_alias_permission_targets_active_binding(
@@ -17434,6 +17842,7 @@ pub mod isi {
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
             let role_id = self.object().clone();
+            super::sorafs_authority::guard_role_mutation(&state_transaction.world, &role_id)?;
             let accounts_with_role = state_transaction
                 .world
                 .account_roles
@@ -17464,6 +17873,23 @@ pub mod isi {
         ) -> Result<(), Error> {
             let role_id = self.destination().clone();
             let permission = self.object().clone();
+            crate::runtime::state_row_permission::guard_role_grant(
+                &state_transaction.world,
+                &permission,
+            )?;
+            crate::runtime::state_scope_permission::guard_role_grant(
+                &state_transaction.world,
+                &permission,
+            )?;
+            crate::runtime::content_publish_permission::guard_role_grant(
+                &state_transaction.world,
+                &permission,
+            )?;
+            super::sorafs_authority::guard_role_mutation(&state_transaction.world, &role_id)?;
+            super::sorafs_authority::guard_permission_mutation(
+                &state_transaction.world,
+                &permission,
+            )?;
             let current_epoch = state_transaction.block_height();
             if !crate::alias::asset_definition_alias_permission_targets_active_binding(
                 &state_transaction.world,
@@ -17531,6 +17957,11 @@ pub mod isi {
         ) -> Result<(), Error> {
             let role_id = self.destination().clone();
             let permission = self.object().clone();
+            super::sorafs_authority::guard_role_mutation(&state_transaction.world, &role_id)?;
+            super::sorafs_authority::guard_permission_mutation(
+                &state_transaction.world,
+                &permission,
+            )?;
             let Some(existing_role) = state_transaction.world.roles.get(&role_id) else {
                 return Err(FindError::Role(role_id).into());
             };
@@ -17669,7 +18100,13 @@ pub mod isi {
                 })?;
             }
             if let Parameter::Custom(custom) = parameter {
-                use iroha_data_model::parameter::GovernanceClockParametersV1;
+                use iroha_data_model::parameter::{GovernanceClockParametersV1, sccp_operator};
+                if custom.id().name().as_ref() == sccp_operator::PARAMETER_ID_STR {
+                    super::sccp::governance::admit_test_network_operator(
+                        state_transaction,
+                        custom,
+                    )?;
+                }
                 if custom.id() == GovernanceClockParametersV1::parameter_id() {
                     let current = state_transaction.world.parameters.get().sumeragi();
                     GovernanceClockParametersV1::from_custom_parameter(custom)
@@ -17683,6 +18120,15 @@ pub mod isi {
                 }
                 // A root commits only runtime policies its lifecycle can read (§6, §7.1): the
                 // change-set notice, the change-set provenance and the emergency panel.
+                if custom.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id()
+                    && state_transaction.world.runtime_child_admin_state.get().is_some()
+                {
+                    let original = state_transaction.genesis_child_runtime.ok_or_else(|| {
+                        invalid_smart_contract_parameter("the signed child foundation is immutable after genesis")
+                    })?;
+                    original.require_parameter(state_transaction, custom)
+                        .map_err(invalid_smart_contract_parameter)?;
+                }
                 if custom.id()
                     == iroha_data_model::parameter::RuntimeUpgradePolicyV1::parameter_id()
                 {
@@ -17707,6 +18153,14 @@ pub mod isi {
                     )
                     .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?;
                 }
+                // The checkpoint policy, the adoption anchor and the startup floor of a root that
+                // has activated the kernel's lifecycle State (§7.3, §13).
+                crate::runtime::checkpoint::admit_parameter(state_transaction, custom)
+                    .map_err(invalid_smart_contract_parameter)?;
+                // The committed content limits and router inputs of a root that recognizes
+                // them (`runtime::committed_policy`).
+                crate::runtime::committed_policy::admit_parameter(state_transaction, custom)
+                    .map_err(invalid_smart_contract_parameter)?;
                 if state_transaction._curr_block.is_genesis()
                     && custom.id() == &iroha_data_model::block::consensus::PublicLaneStakingPolicy::parameter_id()
                 {
@@ -17796,6 +18250,17 @@ pub mod isi {
                         ));
                     }
                 }
+                // Owner-signed dataspace retirement is consumed by its native handler and never
+                // stored; its protected cumulative record is never caller-writable.
+                if let Some(outcome) =
+                    crate::state::dataspace_retirement::execute_reserved_parameter(
+                        custom,
+                        authority,
+                        state_transaction,
+                    )
+                {
+                    return outcome;
+                }
                 validate_alias_dataspace_bootstrap_grant(custom, state_transaction)?;
                 // The admitted parameter successor below validates ZK/fraud/pipeline
                 // structure and pending confidential transitions. Decoding here
@@ -17815,6 +18280,10 @@ pub mod isi {
                                 policy.fixed.iter().map(|lane| lane.dataspace).chain(
                                     policy.autoscale.iter().map(|autoscale| autoscale.dataspace),
                                 ),
+                            )?;
+                            crate::state::dataspace_retirement::ensure_native_policy_preserves_retirements(
+                                &state_transaction.world,
+                                &policy,
                             )?;
                             crate::sumeragi::lanes::step::validate_policy(&policy)
                         })
@@ -18819,7 +19288,7 @@ pub mod isi {
                 DomainEndorsementScope, DomainEndorsementSignature, LaneCatalog, LaneConfig,
             },
             permission::Permission,
-            privacy::PrivacyProtocolIdV1,
+            privacy::PrivacyRuntimeProtocolIdV1,
             proof::{
                 ProofAttachment, ProofBox, VerifyingKeyBox, VerifyingKeyId, VerifyingKeyRecord,
             },
@@ -21134,14 +21603,45 @@ pub mod isi {
             state_transaction: &mut StateTransaction<'_, '_>,
             proposal_kind: ProposalKind,
         ) -> DueParliamentCertificateFixture {
-            // Existing exact-due tests still supply height 60. Capacity/retry tests
-            // retain the same reducer flow at a later certified chain height.
+            let proposer = proposal_kind
+                .proposal_operator_v1()
+                .cloned()
+                .unwrap_or_else(|| ALICE_ID.clone());
+            seed_due_hosted_parliament_certificate(
+                state_transaction,
+                ParliamentProposalHost::Baseline(crate::state::GovernanceProposalRecord {
+                    proposer,
+                    kind: proposal_kind,
+                    created_height: 1,
+                    status: crate::state::GovernanceProposalStatus::Proposed,
+                }),
+            )
+        }
+
+        fn seed_due_hosted_parliament_certificate(
+            state_transaction: &mut StateTransaction<'_, '_>,
+            host: ParliamentProposalHost,
+        ) -> DueParliamentCertificateFixture {
             let due_height = state_transaction.block_height();
-            let proposal_id = proposal_kind.fingerprint();
+            seed_hosted_parliament_certificate_at(state_transaction, host, due_height)
+        }
+
+        fn seed_hosted_parliament_certificate_at(
+            state_transaction: &mut StateTransaction<'_, '_>,
+            host: ParliamentProposalHost,
+            due_height: u64,
+        ) -> DueParliamentCertificateFixture {
+            // Explicit component certificates may await a future exact due height;
+            // all body and certificate construction still uses the shared reducer.
+            let proposal_id = host.fingerprint();
             let proposal_content_id = ProposalContentId::new(proposal_id);
             let governance_attempt_id = GovernanceAttemptId::derive_v1(proposal_content_id, 0);
-            let (risk_tier, requirements) = parliament_attempt_policy_v1(&proposal_kind);
-            let expected_head = parliament_expected_head_v1(&proposal_kind, state_transaction)
+            let (risk_tier, requirements) = host.baseline_kind().map_or_else(
+                crate::governance::parliament::sorafs_authority_attempt_policy_v1,
+                parliament_attempt_policy_v1,
+            );
+            let expected_head = host
+                .expected_head(state_transaction)
                 .expect("derive deterministic governed head");
             let mut attempt = crate::governance::parliament::ParliamentAttemptStateV1::try_new(
                 GovernanceAttemptV1 {
@@ -21156,7 +21656,7 @@ pub mod isi {
                 10,
                 // Height 20, the fixture's sortition slot, is the first native pulse height.
                 21,
-                proposal_kind.effect_preimage_hash_v1(),
+                host.effect_hash(),
                 expected_head,
                 requirements.clone(),
             )
@@ -21236,25 +21736,13 @@ pub mod isi {
             certificate
                 .validate()
                 .expect("complete world-test certificate must validate");
-            attempt
-                .validate_proposal_bindings_v1(&proposal_kind)
+            host.validate_bindings(&attempt)
                 .expect("world-test attempt must retain exact proposal bindings");
-
-            state_transaction
-                .world
-                .put_governance_proposal(
-                    proposal_id,
-                    crate::state::GovernanceProposalRecord {
-                        proposer: proposal_kind
-                            .proposal_operator_v1()
-                            .cloned()
-                            .unwrap_or_else(|| ALICE_ID.clone()),
-                        kind: proposal_kind,
-                        created_height: 1,
-                        status: crate::state::GovernanceProposalStatus::Proposed,
-                    },
-                )
-                .expect("world-test proposal must satisfy first-release JSON bounds");
+            host.write_status(
+                crate::state::GovernanceProposalStatus::Proposed,
+                state_transaction,
+            )
+            .expect("persist world-test hosted proposal");
             state_transaction
                 .world
                 .put_parliament_attempt(attempt)
@@ -22690,8 +23178,11 @@ AccountEvent::PermissionRemoved(change))
         fn checked_signature(private_key: &iroha_crypto::PrivateKey, payload: &[u8]) -> Signature {
             Signature::try_new(private_key, payload).expect("test fixture signing should succeed")
         }
+        /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+        /// not the default ML-DSA, which would refuse every account these fixtures register.
         fn checked_keypair() -> KeyPair {
-            KeyPair::try_random().expect("world ISI fixture key generation should succeed")
+            KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                .expect("world ISI fixture key generation should succeed")
         }
         fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
             KeyPair::try_random_with_algorithm(algorithm)
@@ -23693,6 +24184,7 @@ AccountEvent::PermissionRemoved(change))
         include!("world_validation_fee_tests.rs");
         include!("world_fee_sponsor_ledger_effect_tests.rs");
         include!("world_parliament_due_effect_tests.rs");
+        include!("world_sorafs_authority_tests.rs");
         include!("world_parliament_initial_sortition_tests.rs");
         include!("world_parliament_sortition_retry_tests.rs");
         include!("world_parliament_attempt_cadence_tests.rs");
@@ -24228,7 +24720,7 @@ AccountEvent::PermissionRemoved(change))
             stx.current_lane_id = Some(lane_id);
         }
         world_test!(checked_keypair_helpers_preserve_requested_algorithms {
-            assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+            assert_eq!(checked_keypair().algorithm(), iroha_crypto::Algorithm::Ed25519);
             for algorithm in [
                 Algorithm::Ed25519,
                 Algorithm::BlsNormal,
@@ -26398,12 +26890,8 @@ AccountEvent::PermissionRemoved(change))
 
         fn contract_artifact_with_max_cycles(max_cycles: u64) -> (Vec<u8>, ContractManifest) {
             let meta = ivm::ProgramMetadata {
-                version_major: 1,
-                version_minor: 1,
-                mode: 0,
-                vector_length: 0,
                 max_cycles,
-                abi_version: 1,
+                ..ivm::ProgramMetadata::default()
             };
             let interface = ivm::EmbeddedContractInterfaceV1 {
                 events: Vec::new(),
@@ -26444,23 +26932,38 @@ AccountEvent::PermissionRemoved(change))
             };
             let mut code = Vec::new();
             for instruction in [
-                ivm::encoding::wide::encode_store(
-                    ivm::instruction::wide::memory::STORE64,
+                ivm_abi::baseline::encoding::wide::encode_store(
+                    ivm_abi::baseline::instruction::wide::memory::STORE64,
                     12,
                     0,
                     0,
                 ),
-                ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 10, 12, 0),
-                ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 11, 0, 1),
-                ivm::encoding::wide::encode_rr(ivm::instruction::wide::control::JALR, 0, 1, 0),
+                ivm_abi::baseline::encoding::wide::encode_ri(
+                    ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+                    10,
+                    12,
+                    0,
+                ),
+                ivm_abi::baseline::encoding::wide::encode_ri(
+                    ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+                    11,
+                    0,
+                    1,
+                ),
+                ivm_abi::baseline::encoding::wide::encode_rr(
+                    ivm_abi::baseline::instruction::wide::control::JALR,
+                    0,
+                    1,
+                    0,
+                ),
             ] {
                 code.extend_from_slice(&instruction.to_le_bytes());
             }
-            let mut artifact = meta.encode();
+            let mut artifact = crate::ivm_test_support::baseline_header(meta);
             artifact.extend_from_slice(&interface.encode_section());
             artifact.extend_from_slice(&code);
-            let verified =
-                ivm::verify_contract_artifact(&artifact).expect("valid test contract artifact");
+            let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
+                .expect("valid test contract artifact");
             (artifact, verified.manifest)
         }
         fn minimal_contract_artifact() -> (Vec<u8>, ContractManifest) {
@@ -26481,7 +26984,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
 ",
                 )
                 .expect("compile governance lifecycle fixture");
-            let verified = ivm::verify_contract_artifact(&artifact)
+            let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
                 .expect("verify governance lifecycle fixture");
             (artifact, verified.manifest)
         }
@@ -27311,7 +27814,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                     assert_contains!(format!("{error:?}"), "compiled circuit registry", "unexpected VerifyProof registry error for {near_miss:?}: {error}");
                 }
             }
-            for protocol in PrivacyProtocolIdV1::ALL {
+            for protocol in PrivacyRuntimeProtocolIdV1::ALL {
                 assert_reserved(protocol.canonical_label());
             }
         });
@@ -28845,7 +29348,6 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             state.gov.bond_escrow_account = account_id.clone();
             state.gov.viral_incentives.incentive_pool_account = account_id.clone();
             state.oracle.economics.reward_pool = account_id.clone();
-            state.content.publish_allow_accounts = vec![account_id.clone()];
             state
                 .gov
                 .sorafs_telemetry
@@ -30751,7 +31253,6 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
         fn soracloud_bootstrap_vk_profile() -> SoracloudFheVkTestProfile {
             soracloud_fhe_stark_vk_test_profiles()[1]
         }
-        #[cfg(feature = "zk-stark")]
         fn soracloud_fhe_stark_vk_box_for_test(
             profile: SoracloudFheVkTestProfile,
             n_log2: u8,
@@ -30773,7 +31274,6 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                     .expect("encode canonical Soracloud STARK verifying key"),
             )
         }
-        #[cfg(feature = "zk-stark")]
         fn attach_soracloud_fhe_stark_vk_box(
             record: &mut VerifyingKeyRecord,
             vk_box: VerifyingKeyBox,
@@ -31841,7 +32341,6 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             let msg = smart_contract_error_message(err);
             assert_contains!(msg, "public-input schema mismatch");
         });
-        #[cfg(feature = "zk-stark")]
         world_test!(register_vk_accepts_soracloud_fhe_stark_verifier_payload_at_production_floor {
             original_alice_state_transaction!(state, block, state_block, stx);
             grant_manage_verifying_keys(&mut stx);
@@ -31879,7 +32378,6 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 assert!(stored.key.is_some());
             }
         });
-        #[cfg(feature = "zk-stark")]
         world_test!(registered_and_soracloud_stark_vks_reject_alternate_norito_layout {
             let test_profile = soracloud_fhe_stark_vk_test_profiles()[0];
             let verifier_profile = SORACLOUD_FHE_STARK_VERIFIER_PROFILES
@@ -31929,7 +32427,6 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             let message = smart_contract_error_message(error);
             assert_contains!(message, "invalid canonical STARK/FRI verifier key: non-canonical encoding", "unexpected registered alternate-layout rejection: {message}");
         });
-        #[cfg(feature = "zk-stark")]
         world_test!(register_vk_rejects_soracloud_fhe_stark_verifier_payload_below_production_floor {
             original_alice_state_transaction!(state, block, state_block, stx);
             grant_manage_verifying_keys(&mut stx);
@@ -31959,7 +32456,6 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 assert_contains!(msg, "below consensus floor", "unexpected msg for {}: {msg}", profile.label);
             }
         });
-        #[cfg(feature = "zk-stark")]
         world_test!(update_vk_rejects_soracloud_fhe_stark_verifier_payload_below_production_floor {
             original_alice_state_transaction!(state, block, state_block, stx);
             grant_manage_verifying_keys(&mut stx);
@@ -32113,7 +32609,6 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             assert_contains!(message, "compiled relation", "unexpected fixed-k rejection: {message}");
             assert!(stx.world.verifying_keys.get(&id).is_none());
         });
-        #[cfg(feature = "zk-stark")]
         world_test!(register_vk_rejects_tiny_stark_key_with_huge_declared_inner_length {
             original_alice_state_transaction!(state, block, state_block, stx);
             grant_manage_verifying_keys(&mut stx);
@@ -32323,8 +32818,8 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             original_alice_state_transaction!(state, block, state_block, stx);
             grant_manage_verifying_keys(&mut stx);
             stx.apply();
-            for (label_index, label) in PrivacyProtocolIdV1::ALL
-                .map(PrivacyProtocolIdV1::canonical_label)
+            for (label_index, label) in PrivacyRuntimeProtocolIdV1::ALL
+                .map(PrivacyRuntimeProtocolIdV1::canonical_label)
                 .into_iter()
                 .enumerate()
             {
@@ -33342,6 +33837,91 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             instruction.expect_execute(&ALICE_ID, &mut retry, "fresh local attempt admits the same schedule");
             assert!(!retry.is_execution_deferred());
         });
+        world_test!(set_parameter_rejects_noncanonical_lane_committees_without_mutation {
+            use iroha_data_model::sumeragi_lanes::{
+                SumeragiFixedLane, SumeragiLaneAutoscale, SumeragiLaneMember,
+                SumeragiLanePolicy,
+            };
+            use iroha_model_base::peer::PeerId;
+
+            blank_state_transaction!(state, block, state_block, stx);
+            let mut committee = (1..=7)
+                .map(|seed| {
+                    let key = KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal);
+                    SumeragiLaneMember {
+                        peer: PeerId::new(key.public_key().clone()),
+                        pop: iroha_crypto::bls_normal_pop_prove(key.private_key()).unwrap(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            committee.sort_by(|left, right| left.peer.cmp(&right.peer));
+            let mut valid = SumeragiLanePolicy::for_chain(
+                stx.world.parameters.get().sumeragi.clone(),
+                iroha_sumeragi::availability::recommended_data_availability_layout(),
+            );
+            valid.fixed.push(SumeragiFixedLane {
+                lane: LaneId::new(2),
+                dataspace: DataSpaceId::UNIVERSAL,
+                committee: committee[..4].to_vec(),
+            });
+            valid.autoscale = Some(SumeragiLaneAutoscale {
+                min_lane: LaneId::new(16),
+                max_lane_exclusive: LaneId::new(32),
+                dataspace: DataSpaceId::UNIVERSAL,
+                committee_size: 4,
+                per_lane_target_tps: 500,
+                window: 32,
+                scale_out_permille: 750,
+                scale_in_permille: 300,
+                cooldown: 64,
+            });
+            SetParameter::new(Parameter::Custom(valid.clone().into_custom_parameter()))
+                .expect_execute(&ALICE_ID, &mut stx, "canonical four-member policy installs");
+            let retained_parameters = stx.world.parameters.get().clone();
+            let retained_lanes = norito::encode_canonical(stx.world.sumeragi_lanes()).unwrap();
+            let retained_internal_events = stx.world.internal_event_buf.clone();
+            let retained_external_events = stx.world.external_event_buf.clone();
+            for mutation in 0..6 {
+                let mut invalid = valid.clone();
+                // A silently accepted input would replace an independently changed field.
+                invalid.stall_window += 1;
+                match mutation {
+                    0 => invalid.fixed[0].committee.swap(0, 1),
+                    1 => invalid.fixed[0].committee.reverse(),
+                    2 => invalid.fixed[0].committee = committee[..3].to_vec(),
+                    3 => invalid.fixed[0].committee = committee[..5].to_vec(),
+                    4 => invalid.autoscale.as_mut().unwrap().committee_size = 3,
+                    5 => invalid.autoscale.as_mut().unwrap().committee_size = 5,
+                    _ => unreachable!(),
+                }
+                // Ordering/geometry is the only invalid property: every supplied PoP is real.
+                for member in &invalid.fixed[0].committee {
+                    iroha_crypto::bls_normal_pop_verify(member.peer.public_key(), &member.pop)
+                        .unwrap();
+                }
+                let error = SetParameter::new(Parameter::Custom(invalid.into_custom_parameter()))
+                    .expect_execute_err(&ALICE_ID, &mut stx, "invalid pinned committee must reject");
+                let InstructionExecutionError::InvalidParameter(
+                    InvalidParameterError::SmartContract(message),
+                ) = &error else {
+                    panic!("expected a typed lane-policy parameter rejection, got {error:?}");
+                };
+                assert!(message.contains("invalid Sumeragi lane policy"), "{message}");
+                assert!(message.contains("3f + 1"), "{message}");
+                assert_eq!(*stx.world.parameters.get(), retained_parameters);
+                assert_eq!(norito::encode_canonical(stx.world.sumeragi_lanes()).unwrap(), retained_lanes);
+                assert_eq!(stx.world.internal_event_buf, retained_internal_events);
+                assert_eq!(stx.world.external_event_buf, retained_external_events);
+                assert!(!stx.is_execution_deferred());
+            }
+            // Rejected attempts neither poison the transaction nor prevent a valid successor.
+            valid.fixed[0].committee = committee;
+            valid.autoscale.as_mut().unwrap().committee_size = 7;
+            let successor = valid.into_custom_parameter();
+            SetParameter::new(Parameter::Custom(successor.clone()))
+                .expect_execute(&ALICE_ID, &mut stx, "canonical seven-member successor installs");
+            assert_eq!(stx.world.parameters.get().custom().get(&successor.id), Some(&successor));
+        });
         world_test!(set_parameter_rejects_heap_limits_outside_the_abi_window {
             assert_eq!(
                 iroha_data_model::parameter::system::IVM_HEAP_MAX_BYTES,
@@ -34256,7 +34836,6 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             let msg = smart_contract_error_message(err);
             assert_contains!(msg, "vk_len", "unexpected msg: {msg}");
         });
-        #[cfg(feature = "zk-stark")]
         world_test!(update_vk_rejects_mixed_case_stark_curve {
             original_blank_state_transaction!(state, block, state_block, stx);
             grant_alice_account_permission(&mut stx, "CanManageVerifyingKeys", "grant manage vk");

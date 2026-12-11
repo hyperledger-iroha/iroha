@@ -50,7 +50,7 @@ expected_hash_file = "genesis.expected_hash"
 # block_gossip_size = 4  # fanout cap for block-sync gossip (peer samples and block-sync updates)
 # peer_gossip_period_ms = 1_000   # clamped to >= 100ms
 # peer_gossip_max_period_ms = 30_000 # clamped to >= peer_gossip_period_ms
-# transaction_gossip_period_ms = 1_000  # clamped to >= 100ms
+# transaction_gossip_period_ms = 1_000  # positive millisecond interval (zero uses 100 ms)
 # transaction_gossip_resend_ticks = 3   # resend after N gossip periods
 # transaction_gossip_size = 500 # Maximum transactions sent or accepted in one gossip batch (canonical ceiling: 512).
 # transaction_gossip_public_target_cap = 16        # public-lane fanout cap (null = broadcast)
@@ -223,6 +223,15 @@ expected_hash_file = "genesis.expected_hash"
 # capacity = 262144
 # capacity_per_user = 16384
 # transaction_time_to_live_ms = 86_400_000 # 1 day
+
+## Signerless anonymous ballots (Parliament) have their own queue partition. These bounds are
+## local back-pressure only and are separate from `capacity` and `max_retained_bytes` above.
+# [queue.anonymous_ballots]
+# pending_limit = 1024                 # verified ballots kept resident
+# max_retained_bytes = 335_544_320     # retained memory budget of resident ballots (320 MiB)
+# verifier_concurrency = 2             # ballot proofs verified at once
+# verification_rate_per_sec = 8        # proof verifications started per second, all sources
+# verification_burst = 16              # proof verifications started in one burst
 
 # Local diagnostic resources only. Native proof limits are chain policy
 # (the committed `zk_validity_policy_v1` parameter).

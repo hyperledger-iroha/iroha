@@ -4,6 +4,12 @@ This crate bundles the Norito serialization core along with optional
 procedural macros. Norito includes a CRC64-XZ integrity checksum with
 portable and hardware-accelerated implementations (x86_64 CLMUL, aarch64 PMULL).
 
+Fixed-width numeric I/O uses stack buffers, `read_exact`, and the standard
+library's `from_le_bytes`/`to_le_bytes`. Payload implementations write numeric
+bytes through `Encoder::write_all`; Norito exposes no general byte-order traits.
+Header validation remains field ordered, and incomplete fields fail with an I/O
+error without allocating from an untrusted declared length.
+
 ## Derive macros
 
 The companion crate `norito_derive` houses Norito's procedural macros and is
@@ -100,6 +106,39 @@ compression, and columnar-layout micro-benchmarks.
 
 - `ncb_sink_vs_vec`: compares NCB encoders using a simple `Vec<u8>` growth pattern vs the internal `ByteSink` with aligned growth and coalesced writes.
   Run: `cargo bench -p norito --bench ncb_sink_vs_vec`.
+- `cargo bench -p norito --bench crc64_simd -- rpc_` measures payload checksums
+  and complete frame validation across the checked-in RPC transaction fixtures.
+- `cargo bench -p norito --bench ncb_combo -- combo_name_selection` measures
+  columnar encoding with short repeated, long repeated or unique names, and
+  reports the encoded size. The half-distinct case uses 1,024 rows and 512 long labels.
+- `cargo bench -p norito --features bench-internal --bench ncb_vs_aos -- adaptive_u64_str_bool`
+  measures three-column string encoding for sequential and widely separated IDs
+  across six 1,024-row workloads. It prints the encoded size of each workload.
+- `cargo bench -p norito --features bench-internal --bench ncb_vs_aos -- four_column_byte_rows`
+  compares forced NCB and adaptive encoding for 1,024 byte rows with nearby or
+  widely spaced integer values. It reports the encoded byte lengths and tags.
+- `cargo bench -p norito --features bench-internal --bench ncb_vs_aos -- aos_string_rows`
+  measures encoding and decoding of three- and four-column AoS bodies with
+  text or byte fields at 8, 64 and 1,024 rows.
+- `cargo bench -p iroha_data_model --features norito/node-codec --bench chain_wire -- history_archive`
+  prints compressed archive sizes and measures adaptive encoding for the signed RPC
+  transactions, the pinned three-block history, and the archived Taira genesis.
+  The benchmark also measures batching records into an ordinary Norito vector and
+  checks each restored record against its original versioned wire. A batch is
+  read as a unit. Kura persists the canonical `SignedBlockWire` for each block.
+  The `_storage_encode` cases measure individually encoded dense storage frames.
+  The `_storage_read` and `_individual_read` cases each decode one record per
+  iteration from the storage and adaptive frames respectively.
+  The same benchmark accepts the filters `rpc_versioned_decode` and
+  `taira_genesis_wire_decode` for end-to-end canonical decoding.
+
+`examples/codec_cpu_profile.rs` reports binary encode, decode and
+`decode_canonical` cost per operation in thread CPU time, which stays
+meaningful on a loaded machine where wall-clock benchmarks do not. It covers a
+flat record, a small record with a 128-bit field, a nested block of signed
+records and a block whose transactions carry instructions as nested frames,
+the way `InstructionBox` does.
+Run: `cargo run --release -p norito --example codec_cpu_profile`.
 
 ## Codec features
 
@@ -145,10 +184,50 @@ Norito auto-detects available hardware and applies heuristics to pick the best
 path while keeping outputs deterministic:
 
 - `to_bytes_auto(&T) -> Vec<u8>`: adaptively selects compression (None/CPU zstd/GPU zstd)
-  based on payload size and hardware availability. The on-wire format remains the
-  same; only the `compression` header byte differs. Layout flags remain the
+  based on payload size and hardware availability. After a compression attempt,
+  it emits zstd only if the complete frame is smaller, counting plain-frame padding. Layout flags remain the
   compact v1 default (`COMPACT_LEN`, `0x02`) unless explicitly set and framed
   by the caller.
+- `norito::to_storage_bytes(&value)?` writes one dense, self-contained archive
+  for point reads. Read it with `norito::decode_from_bytes::<T>(&record)?`.
+  Each frame includes its layout, schema and checksum. Compression-enabled
+  builds try level-6 CPU zstd and keep the plain payload when it costs less
+  or the same.
+- For indexed block exports, pass the original signed wires to
+  `norito::wire_archive::write`. Open the file with
+  `norito::wire_archive::WireArchive::open` and use
+  `read(ordinal, max_wire_len)` to retrieve the exact bytes. A lookup reads
+  one record. On a cache miss it also reads the record's dictionary and,
+  when needed, the archive's first dictionary. Each is at most 88 KiB.
+  Up to 64 neighboring records can share that prefix. The writer uses a
+  shared dictionary when it saves more bytes than separate 16-record group
+  dictionaries, counting the stored dictionaries in both totals. The reader
+  caches up to 2 MiB of decoded prefixes. The writer sizes its largest
+  dictionary so archives of up to 36 windows (2,304 blocks) fit in that cache.
+  The compression-enabled `iroha_data_model` example `block_archive` measures
+  sizes and single-block reads on directories of captured wires.
+  To favor typed reads, archive the complete frames from
+  `encode_canonical_with_layout(&block, WireLayout::Dense)`, read the selected
+  frame with `decode_from_bytes::<SignedBlock>`, and use `encode_wire()` when
+  the caller requests signed wire. The example checks restored wire equality.
+
+  On 13,941 committed blocks from 76 local banking and Mochi runs, the same
+  100 chain-local archives fell from 35,788,515 to **34,517,540 bytes**,
+  including dictionaries, indexes and footers. Every restored wire matched
+  its capture-time SHA-256 across 257,490,679 signed bytes.
+
+  The writer packs runs of length-one byte fields and lowercase hexadecimal
+  digits before dictionary training and compression. Windows where a majority
+  of records benefit use independent dictionaries. On this corpus a fresh
+  reader needs at most one dictionary and the requested record. The
+  `RecordDirectoryV1` index carries the original wire length for packed
+  records. Reads enforce that length limit and verify the restored wire's
+  checksum. Regenerate indexed exports from their original signed wires
+  when adopting this layout.
+
+  Reproduce the signed-wire and dense-frame comparison on the three-block
+  fixture with
+  `cargo run --release -p iroha_data_model --features norito/node-codec --example block_archive -- fixtures/core/first_release_history`.
 - Headerless (bare) codec: `norito::codec::encode_adaptive(&T) -> Vec<u8>` and
   `norito::codec::decode_adaptive::<T>(&[u8])` use the compact sequential v1
   layout (`flags = 0x02`). Use `encode_with_header_flags` and
@@ -157,7 +236,7 @@ path while keeping outputs deterministic:
 - CPU SIMD: CRC64 uses CLMUL (x86_64) or PMULL (aarch64) when available; JSON string escaping uses AVX2/NEON fast paths when supported, with safe scalar fallbacks.
 - GPU CRC64: with `metal-crc64`/`cuda-crc64`, `hardware_crc64` attempts the GPU helper for payloads above the configured cutoff (default 192 KiB via `NORITO_GPU_CRC64_MIN_BYTES`, helper path override via `NORITO_CRC64_GPU_LIB`), then falls back to SIMD/CPU when the helper is unavailable or returns an error. The Metal and CUDA helpers report unavailable or backend errors instead of silently computing CRC64 on the CPU when their GPU backend cannot run.
 - GPU compression: with the `gpu-compression` feature, zstd is offloaded to Metal (macOS/aarch64) or CUDA (other platforms) when a backend is present and the payload exceeds the GPU cutoff (defaults to 16 MiB); falls back to CPU otherwise. GPU helper loading is lazy: CPU/SIMD capability detection and daemon startup do not initialize the helper, so the first large compression request performs backend discovery if GPU offload is still allowed. Sampled GPU output must be a single zstd frame, then is CPU-decoded and compared with the original payload before use; a mismatch disables the backend and falls back to CPU compression. On Apple Silicon builds in this workspace, `gpuzstd_metal` is linked as a target dependency and built automatically while compiling `norito`. On Unix/Windows non-macOS paths, the workspace ships a dedicated `gpuzstd_cuda` helper crate, so `cargo build -p gpuzstd_cuda` produces `libgpuzstd_cuda.so` / `gpuzstd_cuda.dll` in-tree; Norito loads only the CUDA-named helper for CUDA mode, and the helper must pass a real compression self-test before the backend is registered. CUDA detection is helper-driven, so Norito does not require `nvidia-smi` before loading the helper. On Windows the loader locks DLL resolution down to `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` and then calls `LoadLibraryExW`. Place a trusted helper DLL alongside the Norito binaries or in `%SystemRoot%\\System32` (or add an explicit directory via `AddDllDirectory`) so it is picked up by the restricted search path. Failures to load a GPU helper emit a warning on stderr and automatically fall back to the CPU backend.
-  - Metal helper behavior: `gpuzstd_metal` runs GPU match-finding/sequence generation and uses the in-crate deterministic zstd frame encoder (Huffman/FSE + frame assembly) on the host; decode uses the in-crate frame decoder with a CPU zstd fallback for unsupported frames until GPU block decode is wired in.
+  - Metal helper behavior: `gpuzstd_metal` runs GPU match-finding/sequence generation and uses the shared `gpuzstd_codec` deterministic zstd frame encoder (Huffman/FSE + frame assembly) on the host; decode uses the shared frame decoder with a CPU zstd fallback for unsupported frames until GPU block decode is wired in. The Rust-only codec owns no backend C exports, so CUDA can share it without linking the Metal implementation.
   - CUDA helper behavior: `gpuzstd_cuda` runs CUDA match-finding/sequence generation and uses the same deterministic zstd frame encoder as the Metal helper. If the CUDA kernels are not built or no CUDA device is present, compression returns `gpu_unavailable` so Norito selects the CPU backend instead of treating a CPU-only helper as GPU acceleration. CUDA or frame-assembly errors are returned to Norito; the CUDA helper does not CPU-encode zstd frames internally.
 - Stage‑2 metadata: enabling `metal-stage2` attempts to load `libjsonstage2_metal.dylib` (falling back to scalar metadata if missing) to cache structural character kinds alongside the Stage‑1 tape.
 - Stage‑1 GPU threshold: Stage‑1 builders (Metal/CUDA) are gated by a 192 KiB default cutoff to amortize launch overhead; override with `NORITO_STAGE1_GPU_MIN_BYTES`. The Metal and CUDA Stage‑1 helpers classify quotes, backslashes, and structural characters on GPU, finalize the tape with quote-parity handling on the host, report the required tape length on no-space, and report unavailable when their GPU backend cannot run. Scalar/CPU SIMD paths remain the Norito-owned fallback and produce identical tapes.
@@ -227,27 +306,26 @@ which to derive the byte-slice default.
 ## CRC64-XZ (ECMA-182)
 
 Norito computes a CRC64-XZ checksum of each payload using the ECMA-182
-polynomial `0x42F0_E1EB_A9EA_3693` in reflected form with init/xor all ones via
-the [`crc64fast`](https://crates.io/crates/crc64fast) crate. The
-`norito::hardware_crc64` and `norito::crc64_fallback` APIs are aliases that
-provide the same optimized implementation on all platforms.
+polynomial `0x42F0_E1EB_A9EA_3693` in reflected form with init/xor all ones.
+The implementation lives in `norito::core::simd_crc64`; every entry point
+returns identical values on all platforms.
 
-Parity tests in `crates/norito/tests` ensure the checksum is stable across
-platforms.
-`0x42F0_E1EB_A9EA_3693`.
-
-- Portable paths: bitwise fallback and slicing-by-8 table updates (reflected).
-- x86_64: uses PCLMULQDQ (carry‑less multiply) with Barrett reduction when
-  available, processing 8 bytes per step with a 128→64 reduction. Selected at
-  runtime via `std::arch::is_x86_feature_detected!("pclmulqdq")` and compiled
-  under `target-feature=+pclmulqdq`.
-- aarch64: uses PMULL similarly when available, detected via
-  `std::arch::is_aarch64_feature_detected!("pmull")` and compiled under
-  `target-feature=+aes`.
-- API: `norito::hardware_crc64` chooses the best implementation at runtime;
-  `norito::crc64_fallback` provides the portable reference. For explicit
-  variants, `norito::crc64_sse42` and `norito::crc64_neon` are exported on
-  compatible targets.
+- Portable path: slicing-by-16 table updates over the reflected polynomial,
+  with tables built at compile time. `norito::crc64_fallback` always uses it
+  and is the reference that accelerated paths are checked against.
+- x86_64: with the `simd-accel` feature, folds 128-byte blocks with PCLMULQDQ
+  (carry-less multiply) in eight 16-byte lanes and finishes with a Barrett
+  reduction. It requires `pclmulqdq`, `sse2` and `sse4.1`, detected at runtime.
+- aarch64: the same kernel with PMULL, detected at runtime via
+  `std::arch::is_aarch64_feature_detected!("pmull")`.
+- Selection: the accelerated kernel is used only after a startup parity check
+  against the portable tables (including unaligned heads, tails and a
+  non-initial register); otherwise the tables are used.
+- API: `norito::hardware_crc64` chooses the best implementation at runtime
+  (including the optional GPU helpers), `norito::core::Crc64Digest` is the
+  streaming form, and `norito::core::simd_crc64::crc64_update` extends a
+  finished checksum. For explicit variants, `norito::core::crc64_sse42` and
+  `norito::core::crc64_neon` are exported on compatible targets.
 
 Parity tests in `crates/norito/tests` ensure the accelerated paths exactly
 match the fallback across random windows and known vectors.

@@ -16,6 +16,7 @@ mod compatibility_probe;
 #[path = "main/input_close.rs"]
 mod input_close;
 use input_close::spawn_input_close_shutdown;
+mod game_partition;
 /// Field-level explanation of a signed genesis policy mismatch for `--check-config`.
 mod genesis_policy_diagnostics;
 /// Iroha server command-line interface and node bootstrap entrypoint.
@@ -34,6 +35,7 @@ mod panic_recovery;
 mod peers_gossiper_topology_sync;
 /// `--check-replay`: replay a copy of the stopped node's store with this build.
 mod replay_check;
+mod runtime_checkpoint_delivery;
 /// Platform-fixed local runtime-provider broker used by the stock launcher.
 mod runtime_provider_broker;
 /// Deployment-owned runtime-provider registry boundary for the standard launcher.
@@ -42,7 +44,6 @@ pub mod runtime_provider_registry;
 #[cfg(unix)]
 #[path = "sccp_keeper.rs"]
 mod sccp_keeper;
-mod game_partition;
 mod sccp_staking_policy;
 /// Embedded Soracloud runtime-manager reconciliation.
 #[path = "soracloud_runtime.rs"]
@@ -811,7 +812,7 @@ use ivm::IVM;
 use ivm::set_banner_enabled;
 /// Detect if the current terminal supports ANSI colors.
 pub fn is_coloring_supported() -> bool {
-    supports_color::on(supports_color::Stream::Stdout).is_some()
+    iroha_config_base::terminal::supports_color(iroha_config_base::terminal::TerminalStream::Stdout)
 }
 fn default_terminal_colors_str() -> clap::builder::OsStr {
     is_coloring_supported().to_string().into()
@@ -875,6 +876,9 @@ fn startup_beep(enable_beep: bool) -> bool {
 }
 /// Iroha server CLI
 #[derive(clap::Args, Clone, Debug)]
+#[command(group(clap::ArgGroup::new("runtime_checkpoint_operation")
+    .args(["export_runtime_checkpoint", "receive_runtime_checkpoint_from"])
+    .multiple(false)))]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is an independent command-line switch"
@@ -892,12 +896,13 @@ pub struct StartupArgs {
     /// Norito JSON object instead of the `Ready`/`Pending` line.
     #[arg(long, requires = "check_config")]
     pub json: bool,
-    /// Inspect the stopped node's Kura store and newest snapshot read-only with this build's
-    /// decoders, print the result as one Norito JSON object and exit nonzero on failure.
+    /// Inspect the stopped node's Kura store read-only with this build's decoders, print its
+    /// durable tip as one Norito JSON object and exit nonzero when a block cannot be read.
     ///
     /// Takes the Kura store-root lock, so it refuses a store a running node owns. It never
     /// mutates the store and never opens runtime-only secrets (the configuration is parsed as for
-    /// `--check-config`).
+    /// `--check-config`). Whether this build restores the node's snapshot and reproduces its
+    /// blocks is `--check-replay`'s check.
     #[arg(long, conflicts_with = "check_config")]
     pub check_storage: bool,
     /// Replay a copy of the stopped node's store with this build, print the result as one Norito
@@ -910,6 +915,96 @@ pub struct StartupArgs {
     /// snapshot directory or the tiered-state directory, and never opens runtime-only secrets.
     #[arg(long, conflicts_with_all = ["check_config", "check_storage", "managed_listeners"])]
     pub check_replay: bool,
+    /// Restore the exact retained checkpoint at HEIGHT and reproduce the stopped store's
+    /// certified suffix before signing one startup-floor statement as Norito JSON.
+    ///
+    /// This explicit signing action is separate from `--check-replay`, which never signs.
+    /// It starts no live node or runtime-provider service and writes no original chain State.
+    #[arg(
+        long,
+        value_name = "HEIGHT",
+        value_parser = clap::value_parser!(u64).range(1..),
+        conflicts_with_all = [
+            "check_replay", "check_config", "check_storage", "json",
+            "managed_listeners", "managed_listener_deadline_ns",
+            "export_runtime_checkpoint", "receive_runtime_checkpoint_from",
+            "runtime_checkpoint_api_token_file", "runtime_checkpoint_output",
+            "rehearse_sorafs_repair", "repair_execution_time_ms",
+            "rehearse_taira_activation", "rehearse_taira_sponsor_stage",
+            "runtime_addition_review_request", "runtime_addition_review_output",
+            "world_payout_export_request", "world_payout_export_output",
+            "ironwood_context_export_request", "ironwood_context_export_output",
+            "require_genesis_inrou_deployment_authority"
+        ]
+    )]
+    pub attest_runtime_floor: Option<u64>,
+    /// After matched replay, export an existing checkpoint at H with certified prefix rows,
+    /// full signed genesis and H+1. The fresh output contains no transaction bodies 2..=H.
+    #[arg(long, value_name = "HEIGHT", requires_all = ["check_replay", "runtime_checkpoint_output"], conflicts_with_all = ["rehearse_sorafs_repair", "rehearse_taira_activation", "runtime_addition_review_request", "world_payout_export_request", "ironwood_context_export_request"])]
+    pub export_runtime_checkpoint: Option<u64>,
+    /// Receive an immutable checkpoint package from a Torii origin, then authenticate its
+    /// complete State and replay H+1 on a copy using this configuration's pinned genesis.
+    #[arg(long, value_name = "URL", requires = "runtime_checkpoint_output", conflicts_with_all = ["check_replay", "check_config", "check_storage", "managed_listeners", "rehearse_sorafs_repair", "rehearse_taira_activation", "runtime_addition_review_request", "world_payout_export_request", "ironwood_context_export_request"])]
+    pub receive_runtime_checkpoint_from: Option<String>,
+    /// Optional owner-private API-token file for the receive endpoint's additional token gate.
+    #[arg(
+        long,
+        value_name = "PRIVATE_FILE",
+        requires = "receive_runtime_checkpoint_from"
+    )]
+    pub runtime_checkpoint_api_token_file: Option<PathBuf>,
+    /// Fresh private output outside node/configuration stores for a transferable checkpoint.
+    #[arg(
+        long,
+        value_name = "NEW_DIRECTORY",
+        requires = "runtime_checkpoint_operation"
+    )]
+    pub runtime_checkpoint_output: Option<PathBuf>,
+    /// After successful `--check-replay`, execute this canonical signed repair transaction on
+    /// the temporary State and discard its entire overlay. Never signs or publishes a block.
+    #[arg(long, value_name = "SIGNED_TRANSACTION", requires_all = ["check_replay", "repair_execution_time_ms"])]
+    pub rehearse_sorafs_repair: Option<PathBuf>,
+    /// Exact proposed execution time for the finite signed repair transaction rehearsal.
+    #[arg(long, value_name = "UNIX_MS", requires = "rehearse_sorafs_repair")]
+    pub repair_execution_time_ms: Option<u64>,
+    /// After successful `--check-replay`, schedule and activate the exact Taira Time and Ironwood
+    /// change set on the temporary State, bootstrap the pool in this JSON file, and discard the
+    /// overlay. Uses throwaway keys; never reads a validator key for it, signs or publishes a block.
+    #[arg(long, value_name = "POOL_JSON", requires = "check_replay", conflicts_with_all = ["rehearse_sorafs_repair", "runtime_addition_review_request"])]
+    pub rehearse_taira_activation: Option<PathBuf>,
+    /// Exercise an unsigned native sponsor Stage input before and after the discarded activation.
+    #[arg(long, value_name = "PUBLIC_STAGE_JSON", requires_all = ["check_replay", "rehearse_taira_activation"], conflicts_with_all = ["rehearse_sorafs_repair", "runtime_addition_review_request", "world_payout_export_request"])]
+    pub rehearse_taira_sponsor_stage: Option<PathBuf>,
+    /// After successful `--check-replay`, schedule and activate Taira's two keyed State change
+    /// sets on the temporary State, capture the complete keyed State twice, and discard the
+    /// overlay. Reports each step's outcome or lapse reason, the keyed root, the schema digest,
+    /// both capture times and the peak bytes charged to this node's pools. Uses throwaway keys;
+    /// never reads a validator key for it, signs or publishes a block.
+    #[arg(long, requires = "check_replay", conflicts_with_all = ["export_runtime_checkpoint", "rehearse_sorafs_repair", "rehearse_taira_activation", "runtime_addition_review_request", "world_payout_export_request", "ironwood_context_export_request"])]
+    pub rehearse_taira_keyed_state: bool,
+    /// After matched `--check-replay`, inspect SoraFS authority upgrade inputs at the exact
+    /// historical cut asserted by this closed JSON request. Inspect only: no draft or signing.
+    #[arg(long, value_name = "REQUEST_JSON", requires_all = ["check_replay", "runtime_addition_review_output"], conflicts_with = "rehearse_sorafs_repair")]
+    pub runtime_addition_review_request: Option<PathBuf>,
+    /// New private directory for the historical inspection package (64 MiB maximum).
+    /// Existing destinations and paths under node stores or the configuration directory refuse.
+    /// `manifest.json` is published last; a package without it is incomplete.
+    #[arg(long, value_name = "NEW_DIRECTORY", requires_all = ["check_replay", "runtime_addition_review_request"], conflicts_with = "rehearse_sorafs_repair")]
+    pub runtime_addition_review_output: Option<PathBuf>,
+    /// After matched `--check-replay`, export an existing Fee row, complete native World and
+    /// contiguous original finality suffix selected by this closed public JSON request.
+    /// Never creates a payout, signs or publishes State. Normal config key parsing is unchanged.
+    #[arg(long, value_name = "REQUEST_JSON", requires_all = ["check_replay", "world_payout_export_output"], conflicts_with_all = ["rehearse_sorafs_repair", "rehearse_taira_activation", "runtime_addition_review_request"])]
+    pub world_payout_export_request: Option<PathBuf>,
+    /// Fresh private output directory outside node/config stores. Manifest is published last.
+    #[arg(long, value_name = "NEW_DIRECTORY", requires_all = ["check_replay", "world_payout_export_request"])]
+    pub world_payout_export_output: Option<PathBuf>,
+    /// Retain operator-only Ironwood State originals after a complete matched replay at C.
+    #[arg(long, value_name = "REQUEST_JSON", requires_all = ["check_replay", "ironwood_context_export_output"], conflicts_with_all = ["world_payout_export_request", "rehearse_sorafs_repair", "rehearse_taira_activation", "runtime_addition_review_request"])]
+    pub ironwood_context_export_request: Option<PathBuf>,
+    /// Fresh restricted directory under the original operator's private evidence parent.
+    #[arg(long, value_name = "NEW_DIRECTORY", requires_all = ["check_replay", "ironwood_context_export_request"])]
+    pub ironwood_context_export_output: Option<PathBuf>,
     /// Require this registered account to retain `SoraCloud` deployment authority
     /// after executing the exact signed genesis during offline validation.
     #[arg(long, value_name = "ACCOUNT_ID", requires = "check_config")]
@@ -1034,7 +1129,7 @@ pub enum MainError {
     IrohaStart,
     /// A supervised node subsystem failed while the daemon was running.
     IrohaRun,
-    /// `--check-storage` could not read the store or its snapshot restore dry run failed.
+    /// `--check-storage` could not read the store.
     CheckStorage,
     /// `--check-replay` could not replay the store, or a replayed block diverged or lacked its body.
     CheckReplay,
@@ -1217,22 +1312,32 @@ fn refresh_block_count_after_snapshot_load(
     block_count.0 = durable_height;
     Ok(())
 }
+#[derive(Debug, thiserror::Error)]
+enum StateRuntimeConfigurationError {
+    #[error(transparent)]
+    Pipeline(#[from] iroha_core::pipeline_validity_policy::PipelineValidityPolicyError),
+}
 fn apply_state_runtime_config_before_snapshot_auth(
     state: &mut State,
     config: &Config,
-) -> Result<(), iroha_core::pipeline_validity_policy::PipelineValidityPolicyError> {
+) -> Result<(), StateRuntimeConfigurationError> {
     // These fields are process-local execution policy and do not touch Kura-owned geometry.
-    // Settlement must be installed before replay because historical
-    // transitions resolve their deterministic execution state through
-    // `State::settlement`. This ordering is replay correctness, not a
-    // node-readiness gate.
+    // The settlement router inputs are protocol constants: nothing is
+    // installed here.
     install_node_pipeline_config(state, config)?;
     state.set_crypto(config.crypto.clone());
     state.set_oracle(config.oracle.clone());
     state.install_node_fraud_monitoring(config.fraud_monitoring.clone());
     state.set_gov(config.gov.clone());
-    state.content = config.content.clone();
-    state.set_settlement(config.settlement);
+    let ignored = state.install_node_content(config.content.clone());
+    if !ignored.is_empty() {
+        // Unreachable from a configuration file; a settings value built by hand
+        // (a tool or a test) may still hold such values.
+        iroha_logger::warn!(
+            fields = ?ignored,
+            "ignoring content limits of a hand-built settings value: the protocol fixes them"
+        );
+    }
     Ok(())
 }
 /// Install the node's local pipeline resources; validity and fees are committed.
@@ -1375,6 +1480,19 @@ fn freeze_lane_manifests_for_startup_replay(
 fn freeze_lane_compliance_for_startup_replay(
     nexus: &iroha_config::parameters::actual::Nexus,
 ) -> ReportResult<Option<Arc<LaneComplianceEngine>>, StartError> {
+    let engine = load_lane_compliance_for_startup_replay(nexus)?;
+    if let Some(engine) = &engine {
+        engine
+            .validate_active_catalog(&nexus.lane_catalog)
+            .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
+    }
+    Ok(engine)
+}
+
+/// Retain policy files once; exact checkpoint restore validates their effective catalog later.
+fn load_lane_compliance_for_startup_replay(
+    nexus: &iroha_config::parameters::actual::Nexus,
+) -> ReportResult<Option<Arc<LaneComplianceEngine>>, StartError> {
     if !nexus.compliance.enabled {
         return Ok(None);
     }
@@ -1383,9 +1501,6 @@ fn freeze_lane_compliance_for_startup_replay(
             .attach("lane compliance enabled but no policy_dir configured")
     })?;
     let engine = LaneComplianceEngine::from_directory(dir, nexus.compliance.audit_only)
-        .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
-    engine
-        .validate_active_catalog(&nexus.lane_catalog)
         .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
     Ok(Some(Arc::new(engine)))
 }
@@ -1664,21 +1779,40 @@ mod snapshot_read_error_tests {
     }
     #[test]
     fn nonempty_kura_requires_its_original_signed_genesis_body() {
+        use iroha_data_model::block::SharedSignedBlock;
         let chain = native_snapshot_count_fixture(1);
         let count = iroha_core::kura::BlockCount(1);
-        let stored = read_stored_genesis_block(
-            chain.kura(),
-            count,
-            &chain.state().view().execution_budget(),
-        )
-        .expect("read native signed genesis")
-        .expect("nonempty chain has genesis");
+        let budget = chain.state().view().execution_budget();
+        let stored = read_stored_genesis_block(chain.kura(), count, &budget)
+            .expect("read native signed genesis")
+            .expect("nonempty chain has genesis");
         assert_eq!(stored.hash(), chain.genesis().hash());
+        // Genesis execution published its graph into Kura, which the State serves as the
+        // canonical body. The certified receipt instead authenticates a separate decode of
+        // the durable frame, so it is equal in value but is not the retained graph.
+        let genesis_height = std::num::NonZeroUsize::MIN;
+        let executed = chain
+            .state()
+            .block_by_height(genesis_height)
+            .expect("read the executed genesis body")
+            .expect("the executed genesis body is retained");
         assert!(
-            iroha_data_model::block::SharedSignedBlock::ptr_eq(&stored, chain.committed(1).block(),),
+            SharedSignedBlock::ptr_eq(&stored, &executed),
             "startup must retain the original executed genesis graph"
         );
+        assert_eq!(chain.committed(1).block().as_ref(), stored.as_ref());
         assert!(stored.belongs_to(&chain.state().ivm_execution_budget()));
+        // Without the retained graph, startup decodes the same durable genesis frame.
+        drop((stored, executed));
+        chain
+            .kura()
+            .forget_cached_block_for_testing(genesis_height)
+            .expect("forget the retained genesis graph");
+        let cold = read_stored_genesis_block(chain.kura(), count, &budget)
+            .expect("read the durable native signed genesis")
+            .expect("the durable genesis frame remains");
+        assert_eq!(cold.as_ref(), chain.committed(1).block().as_ref());
+        assert!(cold.belongs_to(&chain.state().ivm_execution_budget()));
         let missing = Kura::blank_kura_for_testing();
         assert!(
             read_stored_genesis_block(&missing, count, &chain.state().view().execution_budget())
@@ -2034,6 +2168,39 @@ fn validate_reputation_archive_presence(
         }
     }
 }
+fn provider_ingest_archive_start_report(
+    error: sorafs_provider_ingest_finalized_query::ProviderIngestFinalizedArchiveStartupErrorV1,
+) -> Report<StartError> {
+    use iroha_core::query::provider_ingest_finalized::ProviderIngestFinalizedArchiveErrorV1 as Cause;
+    use sorafs_provider_ingest_finalized_query::ProviderIngestFinalizedArchiveStartupErrorV1 as Startup;
+
+    // These protocol failures contain only public network identities, heights and bounds.
+    // Other native causes can carry filesystem paths or underlying I/O and codec text.
+    let report = match &error {
+        Startup::Archive { source, .. }
+            if matches!(
+                source.as_ref(),
+                Cause::ArchiveCoverageGap { .. }
+                    | Cause::ArchiveAheadOfKura { .. }
+                    | Cause::ArchiveKuraTipLagExceeded { .. }
+                    | Cause::FinalizedFork { .. }
+                    | Cause::PredecessorSubstitution { .. }
+            ) =>
+        {
+            Report::new(error).change_context(StartError::StartP2p)
+        }
+        Startup::KuraBoundary { .. } => Report::new(StartError::StartP2p)
+            .attach(
+                "finalized provider-ingest startup could not read the exact durable Kura boundary",
+            )
+            .attach_opaque(error),
+        _ => Report::new(StartError::StartP2p)
+            .attach(error.to_string())
+            .attach_opaque(error),
+    };
+    report.attach("failed to qualify the daemon-owned finalized provider-ingest archive before Sumeragi startup")
+}
+
 fn validate_provider_ingest_archive_presence(
     runtime_enabled: bool,
     archive_present: bool,
@@ -2359,9 +2526,12 @@ impl Iroha {
             lifetime,
             listeners,
         } = prepared;
-        let (p2p_listener, torii_listener) = match listeners {
-            Some(listeners) => (Some(listeners.p2p), Some(listeners.torii)),
-            None => (None, None),
+        let managed_launch = listeners.is_some();
+        let (p2p_listener, torii_listener, managed_startup_deadline) = match listeners {
+            Some((listeners, deadline)) => {
+                (Some(listeners.p2p), Some(listeners.torii), Some(deadline))
+            }
+            None => (None, None, None),
         };
         let PreparedNative {
             mut config,
@@ -2378,7 +2548,7 @@ impl Iroha {
             frozen_startup_lane_manifests,
             frozen_startup_lane_compliance,
             expected_network_id,
-            snapshot_writer_key,
+            snapshot_maker,
             snapshot_read_buffer_budget,
             events_sender,
             startup_trace_started_at,
@@ -3191,7 +3361,7 @@ impl Iroha {
                 telemetry_profile.metrics_enabled(),
             )
             .change_context(StartError::StartTorii)
-            .attach("register authoritative Kura resource telemetry before serving diagnostics")?;
+            .attach("register authoritative Kura resource and IVM telemetry before serving diagnostics")?;
             supervisor.monitor(child);
             telemetry
         };
@@ -3241,6 +3411,32 @@ impl Iroha {
             iroha_torii::MaybeTelemetry::from_profile(Some(telemetry.clone()), telemetry_profile);
         #[cfg(not(feature = "telemetry"))]
         let torii_telemetry = iroha_torii::MaybeTelemetry::from_profile(None, telemetry_profile);
+        let sorafs_storage_config = if emergency_fast {
+            sorafs_node::config::StorageConfig::builder()
+                .enabled(false)
+                .build()
+        } else {
+            sorafs_node::config::StorageConfig::from(&config.torii.sorafs_storage)
+        };
+        let sorafs_provider_ingest_checkpoint_runtime = sorafs_provider_ingest_preflight
+            .as_ref()
+            .map(sorafs_provider_ingest_runtime::QualifiedProviderIngestRuntimeAdaptersV1::checkpoint_runtime);
+        let prepared_provider_ingest_outbox = sorafs_provider_ingest_checkpoint_runtime
+            .map(|runtime| {
+                sorafs_node::PreparedProviderIngestOutboxV1::open(&sorafs_storage_config, runtime)
+                    .map_err(|error| Report::new(StartError::StartTorii).attach(format!(
+                        "failed to authenticate provider-ingest outbox before archive reconciliation: {error}"
+                    )))
+            })
+            .transpose()?;
+        // The owner exposes no mutation and is not cloneable. These pins cannot
+        // change until the exact outbox moves into NodeHandle after reconciliation.
+        let provider_ingest_startup_pins = prepared_provider_ingest_outbox.as_ref()
+            .map(sorafs_node::PreparedProviderIngestOutboxV1::active_admission_cursors)
+            .transpose()
+            .map_err(|error| Report::new(StartError::StartTorii).attach(format!(
+                "failed to authenticate pending provider-ingest admission anchors: {error}"
+            )))?;
         let mut prepared_sorafs_provider_ingest_archive = if emergency_fast {
             None
         } else if let Some(provider_ingest_config) =
@@ -3263,15 +3459,16 @@ impl Iroha {
                         &config.kura.store_dir.resolve_relative_path(),
                         &state,
                         &kura,
+                        provider_ingest_startup_pins.as_deref().ok_or_else(|| {
+                            Report::new(StartError::StartP2p).attach(
+                                "enabled provider ingest requires its owned outbox before archive reconciliation",
+                            )
+                        })?,
                         runtime_deps
                             .sorafs_provider_ingest_retention_authority
                             .clone(),
                     )
-                    .map_err(|error| {
-                        Report::new(StartError::StartP2p).attach(format!(
-                            "failed to qualify the daemon-owned finalized provider-ingest archive before Sumeragi startup: {error}"
-                        ))
-                    })?;
+                    .map_err(provider_ingest_archive_start_report)?;
             if let Some(retention) = prepared.retention_authority() {
                 iroha_logger::info!(
                     authority_handle = retention.authority().handle(),
@@ -3508,6 +3705,7 @@ impl Iroha {
                 Some(handle)
             }
         };
+        let da_relay_period = config.transaction_gossiper.da_relay_period();
         let tx_gossiper = if emergency_fast {
             iroha_logger::warn!(
                 "emergency Fast startup did not launch the transaction-gossip actor"
@@ -3541,19 +3739,27 @@ impl Iroha {
             supervisor.monitor(child);
             tx_gossiper
         };
+        // Native service commissioning can itself need a transaction committed by the peers.
+        let (torii_started, relay_task) = network_relay::NetworkRelay {
+            state: Arc::clone(&state),
+            local_peer: config.common.trusted_peers.value().myself.id().clone(),
+            da_relay_period,
+            tx_gossiper,
+            peers_gossiper,
+            network: network.clone(),
+            streaming: streaming.clone(),
+            low_priority_ingress: network_relay::LowPriorityIngressLimiter::from_config(
+                &config.network,
+            ),
+            emergency_fast,
+        }
+        .commission(managed_launch, supervisor.shutdown_signal());
+        supervisor.monitor(task::spawn(relay_task));
         if let Some(handle) = sumeragi.as_ref() {
-            let maker = snapshot_writer_key.and_then(|key| {
-                SnapshotMaker::from_config(
-                    &config.snapshot,
-                    Arc::clone(&state),
-                    key,
-                    snapshot_read_buffer_budget.clone(),
-                )
-            });
             // Storage maintenance is authorized only by completed native recovery.
             // A failed consensus owner revokes further snapshot publication.
             supervisor.monitor(SnapshotMaker::start(
-                maker,
+                snapshot_maker,
                 Arc::clone(&state),
                 handle.startup_recovery(),
                 supervisor.shutdown_signal(),
@@ -3568,13 +3774,6 @@ impl Iroha {
                 ),
             );
         }
-        let sorafs_storage_config = if emergency_fast {
-            sorafs_node::config::StorageConfig::builder()
-                .enabled(false)
-                .build()
-        } else {
-            sorafs_node::config::StorageConfig::from(&config.torii.sorafs_storage)
-        };
         let sorafs_repair_config = if emergency_fast {
             sorafs_node::config::RepairConfig::default()
         } else {
@@ -3770,9 +3969,6 @@ impl Iroha {
         let sorafs_provider_ingest_config = (!emergency_fast)
             .then(|| config.torii.sorafs_storage.provider_ingest_runtime.clone())
             .flatten();
-        let sorafs_provider_ingest_checkpoint_runtime = sorafs_provider_ingest_preflight
-            .as_ref()
-            .map(sorafs_provider_ingest_runtime::QualifiedProviderIngestRuntimeAdaptersV1::checkpoint_runtime);
         let sorafs_por_finalized_replay_archive =
             runtime_deps.sorafs_por_finalized_replay_archive.clone();
         let mut sorafs_gateway_compliance_feed_transport = runtime_deps
@@ -3862,8 +4058,8 @@ impl Iroha {
             sorafs_runtime_deps
         };
         let sorafs_runtime_deps =
-            if let Some(runtime) = sorafs_provider_ingest_checkpoint_runtime.as_ref() {
-                sorafs_runtime_deps.with_provider_ingest_checkpoint_runtime(Arc::clone(runtime))
+            if let Some(outbox) = prepared_provider_ingest_outbox {
+                sorafs_runtime_deps.with_prepared_provider_ingest_outbox(outbox)
             } else {
                 sorafs_runtime_deps
             };
@@ -4080,6 +4276,22 @@ impl Iroha {
                 ))
             })?;
             supervisor.monitor(child);
+            let retention_worker = prepared_sorafs_provider_ingest_archive
+                .as_ref()
+                .ok_or_else(|| {
+                    Report::new(StartError::StartTorii).attach(
+                        "enabled SoraFS provider-ingest runtime has no archive to keep below its capacity bounds",
+                    )
+                })?
+                .start_retention_worker(
+                    sorafs_node::NodeHandle::clone(
+                        sorafs_node
+                            .as_ref()
+                            .expect("provider ingest is disabled during emergency Fast startup"),
+                    ),
+                    supervisor.shutdown_signal(),
+                );
+            supervisor.monitor(retention_worker);
             Some(handle)
         } else {
             None
@@ -4281,9 +4493,9 @@ impl Iroha {
                 stream_token_reputation_delivery,
             )
             .map_err(|error| {
-                Report::new(StartError::StartTorii).attach(format!(
-                    "failed to initialise qualified stream-token gateway admission: {error:#}"
-                ))
+                Report::new(error)
+                    .change_context(StartError::StartTorii)
+                    .attach("failed to initialise qualified stream-token gateway admission")
             })?
         };
         if let Some(capture) = sorafs_stream_token_admission_capture.as_ref() {
@@ -4564,14 +4776,30 @@ impl Iroha {
             )
         });
         let musubi_publication_factory =
-            musubi_publication_service::stock_installation::select_factory(
+            musubi_publication_service::stock_installation::select_factory_at_startup(
                 &config.musubi_publication,
                 musubi_publication_context.as_ref(),
                 shared_sorafs_cache.clone(),
                 musubi_publication_factory,
                 emergency_fast,
-            )
+                managed_startup_deadline,
+                supervisor.shutdown_signal(),
+            ).await
             .map_err(|error| Report::new(StartError::StartTorii).attach(error))?;
+        let runtime_checkpoint_package = if config.torii.runtime_checkpoint.package_dir.is_some() {
+            let source_config = config.torii.runtime_checkpoint.clone();
+            let source_chain = state.chain_id_ref().clone();
+            let source_network = *state.network_id_ref();
+            let minimum_height = state.kura().history_boundary().map(|boundary| boundary.height);
+            tokio::task::spawn_blocking(move || {
+                runtime_checkpoint_delivery::load(&source_config, &source_chain, source_network, minimum_height)
+            })
+            .await
+            .map_err(|error| Report::new(StartError::StartTorii).attach(error))?
+            .map_err(|error| Report::new(StartError::StartTorii).attach(error))?
+        } else {
+            None
+        };
         let (private_settlement_availability_signer, private_settlement_phase_signer) =
             private_settlement_signers_from_node_key(&config.common.key_pair)?;
         // Keep the late by-value builder scratch in a separate synchronous call frame
@@ -4581,7 +4809,23 @@ impl Iroha {
         let runtime_deps = iroha_torii::ToriiRuntimeDeps::new(build_identity, torii_telemetry)
             .with_torii_proxy_bridge_signer(config.common.key_pair.clone())
             .with_runtime_attestation_signer(config.common.key_pair.clone())
+            .with_runtime_checkpoints(
+                iroha_core::snapshot::checkpoints::SnapshotCheckpoints::from_config(
+                    &config.snapshot,
+                    config
+                        .snapshot
+                        .verification_public_key
+                        .clone()
+                        .unwrap_or_else(|| config.common.key_pair.public_key().clone()),
+                    snapshot_read_buffer_budget.clone(),
+                ),
+            )
             .with_vpn_relay_trust(vpn_relay_trust);
+        let runtime_deps = if let Some(package) = runtime_checkpoint_package {
+            runtime_deps.with_runtime_checkpoint_package(package)
+        } else {
+            runtime_deps
+        };
         let runtime_deps = runtime_deps
             .with_private_settlement_availability_signer(private_settlement_availability_signer)
             .with_private_settlement_phase_signer(private_settlement_phase_signer);
@@ -4832,20 +5076,7 @@ impl Iroha {
             }),
             OnShutdown::Wait(Duration::from_secs(5)),
         ));
-        let network_relay_shutdown = supervisor.shutdown_signal();
-        supervisor.monitor(task::spawn(
-            network_relay::NetworkRelay {
-                tx_gossiper,
-                peers_gossiper,
-                network: network.clone(),
-                streaming: streaming.clone(),
-                low_priority_ingress: network_relay::LowPriorityIngressLimiter::from_config(
-                    &config.network,
-                ),
-                emergency_fast,
-            }
-            .run(network_relay_shutdown),
-        ));
+        let _ = torii_started.send(());
         // Observer nodes are configured with `NodeRole::Observer`; Sumeragi suppresses
         // local consensus emissions in that case, so observers follow the chain and
         // serve queries without proposing or voting. Validators retain the full duties.
@@ -5356,11 +5587,17 @@ fn genesis_public_key_from_genesis_block(
     let first = block.external_transactions().next().ok_or_else(|| {
         Report::new(StartError::InitKura).attach("stored genesis block contains no transactions")
     })?;
-    let authority = first.authority();
-    authority.try_signatory().cloned().ok_or_else(|| {
-        Report::new(StartError::InitKura)
-            .attach("stored genesis transaction authority is not a single-key account")
-    })
+    // The genesis key is the first transaction's single-key authority witness once that witness
+    // binds the transaction's authority (`specs/account_id_commitment.md` section 6.10); no key
+    // is read from the account ID. `bound_authority_witness` runs steps W1 to W4 of section 5.3.
+    first
+        .bound_authority_witness()
+        .ok()
+        .and_then(|bound| bound.view().single_public_key().ok())
+        .ok_or_else(|| {
+            Report::new(StartError::InitKura)
+                .attach("stored genesis transaction authority is not a single-key account")
+        })
 }
 fn genesis_account(public_key: PublicKey) -> Account {
     let genesis_account_id = AccountId::new(public_key);
@@ -5449,6 +5686,83 @@ mod genesis_key_tests {
         let derived =
             genesis_public_key_from_genesis_block(&genesis_block.0).expect("derive genesis pubkey");
         assert_eq!(&derived, keypair.public_key());
+    }
+    #[test]
+    fn genesis_pubkey_requires_a_bound_single_key_first_witness() {
+        use iroha_data_model::{
+            account::{MultisigMember, MultisigPolicy},
+            transaction::FeePaymentIntent,
+        };
+        let keypair = KeyPair::random();
+        let unsigned = |authority: AccountId| {
+            TransactionBuilder::new_genesis(
+                authority,
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([iroha_data_model::isi::Log::new(
+                iroha_data_model::Level::INFO,
+                "genesis".to_owned(),
+            )])
+        };
+        let genesis = |transaction: SignedTransaction| {
+            SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None)
+        };
+        let single = genesis(
+            unsigned(AccountId::new(keypair.public_key().clone())).sign(keypair.private_key()),
+        );
+        let first = single
+            .external_transactions()
+            .next()
+            .expect("one transaction");
+        assert!(first.bound_authority_witness().is_ok());
+        assert_eq!(
+            &genesis_public_key_from_genesis_block(&single).expect("bound single-key witness"),
+            keypair.public_key()
+        );
+        // A multisig witness over the same key binds its authority but has no single key. The
+        // transaction is signed by its one member under the policy that controls the authority;
+        // the key derivation never verifies that signature.
+        let member = MultisigMember::new(keypair.public_key().clone(), 1).expect("valid member");
+        let policy = MultisigPolicy::new(1, vec![member]).expect("policy");
+        let multisig = genesis(
+            unsigned(AccountId::new_multisig(policy.clone()))
+                .sign_multisig_with_policy(&policy, [keypair.private_key()]),
+        );
+        let first = multisig
+            .external_transactions()
+            .next()
+            .expect("one transaction");
+        assert!(first.bound_authority_witness().is_ok());
+        let error = genesis_public_key_from_genesis_block(&multisig)
+            .expect_err("a multisig first witness names no genesis key");
+        assert!(matches!(error.current_context(), StartError::InitKura));
+        assert!(
+            format!("{error:?}").contains("is not a single-key account"),
+            "unexpected diagnostic: {error:?}"
+        );
+        // `with_authority` keeps the carried witness: a first transaction whose witness is
+        // another account's key does not bind its authority and names no genesis key.
+        let other = KeyPair::random();
+        let foreign = genesis(
+            unsigned(AccountId::new(keypair.public_key().clone()))
+                .sign(keypair.private_key())
+                .with_authority(AccountId::new(other.public_key().clone())),
+        );
+        let first = foreign
+            .external_transactions()
+            .next()
+            .expect("one transaction");
+        assert!(matches!(
+            first.bound_authority_witness(),
+            Err(iroha_data_model::transaction::signed::TransactionSignatureError::AuthorityWitnessMismatch)
+        ));
+        let error = genesis_public_key_from_genesis_block(&foreign)
+            .expect_err("a witness that does not bind names no genesis key");
+        assert!(matches!(error.current_context(), StartError::InitKura));
+        assert!(
+            format!("{error:?}").contains("is not a single-key account"),
+            "unexpected diagnostic: {error:?}"
+        );
     }
     #[test]
     fn genesis_domain_owner_matches_genesis_authority() {
@@ -5762,9 +6076,35 @@ fn fastpq_metal_overrides_from_config(
         debug_enum: config.metal_debug_enum,
     }
 }
+/// Apply IVM native worker stack sizes and publish the applied settings to telemetry.
+fn apply_ivm_stack_sizes(scheduler_bytes: usize, prover_bytes: usize) -> ivm::StackSizeOutcome {
+    let outcome = ivm::apply_stack_sizes(scheduler_bytes, prover_bytes);
+    iroha_telemetry::metrics::record_stack_limits(ivm_stack_settings_snapshot(outcome));
+    outcome
+}
+/// Telemetry record of applied native stack sizes and the fixed V1 guest stack policy.
+fn ivm_stack_settings_snapshot(
+    outcome: ivm::StackSizeOutcome,
+) -> iroha_telemetry::metrics::StackSettingsSnapshot {
+    let guest_policy = ivm::IvmStackPolicy::V1;
+    iroha_telemetry::metrics::StackSettingsSnapshot {
+        requested_scheduler_bytes: outcome.requested_scheduler_bytes as u64,
+        requested_prover_bytes: outcome.requested_prover_bytes as u64,
+        requested_guest_bytes: guest_policy.maximum_stack_bytes(),
+        scheduler_bytes: outcome.scheduler_bytes as u64,
+        prover_bytes: outcome.prover_bytes as u64,
+        guest_bytes: guest_policy.maximum_stack_bytes(),
+        scheduler_clamped: outcome.scheduler_clamped,
+        prover_clamped: outcome.prover_clamped,
+        guest_clamped: false,
+        pool_fallback_total: 0,
+        budget_hit_total: 0,
+        gas_to_stack_multiplier: guest_policy.bytes_per_gas(),
+    }
+}
 /// Apply concurrency settings (IVM scheduler + Rayon) derived from configuration.
-fn apply_concurrency_config(concurrency: &iroha_config::parameters::actual::Concurrency) {
-    let stack_outcome = ivm::apply_stack_sizes(
+fn apply_concurrency_config(concurrency: &iroha_config::parameters::actual::Concurrency) -> usize {
+    let stack_outcome = apply_ivm_stack_sizes(
         concurrency.scheduler_stack_bytes,
         concurrency.prover_stack_bytes,
     );
@@ -5787,7 +6127,6 @@ fn apply_concurrency_config(concurrency: &iroha_config::parameters::actual::Conc
         if max == 0 { None } else { Some(max) },
     );
     let (effective_min, _effective_max) = ivm::parallel::default_scheduler_limits();
-    println!("{}", scheduler_banner_line(effective_min));
     if concurrency.rayon_global_threads > 0
         && let Err(err) = ivm::init_global_rayon(concurrency.rayon_global_threads)
     {
@@ -5798,6 +6137,7 @@ fn apply_concurrency_config(concurrency: &iroha_config::parameters::actual::Conc
             "Failed to set IVM Rayon global pool with the requested stack size; using existing pool"
         );
     }
+    effective_min
 }
 /// Create the missing node-local identities, then check the custody of the `<data_dir>/secrets/`
 /// key files the configuration parser may read ([`node_secrets::create_local_identities`],
@@ -6019,15 +6359,22 @@ fn read_config_and_genesis_with_filesystem_space(
     // stdout reserved for its single result, and leave scheduler setup to the real
     // daemon startup path.
     if !args.startup.check_config && !args.startup.check_storage {
-        if config.kura.init_mode == InitMode::Fast {
+        let core_count = if config.kura.init_mode == InitMode::Fast {
             // Fast constructs one inert State VM for structural completeness. Cap
             // that VM at one minimum-stack worker and leave the global Rayon pool
             // uninitialized; no contract or proof route is available in this mode.
-            let _ = ivm::apply_stack_sizes(ivm::MIN_STACK_BYTES, ivm::MIN_STACK_BYTES);
+            let _ = apply_ivm_stack_sizes(ivm::MIN_STACK_BYTES, ivm::MIN_STACK_BYTES);
             ivm::set_scheduler_thread_limits(Some(1), Some(1));
-            println!("{}", scheduler_banner_line(1));
+            1
         } else {
-            apply_concurrency_config(&config.concurrency);
+            apply_concurrency_config(&config.concurrency)
+        };
+        let banner = scheduler_banner_line(core_count);
+        if args.startup.check_replay || args.startup.attest_runtime_floor.is_some() {
+            // Offline replay and explicit floor signing reserve stdout for one JSON result.
+            eprintln!("{banner}");
+        } else {
+            println!("{banner}");
         }
     }
     // Apply Norito settings immediately so subsequent Norito decode/encode (e.g., genesis)
@@ -8249,6 +8596,17 @@ fn run_main_with_config_guard(
                 |path| format!("config path is specified by `--config` arg: {}", path.display()),
             )
         })?;
+    // A genesis signed before genesis authored its policies keeps the crypto and staking
+    // policy its configuration committed; install it before genesis or State reads it.
+    if let Some(legacy) = config.nexus.legacy_genesis.as_ref() {
+        iroha_core::state::install_legacy_genesis_policies(
+            iroha_core::state::LegacyGenesisPolicies {
+                crypto: legacy.crypto.policy.clone(),
+                staking: legacy.staking.policy.clone(),
+            },
+        )
+        .map_err(|error| Report::new(MainError::Config).attach(error))?;
+    }
     let emergency_fast = config.kura.init_mode == InitMode::Fast;
     if let Some(guard) = launcher_config_guard {
         guard(&config).map_err(|error| {
@@ -8257,10 +8615,109 @@ fn run_main_with_config_guard(
             ))
         })?;
     }
+    if let Some(height) = args.startup.attest_runtime_floor {
+        return replay_check::run_runtime_floor_attestation(&config, height);
+    }
     if args.startup.check_storage {
         return compatibility_probe::run_check_storage(&config);
     }
+    if let Some(endpoint) = &args.startup.receive_runtime_checkpoint_from {
+        let output = args
+            .startup
+            .runtime_checkpoint_output
+            .as_deref()
+            .ok_or_else(|| {
+                Report::new(MainError::CheckReplay).attach("checkpoint receive output is required")
+            })?;
+        return replay_check::run_runtime_checkpoint_receive(
+            &config,
+            endpoint,
+            args.startup.runtime_checkpoint_api_token_file.as_deref(),
+            output,
+            args.config.as_deref(),
+        );
+    }
     if args.startup.check_replay {
+        if let Some(height) = args.startup.export_runtime_checkpoint {
+            let output = args
+                .startup
+                .runtime_checkpoint_output
+                .as_deref()
+                .ok_or_else(|| {
+                    Report::new(MainError::CheckReplay)
+                        .attach("checkpoint export output is required")
+                })?;
+            return replay_check::run_runtime_checkpoint_export(
+                &config,
+                height,
+                output,
+                args.config.as_deref(),
+            );
+        }
+        if let Some(request) = &args.startup.ironwood_context_export_request {
+            let output = args
+                .startup
+                .ironwood_context_export_output
+                .as_deref()
+                .ok_or_else(|| {
+                    Report::new(MainError::CheckReplay)
+                        .attach("Ironwood replay export output is required")
+                })?;
+            return replay_check::run_ironwood_replay_export(
+                &config,
+                request,
+                output,
+                args.config.as_deref(),
+            );
+        }
+        if let Some(request) = &args.startup.world_payout_export_request {
+            let output = args
+                .startup
+                .world_payout_export_output
+                .as_deref()
+                .ok_or_else(|| {
+                    Report::new(MainError::CheckReplay)
+                        .attach("World payout export output is required")
+                })?;
+            return replay_check::run_world_payout_export(
+                &config,
+                request,
+                output,
+                args.config.as_deref(),
+            );
+        }
+        if let Some(request) = &args.startup.runtime_addition_review_request {
+            let output = args
+                .startup
+                .runtime_addition_review_output
+                .as_deref()
+                .ok_or_else(|| {
+                    Report::new(MainError::CheckReplay)
+                        .attach("inspection output directory is required")
+                })?;
+            return replay_check::run_sorafs_authority_inspection(
+                &config,
+                request,
+                output,
+                args.config.as_deref(),
+            );
+        }
+        if let Some(path) = &args.startup.rehearse_sorafs_repair {
+            let time = args.startup.repair_execution_time_ms.ok_or_else(|| {
+                Report::new(MainError::CheckReplay).attach("repair execution time is required")
+            })?;
+            return replay_check::run_check_repair_rehearsal(&config, path, time);
+        }
+        if let Some(path) = &args.startup.rehearse_taira_activation {
+            return replay_check::run_check_activation_rehearsal(
+                &config,
+                path,
+                args.startup.rehearse_taira_sponsor_stage.as_deref(),
+            );
+        }
+        if args.startup.rehearse_taira_keyed_state {
+            return replay_check::run_check_keyed_state_rehearsal(&config);
+        }
         return replay_check::run_check_replay(&config);
     }
     if args.startup.check_config {
@@ -8338,7 +8795,7 @@ fn run_main_with_config_guard(
     }
     // Concurrency configuration: set global Rayon pool and IVM scheduler limits.
     let min = if config.concurrency.scheduler_min_threads == 0 {
-        // auto (physical cores) — defer to IVM internals
+        // auto (available parallelism) — defer to IVM internals
         0
     } else {
         config.concurrency.scheduler_min_threads
@@ -8426,11 +8883,8 @@ fn run_main_with_config_guard(
                 let beacon_signer = iroha_core::beacon::parliament_test_network_signer::
                 TestNetworkParliamentBeaconPartialSignerV1::try_new(
                     test_network_id,
-                    ordered_roster,
+                    &ordered_roster,
                     &config.common.peer.id,
-                    &iroha_allocation::AllocationBudget::new(
-                        config.runtime_provider_broker.credential_max_memory_bytes.get(),
-                    ),
                 )
                 .map_err(|_| Report::new(MainError::Config))
                 .attach(
@@ -8474,7 +8928,7 @@ fn run_main_with_config_guard(
 fn adopt_managed_listeners(
     startup: &StartupArgs,
     config: &Config,
-) -> ReportResult<Option<iroha_managed_ipc::RuntimeListeners>, MainError> {
+) -> ReportResult<Option<(iroha_managed_ipc::RuntimeListeners, u128)>, MainError> {
     match (
         &startup.managed_listeners,
         startup.managed_listener_deadline_ns,
@@ -8497,7 +8951,7 @@ fn adopt_managed_listeners(
                 numeric(config.torii.address.value())?,
                 deadline,
             )
-            .map(Some)
+            .map(|listeners| Some((listeners, deadline)))
             .map_err(|error| Report::new(MainError::Config).attach(error.to_string()))
         }
         _ => Err(Report::new(MainError::Config)
@@ -9597,6 +10051,25 @@ mod tests {
     const GOVERNANCE_DAG_CHECKPOINT_STORE_HANDLE: &str =
         "sealed:governance-dag:producer-checkpoint";
     const GOVERNANCE_DAG_CHECKPOINT_STORE_POLICY_DIGEST: [u8; 32] = [0xA6; 32];
+    /// Serialize tests that touch process-wide state (the global metrics handle,
+    /// the instruction registry and native storage owners).
+    ///
+    /// A failing test must not block the others, so a poisoned lock is recovered.
+    fn serial_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    #[test]
+    fn serial_test_guard_recovers_after_a_panicking_holder() {
+        let panicked = std::thread::spawn(|| {
+            let _serial = serial_test_guard();
+            panic!("holder panics while serialized");
+        })
+        .join();
+        assert!(panicked.is_err());
+        drop(serial_test_guard());
+    }
     #[cfg(feature = "telemetry")]
     #[tokio::test]
     async fn optional_telemetry_exit_does_not_stop_supervisor() {
@@ -9988,6 +10461,41 @@ mod tests {
         );
     }
     #[test]
+    fn provider_ingest_startup_reports_typed_coverage_and_keeps_private_paths_opaque() {
+        use iroha_core::query::provider_ingest_finalized::ProviderIngestFinalizedArchiveErrorV1 as Cause;
+        use sorafs_provider_ingest_finalized_query::ProviderIngestFinalizedArchiveStartupErrorV1 as Startup;
+        let stage = "exact Kura-tip reconciliation";
+        let network_id =
+            NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+                iroha_crypto::Hash::new(b"ingest-startup-report"),
+            ));
+        let report = provider_ingest_archive_start_report(Startup::Archive {
+            stage,
+            source: Box::new(Cause::ArchiveCoverageGap {
+                network_id,
+                missing_height: 33,
+                observed_height: 34,
+            }),
+        });
+        assert!(report.contains::<Startup>());
+        let diagnostic = format!("{report:?}");
+        assert!(diagnostic.contains(stage));
+        assert!(diagnostic.contains("missing height 33 before 34"));
+        let private = "private-path-must-remain-opaque";
+        let report = provider_ingest_archive_start_report(Startup::Archive {
+            stage,
+            source: Box::new(Cause::InvalidStorage {
+                path: private.into(),
+                reason: "unexpected object",
+            }),
+        });
+        assert!(report.contains::<Startup>());
+        let diagnostic = format!("{report:?}");
+        assert!(diagnostic.contains(stage));
+        assert!(!diagnostic.contains(private));
+    }
+
+    #[test]
     fn provider_ingest_archive_presence_matches_runtime_enablement() {
         assert!(validate_provider_ingest_archive_presence(false, false).is_ok());
         assert!(validate_provider_ingest_archive_presence(true, true).is_ok());
@@ -10044,8 +10552,12 @@ mod tests {
         let node_state_open = source
             .find("sorafs_node::NodeHandle::try_new_with_policies_and_runtime_deps")
             .expect("embedded SoraFS durable-state startup");
+        let outbox_open = source
+            .find("sorafs_node::PreparedProviderIngestOutboxV1::open")
+            .expect("early owned provider-ingest outbox");
+        assert!(adapter_preflight < outbox_open && outbox_open < preparation);
         let checkpoint_injection = source
-            .find("with_provider_ingest_checkpoint_runtime")
+            .find("with_prepared_provider_ingest_outbox")
             .expect("provider-ingest checkpoint injection");
         assert!(
             adapter_preflight < checkpoint_injection && checkpoint_injection < node_state_open,
@@ -10276,10 +10788,10 @@ mod tests {
         ));
         assert!(
             compact_source
-                .contains("if!args.startup.check_config&&!args.startup.check_storage{ifconfig.kura.init_mode==InitMode::Fast{")
+                .contains("if!args.startup.check_config&&!args.startup.check_storage{letcore_count=ifconfig.kura.init_mode==InitMode::Fast{")
         );
         assert!(compact_source.contains(
-            "let_=ivm::apply_stack_sizes(ivm::MIN_STACK_BYTES,ivm::MIN_STACK_BYTES);ivm::set_scheduler_thread_limits(Some(1),Some(1));println!(\"{}\",scheduler_banner_line(1));}else{apply_concurrency_config(&config.concurrency);}}"
+            "let_=apply_ivm_stack_sizes(ivm::MIN_STACK_BYTES,ivm::MIN_STACK_BYTES);ivm::set_scheduler_thread_limits(Some(1),Some(1));1}else{apply_concurrency_config(&config.concurrency)};"
         ));
         assert!(compact_source.contains(
             "apply_norito_config(&config);ifconfig.kura.init_mode==InitMode::Fast{norito::core::hw::set_gpu_compression_allowed(false);}"
@@ -10338,14 +10850,21 @@ mod tests {
                 .contains("lettorii=ifemergency_fast{torii}else{torii.with_p2p(network.clone())};")
         );
 
-        // Fast registers one bounded peer/trust subscriber and nothing else.
-        let relay: String = include_str!("network_relay.rs")
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-        assert!(relay.contains(
-            "letsubscriptions=ifshared.emergency_fast{vec![(SubscriberFilter::topics([Topic::PeerGossip,Topic::TrustGossip]),EMERGENCY_FAST_SUBSCRIBER_CAP,)]}"
-        ));
+        use iroha_p2p::network::{SubscriberFilter, message::Topic};
+        assert!(
+            network_relay::early_subscription(network_relay::RelayStartup::EmergencyFast, 64)
+                .is_none()
+        );
+        assert_eq!(
+            network_relay::subscriptions_after_torii(
+                network_relay::RelayStartup::EmergencyFast,
+                64
+            ),
+            vec![(
+                SubscriberFilter::topics([Topic::PeerGossip, Topic::TrustGossip]),
+                32
+            )]
+        );
     }
     #[test]
     fn emergency_fast_disables_streaming_persistence_and_control() {
@@ -10887,6 +11406,54 @@ mod tests {
             assert_eq!(scheduler_banner_line(0), "Using 1 core");
         }
     }
+    mod ivm_stack_telemetry {
+        use super::*;
+        #[test]
+        fn snapshot_reports_outcome_and_fixed_guest_policy() {
+            let snapshot = ivm_stack_settings_snapshot(ivm::StackSizeOutcome {
+                requested_scheduler_bytes: 1,
+                requested_prover_bytes: usize::MAX,
+                scheduler_bytes: ivm::MIN_STACK_BYTES,
+                prover_bytes: ivm::MAX_STACK_BYTES,
+                scheduler_clamped: true,
+                prover_clamped: true,
+            });
+            let guest_policy = ivm::IvmStackPolicy::V1;
+            assert_eq!(snapshot.requested_scheduler_bytes, 1);
+            assert_eq!(snapshot.requested_prover_bytes, u64::MAX);
+            assert_eq!(snapshot.scheduler_bytes, ivm::MIN_STACK_BYTES as u64);
+            assert_eq!(snapshot.prover_bytes, ivm::MAX_STACK_BYTES as u64);
+            assert!(snapshot.scheduler_clamped && snapshot.prover_clamped);
+            assert!(!snapshot.guest_clamped, "guest stack geometry is fixed");
+            assert_eq!(
+                snapshot.requested_guest_bytes,
+                guest_policy.maximum_stack_bytes()
+            );
+            assert_eq!(snapshot.guest_bytes, guest_policy.maximum_stack_bytes());
+            assert_eq!(
+                snapshot.gas_to_stack_multiplier,
+                guest_policy.bytes_per_gas()
+            );
+            assert_eq!(snapshot.pool_fallback_total, 0);
+            assert_eq!(snapshot.budget_hit_total, 0);
+        }
+        #[test]
+        fn applying_stack_sizes_publishes_the_snapshot() {
+            // Default sizes keep the process-wide worker stacks unchanged for other tests.
+            let defaults = iroha_config::parameters::actual::Concurrency::from_defaults();
+            let outcome =
+                apply_ivm_stack_sizes(defaults.scheduler_stack_bytes, defaults.prover_stack_bytes);
+            let expected = ivm_stack_settings_snapshot(outcome);
+            let published = iroha_telemetry::metrics::stack_settings_snapshot();
+            assert_eq!(published.scheduler_bytes, expected.scheduler_bytes);
+            assert_eq!(published.prover_bytes, expected.prover_bytes);
+            assert_eq!(published.guest_bytes, expected.guest_bytes);
+            assert_eq!(
+                published.gas_to_stack_multiplier,
+                expected.gas_to_stack_multiplier
+            );
+        }
+    }
     mod replay_startup_config {
         use super::*;
         #[test]
@@ -10908,6 +11475,8 @@ mod tests {
                 std::num::NonZeroU32::new(7).expect("nonzero proof cap");
             config.zk.sccp.max_proof_bytes_per_proof =
                 std::num::NonZeroU64::new(11).expect("nonzero byte cap");
+            // A settings value built by hand may hold a router value; no node
+            // configuration key can.
             config.settlement.router.epsilon_bps = 17;
             config.pipeline.ivm_execution_max_bytes = 1024;
             let kura = Kura::blank_kura_for_testing();
@@ -10942,9 +11511,9 @@ mod tests {
                 "a node-local ZK setting must not move the consensus policy hash"
             );
             assert_eq!(
-                state.settlement().router.epsilon_bps,
-                17,
-                "the exact settlement router policy must be installed before Kura replay",
+                state.settlement_snapshot().router.epsilon_bps,
+                iroha_config::parameters::defaults::settlement::router::EPSILON_BPS,
+                "a node-local settlement value must not replace the protocol router inputs",
             );
         }
     }
@@ -11097,11 +11666,10 @@ mod tests {
     }
     #[cfg(feature = "telemetry")]
     mod metrics_bootstrap {
-        use serial_test::serial;
         use std::sync::Arc;
         #[test]
-        #[serial]
         fn init_global_metrics_handle_is_idempotent() {
+            let _serial = super::serial_test_guard();
             let first = super::init_global_metrics_handle(false);
             let second = super::init_global_metrics_handle(false);
             assert!(Arc::ptr_eq(&first, &second));
@@ -11110,6 +11678,185 @@ mod tests {
     mod cli_args {
         #[allow(unused_imports)]
         use super::*;
+        #[test]
+        fn runtime_floor_attestation_is_standalone_and_requires_positive_height() {
+            for height in ["1", "42", "18446744073709551615"] {
+                let parsed =
+                    Args::try_parse_from(["iroha3d", "--attest-runtime-floor", height]).unwrap();
+                assert_eq!(
+                    parsed.startup.attest_runtime_floor,
+                    Some(height.parse().unwrap())
+                );
+                assert!(!parsed.startup.check_replay);
+                assert!(!parsed.startup.check_config);
+                assert!(!parsed.startup.check_storage);
+            }
+            assert_eq!(
+                Args::try_parse_from(["iroha3d", "--attest-runtime-floor", "0"])
+                    .unwrap_err()
+                    .kind(),
+                clap::error::ErrorKind::ValueValidation
+            );
+            let replay = Args::try_parse_from(["iroha3d", "--check-replay"]).unwrap();
+            assert!(replay.startup.check_replay);
+            assert_eq!(replay.startup.attest_runtime_floor, None);
+        }
+
+        #[test]
+        fn runtime_floor_attestation_conflicts_with_other_startup_actions() {
+            let incompatible: &[&[&str]] = &[
+                &["--check-replay"],
+                &["--check-config"],
+                &["--check-storage"],
+                &["--json"],
+                &[
+                    "--managed-listeners",
+                    "/private/listeners",
+                    "--managed-listener-deadline-ns",
+                    "42",
+                ],
+                &["--managed-listener-deadline-ns", "42"],
+                &[
+                    "--receive-runtime-checkpoint-from",
+                    "https://peer.example",
+                    "--runtime-checkpoint-output",
+                    "/private/checkpoint",
+                ],
+                &[
+                    "--check-replay",
+                    "--export-runtime-checkpoint",
+                    "2",
+                    "--runtime-checkpoint-output",
+                    "/private/checkpoint",
+                ],
+                &["--runtime-checkpoint-api-token-file", "/private/token"],
+                &["--runtime-checkpoint-output", "/private/checkpoint"],
+                &["--rehearse-sorafs-repair", "/private/repair.nrt"],
+                &["--repair-execution-time-ms", "1000"],
+                &["--rehearse-taira-activation", "/private/pool.json"],
+                &["--rehearse-taira-sponsor-stage", "/private/stage.json"],
+                &["--runtime-addition-review-request", "/private/request.json"],
+                &["--runtime-addition-review-output", "/private/review"],
+                &["--world-payout-export-request", "/private/request.json"],
+                &["--world-payout-export-output", "/private/payout"],
+                &["--ironwood-context-export-request", "/private/request.json"],
+                &["--ironwood-context-export-output", "/private/ironwood"],
+                &["--require-genesis-inrou-deployment-authority", "account"],
+            ];
+            for other in incompatible {
+                let mut arguments = vec!["iroha3d", "--attest-runtime-floor", "42"];
+                arguments.extend_from_slice(other);
+                assert_eq!(
+                    Args::try_parse_from(arguments).unwrap_err().kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "floor signing must refuse {other:?} even when its required action is absent"
+                );
+            }
+        }
+
+        #[test]
+        fn runtime_checkpoint_receive_requires_fresh_output_and_excludes_other_startup_actions() {
+            let valid = [
+                "iroha3d",
+                "--receive-runtime-checkpoint-from",
+                "https://peer.example",
+                "--runtime-checkpoint-output",
+                "/private/checkpoint",
+            ];
+            let parsed = Args::try_parse_from(valid).unwrap();
+            assert_eq!(
+                parsed.startup.receive_runtime_checkpoint_from.as_deref(),
+                Some("https://peer.example")
+            );
+            assert!(!parsed.startup.check_replay);
+            let mut with_token = valid.to_vec();
+            with_token.extend(["--runtime-checkpoint-api-token-file", "/private/token"]);
+            assert!(Args::try_parse_from(with_token).is_ok());
+            assert!(
+                Args::try_parse_from([
+                    "iroha3d",
+                    "--runtime-checkpoint-api-token-file",
+                    "/private/token",
+                ])
+                .is_err()
+            );
+            assert!(
+                Args::try_parse_from([
+                    "iroha3d",
+                    "--receive-runtime-checkpoint-from",
+                    "https://peer.example",
+                ])
+                .is_err()
+            );
+            for other in ["--check-replay", "--check-config", "--check-storage"] {
+                let mut conflict = valid.to_vec();
+                conflict.push(other);
+                assert_eq!(
+                    Args::try_parse_from(conflict).unwrap_err().kind(),
+                    clap::error::ErrorKind::ArgumentConflict
+                );
+            }
+            let mut conflict = valid.to_vec();
+            conflict.extend(["--export-runtime-checkpoint", "2", "--check-replay"]);
+            assert_eq!(
+                Args::try_parse_from(conflict).unwrap_err().kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
+        #[test]
+        fn runtime_checkpoint_export_requires_replay_and_fresh_output_argument() {
+            let valid = [
+                "iroha3d",
+                "--check-replay",
+                "--export-runtime-checkpoint",
+                "2",
+                "--runtime-checkpoint-output",
+                "/private/checkpoint",
+            ];
+            let parsed = Args::try_parse_from(valid).unwrap();
+            assert_eq!(parsed.startup.export_runtime_checkpoint, Some(2));
+            assert_eq!(
+                parsed.startup.runtime_checkpoint_output,
+                Some(PathBuf::from("/private/checkpoint"))
+            );
+            for invalid in [
+                vec![
+                    "iroha3d",
+                    "--export-runtime-checkpoint",
+                    "2",
+                    "--runtime-checkpoint-output",
+                    "/private/checkpoint",
+                ],
+                vec![
+                    "iroha3d",
+                    "--check-replay",
+                    "--export-runtime-checkpoint",
+                    "2",
+                ],
+                vec![
+                    "iroha3d",
+                    "--check-replay",
+                    "--runtime-checkpoint-output",
+                    "/private/checkpoint",
+                ],
+            ] {
+                assert_eq!(
+                    Args::try_parse_from(invalid).unwrap_err().kind(),
+                    clap::error::ErrorKind::MissingRequiredArgument
+                );
+            }
+            let mut conflict = valid.to_vec();
+            conflict.extend([
+                "--rehearse-sorafs-repair",
+                "/private/repair.to",
+                "--repair-execution-time-ms",
+                "1000",
+            ]);
+            assert_eq!(
+                Args::try_parse_from(conflict).unwrap_err().kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
         #[test]
         fn managed_listener_arguments_require_the_original_pair() {
             for args in [
@@ -11161,6 +11908,42 @@ mod tests {
             );
             args.startup.managed_listeners = Some(PathBuf::from("/private/listeners"));
             assert!(adopt_managed_listeners(&args.startup, &config).is_err());
+        }
+
+        #[test]
+        fn repair_rehearsal_requires_finite_replay_and_explicit_time() {
+            for arguments in [
+                vec!["iroha3d", "--rehearse-sorafs-repair", "repair.to"],
+                vec![
+                    "iroha3d",
+                    "--check-replay",
+                    "--rehearse-sorafs-repair",
+                    "repair.to",
+                ],
+                vec!["iroha3d", "--repair-execution-time-ms", "42"],
+                vec![
+                    "iroha3d",
+                    "--check-config",
+                    "--check-replay",
+                    "--rehearse-sorafs-repair",
+                    "repair.to",
+                    "--repair-execution-time-ms",
+                    "42",
+                ],
+            ] {
+                assert!(Args::try_parse_from(arguments).is_err());
+            }
+            let args = Args::try_parse_from([
+                "iroha3d",
+                "--check-replay",
+                "--rehearse-sorafs-repair",
+                "repair.to",
+                "--repair-execution-time-ms",
+                "42",
+            ])
+            .unwrap();
+            assert!(args.startup.check_replay);
+            assert_eq!(args.startup.repair_execution_time_ms, Some(42));
         }
 
         #[test]
@@ -12241,9 +13024,11 @@ mod tests {
             };
             assert!(matches!(
                 rejection.reason.as_ref(),
-                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
-                    iroha_data_model::ValidationFail::InstructionFailed(
-                        iroha_data_model::isi::error::InstructionExecutionError::Repetition(_)
+                iroha_data_model::block::execution_output::ProfiledTransactionRejection::Baseline(
+                    iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                        iroha_data_model::ValidationFail::InstructionFailed(
+                            iroha_data_model::isi::error::InstructionExecutionError::Repetition(_)
+                        )
                     )
                 )
             ));
@@ -12545,6 +13330,22 @@ mod tests {
                     json: false,
                     check_storage: false,
                     check_replay: false,
+                    attest_runtime_floor: None,
+                    export_runtime_checkpoint: None,
+                    receive_runtime_checkpoint_from: None,
+                    runtime_checkpoint_api_token_file: None,
+                    runtime_checkpoint_output: None,
+                    rehearse_sorafs_repair: None,
+                    rehearse_taira_activation: None,
+                    rehearse_taira_sponsor_stage: None,
+                    rehearse_taira_keyed_state: false,
+                    repair_execution_time_ms: None,
+                    runtime_addition_review_request: None,
+                    runtime_addition_review_output: None,
+                    world_payout_export_request: None,
+                    world_payout_export_output: None,
+                    ironwood_context_export_request: None,
+                    ironwood_context_export_output: None,
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,
@@ -12600,7 +13401,21 @@ mod tests {
     mod config_integration {
         #[allow(unused_imports)]
         use super::*;
-        use assertables::assert_contains;
+        /// Assert that `container.contains(containee)` holds, reporting both on failure.
+        macro_rules! assert_contains {
+            ($container:expr, $containee:expr $(,)?) => {
+                match (&$container, &$containee) {
+                    (container, containee) => assert!(
+                        container.contains(*containee),
+                        "assertion failed: `{}` does not contain `{}`\n container: {:?}\n containee: {:?}",
+                        stringify!($container),
+                        stringify!($containee),
+                        container,
+                        containee,
+                    ),
+                }
+            };
+        }
         use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair, bls_normal_pop_prove};
         use iroha_genesis::GenesisBuilder;
         use iroha_model_base::chain::ChainId;
@@ -12615,6 +13430,22 @@ mod tests {
                     json: false,
                     check_storage: false,
                     check_replay: false,
+                    attest_runtime_floor: None,
+                    export_runtime_checkpoint: None,
+                    receive_runtime_checkpoint_from: None,
+                    runtime_checkpoint_api_token_file: None,
+                    runtime_checkpoint_output: None,
+                    rehearse_sorafs_repair: None,
+                    rehearse_taira_activation: None,
+                    rehearse_taira_sponsor_stage: None,
+                    rehearse_taira_keyed_state: false,
+                    repair_execution_time_ms: None,
+                    runtime_addition_review_request: None,
+                    runtime_addition_review_output: None,
+                    world_payout_export_request: None,
+                    world_payout_export_output: None,
+                    ironwood_context_export_request: None,
+                    ironwood_context_export_output: None,
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,

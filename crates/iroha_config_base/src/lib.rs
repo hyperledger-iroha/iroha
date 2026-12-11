@@ -1,9 +1,11 @@
 #![doc = include_str!("lib_docs/overview.md")]
 #![deny(missing_docs)]
 pub mod attach;
+pub mod enum_text;
 pub mod env;
 pub mod file_source;
 pub mod read;
+pub mod terminal;
 pub mod toml;
 pub mod util;
 use crate::attach::ConfigValueAndOrigin;
@@ -138,7 +140,7 @@ impl<T> WithOrigin<T> {
     pub fn origin(&self) -> &ParameterOrigin {
         &self.origin
     }
-    /// Construct [`ConfigValueAndOrigin`] attachment to use with [`error_stack::Report::attach_printable`].
+    /// Construct a [`ConfigValueAndOrigin`] attachment for [`error_stack::Report::attach`].
     pub fn into_attachment(self) -> ConfigValueAndOrigin<T> {
         ConfigValueAndOrigin::new(self.value, self.origin)
     }

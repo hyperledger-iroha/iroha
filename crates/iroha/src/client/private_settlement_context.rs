@@ -40,6 +40,11 @@ impl Client {
             .path()
             .replace("{height}", &height.to_string());
         let url = join_torii_url(&self.torii_url, &path);
+        let mut admission = private_settlement::admission::AdmissionBudget::new(self)?;
+        let transport = admission.deadline.map_or_else(
+            || self.http_transport.clone(),
+            |end| self.http_transport.with_deadline(end),
+        );
         loop {
             self.ensure_activation_evidence_deadline()?;
             let mut headers = self.account_signed_headers(&HttpMethod::POST, &url, &body)?;
@@ -49,7 +54,7 @@ impl Client {
                     && !name.eq_ignore_ascii_case("x-iroha-finality-challenge")
             });
             let mut request = DefaultRequestBuilder::new(HttpMethod::POST, url.clone())
-                .with_transport(self.http_transport.clone())
+                .with_transport(transport.clone())
                 .headers(headers)
                 .header("Accept", APPLICATION_NORITO)
                 .header("Content-Type", APPLICATION_NORITO)
@@ -59,6 +64,12 @@ impl Client {
                 request = request.timeout(self.torii_request_timeout);
             }
             let response = self.dispatch_request(request.build()?).await?;
+            // Typed policy refusals terminate even when the status is 429. Other
+            // gateway rate limits keep the existing activation-evidence deadline policy.
+            if let Some(delay) = admission.delay(&response)? {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
             if let Some(delay) = self.activation_evidence_retry_delay(&response)? {
                 tokio::time::sleep(delay).await;
                 continue;

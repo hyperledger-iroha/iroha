@@ -6,14 +6,14 @@ private func canonicalOwnerLiteral(
     networkPrefix: UInt16 = AccountId.defaultNetworkPrefix
 ) throws -> String {
     let keypair = try Keypair(privateKeyBytes: Data(repeating: 1, count: 32))
-    let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey)
+    let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
     let i105 = try address.toI105(networkPrefix: networkPrefix)
     return i105
 }
 
 private func noncanonicalOwnerLiteral() throws -> String {
     let keypair = try Keypair(privateKeyBytes: Data(repeating: 2, count: 32))
-    let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey)
+    let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
     let canonicalHex = try address.canonicalHex()
     return canonicalHex
 }
@@ -24,7 +24,7 @@ private func canonicalAuthorityLiteral(
     networkPrefix: UInt16 = AccountId.defaultNetworkPrefix
 ) throws -> String {
     let publicKey = try signingKey.publicKey()
-    let address = try AccountAddress.fromAccount(publicKey: publicKey)
+    let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
     let i105 = try address.toI105(networkPrefix: networkPrefix)
     return i105
 }
@@ -39,13 +39,16 @@ final class TransactionEncoderValidationTests: XCTestCase {
             privateKey: Data(repeating: 0x31, count: 32)
         )
         let authority = try AccountAddress
-            .fromAccount(publicKey: signingKey.publicKey())
+            .fromAccount(publicKey: signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let destinationSigningKey = try SigningKey.ed25519(
             privateKey: Data(repeating: 0x32, count: 32)
         )
         let destination = try AccountAddress
-            .fromAccount(publicKey: destinationSigningKey.publicKey())
+            .fromAccount(
+                publicKey: destinationSigningKey.publicKey(),
+                algorithm: destinationSigningKey.algorithm.wireName
+            )
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let transfer = TransferRequest(
             networkId: TestNetworkIds.canonical,
@@ -165,7 +168,7 @@ final class TransactionEncoderValidationTests: XCTestCase {
 
     func testSetMetadataRejectsEncodedAuthorityWithDomainSuffix() throws {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 9, count: 32))
-        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey)
+        let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
         let i105 = try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         let authority = "\(i105)@banka.dataspace"
         let targetAccount = try canonicalOwnerLiteral()
@@ -213,7 +216,7 @@ final class TransactionEncoderValidationTests: XCTestCase {
 
     func testNativeAssetEntryPointsRejectNoncanonicalQuantitiesBeforeDispatch() throws {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 15, count: 32))
-        let authority = try AccountId.make(publicKey: keypair.publicKey)
+        let authority = try AccountId.make(publicKey: keypair.publicKey, algorithm: "ed25519")
         let assetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
 
         for quantity in ["-1", "01", "1.0", "1.2300", " 1", "1e0"] {

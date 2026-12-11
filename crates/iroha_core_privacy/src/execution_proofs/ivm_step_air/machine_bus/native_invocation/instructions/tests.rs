@@ -4,6 +4,17 @@ use super::*;
 use crate::execution_proofs::ivm_step_air::residues::{Scratch, Stream};
 use ivm::{PreparedContract, encoding::wide as enc, instruction::wide};
 
+/// Canonical register word: register-unary formats keep their reserved `rs2` field zero.
+/// Rotate-immediate forms carry `rs2` as their amount in `0..=63`.
+pub(in super::super) fn canonical_rr(opcode: u8, rd: u8, rs1: u8, rs2: u8) -> u32 {
+    match wide::operand_format(opcode) {
+        Some(wide::OperandFormat::Register2) => enc::encode_rr(opcode, rd, rs1, 0),
+        Some(wide::OperandFormat::RotateImmediate) => {
+            enc::encode_ri(opcode, rd, rs1, i16::from(rs2))
+        }
+        _ => enc::encode_rr(opcode, rd, rs1, rs2),
+    }
+}
 pub(super) fn artifact(body: &[u32], frame: u32, literal: bool) -> PreparedContract {
     artifact_with_literals(body, frame, if literal { &[u64::MAX] } else { &[] })
 }
@@ -12,6 +23,14 @@ pub(in super::super) fn artifact_with_literals(
     frame: u32,
     literals: &[u64],
 ) -> PreparedContract {
+    ivm::prepare_contract(artifact_bytes_with_literals(body, frame, literals).into()).unwrap()
+}
+/// Unprepared artifact bytes, so admission refusals stay observable.
+pub(in super::super) fn artifact_bytes_with_literals(
+    body: &[u32],
+    frame: u32,
+    literals: &[u64],
+) -> Vec<u8> {
     let original = private_dispatch::tests::contract(&[], 64, ivm::ivm_mode::ZK);
     let mut interface = original.contract_interface().clone();
     interface.callables[0].frame_bytes = frame;
@@ -43,7 +62,7 @@ pub(in super::super) fn artifact_with_literals(
     }
     bytes.extend(body.iter().flat_map(|word| word.to_le_bytes()));
     bytes.extend(crate::ivm_test_support::unit_return());
-    ivm::prepare_contract(bytes.into()).unwrap()
+    bytes
 }
 pub(super) fn native(artifact: PreparedContract) -> (NativeInvocation, AllocationBudget) {
     let budget = AllocationBudget::new(128 * 1024 * 1024);
@@ -255,6 +274,62 @@ fn exact_workspace_refusal_preserves_original_native_owner_and_final_refund() {
     assert!(scratch.0.iter().all(|value| *value == F::ZERO));
     drop(native);
     assert_eq!(original.reserved_bytes(), 0);
+}
+
+#[test]
+fn placed_rows_keep_backing_and_clear_failed_or_unwinding_initialization() {
+    let bytes = 2 * core::mem::size_of::<Witness>();
+    let budget = AllocationBudget::new(bytes);
+    let mut rows = ChargedBuffer::<Witness>::new(2, &budget).unwrap();
+    let backing = rows.spare_capacity_mut().as_ptr().cast::<Witness>();
+    Witness::push_with(&mut rows, |row| {
+        assert!(row.iter().all(|value| *value == F::ZERO));
+        row.fill(F::ONE);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(rows.as_slice().as_ptr(), backing);
+    assert_eq!(budget.reserved_bytes(), bytes);
+
+    let assert_cleared = |rows: &mut ChargedBuffer<Witness>| {
+        assert_eq!(rows.as_slice().len(), 1);
+        assert_eq!(rows.as_slice().as_ptr(), backing);
+        assert!(rows.as_slice()[0].0.iter().all(|value| *value == F::ONE));
+        // SAFETY: placement fully initialized the second row, and its destructor
+        // only overwrote its Copy fields with valid zeros. Truncation retained
+        // this allocation; inspection neither moves nor drops the row again.
+        #[allow(unsafe_code)]
+        let cleared = unsafe { rows.spare_capacity_mut()[0].assume_init_ref() };
+        assert!(cleared.0.iter().all(|value| *value == F::ZERO));
+        assert_eq!(budget.reserved_bytes(), bytes);
+    };
+    let failed = Witness::push_with(&mut rows, |row| {
+        assert!(row.iter().all(|value| *value == F::ZERO));
+        row.fill(F::ONE);
+        Err("witness refusal")
+    });
+    assert_eq!(failed, Err("witness refusal"));
+    assert_cleared(&mut rows);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Witness::push_with(&mut rows, |row| -> Result<(), ()> {
+            assert!(row.iter().all(|value| *value == F::ZERO));
+            row.fill(F::ONE);
+            panic!("witness unwind");
+        })
+    }));
+    assert!(unwound.is_err());
+    assert_cleared(&mut rows);
+
+    Witness::push_with(&mut rows, |row| {
+        assert!(row.iter().all(|value| *value == F::ZERO));
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(rows.as_slice().len(), 2);
+    assert_eq!(rows.as_slice().as_ptr(), backing);
+    assert_eq!(budget.reserved_bytes(), bytes);
+    drop(rows);
+    assert_eq!(budget.reserved_bytes(), 0);
 }
 
 #[test]

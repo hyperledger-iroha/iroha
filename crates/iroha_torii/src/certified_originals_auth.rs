@@ -1,4 +1,4 @@
-//! Current signed read authority for the two certified-native-original endpoints.
+//! Current signed read authority for the certified-native-original endpoints.
 
 use super::*;
 use iroha_executor_data_model::permission::query::CanReadCertifiedOriginals;

@@ -982,8 +982,14 @@ impl Execute for FundFxCorridorEscrow {
             false,
         )?;
         let escrow = fx_corridor_escrow_account(stx, &policy);
-        crate::smartcontracts::isi::domain::isi::ensure_controller_policy(
-            escrow.controller(),
+        // TODO(account-id cutover): delete this check in the same change that makes the
+        // controller lookup read `world.account_controllers`. The escrow account is a protocol
+        // account, which has no controller and never a record, so after the cutover this check
+        // would refuse it with "account controller is not recorded" and every FX escrow
+        // funding would fail.
+        crate::smartcontracts::isi::domain::isi::ensure_account_controller_policy(
+            &stx.world,
+            &escrow,
             stx.crypto_admission_policy().map_err(|message| {
                 iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
                     message.into(),
@@ -1454,9 +1460,9 @@ mod tests {
     };
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::metadata::Metadata;
+    use iroha_primitives::nonzero;
     use iroha_primitives::numeric::{Numeric, NumericSpec, Quantity};
     use iroha_test_samples::{ALICE_ID, BOB_ID, CARPENTER_ID, SAMPLE_GENESIS_ACCOUNT_ID};
-    use nonzero_ext::nonzero;
     use std::collections::BTreeSet;
     fn quantity(value: &str) -> Quantity {
         value

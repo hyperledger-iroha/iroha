@@ -73,7 +73,7 @@ fn is_zero_manifest(digest: &ManifestDigest) -> bool {
 mod tests {
     use super::*;
     use iroha_config::parameters::actual::LaneConfig as ConfigLaneConfig;
-    use iroha_crypto::{Hash, Signature};
+    use iroha_crypto::Signature;
     use iroha_data_model::da::confidential_compute::ConfidentialComputeMechanism;
     use iroha_data_model::{
         da::{
@@ -87,7 +87,7 @@ mod tests {
     use std::{collections::BTreeSet, num::NonZeroU32};
     fn lane_config(key_version: Option<NonZeroU32>) -> ConfigLaneConfig {
         let catalog = LaneCatalog::new(
-            nonzero_ext::nonzero!(1_u32),
+            iroha_primitives::nonzero!(1_u32),
             vec![ModelLaneConfig {
                 id: LaneId::new(0),
                 dataspace_id: DataSpaceId::UNIVERSAL,
@@ -113,8 +113,8 @@ mod tests {
             1,
             BlobDigest::new(blob),
             ManifestDigest::new([0xBB; 32]),
-            DaProofScheme::MerkleSha256,
-            Hash::prehashed([0xCC; 32]),
+            DaProofScheme::SorafsPorBlake3,
+            BlobDigest::new([0xCC; 32]),
             None,
             RetentionClass::default(),
             StorageTicketId::new(ticket),

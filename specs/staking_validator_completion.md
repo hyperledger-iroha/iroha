@@ -7,22 +7,22 @@ No live deployment or release readiness is established by this record.
 ## Active implementation goal
 
 The complete first-release implementation and qualification goal is active.
-Implementation and validation use only the `optimizations` branch in
-`/Users/takemiyamakoto/soramitsudev/iroha`. Results from another checkout do not
-qualify this candidate; all outstanding gates must run against this source.
+Implementation and validation use only the `optimizations` branch of this
+repository. Results from another checkout or branch do not qualify this
+candidate; all outstanding gates must run against this source.
 The selected design replaces retired layouts and paths; backward-compatible
 decoders, aliases, shims and parallel implementations are prohibited.
 
 | Milestone | Completion gate | Current state |
 | --- | --- | --- |
-| Custody and lifecycle | All focused staking, reserve, snapshot and restoration controls pass | Earlier focused Core custody, rollback, fee and restoration controls passed; the current shared beacon custody API and typed restoration errors await fresh compilation and runtime checks, followed by unchanged-candidate network qualification |
+| Custody and lifecycle | All focused staking, reserve, snapshot and restoration controls pass | Focused Core staking custody, rollback, reward, penalty and lane-evidence controls pass on current source; the shared beacon custody API and typed restoration errors still await their own runtime checks, followed by unchanged-candidate network qualification |
 | Canonical XOR | Genesis-pinned network XOR funds bonds, rewards and withdrawals; no synthetic staking definition or implicit production minting | Immutable network XOR pin, global scale-nine genesis/operator validation and early staking/reward custody checks implemented; production implicit minting removed; current-candidate component and integration validation pending |
 | Authority and election | Separate key generations and scheduling epochs; freeze E+2 membership at E and prepare through E+1 | Generation/authorization, authenticated native epoch graph and pristine E+2 boundary capture are integrated; current Core, runtime and network qualification remains open |
 | Atomic transition | All target seats ready; current exact quorum certifies activation or retention and cancellation; restart preserves both sessions | Native prepare/activate/retain source capture, BLS-authenticated control, atomic application barrier and current/predecessor restore join are integrated; snapshot chain/network identity is checked before typed restore, but positive-height startup and real restart/transition qualification remain open |
 | Monetary fees | Exact signed effects, bounded claims with retained dust, and principal distinct from assessed fees | Monetary plans and native effect checks are present. Required explicit fee-reward claim bindings and additive shared custody are implemented; canonical reward-currency admission, current-policy integration, multisig/proved execution and paid network coverage remain under validation |
 | Production progress | One funded original execution reaches durable Apply; native lane runner is the sole production owner | Native execution/context retention, deterministic history and Kura's fail-stop gate are integrated. Complete original-pool funding through World/DA/proof graphs, publication, replay and retained-generation reclamation remains open |
 | Operator/client delivery | Canonical signing, provisioning, status, SDK and fixture workflows | Candidate and credential commands and native evidence readers are present. Same-source native artifacts, regenerated fixtures, complete SDK consumers and operator network qualification remain open |
-| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties, rewards and full withdrawal; maintained formal/DA/workspace/SDK gates | Pending |
+| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties and withdrawal; funded rewards on an aged network; maintained formal/DA/workspace/SDK gates | The five-process double-sign slash and the complete paid 4→7→4 scenario (exits, a slash while unbonding, withdrawal of the slashed remainder after replacement and liability expiry, all-seat restarts, consumed-plan rejection, no claimable reward) pass on real peers on one frozen working-tree candidate with `local-release` daemons, as do the five-, eight- and eleven-candidate retention cases (one withholding an incumbent's custody) and missing target custody. The committed release candidate still needs these runs. Funded rewards cannot be qualified by a disposable run (reward gate below) |
 
 Rewards automatically accrue from authenticated funded XOR conversion using
 historical validator and nominator exposure. Committee preparation
@@ -31,14 +31,11 @@ retention keeps the current key generation without claiming forward security.
 Missing target readiness cannot change the frozen roster in place. Missing the
 current quorum does not authorize weakened voting rules.
 
-The freshly compiled full Iroha DLMM fixture is 59,961 bytes, including 33,800
-bytes of code. Removing private forwarding functions and selecting the swap
-direction once before a common call removes 344 bytes from the 60,305-byte
-baseline: 272 code bytes and 72 metadata bytes. The public manifest changes only
-its code hash; schemas, permissions, access hints and ABI hash remain unchanged.
-This measurement covers the full current Iroha fixture. The sibling SoraSwap
-source still needs its current-language and shared-traversal migration;
-cross-repository source or artifact parity remains unqualified.
+The Iroha payout fixture uses geometric bin prices, directional placement and
+separate fee custody. It compiles to 59,613 bytes for the baseline ABI V1 profile.
+The SoraSwap production pool shares the accounting rules and includes its
+launchpad entrypoints and instance permissions. The two artifacts have
+different public interfaces.
 Seven codec, three allocation and two compiler controls pass for CS1, together
 with both JavaScript tape controls. Complete genuine native outputs are recorded;
 mandatory reproduction rejects the obsolete captures, whose replacement awaits
@@ -51,15 +48,13 @@ The current IVM run passed seven of eight local cases; the map recorder's exact
 diagnostic allocation was underfunded before execution and its repaired fixture
 awaits a fresh run. Full compiler and VM candidate qualification remain open.
 
-The full current Iroha DLMM fixture passes the production native wrapper and
-effect-owner test under the unchanged default four-million-gas limit. Both the
-full DLMM and funded-pool cases preserve nested pool authorities and exact
-output through the signed callback. The artifact's nested byte charge remains
-3,837,504 gas at the unchanged 64-gas-per-byte price; no metering or policy
-allowance was relaxed. Focused native integration tests pass scheduled full-DLMM
-and funded-pool conversion, automatic accrual for multiple validators and
-nominators, authenticated signed claims and certified suffix replay. Real
-four-peer network qualification remains open.
+The payout wrapper's default block budget is 4,000,000 gas. Loading the
+59,613-byte pool in a nested frame costs 3,815,232 gas at 64 gas per byte.
+The signed wrapper test passes under that budget. The independent native
+preview measures 3,929,781 gas including execution, leaving 70,219 gas.
+Both checks preserve the three ordered transfers that convert 10 SBD into
+9.960034988 XOR and fund the reward reserve. Four-peer network qualification
+remains open.
 The strict workspace source inventory refuses an unsafe nested checkout path;
 component measurements do not establish candidate or network qualification.
 TODO: qualify the actual enacted payout under the default policy on the
@@ -296,16 +291,47 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   five, eight and eleven candidates, missing incumbent keys, missing target
   custody, and real-XOR 4→7→4 transitions. They use the native finality journal
   and restart all peers while provisioning pending credentials. Setup without
-  an actual network fails the qualification. The scenarios explicitly exclude
-  an enacted retail validation-fee policy. The complete rotation includes full
-  withdrawal after retained liability expiry, with separately settled native
-  fees. TODO: qualify positive automatic funded conversion and signed nominator
-  claims across a monthly boundary on a real four-peer network. The connected Parliament
+  an actual network fails the qualification. Every genesis signs one staking
+  policy with a slash sink distinct from the stake escrow and a one-tenth slash
+  fraction. In the complete rotation a departing seven-seat voter schedules its
+  full bond for release and its operator then double-signs (below); the
+  remainder is withdrawn after replacement and retained liability expiry, with
+  separately settled native fees. The connected Parliament
   helper requests and consumes a genuine sortition pulse during E+1 while current
   and pending credentials coexist; it separately verifies the fresh epoch-boundary
   scheduling pulse and rejects early activation. These scenarios require compilation
-  and execution on one unchanged candidate. The connected enacted-policy scenario
-  remains open; slashing uses the deterministic native component below.
+  and execution on one unchanged candidate. No scenario enacts a retail
+  validation-fee policy: see "Real-network reward gate" below.
+- Real-peer double-sign (`support/committee_equivocation.rs`). Consensus evidence
+  enters only through the authenticated consensus peer path
+  ([evidence API](sumeragi_evidence_api.md)); there is no HTTP, CLI or
+  instruction entry and none is added. The fixture is the offending validator's
+  operator. It stops one separately running, never-seated candidate process and
+  runs the unchanged P2P stack under that process's own transport identity and
+  effective configuration, with handshake capabilities derived from the signed
+  genesis. Through it every other current voter receives two Prepare votes for
+  the next uncommitted height, both signed with the offender's real consensus
+  key; the offender's own daemon keeps running, as with a duplicated signer.
+  The votes name the view the voters report once the transport is authenticated:
+  an uncommitted height keeps rotating views through timeout certificates even
+  without work, and a core pools a vote only within one view of its own.
+  Exactly one pair is signed, and each witness must report the retained conflict
+  before the borrowed process is restarted. No daemon has a fault control: the
+  honest cores report `VoteEquivocation`, an honest leader admits the proof with
+  ordinary paid work, and the mandatory penalty follows the signed
+  `slashing_delay_blocks`.
+  `double_signing_voter_is_slashed_to_the_signed_sink_after_the_signed_delay`
+  requires this on four bonded genesis voters: the committed record names the
+  one signer under root scope, escrow balance and stake reserve fall by one
+  tenth of the bond, the sink rises by the same quantity, supply changes only by
+  authenticated fee burns, the same exact quorum keeps finalizing, and no second
+  penalty follows. In the complete rotation the slash must reduce the pending
+  unbond in place: the request keeps its identity and liability horizon, the
+  node prepares withdrawal of exactly the remainder and refuses it until
+  replacement and expiry. Both cases pass on real peers on one candidate,
+  including the typed refusal of an absent reward entitlement. The fixture reads
+  committed evidence through the reading node's own client: the evidence list is
+  operator-signed, and a node accepts only its own key.
 - The finality-owned lane penalty component
   `native_lane_original_genesis_escrow_is_debited_only_by_delayed_authenticated_admission`
   now covers signed full-unbond scheduling, a delayed physical XOR transfer to a
@@ -314,15 +340,14 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   and lane seats retain custody. The connected `lane/tests/replacement.rs` extension
   then certifies a replacement, releases both seat obligations, waits for height
   and time maturity, withdraws the remaining XOR, and checks a freshly signed replay
-  with exact fees, balances and reserves. The extension is implemented but awaits
-  compilation and runtime qualification; it is a deterministic native component,
-  not a real-peer slashing result.
+  with exact fees, balances and reserves. The extension passes; it is a
+  deterministic native component, not a real-peer slashing result; the real-peer
+  double-sign above is that gate.
   Torii exposes evidence reads, not an external evidence-submission endpoint;
-  the Initial executor admits manual slashing only in genesis. An offline proof
-  cannot currently drive the disposable network's finality-owned penalty through
-  an existing external submission command. Keep mandatory-slash simulator and
-  component evidence separate from network qualification; do not add a manual
-  authority or node fault switch to make that gate pass.
+  the Initial executor admits manual slashing only in genesis. Keep
+  mandatory-slash simulator and component evidence separate from network
+  qualification; do not add a manual authority, a submission endpoint or a node
+  fault switch to make that gate pass.
 - Candidate keys require BLS peer consent and the exact BLS proof of possession
   bound into the validator generation. Every prepared seat additionally proves
   custody of its exact beacon share under the finalized DKG transcript and complete transition context. A
@@ -375,8 +400,8 @@ node's own certificates (certificates are per node, `specs/sumeragi.md` §12.7):
 | Prepared beacon transition | The signed encrypted all-edge DKG model and reducer bind the frozen exact roster and fail closed before finalization if an edge or acceptance is absent. The deterministic Core fixture still constructs secrets centrally; daemon per-seat custody, authenticated exchange, genesis orchestration, current/pending session restart and atomic activation need qualification. Parliament creates no pulse demand: its sortition waits governance-locally for the consensus-native epoch-end pulse ([ballot design](parliament_private_ballot_design.md) section 9). Do not bypass finalized pulse or certificate checks. | Beacon, Parliament, Sumeragi and daemon |
 | Staking under the enacted validation-fee policy | `RetailMonthlyAllowance` is the canonical policy: calendar maintenance, included retail payments and overage, with an institutional per-payment fee and separate immutable reward custody. Native assessment checks qualifying payments of the enacted fee asset. TODO: complete and qualify staking integration, distinct fee-asset accounting, bounded claims, multisig/proved overlays and signed payer bounds through original execution. Staking principal cannot satisfy a fee obligation. | Core/native execution and fees |
 | Production liveness | Complete the original Validate-to-Apply owner, admitted resources, durable publication and autonomous lane runner together. TODO: qualify silent authors, saturation, final-transaction progress and retirement/restart cuts, with named deterministic regressions and mutation controls. | Core/Sumeragi, Queue, Kura and formal owners |
-| Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake cohorts, with zero commission. TODO: qualify monthly funding, multiple nominator claims and restart together on a real four-peer network. | Core finalized service, fee conversion and staking custody |
-| Network qualification | TODO: one unchanged candidate proves admission, prepared 4→7→4 rotation, Parliament sortition consuming the boundary pulse after rotation, missing target signer, all-seat restart, replay rejection, rewards, slashing and final withdrawal. Run the maintained fault/DA/formal gates and complete workspace checks. | Integration, release and subsystem owners |
+| Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake cohorts, with zero commission. TODO: qualify monthly funding, multiple nominator claims and restart together on an authentically aged real network; the reward gate below rules out a fresh disposable network. | Core finalized service, fee conversion and staking custody |
+| Network qualification | Admission, prepared 4→7→4 rotation, Parliament sortition consuming the boundary pulse after rotation, all-seat restart, replay rejection, the real-peer double-sign slash and withdrawal of the slashed remainder, with no claimable reward, pass on one frozen working-tree candidate, together with the missing-target-signer, withheld-incumbent and five- and eleven-candidate retention scenarios. TODO: all of them on the committed release candidate, the maintained fault/DA/formal gates and complete workspace checks. Funded rewards are the separate aged-network gate. | Integration, release and subsystem owners |
 
 The current fee owners are `iroha_data_model::validation_fee`,
 `iroha_core::retail_fee` and the common numeric-asset mutation path. The native
@@ -392,13 +417,46 @@ before recording terminal state or pruning; these connected regressions remain
 under validation. Complete fee/custody conservation requires connected tests
 under the current policy, not a restored retired charging mode.
 
-Retail-policy enactment checks the activation time against the actual finalized
-Parliament enactment time: at least thirty days later, at a Honiara month boundary.
-Backdated notice metadata cannot shorten this interval. A fresh short-lived
-disposable network can qualify genuine enactment and delayed activation, but
-active-policy staking requires an authentically aged chain or the actual elapsed
-interval. Do not seed an enacted registry or substitute a fabricated chain clock
-for that network gate.
+### Real-network reward gate
+
+A staking reward exists only as funded XOR conversion of collected retail fees.
+On a real network that requires, in order:
+
+1. a Parliament-enacted payout lifecycle (wrapper contract, DLMM pool, reference
+   feed and providers); per-block validator service and nominator exposure
+   capture start with it;
+2. a Parliament-enacted pricing policy. Enactment checks the activation time
+   against the actual finalized enactment block: at least thirty days later, at
+   a Honiara month boundary. Backdated notice metadata cannot shorten this
+   interval, and signed genesis cannot carry the registry;
+3. fee collection under the active policy in an earning month;
+4. the end of that month: only a closed earning month converts;
+5. fresh reference observations, the scheduled conversion, automatic accrual
+   and a signed claim of at least the binding's claim threshold.
+
+The earliest positive reward is therefore about 58 to 92 days of real ledger
+time after pricing enactment. Block time is the proposer's clock within the
+signed drift bound, so no disposable network can reach it in one run. The
+notice interval is a consumer-protection rule and is not a test parameter. Do
+not seed an enacted registry or pending credit, shorten the notice, or
+substitute a fabricated chain clock for this gate.
+
+The fresh real-peer scenarios therefore qualify absence: no validation-fee
+registry exists, and after genuine service, a slash and a pending withdrawal the
+node refuses to prepare a reward claim: `POST /v1/nexus/staking/prepare` answers
+HTTP 409 with the error code `staking_preparation_refused` and the reason "no
+funded reward entitlement is available to claim". Principal and slashed stake
+can therefore never be paid out as a reward. A refused preparation is a typed
+conflict carrying the reason execution would reject with; a server error never
+counts as a refusal. Conversion,
+accrual, claims, replay and recovery are covered by the deterministic Core
+suites (`validation_fee/runtime_rewards_tests.rs`,
+`runtime_reward_history_tests.rs`, `runtime_reward_crash_tests.rs`,
+`validation_fee_rewards/automatic_tests.rs`, `signed_claim_tests.rs`,
+`exposure_lifecycle_tests.rs`), which seed the registry and a historical clock
+and are component evidence only. TODO: qualify a positive funded conversion and
+signed validator and nominator claims on an authentically aged network; this is
+the one staking gate a disposable run cannot close.
 
 The canonical reward plan requires one positive `fee_claim` with exact lifecycle,
 beneficiary revision, global XOR source and destination, amount and next claim

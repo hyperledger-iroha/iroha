@@ -393,6 +393,12 @@ fn startup_recovers_both_abrupt_da_rewrite_boundaries() {
     );
     drop(block_store);
     let mut block_store = BlockStore::new(dir.path());
+    FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(1));
+    block_store
+        .create_files_if_they_do_not_exist()
+        .expect_err("confirm the marker before promoting the staged replacement");
+    assert!(block_store.da_block_rewrite_stage_path().is_file());
+    assert_eq!(std::fs::read(&sidecar_path).unwrap(), original_sidecar);
     block_store
         .create_files_if_they_do_not_exist()
         .expect("new marker promotes the staged replacement body");
@@ -508,6 +514,15 @@ fn raw_block_read_preserves_wire_without_promoting_execution_custody() {
         &RuntimeLaneConfig::default(),
     )
     .unwrap();
+    assert_eq!(
+        kura.canonical_query_reads_for_test(),
+        (
+            block_count,
+            kura.block_store.lock().data_file_len().unwrap()
+        ),
+        "a clean Strict restart reads every original frame exactly once"
+    );
+    assert!(kura.transaction_entrypoint_index.lock().complete);
     let height = NonZeroUsize::new(block_count).unwrap();
     assert_eq!(
         kura.block_data.lock().len(),
@@ -538,7 +553,7 @@ fn raw_block_read_preserves_wire_without_promoting_execution_custody() {
             .cached_body(height.get() - 1)
             .is_none()
     );
-    assert!(!kura.transaction_entrypoint_index.lock().complete);
+    assert!(kura.transaction_entrypoint_index.lock().complete);
 }
 #[test]
 fn raw_block_reads_do_not_authenticate_reopened_transaction_index() {
@@ -578,20 +593,14 @@ fn raw_block_reads_do_not_authenticate_reopened_transaction_index() {
     )
     .expect("reopen Kura");
     assert_eq!(block_count.0, 3);
-    // A structural read does not authenticate execution or complete query joins.
-    let retained_body_index = {
-        let block_data = kura.block_data.lock();
-        Kura::build_transaction_entrypoint_index(&block_data)
-    };
-    assert!(
-        !retained_body_index.complete,
-        "a one-body retained cache must leave a three-block index partial"
-    );
-    *kura.transaction_entrypoint_index.lock() = retained_body_index;
+    assert!(kura.transaction_entrypoint_index.lock().complete);
+    // Strict startup rebuilt the complete projection independently of the small
+    // body cache. A later structural read must still not repair lost coverage.
+    kura.mark_transaction_entrypoint_index_incomplete(1, block_count.0);
     assert!(
         kura.get_block_heights_by_entrypoint_hash(entrypoint_hash)
             .is_none(),
-        "the retained-body cache starts with a partial transaction index"
+        "the explicitly invalidated transaction index remains partial"
     );
     for height in 1..=block_count.0 {
         let height = NonZeroUsize::new(height).expect("non-zero height");
@@ -896,4 +905,96 @@ fn drop_persisted_blocks_evicts_only_what_leaves_the_window() {
     for (index, (_, body)) in block_data.as_slice().iter().enumerate() {
         assert_eq!(body.is_some(), index == 0 || index == 7, "index={index}");
     }
+}
+
+/// Time clean, warm restarts of the same genuine canonical chain outside fixture generation.
+/// The paired journal timings isolate the former double audit using today's record readers.
+#[test]
+#[ignore = "diagnostic timing of clean Strict Kura startup"]
+fn benchmark_clean_strict_kura_reopen() {
+    const BLOCKS: usize = 8;
+    const SAMPLES: usize = 6;
+    let directory = TempDir::new().unwrap();
+    populate_store(&directory, BLOCKS);
+    let config = kura_config_for_dir(&directory, BLOCKS_IN_MEMORY);
+    let mut capped = config.clone();
+    capped.max_disk_usage_bytes = iroha_config::base::util::Bytes(1 << 30);
+    let catalog = LaneCatalog::default();
+    let lane_config = RuntimeLaneConfig::from_catalog(&catalog);
+    let canonical = primary_blocks_dir(&directory);
+    let body_bytes = std::fs::metadata(canonical.join(DATA_FILE_NAME))
+        .unwrap()
+        .len();
+
+    let full_reopen = |config: &Config| {
+        let started = Instant::now();
+        let (kura, count) =
+            Kura::new_with_configured_lane_catalog(config, &lane_config, &catalog).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(count.0, BLOCKS);
+        assert_eq!(kura.canonical_query_reads_for_test(), (BLOCKS, body_bytes));
+        elapsed
+    };
+    let journal_reopen = |double_audit: bool| {
+        let mut store =
+            BlockStore::with_fsync(&canonical, config.fsync_mode, config.fsync_interval);
+        let started = Instant::now();
+        store.recover_canonical_storage_stages().unwrap();
+        if double_audit {
+            store
+                .require_existing_journal_bound_canonical_files()
+                .unwrap();
+            store.read_commit_marker().unwrap();
+            store.create_files_if_they_do_not_exist().unwrap();
+        } else {
+            store.prepare_strict_journals(true).unwrap();
+        }
+        let audit = Kura::init(&mut store, InitMode::Strict).unwrap();
+        let elapsed = started.elapsed();
+        let passes = if double_audit { 2 } else { 1 };
+        assert_eq!(audit.hashes.len(), BLOCKS);
+        assert!(audit.transaction_entrypoint_index.complete);
+        assert_eq!(
+            store.body_read_calls.load(Ordering::Relaxed),
+            BLOCKS * passes
+        );
+        assert_eq!(
+            store.body_bytes_read.load(Ordering::Relaxed),
+            body_bytes * passes as u64
+        );
+        elapsed
+    };
+
+    full_reopen(&config); // Warm the filesystem and lazy initialization before timing.
+    full_reopen(&capped);
+    journal_reopen(true);
+    let mut full = [Duration::ZERO; SAMPLES];
+    let mut capped_full = full;
+    let mut single = full;
+    let mut double = full;
+    for trial in 0..SAMPLES {
+        if trial % 2 == 0 {
+            full[trial] = full_reopen(&config);
+            capped_full[trial] = full_reopen(&capped);
+            double[trial] = journal_reopen(true);
+            single[trial] = journal_reopen(false);
+        } else {
+            capped_full[trial] = full_reopen(&capped);
+            full[trial] = full_reopen(&config);
+            single[trial] = journal_reopen(false);
+            double[trial] = journal_reopen(true);
+        }
+    }
+    let median = |mut samples: [Duration; SAMPLES]| {
+        samples.sort_unstable();
+        (samples[SAMPLES / 2 - 1] + samples[SAMPLES / 2]) / 2
+    };
+    eprintln!(
+        "Clean warm Strict Kura on {BLOCKS} certified blocks, medians from {SAMPLES} samples\nFull reopen {:?}\nJournal reopen with one audit {:?}, {body_bytes} body bytes\nJournal reopen with two audits {:?}, {} body bytes",
+        median(full),
+        median(single),
+        median(double),
+        2 * body_bytes
+    );
+    eprintln!("Full reopen with 1 GiB disk cap {:?}", median(capped_full));
 }

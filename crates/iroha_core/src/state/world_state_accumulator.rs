@@ -61,7 +61,9 @@ use norito::codec::Encode;
 /// Number of 16-bit lanes of the accumulator (`LtHash16`, 2 KiB of state).
 pub const LANES: usize = 1024;
 const LANE_BYTES: usize = 2 * LANES;
+#[cfg(test)]
 const SCHEMA_FIELD: &[u8] = b"iroha:world-state:schema:field:v1\0";
+#[cfg(test)]
 const SCHEMA_SELECTION: &[u8] = b"iroha:world-state:schema:selection:v1\0";
 const PROFILE: &[u8] = b"iroha:world-state:profile:lthash16:v1\0";
 const TABLE: u8 = 0;
@@ -365,17 +367,8 @@ pub fn selection_schema(selection: &RootSelectionV1) -> Result<Hash, String> {
             selection.commitment_profile
         ));
     }
-    let mut schema = Hash::new_from_chunks(&[SCHEMA_SELECTION, &selection.commitment_profile.0]);
-    for storage in &selection.installed_storage {
-        schema = Hash::new_from_chunks(&[SCHEMA_FIELD, schema.as_ref(), &storage.0]);
-    }
-    let count = u64::try_from(selection.installed_storage.len())
-        .map_err(|_| "installed storage count exceeds u64")?;
-    Ok(Hash::new_from_chunks(&[
-        SCHEMA_SELECTION,
-        schema.as_ref(),
-        &count.to_le_bytes(),
-    ]))
+    iroha_data_model::sumeragi_finality::world_state_selection_schema_v1(selection)
+        .map_err(|error| error.to_string())
 }
 
 /// Whether each canonical slot's storage is installed by `selection`.
@@ -385,20 +378,22 @@ pub fn selection_schema(selection: &RootSelectionV1) -> Result<Hash, String> {
 /// storage no canonical field of this release implements.
 fn installed_slots(index: &FieldIndex, selection: &RootSelectionV1) -> Result<Vec<bool>, String> {
     let catalog = crate::runtime::release_catalog().map_err(|error| error.to_string())?;
-    let installed = index
-        .ids
-        .iter()
-        .map(|id| {
-            catalog
-                .world_storage
-                .get(id)
-                .map(|storage| selection.installed_storage.binary_search(storage).is_ok())
-                .ok_or_else(|| format!("canonical World field {id} has no storage definition"))
-        })
-        .collect::<Result<Vec<bool>, String>>()?;
-    if installed.iter().filter(|installed| **installed).count() != selection.installed_storage.len()
-    {
-        return Err("the selection installs storage this release does not implement".into());
+    // Cold capture also refuses partial composition with no active bundle or Ironwood rows.
+    // The forward installation pass additionally verifies the published cutover certificate.
+    crate::runtime::ironwood::validate_compiled_storage_selection(selection)?;
+    let mut installed = vec![false; index.ids.len()];
+    for id in &selection.installed_storage {
+        let Some(iroha_data_model::runtime::definition::DefinitionDescriptorV1::Storage(storage)) =
+            catalog.definitions.get(id)
+        else {
+            return Err("the selection installs storage this release does not implement".into());
+        };
+        let Ok(slot) = index.ids.binary_search(&storage.namespace.as_str()) else {
+            return Err("the selection installs an unknown physical storage owner".into());
+        };
+        if std::mem::replace(&mut installed[slot], true) {
+            return Err("the selection installs duplicate physical storage owners".into());
+        }
     }
     Ok(installed)
 }
@@ -438,6 +433,10 @@ enum Installation {
     Fresh,
     /// Installed before this block: only its changes enter.
     Installed,
+    /// Retired by this block: it leaves the commitment. A migration drained it first
+    /// (`specs/live_runtime_upgrades.md` §5.4), so a table is empty and untouched and a cell's
+    /// value leaves with it.
+    Retired,
 }
 
 /// One projection pass over the World overlay.
@@ -551,31 +550,37 @@ impl Builder<'_> {
 /// a block pass also compares it with the selection before the block.
 ///
 /// # Errors
-/// A selection installs storage this release does not implement, or the block retires storage,
-/// which only a migration cutover may do and this release does not implement.
+/// A selection installs unsupported storage, or attempts an incomplete or uncertified Ironwood
+/// identity cutover. The fixed successor preserves all twelve owners.
 fn installation(
     index: &FieldIndex,
     world: &WorldBlock<'_>,
     direction: Direction,
 ) -> Result<Vec<Installation>, String> {
+    if direction != Direction::Capture
+        && world.runtime_selection.get_before_block() != world.runtime_selection.get()
+    {
+        crate::runtime::ironwood::validate_cutover(
+            world.runtime_selection.get_before_block(),
+            world.runtime_selection.get(),
+            &crate::runtime::change_set::PublishedDefinitions(&world.runtime_definitions),
+        )?;
+    }
     let successor = installed_slots(index, world.runtime_selection.get())?;
     let parent = match direction {
         Direction::Capture => successor.clone(),
         _ => installed_slots(index, world.runtime_selection.get_before_block())?,
     };
-    successor
+    Ok(successor
         .iter()
         .zip(&parent)
-        .zip(&index.ids)
-        .map(|((successor, parent), id)| match (*parent, *successor) {
-            (false, false) => Ok(Installation::Absent),
-            (false, true) => Ok(Installation::Fresh),
-            (true, true) => Ok(Installation::Installed),
-            (true, false) => Err(format!(
-                "World field {id} is retired without a migration cutover"
-            )),
+        .map(|(successor, parent)| match (*parent, *successor) {
+            (false, false) => Installation::Absent,
+            (false, true) => Installation::Fresh,
+            (true, true) => Installation::Installed,
+            (true, false) => Installation::Retired,
         })
-        .collect()
+        .collect())
 }
 
 impl WorldProjection for Builder<'_> {
@@ -641,6 +646,16 @@ impl WorldProjection for Builder<'_> {
                     );
                 }
             }
+            // The commitment drops the field without visiting a row, so no row may be left or
+            // leave in this block: the migration that retires it drained it in earlier blocks.
+            (Installation::Retired, _) => {
+                if storage.iter().next().is_some() || storage.touched_entries().next().is_some() {
+                    return Err(format!(
+                        "World field {name} is retired while it holds or changes entries"
+                    )
+                    .into());
+                }
+            }
             (Installation::Fresh, _) | (Installation::Installed, Direction::Capture) => {
                 for (key, value) in storage.iter() {
                     let key = hash_value(key)?;
@@ -661,7 +676,7 @@ impl WorldProjection for Builder<'_> {
         Ok(())
     }
 
-    fn append_cell_with<V: Value, C: Send + Sync + 'static>(
+    fn append_cell_with<V: mv::CellValue, C: Send + Sync + 'static>(
         &mut self,
         name: &'static str,
         cell: &CellField<'_, V, C>,
@@ -678,6 +693,14 @@ impl WorldProjection for Builder<'_> {
                         format!("World field {name} was written but is not installed").into(),
                     );
                 }
+            }
+            // A cell always holds a value: the one it held before the block leaves the
+            // commitment, and the block may not have written it.
+            (Installation::Retired, _) => {
+                if cell.touched_value().is_some() {
+                    return Err(format!("World field {name} is retired while it changes").into());
+                }
+                self.change(&path, None, Some(encode(cell.get())?), None)?;
             }
             (Installation::Fresh, _) | (Installation::Installed, Direction::Capture) => {
                 self.change(&path, None, None, Some(encode(cell.get())?))?;
@@ -746,11 +769,17 @@ impl crate::state::StateBlock<'_> {
     pub(crate) fn world_state_transition(
         &self,
     ) -> Result<crate::sumeragi::commitment::WorldStateTransition, String> {
+        if crate::runtime::keyed_state::selected(self.world.runtime_selection.get()) {
+            return self
+                .project_keyed_state_transition()
+                .map_err(|error| error.to_string());
+        }
         let (parent, post) = self.world.state_transition(self._curr_block.is_genesis())?;
         Ok(crate::sumeragi::commitment::WorldStateTransition {
             parent_world_state_root: parent
-                .root(self.world.runtime_selection.get_before_block())?,
-            world_state_root: post.root(self.world.runtime_selection.get())?,
+                .root(self.world.runtime_selection.get_before_block())?
+                .into(),
+            world_state_root: post.root(self.world.runtime_selection.get())?.into(),
             event_commitment: crate::sumeragi::commitment::event_commitment(
                 &self.world.external_event_buf,
             )
@@ -766,6 +795,33 @@ pub enum WorldStateVerificationError {
     /// Busy and capacity errors retain their exact original release observations.
     #[error("World root verification acquisition: {0}")]
     Acquisition(#[source] mv::storage::AdmittedStorageError),
+    /// The local owner could not acquire the complete set of native State writers.
+    #[error("keyed State recovery admission: {0}")]
+    KeyedAdmission(#[source] Box<crate::state::StateAdmissionError>),
+    /// A local typed refusal interrupted keyed history or original capture.
+    #[error("keyed State recovery deferred: {0}")]
+    KeyedDeferred(#[source] crate::execution_attempt::ExecutionDeferred),
+    /// Incremental publication disagrees with a cold build of the same State.
+    #[error("replayed keyed State {retained} differs from cold State {captured}")]
+    KeyedMismatch {
+        /// Published root from native execution and tail replay.
+        retained: iroha_data_model::sumeragi_finality::KeyedStateRoot,
+        /// Root rebuilt independently from every committed canonical row.
+        captured: iroha_data_model::sumeragi_finality::KeyedStateRoot,
+    },
+    /// A State decoded from a snapshot does not reproduce the complete State root that the
+    /// certified successor of its tip binds as parent.
+    #[error(
+        "keyed State restored at height {height} rebuilds root {captured}, but its certified successor binds parent State root {certified}"
+    )]
+    RestoredKeyedMismatch {
+        /// Height of the restored tip.
+        height: u64,
+        /// Parent State root certified by the successor block.
+        certified: iroha_data_model::sumeragi_finality::KeyedStateRoot,
+        /// Root rebuilt from every committed canonical row of the restored State.
+        captured: iroha_data_model::sumeragi_finality::KeyedStateRoot,
+    },
     /// A canonical value could not be encoded or the authority inventory was invalid.
     #[error("World root verification capture: {0}")]
     Capture(String),
@@ -805,21 +861,8 @@ impl crate::state::State {
 }
 
 impl crate::state::World {
-    /// Check the stored World state accumulator against a cold capture of this complete World,
-    /// in `O(N)`; a restored World is checked before any State is built on it. Returns the
+    /// Check `stored` against a cold capture of this complete World, in `O(N)`. Returns the
     /// verified World state root.
-    ///
-    /// # Errors
-    /// The stored accumulator differs from the World it claims to commit, the World cannot be
-    /// acquired or a value cannot be encoded.
-    pub(crate) fn verify_state_accumulator(
-        &self,
-        execution_budget: &iroha_allocation::AllocationBudget,
-    ) -> Result<Hash, WorldStateVerificationError> {
-        let stored = self.state_accumulator.view().get().clone();
-        self.verify_captured_accumulator(&stored, execution_budget)
-    }
-
     fn verify_captured_accumulator(
         &self,
         stored: &WorldStateAccumulator,
@@ -884,8 +927,8 @@ mod inventory_tests;
 #[path = "world_state_snapshot.rs"]
 mod world_state_snapshot;
 pub use world_state_snapshot::{
-    NativeResourceNamesSnapshotV1, NativeZkX509StateV1, ProviderAdmissionSnapshotOriginalsV1,
-    WorldStateSnapshotError,
+    NativeProviderSnapshotV1, NativeResourceNamesSnapshotV1, NativeZkX509StateV1,
+    ProviderAdmissionSnapshotOriginalsV1, WorldStateSnapshotError,
 };
 
 #[path = "world_state_cut.rs"]

@@ -174,7 +174,7 @@ pub struct Params {
     pub per_peer_buffer: usize,
     /// Enable EMA smoothing of network offset.
     pub smoothing_enabled: bool,
-    /// EMA alpha in [0,1]; higher means more responsive.
+    /// EMA alpha in `[0, 1]`; higher means more responsive.
     pub smoothing_alpha: f64,
     /// Maximum allowed adjustment per minute (ms) when smoothing.
     pub max_adjust_ms_per_min: u64,

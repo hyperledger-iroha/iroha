@@ -20,7 +20,6 @@ from iroha_python import (
     ListQueryError,
     NetworkId,
     ToriiClient,
-    TriggerCompletionList,
 )
 from iroha_python.address import AccountAddress, AccountAddressError
 from iroha_python.crypto import (
@@ -544,77 +543,6 @@ def test_transactions_collection_routes_list_queries_and_rejects_aggregates() ->
     }
 
 
-def test_list_trigger_completions_returns_typed_step_evidence() -> None:
-    client, session = _client_with_session()
-    session._response = StubResponse(
-        payload={
-            "latest_height": 42,
-            "from_height": 40,
-            "to_height": 42,
-            "scanned_blocks": 3,
-            "limit": 10,
-            "completions": [
-                {
-                    "block_height": 41,
-                    "entrypoint_index": 2,
-                    "completion": {
-                        "trigger_id": "minimum-liquidity",
-                        "trigger_execution_hash": "hash:trigger-execution",
-                        "step_index": 1,
-                        "outcome": "Success",
-                        "message": None,
-                    },
-                    "source": "execution_output",
-                }
-            ],
-        }
-    )
-
-    result = client.list_trigger_completions(
-        trigger_id="minimum-liquidity",
-        entrypoint_hash="hash:trigger-execution",
-        outcome="success",
-        from_height=40,
-        to_height=42,
-        limit=10,
-        scan_limit_blocks=3,
-    )
-
-    assert isinstance(result, TriggerCompletionList)
-    assert result.latest_height == 42
-    assert result.completions[0].completion.step_index == 1
-    assert result.completions[0].source == "execution_output"
-    assert session.calls[0]["method"] == "GET"
-    assert session.calls[0]["url"] == "http://localhost:8080/v1/triggers/completed"
-    assert session.calls[0]["params"] == {
-        "id": "minimum-liquidity",
-        "entrypoint_hash": "hash:trigger-execution",
-        "outcome": "success",
-        "from_height": 40,
-        "to_height": 42,
-        "limit": 10,
-        "scan_limit_blocks": 3,
-    }
-
-
-def test_list_trigger_completions_validates_filters_before_request() -> None:
-    client, session = _client_with_session()
-
-    with pytest.raises(ValueError, match="all, success, or failure"):
-        client.list_trigger_completions(outcome="maybe")
-    with pytest.raises(ValueError, match="limit"):
-        client.list_trigger_completions(limit=0)
-    with pytest.raises(TypeError, match="from_height"):
-        client.list_trigger_completions(from_height=True)
-    with pytest.raises(ValueError, match="u64"):
-        client.list_trigger_completions(to_height=1 << 64)
-
-    with pytest.raises(TypeError):
-        client.list_trigger_completions(include_reconstructed=False)
-
-    assert session.calls == []
-
-
 def test_accounts_query_body_carries_only_list_query_controls() -> None:
     client, session = _client_with_session()
 
@@ -653,7 +581,7 @@ def test_asset_holders_query_percent_encodes_the_definition_selector() -> None:
 
 
 def test_i105_roundtrip_uses_halfwidth_iroha_poem_alphabet() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     literal = address.to_i105(0x02F1)
 
     parsed = AccountAddress.parse_encoded(literal, expected_discriminant=0x02F1)
@@ -722,6 +650,7 @@ def test_account_address_rejects_confusable_signing_algorithm_aliases(algorithm:
 
 def test_mldsa_account_address_uses_extended_protocol_key_encoding() -> None:
     public_key = bytes([0xA5]) * 1_952
+    assert AccountAddress.from_account(public_key=public_key) == AccountAddress.from_account(public_key=public_key, algorithm="ml-dsa")
     for algorithm in ("mldsa", "ML-DSA-65", "ML_DSA_65", "ML_DSA-65"):
         address = AccountAddress.from_account(
             public_key=public_key,
@@ -735,9 +664,31 @@ def test_mldsa_account_address_uses_extended_protocol_key_encoding() -> None:
         assert AccountAddress.from_i105(literal, 0).canonical_bytes() == canonical
 
 
+def test_mldsa87_account_address_roundtrip_and_suite_separation() -> None:
+    key = bytes([0xA5]) * 2_592
+    address = AccountAddress.from_account(public_key=key, algorithm="ml-dsa-87")
+    canonical = address.canonical_bytes()
+    assert canonical == bytes.fromhex("0202100A20") + key
+    assert AccountAddress.from_i105(address.to_i105(0), 0).canonical_bytes() == canonical
+    for bad_key in (bytes(2_592), key[:1_952]):
+        with pytest.raises(AccountAddressError, match="2592-byte ML-DSA-87"):
+            AccountAddress.from_account(public_key=bad_key, algorithm="ml-dsa-87")
+
+
+def test_aigis_account_address_roundtrip_and_rounded_key_bounds() -> None:
+    key = bytes([0xFF]) * 32 + bytes([236]) * 1280
+    address = AccountAddress.from_account(public_key=key, algorithm="aigis-sig2-sm3")
+    canonical = bytes.fromhex("0202110520") + key
+    assert address.canonical_bytes() == canonical
+    assert AccountAddress.from_i105(address.to_i105(0), 0).canonical_bytes() == canonical
+    for invalid in (key[:-1], key[:32] + bytes(1280), key[:-1] + bytes([237])):
+        with pytest.raises(AccountAddressError):
+            AccountAddress.from_account(public_key=invalid, algorithm="aigis-sig2-sm3")
+
+
 def test_account_address_rejects_reserved_headers_and_class_mismatches() -> None:
     compact_single = AccountAddress.from_account(
-        public_key=bytes.fromhex(
+        algorithm="ed25519", public_key=bytes.fromhex(
             "0b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d"
         )
     ).canonical_bytes()
@@ -773,7 +724,7 @@ def test_account_address_rejects_reserved_headers_and_class_mismatches() -> None
                 norm_version=1,
             ),
             controller=AccountAddress.from_account(
-                public_key=CANONICAL_ED25519_PUBLIC_KEY
+                algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY
             ).controller,
         )
 
@@ -807,7 +758,7 @@ def test_account_address_rejects_noncanonical_short_extended_controller() -> Non
 def test_account_identity_constructors_expose_only_the_domainless_api() -> None:
     key_pair = derive_ed25519_keypair_from_seed(b"domainless account identity")
     public_key = key_pair.public_key
-    address = AccountAddress.from_account(public_key=public_key)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=public_key)
     expected = address.to_i105(0x0171)
 
     assert ed25519_public_key_account_id(public_key, discriminant=0x0171) == expected
@@ -817,7 +768,7 @@ def test_account_identity_constructors_expose_only_the_domainless_api() -> None:
     assert not hasattr(address, "domain")
 
     with pytest.raises(TypeError):
-        AccountAddress.from_account(  # type: ignore[call-arg]
+        AccountAddress.from_account(  algorithm="ed25519", # type: ignore[call-arg]
             domain="wonderland",
             public_key=public_key,
         )
@@ -832,7 +783,7 @@ def test_account_identity_constructors_expose_only_the_domainless_api() -> None:
 
 
 def test_i105_parse_without_expected_discriminant_accepts_literal_prefix() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     literal = address.to_i105(0x0171)
 
     parsed = AccountAddress.parse_encoded(literal)
@@ -845,7 +796,7 @@ def test_i105_parse_without_expected_discriminant_accepts_literal_prefix() -> No
 
 
 def test_i105_numeric_discriminant_must_fit_u16() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     valid = address.to_i105(0xFFFF)
     payload = address.to_i105(0x02F1).removeprefix("sora")
 
@@ -854,22 +805,28 @@ def test_i105_numeric_discriminant_must_fit_u16() -> None:
     for discriminant in (-1, 0x10000, 70000):
         with pytest.raises(AccountAddressError, match="between 0 and 65535"):
             address.to_i105(discriminant)
-    for literal in (f"n65536{payload}", f"n70000{payload}"):
-        with pytest.raises(AccountAddressError, match="between 0 and 65535"):
+    # The Rust owner parses literals; a sentinel never exceeds 65535, so the extra
+    # digit stays in the payload, where the checksum or the alphabet refuses it.
+    for literal, refusal in (
+        (f"n65536{payload}", "i105 checksum mismatch"),
+        (f"n70000{payload}", "invalid character `0` in i105 address"),
+    ):
+        with pytest.raises(AccountAddressError, match=refusal):
             AccountAddress.parse_encoded(literal)
 
 
 def test_i105_rejects_fullwidth_sentinel_literal() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     literal = address.to_i105(0x02F1)
     noncanonical = literal.replace("sora", "ｓｏｒａ", 1)
 
-    with pytest.raises(AccountAddressError, match="missing the expected"):
+    # The Rust owner parses literals and reads no fullwidth sentinel.
+    with pytest.raises(AccountAddressError, match="unsupported account address format"):
         AccountAddress.parse_encoded(noncanonical, expected_discriminant=0x02F1)
 
 
 def test_i105_rejects_noncanonical_fullwidth_kana_payload() -> None:
-    address = AccountAddress.from_account(public_key=CANONICAL_ED25519_PUBLIC_KEY)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY)
     literal = address.to_i105(0x02F1)
     noncanonical = literal
     for halfwidth, fullwidth in (("ﾛ", "ロ"), ("ﾊ", "ハ"), ("ﾆ", "ニ"), ("ﾎ", "ホ")):
@@ -894,3 +851,52 @@ def test_generic_multisig_proposal_is_not_inherited_by_first_release_sdk() -> No
     assert not hasattr(ToriiClient, "propose_multisig")
     assert not hasattr(client, "propose_multisig")
     assert not hasattr(client, "multisig_instruction_b64")
+
+
+_ORDER_KEY = bytes.fromhex("68f4b6017d0f876a55c80a82b8388a54aad264d367269e2de8be079c935b5f96")
+_ORDER_SHORT = bytes([7]) * 31
+_ORDER_SINGLE = bytes((0x02, 0x00, 0x01, 0x20)) + _ORDER_KEY
+
+
+@pytest.mark.parametrize(
+    ("canonical", "python_message", "rust_message"),
+    [
+        (bytes((0x02, 0x00, 0x63)), "unknown curve id: 99", "unknown curve identifier: 99"),
+        (bytes((0x02, 0x00, 0x63, 0x20)) + _ORDER_KEY + b"\x00", "unknown curve id: 99",
+         "unknown curve identifier: 99"),
+        (bytes((0x02, 0x00, 0x01, 0x1F)) + _ORDER_SHORT + b"\x00", "invalid public key payload",
+         "invalid public key payload"),
+        (bytes((0x02, 0x38, 0x01, 0x20)) + _ORDER_KEY, "unknown controller payload tag: 56",
+         "unknown controller payload tag: 56"),
+        (_ORDER_SINGLE + b"\x00", "unexpected trailing bytes", "unexpected trailing bytes"),
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 1, 0, 0x1F)) + _ORDER_SHORT + bytes((0x01, 0x00)),
+         "invalid multisig account width", "invalid length for address payload"),
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 0, 0, 0x20)) + _ORDER_KEY
+         + bytes((0x01, 0, 1, 0, 0x1F)) + _ORDER_SHORT,
+         "member weight must be a positive u16", "member weight must be at least 1"),
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 1, 0x01, 0, 0, 0, 0x1F)) + _ORDER_SHORT,
+         "invalid public key payload", "invalid public key payload"),
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 0, 0)), "must contain 1..65535 complete members",
+         "requires at least one member"),
+        (bytes((0x38,)) + _ORDER_SINGLE[1:], "unknown address class: 3", "unknown address class: 3"),
+        (bytes((0x19,)) + _ORDER_SINGLE[1:], "extension flag", "extension flag"),
+    ],
+    ids=[
+        "curve-before-length", "curve-before-trailing", "key-before-trailing", "unknown-tag",
+        "trailing", "member-walk-before-keys", "key-then-weight-per-member", "key-before-weight",
+        "policy-before-trailing", "header-class-first", "header-extension-flag-first",
+    ],
+)
+def test_canonical_decoder_reports_the_fault_rust_reports_first(canonical, python_message, rust_message):
+    """Each input carries two faults; Python reports the one Rust's decoder reports first.
+
+    Rust's ``AccountAddress::from_canonical_bytes`` checks the header's extension flag,
+    class, version and normalization in that order, then (``decode::controller``)
+    checks a curve as it reads it, walks every multisig member before any key, checks
+    each member's key and then its weight, then the policy, and reports trailing bytes
+    last.
+    """
+    with pytest.raises(ValueError, match=rust_message):
+        address_module.require_account_codec_v1()._validate_account_address_v1(canonical)
+    with pytest.raises(AccountAddressError, match=python_message):
+        AccountAddress.from_canonical_bytes(canonical)

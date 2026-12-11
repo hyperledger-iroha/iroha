@@ -10,7 +10,7 @@ use sorafs_manifest::signer::stream_token_evidence::{
     SignerStreamTokenObservationExpectedV1, SignerStreamTokenObservationPhaseV1,
     verify_stream_token_signer_current_evidence_v1,
 };
-use std::fs;
+use std::{fs, time::SystemTime};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -89,7 +89,8 @@ fn config(fixture: &Fixture) -> (tempfile::TempDir, actual::SorafsStorage) {
                 Vec::new(),
                 None,
             ),
-            timeout_ms: 10_000,
+            // A hang guard: every native phase commits on the wall clock.
+            timeout_ms: 60_000,
         }),
         runtime_handle: policy.binding.runtime_handle.clone(),
         key_handle: policy.binding.key_handle.clone(),
@@ -166,8 +167,11 @@ fn native_check_signing_and_submission_use_original_absolute_deadline() {
     assert_eq!(queue.queued_len(), 0);
 }
 
+/// A source whose timeout only guards against a hang: the native test chain commits each
+/// phase on the wall clock, which takes seconds on a loaded host. Tests of expiry pass their
+/// own deadline or timeout.
 fn source(fixture: &Fixture, queue: Arc<Queue>) -> NativeStreamTokenSourceV1 {
-    source_with_timeout(fixture, queue, Duration::from_secs(1))
+    source_with_timeout(fixture, queue, Duration::from_secs(60))
 }
 
 fn source_with_timeout(
@@ -192,6 +196,7 @@ fn source_with_timeout(
         .unwrap(),
         timeout,
         uncertainty_ms: 0,
+        clock: TimeSource::new_system(),
     }
 }
 fn reviewed(source: &NativeStreamTokenSourceV1) -> StreamTokenReviewedV1 {
@@ -291,6 +296,33 @@ fn native_constructor_rejects_wrong_operator_credential_and_substituted_record()
         .as_mut()
         .unwrap();
     native.operator_credential = correct;
+    let operator = native.operator.clone();
+    native.operator = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    Fixture::key(2).public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    assert!(
+        runtime::build_native_stream_token_runtime_v1(&storage, fixture.state.clone(), queue())
+            .is_err()
+    );
+    let native = storage
+        .stream_tokens
+        .signer
+        .as_mut()
+        .unwrap()
+        .native
+        .as_mut()
+        .unwrap();
+    native.operator = operator;
     let mut record = fixture.record.clone();
     let index = record.len() - 1;
     record[index] ^= 1;
@@ -299,6 +331,45 @@ fn native_constructor_rejects_wrong_operator_credential_and_substituted_record()
         runtime::build_native_stream_token_runtime_v1(&storage, fixture.state.clone(), queue())
             .is_err()
     );
+}
+
+#[test]
+fn native_transactions_require_the_key_that_binds_the_operator() {
+    let fixture = Fixture::new_at(now_ms());
+    let build = |operator: AccountId| {
+        NativeTransactionsV1::new(
+            fixture.state.clone(),
+            queue(),
+            operator,
+            Fixture::key(2),
+            Fixture::key(3),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            Duration::from_secs(10),
+        )
+    };
+    assert!(build(AccountId::new(Fixture::key(2).public_key().clone())).is_ok());
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    Fixture::key(2).public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    for operator in [
+        AccountId::new(Fixture::key(4).public_key().clone()),
+        multisig,
+    ] {
+        assert!(matches!(
+            build(operator),
+            Err(SignerOperationErrorV1::InvalidOperation)
+        ));
+    }
 }
 
 #[test]
@@ -348,34 +419,44 @@ fn emergency_fast_skips_native_stream_credentials_on_every_platform() {
 
 #[test]
 fn native_constructor_rejects_epoch_substitution_and_utc_interval_outside_policy() {
-    let fixture = Fixture::new_at(now_ms());
+    let enrolled_at = now_ms();
+    let fixture = Fixture::new_at(enrolled_at);
     let (_dir, mut storage) = config(&fixture);
+    // Every build reads the same UTC instant, one second after the custody statement was
+    // issued, so only the configuration decides each outcome however long setup took.
+    let build = |storage: &actual::SorafsStorage| {
+        runtime::build_native_stream_token_runtime_with_clock_v1(
+            storage,
+            fixture.state.clone(),
+            queue(),
+            TimeSource::new_fixed(Duration::from_millis(enrolled_at + 1_000)),
+        )
+    };
+    assert!(
+        build(&storage).unwrap().is_some(),
+        "the exact configuration is admitted at this instant"
+    );
     storage
         .stream_tokens
         .signer
         .as_mut()
         .unwrap()
         .policy_revision += 1;
-    assert!(
-        runtime::build_native_stream_token_runtime_v1(&storage, fixture.state.clone(), queue())
-            .is_err()
-    );
+    assert!(build(&storage).is_err());
     storage
         .stream_tokens
         .signer
         .as_mut()
         .unwrap()
         .policy_revision -= 1;
+    // A five-second uncertainty interval around the same instant begins before issuance.
     storage
         .stream_tokens
         .signer
         .as_mut()
         .unwrap()
         .clock_uncertainty_ms = 5000;
-    assert!(
-        runtime::build_native_stream_token_runtime_v1(&storage, fixture.state.clone(), queue())
-            .is_err()
-    );
+    assert!(build(&storage).is_err());
 }
 
 #[test]
@@ -613,6 +694,15 @@ fn commit_native_with_timing(
 
 #[test]
 fn native_software_issue_and_recovery_execute_exact_signed_queue_operations() {
+    issue_and_recover(61);
+}
+
+#[test]
+fn long_lived_token_uses_one_execution_bounded_reservation() {
+    issue_and_recover(900);
+}
+
+fn issue_and_recover(token_lifetime_secs: u64) {
     let mut fixture = Fixture::new_at(now_ms() - 5_000);
     let (_directory, storage) = config(&fixture);
     let state = fixture.state.clone();
@@ -663,7 +753,7 @@ fn native_software_issue_and_recovery_execute_exact_signed_queue_operations() {
         },
         profile_handle: "sorafs.sf1@1.0.0".into(),
         max_streams: 2,
-        ttl_epoch: now + 60,
+        ttl_epoch: now - 1 + token_lifetime_secs,
         rate_limit_bytes: 1024,
         issued_at: now - 1,
         requests_per_minute: 60,

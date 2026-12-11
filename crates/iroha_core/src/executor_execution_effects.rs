@@ -28,6 +28,7 @@ enum EffectState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RootKind {
     Instructions,
+    Carrier,
     Replay,
     Vm,
     Batch,
@@ -44,7 +45,6 @@ struct RootEffects {
     kind: RootKind,
     max_instructions: usize,
     max_bytes: u64,
-    cycle_budget: Option<ivm::VmCycleBudget>,
     instructions: usize,
     bytes: u64,
     authored: bool,
@@ -57,7 +57,6 @@ struct RootEffects {
 enum EffectFault {
     Instructions { attempted: usize, maximum: usize },
     Bytes { maximum: u64 },
-    Cycles { maximum: u64 },
     Owner(String),
     NativeAmx(iroha_data_model::isi::error::InstructionExecutionError),
 }
@@ -73,9 +72,6 @@ impl EffectFault {
             Self::Bytes { maximum } => ValidationFail::NotPermitted(format!(
                 "overlay exceeds max bytes: more than {maximum}"
             )),
-            Self::Cycles { maximum } => {
-                ValidationFail::NotPermitted(format!("quarantine cycle budget exceeded: {maximum}"))
-            }
             Self::Owner(message) => ValidationFail::InternalError(message.clone()),
             Self::NativeAmx(error) => ValidationFail::InstructionFailed(error.clone()),
         }
@@ -109,7 +105,7 @@ impl Write for BoundedByteCount {
 
 impl RootEffects {
     fn matches(&self, state: &StateTransaction<'_, '_>) -> bool {
-        self.proposal == state._curr_block.hash()
+        self.proposal == state.curr_block_hash()
             && self.network == state.network_id
             && self.lane == state.current_lane_id
             && self.dataspace == state.current_dataspace_id
@@ -191,7 +187,19 @@ impl StateTransaction<'_, '_> {
             ));
         }
         let kind = match signed.instructions() {
-            Executable::Instructions(_) => RootKind::Instructions,
+            Executable::Instructions(_) => {
+                if crate::runtime::generic_carriers::admission::original_candidate(
+                    self.world.runtime_selection.get(),
+                    signed.instructions(),
+                )
+                .map_err(|error| ValidationFail::InternalError(error.to_string()))?
+                .is_some()
+                {
+                    RootKind::Carrier
+                } else {
+                    RootKind::Instructions
+                }
+            }
             Executable::IvmProved(_) => RootKind::Replay,
             Executable::Ivm(_) | Executable::ContractCall(_) => RootKind::Vm,
             Executable::Batch(_) => RootKind::Batch,
@@ -199,7 +207,7 @@ impl StateTransaction<'_, '_> {
         let root = RootEffects {
             source: signed.hash(),
             call: iroha_crypto::Hash::from(signed.hash_as_entrypoint()),
-            proposal: self._curr_block.hash(),
+            proposal: self.curr_block_hash(),
             network: self.network_id,
             lane: self.current_lane_id,
             dataspace: self.current_dataspace_id,
@@ -207,10 +215,6 @@ impl StateTransaction<'_, '_> {
             kind,
             max_instructions: self.pipeline.overlay_max_instructions,
             max_bytes: self.pipeline.overlay_max_bytes,
-            cycle_budget: crate::tx::is_quarantine_transaction(signed)
-                .then(|| core::num::NonZeroU64::new(self.pipeline.quarantine_tx_max_cycles))
-                .flatten()
-                .map(ivm::VmCycleBudget::new),
             instructions: 0,
             bytes: 0,
             authored: false,
@@ -231,33 +235,6 @@ impl StateTransaction<'_, '_> {
         let message = message.into();
         self.execution_effects.state = EffectState::Broken(message.clone());
         ValidationFail::InternalError(message)
-    }
-
-    /// Borrow the actual signed root's sole cycle allowance for this VM segment.
-    /// Actual trigger execution is a separate scope, including generic callbacks.
-    pub(crate) fn execution_cycle_budget(
-        &self,
-    ) -> Result<Option<&ivm::VmCycleBudget>, ValidationFail> {
-        match &self.execution_effects.state {
-            EffectState::Broken(message) => {
-                return Err(ValidationFail::InternalError(message.clone()));
-            }
-            EffectState::Root(RootEffects {
-                fault: Some(fault), ..
-            }) => return Err(fault.validation()),
-            _ => {}
-        }
-        if self.execution_callback_active() {
-            return Ok(None);
-        }
-        match &self.execution_effects.state {
-            EffectState::Root(root) if root.matches(self) && !root.closed => {
-                Ok(root.cycle_budget.as_ref())
-            }
-            _ => Err(ValidationFail::InternalError(
-                "VM execution has no active exact signed-root owner".into(),
-            )),
-        }
     }
 
     /// Admit the actual authored signed instruction set, exactly once.
@@ -282,6 +259,56 @@ impl StateTransaction<'_, '_> {
         instructions: impl ExactSizeIterator<Item = &'a InstructionBox> + 'a,
     ) -> Result<(), ValidationFail> {
         self.admit_execution_effect_group(instructions, false, true)
+    }
+
+    /// Consume the private carrier host's already validated typed group exactly once.
+    /// Ordinary instruction roots and ordinary host artifact groups cannot use this path.
+    pub(crate) fn admit_carrier_execution_effects(
+        &mut self,
+        group: crate::smartcontracts::ivm::host::generic_carrier::Admission,
+    ) -> Result<(), ValidationFail> {
+        let valid = matches!(&self.execution_effects.state, EffectState::Root(root)
+            if root.matches(self) && root.kind == RootKind::Carrier && root.authored
+                && root.artifact_groups == 0 && !root.closed)
+            && !self.execution_callback_active();
+        if !valid {
+            return Err(self
+                .break_execution_effect_owner("carrier effects lost their original signed root"));
+        }
+        let EffectState::Root(root) = &mut self.execution_effects.state else {
+            unreachable!()
+        };
+        if let Some(fault) = &root.fault {
+            return Err(fault.validation());
+        }
+        let count = root.instructions.checked_add(group.items());
+        let bytes = root.bytes.checked_add(group.bytes());
+        let fault = match (count, bytes) {
+            (None, _) | (_, None) => {
+                Some(EffectFault::Owner("carrier effect count overflows".into()))
+            }
+            (Some(count), _) if root.max_instructions != 0 && count > root.max_instructions => {
+                Some(EffectFault::Instructions {
+                    attempted: count,
+                    maximum: root.max_instructions,
+                })
+            }
+            (_, Some(bytes)) if root.max_bytes != 0 && bytes > root.max_bytes => {
+                Some(EffectFault::Bytes {
+                    maximum: root.max_bytes,
+                })
+            }
+            _ => None,
+        };
+        if let Some(fault) = fault {
+            let error = fault.validation();
+            root.fault = Some(fault);
+            return Err(error);
+        }
+        root.instructions = count.expect("checked carrier count");
+        root.bytes = bytes.expect("checked carrier bytes");
+        root.artifact_groups = 1;
+        Ok(())
     }
 
     fn admit_execution_effect_group<'a>(
@@ -324,7 +351,10 @@ impl StateTransaction<'_, '_> {
         } else if replay {
             root.kind == RootKind::Replay && !root.authored
         } else {
-            matches!(root.kind, RootKind::Instructions | RootKind::Batch) && !root.authored
+            matches!(
+                root.kind,
+                RootKind::Instructions | RootKind::Carrier | RootKind::Batch
+            ) && !root.authored
         };
         let next_artifact_groups = root.artifact_groups.checked_add(usize::from(host));
         let result = if next_artifact_groups.is_none() {
@@ -373,29 +403,9 @@ impl StateTransaction<'_, '_> {
             );
         };
         root.closed = true;
-        if let Some(cycles) = &root.cycle_budget {
-            if !cycles.is_open() {
-                root.fault = Some(EffectFault::Owner(
-                    "signed-root cycle owner is invalid or closed".into(),
-                ));
-            } else if root.fault.is_none() && cycles.exhausted() {
-                root.fault = Some(EffectFault::Cycles {
-                    maximum: cycles.limit(),
-                });
-            }
-        }
         root.fault
             .as_ref()
             .map_or(Ok(()), |fault| Err(fault.validation()))
-    }
-
-    /// Observe the actual retained counter in tests, including a closed root.
-    #[cfg(test)]
-    pub(super) fn completed_execution_cycles_for_tests(&self) -> Option<u64> {
-        match &self.execution_effects.state {
-            EffectState::Root(root) => root.cycle_budget.as_ref().map(ivm::VmCycleBudget::consumed),
-            _ => None,
-        }
     }
 
     /// Exact typed preparation-limit refusal, independent of diagnostic strings.
@@ -410,13 +420,7 @@ impl StateTransaction<'_, '_> {
             EffectState::Idle => Ok(()),
             EffectState::Broken(message) => Err(message.clone()),
             EffectState::Root(root)
-                if !root.closed
-                    || !root.matches(self)
-                    || self.execution_callback_active()
-                    || root
-                        .cycle_budget
-                        .as_ref()
-                        .is_some_and(|budget| !budget.is_open()) =>
+                if !root.closed || !root.matches(self) || self.execution_callback_active() =>
             {
                 Err("instruction effect owner is incomplete or foreign".into())
             }
@@ -437,10 +441,6 @@ impl StateTransaction<'_, '_> {
                     && root.fault.is_none()
                     && root.matches(self)
                     && !self.execution_callback_active()
-                    && root
-                        .cycle_budget
-                        .as_ref()
-                        .is_none_or(|budget| budget.is_open() && !budget.exhausted())
             }
         }
     }
@@ -496,7 +496,6 @@ mod byte_tests {
             kind: RootKind::Instructions,
             max_instructions: 0,
             max_bytes,
-            cycle_budget: None,
             instructions: 0,
             bytes: 0,
             authored: false,

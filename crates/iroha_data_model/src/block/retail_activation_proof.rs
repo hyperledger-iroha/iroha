@@ -1,7 +1,7 @@
 //! Finalized first-release retail activation evidence.
 //!
 //! This authenticates an executed activation transaction at its block height. Finality comes
-//! only from a [`VerifiedSumeragiBlock`]: the portable `SumeragiFinalityVerifier` constructs it
+//! only from a [`crate::sumeragi_finality::VerifiedSumeragiBlock`]: the portable `SumeragiFinalityVerifier` constructs it
 //! from the contiguous `SumeragiFinalityProof` prefix of Kura-certified frames (the block with
 //! its exact-quorum `CommitQC` over the core header and certified result `R`,
 //! `specs/sumeragi.md` §12.7), rooted in an independently selected signed genesis or checkpoint.
@@ -108,10 +108,10 @@ pub fn verify_finalized_retail_activation_v1(
     else {
         return Err(RetailActivationProofError::MissingSuccessfulDirectInput);
     };
-    let Some((output_index, output)) = block.network_output_at(anchor.entry_index()) else {
+    let Some((_, output)) = block.network_execution_output_at(anchor.entry_index()) else {
         return Err(RetailActivationProofError::MissingSuccessfulDirectInput);
     };
-    if output_index != anchor.entry_index() || output.result.as_ref().is_err() {
+    if output.result().is_err() {
         return Err(RetailActivationProofError::MissingSuccessfulDirectInput);
     }
     if transaction.authority() != expected_owner {

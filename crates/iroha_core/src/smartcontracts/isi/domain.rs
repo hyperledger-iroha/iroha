@@ -269,8 +269,8 @@ mod tests {
         permission::Permission,
         prelude::Domain,
         privacy::{
-            PrivacyNamespaceScopeV1, PrivacyNamespaceV1, PrivacyPoolIdV1, PrivacyPoolNamespaceV1,
-            PrivacyProtocolIdV1,
+            PrivacyNamespaceScopeV1, PrivacyPoolIdV1, PrivacyPoolNamespaceV1,
+            PrivacyRuntimeNamespaceV1, PrivacyRuntimeProtocolIdV1,
         },
         role::{Role, RoleId},
         smart_contract::ContractAddress,
@@ -287,12 +287,12 @@ mod tests {
     use iroha_model_base::name::Name;
     use iroha_model_base::peer::PeerId;
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+    use iroha_primitives::nonzero;
     use iroha_primitives::{
         json::Json,
         numeric::{NumericSpec, Quantity},
     };
     use iroha_test_samples::{ALICE_ID, BOB_ID};
-    use nonzero_ext::nonzero;
     include!("domain/monetary_policy_tests.rs");
 
     fn test_state() -> State {
@@ -404,8 +404,11 @@ mod tests {
         KeyPair::try_from_seed(vec![seed; 32], algorithm)
             .expect("fixture seed must derive a valid keypair")
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("domain ISI fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("domain ISI fixture key generation should succeed")
     }
 
     #[test]
@@ -541,8 +544,8 @@ mod tests {
         asset_definition_id: AssetDefinitionId,
         reserve_account: AccountId,
     ) -> crate::privacy_state::PrivacyCommitmentKeyV1 {
-        let namespace = PrivacyNamespaceV1::new(
-            PrivacyProtocolIdV1::OrchardHalo2ActionsV1,
+        let namespace = PrivacyRuntimeNamespaceV1::new(
+            PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1,
             PrivacyNamespaceScopeV1::Pool(PrivacyPoolNamespaceV1 {
                 pool_id: PrivacyPoolIdV1::new([0xD1; 32]),
             }),
@@ -607,7 +610,10 @@ mod tests {
     }
     #[test]
     fn checked_keypair_helpers_preserve_requested_algorithms() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
         for algorithm in [Algorithm::Secp256k1, Algorithm::BlsNormal] {
             assert_eq!(
                 checked_keypair_with_algorithm(algorithm).algorithm(),
@@ -1061,6 +1067,59 @@ mod tests {
             err,
             InstructionExecutionError::InvariantViolation(_)
         ));
+    }
+    #[test]
+    fn account_controller_policy_reads_single_key_ids_and_looks_up_other_controllers() {
+        let allowed =
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::Ed25519,
+            ])
+            .unwrap();
+        let ed25519 = fixture_keypair(0x54, Algorithm::Ed25519);
+        let secp256k1 = fixture_keypair(0x55, Algorithm::Secp256k1);
+        let world = World::default();
+        let view = world.view();
+        super::isi::ensure_account_controller_policy(
+            &view,
+            &AccountId::new(ed25519.public_key().clone()),
+            &allowed,
+        )
+        .expect("an Ed25519 single-key ID should be accepted");
+        let refusal = |account: &AccountId| match super::isi::ensure_account_controller_policy(
+            &view, account, &allowed,
+        ) {
+            Err(InstructionExecutionError::InvariantViolation(message)) => message.to_string(),
+            other => panic!("expected an invariant violation, got {other:?}"),
+        };
+        let not_permitted = format!(
+            "account controller uses signing algorithm {} which is not permitted by the committed crypto admission policy",
+            Algorithm::Secp256k1
+        );
+        // A single-key ID names its algorithm.
+        assert_eq!(
+            refusal(&AccountId::new(secp256k1.public_key().clone())),
+            not_permitted
+        );
+        // A multisig ID is refused for its first offending member in policy order.
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![
+                    MultisigMember::new(ed25519.public_key().clone(), 1).expect("member"),
+                    MultisigMember::new(secp256k1.public_key().clone(), 1).expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        assert_eq!(refusal(&multisig), not_permitted);
+        // A wiped single-key ID names no algorithm: it falls through to its controller,
+        // which keeps the malformed-key error.
+        let mut wiped = AccountId::new(ed25519.public_key().clone());
+        wiped.zeroize_for_confidential_discard();
+        assert_eq!(
+            refusal(&wiped),
+            "account controller public key is malformed: missing public key algorithm tag"
+        );
     }
     #[test]
     fn fixture_keypair_uses_checked_seed_derivation() {
@@ -5058,18 +5117,6 @@ mod tests {
         );
     }
     #[test]
-    fn unregister_account_rejects_when_account_is_content_publish_allow_account() {
-        assert_account_unregister_guard_with_policy(
-            |state, account_id| {
-                state.content.publish_allow_accounts = vec![account_id.clone()];
-            },
-            |_, _, _, _| {},
-            "content publish allow-list account must not be unregistered",
-            "content publish allow-list account",
-            "error should explain content publish-allow conflict",
-        );
-    }
-    #[test]
     fn unregister_account_rejects_when_account_is_sorafs_telemetry_submitter() {
         assert_account_unregister_guard_with_policy(
             |state, account_id| {
@@ -5191,7 +5238,7 @@ mod tests {
                     iroha_data_model::nexus::PublicLaneValidatorRecord {
                         lane_id: LaneId::SINGLE,
                         validator: account_id.clone(),
-                        peer_id: PeerId::from(account_id.expect_single_signatory().clone()),
+                        peer_id: PeerId::from(checked_keypair().public_key().clone()),
                         stake_account: account_id.clone(),
                         total_stake: Quantity::from(1_u32),
                         self_stake: Quantity::from(1_u32),
@@ -5217,7 +5264,7 @@ mod tests {
                     iroha_data_model::nexus::PublicLaneValidatorRecord {
                         lane_id: LaneId::new(1),
                         validator: account_id.clone(),
-                        peer_id: PeerId::from(account_id.expect_single_signatory().clone()),
+                        peer_id: PeerId::from(checked_keypair().public_key().clone()),
                         stake_account: account_id.clone(),
                         total_stake: Quantity::from(1_u32),
                         self_stake: Quantity::from(1_u32),

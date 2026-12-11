@@ -1,4 +1,5 @@
 //! Quick helper to compile an inline Kotodama source string and dump SCALLs.
+use iroha_data_model::account::AccountId;
 use ivm::{Memory, ProgramMetadata, decode as ivm_decode};
 use kotodama_lang::compiler::Compiler as KotodamaCompiler;
 fn dump(src: &str) {
@@ -15,13 +16,13 @@ fn dump(src: &str) {
     let mut pc = 0u64;
     while pc + 4 <= mem.code_len() {
         let w = ivm_decode(&mem, pc).unwrap();
-        let opcode = (w >> 24) as u8;
-        let (_, imm) = ivm::encoding::wide::decode_sys(w);
+        let opcode = ivm::instruction::wide::opcode(w);
         if opcode == ivm::instruction::wide::system::SCALL {
-            println!("SCALL @+{pc} imm=0x{imm:02x}");
+            let number = ivm::encoding::wide::decode_scall(w);
+            println!("SCALL @+{pc} number=0x{number:06x}");
         }
         if count < 32 {
-            println!("+{pc:03}: op=0x{opcode:02x} imm=0x{imm:02x} raw=0x{w:08x}");
+            println!("+{pc:03}: op=0x{opcode:02x} raw=0x{w:08x}");
             count += 1;
         }
         pc += 4;
@@ -33,7 +34,50 @@ fn main() {
     println!("-- case 1 --");
     dump(src1);
     // Case 2: typed NFT syscalls
-    let src2 = "seiyaku Sample2 { permission Admin;  kotoage fn run() authorize(Admin) { ledger::nft::mint(NftId::parse(\"n0$wonderland\"), AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\")); ledger::nft::transfer(source: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"), nft: NftId::parse(\"n0$wonderland\"), destination: AccountId::parse(\"sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76\")); } }";
     println!("-- case 2 --");
-    dump(src2);
+    dump(&typed_nft_source());
+}
+
+/// Published sample keys `ALICE` and `BOB` (`iroha_test_samples`).
+const ALICE_PUBLIC_KEY: &str =
+    "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
+const BOB_PUBLIC_KEY: &str =
+    "ed012004FF5B81046DDCCF19E2E451C45DFB6F53759D4EB30FA2EFA807284D1CC33016";
+
+/// The SORA-network I105 literal of the single-key account of `public_key`,
+/// built from the key so that it takes the account ID layout of the build.
+fn account_literal(public_key: &str) -> String {
+    let key = public_key
+        .parse::<iroha_crypto::PublicKey>()
+        .expect("sample public key");
+    AccountId::new(key)
+        .to_i105_for_discriminant(0x02F1)
+        .expect("SORA I105 literal")
+}
+
+/// Case 2: mint an NFT to Alice and transfer it to Bob.
+fn typed_nft_source() -> String {
+    let alice = account_literal(ALICE_PUBLIC_KEY);
+    let bob = account_literal(BOB_PUBLIC_KEY);
+    format!(
+        "seiyaku Sample2 {{ permission Admin;  kotoage fn run() authorize(Admin) {{ ledger::nft::mint(NftId::parse(\"n0$wonderland\"), AccountId::parse(\"{alice}\")); ledger::nft::transfer(source: AccountId::parse(\"{alice}\"), nft: NftId::parse(\"n0$wonderland\"), destination: AccountId::parse(\"{bob}\")); }} }}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The source is the one this example compiled before its accounts were
+    /// built from their keys.
+    ///
+    /// TODO(account-id cutover): the literals are in the retired layout; the
+    /// pin regenerates with the fixtures of section 9.1.
+    #[test]
+    fn typed_nft_source_keeps_its_retired_literals() {
+        assert_eq!(
+            typed_nft_source(),
+            "seiyaku Sample2 { permission Admin;  kotoage fn run() authorize(Admin) { ledger::nft::mint(NftId::parse(\"n0$wonderland\"), AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\")); ledger::nft::transfer(source: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"), nft: NftId::parse(\"n0$wonderland\"), destination: AccountId::parse(\"sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76\")); } }"
+        );
+    }
 }

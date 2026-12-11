@@ -13,10 +13,7 @@ use iroha::{
     },
 };
 use iroha_data_model::{
-    nexus::{
-        PrivateSettlementPhaseCertificateV1, PrivateSettlementPrepareBarrierV1,
-        PrivateSettlementSidecarAvailabilityV1,
-    },
+    nexus::PrivateSettlementSidecarAvailabilityV1,
     parameter::system::ConsensusMode,
     sumeragi_finality::{
         SignedGenesisPinsV1, SumeragiFinalityVerifier, authenticate_signed_genesis_v1,
@@ -30,6 +27,30 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+/// The journal an unaudited original leaves: availability complete, a Prepare round whose
+/// intent is durable but which has neither completed nor failed, and a Register that was
+/// never attempted.
+pub(super) fn check_unaudited_prepare_checkpoint(journal: &WorkflowJournalV1) -> Result<()> {
+    let [availability, prepare, register, ..] = journal.steps.as_slice() else {
+        return Err(eyre!(
+            "original settlement journal lacks its first three steps"
+        ));
+    };
+    ensure!(
+        availability.is_done()
+            && prepare
+                .round
+                .as_ref()
+                .is_some_and(|round| round.state.is_unresolved() && round.transcript.is_none())
+            && register
+                .transaction
+                .as_ref()
+                .is_some_and(|tx| tx.attempts.is_empty()),
+        "missing audit must leave Prepare pending and cannot authorize Register"
+    );
+    Ok(())
+}
 
 /// Real file custody with one deliberate acknowledgement loss after durable CAS.
 struct CheckpointStorage {
@@ -228,22 +249,18 @@ impl PreparedSdkFlow {
     pub(super) fn await_independent_audit(&self, runtime: &tokio::runtime::Runtime) -> Result<()> {
         let operation = self.open()?;
         let outcome = runtime.block_on(operation.run(&Self::options()));
+        // The SDK returns its typed phase quorum error without journaling it. It reports too
+        // few votes, not their cause; the journal below fixes the step.
         ensure!(
-            matches!(outcome, Err(iroha::client::PrivateSettlementError::Workflow(ref error))
-                if error.step_index == Some(1)
-                    && error.code == iroha::workflow::WorkflowErrorCode::LocalResourceUnavailable),
+            matches!(
+                &outcome,
+                Err(iroha::client::PrivateSettlementError::Protocol(error)) if error
+                    .downcast_ref::<iroha::client::PrivateSettlementPhaseQuorumError>()
+                    .is_some()
+            ),
             "unaudited operation must stop specifically at Prepare: {outcome:?}"
         );
-        let journal = self.journal()?;
-        ensure!(
-            journal.steps[0].is_done()
-                && !journal.steps[1].is_done()
-                && journal.steps[2]
-                    .transaction
-                    .as_ref()
-                    .is_none_or(|tx| tx.attempts.is_empty()),
-            "missing audit cannot authorize Register"
-        );
+        check_unaudited_prepare_checkpoint(&self.journal()?)?;
         // The caller next obtains a roster-pinned, BLS-authenticated quorum auditor
         // view of the exact Collecting material. This generic, deliberately redacted
         // phase error alone does not establish the missing-audit cause. Only approvals
@@ -268,35 +285,6 @@ impl PreparedSdkFlow {
             .as_ref()
             .and_then(|round| round.transcript.clone())
             .ok_or_else(|| eyre!("original availability checkpoint absent"))
-    }
-    pub(super) fn availability_manifest(
-        &self,
-        materials: &[PrivateSettlementProvisionalLegMaterialV1],
-    ) -> Result<AtomicPrivateSettlementV1> {
-        let certificates: Vec<PrivateSettlementSidecarAvailabilityV1> = self.round(0)?;
-        ensure!(certificates.len() == materials.len());
-        let mut manifest = materials[0].manifest.clone();
-        for (ordinal, certificate) in certificates.iter().enumerate() {
-            ensure!(certificate.body == materials[ordinal].availability_body);
-            manifest.legs[ordinal].availability_certificate_digest = certificate.digest()?;
-        }
-        manifest.validate()?;
-        Ok(manifest)
-    }
-    pub(super) fn barrier(
-        &self,
-        manifest: AtomicPrivateSettlementV1,
-        materials: &[PrivateSettlementProvisionalLegMaterialV1],
-    ) -> Result<PrivateSettlementPrepareBarrierV1> {
-        SdkClient::build_private_settlement_prepare_barrier_v1(
-            manifest,
-            &materials
-                .iter()
-                .map(|m| m.committee_authority.clone())
-                .collect::<Vec<_>>(),
-            materials.iter().map(|m| m.delta.clone()).collect(),
-            self.round::<Vec<PrivateSettlementPhaseCertificateV1>>(1)?,
-        )
     }
     pub(super) fn finish(
         &self,

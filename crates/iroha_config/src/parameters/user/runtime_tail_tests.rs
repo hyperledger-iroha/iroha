@@ -191,43 +191,6 @@ fn nexus_hf_shared_leases_parse_applies_explicit_overrides() {
     );
 }
 #[test]
-fn nexus_uploaded_models_defaults_apply() {
-    let actual = load_root(base_table());
-    assert_eq!(
-        actual.nexus.uploaded_models.max_plaintext_bytes_per_model,
-        defaults::nexus::uploaded_models::MAX_PLAINTEXT_BYTES_PER_MODEL
-    );
-    assert_eq!(
-        actual.nexus.uploaded_models.max_chunk_count_per_model,
-        defaults::nexus::uploaded_models::MAX_CHUNK_COUNT_PER_MODEL
-    );
-}
-#[test]
-fn nexus_uploaded_models_parse_applies_explicit_overrides() {
-    let mut table = base_table();
-    let nexus = table
-        .entry("nexus")
-        .or_insert_with(|| Value::Table(Table::new()))
-        .as_table_mut()
-        .expect("nexus table");
-    let mut uploaded_models = Table::new();
-    uploaded_models.insert(
-        "max_plaintext_bytes_per_model".into(),
-        Value::Integer(2_097_152),
-    );
-    uploaded_models.insert("max_chunk_count_per_model".into(), Value::Integer(4_096));
-    nexus.insert("uploaded_models".into(), Value::Table(uploaded_models));
-    let actual = load_root(table);
-    assert_eq!(
-        actual.nexus.uploaded_models.max_plaintext_bytes_per_model,
-        2_097_152
-    );
-    assert_eq!(
-        actual.nexus.uploaded_models.max_chunk_count_per_model,
-        4_096
-    );
-}
-#[test]
 fn tiered_state_parse_accepts_da_store_root() {
     let mut table = base_table();
     let tiered = table
@@ -480,6 +443,37 @@ fn sumeragi_rejects_removed_require_hsm_field() {
             && (report.contains("unknown") || report.contains("unexpected")),
         "removed HSM requirement must be reported as an unknown field: {report}"
     );
+}
+
+#[test]
+fn network_parse_honors_positive_transaction_periods_and_retains_other_timer_floors() {
+    for millis in [1, 20, 33, 99, 100, 1_000, i64::MAX] {
+        let mut table = base_table();
+        let network = table
+            .get_mut("network")
+            .and_then(Value::as_table_mut)
+            .expect("network table");
+        network.insert(
+            "transaction_gossip_period_ms".into(),
+            Value::Integer(millis),
+        );
+        for name in [
+            "peer_gossip_period_ms",
+            "transaction_gossip_public_target_reshuffle_ms",
+            "transaction_gossip_restricted_target_reshuffle_ms",
+        ] {
+            network.insert(name.into(), Value::Integer(1));
+        }
+        let actual = load_root(table);
+        let gossip = actual.transaction_gossiper;
+        let minimum = StdDuration::from_millis(100);
+        let period = StdDuration::from_millis(u64::try_from(millis).unwrap());
+        assert_eq!(gossip.gossip_period, period);
+        assert_eq!(gossip.da_relay_period(), minimum.max(period));
+        assert_eq!(gossip.dataspace.public_target_reshuffle, minimum);
+        assert_eq!(gossip.dataspace.restricted_target_reshuffle, minimum);
+        assert_eq!(actual.network.peer_gossip_period, minimum);
+    }
 }
 
 #[test]

@@ -300,17 +300,16 @@ fn generic_verify_proof_syscall_reports_registry_precheck_errors() {
 fn unaffordable_zk_verification_stops_before_verifier_or_latch_mutation() {
     let mut host = CoreHost::new(fixture_account("alice"));
     let code = [
-        ivm::encoding::wide::encode_sys(
-            ivm::instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_ZK_VOTE_VERIFY_BALLOT).expect("syscall fits"),
-        )
-        .to_le_bytes(),
+        ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_ZK_VOTE_VERIFY_BALLOT).to_le_bytes(),
         ivm::encoding::wide::encode_halt().to_le_bytes(),
     ]
     .concat();
     let mut vm = IVM::new(20);
-    vm.load_program(&build_program(&code, 0))
-        .expect("load verifier program");
+    vm.load_program_for_profile(
+        &build_program(&code),
+        crate::ivm_test_support::declared_profile(&build_program(&code)),
+    )
+    .expect("load verifier program");
     let payload_ptr = store_tlv(
         &mut vm,
         PointerType::NoritoBytes,
@@ -321,7 +320,7 @@ fn unaffordable_zk_verification_stops_before_verifier_or_latch_mutation() {
     let error = vm
         .run_with_host(&mut host)
         .expect_err("proof gas exceeds the pre-debited reserve");
-    assert!(matches!(error, ivm::VMError::OutOfGas));
+    assert!(matches!(error, ivm::VMError::Trap(VmTrap::OutOfGas)));
     assert_eq!(
         vm.remaining_gas(),
         15,
@@ -357,7 +356,7 @@ fn zk_verify_batch_quote_and_actual_scale_with_every_proof() {
             u64::try_from(count).expect("bounded count"),
         );
         assert_eq!(
-            (host.prepare_syscall(ivm_sys::SYSCALL_ZK_VERIFY_BATCH, &vm))
+            (host.prepare_syscall(ivm_sys::SYSCALL_ZK_VERIFY_BATCH, vm.syscall_quote()))
                 .expect("expected successful fixture result"),
             expected_quote
         );
@@ -381,29 +380,28 @@ fn unaffordable_zk_batch_stops_before_decode_allocation_or_backend_work() {
     .expect("decode metering envelope");
     let payload = norito::to_bytes(&vec![envelope.clone(), envelope]).expect("encode ZK batch");
     let code = [
-        ivm::encoding::wide::encode_sys(
-            ivm::instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_ZK_VERIFY_BATCH).expect("syscall fits"),
-        )
-        .to_le_bytes(),
+        ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_ZK_VERIFY_BATCH).to_le_bytes(),
         ivm::encoding::wide::encode_halt().to_le_bytes(),
     ]
     .concat();
     let mut vm = IVM::new(u64::MAX);
-    vm.load_program(&build_program(&code, 0))
-        .expect("load batch verifier program");
+    vm.load_program_for_profile(
+        &build_program(&code),
+        crate::ivm_test_support::declared_profile(&build_program(&code)),
+    )
+    .expect("load batch verifier program");
     let pointer = store_tlv(&mut vm, PointerType::NoritoBytes, &payload);
     vm.set_register(10, pointer);
     vm.set_register(11, 0xfeed);
     vm.set_register(12, 0xbeef);
     let mut host = CoreHost::new(fixture_account("alice"));
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_ZK_VERIFY_BATCH, &vm)
+        .prepare_syscall(ivm_sys::SYSCALL_ZK_VERIFY_BATCH, vm.syscall_quote())
         .expect("quote bounded ZK batch");
     vm.set_gas_limit(quote);
     assert!(matches!(
         vm.run_with_host(&mut host),
-        Err(ivm::VMError::OutOfGas)
+        Err(ivm::VMError::Trap(VmTrap::OutOfGas))
     ));
     assert_eq!(vm.register(10), pointer);
     assert_eq!(vm.register(11), 0xfeed);
@@ -426,7 +424,7 @@ fn zk_verify_batch_rejects_configured_count_cap_after_metered_prepare() {
     let mut host = CoreHost::new(fixture_account("alice"));
     host.zk_verify_limits.max_verify_batch = 1;
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_ZK_VERIFY_BATCH, &vm)
+        .prepare_syscall(ivm_sys::SYSCALL_ZK_VERIFY_BATCH, vm.syscall_quote())
         .expect("count rejection must still reserve gas");
     assert_eq!(
         quote,
@@ -535,7 +533,6 @@ fn generic_verify_proof_revalidates_injected_native_material_at_dispatch() {
     assert_eq!(vm.register(10), 0);
     assert_eq!(vm.register(11), ivm::host::ERR_VERIFY);
 }
-#[cfg(feature = "zk-stark")]
 #[test]
 fn zk_verify_batch_accepts_stark_registry_bound_envelope() {
     let mut host = CoreHost::new(fixture_account("alice"));
@@ -609,7 +606,6 @@ fn zk_verify_batch_accepts_stark_registry_bound_envelope() {
     assert_eq!(vm.register(11), 0);
     assert_eq!(vm.register(12), u64::MAX);
 }
-#[cfg(feature = "zk-stark")]
 #[test]
 fn zk_verify_batch_returns_statuses_with_registry_binding() {
     let mut host = CoreHost::new(fixture_account("alice"));
@@ -642,7 +638,6 @@ fn zk_verify_batch_returns_statuses_with_registry_binding() {
     assert_eq!(vm.register(11), ivm::host::ERR_VK_MISMATCH);
     assert_eq!(vm.register(12), 1);
 }
-#[cfg(feature = "zk-stark")]
 #[test]
 fn zk_verify_batch_reports_backend_verifier_failure_after_prechecks() {
     let mut host = CoreHost::new(fixture_account("alice"));
@@ -857,7 +852,10 @@ fn zk_syscalls_preserve_original_decode_refusal_without_register_or_latch_public
         let error =
             norito::core::with_decode_limits_scope(limit, || host.syscall(syscall, &mut vm))
                 .unwrap_err();
-        assert!(matches!(error, ivm::VMError::DecodeDeferred(_)));
+        assert!(matches!(
+            error,
+            ivm::VMError::Deferred(VmDeferral::DecodeDeferred(_))
+        ));
         assert_eq!(error.fault_kind(), None);
         assert_eq!(error.metered_gas(), None);
         assert_eq!(
@@ -931,7 +929,7 @@ fn gas_refusal_precedes_queue_publication_and_preflight_charge() {
         assert_eq!(vm.remaining_gas(), u64::MAX);
         assert_eq!(error.fault_kind(), None);
         assert_eq!(error.metered_gas(), None);
-        let ivm::VMError::VerificationDeferred(original) = error else {
+        let ivm::VMError::Deferred(VmDeferral::VerificationDeferred(original)) = error else {
             panic!("lost original gas decoder owner");
         };
         let original = original.into_decode_refusal().unwrap();
@@ -1011,7 +1009,10 @@ fn gas_refusal_preserves_pending_artifacts_for_unchanged_retry() {
         panic!("gas refusal became a wire rejection")
     };
     let moved = original.into_vm_error();
-    assert!(matches!(moved, ivm::VMError::VerificationDeferred(_)));
+    assert!(matches!(
+        moved,
+        ivm::VMError::Deferred(VmDeferral::VerificationDeferred(_))
+    ));
     assert_eq!(moved.fault_kind(), None);
     assert_eq!(moved.metered_gas(), None);
     assert_eq!(host.queued.len(), 1);

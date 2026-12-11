@@ -237,10 +237,10 @@ fn commit_contract_activity_transactions(
     let network_id = chain.network_id();
     for first in (0..profile.committed_transactions).step_by(512) {
         let end = (first + 512).min(profile.committed_transactions);
-        let transactions = (first..end)
+        let transactions: Vec<_> = (first..end)
             .map(|index| contract_activity_accepted_transaction(network_id, index))
             .collect();
-        iroha_torii::test_utils::commit_native_accepted_inputs(chain, transactions);
+        iroha_torii::test_utils::commit_native_accepted_inputs(chain, &transactions);
     }
 }
 fn build_query_load_fixture(profile: QueryLoadProfile) -> QueryLoadFixture {
@@ -1028,14 +1028,80 @@ fn bench_transaction_admission(c: &mut Criterion) {
                 .sign(tx_key_pair.private_key())
             },
             |tx| {
-                let accepted =
-                    accept_transaction_for_ingress_for_bench(Arc::clone(&tx_state), tx, &telemetry)
-                        .expect("transaction admission succeeds");
+                let accepted = accept_transaction_for_ingress_for_bench(&tx_state, tx, &telemetry)
+                    .expect("transaction admission succeeds");
                 std::hint::black_box(accepted.hash_as_entrypoint());
             },
             BatchSize::SmallInput,
         );
     });
+}
+fn bench_verifying_key_list(c: &mut Criterion) {
+    use iroha_data_model::{
+        proof::{VerifyingKeyBox, VerifyingKeyId, VerifyingKeyRecord},
+        zk::BackendTag,
+    };
+    use iroha_torii::{VkListQuery, handle_list_vk};
+
+    let fixture = std::cell::LazyCell::new(|| {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut world = World::new();
+        for backend in ["pipa-r/pasta", "pipa-r/pasta-secondary"] {
+            let key = VerifyingKeyBox::new(backend.to_owned(), vec![0x51; 8192]);
+            let commitment = iroha_core_zk::hash_vk(&key);
+            for i in 0..1024 {
+                let name = format!("key-{i:04}");
+                let mut record = VerifyingKeyRecord::new(
+                    1,
+                    format!("{backend}:{name}"),
+                    BackendTag::NativePipaRPasta,
+                    "vesta",
+                    [0x21; 32],
+                    commitment,
+                );
+                record.vk_len = key.bytes.len().try_into().expect("fixture key length");
+                record.key = Some(key.clone());
+                world
+                    .verifying_keys_mut_for_testing()
+                    .insert(VerifyingKeyId::new(backend, name), record);
+            }
+        }
+        let state = Arc::new(State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        (runtime, state)
+    });
+    let mut group = c.benchmark_group("torii_verifying_key_list");
+    for (label, backend) in [
+        ("all_backends", None),
+        ("single_backend", Some("pipa-r/pasta")),
+    ] {
+        let query = VkListQuery {
+            backend: backend.map(str::to_owned),
+            offset: Some(64),
+            limit: Some(16),
+            order: Some("desc".to_owned()),
+            ids_only: Some(true),
+            ..VkListQuery::default()
+        };
+        group.bench_function(label, |b| {
+            let (runtime, state) = &*fixture;
+            b.iter(|| {
+                let response = runtime
+                    .block_on(handle_list_vk(
+                        Arc::clone(state),
+                        NoritoQuery(query.clone()),
+                    ))
+                    .expect("list verifying key identifiers")
+                    .into_response();
+                assert_eq!(response.status(), StatusCode::OK);
+                std::hint::black_box(response);
+            });
+        });
+    }
+    group.finish();
 }
 fn bench_transaction_handle_enqueue(c: &mut Criterion) {
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -1127,9 +1193,8 @@ fn bench_transaction_enqueue_sustained_pressure(c: &mut Criterion) {
         for _ in 0..backlog {
             let index = counter.fetch_add(1, Ordering::Relaxed);
             let tx = make_tx(index);
-            let accepted =
-                accept_transaction_for_ingress_for_bench(Arc::clone(&tx_state), tx, &telemetry)
-                    .expect("prefill transaction admission succeeds");
+            let accepted = accept_transaction_for_ingress_for_bench(&tx_state, tx, &telemetry)
+                .expect("prefill transaction admission succeeds");
             queue
                 .push(accepted, tx_state.view())
                 .expect("prefill enqueue succeeds");
@@ -1144,12 +1209,9 @@ fn bench_transaction_enqueue_sustained_pressure(c: &mut Criterion) {
                         make_tx(index)
                     },
                     |tx| {
-                        let accepted = accept_transaction_for_ingress_for_bench(
-                            Arc::clone(&tx_state),
-                            tx,
-                            &telemetry,
-                        )
-                        .expect("transaction admission succeeds");
+                        let accepted =
+                            accept_transaction_for_ingress_for_bench(&tx_state, tx, &telemetry)
+                                .expect("transaction admission succeeds");
                         queue
                             .push(accepted, tx_state.view())
                             .expect("sustained enqueue succeeds");
@@ -1570,6 +1632,7 @@ fn main() {
     let mut c = Criterion::default().configure_from_args();
     bench_signed_query_verify(&mut c);
     bench_query_find_parameters(&mut c);
+    bench_verifying_key_list(&mut c);
     bench_transaction_admission(&mut c);
     bench_transaction_handle_enqueue(&mut c);
     bench_transaction_enqueue_sustained_pressure(&mut c);

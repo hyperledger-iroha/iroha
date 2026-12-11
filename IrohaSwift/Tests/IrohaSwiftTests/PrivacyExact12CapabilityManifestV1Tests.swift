@@ -225,18 +225,22 @@ final class PrivacyExact12CapabilityManifestV1Tests: XCTestCase {
             coreFixture("exact12_capability_manifest_v1.norito.b64"),
             nativeCatalogArchive: coreFixture("exact12_compiled_profile_catalog_v1.norito.b64")
         )
-        let current = manifest.consensusPolicy.currentLimits
-        XCTAssertEqual(current.retainedRootCount, 2_048)
-        let next = try XCTUnwrap(manifest.consensusPolicy.pendingUpdate).nextLimits
-        XCTAssertEqual(next.retainedRootCount, 1_024)
-        XCTAssertNotNil(manifest.row(for: .irohaIvmPrivateNoteStarkV1).policy?.pendingUpdate)
-        XCTAssertNotNil(manifest.row(for: .anonymousPgcKOutOfNV1).policy?.pendingUpdate)
+        XCTAssertEqual(manifest.consensusPolicy.currentLimits.retainedRootCount, 2_048)
+        let pending = try XCTUnwrap(manifest.consensusPolicy.pendingUpdate)
+        XCTAssertEqual(pending.nextLimits.retainedRootCount, 1_024)
+        XCTAssertEqual(pending.effectiveAtHeight, 4)
+        for protocolId in [PrivacyProtocolIdV1.anonymousPgcKOutOfNV1, .irohaIvmPrivateNoteStarkV1] {
+            XCTAssertEqual(
+                try XCTUnwrap(manifest.row(for: protocolId).policy).pendingUpdate?.effectiveAtHeight,
+                4
+            )
+        }
     }
 
-    func testRetiredProtocolDrainFieldIsRejected() throws {
+    func testProtocolUpdateFieldCoreDoesNotSerializeIsRejected() throws {
         let policy = structure(
             enumValue(6), enumValue(6, structure(u32(4))),
-            option(structure(u64(2), u64(302), enumValue(6, structure(u32(3))), option(u64(7_200))))
+            option(structure(u64(2), u64(302), enumValue(6, structure(u32(3))), option(u64(1))))
         )
         let fixture = makeFixture(jindoPolicyOverride: policy)
         XCTAssertThrowsError(try PrivacyExact12CapabilityManifestCodecV1.decode(
@@ -800,11 +804,8 @@ final class PrivacyExact12CapabilityManifestV1Tests: XCTestCase {
     func testNativeProjectionCannotAdmitFabricatedSelectedTuples() throws {
         let fixture = makeFixture()
         if PrivacyNativeBridge.isNativeAvailable {
-            // Structural native validation accepts this canonical model, including both pending
-            // updates; the actual local catalog exposes the selected tuple mismatch without gating others.
-            XCTAssertNoThrow(try PrivacyNativeBridge.validateExact12CapabilityManifestV1(
-                makeFixture(includePendingState: true).manifest
-            ))
+            // Structural native validation accepts this canonical model; the actual
+            // local catalog exposes the selected tuple mismatch without gating others.
             let projection = try PrivacyNativeBridge.validateExact12CapabilityManifestV1(fixture.manifest)
             XCTAssertFalse(projection.row(for: .zkAcePqAuthorizationV1).localCompiledTupleMatches)
             XCTAssertThrowsError(try PrivacyExact12CapabilityManifestCodecV1.requireAvailableLocalRowV1(

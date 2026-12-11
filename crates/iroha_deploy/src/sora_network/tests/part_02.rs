@@ -2032,6 +2032,8 @@ fn localnet_gas_custody_rejects_the_public_seed_signer() {
     let exposed = KeyPair::try_from_seed(public_seed, iroha_crypto::Algorithm::Ed25519)
         .expect("public seed derives its exposed signer");
     let custody = localnet_gas_account_id(genesis.public_key());
+    let custody_key = localnet_gas_account_key(genesis.public_key());
+    assert_eq!(custody, AccountId::new(custody_key.clone()));
     assert_ne!(custody, AccountId::new(exposed.public_key().clone()));
     let payload = b"ordinary transfer attempting to drain protocol custody";
     let signature = iroha_crypto::Signature::new(exposed.private_key(), payload);
@@ -2039,9 +2041,7 @@ fn localnet_gas_custody_rejects_the_public_seed_signer() {
         .verify(exposed.public_key(), payload)
         .expect("control signature must verify for the exposed account");
     assert!(
-        signature
-            .verify(custody.expect_single_signatory(), payload)
-            .is_err(),
+        signature.verify(&custody_key, payload).is_err(),
         "publicly derived signing material must not authorize custody debits"
     );
 }

@@ -366,6 +366,56 @@ fn busy() -> KagemushaWalletProviderErrorV1 {
     KagemushaWalletProviderErrorV1::Unavailable(KagemushaWalletUnavailableV1::Busy)
 }
 
+/// Authenticate the retained Fresh permit of `state` under the retained Client's own scheme
+/// and Enrollment certificate, bound to the phase's request, client nonce, platform profile,
+/// challenge and dates. Read-only: it selects no trusted runtime and grants no authority to
+/// reconcile, sign or replace custody.
+fn authenticate_phase_permit(
+    state: &KagemushaWalletEnrollmentPhaseStateV1,
+    client: &[u8],
+    accepted: &[u8],
+) -> Result<
+    (
+        crate::kagemusha_wallet_enrollment_v1::PreKeyDispatchV1,
+        iroha_data_model::kagemusha::KagemushaEnrollmentPermitV1,
+    ),
+    KagemushaWalletProviderErrorV1,
+> {
+    use crate::kagemusha_wallet_enrollment_v1::PreKeyDispatchV1;
+    use iroha_data_model::kagemusha::{
+        KagemushaEnrollmentPermitPurposeV1, KagemushaEnrollmentPermitV1,
+    };
+
+    let binding = &state.binding;
+    let dispatch = PreKeyDispatchV1::decode(client).map_err(|_| corrupt())?;
+    let permit = KagemushaEnrollmentPermitV1::decode_canonical(
+        accepted,
+        &dispatch.scheme,
+        &dispatch.enrollment_certificate,
+    )
+    .map_err(|_| corrupt())?;
+    dispatch
+        .require_permit_selection(&permit)
+        .map_err(|_| corrupt())?;
+    if dispatch.purpose != KagemushaEnrollmentPermitPurposeV1::Fresh
+        || dispatch.previous_permit.is_some()
+        || dispatch.request_id != binding.request_id
+        || dispatch.client_nonce != binding.client_nonce
+        || binding.profile
+            != crate::kagemusha_wallet_enrollment_v1::platform_key_profile(
+                &dispatch.policy.platform,
+            )
+            .tag()
+        || permit.body.purpose != KagemushaEnrollmentPermitPurposeV1::Fresh
+        || permit.body.challenge != binding.challenge
+        || permit.body.created_at_ms != binding.dates.issued_at_ms
+        || permit.body.expires_at_ms != binding.dates.expires_at_ms
+    {
+        return Err(corrupt());
+    }
+    Ok((dispatch, permit))
+}
+
 fn encode_phase(
     state: &KagemushaWalletEnrollmentPhaseStateV1,
 ) -> Result<Vec<u8>, KagemushaWalletProviderErrorV1> {
@@ -788,24 +838,21 @@ where
         Ok(Some((phases[&id], [client, accepted, selection])))
     }
 
-    /// Check an intent's exact retained phase and originals for inventory only. For a foreign
-    /// intent, verify the permit under the retained Client's scheme and certificate; this does
-    /// not select an old trusted runtime or grant authority to reconcile, sign or replace
-    /// custody. Selected-slot APIs still require this provider's scheme.
+    /// Check the intent against the retained phase and originals. Inventory authenticates
+    /// foreign permits under the retained Client's scheme. Account admission also requires
+    /// the signed Fresh permit to name the installed scheme and exact producer manifest.
+    /// Both checks are read-only.
     ///
     /// # Errors
     /// Missing, malformed, changed or inconsistent Phase/Slot/Client/Accepted/intent records,
-    /// an invalid retained permit signature, or any unavailable storage read.
-    pub(super) fn require_enrollment_search_intent(
+    /// an invalid retained permit signature, an unselected installed manifest, or any
+    /// unavailable storage read.
+    pub(crate) fn require_enrollment_intent_originals(
         &self,
         slot: &KagemushaWalletSlotIdV1,
         intent: &KagemushaWalletIntentV1,
+        installed_manifest: Option<&[u8; 32]>,
     ) -> Result<(), KagemushaWalletProviderErrorV1> {
-        use crate::kagemusha_wallet_enrollment_v1::PreKeyDispatchV1;
-        use iroha_data_model::kagemusha::{
-            KagemushaEnrollmentPermitPurposeV1, KagemushaEnrollmentPermitV1,
-        };
-
         let (state, [client, accepted, selection]) = self
             .read_phase_originals_for_slot(slot)?
             .ok_or_else(corrupt)?;
@@ -814,32 +861,16 @@ where
         {
             return Err(corrupt());
         }
-        if intent.challenge.scheme_id != self.scheme_id {
-            let dispatch = PreKeyDispatchV1::decode(&client).map_err(|_| corrupt())?;
-            let permit = KagemushaEnrollmentPermitV1::decode_canonical(
-                &accepted,
-                &dispatch.scheme,
-                &dispatch.enrollment_certificate,
-            )
-            .map_err(|_| corrupt())?;
-            dispatch
-                .require_permit_selection(&permit)
-                .map_err(|_| corrupt())?;
-            if dispatch.purpose != KagemushaEnrollmentPermitPurposeV1::Fresh
-                || dispatch.previous_permit.is_some()
-                || dispatch.request_id != state.binding.request_id
-                || dispatch.client_nonce != state.binding.client_nonce
-                || intent.profile
-                    != crate::kagemusha_wallet_enrollment_v1::platform_key_profile(
-                        &dispatch.policy.platform,
-                    )
-                    .tag()
-                || permit.body.purpose != KagemushaEnrollmentPermitPurposeV1::Fresh
-                || permit.body.challenge != intent.challenge
-                || permit.body.created_at_ms != intent.dates.issued_at_ms
-                || permit.body.expires_at_ms != intent.dates.expires_at_ms
+        if intent.challenge.scheme_id != self.scheme_id || installed_manifest.is_some() {
+            // The intent is exactly the one the phase binding derives (checked above).
+            let (dispatch, permit) = authenticate_phase_permit(&state, &client, &accepted)?;
+            if let Some(manifest) = installed_manifest
+                && (dispatch.scheme.scheme_id() != self.scheme_id
+                    || permit.body.manifest_digest != *manifest)
             {
-                return Err(corrupt());
+                return Err(KagemushaWalletProviderErrorV1::Invalid {
+                    field: "enrolled producer manifest",
+                });
             }
         }
         // Storage availability and unchanged originals bracket this read-only classification.
@@ -850,6 +881,110 @@ where
             return Err(busy());
         }
         Ok(())
+    }
+
+    /// Read-only classification of a slot that holds no intent. `true` only for intact
+    /// retained custody of ANOTHER scheme that never reached its intent: its exact Phase,
+    /// Slot, Client and issuer-signed Accepted originals (authenticated under the retained
+    /// Client's own scheme) select the slot; the phase is `PreIntent` (the directories hold at
+    /// most its strictly decoded holder-abandoned record) or `IntentSelected` (the directories
+    /// were created and the intent was never written); and the slot holds no intent,
+    /// generation attempt, marker or journal record. Nothing is adopted, restored, written
+    /// or cached and no key is probed: such a slot is never reconciled as this provider's.
+    /// A slot of this provider's own scheme, and a slot no retained phase names, answer
+    /// `false` and keep their ordinary reconciliation.
+    ///
+    /// # Errors
+    /// Everything the phase inventory refuses; a foreign marker phase without its intent,
+    /// files that contradict the phase, or an invalid retained permit (lost custody of that
+    /// scheme is never an ignored entry); and any unavailable read.
+    pub(crate) fn foreign_enrollment_without_intent(
+        &self,
+        slot: &KagemushaWalletSlotIdV1,
+    ) -> Result<bool, KagemushaWalletProviderErrorV1> {
+        let Some((state, [client, accepted, selection])) =
+            self.read_phase_originals_for_slot(slot)?
+        else {
+            return Ok(false);
+        };
+        if state.binding.challenge.scheme_id == self.scheme_id {
+            return Ok(false);
+        }
+        self.require_storage()?;
+        let files = self.slot_files(slot)?;
+        let unmarked = super::marker::kagemusha_wallet_list_markers_v1(&self.store, slot)?
+            .is_none_or(|listing| listing.generations.is_empty() && listing.staging.is_empty());
+        let reached = match state.phase {
+            KagemushaWalletEnrollmentPhaseV1::PreIntent => true,
+            // Local abandonment of a selected intent restores the intent before its record.
+            KagemushaWalletEnrollmentPhaseV1::IntentSelected { .. } => !files.abandoned,
+            KagemushaWalletEnrollmentPhaseV1::MarkerSelected { .. }
+            | KagemushaWalletEnrollmentPhaseV1::MarkerCommitted { .. } => false,
+        };
+        if !reached || !unmarked || files.intent || files.generation_attempt || files.journal {
+            return Err(corrupt());
+        }
+        if files.abandoned {
+            // Strict decode only; the retained scheme's own owner adopts its record.
+            self.read_abandoned_record(slot)?;
+        }
+        authenticate_phase_permit(&state, &client, &accepted)?;
+        // Storage availability and unchanged originals bracket this read-only classification.
+        let Some((after, originals)) = self.read_phase_originals_for_slot(slot)? else {
+            return Err(busy());
+        };
+        if after != state
+            || originals != [client, accepted, selection]
+            || self.slot_files(slot)? != files
+        {
+            return Err(busy());
+        }
+        self.require_storage()?;
+        Ok(true)
+    }
+
+    /// Whether `slot` holds nothing but a payment key that was generated for another issuer
+    /// challenge than `challenge_digest`: a key left by an earlier installation whose files
+    /// are gone (a Secure Enclave key and its keychain anchor survive removal of the
+    /// application). `true` requires all of: no slot directory at all; no retained Phase or
+    /// Slot selection naming the slot; a positive key answer; and the key's own durable
+    /// generation binding naming a different challenge. Such a key is no custody of the
+    /// attempt that holds `challenge_digest`.
+    ///
+    /// A key bound to this very challenge is that attempt's own key whose selection was
+    /// lost, and a key with no known binding cannot be told from it: both answer `false`, so
+    /// the caller keeps its refusal. The absences are established first, from listings and
+    /// the complete phase inventory, so the reconciliation behind the positive key answer has
+    /// nothing to adopt, restore or write. The key is never initialized, adopted, signed
+    /// with or deleted, and `status` keeps reporting it as `KeyWithoutMarker`.
+    ///
+    /// # Errors
+    /// Everything the phase inventory refuses, and every unavailable listing, storage or
+    /// key-store answer: an unknown answer is never an orphan and never absence.
+    pub(crate) fn is_key_only_orphan_of_another_challenge(
+        &mut self,
+        slot: &KagemushaWalletSlotIdV1,
+        challenge_digest: &[u8; 32],
+    ) -> Result<bool, KagemushaWalletProviderErrorV1> {
+        self.require_storage()?;
+        let directory = kagemusha_wallet_list_dir_v1(
+            &self.store,
+            &super::layout::kagemusha_wallet_slot_dir_v1(slot),
+        )?
+        .is_some();
+        self.require_storage()?;
+        if directory
+            || self.read_phase_originals_for_slot(slot)?.is_some()
+            || self.key_only_orphan(slot)?.is_none()
+        {
+            return Ok(false);
+        }
+        let binding = self
+            .platform
+            .key_generation_binding(slot)
+            .map_err(KagemushaWalletProviderErrorV1::Unavailable);
+        self.require_storage()?;
+        Ok(binding?.is_some_and(|request| request.challenge_digest != *challenge_digest))
     }
 
     /// Whether the phase this process last verified for `slot` is still exactly the visible

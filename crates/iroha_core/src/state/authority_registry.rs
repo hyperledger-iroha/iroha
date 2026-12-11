@@ -57,6 +57,9 @@ pub enum Schema {
         nominal_name: fn() -> std::borrow::Cow<'static, str>,
         /// Explicit payload layout used by the leaf encoder.
         layout: CanonicalLayout,
+        /// Read-only structural evidence for release tests; never part of a State identity.
+        #[cfg(test)]
+        structure: Option<fn() -> iroha_schema::MetaMap>,
     },
     /// Existing borrowed semantic encoder excluding materialized runtime caches.
     Semantic {
@@ -81,6 +84,19 @@ pub const fn schema<T: Encode + NoritoSchema>() -> Schema {
     Schema::Norito {
         nominal_name: norito::schema::identity::nominal_name::<T>,
         layout: V1_LAYOUT,
+        #[cfg(test)]
+        structure: None,
+    }
+}
+
+/// Preserve the typed World codec for the independent release-layout guard.
+#[cfg(test)]
+pub(crate) const fn schema_with_structure<T: Encode + NoritoSchema + iroha_schema::IntoSchema>()
+-> Schema {
+    Schema::Norito {
+        nominal_name: norito::schema::identity::nominal_name::<T>,
+        layout: V1_LAYOUT,
+        structure: Some(T::schema),
     }
 }
 
@@ -143,6 +159,11 @@ pub enum Disclosure {
 pub struct Field {
     /// Stable identity, independent of list order or Rust type location.
     pub id: &'static str,
+    /// Name of the owner's Rust field. A native snapshot writes the field under this member name
+    /// inside its owner's object, so a selection that does not install the field's storage
+    /// leaves exactly this member out (`specs/live_runtime_upgrades.md` §5.5). Empty for a
+    /// descriptor that belongs to no owner type.
+    pub member: &'static str,
     /// Reviewed authority class.
     pub role: Role,
     /// Fail-closed disclosure policy.
@@ -150,10 +171,17 @@ pub struct Field {
 }
 
 impl Field {
-    /// Register a field without granting any ability to disclose its values.
+    /// Register a descriptor that belongs to no owner field, without granting any ability to
+    /// disclose its values.
     pub(crate) const fn new(id: &'static str, role: Role) -> Self {
+        Self::of("", id, role)
+    }
+
+    /// Register the owner field `member` without granting any ability to disclose its values.
+    pub(crate) const fn of(member: &'static str, id: &'static str, role: Role) -> Self {
         Self {
             id,
+            member,
             disclosure: match role {
                 Role::Local(_) => Disclosure::NotApplicable,
                 _ => Disclosure::CommitmentOnly,
@@ -191,7 +219,7 @@ macro_rules! classified_owner {
         $( $(#[$attribute:meta])* $field:ident : $ty:ty => ($id:literal, $role:expr); )+
     }) => {
         pub const $registry: &[Field] = &[
-            $( $(#[$attribute])* Field::new($id, $role), )+
+            $( $(#[$attribute])* Field::of(stringify!($field), $id, $role), )+
         ];
         fn $check(owner: &$owner) {
             let $owner { $( $(#[$attribute])* $field, )+ } = owner;
@@ -324,5 +352,7 @@ pub const WORLD_FIELDS: &[Field] = world::WORLD_FIELDS;
 pub(in crate::state) mod inventory_test_support;
 #[cfg(test)]
 mod runtime_codec_tests;
+#[cfg(test)]
+mod storage_layout;
 #[cfg(test)]
 mod tests;

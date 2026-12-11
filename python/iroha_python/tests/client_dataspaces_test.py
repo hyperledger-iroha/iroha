@@ -21,7 +21,7 @@ FEE_PAYMENT = {
 CANONICAL_GENESIS_HASH = bytes([0xA5]) * 32
 NETWORK_ID = NetworkId.from_bytes(CANONICAL_GENESIS_HASH)
 SETTLEMENT_PUBLIC_KEY = Ed25519KeyPair.from_private_key(bytes([0xA5]) * 32).public_key
-SETTLEMENT_ACCOUNT_ID = AccountAddress.from_account(public_key=SETTLEMENT_PUBLIC_KEY).to_i105()
+SETTLEMENT_ACCOUNT_ID = AccountAddress.from_account(algorithm="ed25519", public_key=SETTLEMENT_PUBLIC_KEY).to_i105()
 SETTLEMENT_ASSET_DEFINITION_ID = "61CtjvNd9T3THAR65GsMVHr82Bjc"
 
 
@@ -93,7 +93,7 @@ def lane_config(
         "governance": None,
         "settlement": None,
         "storage": "full_replica",
-        "proof_scheme": "merkle_sha256",
+        "proof_scheme": "sorafs_por_blake3",
         "manifest_policy": "strict",
         "confidential_compute": None,
         "scheduler": None,
@@ -809,7 +809,8 @@ def test_nexus_lane_lifecycle_rejects_incomplete_lane_before_status_fetch(
         ("description", 7, "description.*string or null"),
         ("visibility", "Public", "visibility.*public.*restricted"),
         ("storage", "full-replica", "storage.*full_replica"),
-        ("proof_scheme", "merkle", "proof_scheme.*merkle_sha256"),
+        ("proof_scheme", "merkle", "proof_scheme.*sorafs_por_blake3"),
+        ("proof_scheme", "merkle_sha256", "proof_scheme.*sorafs_por_blake3"),
         ("manifest_policy", "Strict", "manifest_policy.*strict.*audit"),
         ("confidential_compute", True, "confidential_compute.*object or null"),
         (

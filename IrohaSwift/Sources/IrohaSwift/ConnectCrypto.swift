@@ -97,7 +97,7 @@ public struct ConnectDirectionKeys: Sendable {
 public enum ConnectCrypto {
     private static let keyLength = 32
     private static let nonceLength = 16
-    private static let sidDomain = Data("iroha-connect|sid|".utf8)
+    private static let sidDomain = Data("iroha-connect|sid|ml-kem-768|".utf8)
     private static let relayAuthDomain = Data("iroha-connect|relay-auth|v1".utf8)
 
     private static func ensureBridgeAvailable() throws {
@@ -106,18 +106,27 @@ public enum ConnectCrypto {
         }
     }
 
+    private static func validateAppPublicKey(_ key: Data) throws {
+        guard key.count == 1184 else {
+            throw ConnectCryptoError.invalidPublicKeyLength(expected: 1184, actual: key.count)
+        }
+        guard key.contains(where: { $0 != 0 }) else { throw ConnectCryptoError.allZeroPublicKey }
+        // FIPS 203 encodes two coefficients in each three octets, followed by a 32-byte seed.
+        let bytes = [UInt8](key)
+        for i in stride(from: 0, to: 1152, by: 3) {
+            let a = Int(bytes[i]) | (Int(bytes[i + 1] & 15) << 8)
+            let b = Int(bytes[i + 1] >> 4) | (Int(bytes[i + 2]) << 4)
+            guard a < 3329, b < 3329 else { throw ConnectCryptoError.invalidApprovalInput("appPublicKey") }
+        }
+    }
+
     /// Derive the canonical session id from an exact network, app key, and fresh nonce.
     public static func deriveSessionID(networkID: NetworkId,
                                        appPublicKey: Data,
                                        nonce: Data) throws -> Data {
-        guard appPublicKey.count == keyLength else {
-            throw ConnectCryptoError.invalidPublicKeyLength(expected: keyLength, actual: appPublicKey.count)
-        }
+        try validateAppPublicKey(appPublicKey)
         guard nonce.count == nonceLength else {
             throw ConnectCryptoError.invalidNonceLength(expected: nonceLength, actual: nonce.count)
-        }
-        guard appPublicKey.contains(where: { $0 != 0 }) else {
-            throw ConnectCryptoError.allZeroPublicKey
         }
         guard nonce.contains(where: { $0 != 0 }) else {
             throw ConnectCryptoError.allZeroNonce
@@ -140,8 +149,8 @@ public enum ConnectCrypto {
 
     public static func publicKey(fromPrivateKey privateKey: Data) throws -> Data {
         try ensureBridgeAvailable()
-        guard privateKey.count == keyLength else {
-            throw ConnectCryptoError.invalidPrivateKeyLength(expected: keyLength, actual: privateKey.count)
+        guard privateKey.count == 2400 else {
+            throw ConnectCryptoError.invalidPrivateKeyLength(expected: 2400, actual: privateKey.count)
         }
         guard let publicKey = NoritoNativeBridge.shared.connectPublicFromPrivate(privateKey) else {
             throw ConnectCryptoError.bridgeUnavailable
@@ -149,25 +158,23 @@ public enum ConnectCrypto {
         return publicKey
     }
 
-    public static func deriveDirectionKeys(localPrivateKey: Data,
-                                           peerPublicKey: Data,
-                                           sessionID: Data) throws -> ConnectDirectionKeys {
+    /// Encapsulate once for a wallet approval and retain the matching traffic keys.
+    public static func encapsulate(appPublicKey: Data, sessionID: Data) throws -> (walletCiphertext: Data, keys: ConnectDirectionKeys) {
         try ensureBridgeAvailable()
-        guard localPrivateKey.count == keyLength else {
-            throw ConnectCryptoError.invalidPrivateKeyLength(expected: keyLength, actual: localPrivateKey.count)
+        guard let result = NoritoNativeBridge.shared.connectEncapsulate(publicKey: appPublicKey, sessionID: sessionID) else {
+            throw ConnectCryptoError.invalidApprovalInput("ML-KEM-768 encapsulation")
         }
-        guard peerPublicKey.count == keyLength else {
-            throw ConnectCryptoError.invalidPublicKeyLength(expected: keyLength, actual: peerPublicKey.count)
+        return result
+    }
+
+    /// Recover traffic keys from a verified wallet approval.
+    public static func decapsulate(privateKey: Data, walletCiphertext: Data, sessionID: Data) throws -> ConnectDirectionKeys {
+        try ensureBridgeAvailable()
+        guard let result = NoritoNativeBridge.shared.connectDecapsulate(privateKey: privateKey,
+                    walletCiphertext: walletCiphertext, sessionID: sessionID) else {
+            throw ConnectCryptoError.invalidApprovalInput("ML-KEM-768 decapsulation")
         }
-        guard sessionID.count == keyLength else {
-            throw ConnectCryptoError.invalidSessionIdentifierLength(expected: keyLength, actual: sessionID.count)
-        }
-        guard let derived = NoritoNativeBridge.shared.connectDeriveKeys(privateKey: localPrivateKey,
-                                                                        peerPublicKey: peerPublicKey,
-                                                                        sessionID: sessionID) else {
-            throw ConnectCryptoError.bridgeUnavailable
-        }
-        return ConnectDirectionKeys(appToWallet: derived.appKey, walletToApp: derived.walletKey)
+        return ConnectDirectionKeys(appToWallet: result.appKey, walletToApp: result.walletKey)
     }
 
     public static func relayAuthHash(sessionID: Data, relayToken: String) throws -> Data {
@@ -187,7 +194,7 @@ public enum ConnectCrypto {
     public static func buildApprovalPreimage(networkID: NetworkId,
                                              sessionID: Data,
                                              appPublicKey: Data,
-                                             walletPublicKey: Data,
+                                             walletCiphertext: Data,
                                              accountID: String,
                                              permissions: ConnectPermissions?,
                                              proof: ConnectSignInProof?,
@@ -198,11 +205,9 @@ public enum ConnectCrypto {
                 actual: sessionID.count
             )
         }
-        guard appPublicKey.count == keyLength, walletPublicKey.count == keyLength else {
-            throw ConnectCryptoError.invalidPublicKeyLength(
-                expected: keyLength,
-                actual: min(appPublicKey.count, walletPublicKey.count)
-            )
+        try validateAppPublicKey(appPublicKey)
+        guard walletCiphertext.count == 1088, walletCiphertext.contains(where: { $0 != 0 }) else {
+            throw ConnectCryptoError.invalidApprovalInput("walletCiphertext")
         }
         guard relayAuthHash.count == keyLength else {
             throw ConnectCryptoError.invalidApprovalInput("relayAuthHash")
@@ -218,11 +223,12 @@ public enum ConnectCrypto {
         let constraints = noritoStruct([networkID.bytes])
         var fields: [(String, Data)] = [
             ("domain", Data("iroha-connect|approve|v1".utf8)),
+            ("kem", Data("ml-kem-768".utf8)),
             ("network_id", networkID.bytes),
             ("constraints", Blake2b.hash256(constraints)),
             ("sid", sessionID),
             ("app_pk", appPublicKey),
-            ("wallet_pk", walletPublicKey),
+            ("wallet_ct", walletCiphertext),
             ("account_id", Data(canonicalAccount.utf8)),
         ]
         if let permissions {
@@ -244,45 +250,45 @@ public enum ConnectCrypto {
         return output
     }
 
-    /// Verifies an approval against the exact single-key Ed25519 account and session inputs.
+    /// Verifies an approval against the exact single-key account and session inputs.
     public static func verifyApprovalSignature(networkID: NetworkId,
                                                sessionID: Data,
                                                appPublicKey: Data,
-                                               walletPublicKey: Data,
+                                               walletCiphertext: Data,
                                                accountID: String,
                                                permissions: ConnectPermissions?,
                                                proof: ConnectSignInProof?,
                                                relayAuthHash: Data,
                                                walletSignature: ConnectWalletSignature) throws {
-        guard walletSignature.algorithm == "ed25519",
-              Ed25519SignatureAdmission.isValidSignature(walletSignature.signature) else {
-            throw ConnectCryptoError.invalidApprovalSignature
-        }
         let account: AccountAddress
         do {
             account = try exactCanonicalToriiAccountAddress(accountID).address
         } catch {
             throw ConnectCryptoError.invalidApprovalSignature
         }
-        guard let controller = account.singleControllerInfo(),
-              controller.algorithm == .ed25519,
-              Ed25519PublicKeyAdmission.isValidPublicKey(controller.publicKey),
-              let publicKey = try? Curve25519.Signing.PublicKey(
-                  rawRepresentation: controller.publicKey
-              ) else {
+        guard let controller = AccountIdCodec.singleKey(of: account),
+              controller.algorithm.wireName == walletSignature.algorithm else {
             throw ConnectCryptoError.invalidApprovalSignature
         }
         let preimage = try buildApprovalPreimage(
             networkID: networkID,
             sessionID: sessionID,
             appPublicKey: appPublicKey,
-            walletPublicKey: walletPublicKey,
+            walletCiphertext: walletCiphertext,
             accountID: accountID,
             permissions: permissions,
             proof: proof,
             relayAuthHash: relayAuthHash
         )
-        guard publicKey.isValidSignature(walletSignature.signature, for: preimage) else {
+        guard let valid = NoritoNativeBridge.shared.verifyDetached(
+            algorithm: controller.algorithm,
+            publicKey: controller.publicKey,
+            message: preimage,
+            signature: walletSignature.signature
+        ) else {
+            throw ConnectCryptoError.bridgeUnavailable
+        }
+        guard valid else {
             throw ConnectCryptoError.invalidApprovalSignature
         }
     }

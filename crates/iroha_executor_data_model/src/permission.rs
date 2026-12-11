@@ -504,6 +504,108 @@ pub mod query {
         pub struct CanReadCertifiedOriginals;
     }
     permission! {
+        /// Read the value or proven absence of one exact key in the Global State.
+        /// A current all-ledger reader may grant or revoke this permission.
+        #[norito(deny_unknown_fields)]
+        pub struct CanReadStateRow {
+            /// Exact registry table identity.
+            pub table: String,
+            /// Lowercase hexadecimal bare Norito key. The empty key selects a cell.
+            pub key_hex: String,
+        }
+    }
+    impl CanReadStateRow {
+        /// Whether this is an exact, bounded selector in the certified State read API.
+        pub fn is_valid(&self) -> bool {
+            use iroha_data_model::sumeragi_finality::{
+                MAX_STATE_PROOF_KEY_BYTES_V1, MAX_STATE_PROOF_TABLE_BYTES_V1,
+            };
+            iroha_data_model::sumeragi_finality::keyed_state::StateKeyV1::valid_table_id(
+                &self.table,
+            ) && self.table.len() <= MAX_STATE_PROOF_TABLE_BYTES_V1
+                && self.key_hex.len() <= 2 * MAX_STATE_PROOF_KEY_BYTES_V1
+                && self.key_hex.len().is_multiple_of(2)
+                && self
+                    .key_hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+    }
+    /// One family of certified State rows a direct reader can request.
+    #[derive(
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        crate::json_macros::JsonSerialize,
+        crate::json_macros::JsonDeserialize,
+        iroha_schema::IntoSchema,
+    )]
+    #[norito(tag = "kind", content = "value")]
+    pub enum StateReadScope {
+        /// Balances of this asset definition, across holders.
+        AssetBalances(AssetDefinitionId),
+        /// Smart-contract State keys beginning with this segment-aligned path.
+        ContractStatePrefix(iroha_model_base::state_path::StatePath),
+        /// Existing escrow records for this asset definition.
+        AssetEscrows(AssetDefinitionId),
+        /// Existing claims made under this identifier policy.
+        IdentifierClaims(iroha_data_model::identifier::IdentifierPolicyId),
+        /// Approval-outcome and terminal-execution records of this multisig account.
+        MultisigRecords(AccountId),
+    }
+
+    permission! {
+        /// Read certified State rows matching one governed scope.
+        #[norito(deny_unknown_fields)]
+        pub struct CanReadStateScope {
+            /// The only family of rows this token authorizes.
+            pub scope: StateReadScope,
+        }
+    }
+
+    impl CanReadStateScope {
+        /// Require a nonempty path namespace ending at an actual segment boundary.
+        pub fn is_valid(&self) -> bool {
+            match &self.scope {
+                StateReadScope::ContractStatePrefix(path) => path
+                    .as_ref()
+                    .strip_suffix('/')
+                    .is_some_and(|root| root.split('/').all(|part| !part.is_empty())),
+                _ => true,
+            }
+        }
+    }
+    #[cfg(test)]
+    mod scoped_read_tests {
+        use super::*;
+
+        #[test]
+        fn grant_json_roundtrips_and_preserves_its_segment_boundary() {
+            let payload =
+                r#"{"scope":{"kind":"ContractStatePrefix","value":"sc/native/escrows/"}}"#;
+            let grant: CanReadStateScope = norito::json::from_str(payload).unwrap();
+            assert!(grant.is_valid());
+            assert_eq!(
+                norito::json::parse_value(&norito::json::to_json(&grant).unwrap()).unwrap(),
+                norito::json::parse_value(payload).unwrap()
+            );
+            for invalid in ["/", "sc/native/escrows", "sc//"] {
+                let grant = CanReadStateScope {
+                    scope: StateReadScope::ContractStatePrefix(invalid.parse().unwrap()),
+                };
+                assert!(!grant.is_valid());
+            }
+            assert!(
+                norito::json::from_str::<CanReadStateScope>(
+                    r#"{"scope":{"kind":"WholeLedger","value":null}}"#
+                )
+                .is_err()
+            );
+        }
+    }
+
+    permission! {
         /// Permission to read private data belonging to one exact account.
         pub struct CanReadAccountData {
             /// Exact account whose private data may be read.
@@ -511,13 +613,16 @@ pub mod query {
         }
     }
     permission! {
-        /// Permission to read non-public ledger data from one exact dataspace.
+        /// Permission to read non-public ledger data from one exact data space.
         ///
-        /// The token does not authorize writes, reads from any other dataspace,
+        /// The token does not authorize writes, reads from any other data space,
         /// or account-alias resolution without its separate exact permission.
+        /// The baseline permits only genesis issuance. The governed restricted-read delegation
+        /// successor permits the active native SNS data space owner to grant and revoke this
+        /// exact token; possessing it alone never authorizes delegation or revocation.
         #[derive(Copy)]
         pub struct CanReadRestrictedDataspace {
-            /// Exact restricted dataspace whose ledger data may be read.
+            /// Exact restricted data space whose ledger data may be read.
             pub dataspace: DataSpaceId,
         }
     }
@@ -724,6 +829,21 @@ pub mod parameter {
         pub struct CanSetHijiriParameters;
     }
 }
+/// Permission tokens for on-chain content bundles (`specs/content_hosting.md`).
+pub mod content {
+    use super::*;
+    permission! {
+        /// Permission to publish content bundles after genesis under the Initial executor.
+        ///
+        /// A governed addition after the frozen baseline: it carries authority only on a root
+        /// whose runtime selection activates its permission definition with no restriction, and
+        /// only as an exact unit grant held directly by an account; no role carries it there.
+        /// Only a holder of [`super::parameter::CanSetParameters`] may grant or revoke it; its
+        /// holder cannot delegate it and may renounce its own grant.
+        #[derive(Copy)]
+        pub struct CanPublishContentBundle;
+    }
+}
 /// Permission tokens for SCCP governance (`specs/sccp.md` §4.19).
 pub mod sccp {
     use super::*;
@@ -852,8 +972,8 @@ pub mod settlement {
 /// NEVO DPN application-role and scoped enrollment permissions.
 ///
 /// The application-role markers carry exactly the JSON `null` payload emitted by a unit struct.
-/// Their lifecycle requires a direct [`DpnAdmin`] after genesis, except the narrowly scoped
-/// enrollment capability below can grant only [`DpnUser`]. The capability carries an exact domain.
+/// Their lifecycle requires a direct [`dpn::DpnAdmin`] after genesis, except the narrowly scoped
+/// enrollment capability below can grant only [`dpn::DpnUser`]. The capability carries an exact domain.
 /// Its issuance requires a direct administrator who owns that live domain. A direct administrator
 /// or the current live domain owner can revoke it, including after ownership transfer.
 pub mod dpn {
@@ -1633,6 +1753,40 @@ mod tests {
             );
             assert!(CanReadCertifiedOriginals::try_from(&malformed).is_err());
         }
+    }
+
+    #[test]
+    fn state_row_read_permission_binds_the_complete_table_and_key() {
+        use super::query::CanReadStateRow;
+        for key_hex in ["", "00", "00af"] {
+            let row = CanReadStateRow {
+                table: "world.assets".into(),
+                key_hex: key_hex.into(),
+            };
+            assert!(row.is_valid());
+            let token = iroha_data_model::permission::Permission::from(row.clone());
+            assert_eq!(CanReadStateRow::try_from(&token).unwrap(), row);
+        }
+        for (table, key_hex) in [
+            ("world.assets", "F0"),
+            ("world.assets", "a"),
+            ("", "00"),
+            ("world.*", "00"),
+        ] {
+            assert!(
+                !CanReadStateRow {
+                    table: table.into(),
+                    key_hex: key_hex.into()
+                }
+                .is_valid()
+            );
+        }
+        assert!(
+            norito::json::from_str::<CanReadStateRow>(
+                r#"{"table":"world.assets","key_hex":"01","prefix":true}"#
+            )
+            .is_err()
+        );
     }
     #[test]
     fn oracle_permissions_use_expected_names_and_payloads() {

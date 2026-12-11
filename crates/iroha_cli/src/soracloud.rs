@@ -23,8 +23,9 @@ use iroha::{
     client::{
         CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1, FeeQuoteRequest,
         canonical_network_request_hash, canonical_network_request_signature_message,
-        canonical_request_account_header_value, canonical_request_signature_header_value,
-        canonical_request_timestamp_header_value, canonical_request_witness_header_value,
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
+        canonical_request_signature_header_value, canonical_request_timestamp_header_value,
+        canonical_request_witness_header_value,
     },
     config::Config as ClientConfig,
     data_model::{
@@ -128,12 +129,13 @@ use reqwest::{
     header::{self, HeaderValue},
 };
 use sorafs_car::{
-    CarBuildPlan, CarChunk, CarStreamingWriter, CarWriter, ChunkStore, DirectoryPayload, FilePlan,
+    CarBuildPlan, CarChunk, CarStreamingWriter, CarWriter, DirectoryPayload, FilePlan,
     PayloadSource,
     bundle_archive::{
         BUNDLE_ARCHIVE_PROTOCOL_MAX_COMPRESSED_BYTES, BundleArchiveFile, write_gzip_ustar,
     },
     compute_por_root,
+    payload_verifier::por_commitment,
     verifier::CarVerifier,
 };
 use sorafs_manifest::{
@@ -524,7 +526,6 @@ const TAIRA_INROU_STAGE_GUEST_MANIFEST_FILE_V1: &str = "manifests/aarch64.to";
 const TAIRA_INROU_STAGE_DISCOVERY_MANIFEST_FILE_V1: &str = "manifests/discovery.to";
 const TAIRA_INROU_STAGE_SOURCE_MANIFEST_MAX_BYTES_V1: u64 = 1024 * 1024;
 const TAIRA_INROU_STAGE_MAX_GUEST_BYTES_V1: u64 = defaults::taira::INROU_GUEST_IMAGE_MAX_BYTES;
-const TAIRA_INROU_STAGE_STREAM_BUFFER_BYTES: usize = 1024 * 1024;
 const TAIRA_INROU_CANARY_SERVICE_NAME_V1: &str = "taira_inrou_canary";
 const TAIRA_INROU_CANARY_SERVICE_VERSION_PREFIX_V1: &str = "artifact-";
 const TAIRA_INROU_CANARY_ROUTE_HOST_V1: &str = "taira.sora.org";
@@ -564,6 +565,7 @@ const HEADER_IROHA_TIMESTAMP_MS: &str = "X-Iroha-Timestamp-Ms";
 const HEADER_IROHA_NONCE: &str = "X-Iroha-Nonce";
 const HEADER_IROHA_SIGNATURE: &str = "X-Iroha-Signature";
 const HEADER_IROHA_WITNESS: &str = "X-Iroha-Witness";
+const HEADER_IROHA_PUBLIC_KEY: &str = "X-Iroha-Public-Key";
 const SORACLOUD_HTTP_WITNESS_FILE_MAX_BYTES_V1: u64 =
     (CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1 * 2) as u64;
 #[derive(Clone)]
@@ -5306,9 +5308,9 @@ define_live_mutation_args! {
         /// Path to an `AgentApartmentManifestV1` JSON document.
         #[arg(long, value_name = "PATH", default_value = DEFAULT_AGENT_APARTMENT_MANIFEST)]
         manifest: PathBuf,
-        /// Lease length, measured in deterministic control-plane sequence ticks.
-        #[arg(long, value_name = "TICKS", default_value_t = 120)]
-        lease_ticks: u64,
+        /// Lease length, measured in committed blocks.
+        #[arg(long, value_name = "BLOCKS", default_value_t = 120)]
+        lease_blocks: u64,
         /// Initial autonomy execution budget units.
         #[arg(long, value_name = "UNITS", default_value_t = AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS)]
         autonomy_budget_units: u64,
@@ -5316,8 +5318,8 @@ define_live_mutation_args! {
 }
 impl AgentDeployArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        if self.lease_ticks == 0 {
-            return Err(eyre!("--lease-ticks must be greater than zero"));
+        if self.lease_blocks == 0 {
+            return Err(eyre!("--lease-blocks must be greater than zero"));
         }
         if self.autonomy_budget_units == 0 {
             return Err(eyre!("--autonomy-budget-units must be greater than zero"));
@@ -5328,7 +5330,7 @@ impl AgentDeployArgs {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let request = signed_agent_deploy_request(
             manifest,
-            self.lease_ticks,
+            self.lease_blocks,
             self.autonomy_budget_units,
             authority,
             key_pair,
@@ -5351,20 +5353,20 @@ define_live_mutation_args! {
         /// Apartment name to renew.
         #[arg(long, value_name = "NAME")]
         apartment_name: String,
-        /// Lease extension ticks.
-        #[arg(long, value_name = "TICKS", default_value_t = 120)]
-        lease_ticks: u64,
+        /// Lease extension, measured in committed blocks.
+        #[arg(long, value_name = "BLOCKS", default_value_t = 120)]
+        lease_blocks: u64,
     }
 }
 impl AgentLeaseRenewArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        if self.lease_ticks == 0 {
-            return Err(eyre!("--lease-ticks must be greater than zero"));
+        if self.lease_blocks == 0 {
+            return Err(eyre!("--lease-blocks must be greater than zero"));
         }
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let request = signed_agent_lease_renew_request(
             &self.apartment_name,
-            self.lease_ticks,
+            self.lease_blocks,
             authority,
             key_pair,
         )?;
@@ -8084,127 +8086,25 @@ fn taira_streaming_directory_plan(
 ) -> Result<CarBuildPlan> {
     let logical_paths = taira_stage_logical_member_paths(member_paths)?;
     let mut provisional_files = Vec::with_capacity(logical_paths.len());
-    let mut file_sizes = Vec::with_capacity(logical_paths.len());
-    for logical_path in &logical_paths {
+    for logical_path in logical_paths {
         let metadata =
-            taira_direct_member_metadata(root, logical_path, "Taira guest-image member")?;
-        file_sizes.push(metadata.len());
+            taira_direct_member_metadata(root, &logical_path, "Taira guest-image member")?;
         provisional_files.push(FilePlan {
-            path: logical_path.clone(),
+            path: logical_path,
             first_chunk: 0,
             chunk_count: 0,
             size: metadata.len(),
         });
     }
-    let total_bytes = taira_stage_guest_total_bytes(file_sizes.iter().copied())?;
+    let total_bytes =
+        taira_stage_guest_total_bytes(provisional_files.iter().map(|file| file.size))?;
     let mut source = DirectoryPayload::new(root, &provisional_files)
         .wrap_err("open exact Taira guest-image directory payload")?;
-    let mut chunks = Vec::new();
-    let mut files = Vec::with_capacity(provisional_files.len());
-    let mut payload_hasher = blake3::Hasher::new();
-    let mut global_offset = 0_u64;
-    let mut read_buffer = vec![0_u8; TAIRA_INROU_STAGE_STREAM_BUFFER_BYTES];
-    for provisional in provisional_files {
-        let first_chunk = chunks.len();
-        let mut local_offset = 0_u64;
-        let mut emitted_offset = 0_usize;
-        let mut pending = Vec::with_capacity(
-            TAIRA_INROU_STAGE_STREAM_BUFFER_BYTES.saturating_add(profile.max_size),
-        );
-        let mut chunker = sorafs_chunker::Chunker::try_with_profile(profile)
-            .wrap_err("construct Taira guest-image streaming chunker")?;
-        while local_offset < provisional.size {
-            let count =
-                usize::try_from((provisional.size - local_offset).min(read_buffer.len() as u64))
-                    .map_err(|_| eyre!("Taira guest-image member length exceeds host width"))?;
-            PayloadSource::read_exact(
-                &mut source,
-                global_offset + local_offset,
-                &mut read_buffer[..count],
-            )
-            .map_err(|error| eyre!("read exact Taira guest-image member bytes: {error}"))?;
-            payload_hasher.update(&read_buffer[..count]);
-            pending.extend_from_slice(&read_buffer[..count]);
-            let mut boundaries = Vec::new();
-            chunker.feed(&read_buffer[..count], |boundary| boundaries.push(boundary));
-            let mut consumed = 0_usize;
-            for boundary in boundaries {
-                if boundary.offset != emitted_offset {
-                    return Err(eyre!(
-                        "Taira guest-image streaming chunker emitted non-contiguous geometry"
-                    ));
-                }
-                let end = consumed
-                    .checked_add(boundary.length)
-                    .ok_or_else(|| eyre!("Taira guest-image chunk length overflow"))?;
-                let bytes = pending.get(consumed..end).ok_or_else(|| {
-                    eyre!("Taira guest-image chunk exceeded the bounded streaming buffer")
-                })?;
-                chunks.push(CarChunk {
-                    offset: global_offset + boundary.offset as u64,
-                    length: u32::try_from(boundary.length)
-                        .map_err(|_| eyre!("Taira guest-image chunk length exceeds u32"))?,
-                    digest: blake3::hash(bytes).into(),
-                });
-                emitted_offset = emitted_offset
-                    .checked_add(boundary.length)
-                    .ok_or_else(|| eyre!("Taira guest-image emitted offset overflow"))?;
-                consumed = end;
-            }
-            if consumed != 0 {
-                pending.drain(..consumed);
-            }
-            local_offset = local_offset
-                .checked_add(count as u64)
-                .ok_or_else(|| eyre!("Taira guest-image local offset overflow"))?;
-        }
-        if provisional.size != 0 {
-            let mut boundaries = Vec::new();
-            chunker.finish(|boundary| boundaries.push(boundary));
-            for boundary in boundaries {
-                if boundary.offset != emitted_offset || pending.len() != boundary.length {
-                    return Err(eyre!(
-                        "Taira guest-image streaming chunker final geometry is not canonical"
-                    ));
-                }
-                chunks.push(CarChunk {
-                    offset: global_offset + boundary.offset as u64,
-                    length: u32::try_from(boundary.length)
-                        .map_err(|_| eyre!("Taira guest-image chunk length exceeds u32"))?,
-                    digest: blake3::hash(&pending).into(),
-                });
-                emitted_offset = emitted_offset
-                    .checked_add(boundary.length)
-                    .ok_or_else(|| eyre!("Taira guest-image emitted offset overflow"))?;
-                pending.clear();
-            }
-        }
-        if emitted_offset as u64 != provisional.size || !pending.is_empty() {
-            return Err(eyre!(
-                "Taira guest-image streaming chunker did not cover one member exactly"
-            ));
-        }
-        files.push(FilePlan {
-            path: provisional.path,
-            first_chunk,
-            chunk_count: chunks.len() - first_chunk,
-            size: provisional.size,
-        });
-        global_offset = global_offset
-            .checked_add(provisional.size)
-            .ok_or_else(|| eyre!("Taira guest-image global offset overflow"))?;
-    }
-    PayloadSource::ensure_exhausted(&mut source, total_bytes)
-        .map_err(|error| eyre!("validate exact Taira guest-image source: {error}"))?;
-    let plan = CarBuildPlan {
-        chunk_profile: profile,
-        payload_digest: payload_hasher.finalize(),
-        content_length: total_bytes,
-        chunks,
-        files,
-    };
-    plan.validate()
-        .wrap_err("validate canonical Taira guest-image streaming plan")?;
+    let mut reader = TairaSequentialPayloadReader::new(&mut source, total_bytes);
+    let plan = CarBuildPlan::from_payload_reader(profile, provisional_files, &mut reader)
+        .wrap_err("build canonical Taira guest-image streaming plan")?;
+    // Logical EOF alone cannot detect replacement or growth of a retained member.
+    reader.finish()?;
     Ok(plan)
 }
 fn taira_stage_manifest(
@@ -8241,6 +8141,15 @@ fn taira_stage_manifest(
         },
     )
 }
+fn taira_stage_por_root(plan: &CarBuildPlan, source: &mut impl PayloadSource) -> Result<[u8; 32]> {
+    // Keep the ingest bound for the stores that receive this artifact.
+    plan.validate_for_ingest()?;
+    let mut reader = TairaSequentialPayloadReader::new(source, plan.content_length);
+    let (root, _) = por_commitment(plan, &mut reader)?;
+    // The reader's logical EOF precedes the source's final inventory and identity checks.
+    reader.finish()?;
+    Ok(root)
+}
 fn taira_stage_directory_manifest(
     plan: &CarBuildPlan,
     payload_dir: &Path,
@@ -8265,12 +8174,8 @@ fn taira_stage_directory_manifest(
         .wrap_err_with(|| format!("finish staged {description} CAR source"))?;
     let mut por_source = DirectoryPayload::new(payload_dir, &plan.files)
         .wrap_err_with(|| format!("open staged {description} PoR source"))?;
-    let mut store = ChunkStore::with_profile(plan.chunk_profile);
-    store
-        .ingest_plan_source(plan, &mut por_source)
+    let por_root = taira_stage_por_root(plan, &mut por_source)
         .wrap_err_with(|| format!("compute staged {description} PoR root"))?;
-    PayloadSource::ensure_exhausted(&mut por_source, plan.content_length)
-        .map_err(|error| eyre!("validate staged {description} PoR source: {error}"))?;
     let root_cid = car_stats
         .root_cids
         .first()
@@ -8286,7 +8191,7 @@ fn taira_stage_directory_manifest(
         .dag_codec(DagCodecId(car_stats.dag_codec))
         .chunking_profile(ChunkingProfileV1::from_descriptor(descriptor))
         .chunk_digest_sha3_256(compute_chunk_digest_sha3(&plan.chunks))
-        .por_root(*store.por_tree().root())
+        .por_root(por_root)
         .content_length(plan.content_length)
         .car_digest(*car_stats.car_archive_digest.as_bytes())
         .car_size(car_stats.car_size)
@@ -8539,7 +8444,7 @@ pub fn stage_taira_inrou_canary_deployment(
         }
         #[cfg(windows)]
         let source_metadata = &source_guards;
-        let source_sizes = source_metadata.iter().map(std::fs::Metadata::len);
+        let source_sizes = source_metadata.iter().map(|source| source.len());
         taira_stage_guest_total_bytes(source_sizes.clone())?;
         let rootfs_source_bytes = logical_member_paths
             .iter()
@@ -9121,8 +9026,11 @@ fn require_taira_validator_config_directory_identity(
 #[cfg(unix)]
 #[expect(
     clippy::useless_conversion,
-    clippy::unnecessary_fallible_conversions,
     reason = "Unix stat integer widths and signedness differ across the supported platforms."
+)]
+#[allow(
+    clippy::unnecessary_fallible_conversions,
+    reason = "Unix stat widening conversions occur on some supported platforms but not Linux x86_64; keep checked conversions on every platform."
 )]
 fn taira_file_identity_from_stat(stat: &rustix::fs::Stat) -> Result<TairaFileIdentity> {
     Ok(TairaFileIdentity {
@@ -10094,13 +10002,9 @@ fn load_and_verify_taira_stage_directory_manifest(
     }
     let mut por_source = DirectoryPayload::new(payload_dir, &plan.files)
         .wrap_err_with(|| format!("open staged {description} PoR verification source"))?;
-    let mut store = ChunkStore::with_profile(plan.chunk_profile);
-    store
-        .ingest_plan_source(plan, &mut por_source)
-        .wrap_err_with(|| format!("rebuild staged {description} PoR tree"))?;
-    PayloadSource::ensure_exhausted(&mut por_source, plan.content_length)
-        .map_err(|error| eyre!("validate staged {description} PoR source: {error}"))?;
-    if store.por_tree().root() != &built.manifest.por_root {
+    let por_root = taira_stage_por_root(plan, &mut por_source)
+        .wrap_err_with(|| format!("rebuild staged {description} PoR root"))?;
+    if por_root != built.manifest.por_root {
         return Err(eyre!(
             "staged {description} PoR root does not match the exact directory payload"
         ));
@@ -10758,6 +10662,70 @@ impl TairaInrouCanaryPreparedOperationV1 {
     }
 }
 
+/// The 32-byte Ed25519 key of a prepared Inrou transaction's single-key
+/// authority, read from the transaction's authority witness once it is bound
+/// to the authority (`specs/account_id_commitment.md` section 5.3, steps W1
+/// to W4).
+fn prepared_inrou_authority_ed25519_key(transaction: &SignedTransaction) -> Result<[u8; 32]> {
+    use iroha::data_model::{
+        account::{AccountClass, AuthorityWitnessRef},
+        transaction::signed::TransactionSignatureError,
+    };
+    // The authority's class comes first: a multisig or protocol authority has
+    // no single key, whatever witness the transaction carries.
+    if transaction.authority().class() != AccountClass::SingleKey {
+        return Err(eyre!("prepared Inrou authority must be single-signatory"));
+    }
+    let (authority_algorithm, authority_bytes) = match transaction
+        .bound_authority_witness()
+        .map(|bound| bound.view())
+    {
+        Ok(AuthorityWitnessRef::Single { algorithm, key }) => (algorithm, key),
+        Ok(AuthorityWitnessRef::Multisig(_))
+        | Err(TransactionSignatureError::ProtocolAuthority) => {
+            return Err(eyre!("prepared Inrou authority must be single-signatory"));
+        }
+        Err(TransactionSignatureError::AuthorityWitnessMismatch) => {
+            return Err(eyre!(
+                "prepared Inrou authority witness does not bind the authority"
+            ));
+        }
+        Err(TransactionSignatureError::MalformedAuthorityWitness(_)) => {
+            return Err(eyre!("prepared Inrou authority public key is malformed"));
+        }
+        Err(error) => {
+            return Err(eyre!(
+                "prepared Inrou authority witness is refused: {error}"
+            ));
+        }
+    };
+    if authority_algorithm != iroha_crypto::Algorithm::Ed25519 {
+        return Err(eyre!("prepared Inrou authority must use an Ed25519 key"));
+    }
+    authority_bytes.try_into().map_err(|_| {
+        eyre!(
+            "prepared Inrou authority must use a 32-byte Ed25519 key, found {} bytes",
+            authority_bytes.len()
+        )
+    })
+}
+/// Require the prepared Inrou deployment's provenance signer to be the key that
+/// binds the transaction's single-key authority.
+fn ensure_prepared_inrou_deployment_signer(
+    transaction: &SignedTransaction,
+    signer: &iroha_crypto::PublicKey,
+) -> Result<()> {
+    use iroha::data_model::account::SignerKeyError;
+    match transaction.authority().bind_signer_key(signer) {
+        Ok(_) => Ok(()),
+        Err(SignerKeyError::NotSingleKey(_)) => {
+            Err(eyre!("prepared Inrou authority must be single-signatory"))
+        }
+        Err(SignerKeyError::MalformedKey | SignerKeyError::KeyMismatch) => Err(eyre!(
+            "prepared Inrou deployment signer differs from the transaction authority"
+        )),
+    }
+}
 /// Authenticate the executable identity of one prepared public-reset Inrou transaction.
 ///
 /// This closes the retained stage identity over the actual signed instruction instead of
@@ -10809,22 +10777,7 @@ pub fn verify_taira_inrou_prepared_transaction_identity_v1(
                 },
             )
             .wrap_err("prepared Inrou pin manifest failed exact policy validation")?;
-            let authority = transaction
-                .authority()
-                .try_signatory()
-                .ok_or_else(|| eyre!("prepared Inrou authority must be single-signatory"))?;
-            let (authority_algorithm, authority_bytes) = authority
-                .try_to_bytes()
-                .wrap_err("prepared Inrou authority public key is malformed")?;
-            if authority_algorithm != iroha_crypto::Algorithm::Ed25519 {
-                return Err(eyre!("prepared Inrou authority must use an Ed25519 key"));
-            }
-            let authority_bytes: [u8; 32] = authority_bytes.try_into().map_err(|_| {
-                eyre!(
-                    "prepared Inrou authority must use a 32-byte Ed25519 key, found {} bytes",
-                    authority_bytes.len()
-                )
-            })?;
+            let authority_bytes = prepared_inrou_authority_ed25519_key(transaction)?;
             if manifest.governance.council_signatures.len() != 1
                 || manifest.governance.council_signatures[0].signer != authority_bytes
             {
@@ -10900,15 +10853,7 @@ pub fn verify_taira_inrou_prepared_transaction_identity_v1(
                 &deployment.precondition,
             )
             .wrap_err("failed to encode prepared Inrou deployment provenance")?;
-            let authority = transaction
-                .authority()
-                .try_signatory()
-                .ok_or_else(|| eyre!("prepared Inrou authority must be single-signatory"))?;
-            if &deployment.provenance.signer != authority {
-                return Err(eyre!(
-                    "prepared Inrou deployment signer differs from the transaction authority"
-                ));
-            }
+            ensure_prepared_inrou_deployment_signer(transaction, &deployment.provenance.signer)?;
             deployment
                 .provenance
                 .signature
@@ -11645,9 +11590,9 @@ struct AgentApartmentStatusEntryV1 {
     apartment_name: Name,
     manifest_hash: Hash,
     status: SoraAgentRuntimeStatusV1,
-    lease_started_sequence: u64,
-    lease_expires_sequence: u64,
-    lease_remaining_ticks: u64,
+    lease_started_height: u64,
+    lease_expires_height: u64,
+    lease_remaining_blocks: u64,
     restart_count: u32,
     state_quota_bytes: u64,
     tool_capability_count: u32,
@@ -11772,8 +11717,8 @@ struct AgentAutonomyStatusResponseV1 {
     apartment_name: Name,
     sequence: u64,
     status: SoraAgentRuntimeStatusV1,
-    lease_expires_sequence: u64,
-    lease_remaining_ticks: u64,
+    lease_expires_height: u64,
+    lease_remaining_blocks: u64,
     manifest_hash: Hash,
     revoked_policy_capability_count: u32,
     budget_ceiling_units: u64,
@@ -12227,11 +12172,19 @@ impl UploadedModelStatusResponseV1 {
 
 impl AgentApartmentStatusEntryV1 {
     fn validate(&self) -> Result<()> {
-        if self.lease_started_sequence == 0
-            || self.lease_expires_sequence <= self.lease_started_sequence
+        if self.lease_started_height == 0
+            || self.lease_expires_height <= self.lease_started_height
+            || self.lease_remaining_blocks
+                > self
+                    .lease_expires_height
+                    .saturating_sub(self.lease_started_height)
+            || match self.status {
+                SoraAgentRuntimeStatusV1::Running => self.lease_remaining_blocks == 0,
+                SoraAgentRuntimeStatusV1::LeaseExpired => self.lease_remaining_blocks != 0,
+            }
         {
             return Err(eyre!(
-                "agent apartment `{}` has an invalid lease sequence interval",
+                "agent apartment `{}` has an invalid lease block interval",
                 self.apartment_name
             ));
         }
@@ -12457,16 +12410,19 @@ impl AgentAutonomyRunStatusRecordV1 {
 impl AgentAutonomyStatusResponseV1 {
     fn validate(&self) -> Result<()> {
         let lease_state_matches = match self.status {
-            SoraAgentRuntimeStatusV1::Running => self.lease_expires_sequence > self.sequence,
-            SoraAgentRuntimeStatusV1::LeaseExpired => self.lease_expires_sequence <= self.sequence,
+            SoraAgentRuntimeStatusV1::Running => self.lease_remaining_blocks > 0,
+            SoraAgentRuntimeStatusV1::LeaseExpired => self.lease_remaining_blocks == 0,
         };
+        // The control-plane sequence counts actions, while leases count blocks.
+        // This response does not carry the current block height, so never infer
+        // it from the unrelated action sequence.
         if self.sequence == 0
             || !lease_state_matches
-            || self.lease_remaining_ticks
-                != self.lease_expires_sequence.saturating_sub(self.sequence)
+            || self.lease_expires_height == 0
+            || self.lease_remaining_blocks >= self.lease_expires_height
         {
             return Err(eyre!(
-                "agent autonomy status for `{}` has invalid sequence or lease metadata",
+                "agent autonomy status for `{}` has invalid sequence or block lease metadata",
                 self.apartment_name
             ));
         }
@@ -13789,7 +13745,7 @@ struct RolloutAdvancePayload {
 #[norito(deny_unknown_fields)]
 struct AgentDeployPayload {
     manifest: AgentApartmentManifestV1,
-    lease_ticks: u64,
+    lease_blocks: u64,
     autonomy_budget_units: u64,
 }
 #[derive(
@@ -13803,7 +13759,7 @@ struct AgentDeployPayload {
 #[norito(deny_unknown_fields)]
 struct AgentLeaseRenewPayload {
     apartment_name: String,
-    lease_ticks: u64,
+    lease_blocks: u64,
 }
 #[derive(
     Clone,
@@ -17895,14 +17851,14 @@ fn signed_rollout_request(
 }
 fn signed_agent_deploy_request(
     manifest: AgentApartmentManifestV1,
-    lease_ticks: u64,
+    lease_blocks: u64,
     autonomy_budget_units: u64,
     _authority: &AccountId,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentDeployRequest> {
     let payload = AgentDeployPayload {
         manifest,
-        lease_ticks,
+        lease_blocks,
         autonomy_budget_units,
     };
     let encoded = encode_agent_deploy_signature_payload(&payload)
@@ -17914,17 +17870,17 @@ fn signed_agent_deploy_request(
 }
 fn signed_agent_lease_renew_request(
     apartment_name: &str,
-    lease_ticks: u64,
+    lease_blocks: u64,
     _authority: &AccountId,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentLeaseRenewRequest> {
     let apartment_name = parse_exact_name_arg("--apartment-name", apartment_name)?;
-    if lease_ticks == 0 {
-        return Err(eyre!("--lease-ticks must be greater than zero"));
+    if lease_blocks == 0 {
+        return Err(eyre!("--lease-blocks must be greater than zero"));
     }
     let payload = AgentLeaseRenewPayload {
         apartment_name,
-        lease_ticks,
+        lease_blocks,
     };
     let encoded = encode_agent_lease_renew_signature_payload(&payload)
         .wrap_err("failed to encode agent lease renew payload for signing")?;
@@ -18704,7 +18660,7 @@ fn encode_rollout_signature_payload(payload: &RolloutAdvancePayload) -> Result<V
 fn encode_agent_deploy_signature_payload(payload: &AgentDeployPayload) -> Result<Vec<u8>> {
     encode_agent_deploy_provenance_payload(
         payload.manifest.clone(),
-        payload.lease_ticks,
+        payload.lease_blocks,
         payload.autonomy_budget_units,
     )
     .wrap_err("failed to encode agent deploy signature payload tuple")
@@ -18712,7 +18668,7 @@ fn encode_agent_deploy_signature_payload(payload: &AgentDeployPayload) -> Result
 fn encode_agent_lease_renew_signature_payload(payload: &AgentLeaseRenewPayload) -> Result<Vec<u8>> {
     encode_agent_lease_renew_provenance_payload(
         payload.apartment_name.as_str(),
-        payload.lease_ticks,
+        payload.lease_blocks,
     )
     .wrap_err("failed to encode agent lease renew signature payload tuple")
 }
@@ -19157,14 +19113,28 @@ fn build_soracloud_signature_auth_headers_with_rng<R: TryCryptoRng>(
     let account = canonical_request_account_header_value(&submission_config.account)?;
     let signature = canonical_request_signature_header_value(&signature)?;
     let timestamp = canonical_request_timestamp_header_value(timestamp_ms)?;
+    // A single-key account names its signing key (`specs/account_id_commitment.md`
+    // section 6.3), as the Rust client does; Torii treats it as optional until the cutover.
+    let public_key = if submission_config.account.class()
+        == iroha::data_model::account::AccountClass::SingleKey
+    {
+        Some(canonical_request_public_key_header_value(
+            submission_config.key_pair.public_key(),
+        )?)
+    } else {
+        None
+    };
     let mut headers = Vec::new();
     headers
-        .try_reserve_exact(4)
+        .try_reserve_exact(5)
         .wrap_err("failed to reserve Soracloud canonical auth headers")?;
     headers.push((HEADER_IROHA_ACCOUNT, account));
     headers.push((HEADER_IROHA_SIGNATURE, signature));
     headers.push((HEADER_IROHA_TIMESTAMP_MS, timestamp));
     headers.push((HEADER_IROHA_NONCE, nonce));
+    if let Some(public_key) = public_key {
+        headers.push((HEADER_IROHA_PUBLIC_KEY, public_key));
+    }
     Ok(headers)
 }
 const SORACLOUD_MUTATION_SUBMISSION_RECEIPT_VERSION_V1: u16 = 1;
@@ -19690,6 +19660,15 @@ fn submit_soracloud_draft_transaction(
         .map(Into::into)
         .wrap_err("failed to submit Soracloud mutation transaction")
 }
+fn single_torii_content_type(headers: &reqwest::header::HeaderMap) -> Result<Option<HeaderValue>> {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let value = values.next();
+    if values.next().is_some() {
+        return Err(eyre!("Torii response has multiple Content-Type headers"));
+    }
+    Ok(value.cloned())
+}
+
 fn decode_exact_torii_json_success(
     status: reqwest::StatusCode,
     content_type: Option<&HeaderValue>,
@@ -19705,9 +19684,15 @@ fn decode_exact_torii_json_success(
     let content_type = content_type.ok_or_else(|| {
         eyre!("{response_context} 200 OK response is missing Content-Type: application/json")
     })?;
-    if content_type.as_bytes() != b"application/json" {
+    // Norito's Torii JSON responder declares UTF-8 explicitly. Accept its exact
+    // representation as well as the unparameterized JSON media type; other
+    // charsets, duplicate parameters and comma-joined values remain invalid.
+    if !matches!(
+        content_type.as_bytes(),
+        b"application/json" | b"application/json; charset=utf-8"
+    ) {
         return Err(eyre!(
-            "{response_context} 200 OK response has Content-Type `{}`; expected exactly `application/json`",
+            "{response_context} 200 OK response has Content-Type `{}`; expected `application/json` with at most its canonical UTF-8 charset",
             String::from_utf8_lossy(content_type.as_bytes())
         ));
     }
@@ -19774,7 +19759,7 @@ where
         .send()
         .wrap_err_with(|| format!("failed to call `{}`", endpoint.as_str()))?;
     let status = response.status();
-    let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
+    let content_type = single_torii_content_type(response.headers())?;
     let body = response
         .bytes()
         .wrap_err("failed to read Torii mutation response body")?;
@@ -20143,7 +20128,7 @@ fn send_torii_soracloud_authenticated_get(
         .send()
         .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
     let status = response.status();
-    let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
+    let content_type = single_torii_content_type(response.headers())?;
     let body = response
         .bytes()
         .wrap_err_with(|| format!("failed to read {response_context} response body"))?
@@ -20763,9 +20748,10 @@ fn resolve_manifest_path(base_dir: &Path, path: &str) -> PathBuf {
         base_dir.join(candidate)
     }
 }
+mod relative_path;
 fn relative_path_string(from_file: &Path, to_path: &Path) -> String {
     let base_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
-    pathdiff::diff_paths(to_path, base_dir)
+    relative_path::diff_paths(to_path, base_dir)
         .unwrap_or_else(|| to_path.to_path_buf())
         .to_string_lossy()
         .into_owned()

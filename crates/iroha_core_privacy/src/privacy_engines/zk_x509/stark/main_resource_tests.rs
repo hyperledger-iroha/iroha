@@ -306,7 +306,7 @@ fn replay_buffer_plan_charges_live_owners_and_leaves_an_explicit_source_envelope
     );
     assert_eq!(
         plan.quotient_stage,
-        3_166_719_464 + MAIN_FIXED_OWNER_METADATA_BYTES_V1
+        3_170_913_792 + MAIN_FIXED_OWNER_METADATA_BYTES_V1
     );
     assert_eq!(
         plan.maximum_live_buffers,
@@ -779,7 +779,8 @@ fn complete_main_work_inventory_includes_quotients_and_all_native_replays() {
     // reduction, low-S, scalar-bit, projection, window, value, byte-memory,
     // strict-DER, RFC5280, SHA-call and P-256 arithmetic, in that order.
     // SHA includes the prefix/frame constraints as well as the projection hash
-    // binding: the old work census preceded both additions (564, now593 local).
+    // binding: the old work census preceded both additions (564, then 593);
+    // minimal padding adds one capacity residue (594 local).
     // Joined endpoint work is pinned separately in main_sha_union_tests.rs.
     assert_eq!(
         [
@@ -791,15 +792,15 @@ fn complete_main_work_inventory_includes_quotients_and_all_native_replays() {
             2_803_630_080,
             95_420_416,
             3_732_930_560,
-            4_498_391_040, // RFC: 2,145 local residues across 2^21 quotient rows.
-            9_948_889_088,
+            4_569_694_208, // RFC: 2,179 local residues across 2^21 quotient rows.
+            9_965_666_304,
             4_771_020_800,
         ]
         .into_iter()
         .sum::<u64>(),
-        26_272_702_464
+        26_360_782_848
     );
-    assert_eq!(residues, 26_272_702_464);
+    assert_eq!(residues, 26_360_782_848);
     // The public prefix cache does not enlarge the admitted arithmetic envelope.
     assert_eq!(
         buffers.maximum_live_buffers,
@@ -815,12 +816,22 @@ fn complete_main_work_inventory_includes_quotients_and_all_native_replays() {
     assert_eq!(cached_columns, 3_443);
     assert_eq!(quotient_native_iffts, 7_451);
     assert_eq!(quotient_native_butterflies, 28_166_763_008);
-    assert_eq!(quotient_forward_butterflies, 143_013_781_504);
+    // The signature-scalar family selector is one more RFC fixed column,
+    // transformed forward on each of the four quotient stripes.
+    assert_eq!(
+        quotient_forward_butterflies,
+        143_013_781_504 + 4 * ((1 << 19) / 2 * 19)
+    );
     assert_eq!(quotient_fp4_inverse_butterflies, 561_381_376);
     assert_eq!(other_native_butterflies, 80_391_882_752);
-    assert_eq!(fixed_native_butterflies, 8_827_312_576);
-    assert_eq!(fixed_recovery_iffts, 1_896);
-    assert_eq!(fixed_recovery_butterflies, 9_443_475_456);
+    assert_eq!(fixed_native_butterflies, 8_827_312_576 + (1 << 19) / 2 * 19);
+    // Three more RFC fixed recoveries for the signature-scalar selector, and
+    // fifteen fewer P-256 arithmetic ones for its retained prefix column.
+    assert_eq!(fixed_recovery_iffts, 1_896 + 3 - 15);
+    assert_eq!(
+        fixed_recovery_butterflies,
+        9_443_475_456 - 12 * ((1 << 19) / 2 * 19)
+    );
     let commitment_forward_butterflies =
         2 * columns * (layout.common_lde_size() as u64 / 2) * u64::from(layout.common_lde_log2);
     assert_eq!(commitment_forward_butterflies, 538_053_705_728);
@@ -840,7 +851,7 @@ fn projection_sha_binding_geometry_keeps_the_existing_resource_ceilings() {
             89,
             82,
             137,
-            593,
+            594,
             19,
             22,
         ),
@@ -970,7 +981,7 @@ fn joint_public_fixed_prefix_uses_only_capacity_left_by_original_private_cache()
             SegmentAdapterIdV1::P256Arithmetic => {
                 assert_eq!(
                     (cache.base_columns, cache.aux_columns, fixed),
-                    (211, 72, 26)
+                    (211, 72, 27)
                 );
             }
             SegmentAdapterIdV1::Rfc5280 => {
@@ -979,9 +990,11 @@ fn joint_public_fixed_prefix_uses_only_capacity_left_by_original_private_cache()
             _ => (),
         }
     }
-    assert_eq!(original_recoveries, 7_202);
-    assert_eq!(retained_recoveries, 696);
-    assert_eq!(original_recoveries - retained_recoveries, 6_506);
+    // The RFC registration has one more fixed column to recover; its larger
+    // cache leaves room for one more retained P-256 arithmetic prefix column.
+    assert_eq!(original_recoveries, 7_205);
+    assert_eq!(retained_recoveries, 684);
+    assert_eq!(original_recoveries - retained_recoveries, 6_521);
 }
 
 #[test]
@@ -1126,6 +1139,10 @@ impl ZkX509MainRegistrationShapeV1 {
 
 #[test]
 fn row_hash_diagnostic_geometry_matches_original_batches_and_funding() {
+    use crate::privacy_engines::privacy_outer_hash::{
+        PrivacyOuterLastFieldPairV1, PrivacyOuterLastFieldStreamV1,
+    };
+
     let (groups, rows, streams, replay, runtime) =
         ZkX509MainRegistrationShapeV1::row_hash_diagnostic_geometry_v1().unwrap();
     assert_eq!(
@@ -1149,12 +1166,20 @@ fn row_hash_diagnostic_geometry_matches_original_batches_and_funding() {
         329
     );
     assert_eq!(rows, 1 << 22);
+    // One pair includes the actual owner header and shared constructor workspace.
+    // Every additional pair contributes only its backing storage.
+    let single_pair = aggregate::streaming_row_state_payload_v1(2).unwrap();
     assert_eq!(
         streams,
-        rows * core::mem::size_of::<
-            crate::privacy_engines::privacy_outer_hash::PrivacyOuterLastFieldStreamV1,
-        >()
+        single_pair + (rows / 2 - 1) * size_of::<PrivacyOuterLastFieldPairV1>()
     );
-    assert!(replay >= 8 * rows * core::mem::size_of::<F>());
+    assert!(streams < rows * size_of::<PrivacyOuterLastFieldStreamV1>());
+    // Eight common-domain outputs and eight masked coefficient columns overlap
+    // with two native columns at the largest registered trace size.
+    let max_native = 1 << 19;
+    assert_eq!(
+        replay,
+        (8 * rows + 8 * (max_native + 1_816) + 2 * max_native) * size_of::<F>()
+    );
     assert_eq!(runtime, 1 << 30);
 }

@@ -4,6 +4,7 @@
 //! manifests, storing bytecode, and binding contract instances. Read APIs query the authenticated
 //! world-state view so callers never rely on process-local caches. This replaces the historical
 //! process-global map and ensures every node observes the same registry contents.
+pub(crate) mod registered_manifest;
 use crate::execution_attempt::ExecutionAttemptError;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use crate::smartcontracts::Execute;
@@ -43,6 +44,7 @@ use thiserror::Error;
     norito::derive::JsonDeserialize,
     norito::derive::NoritoSerialize,
     norito::derive::NoritoDeserialize,
+    iroha_schema::IntoSchema,
 )]
 pub struct ContractSubjectBinding {
     /// Exact account authority used while this contract executes.
@@ -552,7 +554,33 @@ pub(crate) fn validate_contract_lifecycle_completion(
     }
     Ok(())
 }
+/// Whether a stored artifact's fixed program header names an IVM ABI other than this binary's.
+///
+/// Such an artifact was admitted under a retired ABI, for example with a predecessor World
+/// imported at an upgrade checkpoint, and can be neither verified nor executed here.
+fn stored_artifact_has_retired_abi(
+    world: &impl WorldReadOnly,
+    address: &ContractAddress,
+    code_hash: Hash,
+) -> Result<bool, ExecutionAttemptError<ValidationFail>> {
+    let artifact_id = ContractArtifactId::for_address(address, code_hash)
+        .map_err(|error| ValidationFail::InternalError(error.to_string()))?;
+    let Some(bytes) = world.contract_code().get(&artifact_id) else {
+        return Ok(false);
+    };
+    // The fixed header is read in the layout of the profile resolved for these bytes in this
+    // root; the interface profile's is the baseline's (the anchor's offsets).
+    let profile = super::ivm::profile::resolve_artifact(world, bytes);
+    let layout = profile.engine().header_layout();
+    Ok(bytes.len() >= layout.size
+        && bytes[0..4] == ivm_abi::metadata::MAGIC[..]
+        && bytes[layout.abi_version_offset] == 1
+        && bytes[layout.abi_hash_offset..layout.size] != profile.abi()[..])
+}
 /// Read immutable admitted artifacts and compute the exact new scalar initialization obligations.
+///
+/// A predecessor with a retired ABI has no interface this binary can compare. It never runs
+/// again, so its fully admitted replacement carries no added-scalar obligations.
 pub(crate) fn contract_upgrade_added_scalars(
     world: &impl WorldReadOnly,
     budget: &iroha_allocation::AllocationBudget,
@@ -561,14 +589,12 @@ pub(crate) fn contract_upgrade_added_scalars(
     replacement_code_hash: Hash,
 ) -> Result<Vec<ivm::EmbeddedStateDescriptor>, ExecutionAttemptError<ValidationFail>> {
     let admitted = |code_hash| -> Result<
-        ivm::VerifiedContractArtifact,
+        ivm::EmbeddedContractInterfaceV1,
         ExecutionAttemptError<ValidationFail>,
     > {
         let artifact_id = ContractArtifactId::for_address(address, code_hash)
             .map_err(|error| ValidationFail::InternalError(error.to_string()))?;
-        let manifest = world
-            .contract_manifests()
-            .get(&artifact_id)
+        let manifest = registered_manifest::RegisteredManifest::get(world, &artifact_id)
             .ok_or_else(|| {
                 ValidationFail::InternalError(format!(
                     "upgrade artifact `{code_hash}` has no stored manifest"
@@ -579,32 +605,34 @@ pub(crate) fn contract_upgrade_added_scalars(
                 "upgrade artifact `{code_hash}` has no stored bytecode"
             ))
         })?;
-        let artifact =
-            ivm::verify_contract_artifact_with_memory_budget(bytes, budget).map_err(|error| {
-                match error.try_into_local_vm_error() {
-                    Ok(local) => crate::execution_attempt::vm_attempt_error(local, |error| {
-                        ValidationFail::InternalError(error.to_string())
-                    }),
-                    Err(error) => ExecutionAttemptError::Rejected(ValidationFail::InternalError(
-                        error.to_string(),
-                    )),
-                }
-            })?;
-        if artifact.code_hash != code_hash || !manifest.same_signed_content(&artifact.manifest) {
+        let artifact = super::ivm::verify_contract_in_world(world, bytes, budget).map_err(
+            |error| match error.try_into_local_vm_error() {
+                Ok(local) => crate::execution_attempt::vm_attempt_error(local, |error| {
+                    ValidationFail::InternalError(error.to_string())
+                }),
+                Err(error) => ExecutionAttemptError::Rejected(ValidationFail::InternalError(
+                    error.to_string(),
+                )),
+            },
+        )?;
+        if artifact.code_hash != code_hash
+            || !manifest.agrees_with(artifact.profile, artifact.manifest)
+        {
             return Err(ValidationFail::InternalError(
                 "upgrade artifact does not match its immutable stored identity and manifest".into(),
             )
             .into());
         }
-        Ok(artifact)
+        Ok(artifact.contract_interface)
     };
+    if stored_artifact_has_retired_abi(world, address, previous_code_hash)? {
+        admitted(replacement_code_hash)?;
+        return Ok(Vec::new());
+    }
     let previous = admitted(previous_code_hash)?;
     let replacement = admitted(replacement_code_hash)?;
-    let plan = ivm_abi::upgrade::validate_contract_upgrade(
-        &previous.contract_interface,
-        &replacement.contract_interface,
-    )
-    .map_err(|error| ValidationFail::NotPermitted(error.to_string()))?;
+    let plan = ivm_abi::upgrade::validate_contract_upgrade(&previous, &replacement)
+        .map_err(|error| ValidationFail::NotPermitted(error.to_string()))?;
     Ok(plan.added_scalars.into_iter().cloned().collect())
 }
 
@@ -781,7 +809,8 @@ pub fn register_code_bytes(
     code: Vec<u8>,
     state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<Hash, RegistryError> {
-    let verified = ivm::verify_contract_artifact_with_memory_budget(
+    let verified = super::ivm::verify_contract_in_world(
+        &state_transaction.world,
         &code,
         &state_transaction.execution_budget(),
     )
@@ -1087,7 +1116,7 @@ struct BorrowedBoundContractRecord<'a> {
     contract_subject: &'a AccountId,
     contract_alias_binding: Option<&'a crate::state::ContractAliasBindingRecord>,
     code_hash: Hash,
-    manifest: &'a ContractManifest,
+    manifest: registered_manifest::RegisteredManifest<'a>,
     code_bytes: &'a [u8],
 }
 
@@ -1114,7 +1143,8 @@ fn borrow_bound_contract_record<'a>(
     // Preserve the independently checked manifest and bytecode read order used
     // by fetch_manifest/fetch_code_bytes, without materializing either value.
     crate::executor::root_scope::ensure_committed_artifact_scope(state.world(), &artifact_id)?;
-    let Some(manifest) = state.world().contract_manifests().get(&artifact_id) else {
+    let Some(manifest) = registered_manifest::RegisteredManifest::get(state.world(), &artifact_id)
+    else {
         return Ok(None);
     };
     crate::executor::root_scope::ensure_committed_artifact_scope(state.world(), &artifact_id)?;
@@ -1155,20 +1185,33 @@ pub fn fetch_bound_contract_record(
     state: &impl StateReadOnly,
     contract_address: &ContractAddress,
 ) -> Result<Option<BoundContractRecord>, ExecutionAttemptError<ValidationFail>> {
-    Ok(
-        borrow_bound_contract_record(state, contract_address)?.map(|record| BoundContractRecord {
-            lifecycle_revision: record.lifecycle_revision,
-            contract_address: record.contract_address.clone(),
-            contract_subject: record.contract_subject.clone(),
-            contract_alias: record
-                .contract_alias_binding
-                .map(|binding| binding.alias.clone()),
-            contract_alias_binding: record.contract_alias_binding.cloned(),
-            code_hash: record.code_hash,
-            manifest: record.manifest.clone(),
-            code_bytes: record.code_bytes.to_vec(),
-        }),
-    )
+    let Some(record) = borrow_bound_contract_record(state, contract_address)? else {
+        return Ok(None);
+    };
+    let registered_manifest::RegisteredManifest::Baseline(manifest) = record.manifest else {
+        return Ok(None);
+    };
+    Ok(Some(BoundContractRecord {
+        lifecycle_revision: record.lifecycle_revision,
+        contract_address: record.contract_address.clone(),
+        contract_subject: record.contract_subject.clone(),
+        contract_alias: record
+            .contract_alias_binding
+            .map(|binding| binding.alias.clone()),
+        contract_alias_binding: record.contract_alias_binding.cloned(),
+        code_hash: record.code_hash,
+        manifest: manifest.into_owned(),
+        code_bytes: record.code_bytes.to_vec(),
+    }))
+}
+
+/// Resolve executable bytes from the exact binding under either registered manifest family.
+pub(crate) fn fetch_bound_contract_program(
+    state: &impl StateReadOnly,
+    address: &ContractAddress,
+) -> Result<Option<(Hash, Vec<u8>)>, ExecutionAttemptError<ValidationFail>> {
+    Ok(borrow_bound_contract_record(state, address)?
+        .map(|record| (record.code_hash, record.code_bytes.to_vec())))
 }
 /// Resolve the fully bound contract instance record for a deterministic contract subject.
 ///
@@ -1212,7 +1255,7 @@ pub fn snapshot_bound_contract_records_by_subject(
 /// Incomplete bindings remain absent just as they do in
 /// [`snapshot_bound_contract_records_by_subject`], so they cannot fail it.
 ///
-/// Only the artifact-scope checks of [`borrow_bound_contract_record`] can fail,
+/// Only the artifact-scope checks of `borrow_bound_contract_record` can fail,
 /// and all checks of one instance name the same artifact, so its first check
 /// decides it. After an exact check reads a Global root, every remaining check
 /// is admitted. Under a private root only an instance of another dataspace can
@@ -1280,8 +1323,11 @@ mod tests {
     use iroha_executor_data_model::permission::parameter::CanSetParameters;
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::topology::DataSpaceId;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("smart contract code fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("smart contract code fixture key generation should succeed")
     }
     fn protected_namespaces_parameter(payload: iroha_primitives::json::Json) -> CustomParameter {
         CustomParameter::new(
@@ -1294,8 +1340,8 @@ mod tests {
         )
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[test]
     fn protected_namespace_policy_distinguishes_absent_valid_and_malformed_state() {
@@ -1351,14 +1397,23 @@ mod tests {
         Vec<u8>,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     ) {
-        let meta = ivm::ProgramMetadata {
-            version_major: 1,
-            version_minor: 1,
-            mode: 0,
-            vector_length: 0,
-            max_cycles: 4,
-            abi_version,
-        };
+        // The interface profile's baseline header declares its cycle limit (the anchor's 4).
+        minimal_contract_artifact_with_header(
+            ivm::ProgramMetadata {
+                max_cycles: 4,
+                abi_version,
+                ..ivm::ProgramMetadata::default()
+            },
+            0,
+        )
+    }
+    fn minimal_contract_artifact_with_header(
+        meta: ivm::ProgramMetadata,
+        features_bitmap: u64,
+    ) -> (
+        Vec<u8>,
+        iroha_data_model::smart_contract::manifest::ContractManifest,
+    ) {
         let entrypoint = EntrypointDescriptor {
             name: "main".to_owned(),
             kind: EntryPointKind::View,
@@ -1388,7 +1443,7 @@ mod tests {
             seiyaku_name: "TestContract".to_owned(),
             compiler_fingerprint: "iroha-core-test".to_owned(),
             abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-            features_bitmap: 0,
+            features_bitmap,
             access_set_hints: None,
             kotoba: Vec::new(),
             entrypoints: vec![ivm::EmbeddedEntrypointDescriptor {
@@ -1410,19 +1465,12 @@ mod tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut code = Vec::new();
-        for instruction in [
-            ivm::encoding::wide::encode_store(ivm::instruction::wide::memory::STORE64, 12, 0, 0),
-            ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 10, 12, 0),
-            ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 11, 0, 1),
-            ivm::encoding::wide::encode_rr(ivm::instruction::wide::control::JALR, 0, 1, 0),
-        ] {
-            code.extend_from_slice(&instruction.to_le_bytes());
-        }
-        let mut out = meta.encode();
+        let code = crate::ivm_test_support::baseline_unit_return();
+        let mut out = crate::ivm_test_support::baseline_header(meta);
         out.extend_from_slice(&interface.encode_section());
         out.extend_from_slice(&code);
-        let verified = ivm::verify_contract_artifact(&out).expect("valid test contract artifact");
+        let verified = ivm::verify_contract_artifact_with_declared_profile(&out)
+            .expect("valid test contract artifact");
         (out, verified.manifest)
     }
     fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
@@ -1974,6 +2022,120 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
         );
     }
     #[test]
+    fn retired_abi_predecessor_is_replaced_in_place_without_scalar_obligations() {
+        let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
+        let (state, authority, keypair) = test_state();
+        let mut block = state.block(default_header(1));
+        let mut transaction = block.transaction();
+        let contract_address = ContractAddress::derive(
+            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+                .parse()
+                .expect("canonical test network id"),
+            &authority,
+            9,
+            DataSpaceId::UNIVERSAL,
+        )
+        .expect("contract address");
+        transaction
+            .world
+            .bind_inactive_contract_subject_for_testing(
+                contract_address.clone(),
+                authority.clone(),
+            );
+        let register = |source: &str, transaction: &mut StateTransaction<'_, '_>| {
+            let (code, manifest) = lifecycle_contract(source);
+            let code_hash =
+                register_code_bytes(&authority, DataSpaceId::UNIVERSAL, code, transaction)
+                    .expect("register bytecode");
+            register_manifest(
+                &authority,
+                DataSpaceId::UNIVERSAL,
+                manifest
+                    .try_signed(
+                        manifest_signing.context(),
+                        manifest_signing.max_frame_bytes(),
+                        &keypair,
+                    )
+                    .expect("sign bounded fixture manifest"),
+                transaction,
+            )
+            .expect("register manifest");
+            code_hash
+        };
+        let v1_hash = register(
+            r"seiyaku RetiredOne { permission CanRunRetired; kotoage fn run() authorize(CanRunRetired) {} }",
+            &mut transaction,
+        );
+        activate_instance(
+            &authority,
+            contract_address.clone(),
+            1,
+            v1_hash,
+            &mut transaction,
+        )
+        .expect("activate v1");
+        // A World imported at an upgrade checkpoint keeps the predecessor's retired ABI stamp.
+        let artifact_id =
+            ContractArtifactId::for_address(&contract_address, v1_hash).expect("artifact id");
+        let mut retired = transaction
+            .world
+            .contract_code
+            .get(&artifact_id)
+            .cloned()
+            .expect("stored v1 bytecode");
+        for prefix_len in [
+            0,
+            ivm_abi::baseline::HEADER_SIZE - 1,
+            ivm_abi::baseline::HEADER_SIZE,
+        ] {
+            transaction
+                .world
+                .contract_code
+                .insert(artifact_id.clone(), retired[..prefix_len].to_vec());
+            assert!(
+                !stored_artifact_has_retired_abi(&transaction.world, &contract_address, v1_hash)
+                    .expect("bounded fixed-header inspection"),
+                "a truncated or current fixed header cannot identify a retired ABI"
+            );
+        }
+        retired[ivm_abi::baseline::HEADER_ABI_HASH_OFFSET..ivm_abi::baseline::HEADER_SIZE]
+            .fill(0x5e);
+        transaction.world.contract_code.insert(artifact_id, retired);
+        let v2_hash = register(
+            r"seiyaku RetiredTwo { permission CanRunRetired; kotoage fn run() authorize(CanRunRetired) {} }",
+            &mut transaction,
+        );
+        activate_instance(
+            &authority,
+            contract_address.clone(),
+            2,
+            v2_hash,
+            &mut transaction,
+        )
+        .expect("a retired-ABI predecessor is replaced in place");
+        assert_eq!(
+            transaction
+                .world
+                .contract_instances()
+                .get(&contract_address)
+                .copied(),
+            Some(v2_hash)
+        );
+        assert_eq!(
+            pending_contract_lifecycle(&transaction.world, &contract_address)
+                .expect("valid lifecycle state"),
+            None,
+            "a replacement without kaizen/改善 stages nothing"
+        );
+        validate_contract_lifecycle_call(
+            &transaction.world,
+            &contract_address,
+            v2_hash,
+            EntryPointKind::Kotoage,
+        )
+        .expect("ordinary calls run on the replacement at once");
+    }
+    #[test]
     fn upgrades_require_exact_storage_and_actual_new_scalar_initialization() {
         use ivm_abi::state_value::{
             StateValueAtomV1, StateValueRecordV1, state_value_schema_for_embedded_type_v1,
@@ -2506,7 +2668,8 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
         let mut block = state.block(default_header(1));
         let mut stx = block.transaction();
         let (mut code, _) = minimal_contract_artifact(1);
-        code[8..16].copy_from_slice(&0_u64.to_le_bytes());
+        code[ivm_abi::baseline::HEADER_BUDGET_OFFSET..ivm_abi::baseline::HEADER_ABI_VERSION_OFFSET]
+            .copy_from_slice(&0_u64.to_le_bytes());
         let code_hash = ivm::contract_code_hash(&code);
         let error = register_code_bytes(
             &authority,
@@ -2556,8 +2719,10 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
         let mut block = state.block(default_header(1));
         assert_eq!(block.pipeline.ivm_max_cycles_upper_bound.get(), 1);
         let mut stx = block.transaction();
+        // The committed ceiling bounds every baseline artifact's cycle limit.
         let (mut code, _) = minimal_contract_artifact(1);
-        code[8..16].copy_from_slice(&2_u64.to_le_bytes());
+        code[ivm_abi::baseline::HEADER_BUDGET_OFFSET..ivm_abi::baseline::HEADER_ABI_VERSION_OFFSET]
+            .copy_from_slice(&2_u64.to_le_bytes());
         let code_hash = ivm::contract_code_hash(&code);
         let error = register_code_bytes(
             &authority,

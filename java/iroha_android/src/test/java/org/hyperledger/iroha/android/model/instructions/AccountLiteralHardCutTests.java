@@ -76,8 +76,8 @@ public final class AccountLiteralHardCutTests {
   @Test
   public void connectApprovePreimageRejectsDomainSuffix() throws Exception {
     final byte[] sessionId = fill(0x10, 32);
-    final byte[] appPublic = fill(0x20, 32);
-    final byte[] walletPublic = fill(0x30, 32);
+    final byte[] appPublic = fill(0x20, 1184);
+    final byte[] walletPublic = fill(0x30, 1088);
     final byte[] relayAuth = fill(0x55, 32);
     final String account = sampleI105(0x44);
 
@@ -94,6 +94,7 @@ public final class AccountLiteralHardCutTests {
     final ByteBuffer preimageReader = ByteBuffer.wrap(preimage).order(ByteOrder.LITTLE_ENDIAN);
     assert "iroha-connect|approve|v1".equals(readTaggedUtf8(preimageReader, "domain"))
         : "preimage domain mismatch";
+    assert "ml-kem-768".equals(readTaggedUtf8(preimageReader, "kem")) : "KEM mismatch";
     assert Arrays.equals(TestNetworkIds.canonical().bytes(), readTagged(preimageReader, "network_id"))
         : "preimage network id mismatch";
     assert readTagged(preimageReader, "constraints").length == 32
@@ -102,7 +103,7 @@ public final class AccountLiteralHardCutTests {
         : "preimage session id mismatch";
     assert Arrays.equals(appPublic, readTagged(preimageReader, "app_pk"))
         : "preimage app key mismatch";
-    assert Arrays.equals(walletPublic, readTagged(preimageReader, "wallet_pk"))
+    assert Arrays.equals(walletPublic, readTagged(preimageReader, "wallet_ct"))
         : "preimage wallet key mismatch";
     assert account.equals(readTaggedUtf8(preimageReader, "account_id"))
         : "preimage account mismatch";

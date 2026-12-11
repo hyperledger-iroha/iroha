@@ -72,13 +72,14 @@ impl State {
             &effective_zk,
             self.lane_compliance.read().clone(),
             self,
+            &acquired.world,
         ));
         pipeline_ivm_prepared_cache = Some(self.pipeline_ivm_prepared_cache.read().clone());
         query_ledger_time_ms = Some(Some(
             u64::try_from(curr_block.creation_time().as_millis()).unwrap_or(u64::MAX),
         ));
         soracloud_runtime = Some(self.soracloud_runtime());
-        accounts_snapshot_cache = Some(SyncOnceCell::new());
+        accounts_snapshot_cache = Some(OnceLock::new());
         // Execution limits are read from the committed pipeline validity policy
         // of the acquired predecessor and frozen for this block, like the ZK
         // policy above; the installed value supplies local resources.
@@ -98,7 +99,15 @@ impl State {
             acquired.world.parameters.get(),
         ));
         zk = Some(effective_zk);
-        settlement_engine = Some(self.settlement_engine.clone());
+        // The router inputs are frozen with the static policy above.
+        settlement_engine = Some(crate::settlement::SettlementEngine::from_router_config(
+            &runtime_policy
+                .as_ref()
+                .expect("prepared runtime policy")
+                .static_inputs()
+                .settlement
+                .router,
+        ));
         chain_id = Some(self.chain_id.clone());
         fastpq_transcripts = Some(BTreeMap::new());
         fastpq_quantity_candidate =
@@ -176,6 +185,7 @@ impl State {
             let block = StateBlock::from_fields(StateBlockFields {
                 genesis_crypto_policy: None,
                 genesis_staking_policy: None,
+                genesis_child_runtime: None,
                 local_storage_refusal: None,
                 _ivm_refunds: pipeline_ivm_prepared_cache
                     .as_ref()
@@ -224,6 +234,7 @@ impl State {
                 settlement_engine: settlement_engine.take().expect("prepared State input"),
                 chain_id: chain_id.take().expect("prepared State input"),
                 network_id: self.network_id,
+                prepared_transfer_digests: Default::default(),
                 fastpq_transcripts: fastpq_transcripts.take().expect("prepared State input"),
                 fastpq_quantity_candidate: fastpq_quantity_candidate
                     .take()
@@ -290,6 +301,8 @@ impl State {
                 gas_limit_per_block: gas_limit_per_block.take().expect("prepared State input"),
                 frozen_execution_output_capacity: None,
                 execution_output_plan: None,
+                governance_start_outputs: None,
+                governance_due_applied: false,
                 sumeragi_schedule: crate::sumeragi::schedule::ScheduleStep::Off,
                 sumeragi_lanes_step: crate::sumeragi::lanes::step::LaneStep::Off,
                 #[cfg(feature = "telemetry")]

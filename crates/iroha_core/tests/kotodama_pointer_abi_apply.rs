@@ -11,7 +11,7 @@ use iroha_data_model::prelude::*;
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::name::Name;
 use iroha_test_samples::{ALICE_ID, BOB_ID};
-use ivm::{IVM, ProgramMetadata};
+use ivm::IVM;
 use kotodama_lang::compiler::Compiler as KotodamaCompiler;
 use kotodama_lang::compiler::{CompilerMode, CompilerOptions};
 use mv::storage::StorageReadOnly;
@@ -23,7 +23,12 @@ fn pointer_abi_test_compiler() -> KotodamaCompiler {
     })
 }
 fn select_kotodama_entrypoint(vm: &mut IVM, program: &[u8], name: &str) {
-    let metadata = ProgramMetadata::parse(program).expect("parse Kotodama V1 artifact");
+    let metadata = ivm::ProgramMetadata::parse_for_profile(
+        program,
+        ivm::IvmProfileId::declared(program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("parse Kotodama V1 artifact");
     let entrypoint = metadata
         .contract_interface
         .as_ref()
@@ -42,7 +47,12 @@ fn prepare_kotodama_arguments(
     entrypoint_name: &str,
     payload: &Json,
 ) -> ivm::PreparedArgumentRecord {
-    let metadata = ProgramMetadata::parse(program).expect("parse Kotodama V1 artifact");
+    let metadata = ivm::ProgramMetadata::parse_for_profile(
+        program,
+        ivm::IvmProfileId::declared(program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("parse Kotodama V1 artifact");
     let schema = metadata
         .contract_interface
         .as_ref()
@@ -92,6 +102,16 @@ fn state_with_asset_definitions(
         query_handle,
     )
 }
+/// The first ordinary block after the applied signed genesis.
+fn ordinary_header(state: &State) -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(
+        core::num::NonZeroU64::new(2).expect("first ordinary height"),
+        state.view().latest_block_hash(),
+        None,
+        0,
+        0,
+    )
+}
 #[test]
 fn kotodama_pointer_abi_asset_ops_end_to_end() {
     // Compile Kotodama sample
@@ -117,7 +137,12 @@ fn kotodama_pointer_abi_asset_ops_end_to_end() {
     let mut host = CoreHostImpl::new(from.clone());
     host.set_query_state(&query_view);
     let mut vm = IVM::new(50_000_000);
-    vm.load_program(&program).expect("load program");
+    vm.load_program_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("load program");
     select_kotodama_entrypoint(&mut vm, &program, "execute");
     vm.run_with_host(&mut host).expect("run VM");
     // Drain queued ISIs
@@ -131,8 +156,6 @@ fn kotodama_pointer_abi_asset_ops_end_to_end() {
     }
     // Seed the canonical asset definition directly. This test exercises the
     // generated asset operations, not registration authorization.
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
     let account_domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
     let asset_def = AssetDefinitionId::parse_address_literal(&sample_asset_literal)
         .expect("canonical asset definition literal");
@@ -152,16 +175,13 @@ fn kotodama_pointer_abi_asset_ops_end_to_end() {
         [from_account, to_account],
         [asset_definition],
     );
-    let state = State::new_for_testing(world, kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
-    let mut tx = block.transaction();
+    let state = crate::native_genesis::certified_state(world);
+    let mut block = state.block(ordinary_header(&state));
+    // An explicit bounded invocation owns the direct calls' FASTPQ source entry,
+    // as a signed transaction's call would.
+    let mut tx = block.transaction_for_fastpq_testing(iroha_crypto::Hash::prehashed(
+        [0x51; iroha_crypto::Hash::LENGTH],
+    ));
     let executor = tx.world.executor().clone();
     // Apply deterministic ISIs mirroring the sample program
     assert_eq!(queued.len(), 3, "expected three enqueued instructions");
@@ -174,9 +194,6 @@ fn kotodama_pointer_abi_asset_ops_end_to_end() {
         to.clone(),
     );
     let burn = iroha_data_model::isi::Burn::asset_quantity(100u32, expected_asset_id_to.clone());
-    tx.tx_call_hash = Some(iroha_crypto::Hash::prehashed(
-        [0x51; iroha_crypto::Hash::LENGTH],
-    ));
     for instr in [
         InstructionBox::from(iroha_data_model::isi::MintBox::from(mint)),
         InstructionBox::from(iroha_data_model::isi::TransferBox::from(transfer)),
@@ -184,7 +201,7 @@ fn kotodama_pointer_abi_asset_ops_end_to_end() {
     ] {
         eprintln!("applying {instr:?}");
         executor
-            .execute_instruction(&mut tx, &from, instr)
+            .execute_instruction(&mut tx, &from, &instr)
             .expect("execution should succeed");
     }
     tx.apply();
@@ -245,12 +262,15 @@ fn kotodama_state_loaded_pointers_drive_transfer_asset() {
     host.set_local_contract_debug_execution();
     host.set_query_state(&query_view);
     let mut vm = IVM::new(50_000_000);
-    vm.load_program(&program).expect("load program");
+    vm.load_program_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("load program");
     select_kotodama_entrypoint(&mut vm, &program, "main");
     vm.run_with_host(&mut host)
         .expect("state-loaded pointers should be accepted by transfer_asset");
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
     let account_domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
     let account_domain = Domain::new(account_domain_id).build(&authority);
     let asset_domain = Domain::new(asset_domain_id.clone()).build(&authority);
@@ -267,23 +287,19 @@ fn kotodama_state_loaded_pointers_drive_transfer_asset() {
         [authority_account],
         [asset_definition],
     );
-    let state = State::new_for_testing(world, kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
-    let mut tx = block.transaction();
+    let state = crate::native_genesis::certified_state(world);
+    let mut block = state.block(ordinary_header(&state));
+    // An explicit bounded invocation owns the direct setup call, as a signed call would.
+    let mut tx = block.transaction_for_fastpq_testing(iroha_crypto::Hash::prehashed(
+        [0x52; iroha_crypto::Hash::LENGTH],
+    ));
     let mint = MintBox::from(Mint::asset_quantity(
         1u32,
         AssetId::of(asset_def.clone(), authority.clone()),
     ));
     let executor = tx.world.executor().clone();
     executor
-        .execute_instruction(&mut tx, &authority, InstructionBox::from(mint))
+        .execute_instruction(&mut tx, &authority, &InstructionBox::from(mint))
         .expect("setup mint should succeed");
     let queued = host
         .drain_instructions()
@@ -354,7 +370,13 @@ fn kotodama_name_keyed_state_loaded_pointers_survive_cross_call() {
     let mut write_host = CoreHost::new(authority.clone());
     write_host.set_local_contract_debug_execution();
     write_vm.set_host(write_host);
-    write_vm.load_program(&write_program).expect("load writer");
+    write_vm
+        .load_program_for_profile(
+            &write_program,
+            ivm::IvmProfileId::declared(&write_program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .expect("load writer");
     select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
     write_vm.run().expect("writer run");
     let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
@@ -379,7 +401,13 @@ fn kotodama_name_keyed_state_loaded_pointers_survive_cross_call() {
     read_host.set_local_contract_debug_execution();
     read_host.set_durable_state_snapshot_from_world(&view.world);
     read_host.set_query_state(&view);
-    read_vm.load_program(&read_program).expect("load reader");
+    read_vm
+        .load_program_for_profile(
+            &read_program,
+            ivm::IvmProfileId::declared(&read_program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .expect("load reader");
     select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
     read_vm
         .run_with_host(&mut read_host)
@@ -435,7 +463,13 @@ fn kotodama_mixed_name_keyed_state_loaded_pointers_survive_cross_call() {
     let mut write_host = CoreHost::new(authority.clone());
     write_host.set_local_contract_debug_execution();
     write_vm.set_host(write_host);
-    write_vm.load_program(&write_program).expect("load writer");
+    write_vm
+        .load_program_for_profile(
+            &write_program,
+            ivm::IvmProfileId::declared(&write_program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .expect("load writer");
     select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
     write_vm.run().expect("writer run");
     let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
@@ -460,7 +494,13 @@ fn kotodama_mixed_name_keyed_state_loaded_pointers_survive_cross_call() {
     read_host.set_local_contract_debug_execution();
     read_host.set_durable_state_snapshot_from_world(&view.world);
     read_host.set_query_state(&view);
-    read_vm.load_program(&read_program).expect("load reader");
+    read_vm
+        .load_program_for_profile(
+            &read_program,
+            ivm::IvmProfileId::declared(&read_program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .expect("load reader");
     select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
     read_vm
         .run_with_host(&mut read_host)
@@ -518,7 +558,13 @@ fn kotodama_event_to_state_loaded_transfer_asset_survives_cross_call() {
     let mut write_host = CoreHost::new(authority.clone());
     write_host.set_local_contract_debug_execution();
     write_vm.set_host(write_host);
-    write_vm.load_program(&write_program).expect("load writer");
+    write_vm
+        .load_program_for_profile(
+            &write_program,
+            ivm::IvmProfileId::declared(&write_program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .expect("load writer");
     select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
     write_vm.run().expect("writer run");
     let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
@@ -543,7 +589,13 @@ fn kotodama_event_to_state_loaded_transfer_asset_survives_cross_call() {
     read_host.set_local_contract_debug_execution();
     read_host.set_durable_state_snapshot_from_world(&view.world);
     read_host.set_query_state(&view);
-    read_vm.load_program(&read_program).expect("load reader");
+    read_vm
+        .load_program_for_profile(
+            &read_program,
+            ivm::IvmProfileId::declared(&read_program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .expect("load reader");
     select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
     read_vm
         .run_with_host(&mut read_host)
@@ -599,7 +651,12 @@ fn dlmm_pool_seed_bin_entrypoint_survives_cross_call() {
     let program = pointer_abi_test_compiler()
         .compile_source(source)
         .expect("compile dlmm_pool");
-    let artifact = ProgramMetadata::parse(&program).expect("parse contract artifact");
+    let artifact = ivm::ProgramMetadata::parse_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("parse contract artifact");
     let contract_interface = artifact
         .contract_interface
         .as_ref()
@@ -638,7 +695,13 @@ fn dlmm_pool_seed_bin_entrypoint_survives_cross_call() {
         Some(init_arguments.clone()),
     );
     init_host.set_local_contract_debug_execution();
-    init_vm.load_program(&program).expect("load dlmm_pool");
+    init_vm
+        .load_program_for_profile(
+            &program,
+            ivm::IvmProfileId::declared(&program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .expect("load dlmm_pool");
     init_vm
         .set_program_counter(init_pool_pc)
         .expect("set init_pool pc");
@@ -683,7 +746,13 @@ fn dlmm_pool_seed_bin_entrypoint_survives_cross_call() {
     seed_host.set_local_contract_debug_execution();
     seed_host.set_durable_state_snapshot_from_world(&view.world);
     seed_host.set_query_state(&view);
-    seed_vm.load_program(&program).expect("load dlmm_pool");
+    seed_vm
+        .load_program_for_profile(
+            &program,
+            ivm::IvmProfileId::declared(&program)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .expect("load dlmm_pool");
     seed_vm
         .set_program_counter(seed_bin_pc)
         .expect("set seed_bin pc");

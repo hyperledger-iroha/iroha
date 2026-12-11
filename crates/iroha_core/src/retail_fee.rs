@@ -119,17 +119,18 @@ pub(crate) fn is_reserved_state_key(key: &StatePath) -> bool {
         || key.as_ref().starts_with("retail_fee_head_tree_v1/")
 }
 fn key(account: &AccountId) -> StatePath {
-    format!(
-        "{STATE_PREFIX}{}",
-        hex::encode(Hash::new(account.to_string().as_bytes()).as_ref())
-    )
-    .parse()
-    .expect("canonical retail fee state key")
+    format!("{STATE_PREFIX}{}", account_text_digest(account))
+        .parse()
+        .expect("canonical retail fee state key")
+}
+/// Hex of `Hash::new(account.to_string().as_bytes())`, the account part of retail keys.
+fn account_text_digest(account: &AccountId) -> String {
+    hex::encode(crate::state::canonical_text_digest::account(account).as_ref())
 }
 fn rekey_path(account: &AccountId, purpose: &str) -> StatePath {
     format!(
         "retail_fee_control_v1/{purpose}/{}",
-        hex::encode(Hash::new(account.to_string().as_bytes()).as_ref())
+        account_text_digest(account)
     )
     .parse()
     .expect("canonical retail rekey key")
@@ -1574,10 +1575,7 @@ pub(crate) fn process_idle_accounts(
 }
 
 fn receipt_prefix(account: &AccountId) -> String {
-    format!(
-        "retail_fee_receipts_v1/{}/",
-        hex::encode(Hash::new(account.to_string().as_bytes()).as_ref())
-    )
+    format!("retail_fee_receipts_v1/{}/", account_text_digest(account))
 }
 /// Resolve the original canonical wallet identity through protected native recovery state.
 ///
@@ -1634,7 +1632,7 @@ fn write_receipt_head(
 pub(crate) fn receipt_sequence_key(wallet: &AccountId, sequence: u64) -> StatePath {
     format!(
         "retail_fee_sequence_v1/{}/{sequence:020}",
-        hex::encode(Hash::new(wallet.to_string().as_bytes()).as_ref())
+        account_text_digest(wallet)
     )
     .parse()
     .expect("canonical native receipt sequence key")
@@ -1907,6 +1905,31 @@ pub fn receipt_page(
     let page = RetailFeeReceiptPageV1 { receipts };
     page.verify(cursor)?;
     Ok(page)
+}
+
+#[cfg(test)]
+#[test]
+fn retail_account_keys_keep_the_original_account_text_digest_spelling() {
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+    for _repeat in 0..2 {
+        for account in [&*ALICE_ID, &*BOB_ID] {
+            let digest = hex::encode(Hash::new(account.to_string().as_bytes()).as_ref());
+            let path = |text: String| text.parse::<StatePath>().expect("test path");
+            assert_eq!(key(account), path(format!("{STATE_PREFIX}{digest}")));
+            assert_eq!(
+                rekey_path(account, "retired"),
+                path(format!("retail_fee_control_v1/retired/{digest}"))
+            );
+            assert_eq!(
+                receipt_prefix(account),
+                format!("retail_fee_receipts_v1/{digest}/")
+            );
+            assert_eq!(
+                receipt_sequence_key(account, 7),
+                path(format!("retail_fee_sequence_v1/{digest}/{:020}", 7))
+            );
+        }
+    }
 }
 
 #[cfg(test)]

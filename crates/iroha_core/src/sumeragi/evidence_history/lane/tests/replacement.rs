@@ -285,7 +285,7 @@ fn commit_checked(
     assert_eq!(receipt.settlement, NexusFeeSettlementV1::Burn);
     assert!(!receipt.fee_amount.is_zero());
     let view = chain.state().view();
-    let bytes = norito::canonical_frame_len(signed.payload()).unwrap();
+    let bytes = iroha_data_model::transaction::fee_metered_bytes(&signed).unwrap();
     assert_eq!(receipt.schedule.tx_bytes_len, bytes as u64);
     assert_eq!(receipt.schedule.instruction_count, 1);
     assert_eq!(

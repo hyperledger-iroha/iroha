@@ -72,9 +72,7 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
             let proof = if next == observed {
                 cut.attestation.body.finality_proof.clone()
             } else {
-                root.client(&genesis_key(root.index))
-                    .client()
-                    .get_sumeragi_finality_proof_async(NonZeroU64::new(next).unwrap(), root.scope)
+                finality_proof(root.client(&genesis_key(root.index)).client(), next, root.scope)
                     .await?
             };
             let block = verifier.verify(&proof)?;
@@ -158,19 +156,86 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
     .map_err(|_| eyre!("fee audit deadline exceeded for root {} at expected height {height}", root.index))?
 }
 
+/// Bound on waiting out a node's transient complete-World refusals for one read.
+const WORLD_CUT_READ_BOUND: Duration = Duration::from_secs(60);
+
 // Reuse the existing signed full-ledger read owner. Only its complete World hash
 // preimages are needed; neither the HTTP publisher nor its reported tip grants
 // finality authority. The fixture deliberately grants this read capability in genesis.
+//
+// Only an active committee member signs a cut: a peer that a rotation left
+// outside the committee, or that abstains, answers 503 (`not_active`). After a
+// 4→7→4 rotation the signing committee can consist of the supplementary
+// committee validators alone. A node also answers 429 while its bounded
+// complete-World capacity is in use, and 503 while it cannot capture one
+// consistent cut in time. Attempts therefore ask every original and
+// supplementary validator of the root in turn and wait only after every one
+// refused, inside one finite bound. Every attempt is a fresh signed request
+// with its own nonce and challenge, and every cut is verified independently of
+// the peer that served it.
 pub async fn world_cut(root: &Root) -> Result<NativeResourceNamesStateV1> {
+    let deadline = tokio::time::Instant::now() + WORLD_CUT_READ_BOUND;
+    let validators = root
+        .network
+        .validators()
+        .iter()
+        .chain(root.network.committee_validators())
+        .collect::<Vec<_>>();
+    ensure!(!validators.is_empty(), "fee World cut needs a validator");
+    let mut next = 0_usize;
+    loop {
+        let (refusal, retry_after) = match world_cut_once(root, validators[next]).await {
+            Ok(WorldCutReadV1::Cut(cut)) => return Ok(*cut),
+            Ok(WorldCutReadV1::Busy {
+                status,
+                retry_after,
+            }) => (status.to_string(), retry_after),
+            // A stopped or unreachable peer is passed over like a refusing one.
+            Err(error)
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|error| error.is_connect() || error.is_timeout()) =>
+            {
+                (format!("transport failure ({error})"), None)
+            }
+            Err(error) => return Err(error),
+        };
+        next = (next + 1) % validators.len();
+        let wait = if next == 0 {
+            retry_after
+                .unwrap_or(Duration::from_secs(1))
+                .min(Duration::from_secs(5))
+        } else {
+            Duration::ZERO
+        };
+        ensure!(
+            tokio::time::Instant::now() + wait < deadline,
+            "fee World cut unavailable: {refusal} from every validator until the end of {WORLD_CUT_READ_BOUND:?}"
+        );
+        tokio::time::sleep(wait).await;
+    }
+}
+
+enum WorldCutReadV1 {
+    Cut(Box<NativeResourceNamesStateV1>),
+    /// A transient capacity or cut-capture refusal, with its `Retry-After` hint.
+    Busy {
+        status: reqwest::StatusCode,
+        retry_after: Option<Duration>,
+    },
+}
+
+async fn world_cut_once(
+    root: &Root,
+    peer: &iroha_test_network::NetworkPeer,
+) -> Result<WorldCutReadV1> {
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let nonce = format!("amx-fee-audit-{}", NONCE.fetch_add(1, Ordering::Relaxed));
     let challenge: [u8; 32] = Sha256::digest(nonce.as_bytes()).into();
     let challenge_hex = hex::encode(challenge);
     let url: reqwest::Url = format!(
         "{}{NATIVE_RESOURCE_NAMES_STATE_ROUTE_PREFIX_V1}{challenge_hex}",
-        root.network.validators()[0]
-            .torii_url()
-            .trim_end_matches('/')
+        peer.torii_url().trim_end_matches('/')
     )
     .parse()?;
     let timestamp = now_ms()?;
@@ -206,6 +271,21 @@ pub async fn world_cut(root: &Root) -> Result<NativeResourceNamesStateV1> {
         .timeout(Duration::from_secs(30))
         .send()
         .await?;
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+    {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_secs);
+        return Ok(WorldCutReadV1::Busy {
+            status,
+            retry_after,
+        });
+    }
     ensure!(
         response.status().is_success(),
         "fee World cut unavailable: {}",
@@ -234,5 +314,5 @@ pub async fn world_cut(root: &Root) -> Result<NativeResourceNamesStateV1> {
             && cut.attestation.body.network_id == root.network.network_id()
     );
     cut.attestation.verify(root.scope.into())?;
-    Ok(cut)
+    Ok(WorldCutReadV1::Cut(Box::new(cut)))
 }

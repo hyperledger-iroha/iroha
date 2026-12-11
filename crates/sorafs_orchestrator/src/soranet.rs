@@ -20,7 +20,7 @@ use norito::{
 };
 use rand::{rand_core::TryCryptoRng, rngs::SysRng};
 use std::{
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, HashMap, HashSet},
     convert::TryFrom,
     fmt,
@@ -368,18 +368,12 @@ impl RelayDescriptor {
     }
     /// Returns the endpoint matching the provided tag, falling back to primary if unavailable.
     pub fn preferred_endpoint(&self, preferred_tag: Option<EndpointTag>) -> Option<&Endpoint> {
-        if let Some(tag) = preferred_tag {
-            let mut tagged = self
-                .endpoints
-                .iter()
-                .filter(|endpoint| endpoint.has_tag(tag))
-                .collect::<Vec<_>>();
-            tagged.sort_by(|left, right| left.ordering_key().cmp(&right.ordering_key()));
-            if let Some(endpoint) = tagged.first() {
-                return Some(endpoint);
-            }
-        }
-        self.primary_endpoint()
+        let Some(tag) = preferred_tag else {
+            return self.primary_endpoint();
+        };
+        self.endpoints
+            .iter()
+            .min_by_key(|&endpoint| (!endpoint.has_tag(tag), endpoint.ordering_key()))
     }
     /// Returns true when the descriptor advertises PQ-capable handshakes.
     ///
@@ -1433,12 +1427,12 @@ impl GuardSelector {
         let mut selected_classical = 0usize;
         let mut used_asn: HashSet<u32> = HashSet::new();
         let mut used_regions: HashSet<String> = HashSet::new();
-        let directory_map: BTreeMap<[u8; 32], &RelayDescriptor> = directory
-            .entries()
-            .iter()
-            .map(|descriptor| (descriptor.relay_id, descriptor))
-            .collect();
         if let Some(previous) = existing {
+            let directory_map: BTreeMap<_, _> = directory
+                .entries()
+                .iter()
+                .map(|descriptor| (descriptor.relay_id, descriptor))
+                .collect();
             for record in previous.iter() {
                 if selected.len() >= max_count {
                     break;
@@ -1461,13 +1455,12 @@ impl GuardSelector {
                     continue;
                 }
                 let endpoint = match descriptor.primary_endpoint() {
-                    Some(endpoint) => endpoint.clone(),
+                    Some(endpoint) => endpoint,
                     None => continue,
                 };
                 if selected_ids.contains(&record.relay_id) {
                     continue;
                 }
-                let certificate = descriptor.certificate().cloned();
                 let is_pq = descriptor.is_pq_capable_at(now_unix);
                 if !is_pq && selected_classical >= max_classical {
                     continue;
@@ -1477,17 +1470,17 @@ impl GuardSelector {
                 }
                 selected_ids.push(record.relay_id);
                 let path_metadata = reconcile_path_metadata(descriptor, Some(record));
+                record_path_usage(&path_metadata, &mut used_asn, &mut used_regions);
                 selected.push(GuardRecord {
                     relay_id: record.relay_id,
                     pinned_at_unix: record.pinned_at_unix,
-                    endpoint,
+                    endpoint: endpoint.clone(),
                     guard_weight: descriptor.guard_weight,
                     bandwidth_bytes_per_sec: descriptor.bandwidth_bytes_per_sec,
                     reputation_weight: descriptor.reputation_weight,
-                    certificate,
-                    path_metadata: path_metadata.clone(),
+                    certificate: descriptor.certificate().cloned(),
+                    path_metadata,
                 });
-                record_path_usage(&path_metadata, &mut used_asn, &mut used_regions);
                 if !is_pq {
                     selected_classical += 1;
                 }
@@ -1497,92 +1490,79 @@ impl GuardSelector {
             emit_guard_selection_telemetry(&selected);
             return Ok(GuardSet::new(selected));
         }
-        let mut candidates: Vec<(PathSortKey, u128, &RelayDescriptor)> = directory
+        let mut candidates: Vec<_> = directory
             .entries()
             .iter()
             .filter(|descriptor| descriptor.is_entry_guard())
-            .filter(|descriptor| descriptor.primary_endpoint().is_some())
+            .filter(|descriptor| !descriptor.endpoints.is_empty())
             .filter(|descriptor| descriptor_certificate_is_active(descriptor, now_unix))
             .map(|descriptor| {
                 let pq_capable = descriptor.is_pq_capable_at(now_unix);
-                (
-                    PathSortKey {
-                        validator_lane: descriptor.path_metadata.validator_lane,
-                        rtt_ms: descriptor.path_metadata.avg_rtt_ms,
-                    },
-                    guard_capability_score(descriptor, policy, pq_capable),
+                GuardCandidate {
                     descriptor,
-                )
+                    score: guard_capability_score(descriptor, policy, pq_capable),
+                    pq_capable,
+                }
             })
             .collect();
-        candidates.sort_by(
-            |(left_path, left_score, left_descriptor),
-             (right_path, right_score, right_descriptor)| {
-                right_path
-                    .validator_lane
-                    .cmp(&left_path.validator_lane)
-                    .then_with(|| compare_rtt(left_path.rtt_ms, right_path.rtt_ms))
-                    .then_with(|| right_score.cmp(left_score))
-                    .then_with(|| left_descriptor.relay_id.cmp(&right_descriptor.relay_id))
-            },
-        );
-        for (idx, (_path, _score, descriptor)) in candidates.iter().enumerate() {
+        candidates.sort_by(|left, right| {
+            let left_path = &left.descriptor.path_metadata;
+            let right_path = &right.descriptor.path_metadata;
+            right_path
+                .validator_lane
+                .cmp(&left_path.validator_lane)
+                .then_with(|| compare_rtt(left_path.avg_rtt_ms, right_path.avg_rtt_ms))
+                .then_with(|| right.score.cmp(&left.score))
+                .then_with(|| left.descriptor.relay_id.cmp(&right.descriptor.relay_id))
+        });
+        let mut diversity_end = candidates.len();
+        for (idx, candidate) in candidates.iter().enumerate() {
             if selected.len() >= max_count {
                 break;
             }
+            let descriptor = candidate.descriptor;
             if selected_ids.contains(&descriptor.relay_id) {
                 continue;
             }
-            if let Some(endpoint) = descriptor.primary_endpoint() {
-                let certificate = descriptor.certificate().cloned();
-                let is_pq = descriptor.is_pq_capable_at(now_unix);
-                if !is_pq && selected_classical >= max_classical {
-                    continue;
-                }
-                if policy == AnonymityPolicy::StrictPq && !is_pq {
-                    continue;
-                }
-                let path_metadata = reconcile_path_metadata(descriptor, None);
-                let asn_collision = path_metadata
-                    .asn
-                    .map(|asn| used_asn.contains(&asn))
-                    .unwrap_or(false);
-                let region_collision = path_metadata
-                    .region
-                    .as_ref()
-                    .map(|region| used_regions.contains(region))
-                    .unwrap_or(false);
-                if (asn_collision || region_collision)
-                    && has_diverse_future(
-                        &candidates,
-                        idx,
-                        &used_asn,
-                        &used_regions,
-                        now_unix,
-                        policy,
-                        max_classical,
-                        selected_classical,
-                        selected.len(),
-                        max_count,
-                    )
-                {
-                    continue;
-                }
-                selected_ids.push(descriptor.relay_id);
-                selected.push(GuardRecord {
-                    relay_id: descriptor.relay_id,
-                    pinned_at_unix: now_unix,
-                    endpoint: endpoint.clone(),
-                    guard_weight: descriptor.guard_weight,
-                    bandwidth_bytes_per_sec: descriptor.bandwidth_bytes_per_sec,
-                    reputation_weight: descriptor.reputation_weight,
-                    certificate,
-                    path_metadata: path_metadata.clone(),
-                });
-                record_path_usage(&path_metadata, &mut used_asn, &mut used_regions);
-                if !is_pq {
-                    selected_classical += 1;
-                }
+            let allow_classical = selected_classical < max_classical;
+            if !candidate.pq_capable && !allow_classical {
+                continue;
+            }
+            let path_metadata = reconcile_path_metadata(descriptor, None);
+            let asn_collision = path_metadata.asn.is_some_and(|asn| used_asn.contains(&asn));
+            let region_collision = path_metadata
+                .region
+                .as_ref()
+                .is_some_and(|region| used_regions.contains(region));
+            if (asn_collision || region_collision)
+                && has_diverse_future(
+                    &candidates,
+                    idx,
+                    &mut diversity_end,
+                    allow_classical,
+                    &used_asn,
+                    &used_regions,
+                )
+            {
+                continue;
+            }
+            selected_ids.push(descriptor.relay_id);
+            record_path_usage(&path_metadata, &mut used_asn, &mut used_regions);
+            selected.push(GuardRecord {
+                relay_id: descriptor.relay_id,
+                pinned_at_unix: now_unix,
+                endpoint: descriptor
+                    .primary_endpoint()
+                    .expect("candidate has an endpoint")
+                    .clone(),
+                guard_weight: descriptor.guard_weight,
+                bandwidth_bytes_per_sec: descriptor.bandwidth_bytes_per_sec,
+                reputation_weight: descriptor.reputation_weight,
+                certificate: descriptor.certificate().cloned(),
+                path_metadata,
+            });
+            if !candidate.pq_capable {
+                selected_classical += 1;
             }
         }
         emit_guard_selection_telemetry(&selected);
@@ -1676,10 +1656,10 @@ fn allowed_classical(policy: AnonymityPolicy, target: usize, pq_available: usize
         AnonymityPolicy::StrictPq => 0,
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PathSortKey {
-    validator_lane: bool,
-    rtt_ms: Option<u32>,
+struct GuardCandidate<'a> {
+    descriptor: &'a RelayDescriptor,
+    score: u128,
+    pq_capable: bool,
 }
 fn compare_rtt(left: Option<u32>, right: Option<u32>) -> Ordering {
     match (left, right) {
@@ -1710,52 +1690,30 @@ fn record_path_usage(
         used_regions.insert(region.clone());
     }
 }
-#[allow(clippy::too_many_arguments)]
 fn has_diverse_future(
-    candidates: &[(PathSortKey, u128, &RelayDescriptor)],
-    start_index: usize,
+    candidates: &[GuardCandidate<'_>],
+    current_index: usize,
+    end: &mut usize,
+    allow_classical: bool,
     used_asn: &HashSet<u32>,
     used_regions: &HashSet<String>,
-    now_unix: u64,
-    policy: AnonymityPolicy,
-    max_classical: usize,
-    selected_classical: usize,
-    selected: usize,
-    max_count: usize,
 ) -> bool {
-    let slots_remaining = max_count.saturating_sub(selected);
-    if slots_remaining == 0 {
-        return false;
-    }
-    let classical_budget = max_classical.saturating_sub(selected_classical);
-    for (_, _, descriptor) in candidates.iter().skip(start_index + 1) {
-        if !descriptor.is_entry_guard() || descriptor.primary_endpoint().is_none() {
-            continue;
-        }
-        let is_pq = descriptor.is_pq_capable_at(now_unix);
-        if matches!(policy, AnonymityPolicy::StrictPq) && !is_pq {
-            continue;
-        }
-        if !is_pq && classical_budget == 0 {
-            continue;
-        }
-        if slots_remaining == 1 && !is_pq && classical_budget == 0 {
-            continue;
-        }
-        let has_asn_diversity = descriptor
-            .path_metadata
-            .asn
-            .map(|asn| !used_asn.contains(&asn))
-            .unwrap_or(false);
-        let has_region_diversity = descriptor
-            .path_metadata
-            .region
-            .as_ref()
-            .map(|region| !used_regions.contains(region))
-            .unwrap_or(false);
-        if has_asn_diversity || has_region_diversity {
+    // Used ASNs and regions only grow, and the classical budget only shrinks.
+    // Once a tail candidate fails, no later query can use it. Keep the last
+    // success for rechecking and discard each failed candidate at most once.
+    while *end > current_index + 1 {
+        let candidate = &candidates[*end - 1];
+        let path = &candidate.descriptor.path_metadata;
+        if (candidate.pq_capable || allow_classical)
+            && (path.asn.is_some_and(|asn| !used_asn.contains(&asn))
+                || path
+                    .region
+                    .as_ref()
+                    .is_some_and(|region| !used_regions.contains(region)))
+        {
             return true;
         }
+        *end -= 1;
     }
     false
 }
@@ -2721,45 +2679,36 @@ fn select_relay<'a>(
     avoid_asn: &HashSet<u32>,
 ) -> Option<&'a RelayDescriptor> {
     directory.active_valid_until_at(now_unix).ok()?;
-    let mut candidates: Vec<_> = directory
+    directory
         .entries()
         .iter()
         .filter(|descriptor| predicate(descriptor))
-        .filter(|descriptor| descriptor.primary_endpoint().is_some())
+        .filter(|descriptor| !descriptor.endpoints.is_empty())
         .filter(|descriptor| descriptor_certificate_is_active(descriptor, now_unix))
-        .collect();
-    if matches!(policy, AnonymityPolicy::StrictPq) {
-        candidates.retain(|descriptor| descriptor.is_pq_capable_at(now_unix));
-    }
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.sort_by(|left, right| {
-        let left_avoids_asn = avoids_asn(left, avoid_asn);
-        let right_avoids_asn = avoids_asn(right, avoid_asn);
-        right
-            .path_metadata
-            .validator_lane
-            .cmp(&left.path_metadata.validator_lane)
-            .then_with(|| right_avoids_asn.cmp(&left_avoids_asn))
-            .then_with(|| {
-                compare_rtt(
-                    left.path_metadata.avg_rtt_ms,
-                    right.path_metadata.avg_rtt_ms,
-                )
-            })
-            .then_with(|| {
-                right
-                    .is_pq_capable_at(now_unix)
-                    .cmp(&left.is_pq_capable_at(now_unix))
-            })
-            .then_with(|| right.guard_weight.cmp(&left.guard_weight))
-            .then_with(|| left.relay_id.cmp(&right.relay_id))
-    });
-    candidates.into_iter().next()
+        .filter_map(|descriptor| {
+            let pq_capable = descriptor.is_pq_capable();
+            if matches!(policy, AnonymityPolicy::StrictPq) && !pq_capable {
+                return None;
+            }
+            let path = &descriptor.path_metadata;
+            let rank = (
+                !path.validator_lane,
+                !avoids_asn(descriptor, avoid_asn),
+                // An unknown RTT ranks after every advertised u32 value.
+                path.avg_rtt_ms.map_or(u64::MAX, u64::from),
+                !pq_capable,
+                Reverse(descriptor.guard_weight),
+                &descriptor.relay_id,
+            );
+            Some((rank, descriptor))
+        })
+        .min_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, descriptor)| descriptor)
 }
 #[cfg(test)]
 mod tests {
+    mod selection_benchmark;
+
     use super::*;
     use ed25519_dalek::SigningKey;
     use iroha_crypto::soranet::{
@@ -4537,6 +4486,68 @@ mod tests {
         assert!(EndpointTag::from_label("unknown-tag").is_err());
     }
     #[test]
+    fn circuit_hop_selection_preserves_rank_and_eligibility() {
+        let avoided_asn = 64512;
+        // IDs are scrambled so input order cannot supply the expected ranking.
+        let cases = [
+            (8, false, None, Some(10), true, 1),
+            (5, false, None, Some(10), false, 100),
+            (3, false, Some(avoided_asn), Some(0), true, 100),
+            (9, true, Some(avoided_asn), None, false, 0),
+            (7, false, None, Some(10), true, 2),
+            (4, false, None, Some(u32::MAX), true, 100),
+            (6, false, None, Some(10), true, 2),
+            (2, false, None, None, true, 100),
+        ];
+        let mut entries: Vec<_> = cases
+            .into_iter()
+            .map(|(id, validator_lane, asn, avg_rtt_ms, pq, weight)| {
+                let mut relay = middle_descriptor(id, weight, pq, 0);
+                relay.path_metadata = PathMetadata {
+                    validator_lane,
+                    asn,
+                    avg_rtt_ms,
+                    ..PathMetadata::default()
+                };
+                relay
+            })
+            .collect();
+        let mut expired = middle_descriptor(10, u32::MAX, true, 0);
+        expired
+            .certificate
+            .as_mut()
+            .unwrap()
+            .certificate
+            .valid_until = 5;
+        entries.push(expired);
+        entries.push(entry_descriptor(11, u32::MAX, Vec::new()));
+        entries.push(exit_descriptor(12, u32::MAX, true, 0));
+
+        let directory = RelayDirectory::new(entries);
+        let avoid = HashSet::from([avoided_asn]);
+        for (policy, expected) in [
+            (AnonymityPolicy::GuardPq, &[9, 6, 7, 8, 5, 4, 2, 3][..]),
+            (AnonymityPolicy::StrictPq, &[6, 7, 8, 4, 2, 3][..]),
+        ] {
+            let mut selected = Vec::new();
+            let mut next = || {
+                let relay = select_relay(
+                    &directory,
+                    |relay| relay.roles.middle && !selected.contains(&relay.relay_id),
+                    5,
+                    policy,
+                    &avoid,
+                )?;
+                selected.push(relay.relay_id);
+                Some(relay.relay_id)
+            };
+            for &id in expected {
+                assert_eq!(next(), Some(relay_id(id)));
+            }
+            assert_eq!(next(), None);
+        }
+    }
+    #[test]
     fn descriptor_prefers_tagged_endpoint_for_exit() {
         let descriptor = RelayDescriptor {
             relay_id: relay_id(0xA1),
@@ -4555,6 +4566,30 @@ mod tests {
         assert_eq!(relay.endpoint.url, "soranet://exit-norito");
         let fallback = descriptor_to_circuit_relay(&descriptor, None, 0);
         assert_eq!(fallback.endpoint.url, "soranet://exit-default");
+    }
+    #[test]
+    fn preferred_endpoint_uses_first_minimum_and_primary_fallback() {
+        let mut relay = entry_descriptor(1, 0, Vec::new());
+        let tag = EndpointTag::NoritoStream;
+        assert_eq!(relay.preferred_endpoint(Some(tag)), None);
+        relay.endpoints = vec![
+            Endpoint::new("soranet://z", 0),
+            Endpoint::new("soranet://a", 0),
+        ];
+        assert_eq!(
+            relay.preferred_endpoint(Some(tag)),
+            Some(&relay.endpoints[1])
+        );
+        relay.endpoints.extend([
+            Endpoint::with_tags("soranet://a", 2, vec![tag]),
+            Endpoint::with_tags("soranet://z", 1, vec![tag]),
+            Endpoint::with_tags("soranet://b", 1, vec![tag]),
+            Endpoint::with_tags("soranet://b", 1, vec![tag, tag]),
+        ]);
+        assert_eq!(
+            relay.preferred_endpoint(Some(tag)),
+            Some(&relay.endpoints[4])
+        );
     }
     #[test]
     fn path_hints_enrich_directory_metadata() {
@@ -4585,6 +4620,97 @@ mod tests {
         assert_eq!(metadata.asn, Some(64_512));
         assert!(metadata.validator_lane);
     }
+    #[test]
+    fn selector_rechecks_the_diverse_tail_when_classical_slots_fill() {
+        // RTT fixes the rank, independently of PQ capability. Relay 5 can
+        // initially supply diversity, then relays 0 and 3 use both classical slots.
+        let relays = [
+            (false, 1),
+            (false, 1),
+            (true, 2),
+            (false, 3),
+            (true, 1),
+            (false, 4),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(rank, (pq, asn))| {
+            let id = rank as u8;
+            let endpoints = vec![Endpoint::new("soranet://entry", 0)];
+            let mut relay = if pq {
+                pq_entry_descriptor(id, 1, endpoints)
+            } else {
+                entry_descriptor(id, 1, endpoints)
+            };
+            relay.path_metadata.asn = Some(asn);
+            relay.path_metadata.avg_rtt_ms = Some(u32::from(id));
+            relay
+        })
+        .collect();
+        let directory = RelayDirectory::new(relays);
+        let guards = GuardSelector::new(NonZeroUsize::new(4).unwrap())
+            .select(&directory, None, 5, AnonymityPolicy::GuardPq)
+            .unwrap();
+        let ids: Vec<_> = guards.iter().map(|guard| guard.relay_id[0]).collect();
+        assert_eq!(ids, [0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn diversity_cursor_matches_forward_suffix_search() {
+        let relays: Vec<_> = (0..16u8)
+            .map(|id| {
+                let mut relay = entry_descriptor(id, 1, Vec::new());
+                relay.path_metadata.asn = (id % 3 != 0).then_some(u32::from(id % 4));
+                relay.path_metadata.region = (id % 4 != 0).then(|| (id % 3).to_string());
+                relay
+            })
+            .collect();
+        let candidates: Vec<_> = relays
+            .iter()
+            .enumerate()
+            .map(|(index, descriptor)| GuardCandidate {
+                descriptor,
+                score: 0,
+                pq_capable: index % 3 == 0,
+            })
+            .collect();
+
+        for last_classical_slot in 0..=candidates.len() {
+            let mut end = candidates.len();
+            let mut used_asn = HashSet::new();
+            let mut used_regions = HashSet::new();
+            for (idx, current) in candidates.iter().enumerate() {
+                let allow_classical = idx < last_classical_slot;
+                let expected = candidates[idx + 1..].iter().any(|future| {
+                    let path = &future.descriptor.path_metadata;
+                    (allow_classical || future.pq_capable)
+                        && (path.asn.iter().any(|asn| !used_asn.contains(asn))
+                            || path
+                                .region
+                                .iter()
+                                .any(|region| !used_regions.contains(region)))
+                });
+                assert_eq!(
+                    has_diverse_future(
+                        &candidates,
+                        idx,
+                        &mut end,
+                        allow_classical,
+                        &used_asn,
+                        &used_regions
+                    ),
+                    expected,
+                    "rank {idx}, classical cutoff {last_classical_slot}"
+                );
+                record_path_usage(
+                    &current.descriptor.path_metadata,
+                    &mut used_asn,
+                    &mut used_regions,
+                );
+            }
+        }
+    }
+
     #[test]
     fn selector_prioritises_validator_and_asn_diversity() {
         let validator = RelayDescriptor {

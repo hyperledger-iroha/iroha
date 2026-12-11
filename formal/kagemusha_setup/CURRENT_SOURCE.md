@@ -1,5 +1,22 @@
 # Selected source and the setup experiment
 
+## Built-in mathematical contract
+
+The compiled profile now selects its mathematical ABI in
+`iroha_plonk/src/contract.rs` and checks the exact profile, role and original
+artifact identities in `keys/keygen/builtin.rs`. The setup source inventory
+covers that contract. The former Cargo build script was removed.
+`build_support/source_identity.rs` supplies the independent source-census
+tests. The setup experiment exercises its own explicit inputs and records the
+generated registry as observed data. Contract and source admission on native
+targets require their own tests.
+
+The descriptor grammar adds a direct instance-cell expression. Its public
+column and row must fall within the declared instance matrix. The retained
+setup cases use the prior expression subset. The pinned generator, verifying
+key and parameter originals, reference verifier and proof goldens continue to
+define the byte-level checks for those cases.
+
 ## Selected norm-product and total-role reconciliation (2026-10-24)
 
 The maintained small sampler now uses the current reference's named total

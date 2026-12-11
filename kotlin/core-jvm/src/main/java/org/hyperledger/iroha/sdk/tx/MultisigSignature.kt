@@ -25,15 +25,16 @@ class MultisigSignature private constructor(
         require(curveId != 0x01 || Ed25519PublicKeyAdmission.isValid(_publicKey)) {
             "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup"
         }
-        require(curveId != 0x02 || MlDsaPublicKeyAdmission.isValid(_publicKey)) {
-            "invalid ML-DSA-65 public key: expected ${MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH} nonzero bytes"
-        }
+        MlDsaPublicKeyAdmission.rejection(curveId, _publicKey)?.let { throw IllegalArgumentException(it) }
         require(SignatureAdmission.isValidForCurveId(curveId, _signature)) {
             when (curveId) {
                 0x01 ->
                     "invalid Ed25519 signature: expected ${SignatureAdmission.ED25519_SIGNATURE_LENGTH} nonzero bytes"
                 0x02 ->
                     "invalid ML-DSA-65 signature: expected ${SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH} nonzero bytes"
+                0x10 ->
+                    "invalid ML-DSA-87 signature: expected ${SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH} nonzero bytes"
+                0x11 -> "invalid Aigis-Sig2-SM3 signature length or all-zero payload"
                 else -> "signature must not be empty"
             }
         }
@@ -62,8 +63,13 @@ class MultisigSignature private constructor(
             return fromCurveId(payload.curveId, payload.keyBytes, signature)
         }
 
+        // Account curve identifier (`crates/iroha_data_model/src/account/curve.rs`) to the
+        // `iroha_crypto::Algorithm` wire tag (`crates/iroha_crypto/src/algorithm.rs`).
         private fun algorithmTagForCurveId(curveId: Int): Int = when (curveId) {
             0x01 -> 0
+            0x04 -> 1
+            0x03 -> 2
+            0x05 -> 3
             0x02 -> 4
             0x0A -> 5
             0x0B -> 6
@@ -71,6 +77,8 @@ class MultisigSignature private constructor(
             0x0D -> 8
             0x0E -> 9
             0x0F -> 10
+            0x10 -> 11
+            0x11 -> 12
             else -> -1
         }
     }

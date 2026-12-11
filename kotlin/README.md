@@ -28,6 +28,19 @@ a proposal can be drafted. `release_stranded` uses the native account codec for
 its recipient. The node still authenticates live network identity, authority,
 committee/bootstrap evidence and committed state at admission and enactment.
 
+`AnonymousBallotToriiClientV1` (from `HttpClientTransport.newAnonymousBallotToriiClientV1()`)
+covers the three anonymous Parliament routes
+(`specs/parliament_private_ballot_design.md` sections 6 and 12.3).
+`submitAnonymousBallot` posts a wallet-produced canonical envelope frame
+(at most 262,144 bytes) to `/v1/gov/anonymous-ballots` over HTTPS with only
+`Content-Type: application/x-norito`: no configured header, canonical
+authentication, observer or telemetry. Its empty `202` means the node handled
+the ballot, not finalized acceptance. `getAnonymousBallotBoard` (64-byte scope,
+1 MiB bound) and `getAnonymousParliamentAttempt` (32-byte id, 16 MiB bound) are
+public reads returning raw canonical Norito bytes. Refusals are
+`AnonymousBallotToriiExceptionV1` with the status and stable code. The SDK does
+not prove, stamp or decode ballots.
+
 `ValidatorStakingNoritoV1` decodes first-release authority generations, epoch
 authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
@@ -385,7 +398,7 @@ pins, proof verdicts or payment-key replacement.
 Native artifact builds select their application release authority with the paired
 public inputs `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
 `MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX`. The authority is exactly
-`bpng-taira-v7`, `cbsi-release-v1` or `application-release-v1`; the key is the independently selected,
+`bpng-taira-v7`, `boi-taira-v1`, `cbsi-release-v1` or `application-release-v1`; the key is the independently selected,
 nonzero lowercase Ed25519 public-key hex. Provenance retains
 `wallet_runtime_authority` and `wallet_runtime_trust_ed25519_hex`. Authenticated
 artifact builds require both and the embedding app verifies its exact product
@@ -569,10 +582,11 @@ surface supports that contract.
 
 `HttpClientTransport.newDaToriiClient()` returns the typed DA client. It covers
 the proof-policy, commitment list/prove/verify, and pin-intent
-list/prove/verify routes. DA digests use `DaModels.Digest32`; proof counters use
+list/prove/verify routes for Kotlin and Java. Each pin proof carries the signed ingest authorization and the signed scope binding the exact storage ticket, manifest, commitment and alias. DA digests use `DaModels.Digest32`; proof counters use
 `BigInteger` so the full unsigned 64-bit wire range remains exact.
 
 ```kotlin
+// The transport ClientConfig supplies its LocalSigningContext and ToriiCanonicalRequestAuth.
 val da = transport.newDaToriiClient()
 var page = da.listPinIntents(
     DaModels.PinIntentListRequest(limit = BigInteger.valueOf(100)),
@@ -594,6 +608,10 @@ if (proof != null) {
     check(da.verifyPinIntent(proof).join().valid)
 }
 ```
+
+A direct `DaToriiClient.builder()` uses `.authenticatedProofs(context, auth)`
+to sign each prove and verify request over its exact network, URI, and body.
+Listings and proof policies are public.
 
 List routes use immutable, server-issued snapshot cursors and return an explicit
 nullable `nextCursor`. Proof routes use separate selector-only request types;
@@ -710,6 +728,32 @@ the same connection with `IrohaPeerNfcReaderExchangeV1.run` (Payment in, Credite
 The receiver durably admits the header and calls `receiveWithCompanion(requestId, payment, companion)`
 (execute selector 10) at COMMIT, persisting the Credited acknowledgement before exposing it.
 Reconnect only to recover interrupted contact; an exact retry never creates another Send.
+
+The wallet V1 profile is bound by reading its messages: the Payment must carry the hosted
+Request's completion and Credited must name its scheme. `KAGEMUSHA_SPARTAN_PAYMENT_V3` cannot be
+bound that way: its Payment restores its completed Request only inside the installed wallet, and
+its folded CreditStatus names no scheme. For it the carrier checks profile, kind, frozen sizes and
+exact bytes, and the same commands, chunks and resume carry it, but every binding is the wallet's:
+construct `IrohaPeerNfcProfilePolicyV1(profile, exchangeVerifier)` with an
+`IrohaPeerNfcExchangeVerifierV1` and use that policy for `readRequest`,
+`IrohaPeerNfcRequestReadV1.senderCheckpoint(payment, profilePolicy)`, `run`, the receiver session
+and its restored records. The verifier must accept a Request only for the wallet's signed scheme
+and asset, an outgoing Payment only as the wallet's exact retained Payment of the Send made for
+that Request, a received status only after the wallet verified it cryptographically against that
+Payment (`KagemushaSpartanWalletV1.verifyCreditStatus(sendOperationId, request, status)`), and a
+card's answered status only as the wallet's status for exactly the Payment it answers
+(`KagemushaSpartanWalletV1.receivedCreditStatus(requestId, receiveOperationId, payment)`: Native
+compares the complete IPM1 Payment, at most 12,182 bytes, with the one its released Receive
+retains, also after later operations moved the head, and refuses another Payment of the same
+Request). The two-argument `receivedCreditStatus` names no Payment and only shows a selected
+Receive; it is never a receipt handed to a payer. The status is verified once
+when its last byte arrives, before it is persisted or confirmed, and again whenever a checkpoint
+that carries it is restored. Without the verifier no Spartan checkpoint, card session or
+acknowledgement record exists (`CONTINUITY_MISMATCH`); a message of another profile is
+`INVALID_PROFILE`. A receiver that hosts the same Request again under a new session is another
+peer for a saved checkpoint and receives nothing from it. The payer reads that Request with
+`readRequest` and builds the checkpoint for the new session from the same retained Payment; the
+verifier admits no other Payment for that Request, so redelivery is a replay and never a new Send.
 
 There are three user-visible codes: receiver Request, payer Payment, receiver Credited.
 The Request carrier is `KWRQAC1` (envelope plus canonical destination account original,
@@ -1134,6 +1178,66 @@ The registry has exactly twelve IDs: `zk-ace-pq-authorization-v1`,
 `pq-masp-stark-v1`. Parsing is exact: aliases, retired IDs, case changes, and
 whitespace normalization fail closed.
 
+### Norito layouts
+
+The Norito codec (`org.hyperledger.iroha.sdk.norito`) implements both V1 payload
+layouts of `../norito.md`: the current layout (header minor `0`, flags `0x00` or
+`0x02`) and the dense layout (header minor `1`, flags `0x00`, no alignment
+padding). `WireLayout` names them: `FIXED`, `COMPACT` (the default) and `DENSE`.
+
+A layout is never inferred from payload bytes:
+
+- A frame declares it in the header. `NoritoCodec.decode(bytes, adapter, schema)`
+  and `NoritoHeader.decode` read the current layout and refuse a minor-1 frame.
+  `NoritoCodec.decode(bytes, adapter, schema, layout)` requires the header to
+  declare exactly `layout`, and `NoritoHeader.decodeDeclared` reports the declared
+  layout as `header.layout`. An unknown minor version, any flag with minor `1`,
+  and padding or trailing bytes in a dense frame are refused.
+- The owner of a headerless payload names it:
+  `NoritoCodec.encodeBare(value, adapter, layout)` and
+  `NoritoCodec.decodeBare(bytes, adapter, layout)`.
+- Encoders write the compact layout unless the caller passes `WireLayout.DENSE`,
+  as in `NoritoCodec.encode(value, schema, adapter, WireLayout.DENSE)`.
+
+An adapter works in every layout when it uses the shared primitives:
+`NoritoAdapters.sequence` and `map` for counts, `byteVecAdapter` and
+`rawByteVecAdapter` for byte sequences, `u8Array(n)` for a `[u8; N]` outside a
+record field, and `enumTag()` for enum discriminants. Hand-written adapters use
+`NoritoEncoder.writeCount`/`writeEnumTag` and `NoritoDecoder.readCount`/`readEnumTag`.
+A fixed-width `writeLength(_, false)` or `readLength(false)` throws in the dense
+layout, so an adapter that was not converted fails instead of writing another form.
+
+Transactions take the layout as a parameter of the existing typed codec.
+`NoritoJavaCodecAdapter(chainDiscriminant, schemaName, WireLayout.DENSE)` encodes
+and decodes dense payloads. `TransactionBuilder` signs the hash of the bytes that
+adapter produced, so a dense payload is signed over its dense hash.
+`SignedTransactionEncoder.encode(transaction, layout)` and `decode(bytes, layout)`
+carry the bare signed transaction. Bytes of one layout are refused by the other.
+
+Instructions keep one typed form in both layouts: the framed `WirePayload` that
+the typed builders produce. A dense envelope carries the instruction's bare dense
+payload, which the native bridge (`connect_norito_transcode_instruction_v1`)
+transcodes from and to that frame by wire ID, so the dense codec needs
+`IROHA_NATIVE_LIBRARY_PATH` like every other native-backed test. The SDK's typed
+checks (privacy admission, Kaigi and plain-conviction canonical frames) read the
+frame in either layout. Only a wire ID the bridge does not register stays an
+opaque `DenseWirePayload` (`InstructionBox.fromDenseWirePayload`), which encodes
+only into the dense transaction it came from.
+
+No ledger definition selects the dense layout yet (`TODO(dense-activation)` in
+`../norito.md`), so nodes accept compact transactions only. Until one does, the
+dense transaction codec has these limits:
+
+- Signed attachments are refused in a dense payload.
+- `encodeVersioned` and `decodeVersioned` stay compact: no version byte names the
+  dense layout.
+
+`NoritoDenseLayoutTest` and `DenseTransactionWireTest` check
+`../fixtures/norito_dense/vectors.json` and
+`../fixtures/norito_rpc/transaction_fixtures.dense.json` without the native
+bridge. `TransactionDenseFixtureParityTest` runs the typed transaction codec on
+the same transactions and needs the bridge, like `TransactionFixtureParityTest`.
+
 ### Shared Java transaction fixtures
 
 Kotlin/JVM and the mirrored Java Android SDK validate the same Rust-owned
@@ -1433,8 +1537,8 @@ import org.hyperledger.iroha.sdk.IrohaKeyManager
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.crypto.keystore.KeyGenParameters
 
-val ed25519Manager = IrohaKeyManager.withSoftwareProvider()
-val mlDsaManager = IrohaKeyManager.withSoftwareProvider(SigningAlgorithm.ML_DSA)
+val mlDsaManager = IrohaKeyManager.withSoftwareProvider()
+val ed25519Manager = IrohaKeyManager.withSoftwareProvider(SigningAlgorithm.ED25519)
 val gostManager = IrohaKeyManager.withSoftwareProvider(SigningAlgorithm.GOST_2012_256_A)
 
 val tunedManager = IrohaKeyManager.withDefaultProviders(
@@ -1444,7 +1548,9 @@ val tunedManager = IrohaKeyManager.withDefaultProviders(
 )
 ```
 
-`ED25519` remains the default. `SECP256K1`, `BLS_NORMAL`, `BLS_SMALL`,
+App-level signing defaults to ML-DSA-65. Use `KeySecurityPreference.SOFTWARE_ONLY`
+with this suite. Explicit Android Keystore requests through `KeyGenParameters`
+default to Ed25519 for hardware-backed keys. `SECP256K1`, `BLS_NORMAL`, `BLS_SMALL`,
 `ML_DSA`, the five `GOST_2012_*` variants, and `SM2` use the shared native
 bridge and are software-only in this SDK pass, so hardware/StrongBox
 preferences fail fast instead of silently downgrading.

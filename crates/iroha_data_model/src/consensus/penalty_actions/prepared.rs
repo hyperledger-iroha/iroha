@@ -128,7 +128,7 @@ fn finish(bytes: &[u8], used: usize) -> Result<(), Error> {
     if bytes.len() != used {
         return Err(norito::Error::LengthMismatch.into());
     }
-    ncore::finish_context_fields(bytes.as_ptr(), used)?;
+    ncore::finish_context_fields(ncore::Archived::<()>::start_of(bytes), used)?;
     Ok(())
 }
 fn scalar<T: for<'a> DecodeFromSlice<'a>>(bytes: &[u8]) -> Result<T, Error> {
@@ -200,14 +200,8 @@ impl ActionDestination {
         pool: &AllocationBudget,
         cached: Option<&NposPenaltyAction>,
     ) -> Result<Option<(NposPenaltyAction, ActionCustody)>, Error> {
-        let tag = u32::from_le_bytes(
-            bytes
-                .get(..4)
-                .ok_or(norito::Error::LengthMismatch)?
-                .try_into()
-                .map_err(|_| norito::Error::LengthMismatch)?,
-        );
-        let mut offset = 4;
+        // A `u32` word in minor-0 layouts, a varint in the dense layout.
+        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
         match tag {
             0 => {
                 let cached = match cached {
@@ -473,7 +467,7 @@ impl PreparedNposPenaltyActions {
         Ok(Self {
             address: input.as_slice().as_ptr().addr(),
             length: input.as_slice().len(),
-            hash: Hash::new(input.as_slice()),
+            hash: crate::block::prepared_source::hash(input.as_slice()),
             span,
             flags,
             count,
@@ -492,7 +486,7 @@ impl PreparedNposPenaltyActions {
         if !cfg!(all(test, sumeragi_model_mutation = "DM46"))
             && (input.as_slice().as_ptr().addr() != self.address
                 || input.as_slice().len() != self.length
-                || Hash::new(input.as_slice()) != self.hash)
+                || crate::block::prepared_source::hash(input.as_slice()) != self.hash)
         {
             return Err(Error::SourceChanged);
         }

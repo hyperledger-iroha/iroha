@@ -338,13 +338,14 @@ mod tests {
             "TextMate builtin highlighting must remain structural and namespaced"
         );
         // The attribute matcher names exactly the attribute words the parser accepts:
-        // `#[test]`, its `fixture` option, and `#[message(...)]` on error variants.
+        // `#[test]`, its `fixture` option, `#[verified]`, and `#[message(...)]` on error variants.
         let attribute_words =
             alternatives(textmate_attribute_match(&textmate_value), r"\b(?:", r")\b");
-        assert_eq!(attribute_words, ["fixture", "message", "test"]);
+        assert_eq!(attribute_words, ["fixture", "message", "test", "verified"]);
         for accepted in [
             "module M { #[test] fn checks() {} }",
             "module M { #[test(fixture = alice)] fn checks() {} }",
+            "module M { #[verified] fn checks() {} }",
             "module M { error enum Failure { #[message(\"Too large\")] TooLarge = 1 } }",
         ] {
             assert!(
@@ -593,8 +594,8 @@ mod tests {
             collect_markdown_files(&root, &mut paths);
         }
         paths.sort();
-        let compiler = Compiler::new();
-        let session = CompilerSession::new(CompilerOptions::default());
+        let compiler = Compiler::new_c10();
+        let session = CompilerSession::new(CompilerOptions::c10());
         let mut failures = Vec::new();
         for path in paths {
             let text = fs::read_to_string(&path).unwrap_or_else(|err| {

@@ -100,7 +100,13 @@ ROOT_PACKAGES = (Path("crates/kotodama_toolchain"),)
 NON_BUILD_PACKAGE_TREES = frozenset({"tests", "examples", "benches", "fuzz", "docs"})
 SOURCE_CLOSURE_DOMAIN = b"iroha-current-rust-contract-artifact-source-v3\0"
 CONTRACT_HASH_DOMAIN = b"iroha:ivm:contract-artifact:v1\0"
+# IVM ABI V1 is the frozen baseline engine's header: magic[0..4], version 1.1 at [4] and [5],
+# mode [6], logical vector length [7], little-endian u64 cycle limit [8..16], ABI version [16],
+# then the 32-byte ABI hash [17..49].
 IVM_HEADER_BYTES = 49
+IVM_HEADER_VECTOR_LENGTH_OFFSET = 7
+IVM_HEADER_ABI_VERSION_OFFSET = 16
+IVM_HEADER_ABI_HASH_OFFSET = 17
 MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
 HASH_LITERAL = re.compile(r"^hash:([0-9A-F]{64})#[0-9A-F]{4}$")
 OUTPUT_STAGE_NAME = re.compile(
@@ -923,28 +929,25 @@ def _package_source_closure(
 
 
 def _is_build_package_path(relative: Path, package_directories: Iterable[Path]) -> bool:
-    package = max(
-        (
-            candidate
-            for candidate in package_directories
-            if relative != candidate and candidate in relative.parents
-        ),
-        key=lambda candidate: len(candidate.parts),
-        default=None,
+    # The first owning ancestor is the deepest package, including local
+    # dependencies nested inside another package's developer-only trees.
+    owners = (
+        package_directories
+        if isinstance(package_directories, (set, frozenset))
+        else frozenset(package_directories)
     )
-    if package is None:
-        return False
-    package_relative = relative.relative_to(package)
-    return not (
-        package_relative.parts
-        and package_relative.parts[0] in NON_BUILD_PACKAGE_TREES
-    )
+    child = relative
+    for parent in relative.parents:
+        if parent in owners:
+            return child.name not in NON_BUILD_PACKAGE_TREES
+        child = parent
+    return False
 
 
 def _build_package_paths(
     paths: Iterable[Path], package_directories: Iterable[Path]
 ) -> frozenset[Path]:
-    packages = tuple(package_directories)
+    packages = frozenset(package_directories)
     return frozenset(path for path in paths if _is_build_package_path(path, packages))
 
 
@@ -1205,11 +1208,17 @@ def _semantic_expectation(artifact: bytes, manifest: dict[str, Any]) -> dict[str
         raise FixtureError("generated artifact has an invalid byte length")
     if artifact[:4] != b"IVM\0" or artifact[4:6] != bytes((1, 1)):
         raise FixtureError("generated artifact is not a canonical IVM 1.1 program")
-    if artifact[6] & ~0x03 or artifact[7] > 64 or artifact[16] != 1:
+    # ZK (0x01) and VECTOR (0x02) are the baseline execution-mode bits; the logical vector
+    # length is at most 64.
+    if (
+        artifact[6] & ~0x03
+        or artifact[IVM_HEADER_VECTOR_LENGTH_OFFSET] > 64
+        or artifact[IVM_HEADER_ABI_VERSION_OFFSET] != 1
+    ):
         raise FixtureError("generated artifact has unsupported execution metadata")
 
     abi_hash = _manifest_hash(manifest, "abi_hash")
-    if artifact[17:IVM_HEADER_BYTES].hex() != abi_hash:
+    if artifact[IVM_HEADER_ABI_HASH_OFFSET:IVM_HEADER_BYTES].hex() != abi_hash:
         raise FixtureError("generated artifact header and manifest ABI hashes differ")
     code_hash = _manifest_hash(manifest, "code_hash")
     if _contract_hash(artifact) != code_hash:

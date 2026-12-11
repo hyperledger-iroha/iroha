@@ -1,6 +1,7 @@
 //! Native ceiling division, exact rounding, shared-cell roles and original ports.
 
 use super::*;
+use ivm_abi::error::VmTrap;
 
 fn expected(left: u64, right: u64) -> Option<u64> {
     let (left, right) = (u64::cast_signed(left), u64::cast_signed(right));
@@ -235,11 +236,26 @@ fn private_divceil_native_private_arithmetic_and_gas_traps_refuse_completed_rows
                 32,
             );
             if gas < 12 {
-                assert!(matches!(outcome, Err(ivm::VMError::OutOfGas)));
+                assert!(matches!(outcome, Err(ivm::VMError::Trap(VmTrap::OutOfGas))));
             } else if tags != [false, false] {
-                assert!(matches!(outcome, Err(ivm::VMError::PrivacyViolation)));
+                assert!(matches!(
+                    outcome,
+                    Err(ivm::VMError::Trap(VmTrap::PrivacyViolation))
+                ));
             } else {
-                assert!(matches!(outcome, Err(ivm::VMError::AssertionFailed)));
+                assert!(if right == 0 {
+                    matches!(
+                        outcome,
+                        Err(ivm::VMError::Trap(VmTrap::NumericFault(
+                            ivm::numeric::NumericFaultV1::DivisionByZero
+                        )))
+                    )
+                } else {
+                    matches!(
+                        outcome,
+                        Err(ivm::VMError::Trap(VmTrap::RegisterIntegerOverflow))
+                    )
+                });
             }
             let record = &recorder.records()[0];
             assert!(matches!(record.outcome, DiagnosticStepOutcome::Trapped(_)));
@@ -327,7 +343,10 @@ fn private_divceil_twelve_gas_cycles_and_last_attempt_boundary_are_bound() {
     }
     for limit in 1..=12 {
         let (program, recorder, outcome) = shifts::capture(&[instruction], &inputs, 100, limit);
-        assert!(matches!(outcome, Err(ivm::VMError::ExceededMaxCycles)));
+        assert!(matches!(
+            outcome,
+            Err(ivm::VMError::Trap(VmTrap::ExceededMaxCycles))
+        ));
         assert_eq!(recorder.records().len(), 1);
         let record = &recorder.records()[0];
         assert_eq!(record.outcome, DiagnosticStepOutcome::Completed);
@@ -342,11 +361,11 @@ fn private_divceil_mean_square_multiply_and_padding_keep_distinct_original_cell_
     let instructions = [
         enc::encode_rr(wide::arithmetic::DIV_CEIL, 4, 2, 3),
         enc::encode_rr(wide::arithmetic::MEAN, 4, 4, 3),
-        enc::encode_rr(wide::arithmetic::ISQRT, 4, 4, 255),
+        enc::encode_rr(wide::arithmetic::ISQRT, 4, 4, 0),
         enc::encode_rr(wide::arithmetic::MUL, 4, 4, 3),
         enc::encode_rr(wide::arithmetic::DIV, 4, 4, 3),
         enc::encode_rr(wide::arithmetic::DIV_CEIL, 4, 4, 3),
-        enc::encode_rr(wide::system::GETGAS, 5, 4, 5),
+        enc::encode_rr(wide::arithmetic::SUB, 5, 4, 3),
     ];
     let (program, recorder, _) =
         shifts::capture(&instructions, &[(2, 17, false), (3, 3, false)], 100, 100);

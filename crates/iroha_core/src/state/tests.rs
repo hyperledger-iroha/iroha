@@ -87,6 +87,7 @@ use iroha_model_base::chain::ChainId;
 use iroha_model_base::name::Name;
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId, topology::ShardId};
+use iroha_primitives::nonzero;
 use iroha_primitives::{
     const_vec::ConstVec,
     json::Json,
@@ -95,10 +96,10 @@ use iroha_primitives::{
 #[cfg(feature = "telemetry")]
 use iroha_telemetry::metrics::Metrics;
 use iroha_test_samples::{
-    ALICE_ID, ALICE_KEYPAIR, BOB_ID, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in,
+    ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in,
 };
-use ivm::{IVM, encoding, pointer_abi::PointerType};
-use nonzero_ext::nonzero;
+use ivm::{IVM, pointer_abi::PointerType};
+use ivm_abi::baseline::encoding;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -245,7 +246,7 @@ fn blank_state() -> State {
 /// Apply original signed genesis after a trigger's World-only setup.
 /// Registration-height metadata stays at H1, so setup callbacks cannot run
 /// until the ordinary component invokes them at H2.
-fn authenticate_trigger_fixture(component: State) -> State {
+pub(super) fn authenticate_trigger_fixture(component: State) -> State {
     use crate::sumeragi::{
         startup,
         test_chain::{CertifiedTestChain, TestChainConfig},
@@ -374,6 +375,19 @@ fn account_role_ranges_borrow_state_without_retaining_lookup_accounts() {
     verify(&block);
     block.commit();
     verify(&world.view());
+}
+
+state_test! { sync current_block_hash_is_captured_once_and_follows_a_replaced_header
+    let state = blank_test_state();
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
+    let mut block = state.block(header);
+    let mut transaction = block.transaction();
+    assert_eq!(transaction.curr_block_hash(), header.hash());
+    assert_eq!(transaction.curr_block_hash(), transaction._curr_block.hash());
+    let replaced = BlockHeader::new(nonzero!(1_u64), None, None, 9, 0);
+    assert_ne!(replaced.hash(), header.hash());
+    transaction._curr_block = replaced;
+    assert_eq!(transaction.curr_block_hash(), replaced.hash());
 }
 
 state_test! { sync internal_event_publication_preserves_internal_order_without_external_retention
@@ -842,11 +856,11 @@ fn world_with_privacy_updates(
 ) -> (
     World,
     iroha_data_model::privacy::PrivacyConsensusLimitsV1,
-    iroha_data_model::privacy::PrivacyProtocolLimitsV1,
+    iroha_data_model::privacy::PrivacyRuntimeProtocolLimitsV1,
 ) {
     use iroha_data_model::privacy::{
-        PrivacyConsensusPolicyUpdateV1, PrivacyConsensusPolicyV1, PrivacyProtocolIdV1,
-        PrivacyProtocolLimitsUpdateV1,
+        PrivacyConsensusPolicyUpdateV1, PrivacyConsensusPolicyV1, PrivacyProtocolLimitsUpdateV1,
+        PrivacyRuntimeProtocolIdV1,
     };
     let mut world = World::default();
     let current_limits = iroha_data_model::privacy::PrivacyConsensusLimitsV1::taira_default();
@@ -862,14 +876,15 @@ fn world_with_privacy_updates(
         }),
     });
     let mut protocol_policy = iroha_data_model::privacy::PrivacyProtocolPolicyV1 {
-        protocol_id: PrivacyProtocolIdV1::VeRangeTransparentRangeV1,
-        current_limits: iroha_data_model::privacy::PrivacyProtocolLimitsV1::canonical_default_v1(
-            PrivacyProtocolIdV1::VeRangeTransparentRangeV1,
-        ),
+        protocol_id: PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1,
+        current_limits:
+            iroha_data_model::privacy::PrivacyRuntimeProtocolLimitsV1::canonical_default_v1(
+                PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1,
+            ),
         pending_update: None,
     };
     let mut next_protocol_limits = protocol_policy.current_limits;
-    let_row! { iroha_data_model::privacy::PrivacyProtocolLimitsV1::VeRangeTransparentRangeV1( ref mut limits, ) = next_protocol_limits else { unreachable!("VeRange compiled profile") } };
+    let_row! { iroha_data_model::privacy::PrivacyRuntimeProtocolLimitsV1::VeRangeTransparentRangeV1( ref mut limits, ) = next_protocol_limits else { unreachable!("VeRange compiled profile") } };
     limits.max_aggregation_count -= 1;
     protocol_policy.pending_update = Some(PrivacyProtocolLimitsUpdateV1 {
         scheduled_at_height: protocol_scheduled_at_height,
@@ -878,7 +893,7 @@ fn world_with_privacy_updates(
     });
     world.privacy_protocol_policies.insert(
         iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
-            PrivacyProtocolIdV1::VeRangeTransparentRangeV1,
+            PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1,
         ),
         protocol_policy,
     );
@@ -886,7 +901,7 @@ fn world_with_privacy_updates(
 }
 state_test! { sync privacy_policy_and_protocol_updates_apply_atomically_at_block_start
     use iroha_data_model::privacy::{
-        PrivacyProtocolLimitsV1, PrivacyProtocolIdV1, };
+        PrivacyRuntimeProtocolLimitsV1, PrivacyRuntimeProtocolIdV1, };
     let (world, next_limits, next_protocol_limits) = world_with_privacy_updates(100, 400);
     let_row! { state = State::new( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ) };
     let header = BlockHeader::new(nonzero!(400_u64), None, None, 0, 0);
@@ -897,14 +912,14 @@ state_test! { sync privacy_policy_and_protocol_updates_apply_atomically_at_block
     assert_eq!(block.privacy_budget_in_block.limits(), &next_limits);
     assert_eq!(block.privacy_budget_in_block.actions(), 0);
     assert_eq!(block.privacy_budget_in_block.bytes(), 0);
-    let_row! { key = iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new( PrivacyProtocolIdV1::VeRangeTransparentRangeV1, ) };
+    let_row! { key = iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new( PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1, ) };
     let_row! { protocol_policy = *block .world .privacy_protocol_policies .get(&key) .expect("protocol_policy with updated limits") };
     assert_eq!(protocol_policy.current_limits, next_protocol_limits);
     assert_eq!(protocol_policy.pending_update, None);
 
     assert!(matches!(
         protocol_policy.current_limits,
-        PrivacyProtocolLimitsV1::VeRangeTransparentRangeV1(_)
+        PrivacyRuntimeProtocolLimitsV1::VeRangeTransparentRangeV1(_)
     ));
     {
         let mut transaction = block.transaction();
@@ -920,20 +935,25 @@ state_test! { sync privacy_policy_and_protocol_updates_apply_atomically_at_block
     );
 }
 state_test! { sync missed_protocol_schedule_rolls_back_a_due_policy_start_hook
-    use iroha_data_model::privacy::PrivacyProtocolIdV1;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1;
     let (world, _, _) = world_with_privacy_updates(99, 399);
     let original_policy = *world.privacy_consensus_policy.view().get();
-    let_row! { protocol_policy_key = iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new( PrivacyProtocolIdV1::VeRangeTransparentRangeV1, ) };
+    let_row! { protocol_policy_key = iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new( PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1, ) };
     let_row! { original_protocol_policy = *world .privacy_protocol_policies .view() .get(&protocol_policy_key) .expect("scheduled protocol_policy") };
     let_row! { state = State::new( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ) };
     let header = BlockHeader::new(nonzero!(400_u64), None, None, 0, 0);
-    let_row! { error = catch_unwind(AssertUnwindSafe(|| { let _block = state.block(header); })) .expect_err("missed protocol schedule must abort block construction") };
-    let_row! { panic_text = error .downcast_ref::<String>() .map(String::as_str) .or_else(|| error.downcast_ref::<&str>().copied()) .unwrap_or("") };
-    assert!(
-        panic_text.contains("privacy protocol policy schedule is invalid")
-            && panic_text.contains("effective height 399 is not after committed height 399"),
-        "{panic_text}"
+    // The fallible constructor retains the planner's policy refusal after
+    // discarding the overlay containing the earlier due consensus-policy write.
+    let error = match state.try_block(header) {
+        Err(StateBlockStartError::Policy(error)) => error,
+        Err(error) => panic!("expected a missed protocol policy schedule, got {error:?}"),
+        Ok(_) => panic!("missed protocol schedule must abort block construction"),
+    };
+    assert_eq!(
+        error,
+        "privacy policy VeRangeTransparentRangeV1 is invalid: \
+         privacy protocol policy schedule is invalid: \
+         privacy policy effective height 399 is not after committed height 399"
     );
     assert_eq!(
         state.world.privacy_consensus_policy.view().get(),
@@ -947,12 +967,12 @@ state_test! { sync missed_protocol_schedule_rolls_back_a_due_policy_start_hook
     );
 }
 state_test! { sync failed_pristine_stage_skips_start_effects_and_releases_overlay
-    use iroha_data_model::privacy::PrivacyProtocolIdV1;
+    use iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1;
 
     let (world, next_limits, next_protocol_limits) = world_with_privacy_updates(100, 400);
     let original_policy = *world.privacy_consensus_policy.view().get();
     let protocol_policy_key = iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
-        PrivacyProtocolIdV1::VeRangeTransparentRangeV1,
+        PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1,
     );
     let original_protocol_policy = *world
         .privacy_protocol_policies
@@ -1416,6 +1436,20 @@ state_test! { sync trigger_batch_gas_budget_is_shared_across_items
     assert_eq!(remaining_trigger_batch_gas(125, 25), 100);
     assert_eq!(remaining_trigger_batch_gas(125, 125), 0);
     assert_eq!(remaining_trigger_batch_gas(125, 200), 0);
+}
+state_test! { sync trigger_gas_limit_bounds_baseline_programs_by_their_cycle_budget
+    // C10: the block's remaining gas, or the default limit when unbounded.
+    assert_eq!(trigger_gas_limit(None, 125), 125);
+    assert_eq!(trigger_gas_limit(None, u64::MAX), DEFAULT_TRIGGER_GAS_LIMIT);
+    // Baseline: the anchor's `gas_limit_for_cycles(cycles).min(remaining)`.
+    let cycles = NonZeroU64::new(2).unwrap();
+    let per_cycle = ivm::gas::baseline::max_instruction_cost();
+    assert_eq!(trigger_gas_limit(Some(cycles), u64::MAX), 2 * per_cycle);
+    assert_eq!(trigger_gas_limit(Some(cycles), 125), 125);
+    assert_eq!(
+        trigger_gas_limit(Some(NonZeroU64::MAX), u64::MAX),
+        DEFAULT_TRIGGER_GAS_LIMIT
+    );
 }
 state_test! { sync trigger_batch_contract_calls_advance_nft_sequence
     let manifest_signing =
@@ -3243,8 +3277,9 @@ state_test! { sync asset_domain_index_rebuild_uses_only_definition_ownership
 }
 fn snapshot_state_with_orchard_pool() -> (State, AccountId, AssetDefinitionId) {
     use iroha_data_model::privacy::{
-        PRIVACY_ORCHARD_POOL_INITIAL_EPOCH_V1, PrivacyNamespaceScopeV1, PrivacyNamespaceV1,
-        PrivacyPoolIdV1, PrivacyPoolNamespaceV1, PrivacyProtocolIdV1, PrivacyRootRoleV1,
+        PRIVACY_ORCHARD_POOL_INITIAL_EPOCH_V1, PrivacyNamespaceScopeV1, PrivacyPoolIdV1,
+        PrivacyPoolNamespaceV1, PrivacyRootRoleV1, PrivacyRuntimeNamespaceV1,
+        PrivacyRuntimeProtocolIdV1,
     };
     let domain_id = DomainId::try_new("orchard_snapshot", "universal").expect("domain id");
     let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
@@ -3255,7 +3290,7 @@ fn snapshot_state_with_orchard_pool() -> (State, AccountId, AssetDefinitionId) {
     let_row! { definition = AssetDefinition::new( asset_definition_id.clone(), "coin".to_owned(), NumericSpec::integer(), iroha_data_model::asset::AssetBalancePolicy::Global, None, ) .build(&ALICE_ID) };
     let mut world = World::with_assets([domain], [owner, reserve], [definition], [], []);
     seed_snapshot_asset_incarnations(&mut world);
-    let_row! { namespace = PrivacyNamespaceV1::new( PrivacyProtocolIdV1::OrchardHalo2ActionsV1, PrivacyNamespaceScopeV1::Pool(PrivacyPoolNamespaceV1 { pool_id: PrivacyPoolIdV1::new([0xA1; 32]), }), ) };
+    let_row! { namespace = PrivacyRuntimeNamespaceV1::new( PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1, PrivacyNamespaceScopeV1::Pool(PrivacyPoolNamespaceV1 { pool_id: PrivacyPoolIdV1::new([0xA1; 32]), }), ) };
     let_row! { bootstrap = iroha_data_model::privacy::PrivacyOrchardPoolBootstrapV1::new( PrivacyPoolIdV1::new([0xA1; 32]), asset_definition_id.clone(), iroha_data_model::asset::AssetBalanceScope::Global, reserve_account.clone(), ) .expect("canonical Orchard pool bootstrap") };
     let bootstrap_digest = bootstrap.digest().expect("Orchard bootstrap digest");
     let_row! { pool_state = crate::privacy_state::PrivacyOrchardPoolStateV1::bootstrap(bootstrap) .expect("canonical Orchard pool state") };
@@ -4869,7 +4904,7 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(ALICE_KEYPAIR.public_key().clone()),
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_300_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(400_u32),
@@ -4946,7 +4981,7 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
         &PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(ALICE_KEYPAIR.public_key().clone()),
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_300_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(400_u32),
@@ -5777,7 +5812,7 @@ state_test! { sync account_scope_directory_tracks_manifest_driven_uaid_binding_c
         "manifest-driven UAID binding changes should refresh the account scope directory",
     );
 }
-fn make_tlv(ty: PointerType, payload: &[u8]) -> Vec<u8> {
+pub(super) fn make_tlv(ty: PointerType, payload: &[u8]) -> Vec<u8> {
     let mut tlv = Vec::with_capacity(7 + payload.len() + 32);
     tlv.extend_from_slice(&(ty as u16).to_be_bytes());
     tlv.push(1);
@@ -6077,7 +6112,7 @@ std::collections::BTreeSet::default(),
         .expect("test block entrypoint hashes should match payload");
     let_row! { committed = crate::block::ValidBlock::new_unverified_for_tests(block) .commit_unchecked(crate::block::reserve_block_for_tests()) .unpack(|_| {}) };
     let state_block = state.block(committed.as_ref().header());
-    assert!(state_block.verify_execution_output_seal(committed.as_ref()).is_err(),
+    assert!(state_block.verified_execution_output(committed.as_ref()).is_err(),
         "a fabricated committed rejection must not bypass actual source execution");
     assert_eq!(state.committed_height(), 0, "rejected replay grants no State publication");
     let view = state.view();
@@ -6226,15 +6261,21 @@ state_test! { sync executor_data_model_reconciliation_purges_undeclared_permissi
         "the permission purge and model update must be one stateful operation",
     );
 }
-state_test! { sync content_snapshot_reflects_latest_content_config
+state_test! { sync content_snapshot_keeps_node_gateway_resources_and_protocol_limits
     let mut state = blank_test_state();
-    let mut updated = state.content_snapshot();
-    updated.max_files = updated.max_files.saturating_add(11);
-    updated.max_bundle_bytes = updated.max_bundle_bytes.saturating_add(1024);
-    state.content = updated.clone();
+    let fixed = state.content_snapshot();
+    let mut node = fixed.clone();
+    node.max_files = node.max_files.saturating_add(11);
+    node.stripe_layout.total_stripes += 1;
+    node.pow.difficulty_bits = 5;
+    // A node value cannot replace a protocol limit; its gateway resource is kept.
+    assert_eq!(state.install_node_content(node), ["max_files", "stripe_layout"]);
     let snapshot = state.content_snapshot();
-    assert_eq!(snapshot.max_files, updated.max_files);
-    assert_eq!(snapshot.max_bundle_bytes, updated.max_bundle_bytes);
+    assert_eq!(snapshot.max_files, fixed.max_files);
+    assert_eq!(snapshot.stripe_layout, fixed.stripe_layout);
+    assert_eq!(snapshot.pow.difficulty_bits, 5);
+    assert_eq!(state.view().content.max_files, fixed.max_files);
+    assert_eq!(state.view().content.pow.difficulty_bits, 5);
 }
 state_test! { sync query_view_matches_basic_read_only_snapshot_fields
     let (state, kura) = blank_test_state_with_kura();
@@ -7288,7 +7329,7 @@ state_test! { sync autoscale_elastic_lane_config_uses_policy_dataspace_and_manag
 }
 #[test]
 fn autoscale_elastic_lane_config_inherits_public_base_profile_and_rejects_restricted_base() {
-    let_row! { mut base_lane = LaneConfig { id: LaneId::new(2), shard_id: None, dataspace_id: DataSpaceId::new(9), alias: "regulated-base".to_owned(), description: Some("base profile".to_owned()), visibility: LaneVisibility::Public, lane_type: Some("regulated-public".to_owned()), governance: Some("governance-v2".to_owned()), settlement: Some("settlement-v3".to_owned()), storage: LaneStorageProfile::SplitReplica, proof_scheme: DaProofScheme::MerkleSha256, manifest_policy: DaManifestPolicy::Strict, confidential_compute: None, scheduler: Some(LaneSchedulerPolicy::new(Some(NonZeroU64::new(2400).expect("positive capacity")), None)), settlement_buffer: None, metadata: BTreeMap::new(), } };
+    let_row! { mut base_lane = LaneConfig { id: LaneId::new(2), shard_id: None, dataspace_id: DataSpaceId::new(9), alias: "regulated-base".to_owned(), description: Some("base profile".to_owned()), visibility: LaneVisibility::Public, lane_type: Some("regulated-public".to_owned()), governance: Some("governance-v2".to_owned()), settlement: Some("settlement-v3".to_owned()), storage: LaneStorageProfile::SplitReplica, proof_scheme: DaProofScheme::SorafsPorBlake3, manifest_policy: DaManifestPolicy::Strict, confidential_compute: None, scheduler: Some(LaneSchedulerPolicy::new(Some(NonZeroU64::new(2400).expect("positive capacity")), None)), settlement_buffer: None, metadata: BTreeMap::new(), } };
     base_lane
         .metadata
         .insert("security.profile".to_owned(), "strict".to_owned());
@@ -8953,7 +8994,7 @@ fn seed_public_lane_economic_state_with_key_and_record_lanes_for_lifecycle_test(
             PublicLaneValidatorRecord {
                 lane_id: record_lane_id,
                 validator: validator.clone(),
-                peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+                peer_id: PeerId::from(validator_keypair.public_key().clone()),
                 stake_account: validator.clone(),
                 total_stake: iroha_primitives::numeric::Quantity::from(1_000_u32),
                 self_stake: iroha_primitives::numeric::Quantity::zero(),
@@ -12091,6 +12132,28 @@ fn asset_alias_catalog_retirement_fixture() -> (
         permission,
     )
 }
+state_test! { sync asset_quantity_fields_borrow_original_supply_with_a_bound_alias
+    let (state, _, id, alias, _) = asset_alias_catalog_retirement_fixture();
+    let view = state.view();
+    let world = view.world();
+    let public = world.asset_definition(&id).unwrap();
+    assert_eq!(public.alias().as_ref(), Some(&alias));
+    let (spec, total) = asset_quantity_fields(world, &id).unwrap();
+    assert_eq!(spec, public.spec());
+    assert_eq!(total, public.total_quantity());
+    assert_eq!(world.asset_total_amount(&id).unwrap(), Quantity::from(5_u32));
+    assert!(std::ptr::eq(total, world.asset_definitions().get(&id).unwrap().total_quantity()));
+
+    let missing = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("numeric_snapshot", "universal").unwrap(),
+        "missing".parse().unwrap(),
+    );
+    assert!(matches!(
+        asset_quantity_fields(world, &missing),
+        Err(FindError::AssetDefinition(actual)) if actual == missing
+    ));
+}
+
 state_test! { sync set_nexus_rejects_retiring_bound_asset_alias_namespace_atomically
     let_row! { (mut state, attempted_nexus, asset_definition_id, alias, permission) = asset_alias_catalog_retirement_fixture() };
     assert!(matches!(
@@ -12881,7 +12944,7 @@ fn assert_lane_state_retained_on_rejected_dataspace_change(route: LaneDataspaceC
     );
     {
         let mut commitments = state.da_commitments.write();
-        let_row! { record = DaCommitmentRecord::new( reset_lane, 1, 0, BlobDigest::new([0xAA; 32]), ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+        let_row! { record = DaCommitmentRecord::new( reset_lane, 1, 0, BlobDigest::new([0xAA; 32]), ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
         commitments.insert(
             &record,
             DaCommitmentLocation {
@@ -13284,10 +13347,12 @@ state_test! { sync set_nexus_rejects_configured_lane_retirement_without_pruning_
     );
 }
 
-fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, Vec<AccountId>)]) {
+/// Install a native lane manifest registry whose validators are the accounts of `keypairs`,
+/// each bound to the peer of its own key.
+fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, Vec<KeyPair>)]) {
     let nexus = state.nexus_snapshot();
     let mut bindings_by_lane = BTreeMap::new();
-    for (lane_id, dataspace_id, validators) in lanes {
+    for (lane_id, dataspace_id, keypairs) in lanes {
         let lane = nexus
             .lane_catalog
             .lanes()
@@ -13298,7 +13363,7 @@ fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, 
             lane.dataspace_id, *dataspace_id,
             "manifest fixture binds the exact route"
         );
-        let_row! { validator_bindings = validators .iter() .map(|validator| ManifestValidatorBinding { validator: validator.clone(), peer_id: PeerId::from( validator .try_signatory() .expect("manifest test validators must be single-signatory") .clone(), ), torii_url: None, }) .collect() };
+        let_row! { validator_bindings = keypairs .iter() .map(|keypair| ManifestValidatorBinding { validator: AccountId::new(keypair.public_key().clone()), peer_id: peer_id_for_keypair(keypair), torii_url: None, }) .collect() };
         bindings_by_lane.insert(*lane_id, validator_bindings);
     }
     let registry = Arc::new(
@@ -13313,12 +13378,16 @@ fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, 
 /// Construct isolated stale route claims; they must never be installed as native authority.
 fn stale_lane_manifest_registry_for_test(
     state: &State,
-    lanes: &[(LaneId, DataSpaceId, Vec<AccountId>)],
+    lanes: &[(LaneId, DataSpaceId, Vec<KeyPair>)],
 ) -> LaneManifestRegistryHandle {
     let nexus = state.nexus_snapshot();
     let statuses = lanes
         .iter()
-        .map(|(lane_id, dataspace_id, validators)| {
+        .map(|(lane_id, dataspace_id, keypairs)| {
+            let validators = keypairs
+                .iter()
+                .map(|keypair| AccountId::new(keypair.public_key().clone()))
+                .collect::<Vec<_>>();
             let lane = nexus
                 .lane_catalog
                 .lanes()
@@ -13339,9 +13408,10 @@ fn stale_lane_manifest_registry_for_test(
                     validators: validators.clone(),
                     validator_bindings: validators
                         .iter()
-                        .map(|validator| ManifestValidatorBinding {
+                        .zip(keypairs)
+                        .map(|(validator, keypair)| ManifestValidatorBinding {
                             validator: validator.clone(),
-                            peer_id: peer_id_for_account(validator),
+                            peer_id: peer_id_for_keypair(keypair),
                             torii_url: None,
                         })
                         .collect(),
@@ -13359,9 +13429,8 @@ fn install_lane_manifest_registry_for_keypairs(
     lane_ids: &[LaneId],
     keypairs: &[KeyPair],
 ) {
-    let_row! { validators = keypairs .iter() .map(|keypair| AccountId::new(keypair.public_key().clone())) .collect::<Vec<_>>() };
     let nexus = state.nexus_snapshot();
-    let_row! { lanes = lane_ids .iter() .map(|lane_id| { let dataspace_id = nexus_catalog_geometry_lane_dataspace(*lane_id, &nexus) .expect("manifest fixture lane must exist in the Nexus catalog"); (*lane_id, dataspace_id, validators.clone()) }) .collect::<Vec<_>>() };
+    let_row! { lanes = lane_ids .iter() .map(|lane_id| { let dataspace_id = nexus_catalog_geometry_lane_dataspace(*lane_id, &nexus) .expect("manifest fixture lane must exist in the Nexus catalog"); (*lane_id, dataspace_id, keypairs.to_vec()) }) .collect::<Vec<_>>() };
     install_lane_manifest_registry(state, &lanes);
 }
 fn install_lane_manifest_registry_with_bindings(
@@ -13494,7 +13563,7 @@ state_test! { sync lane_manifest_fixtures_preserve_exact_catalog_identity_across
         if explicit_bindings {
             install_lane_manifest_registry_with_bindings(&state, lane.id, lane.dataspace_id, &(validators.clone()), bindings.clone());
         } else {
-            install_lane_manifest_registry(&state, &[(lane.id, lane.dataspace_id, validators.clone())]);
+            install_lane_manifest_registry(&state, &[(lane.id, lane.dataspace_id, keys.clone())]);
         }
         let assert_registry = |registry: &LaneManifestRegistry| {
             let status = registry.status(lane.id).unwrap();
@@ -13640,8 +13709,8 @@ fn sample_da_commitment_record(
         sequence,
         BlobDigest::new([tag; 32]),
         ManifestDigest::new([tag.wrapping_add(1); 32]),
-        DaProofScheme::MerkleSha256,
-        Hash::prehashed([tag.wrapping_add(2); 32]),
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([tag.wrapping_add(2); 32]),
         None,
         RetentionClass::default(),
         StorageTicketId::new([tag.wrapping_add(3); 32]),
@@ -13684,13 +13753,8 @@ fn seed_da_pin_intent_world_indexes_for_test(
     );
     block.commit();
 }
-fn peer_id_for_account(account: &AccountId) -> PeerId {
-    PeerId::from(
-        account
-            .try_signatory()
-            .expect("test validator account must be single-signatory")
-            .clone(),
-    )
+fn peer_id_for_keypair(keypair: &KeyPair) -> PeerId {
+    PeerId::new(keypair.public_key().clone())
 }
 fn seed_consensus_keys_with_pops(state: &State, keypairs: &[KeyPair]) {
     let mut world_block = state.world.block();
@@ -13842,7 +13906,7 @@ state_test! { sync lane_relay_validator_pool_uses_stake_when_no_manifest
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(validator_keypair.public_key().clone()),
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_000_000_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(1_000_000_u32),
@@ -13913,11 +13977,11 @@ state_test! { sync same_dataspace_stake_authority_projects_to_public_sibling_lan
 
 state_test! { sync exact_size_lane_authority_bootstraps_without_beacon_entropy
     let state = blank_test_state();
-    let (validators, keypairs) = bls_accounts_in("validators", 4);
+    let (_, keypairs) = bls_accounts_in("validators", 4);
     seed_consensus_keys_with_pops(&state, &keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, validators)],
+        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, keypairs.clone())],
     );
     {
         let world = state.world.view();
@@ -13944,11 +14008,11 @@ state_test! { sync exact_size_lane_authority_bootstraps_without_beacon_entropy
 
 state_test! { sync oversubscribed_lane_authority_still_requires_verified_beacon_entropy
     let state = blank_test_state();
-    let (validators, keypairs) = bls_accounts_in("validators", 5);
+    let (_, keypairs) = bls_accounts_in("validators", 5);
     seed_consensus_keys_with_pops(&state, &keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, validators)],
+        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, keypairs)],
     );
     assert!(matches!(
         state.resolve_lane_committee_at_height(
@@ -13979,7 +14043,7 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
             (
                 source_lane,
                 DataSpaceId::UNIVERSAL,
-                validators.clone(),
+                keypairs.clone(),
             ),
             (target_lane, DataSpaceId::UNIVERSAL, Vec::new()),
         ],
@@ -14036,12 +14100,12 @@ state_test! { sync static_manifest_authority_ignores_conflicting_autoscale_manif
             (
                 LaneId::SINGLE,
                 DataSpaceId::UNIVERSAL,
-                vec![static_validator.clone()],
+                vec![static_keypair],
             ),
             (
                 autoscale_lane,
                 DataSpaceId::UNIVERSAL,
-                vec![elastic_validator.clone()],
+                vec![elastic_keypair],
             ),
         ],
     );
@@ -15316,16 +15380,16 @@ state_test! { sync autoscale_lane_creation_ignores_conflicting_existing_elastic_
     );
     seed_latest_lane_authority_height_for_test(&state, 1);
 
-    let (static_validators, static_keypairs) = bls_accounts_in("validators", 4);
-    let (elastic_validators, elastic_keypairs) = bls_accounts_in("validators", 4);
+    let (_, static_keypairs) = bls_accounts_in("validators", 4);
+    let (_, elastic_keypairs) = bls_accounts_in("validators", 4);
     let mut live_keypairs = static_keypairs.clone();
-    live_keypairs.extend(elastic_keypairs);
+    live_keypairs.extend(elastic_keypairs.iter().cloned());
     seed_consensus_keys_with_pops(&state, &live_keypairs);
     install_lane_manifest_registry(
         &state,
         &[
-            (LaneId::SINGLE, DataSpaceId::UNIVERSAL, static_validators),
-            (existing_lane, DataSpaceId::UNIVERSAL, elastic_validators),
+            (LaneId::SINGLE, DataSpaceId::UNIVERSAL, static_keypairs.clone()),
+            (existing_lane, DataSpaceId::UNIVERSAL, elastic_keypairs),
         ],
     );
 
@@ -15351,14 +15415,14 @@ fn authoritative_lane_peers_for_autoscale_elastic_lane_pin_creation_manifest_com
     );
     let height = seed_lane_committee_beacon_for_test(&state);
     seed_latest_lane_authority_height_for_test(&state, height);
-    let (manifest_validators, manifest_keypairs) = bls_accounts_in("validators", 6);
+    let (_, manifest_keypairs) = bls_accounts_in("validators", 6);
     let_row! { topology_keypairs: Vec<_> = (0..3) .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal)) .collect() };
     let mut live_keypairs = topology_keypairs.clone();
     live_keypairs.extend(manifest_keypairs.iter().cloned());
     seed_consensus_keys_with_pops(&state, &live_keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_validators.clone())],
+        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_keypairs.clone())],
     );
     {
         let mut topology = state.commit_topology.block();
@@ -15369,7 +15433,7 @@ fn authoritative_lane_peers_for_autoscale_elastic_lane_pin_creation_manifest_com
         topology.commit();
     }
     let pinned = repin_autoscale_lane_from_current_sources_for_test(&state, lane_id, height);
-    let_row! { manifest_peers: BTreeSet<_> = manifest_validators .iter() .map(peer_id_for_account) .collect() };
+    let_row! { manifest_peers: BTreeSet<_> = manifest_keypairs .iter() .map(peer_id_for_keypair) .collect() };
     let committee = state
         .resolve_lane_committee_at_height(
             LaneAuthorityRoute::new(lane_id, DataSpaceId::UNIVERSAL),
@@ -15402,7 +15466,7 @@ state_test! { sync authoritative_lane_peers_for_autoscale_elastic_lane_require_p
         autoscale_elastic_catalog_lane_for_test(lane_id, 1),
     );
     seed_latest_lane_authority_height_for_test(&state, 1);
-    let (manifest_validator, manifest_keypair) = bls_account_in("validators");
+    let (_, manifest_keypair) = bls_account_in("validators");
     let_row! { topology_keypairs: Vec<_> = (0..4) .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal)) .collect() };
     let mut live_keypairs = topology_keypairs.clone();
     live_keypairs.push(manifest_keypair.clone());
@@ -15412,7 +15476,7 @@ state_test! { sync authoritative_lane_peers_for_autoscale_elastic_lane_require_p
         &[(
             lane_id,
             DataSpaceId::UNIVERSAL,
-            vec![manifest_validator.clone()],
+            vec![manifest_keypair.clone()],
         )],
     );
     {
@@ -15482,14 +15546,10 @@ fn authoritative_lane_peers_for_autoscale_elastic_lane_do_not_fallback_from_stal
         autoscale_elastic_catalog_lane_for_test(lane_id, 1),
     );
     seed_latest_lane_authority_height_for_test(&state, 1);
-    let (stale_validator, _) = bls_account_in("validators");
+    let (_, stale_keypair) = bls_account_in("validators");
     install_lane_manifest_registry(
         &state,
-        &[(
-            lane_id,
-            DataSpaceId::UNIVERSAL,
-            vec![stale_validator.clone()],
-        )],
+        &[(lane_id, DataSpaceId::UNIVERSAL, vec![stale_keypair])],
     );
     let_row! { topology_keypairs: Vec<_> = (0..3) .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal)) .collect() };
     seed_consensus_keys_with_pops(&state, &topology_keypairs);
@@ -15604,7 +15664,7 @@ state_test! { sync authoritative_lane_peers_ignore_future_created_autoscale_elas
     seed_consensus_keys_with_pops(&state, &live_keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_validators.clone())],
+        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_keypairs.clone())],
     );
     {
         let mut topology = state.commit_topology.block();
@@ -15752,11 +15812,11 @@ state_test! { sync authoritative_lane_validators_ignore_stale_geometry_for_remov
         .expect("apply active catalog");
     let stale_lane = LaneId::new(1);
     let_row! { stale_geometry_catalog = LaneCatalog::new( NonZeroU32::new(2).expect("non-zero lane count"), vec![ LaneConfig::default(), LaneConfig { id: stale_lane, alias: "stale-geometry".to_owned(), ..LaneConfig::default() }, ], ) .expect("stale geometry catalog") };
-    let (validator, validator_keypair) = bls_account_in("validators");
+    let (_, validator_keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&validator_keypair));
     let registry = stale_lane_manifest_registry_for_test(
         &state,
-        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator.clone()])],
+        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator_keypair])],
     );
     assert!(registry.validate_materialized_source_projection().is_err(),
         "status-only malformed input cannot become materialized native authority");
@@ -15792,11 +15852,11 @@ state_test! { sync authoritative_lane_validators_ignore_stale_manifest_for_unkno
     set_staking_minimum_for_test(&mut state.world, 1);
 
     let stale_lane = LaneId::new(1);
-    let (validator, validator_keypair) = bls_account_in("validators");
+    let (_, validator_keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&validator_keypair));
     let registry = stale_lane_manifest_registry_for_test(
         &state,
-        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator])],
+        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator_keypair])],
     );
     assert!(registry.validate_materialized_source_projection().is_err(),
         "status-only malformed input cannot become materialized native authority");
@@ -15877,9 +15937,9 @@ state_test! { sync authoritative_lane_validators_ignore_manifest_for_rebound_dat
             .expect("dataspace catalog"),
             ..iroha_config::parameters::actual::Nexus::default()
         });
-    let (validator, validator_keypair) = bls_account_in("validators");
+    let (_, validator_keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&validator_keypair));
-    let registry = stale_lane_manifest_registry_for_test(&state, &[(lane_id, stale_dataspace, vec![validator])]);
+    let registry = stale_lane_manifest_registry_for_test(&state, &[(lane_id, stale_dataspace, vec![validator_keypair])]);
     assert!(registry.validate_materialized_source_projection().is_err(),
         "status-only malformed input cannot become materialized native authority");
     let mut view = state.view();
@@ -15915,12 +15975,12 @@ state_test! { sync same_dataspace_authority_rejects_rebound_active_sibling_manif
 
     let target_lane = LaneId::SINGLE;
     let sibling_lane = LaneId::new(1);
-    let (validator, keypair) = bls_account_in("validators");
+    let (_, keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&keypair));
     let registry = stale_lane_manifest_registry_for_test(
         &state,
         &[
-            (target_lane, DataSpaceId::UNIVERSAL, vec![validator]),
+            (target_lane, DataSpaceId::UNIVERSAL, vec![keypair]),
             (sibling_lane, DataSpaceId::new(9), Vec::new()),
         ],
     );
@@ -16013,7 +16073,7 @@ state_test! { sync manifest_lane_validator_bindings_reject_duplicate_peer_bindin
     );
     assert_ne!(
         shared_peer,
-        peer_id_for_account(&validators[0]),
+        peer_id_for_keypair(&ALICE_KEYPAIR),
         "test fixture should use an explicit peer binding rather than signatory inference"
     );
     assert!(state.try_view().is_ok(), "isolated malformed registry cannot contaminate native State");
@@ -16126,7 +16186,7 @@ state_test! { sync manifest_lane_validator_bindings_reject_undeclared_validator_
         "undeclared explicit bindings must not grant account authority or fall back to declared signatory inference"
     );
     assert_ne!(
-        peer_id_for_account(&declared_validator),
+        peer_id_for_keypair(&declared_keypair),
         rogue_peer,
         "test fixture should use different declared and rogue peers"
     );
@@ -16180,8 +16240,8 @@ state_test! { sync manifest_lane_validators_reject_duplicate_declared_validators
         "duplicate declared validators must fail closed instead of deduplicating into account authority"
     );
     assert_eq!(
-        peer_id_for_account(&validator),
-        PeerId::new(keypair.public_key().clone()),
+        validator,
+        AccountId::new(keypair.public_key().clone()),
         "test fixture should otherwise have a live signatory peer"
     );
     assert!(state.try_view().is_ok(), "isolated malformed registry cannot contaminate native State");
@@ -16226,7 +16286,7 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         .iter()
         .map(|keypair| PeerId::new(keypair.public_key().clone()))
         .collect::<Vec<_>>();
-    let (mut validators, _) = bls_accounts_in("validators", 4);
+    let (mut validators, validator_keypairs) = bls_accounts_in("validators", 4);
     install_lane_manifest_registry_with_bindings(
         &state,
         lane_id,
@@ -16262,10 +16322,9 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         "account authority must follow explicit manifest peer bindings instead of inferring the validator account signatory as a peer"
     );
     assert!(
-        validators
+        validator_keypairs
             .iter()
-            .zip(&bound_peers)
-            .all(|(validator, peer)| peer_id_for_account(validator) != *peer),
+            .all(|keypair| !bound_peers.contains(&peer_id_for_keypair(keypair))),
         "test fixture must use explicit peer bindings instead of signatory inference"
     );
 }
@@ -16300,9 +16359,9 @@ state_test! { sync authoritative_lane_validator_accounts_use_manifest_for_admin_
             .expect("dataspace catalog"),
             ..iroha_config::parameters::actual::Nexus::default()
         });
-    let (manifest_validators, manifest_keypairs) = bls_accounts_in("validators", 2);
+    let (_, manifest_keypairs) = bls_accounts_in("validators", 2);
     seed_consensus_keys_with_pops(&state, &manifest_keypairs);
-    install_lane_manifest_registry(&state, &[(lane_id, dataspace_id, manifest_validators)]);
+    install_lane_manifest_registry(&state, &[(lane_id, dataspace_id, manifest_keypairs.clone())]);
     let_row! { mut expected: Vec<_> = manifest_keypairs .iter() .map(|keypair| AccountId::new(keypair.public_key().clone())) .collect() };
     expected.sort();
     assert_eq!(
@@ -16502,8 +16561,8 @@ state_test! { sync da_shard_cursors_guard_regressions
     state
         .ensure_da_indexes_hydrated()
         .expect("hydrate DA indexes before advancing");
-    let_row! { advance = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(0), 4, 2, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
-    let_row! { regress = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(0), 4, 1, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xCC; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xDD; 32]), None, RetentionClass::default(), StorageTicketId::new([0xFF; 32]), checked_da_ack_signature(0x22), ) };
+    let_row! { advance = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(0), 4, 2, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+    let_row! { regress = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(0), 4, 1, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xCC; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xDD; 32]), None, RetentionClass::default(), StorageTicketId::new([0xFF; 32]), checked_da_ack_signature(0x22), ) };
     state
         .advance_da_shard_cursors_from_bundle(3, std::slice::from_ref(&advance))
         .expect("initial advance should succeed");
@@ -16532,8 +16591,8 @@ state_test! { sync da_receipt_cursors_guard_regressions
     state
         .ensure_da_indexes_hydrated()
         .expect("hydrate DA indexes before advancing");
-    let_row! { advance = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(1), 2, 3, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
-    let_row! { regress = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(1), 2, 1, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xCC; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xDD; 32]), None, RetentionClass::default(), StorageTicketId::new([0xFF; 32]), checked_da_ack_signature(0x22), ) };
+    let_row! { advance = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(1), 2, 3, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+    let_row! { regress = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(1), 2, 1, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xCC; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xDD; 32]), None, RetentionClass::default(), StorageTicketId::new([0xFF; 32]), checked_da_ack_signature(0x22), ) };
     state
         .advance_da_receipt_cursors_from_bundle(5, std::slice::from_ref(&advance))
         .expect("receipt cursor advance should succeed");
@@ -16601,7 +16660,7 @@ state_test! { sync missing_shard_cursor_blocks_touched_lane_when_da_bundle_prese
         ..Default::default()
     });
     let keypair = crate::state::checked_keypair();
-    let_row! { bundle = DaCommitmentBundle::new(vec![DaCommitmentRecord::new( lane1.id, 1, 1, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), )]) };
+    let_row! { bundle = DaCommitmentBundle::new(vec![DaCommitmentRecord::new( lane1.id, 1, 1, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), )]) };
     let_row! { new_block = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(bundle)) .sign(keypair.private_key()) .unpack(|_| {}) };
     let signed_payload: SignedBlock = new_block.into();
     let mut state_block = state.block(signed_payload.header());
@@ -16630,7 +16689,7 @@ state_test! { sync validate_da_shard_cursors_rejects_committed_manifest_reuse
         })
         .expect("apply Nexus catalog for duplicate manifest test");
     let keypair = crate::state::checked_keypair();
-    let_row! { first = DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0xA1; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xB1; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xC1; 32]), None, RetentionClass::default(), StorageTicketId::new([0xD1; 32]), checked_da_ack_signature(0xE1), ) };
+    let_row! { first = DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0xA1; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xB1; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xC1; 32]), None, RetentionClass::default(), StorageTicketId::new([0xD1; 32]), checked_da_ack_signature(0xE1), ) };
     let_row! { first_block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(DaCommitmentBundle::new(vec![first.clone()]))) .sign(keypair.private_key()) .unpack(|_| {}) .into() };
     kura.store_block(crate::block::reserve_block_for_tests().initialize(first_block.clone()))
         .expect("store first block");
@@ -16639,7 +16698,7 @@ state_test! { sync validate_da_shard_cursors_rejects_committed_manifest_reuse
         hashes.push(first_block.hash());
         hashes.commit_for_tests();
     }
-    let_row! { second = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0xA2; 32]), first.manifest_hash, DaProofScheme::MerkleSha256, Hash::prehashed([0xC2; 32]), None, RetentionClass::default(), StorageTicketId::new([0xD2; 32]), checked_da_ack_signature(0xE2), ) };
+    let_row! { second = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0xA2; 32]), first.manifest_hash, DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xC2; 32]), None, RetentionClass::default(), StorageTicketId::new([0xD2; 32]), checked_da_ack_signature(0xE2), ) };
     let_row! { second_block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, Some(&first_block)) .with_da_commitments(Some(DaCommitmentBundle::new(vec![second]))) .sign(keypair.private_key()) .unpack(|_| {}) .into() };
     let state_block = state.block(second_block.header());
     let_row! { err = state_block .validate_da_shard_cursors(&second_block) .expect_err("manifest reuse across committed blocks must fail") };
@@ -16669,7 +16728,7 @@ state_test! { sync validate_da_shard_cursors_rejects_committed_storage_ticket_re
         })
         .expect("apply Nexus catalog for duplicate ticket test");
     let keypair = crate::state::checked_keypair();
-    let_row! { first = DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0x11; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x21; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0x31; 32]), None, RetentionClass::default(), StorageTicketId::new([0x41; 32]), checked_da_ack_signature(0x51), ) };
+    let_row! { first = DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0x11; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x21; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0x31; 32]), None, RetentionClass::default(), StorageTicketId::new([0x41; 32]), checked_da_ack_signature(0x51), ) };
     let_row! { first_block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(DaCommitmentBundle::new(vec![first.clone()]))) .sign(keypair.private_key()) .unpack(|_| {}) .into() };
     kura.store_block(crate::block::reserve_block_for_tests().initialize(first_block.clone()))
         .expect("store first block");
@@ -16678,7 +16737,7 @@ state_test! { sync validate_da_shard_cursors_rejects_committed_storage_ticket_re
         hashes.push(first_block.hash());
         hashes.commit_for_tests();
     }
-    let_row! { second = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0x12; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x22; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0x32; 32]), None, RetentionClass::default(), first.storage_ticket, checked_da_ack_signature(0x52), ) };
+    let_row! { second = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0x12; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x22; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0x32; 32]), None, RetentionClass::default(), first.storage_ticket, checked_da_ack_signature(0x52), ) };
     let_row! { second_block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, Some(&first_block)) .with_da_commitments(Some(DaCommitmentBundle::new(vec![second]))) .sign(keypair.private_key()) .unpack(|_| {}) .into() };
     let state_block = state.block(second_block.header());
     let_row! { err = state_block .validate_da_shard_cursors(&second_block) .expect_err("storage ticket reuse across committed blocks must fail") };
@@ -16708,7 +16767,7 @@ state_test! { sync validate_da_shard_cursors_rejects_da_receipt_sequence_gap
         })
         .expect("apply Nexus catalog for receipt cursor gap test");
     let keypair = crate::state::checked_keypair();
-    let_row! { first = DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0x81; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x82; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0x83; 32]), None, RetentionClass::default(), StorageTicketId::new([0x84; 32]), checked_da_ack_signature(0x85), ) };
+    let_row! { first = DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0x81; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x82; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0x83; 32]), None, RetentionClass::default(), StorageTicketId::new([0x84; 32]), checked_da_ack_signature(0x85), ) };
     let_row! { first_block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(DaCommitmentBundle::new(vec![first]))) .sign(keypair.private_key()) .unpack(|_| {}) .into() };
     kura.store_block(crate::block::reserve_block_for_tests().initialize(first_block.clone()))
         .expect("store first block");
@@ -16717,7 +16776,7 @@ state_test! { sync validate_da_shard_cursors_rejects_da_receipt_sequence_gap
         hashes.push(first_block.hash());
         hashes.commit_for_tests();
     }
-    let_row! { second = DaCommitmentRecord::new( LaneId::new(0), 1, 3, BlobDigest::new([0x91; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x92; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0x93; 32]), None, RetentionClass::default(), StorageTicketId::new([0x94; 32]), checked_da_ack_signature(0x95), ) };
+    let_row! { second = DaCommitmentRecord::new( LaneId::new(0), 1, 3, BlobDigest::new([0x91; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x92; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0x93; 32]), None, RetentionClass::default(), StorageTicketId::new([0x94; 32]), checked_da_ack_signature(0x95), ) };
     let_row! { second_block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, Some(&first_block)) .with_da_commitments(Some(DaCommitmentBundle::new(vec![second]))) .sign(keypair.private_key()) .unpack(|_| {}) .into() };
     let state_block = state.block(second_block.header());
     let_row! { err = state_block .validate_da_shard_cursors(&second_block) .expect_err("receipt sequence gaps across committed blocks must fail") };
@@ -16735,7 +16794,7 @@ state_test! { sync validate_da_shard_cursors_rejects_da_receipt_sequence_gap
 state_test! { sync hydrate_da_indexes_retains_unknown_lane_bundle_without_active_indexes
     let (state, kura) = blank_test_state_with_kura();
     let keypair = crate::state::checked_keypair();
-    let_row! { record = DaCommitmentRecord::new( LaneId::new(9), 0, 0, BlobDigest::new([0x01; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x02; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0x03; 32]), None, RetentionClass::default(), StorageTicketId::new([0x05; 32]), checked_da_ack_signature(0x06), ) };
+    let_row! { record = DaCommitmentRecord::new( LaneId::new(9), 0, 0, BlobDigest::new([0x01; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x02; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0x03; 32]), None, RetentionClass::default(), StorageTicketId::new([0x05; 32]), checked_da_ack_signature(0x06), ) };
     let key = DaCommitmentKey::from_record(&record);
     let bundle = DaCommitmentBundle::new(vec![record.clone()]);
     let_row! { block = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(bundle)) .sign(keypair.private_key()) .unpack(|_| {}) };
@@ -16803,7 +16862,7 @@ fn hydrate_da_indexes_replays_multiple_shards() {
     });
     state.configure_test_runtime_defaults();
     let keypair = crate::state::checked_keypair();
-    let_row! { first_bundle = DaCommitmentBundle::new(vec![ DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ), DaCommitmentRecord::new( LaneId::new(1), 1, 2, BlobDigest::new([0xAB; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBC; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCD; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEF; 32]), checked_da_ack_signature(0x12), ), ]) };
+    let_row! { first_bundle = DaCommitmentBundle::new(vec![ DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ), DaCommitmentRecord::new( LaneId::new(1), 1, 2, BlobDigest::new([0xAB; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBC; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCD; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEF; 32]), checked_da_ack_signature(0x12), ), ]) };
     let_row! { first_block = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(first_bundle)) .sign(keypair.private_key()) .unpack(|_| {}) };
     let signed_first: SignedBlock = first_block.into();
     kura.store_block(crate::block::reserve_block_for_tests().initialize(signed_first.clone()))
@@ -16813,7 +16872,7 @@ fn hydrate_da_indexes_replays_multiple_shards() {
         hashes.push(signed_first.hash());
         hashes.commit_for_tests();
     }
-    let_row! { second_bundle = DaCommitmentBundle::new(vec![DaCommitmentRecord::new( LaneId::new(1), 2, 0, BlobDigest::new([0xAC; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBD; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCE; 32]), None, RetentionClass::default(), StorageTicketId::new([0xF0; 32]), checked_da_ack_signature(0x13), )]) };
+    let_row! { second_bundle = DaCommitmentBundle::new(vec![DaCommitmentRecord::new( LaneId::new(1), 2, 0, BlobDigest::new([0xAC; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBD; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCE; 32]), None, RetentionClass::default(), StorageTicketId::new([0xF0; 32]), checked_da_ack_signature(0x13), )]) };
     let_row! { second_block = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, Some(&signed_first)) .with_da_commitments(Some(second_bundle)) .sign(keypair.private_key()) .unpack(|_| {}) };
     let signed_second: SignedBlock = second_block.into();
     kura.store_block(crate::block::reserve_block_for_tests().initialize(signed_second.clone()))
@@ -16861,8 +16920,8 @@ fn hydrate_da_indexes_replays_multi_shard_bundle() {
         ..Default::default()
     });
     state.configure_test_runtime_defaults();
-    let_row! { lane_zero_record = DaCommitmentRecord::new( LaneId::new(0), 1, 0, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
-    let_row! { lane_one_record = DaCommitmentRecord::new( LaneId::new(1), 3, 7, BlobDigest::new([0x10; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x21; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0x32; 32]), None, RetentionClass::default(), StorageTicketId::new([0x54; 32]), checked_da_ack_signature(0x65), ) };
+    let_row! { lane_zero_record = DaCommitmentRecord::new( LaneId::new(0), 1, 0, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+    let_row! { lane_one_record = DaCommitmentRecord::new( LaneId::new(1), 3, 7, BlobDigest::new([0x10; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x21; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0x32; 32]), None, RetentionClass::default(), StorageTicketId::new([0x54; 32]), checked_da_ack_signature(0x65), ) };
     let bundle = DaCommitmentBundle::new(vec![lane_zero_record.clone(), lane_one_record.clone()]);
     let keypair = crate::state::checked_keypair();
     let_row! { block = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(bundle)) .sign(keypair.private_key()) .unpack(|_| {}) };
@@ -16912,7 +16971,7 @@ state_test! { sync hydrate_da_indexes_replaces_stale_snapshot_state
             ..Default::default()
         })
         .expect("apply Nexus catalog for shard gating test");
-    let_row! { committed_record = DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0x01; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x02; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0x03; 32]), None, RetentionClass::default(), StorageTicketId::new([0x05; 32]), checked_da_ack_signature(0x06), ) };
+    let_row! { committed_record = DaCommitmentRecord::new( LaneId::new(0), 1, 1, BlobDigest::new([0x01; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x02; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0x03; 32]), None, RetentionClass::default(), StorageTicketId::new([0x05; 32]), checked_da_ack_signature(0x06), ) };
     let bundle = DaCommitmentBundle::new(vec![committed_record.clone()]);
     let keypair = crate::state::checked_keypair();
     let_row! { block = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(bundle)) .sign(keypair.private_key()) .unpack(|_| {}) };
@@ -16924,7 +16983,7 @@ state_test! { sync hydrate_da_indexes_replaces_stale_snapshot_state
         hashes.push(signed_payload.hash());
         hashes.commit_for_tests();
     }
-    let_row! { stale_record = DaCommitmentRecord::new( LaneId::new(0), 9, 9, BlobDigest::new([0x10; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x20; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0x30; 32]), None, RetentionClass::default(), StorageTicketId::new([0x50; 32]), checked_da_ack_signature(0x60), ) };
+    let_row! { stale_record = DaCommitmentRecord::new( LaneId::new(0), 9, 9, BlobDigest::new([0x10; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x20; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0x30; 32]), None, RetentionClass::default(), StorageTicketId::new([0x50; 32]), checked_da_ack_signature(0x60), ) };
     state
         .advance_da_shard_cursors_from_bundle(42, std::slice::from_ref(&stale_record))
         .expect("seed stale cursor");
@@ -16961,7 +17020,7 @@ state_test! { sync da_commitment_lookup_hydrates_from_kura_after_state_restart
             ..Default::default()
         })
         .expect("apply Nexus catalog before commitment replay");
-    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 4, 9, BlobDigest::new([0xA1; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xB2; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xC3; 32]), None, RetentionClass::default(), StorageTicketId::new([0xE5; 32]), checked_da_ack_signature(0xF6), ) };
+    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 4, 9, BlobDigest::new([0xA1; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xB2; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xC3; 32]), None, RetentionClass::default(), StorageTicketId::new([0xE5; 32]), checked_da_ack_signature(0xF6), ) };
     let bundle = DaCommitmentBundle::new(vec![record.clone()]);
     let keypair = crate::state::checked_keypair();
     let_row! { block = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(bundle)) .sign(keypair.private_key()) .unpack(|_| {}) };
@@ -17032,7 +17091,7 @@ state_test! { sync block_and_revert_requires_fresh_da_shard_cursor
     );
     let kura = Arc::clone(&state.kura);
     let keypair = crate::state::checked_keypair();
-    let_row! { make_record = |lane_id: LaneId, sequence: u64| { let lane_byte = u8::try_from(lane_id.as_u32()).unwrap_or(0x7F); let sequence_byte = u8::try_from(sequence).unwrap_or(0x7F); let tag = lane_byte .wrapping_mul(17) .wrapping_add(sequence_byte) .max(1); DaCommitmentRecord::new( lane_id, 1, sequence, BlobDigest::new([0xA0 ^ tag; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xB0 ^ tag; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xC0 ^ tag; 32]), None, RetentionClass::default(), StorageTicketId::new([0xD0 ^ tag; 32]), checked_da_ack_signature(0xE0 ^ tag), ) } };
+    let_row! { make_record = |lane_id: LaneId, sequence: u64| { let lane_byte = u8::try_from(lane_id.as_u32()).unwrap_or(0x7F); let sequence_byte = u8::try_from(sequence).unwrap_or(0x7F); let tag = lane_byte .wrapping_mul(17) .wrapping_add(sequence_byte) .max(1); DaCommitmentRecord::new( lane_id, 1, sequence, BlobDigest::new([0xA0 ^ tag; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xB0 ^ tag; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xC0 ^ tag; 32]), None, RetentionClass::default(), StorageTicketId::new([0xD0 ^ tag; 32]), checked_da_ack_signature(0xE0 ^ tag), ) } };
     let first_bundle = DaCommitmentBundle::new(vec![make_record(LaneId::new(0), 1)]);
     let_row! { first_block = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(first_bundle)) .sign(keypair.private_key()) .unpack(|_| {}) };
     let signed_first: SignedBlock = first_block.into();
@@ -17089,7 +17148,7 @@ state_test! { sync da_shard_cursor_journal_persists_snapshot
             ..Default::default()
         })
         .expect("apply Nexus catalog for cursor regression test");
-    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
     state
         .advance_da_shard_cursors_from_bundle(1, std::slice::from_ref(&record))
         .expect("advance cursor");
@@ -17120,7 +17179,7 @@ state_test! { sync apply_without_execution_persists_da_shard_cursor_journal_in_b
             ..Default::default()
         })
         .expect("apply Nexus catalog for apply persistence test");
-    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
     let bundle = DaCommitmentBundle::new(vec![record.clone()]);
     let keypair = crate::state::checked_keypair();
     let_row! { block = BlockBuilder::new(Vec::new()) .chain(0, None) .with_da_commitments(Some(bundle)) .sign(keypair.private_key()) .unpack(|_| {}) };
@@ -17456,6 +17515,36 @@ state_test! { sync concurrent_query_index_persistence_keeps_raw_disk_usage_exact
     let_row! { persisted = QueryIndexJournal::load(path) .expect("load concurrently persisted query-index journal") .snapshot() };
     assert_eq!(persisted, state.query_index_status_snapshot());
 }
+state_test! { sync startup_replay_persists_the_query_index_marker_once_when_it_finishes
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let kura = state_journal_test_kura(temp_dir.path().join("kura").as_path());
+    let_row! { state = Arc::new(State::new_for_testing( World::default(), Arc::clone(&kura), LiveQueryStore::start_test(), )) };
+    let path = state.query_index_journal_path();
+    let marker = |height: u8| Some(HashOf::from_untyped_unchecked(Hash::prehashed([height; Hash::LENGTH])));
+    let durable = || QueryIndexJournal::load(&path).expect("load query index journal").snapshot();
+    state.persist_query_index_status(1, marker(1));
+    assert_eq!(durable(), state.query_index_status_snapshot());
+    let replay = state.defer_derived_persistence_for_startup_replay().expect("startup replay scope");
+    for height in 2..=9_u8 {
+        state.persist_query_index_status(u64::from(height), marker(height));
+    }
+    // Replay advanced the marker in memory only: the durable one still names the earlier tip.
+    assert_eq!(state.query_index_status_snapshot().indexed_height, 9);
+    assert_eq!(durable().indexed_height, 1);
+    replay.finish().expect("finish startup replay");
+    assert_eq!(durable(), state.query_index_status_snapshot());
+    assert_eq!(durable().indexed_height, 9);
+    assert!(!path.with_extension("norito.tmp").exists());
+    // Outside the scope each publication persists its own marker again.
+    state.persist_query_index_status(10, marker(10));
+    assert_eq!(durable().indexed_height, 10);
+    // An abandoned replay leaves the durable marker untouched.
+    let abandoned = state.defer_derived_persistence_for_startup_replay().expect("second startup replay scope");
+    state.persist_query_index_status(11, marker(11));
+    drop(abandoned);
+    assert_eq!(durable().indexed_height, 10);
+    assert_eq!(state.query_index_status_snapshot().indexed_height, 11);
+}
 state_test! { sync state_commit_persists_query_index_status_journal
     let chain = crate::sumeragi::test_chain::CertifiedTestChain::start(
         crate::sumeragi::test_chain::TestChainConfig::new(World::default(), 0),
@@ -17618,7 +17707,7 @@ state_test! { sync hydrate_da_indexes_restore_from_journal_without_blocks
             ..Default::default()
         })
         .expect("apply Nexus catalog for commitment pruning test");
-    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 1, 2, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
     state
         .advance_da_shard_cursors_from_bundle(5, std::slice::from_ref(&record))
         .expect("advance cursor");
@@ -17665,7 +17754,7 @@ state_test! { sync hydrate_da_indexes_skip_ahead_journal_entries
                 ..Default::default()
             })
             .expect("apply Nexus catalog for journal seed");
-        let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 3, 4, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+        let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 3, 4, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
         state
             .advance_da_shard_cursors_from_bundle(5, std::slice::from_ref(&record))
             .expect("advance cursor");
@@ -17713,7 +17802,7 @@ state_test! { sync apply_without_execution_retains_filtered_da_bundle_without_un
             ..Default::default()
         })
         .expect("apply Nexus catalog for apply-path DA cursor test");
-    let_row! { record = DaCommitmentRecord::new( LaneId::new(9), 1, 1, BlobDigest::new([0xA1; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xB2; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xC3; 32]), None, RetentionClass::default(), StorageTicketId::new([0xE5; 32]), checked_da_ack_signature(0xF6), ) };
+    let_row! { record = DaCommitmentRecord::new( LaneId::new(9), 1, 1, BlobDigest::new([0xA1; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xB2; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xC3; 32]), None, RetentionClass::default(), StorageTicketId::new([0xE5; 32]), checked_da_ack_signature(0xF6), ) };
     let bundle = DaCommitmentBundle::new(vec![record]);
     let keypair = crate::state::checked_keypair();
     let_row! { mut block: SignedBlock = BlockBuilder::new(Vec::new()) .chain(0, None) .with_da_commitments(Some(bundle)) .sign(keypair.private_key()) .unpack(|_| {}) .into() };
@@ -17817,7 +17906,7 @@ state_test! { sync da_commitment_unknown_lane_fails_before_cursor_telemetry
             ..Default::default()
         })
         .expect("apply Nexus catalog for unknown-lane telemetry test");
-    let_row! { record = DaCommitmentRecord::new( LaneId::new(9), 0, 0, BlobDigest::new([0x01; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x02; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0x03; 32]), None, RetentionClass::default(), StorageTicketId::new([0x05; 32]), checked_da_ack_signature(0x06), ) };
+    let_row! { record = DaCommitmentRecord::new( LaneId::new(9), 0, 0, BlobDigest::new([0x01; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x02; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0x03; 32]), None, RetentionClass::default(), StorageTicketId::new([0x05; 32]), checked_da_ack_signature(0x06), ) };
     let bundle = DaCommitmentBundle::new(vec![record]);
     let keypair = crate::state::checked_keypair();
     let_row! { block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .with_da_commitments(Some(bundle)) .sign(keypair.private_key()) .unpack(|_| {}) .into() };
@@ -17852,7 +17941,7 @@ state_test! { sync da_shard_cursor_stale_records_telemetry
         })
         .expect("apply Nexus catalog for stale cursor telemetry test");
     let keypair = crate::state::checked_keypair();
-    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 1, 0, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 1, 0, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
     state
         .ensure_da_indexes_hydrated()
         .expect("hydrate empty DA cursor index before seeding stale cursor");
@@ -17898,7 +17987,7 @@ state_test! { sync da_shard_cursor_advance_sets_zero_lag
             ..Default::default()
         })
         .expect("configure nexus");
-    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 2, 4, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+    let_row! { record = DaCommitmentRecord::new( LaneId::new(0), 2, 4, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
     state
         .advance_da_shard_cursors_from_bundle(5, &[record])
         .expect("advance cursor");
@@ -17979,7 +18068,7 @@ constructor_world.sccp_committee_generations.allocation_budget().clone(), constr
         Some(7),
         "hydration reads the actual canonical confidential policy"
     );
-    let_row! { record = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(0), 1, 0, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::MerkleSha256, Hash::prehashed([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
+    let_row! { record = iroha_data_model::da::commitment::DaCommitmentRecord::new( LaneId::new(0), 1, 0, BlobDigest::new([0xAA; 32]), iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xBB; 32]), DaProofScheme::SorafsPorBlake3, BlobDigest::new([0xCC; 32]), None, RetentionClass::default(), StorageTicketId::new([0xEE; 32]), checked_da_ack_signature(0x11), ) };
     let bundle = DaCommitmentBundle::new(vec![record.clone()]);
     let keypair = crate::state::checked_keypair();
     let_row! { signed_block: SignedBlock = BlockBuilder::new(Vec::new()) .chain(0, None) .with_da_commitments(Some(bundle)) .sign(keypair.private_key()) .unpack(|_| {}) .into() };
@@ -18100,7 +18189,7 @@ state_test! { sync da_pin_intents_drop_missing_owner_accounts
         Some("kept-alias".to_owned()),
     );
     let bundle = DaPinIntentBundle::new(vec![missing_owner.clone(), valid.clone()]);
-    commit_pin_intent_world_projection_for_test(&state, 1, bundle.intents);
+    commit_pin_intent_world_projection_for_test(&state, 1, bundle.into_untrusted_intents());
 
     let view = state.view();
     let world = view.world();
@@ -18143,7 +18232,7 @@ state_test! { sync da_pin_intents_persist_into_world_indexes
         Some("persist-alias".to_owned()),
     );
     let bundle = DaPinIntentBundle::new(vec![intent.clone()]);
-    commit_pin_intent_world_projection_for_test(&state, 1, bundle.intents);
+    commit_pin_intent_world_projection_for_test(&state, 1, bundle.into_untrusted_intents());
 
     {
         let view = state.view();
@@ -24605,7 +24694,7 @@ state_test! { large_stack mailbox_and_receipt_restore_validates_consensus_execut
         .get(&validator_key)
         .cloned()
         .expect("receipt host validator record");
-    rebound_record.peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone());
+    rebound_record.peer_id = PeerId::from(BOB_KEYPAIR.public_key().clone());
     rebound_host_world
         .public_lane_validators
         .insert(validator_key, rebound_record);
@@ -24680,7 +24769,7 @@ state_test! { large_stack mailbox_and_receipt_restore_validates_consensus_execut
         unreachable!("snapshot mailbox receipt has deterministic attribution")
     };
     host.validator_account_id = BOB_ID.clone();
-    host.peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+    host.peer_id = PeerId::from(BOB_KEYPAIR.public_key().clone()).to_string();
     let tampered_host = norito::json::to_value(&snapshot_state_from_world(world_with_receipt(
         tampered_host_receipt,
     )))
@@ -26412,10 +26501,10 @@ state_test! { sync execute_called_trigger_failure_rolls_back_state
             .expect("original callback source starts recording before block effects");
         ValidBlock::execute_recorded_component_outputs(&mut source, &mut state_block, &recorder)
             .expect("original signed callback completes with an ordinary rejection");
-        let err = source.output_error(0).expect("trigger must fail to execute");
+        let err = source.output_error(0).expect("trigger must fail to execute").baseline().expect("baseline trigger fixture");
         assert!(
             matches!(
-                &err,
+                err,
                 TransactionRejectionReason::Validation(
                     ValidationFail::InstructionFailed(InstructionExecutionError::Find(
                         FindError::Domain(domain),
@@ -26791,6 +26880,68 @@ state_test! { sync shared_data_event_emission_retains_one_owner_through_internal
         assert_eq!(held.as_ref(), &event);
     }
 }
+state_test! { sync paid_transfer_events_preserve_domain_order_and_trigger_ownership
+    use iroha_data_model::asset::AssetBalanceScope;
+    use data_pre::{
+        AssetChanged, AssetDefinitionEvent, AssetDefinitionTotalQuantityChanged, AssetEvent,
+        AssetTransferred, DataEvent,
+    };
+    let state = blank_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
+    let domain = DomainId::parse_fully_qualified("app.privatefees").expect("event domain");
+    let definition = AssetDefinitionId::derive_from_components(
+        domain.clone(), "gas".parse().expect("asset name"),
+    );
+    for context in [None, Some(domain)] {
+        let mut transaction = block.transaction();
+        let scope = if let Some(domain) = &context {
+            transaction.world.asset_definition_domains.insert(definition.clone(), domain.clone());
+            AssetBalanceScope::Dataspace(DataSpaceId::new(17))
+        } else {
+            AssetBalanceScope::Global
+        };
+        let source = AssetId::with_scope(definition.clone(), ALICE_ID.clone(), scope);
+        let destination = AssetId::with_scope(definition.clone(), BOB_ID.clone(), scope);
+        let amount = Quantity::from(23u32);
+        let fee = AssetEvent::Removed(AssetChanged {
+            asset: source.clone(), amount: Quantity::from(2u32),
+        });
+        let total = AssetDefinitionEvent::TotalQuantityChanged(AssetDefinitionTotalQuantityChanged {
+            asset_definition: definition.clone(), total_amount: Quantity::from(98u32),
+        });
+        crate::smartcontracts::isi::asset::isi::emit_numeric_asset_transfer_events(
+            &mut transaction, source.clone(), destination.clone(), amount.clone(),
+        );
+        transaction.world.emit_asset_event(fee.clone());
+        transaction.world.emit_asset_definition_event(total.clone());
+
+        let expected = [
+            DataEvent::asset(AssetEvent::Removed(AssetChanged {
+                asset: source.clone(), amount: amount.clone(),
+            }), context.clone()),
+            DataEvent::asset(AssetEvent::Added(AssetChanged {
+                asset: destination.clone(), amount: amount.clone(),
+            }), context.clone()),
+            DataEvent::asset(AssetEvent::Transferred(AssetTransferred {
+                source, destination, amount,
+            }), context.clone()),
+            DataEvent::asset(fee, context.clone()),
+            DataEvent::asset_definition(total, context),
+        ];
+        let scan = transaction.capture_data_event_scan(1).expect("retained transfer events");
+        assert!(transaction.world.internal_event_buf.is_empty());
+        assert_eq!(scan.events.len(), expected.len());
+        assert_eq!(transaction.world.external_event_buf.len(), expected.len());
+        for ((trigger, delivered), expected) in scan.events.iter()
+            .zip(&transaction.world.external_event_buf)
+            .zip(&expected)
+        {
+            let external = delivered.as_shared_data_event().expect("data event");
+            assert_eq!(trigger.as_ref(), expected);
+            assert!(core::ptr::eq(trigger.as_ref(), external.as_ref()));
+        }
+    }
+}
 state_test! { sync data_trigger_matching_scans_large_event_batches_lazily
     use iroha_data_model::prelude::DataEvent;
     let state = blank_state();
@@ -27102,8 +27253,10 @@ state_test! { sync authenticated_generic_ivm_trigger_executes_without_contract_i
     };
     let state = authenticate_trigger_fixture(blank_state());
     let trigger_id: TriggerId = "generic_ivm_callback".parse().expect("trigger id");
-    let_row! { mut program = ivm::ProgramMetadata { max_cycles: 100, ..ivm::ProgramMetadata::default() } .encode() };
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    let program = crate::ivm_test_support::baseline_program(
+        100,
+        &[ivm_abi::baseline::encoding::wide::encode_halt()],
+    );
     let generic_code_hash = ivm::contract_code_hash(&program);
     let_row! { block1 = ValidBlock::new_unverified_for_tests(state.view().latest_block().expect("completed original State read").expect("original trigger parent").as_ref().clone()) };
     {
@@ -28344,10 +28497,10 @@ state_test! { sync block_rejects_failing_execute_trigger_and_rolls_back
     let_row! { register_trigger = Register::trigger(Trigger::new( trigger_id.clone(), Action::new( instructions, Repeats::Indefinitely, ALICE_ID.clone(), ExecuteTriggerEventFilter::new() .for_trigger(trigger_id.clone()) .under_authority(ALICE_ID.clone()), ) .expect("trigger action fixture satisfies validation invariants"), )) };
     let register_tx = chain.sign(&ALICE_KEYPAIR, [register_trigger.into()], 1);
     assert_eq!(chain.commit(vec![register_tx]), vec![true]);
-    let reg_err = chain.committed(2).block().output_error(0).cloned();
+    let reg_err = chain.committed(2).block().output_error(0).map(|error| error.baseline().expect("baseline trigger fixture").clone());
     let exec_tx = chain.sign(&ALICE_KEYPAIR, [ExecuteTrigger::new(trigger_id.clone()).into()], 1001);
     assert_eq!(chain.commit(vec![exec_tx]), vec![false]);
-    let exec_err = chain.committed(3).block().output_error(0).cloned();
+    let exec_err = chain.committed(3).block().output_error(0).map(|error| error.baseline().expect("baseline trigger fixture").clone());
     let view = chain.state().view();
     let asset_exists = view.world.asset_definition(&asset_definition_id).is_ok();
     let trigger_present = view.world.triggers().ids().get(&trigger_id).is_some();
@@ -31374,4 +31527,68 @@ fn governance_restore_uses_exact_retained_parameter_predecessor_without_touching
     cell.commit();
     world.rebuild_governance_read_indexes().unwrap();
     world.validate_retained_mandatory_sources().unwrap();
+}
+
+state_test! { sync account_controller_lookup_returns_the_embedded_controller_before_the_cutover
+    // TODO(account-id cutover): an unrecorded ID gives `None` and a recorded
+    // one its `world.account_controllers` entry.
+    let state = blank_test_state();
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
+    let mut block = state.block(header);
+    let transaction = block.transaction();
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+            MultisigMember::new(KeyPair::random().public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(policy.clone());
+    // Neither account is registered: the lookup does not check existence.
+    assert!(transaction.world().account(&ALICE_ID).is_err());
+    assert!(transaction.world().account(&multisig).is_err());
+    for id in [&*ALICE_ID, &multisig] {
+        assert_eq!(
+            transaction.authority_controller(id),
+            transaction.world().account_controller(id)
+        );
+    }
+    assert_eq!(
+        transaction.world().account_controller(&ALICE_ID),
+        Some(&AccountController::single(ALICE_KEYPAIR.public_key().clone()))
+    );
+    assert_eq!(
+        transaction.world().account_controller(&multisig),
+        Some(&AccountController::multisig(policy))
+    );
+}
+
+state_test! { sync manifest_validator_accounts_resolve_to_the_present_peer_their_key_binds
+    let state = blank_test_state();
+    let keypairs: Vec<_> = (0..2)
+        .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal))
+        .collect();
+    seed_consensus_keys_with_pops(&state, &keypairs[..1]);
+    let present = AccountId::new(keypairs[0].public_key().clone());
+    let absent = AccountId::new(keypairs[1].public_key().clone());
+    // A multisig account over the present key is not that key's account.
+    let multisig = AccountId::new_multisig(
+        MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(keypairs[0].public_key().clone(), 1).unwrap()],
+        )
+        .unwrap(),
+    );
+    let view = state.view();
+    let live = bounded_authority::live_manifest_validator_account_peers(
+        view.world(),
+        LaneId::SINGLE,
+        &[present.clone(), absent, multisig],
+        1,
+    );
+    assert_eq!(
+        live,
+        vec![(present, PeerId::new(keypairs[0].public_key().clone()))]
+    );
 }

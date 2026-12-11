@@ -28,6 +28,65 @@ fn current_finality_client() -> Client {
 }
 
 #[test]
+fn bridge_finality_response_checks_scope_and_returns_the_authenticated_block() {
+    use iroha_data_model::block::consensus::SumeragiRootScope;
+
+    let (proof, mut verifier, _) = current_finality_fixture();
+    let height = proof.block_header.height();
+    let client = current_finality_client();
+    let wrong_scope = SumeragiRootScope::Dataspace {
+        parent_network_id: *client.network_id(),
+        dataspace_id: iroha_model_base::topology::DataSpaceId::new(71),
+    };
+    let read = |scope| {
+        capture_request(norito_response(StatusCode::OK, &proof), |transport| {
+            let client = client.clone().with_test_http_transport(transport);
+            mark_data_model_compatible(&client);
+            client.read_sumeragi_finality_proof_response(height, scope)
+        })
+        .0
+        .unwrap()
+    };
+    let mut staged = verifier.clone();
+    assert!(
+        read(wrong_scope)
+            .prepare_next()
+            .and_then(|candidate| candidate.verify_next(&mut staged))
+            .is_err()
+    );
+    let mut expired = read(staged.root_scope()).prepare_next().unwrap();
+    expired.client = expired
+        .client
+        .with_request_deadline(std::time::Instant::now());
+    let error = expired.verify_next(&mut staged).unwrap_err();
+    assert!(error.to_string().contains("deadline elapsed"));
+    assert_eq!(staged.authenticated_height(), None);
+    let prepared = read(staged.root_scope()).prepare_next().unwrap();
+    let (prepared_proof, prepared_block) = prepared.verify_next(&mut staged).unwrap();
+    assert_eq!(prepared_proof, proof);
+    assert_eq!(
+        prepared_block.block().encode_wire().unwrap(),
+        proof.block_wire
+    );
+    assert_eq!(staged.authenticated_height(), Some(height.get()));
+    assert!(read(wrong_scope).verify_next(&mut verifier).is_err());
+    assert_eq!(verifier.authenticated_height(), None);
+    let (original, block) = read(verifier.root_scope())
+        .verify_next(&mut verifier)
+        .unwrap();
+    assert_eq!(original, proof);
+    assert_eq!(block.block().encode_wire().unwrap(), proof.block_wire);
+    assert_eq!(block.root_scope(), verifier.root_scope());
+    assert_eq!(verifier.authenticated_height(), Some(height.get()));
+    assert!(
+        read(verifier.root_scope())
+            .verify_next(&mut verifier)
+            .is_err()
+    );
+    assert_eq!(verifier.authenticated_height(), Some(height.get()));
+}
+
+#[test]
 fn provider_discovery_reader_uses_exact_bounded_norito_request_and_never_trusts_a_response_root() {
     use iroha_data_model::{
         sorafs::{
@@ -395,8 +454,7 @@ fn client_attestation_fixture() -> iroha_data_model::sumeragi_finality::Sumeragi
     value
 }
 
-#[test]
-fn bridge_finality_attestation_reader_binds_exact_request_headers_and_signed_body() {
+fn assert_bridge_attestation_request(height: Option<NonZeroU64>, path: &str) {
     let root_scope = current_finality_fixture().1.root_scope();
     let attestation = client_attestation_fixture();
     let mut client = current_finality_client();
@@ -417,19 +475,26 @@ fn bridge_finality_attestation_reader_binds_exact_request_headers_and_signed_bod
     let (actual, request) = capture_request(response, |transport| {
         let client = client.with_test_http_transport(transport);
         mark_data_model_compatible(&client);
-        client.get_sumeragi_finality_attestation(
-            NonZeroU64::new(1).unwrap(),
-            attestation.body.challenge,
-            &attestation.body.node_id,
-            root_scope,
-        )
+        match height {
+            Some(height) => client.get_sumeragi_finality_attestation(
+                height,
+                attestation.body.challenge,
+                &attestation.body.node_id,
+                root_scope,
+            ),
+            None => client.get_latest_sumeragi_finality_attestation(
+                attestation.body.challenge,
+                &attestation.body.node_id,
+                root_scope,
+            ),
+        }
     });
     let actual = actual.expect("authenticated attestation");
     assert_eq!(actual.root_scope(), root_scope);
     assert_eq!(actual.attestation(), &attestation);
     assert_eq!(actual.into_attestation(), attestation);
     assert_eq!(request.method, HttpMethod::GET);
-    assert_eq!(request.url.path(), "/v1/bridge/finality/attestation/1");
+    assert_eq!(request.url.path(), path);
     assert!(request.url.query().is_none());
     assert!(request.body.is_empty());
     assert_eq!(
@@ -450,6 +515,55 @@ fn bridge_finality_attestation_reader_binds_exact_request_headers_and_signed_bod
             .iter()
             .all(|(name, _)| !name.eq_ignore_ascii_case("content-type"))
     );
+}
+
+#[test]
+fn bridge_finality_attestation_reader_binds_exact_request_headers_and_signed_body() {
+    assert_bridge_attestation_request(NonZeroU64::new(1), "/v1/bridge/finality/attestation/1");
+}
+
+#[test]
+fn durable_tip_reader_binds_exact_request_headers_and_signed_body() {
+    assert_bridge_attestation_request(None, "/v1/bridge/finality/attestation/latest");
+}
+
+#[test]
+fn durable_tip_reader_rejects_a_replayed_challenge_and_unavailable_tip() {
+    let attestation = client_attestation_fixture();
+    let root_scope = current_finality_fixture().1.root_scope();
+    let progress = client_tip_progress_fixture();
+    for (status, body, challenge) in [
+        (
+            StatusCode::OK,
+            norito::to_bytes(&attestation).unwrap(),
+            [18; 32],
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            norito::to_bytes(&client_tip_progress_envelope(progress)).unwrap(),
+            attestation.body.challenge,
+        ),
+    ] {
+        let (reply, request) = capture_request(
+            mk_response(status, body, Some(APPLICATION_NORITO)),
+            |transport| {
+                let client = current_finality_client().with_test_http_transport(transport);
+                mark_data_model_compatible(&client);
+                client.get_latest_sumeragi_finality_attestation(
+                    challenge,
+                    &attestation.body.node_id,
+                    root_scope,
+                )
+            },
+        );
+        assert_eq!(request.url.path(), "/v1/bridge/finality/attestation/latest");
+        assert!(
+            reply
+                .unwrap_err()
+                .downcast_ref::<BridgeFinalityAttestationTipMismatch>()
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -579,6 +693,47 @@ fn client_tip_progress_envelope(
         tip_mismatch: Some(progress),
     }
     .into_error_envelope()
+}
+
+#[test]
+fn durable_tip_reader_reports_only_an_exact_view_and_status_race() {
+    let root_scope = current_finality_fixture().1.root_scope();
+    let selected = client_tip_progress_fixture();
+    for (requested, applied, status, challenge, typed) in [
+        (40, 40, 41, selected.challenge, true),
+        (40, 40, 39, selected.challenge, true),
+        (40, 39, 40, selected.challenge, false),
+        (40, 40, 40, selected.challenge, false),
+        (40, 40, 41, [18; 32], false),
+    ] {
+        let mut progress = selected.clone();
+        progress.requested_height = requested;
+        progress.applied_height = applied;
+        progress.status_height = status;
+        progress.challenge = challenge;
+        let response = mk_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            norito::to_bytes(&client_tip_progress_envelope(progress.clone())).unwrap(),
+            Some(APPLICATION_NORITO),
+        );
+        let (result, request) = capture_request(response, |transport| {
+            let client = current_finality_client().with_test_http_transport(transport);
+            mark_data_model_compatible(&client);
+            client.get_latest_sumeragi_finality_attestation(
+                selected.challenge,
+                &selected.node_id,
+                root_scope,
+            )
+        });
+        assert_eq!(request.url.path(), "/v1/bridge/finality/attestation/latest");
+        let error = result.expect_err("an unsigned observation cannot authenticate finality");
+        assert_eq!(
+            error
+                .downcast_ref::<BridgeFinalityAttestationTipMismatch>()
+                .map(BridgeFinalityAttestationTipMismatch::response),
+            typed.then_some(&progress)
+        );
+    }
 }
 
 #[test]
@@ -1748,9 +1903,12 @@ fn independent_custody_state_decodes_authenticated_absence_on_the_selected_globa
     let (result, _) = capture_request(response, |transport| {
         let client = client.with_test_http_transport(transport);
         mark_data_model_compatible(&client);
-        client.get_stream_token_custody_state(provider, &owner, &binding, schema, &verified)
+        client.get_stream_token_custody_state_with_proof(
+            provider, &owner, &binding, schema, &verified,
+        )
     });
-    let state = result.unwrap();
+    let (state, frame) = result.unwrap();
+    assert_eq!(frame, norito::encode_canonical(&proof).unwrap());
     assert!(state.current().is_none());
     assert_eq!(state.owner(), &owner);
     assert_eq!(state.context_id(), verified.context_id());

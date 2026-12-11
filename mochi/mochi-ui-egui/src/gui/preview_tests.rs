@@ -12,6 +12,8 @@
 //! ```
 //!
 //! Each view is written as a binary PPM image; the generation is stopped afterwards.
+//! `proof_design_previews` renders the Proofs view the same way from committed reports and
+//! synthetic catalogs. It needs only `MOCHI_PREVIEW_OUT` and starts nothing.
 //! `live_walkthrough_with_a_real_generation` uses the same variables and writes to `live/`: it
 //! drives fee-quoted quick actions, an automatically approved deployment, the call card and
 //! the Resume list through genuine validators, with no fixture observations.
@@ -107,7 +109,7 @@ impl Renderer {
                 (primitive.clip_rect.max.to_vec2() * output.pixels_per_point).to_pos2(),
             );
             let texture = self.textures.get(&mesh.texture_id);
-            for triangle in mesh.indices.chunks_exact(3) {
+            for triangle in mesh.indices.as_chunks::<3>().0 {
                 let vertices = [
                     &mesh.vertices[triangle[0] as usize],
                     &mesh.vertices[triangle[1] as usize],
@@ -410,19 +412,18 @@ fn page(kind: StateQueryKind, entries: Vec<mochi_core::StateEntry>) -> StatePage
 
 /// Presentation data for the running-network views, shaped like genuine observations and
 /// built on the real generation's identities. It is never submitted or claimed as ledger state.
-fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork) {
+fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork, xor: &str) {
     let discriminant = network.address_discriminant();
     let _guard = iroha_data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
     let developer = network.prepared().context.account_id.clone();
-    let definition = |seed: u8| {
-        let mut bytes = [seed; 16];
+    let matcha = {
+        let mut bytes = [42; 16];
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         iroha_data_model::asset::id::AssetDefinitionId::from_uuid_bytes(bytes)
             .unwrap()
             .to_string()
     };
-    let (xor, matcha) = (definition(7), definition(42));
     let friends = (0..3)
         .map(|_| mochi_core::GeneratedAccount::generate().account_literal(discriminant))
         .collect::<Vec<_>>();
@@ -452,13 +453,13 @@ fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork) {
         )
     };
     let holdings = vec![
-        holding(&xor, &developer, "999750"),
+        holding(xor, &developer, "999750"),
         holding(&matcha, &developer, "5000"),
-        holding(&xor, &friends[0], "250"),
-        holding(&xor, &friends[1], "75.5"),
+        holding(xor, &friends[0], "250"),
+        holding(xor, &friends[1], "75.5"),
         holding(&matcha, &friends[1], "12"),
     ];
-    let definitions = [(&xor, "XOR"), (&matcha, "MATCHA")]
+    let definitions = [(xor, "XOR"), (matcha.as_str(), "MATCHA")]
         .into_iter()
         .map(|(id, name)| {
             let json = format!("{{\"id\": \"{id}\", \"name\": \"{name}\"}}");
@@ -576,6 +577,12 @@ fn design_previews_with_a_real_generation() {
     light.capture(&mut desktop, &out.join("01-welcome.ppm"));
 
     // The genuine Quickstart: dispatch, working state and its exact outcome.
+    let mut cleanup = LiveWalkthroughCleanup {
+        temporary: Some(temporary),
+        workspace: workspace.clone(),
+        network: None,
+        stopped: false,
+    };
     desktop.quickstart();
     assert!(desktop.busy, "Quickstart dispatched");
     light.capture(&mut desktop, &out.join("02-quickstart-working.ppm"));
@@ -585,9 +592,24 @@ fn design_previews_with_a_real_generation() {
         "localnet creation finished"
     );
     light.capture(&mut desktop, &out.join("03-quickstart-outcome.ppm"));
+    assert!(desktop.error.is_none(), "Quickstart: {:?}", desktop.error);
+    assert!(desktop.ready(), "Quickstart selects the Ready localnet");
     let network = workspace.network(Some("local")).unwrap();
-    let _stop = StopOnDrop(Some((workspace.clone(), network.clone())));
-    let failure = desktop.error.take();
+    cleanup.network = Some(network.clone());
+    assert!(
+        wait_until(&mut desktop, Duration::from_secs(60), |desktop| {
+            desktop.ledger.is_some() || desktop.ledger_error.is_some()
+        }),
+        "ledger read finished"
+    );
+    assert!(desktop.ledger_error.is_none(), "{:?}", desktop.ledger_error);
+    let ledger = desktop.ledger.as_ref().unwrap();
+    let funding = ledger
+        .holdings_of(&network.prepared().context.account_id)
+        .iter()
+        .find(|holding| ledger.asset_label(&holding.definition) == "XOR")
+        .expect("the generated developer account holds XOR")
+        .clone();
 
     // Running-network views on the real generation, with staged phases and fixture
     // observations. Automatic observation and streams are paused so nothing replaces them.
@@ -606,15 +628,14 @@ fn design_previews_with_a_real_generation() {
             failure,
             attachment: Ok(None),
         });
-        desktop.blocks = None;
-        desktop.events = None;
+        desktop.disconnect_streams();
         desktop.last_poll = Instant::now() + Duration::from_secs(3600);
         desktop.last_ledger_refresh = Instant::now() + Duration::from_secs(3600);
     };
     stage(&mut desktop, ManagedPhase::Starting, None);
     light.capture(&mut desktop, &out.join("04-home-starting.ppm"));
     stage(&mut desktop, ManagedPhase::Ready, None);
-    fixture_observations(&mut desktop, &network);
+    fixture_observations(&mut desktop, &network, &funding.definition);
     light.capture(&mut desktop, &out.join("05-home.ppm"));
     // Validator 4 is still two blocks short of the height an earlier read saw.
     desktop.block_tips.observed[3] = fixture_tip(12);
@@ -622,12 +643,8 @@ fn design_previews_with_a_real_generation() {
     desktop.block_tips.observed[3] = fixture_tip(14);
     desktop.view = View::Accounts;
     light.capture(&mut desktop, &out.join("06-accounts.ppm"));
-    let developer = network.prepared().context.account_id.clone();
-    let funding = desktop.ledger.as_ref().unwrap().holdings_of(&developer)[0]
-        .asset
-        .to_owned();
     desktop.quick.kind = accounts::QuickKind::NewAccount;
-    desktop.quick.asset = funding;
+    desktop.quick.asset = funding.asset;
     desktop.quick.fund = "250".into();
     desktop.quick.generated = Some(mochi_core::GeneratedAccount::generate());
     desktop.review_quick_action();
@@ -684,8 +701,106 @@ fn design_previews_with_a_real_generation() {
     desktop.view = View::Home;
     stage(&mut desktop, ManagedPhase::Stopped, None);
     light.capture(&mut desktop, &out.join("18-home-stopped.ppm"));
-    stage(&mut desktop, ManagedPhase::Failed, failure);
+    stage(&mut desktop, ManagedPhase::Failed, None);
     light.capture(&mut desktop, &out.join("19-home-failed.ppm"));
+    cleanup
+        .stop()
+        .expect("stop the captured preview generation");
+    drop(cleanup.temporary.take());
+}
+
+/// The Proofs view in every state, both themes and two widths. Reports are fixtures: they assert
+/// nothing about the real catalog or any contract.
+#[test]
+#[ignore = "writes design previews; set MOCHI_PREVIEW_OUT"]
+fn proof_design_previews() {
+    use mochi_core::proofs::{LoadedProof, ProofOrigin, ProofReport};
+    use proofs::samples;
+
+    let Some(out) = std::env::var_os("MOCHI_PREVIEW_OUT").map(PathBuf::from) else {
+        eprintln!("MOCHI_PREVIEW_OUT is unset; nothing rendered");
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    // Shown as the bundled catalog appears; its instructions and theorems are invented.
+    let catalog = |report: ProofReport| LoadedProof {
+        report,
+        origin: ProofOrigin::Bundled,
+        sources: Default::default(),
+    };
+    let proved_here = || LoadedProof::verified(samples::savings(), &samples::fixture("savings.ko"));
+    let facts = |unit: usize| 4 + (unit * 7) % 4;
+    let proved = || catalog(samples::garden_with(236, facts, |_, _| "proved"));
+    let broken = || {
+        catalog(samples::garden_with(236, facts, |unit, fact| {
+            match (unit, fact) {
+                (unit, 1) if unit % 47 == 3 => "refuted",
+                (unit, 2..) if unit % 31 == 5 => "unknown",
+                (unit, _) if unit % 59 == 7 => "unsupported",
+                _ => "proved",
+            }
+        }))
+    };
+    for (theme, tag) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
+        let mut renderer = Renderer::new(theme);
+        let mut view =
+            |name: &str, size: Vec2, frames: Option<usize>, proof: Option<LoadedProof>| {
+                let mut desktop = Desktop::model(PathBuf::from("unused"));
+                desktop.brand = brand::Brand::load(&renderer.context);
+                desktop.view = View::Proofs;
+                if let Some(proof) = proof {
+                    desktop.proofs.install(proof);
+                }
+                renderer.size = size;
+                match frames {
+                    // Part of the bloom wave: capture itself renders four more frames.
+                    Some(frames) => {
+                        for _ in 0..frames {
+                            let _ = renderer.frame(&mut desktop);
+                        }
+                    }
+                    None => desktop.proofs.settle(),
+                }
+                // The rolling counter reaches its total within a second.
+                if frames.is_none() {
+                    for _ in 0..12 {
+                        let _ = renderer.frame(&mut desktop);
+                    }
+                }
+                renderer.capture(&mut desktop, &out.join(format!("proofs-{name}-{tag}.ppm")));
+            };
+        let window = Vec2::new(1280.0, 840.0);
+        let page = Vec2::new(1280.0, 1500.0);
+        view("empty", window, None, None);
+        view("catalog", page, None, Some(proved()));
+        view("catalog-failures", window, None, Some(broken()));
+        view("bloom", window, Some(6), Some(proved()));
+        view(
+            "dense",
+            window,
+            None,
+            Some(catalog(samples::garden(1_000, 5))),
+        );
+        view("sealed", page, None, Some(proved_here()));
+        view(
+            "reported",
+            window,
+            None,
+            Some(samples::open("savings.proof.json")),
+        );
+        view(
+            "refuted",
+            page,
+            None,
+            Some(samples::open("auction.proof.json")),
+        );
+        view(
+            "narrow",
+            Vec2::new(920.0, 1500.0),
+            None,
+            Some(samples::open("auction.proof.json")),
+        );
+    }
 }
 
 /// A setup hook with a parameter, a mutable entrypoint and two views, so the call card's
@@ -824,7 +939,7 @@ fn live_walkthrough_with_a_real_generation() {
             "LIVE ledger: {} accounts; developer holds {} {}",
             ledger.accounts.entries.len(),
             holding.value,
-            ledger.asset_label(holding.definition)
+            ledger.asset_label(&holding.definition)
         );
         holding.asset.to_owned()
     });
@@ -897,8 +1012,8 @@ fn live_walkthrough_with_a_real_generation() {
     let approval = desktop
         .activity
         .iter()
-        .find(|line| line.contains("automatically"))
-        .cloned();
+        .find(|line| line.text.contains("automatically"))
+        .map(|line| &line.text);
     eprintln!("LIVE {approval:?}");
     assert!(
         approval.is_some(),

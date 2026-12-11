@@ -2,11 +2,20 @@
 use super::*;
 use exports::{input, output};
 
+mod suffix_cleanup;
+
 const FINANCIAL_BYTES: usize = 491;
 pub(crate) const PROJECTION_FIXED_BYTES: usize = FINANCIAL_BYTES + 4;
 const ACCOUNT_MAX: usize = iroha_core_zk::kagemusha_wallet_intake_v1::ACCOUNT_ORIGINAL_MAX_BYTES_V1;
 pub(crate) const PROJECTION_MAX_BYTES: usize = PROJECTION_FIXED_BYTES + ACCOUNT_MAX;
 const MAX_REVIEWS: usize = 8;
+
+/// In-memory only. The two capabilities share one token namespace and origin binding.
+/// A wrong named consumer takes and drops its token instead of reinterpreting its kind.
+pub(super) enum FinancialReview {
+    Ordinary(Box<state::ReviewedOperationV1>),
+    Suffix(suffix::SuffixReviewCell),
+}
 const MAGIC: &[u8; 8] = b"KWORV1\0\0";
 const CHARGE_MAGIC: &[u8; 8] = b"KWUCV1\0\0";
 const CHARGE_CARRIER_MAX: usize = 16 + KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1 + ACCOUNT_MAX;
@@ -17,13 +26,13 @@ const CHARGE_CARRIER_MAX: usize = 16 + KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1 + A
 pub struct WalletReviewRequest {
     /// Send1 or Unload8 only.
     pub selector: u32,
-    /// Fresh0 or exact-original unstarted1; every other mode is rejected.
+    /// Fresh0, exact-original unstarted1 or retained-preparing2; other modes refuse.
     pub expectation: u32,
     /// Unload face amount only; zero for Send.
     pub amount: WalletU128,
     /// Exactly32 nonzero bytes, bound to the actual review at issuance.
     pub request_id32: *const u8,
-    /// Exact prior projection comparison DATA; empty only for Fresh.
+    /// Exact prior projection comparison DATA for mode1; empty for modes0/2.
     pub expected_projection: *const u8,
     /// Bounded exact projection length; no retired frame is accepted.
     pub expected_projection_length: usize,
@@ -106,6 +115,7 @@ pub(crate) fn request(
             selector,
             expected_projection,
         )?),
+        2 if expected_projection.is_empty() => state::ReviewExpectationV1::RetainedPreparing,
         _ => return Err(Failure::code(INVALID)),
     };
     let b = bounds(selector)?;
@@ -163,6 +173,7 @@ fn allocate_from(next: &std::sync::atomic::AtomicU64) -> Result<u64> {
 /// It never imports a capability from its copyable projection or token.
 pub(super) struct Tokens<T> {
     values: BTreeMap<u64, T>,
+    suffix_retired: std::collections::VecDeque<(u64, u64)>,
 }
 
 /// A genuine Native capability bound to the exact requested exchange that issued it.
@@ -194,6 +205,7 @@ impl<T> Default for Tokens<T> {
     fn default() -> Self {
         Self {
             values: BTreeMap::new(),
+            suffix_retired: std::collections::VecDeque::new(),
         }
     }
 }
@@ -219,7 +231,7 @@ impl<T> Tokens<T> {
     }
     // Only the caller that just took this table's token may restore it, under the same
     // exclusive wallet ownership. No foreign route accepts a token/value pair to restore.
-    fn restore_exact(&mut self, token: u64, value: T) -> Result<()> {
+    pub(super) fn restore_exact(&mut self, token: u64, value: T) -> Result<()> {
         if token == 0 || token > i64::MAX as u64 {
             return Err(Failure::code(INTERNAL));
         }
@@ -426,6 +438,7 @@ fn parse_projection(selector: u32, bytes: &[u8]) -> Result<state::NativeOperatio
 }
 impl<P: advance::KagemushaWalletPlatformV1, S: OriginalSourceV1 + Send> NativeWallet<P, S> {
     pub(super) fn review_inner(&mut self, exchange_id: u64, input: Input) -> Result<Response> {
+        self.reviews.prune_ended_suffix();
         let decision = match input {
             Input::Send {
                 request_id,
@@ -456,7 +469,10 @@ impl<P: advance::KagemushaWalletPlatformV1, S: OriginalSourceV1 + Send> NativeWa
             state::ReviewDecisionV1::Waiting(wait) => return Ok(waiting_response(wait)),
         };
         let bytes = projection(review.projection())?;
-        let token = self.reviews.put(OriginBound::new(exchange_id, review))?;
+        let token = self.reviews.put(OriginBound::new(
+            exchange_id,
+            FinancialReview::Ordinary(Box::new(review)),
+        ))?;
         Ok(Response {
             kind: 18,
             sequence: u128::from(token),
@@ -471,8 +487,11 @@ impl<P: advance::KagemushaWalletPlatformV1, S: OriginalSourceV1 + Send> NativeWa
     ) -> Result<Response> {
         // Actual execution consumes even on an invalid identity or failed source recheck.
         // Only Native's pre-execution maintenance refusal can return this same genuine review.
-        let reviewed = self.reviews.take_bound(token, exchange_id)?;
-        match self.wallet.execute_reviewed(reviewed) {
+        let FinancialReview::Ordinary(reviewed) = self.reviews.take_bound(token, exchange_id)?
+        else {
+            return Err(Failure::code(INVALID));
+        };
+        match self.wallet.execute_reviewed(*reviewed) {
             Ok(state::ReviewedExecutionV1::Executed(value)) => completion(Some(value)),
             Ok(state::ReviewedExecutionV1::Existing(value)) => existing_response(value),
             Err(failure) => {
@@ -480,8 +499,13 @@ impl<P: advance::KagemushaWalletPlatformV1, S: OriginalSourceV1 + Send> NativeWa
                 let (error, retained) = failure.into_parts();
                 match (wait, retained) {
                     (Some(wait), Some(reviewed)) => {
-                        self.reviews
-                            .restore_exact(token, OriginBound::new(exchange_id, reviewed))?;
+                        self.reviews.restore_exact(
+                            token,
+                            OriginBound::new(
+                                exchange_id,
+                                FinancialReview::Ordinary(Box::new(reviewed)),
+                            ),
+                        )?;
                         retained_response(&self.reviews, exchange_id, token, wait_detail(wait))
                     }
                     (None, None) => Err(error.into()),
@@ -608,7 +632,7 @@ impl CapabilityDelivery {
     pub(super) fn issued(&mut self, invocation: &exchange::Invocation, response: &Response) {
         let kind = match response.kind {
             13 => CapabilityKind::Time,
-            18 => CapabilityKind::Financial,
+            18 | 73 => CapabilityKind::Financial,
             53 => CapabilityKind::Deletion,
             _ => return,
         };
@@ -646,6 +670,11 @@ impl Drop for CapabilityDelivery {
             // Keep exact custody registered for explicit close retry. Never join while
             // this failed foreign handoff still owns an accepted invocation child.
             owner.closing.begin();
+            owner
+                .exchanges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .end_suffix();
             owner.background.stop();
             owner.scheduler.close();
         }
@@ -992,7 +1021,8 @@ mod tests {
         for (mode, old) in [
             (0, bytes.as_slice()),
             (1, &[][..]),
-            (2, &[][..]),
+            (2, bytes.as_slice()),
+            (3, &[][..]),
             (u32::MAX, bytes.as_slice()),
         ] {
             assert_eq!(
@@ -1019,6 +1049,15 @@ mod tests {
             panic!("exact original projection");
         };
         assert_eq!(actual, expected);
+        for (selector, amount, first, second) in
+            [(1, 0, &[7][..], &[8][..]), (8, 1, &[][..], &[][..])]
+        {
+            let parsed = request(&[9; 32], selector, amount, 2, &[], first, second).unwrap();
+            let expectation = match parsed {
+                Input::Send { expectation, .. } | Input::Unload { expectation, .. } => expectation,
+            };
+            assert_eq!(expectation, state::ReviewExpectationV1::RetainedPreparing);
+        }
     }
     #[test]
     fn existing_review_result_preserves_only_bound_request_outcomes() {
@@ -1524,7 +1563,7 @@ mod tests {
             (std::ptr::null(), 0),
             (zero.as_ptr(), 0),
             (identity.as_ptr(), 1),
-            (identity.as_ptr(), 2),
+            (identity.as_ptr(), 3),
         ] {
             request.request_id32 = id;
             request.expectation = mode;
@@ -1540,16 +1579,18 @@ mod tests {
             assert_eq!(reviews.lock().unwrap().values.len(), 2);
         }
         request.request_id32 = identity.as_ptr();
-        request.expectation = 0;
-        let mut out = WalletResult::default();
-        assert_eq!(
-            unsafe {
-                connect_norito_kagemusha_wallet_review_v1(handle, origin, &request, &mut out)
-            },
-            0
-        );
-        assert_eq!(out.status, 66);
-        crate::connect_norito_free(out.bytes);
+        for mode in [0, 2] {
+            request.expectation = mode;
+            let mut out = WalletResult::default();
+            assert_eq!(
+                unsafe {
+                    connect_norito_kagemusha_wallet_review_v1(handle, origin, &request, &mut out)
+                },
+                0
+            );
+            assert_eq!(out.status, 66);
+            crate::connect_norito_free(out.bytes);
+        }
         let mut out = WalletResult::default();
         assert_eq!(
             unsafe {

@@ -2,13 +2,15 @@
 //!
 //! This module implements a practical, growing compiler from Kotodama source into IVM bytecode
 //! (`.to`). It performs parsing, a lightweight semantic pass, IR lowering, simple register
-//! allocation, and final code generation with an IVM metadata header. ABI v1, vector metadata, and
+//! allocation, and final code generation with an IVM metadata header. ABI v1 and
 //! bounded-iteration policy are compiler-owned; callers may select only deployment policy such as
-//! ZK mode, cycle ceilings, safety profile, and production/test mode.
+//! ZK mode and its trace bound, the host profile, and production/test mode. Gas, supplied by the
+//! caller, is the only execution budget, so a non-ZK header carries no cycle bound.
 //!
-//! Kotodama targets the IVM bytecode format exclusively. All helpers in this
-//! module emit the canonical wide encoding introduced for the first release; no
-//! alternate instruction layouts are generated.
+//! Kotodama targets the IVM bytecode format exclusively. All helpers in this module emit the
+//! canonical encoding: signed 14-bit immediates, displacements and branch word offsets, 19-bit
+//! `JAL` and 24-bit `JMP`/`JALS` word offsets, and one 24-bit `SCALL`. Values outside a field are
+//! materialized through the literal table or relaxed transfers, never truncated.
 mod access_hint_normalization;
 #[cfg(test)]
 mod compact_call_schema;
@@ -17,12 +19,14 @@ mod compact_emission;
 mod emission_profile;
 mod entrypoint_descriptors;
 mod frame_emission;
+mod isa;
 mod local_emission;
 #[cfg(test)]
 mod local_structural_controls;
 #[cfg(test)]
 mod numeric_operands;
 mod numeric_zero;
+mod short_branches;
 #[cfg(test)]
 mod single_use_fixtures;
 #[cfg(test)]
@@ -44,14 +48,16 @@ use super::{
     policy, regalloc,
     semantic::{self, TypedItem, TypedProgram},
 };
+#[cfg(test)]
+use crate::encoding;
+use crate::instruction::wide::{IMM14_MAX, IMM14_MIN, OFFSET24_MAX, OFFSET24_MIN};
 use crate::{
-    encoding, instruction,
+    instruction,
     metadata::{
-        self, CONTRACT_FEATURE_BIT_VECTOR, CONTRACT_FEATURE_BIT_ZK, EmbeddedContractInterfaceV1,
-        EmbeddedEntrypointDescriptor, EmbeddedFunctionBudgetReportV1, EmbeddedSourceLocation,
-        EmbeddedSourceMapEntryV1, EmbeddedStateDescriptor, EmbeddedStateFieldDescriptor,
-        EmbeddedStateType, LITERAL_SECTION_MAGIC, LiteralKindV1, ProgramMetadata,
-        encode_literal_descriptor,
+        self, CONTRACT_FEATURE_BIT_ZK, EmbeddedContractInterfaceV1, EmbeddedEntrypointDescriptor,
+        EmbeddedFunctionBudgetReportV1, EmbeddedSourceLocation, EmbeddedSourceMapEntryV1,
+        EmbeddedStateDescriptor, EmbeddedStateFieldDescriptor, EmbeddedStateType,
+        LITERAL_SECTION_MAGIC, LiteralKindV1, ProgramMetadata, encode_literal_descriptor,
     },
     pointer_abi::PointerType,
     pointer_literals::{self, decode_hex_or_raw_bytes},
@@ -86,17 +92,28 @@ use iroha_data_model::{
 };
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::{name::Name, state_path::StatePath};
+use isa::{Isa, baseline_uses_vector, baseline_uses_zk};
 use kotodama_surface::builtins::{Builtin, BuiltinAccess};
 use norito::json;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    num::NonZeroU64,
 };
-const WIDE_IMM_MIN: i32 = -128;
-const WIDE_IMM_MAX: i32 = 127;
 const LITERAL_SHIFT_REG: u8 = 26;
-/// Default hash-covered execution ceiling emitted for a Kotodama V1 artifact.
-pub const DEFAULT_MAX_CYCLES: u64 = 1_000_000;
+/// Default trace bound written into the header of a ZK-mode Kotodama V1 artifact.
+///
+/// It equals the protocol default `ivm_max_cycles_upper_bound`, so a default ZK build fits the
+/// default admission ceiling. A non-ZK artifact carries no cycle bound: gas, supplied by the
+/// caller, is its only execution budget.
+pub const DEFAULT_ZK_TRACE_CYCLES: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+/// Default hash-covered cycle ceiling written into every baseline-engine header.
+///
+/// It is the anchor compiler's `DEFAULT_MAX_CYCLES`: the baseline header carries this ceiling for
+/// every artifact, ZK or not.
+pub const DEFAULT_BASELINE_MAX_CYCLES: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+// Every word-aligned `i16` byte offset accepted by `encode_branch_rv` is a 14-bit word offset.
+const _: () = assert!(i16::MIN / 4 == IMM14_MIN && i16::MAX / 4 == IMM14_MAX);
 const KOTODAMA_ABI_VERSION: u8 = 1;
 const COLLECTION_ITERATION_CAP: u8 = 64;
 const _: () = assert!(semantic::COLLECTION_ITERATION_LIMIT == COLLECTION_ITERATION_CAP as i64);
@@ -270,7 +287,6 @@ fn lowering_diagnostic_bundle(
             .collect(),
     )
 }
-#[derive(Clone)]
 struct FunctionDebugSeed {
     name: String,
     location: super::ast::SourceLocation,
@@ -294,7 +310,12 @@ impl CompileReport {
     /// Inlined instructions retain the helper's original source location.
     #[must_use]
     pub fn symbolized_source_map(&self) -> Vec<EmbeddedSourceMapEntryV1> {
-        statement_sources::complete_map(&self.source_map, &self.statement_map)
+        statement_sources::map_intervals(&self.source_map, &self.statement_map, |entry, pcs| {
+            let mut location = entry.clone();
+            location.pc_start = pcs.start;
+            location.pc_end = pcs.end;
+            location
+        })
     }
     /// Render the canonical, hash-bound source-map sidecar shared by all compiler drivers.
     ///
@@ -302,39 +323,35 @@ impl CompileReport {
     /// artifact hash in this document prevents a driver from accidentally pairing
     /// source locations with different bytecode.
     pub fn render_source_map_json(&self) -> Result<String, json::Error> {
-        let entries = self
-            .symbolized_source_map()
-            .iter()
-            .map(|entry| {
+        let mut statements = self.statement_map.iter().peekable();
+        let entries = statement_sources::map_intervals(
+            &self.source_map,
+            &self.statement_map,
+            |entry, pcs| {
+                // Sidecar kind is keyed by start PC. A collapsed statement can share
+                // its start with the next interval, so retain equal starts until we pass them.
+                while statements.peek().is_some_and(|s| s.pc_start < pcs.start) {
+                    statements.next();
+                }
+                let kind = if statements.peek().is_some_and(|s| s.pc_start == pcs.start) {
+                    "statement"
+                } else {
+                    "function"
+                };
                 report_json_object([
-                    (
-                        "source_kind",
-                        json::Value::from(
-                            if self
-                                .statement_map
-                                .binary_search_by_key(&entry.pc_start, |statement| {
-                                    statement.pc_start
-                                })
-                                .is_ok()
-                            {
-                                "statement"
-                            } else {
-                                "function"
-                            },
-                        ),
-                    ),
+                    ("source_kind", json::Value::from(kind)),
                     (
                         "function_name",
-                        json::Value::from(entry.function_name.clone()),
+                        json::Value::from(entry.function_name.as_str()),
                     ),
-                    ("pc_start", json::Value::from(entry.pc_start)),
-                    ("pc_end", json::Value::from(entry.pc_end)),
+                    ("pc_start", json::Value::from(pcs.start)),
+                    ("pc_end", json::Value::from(pcs.end)),
                     (
                         "source_path",
                         entry
                             .source
                             .source_path
-                            .clone()
+                            .as_deref()
                             .map_or(json::Value::Null, json::Value::from),
                     ),
                     (
@@ -352,8 +369,8 @@ impl CompileReport {
                     ("line", json::Value::from(u64::from(entry.source.line))),
                     ("column", json::Value::from(u64::from(entry.source.column))),
                 ])
-            })
-            .collect();
+            },
+        );
         json::to_string_pretty(&report_json_object([
             ("sidecar_version", json::Value::from(1_u64)),
             ("kind", json::Value::from("source-map")),
@@ -491,6 +508,7 @@ fn push_word(code: &mut Vec<u8>, word: u32) {
     code.extend_from_slice(&word.to_le_bytes());
 }
 fn emit_parallel_register_moves(
+    isa: Isa,
     code: &mut Vec<u8>,
     mut moves: Vec<(u8, u8)>,
     scratch: u8,
@@ -512,11 +530,11 @@ fn emit_parallel_register_moves(
             .position(|(destination, _)| moves.iter().all(|(_, source)| source != destination))
         {
             let (destination, source) = moves.remove(index);
-            push_word(code, encode_addi(destination, source, 0)?);
+            push_word(code, isa.encode_addi(destination, source, 0)?);
             continue;
         }
         let destination = moves[0].0;
-        push_word(code, encode_addi(scratch, destination, 0)?);
+        push_word(code, isa.encode_addi(scratch, destination, 0)?);
         for (_, source) in &mut moves {
             if *source == destination {
                 *source = scratch;
@@ -526,6 +544,7 @@ fn emit_parallel_register_moves(
     Ok(())
 }
 fn emit_private_numeric_valcom_arguments(
+    isa: Isa,
     code: &mut Vec<u8>,
     value_register: u8,
     blind_register: u8,
@@ -535,12 +554,14 @@ fn emit_private_numeric_valcom_arguments(
     // Treat this as a parallel assignment because register allocation may
     // legally place the two sources in the opposite ABI registers.
     emit_parallel_register_moves(
+        isa,
         code,
         vec![(10, value_register), (11, blind_register)],
         scratch,
     )
 }
 fn emit_get_private_input_arguments(
+    isa: Isa,
     code: &mut Vec<u8>,
     index_register: u8,
     kind: ivm_abi::private_input::PrivateInputKindV1,
@@ -548,78 +569,65 @@ fn emit_get_private_input_arguments(
 ) -> Result<(), String> {
     // Move the index before writing the kind tag: the index may itself reside
     // in r11, and the tag write must not destroy it before it reaches r10.
-    emit_parallel_register_moves(code, vec![(10, index_register)], scratch)?;
+    emit_parallel_register_moves(isa, code, vec![(10, index_register)], scratch)?;
     let tag = i16::try_from(kind.tag()).map_err(|_| {
         format!(
             "private-input kind tag {} exceeds the V1 immediate",
             kind.tag()
         )
     })?;
-    push_word(code, encode_addi(11, 0, tag)?);
+    push_word(code, isa.encode_addi(11, 0, tag)?);
     Ok(())
 }
-fn push_syscall(code: &mut Vec<u8>, number: u32) {
-    let word = if let Ok(imm8) = u8::try_from(number) {
-        encoding::wide::encode_sys(instruction::wide::system::SCALL, imm8)
-    } else {
-        encoding::wide::encode_syscallx(number)
-    };
-    push_word(code, word);
+fn push_syscall(isa: Isa, code: &mut Vec<u8>, number: u32) {
+    push_word(code, isa.encode_scall(number));
 }
-fn chunk_immediate(value: i64) -> i8 {
-    if value > WIDE_IMM_MAX as i64 {
-        WIDE_IMM_MAX as i8
-    } else if value < WIDE_IMM_MIN as i64 {
-        WIDE_IMM_MIN as i8
-    } else {
-        value as i8
-    }
-}
-fn emit_addi_inplace(code: &mut Vec<u8>, reg: u8, mut value: i64) {
+fn emit_addi_inplace(isa: Isa, code: &mut Vec<u8>, reg: u8, mut value: i64) {
     while value != 0 {
-        let chunk = chunk_immediate(value);
+        let chunk = isa.chunk_immediate(value);
         push_word(
             code,
-            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, reg, reg, chunk),
+            isa.encode_ri(instruction::wide::arithmetic::ADDI, reg, reg, chunk),
         );
-        value -= chunk as i64;
+        value -= i64::from(chunk);
     }
 }
-fn emit_addi(code: &mut Vec<u8>, rd: u8, rs1: u8, mut value: i64) {
+fn emit_addi(isa: Isa, code: &mut Vec<u8>, rd: u8, rs1: u8, mut value: i64) {
     if rd != rs1 {
-        let first = chunk_immediate(value);
+        let first = isa.chunk_immediate(value);
         push_word(
             code,
-            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, rd, rs1, first),
+            isa.encode_ri(instruction::wide::arithmetic::ADDI, rd, rs1, first),
         );
         value -= i64::from(first);
     }
     if value != 0 {
-        emit_addi_inplace(code, rd, value);
+        emit_addi_inplace(isa, code, rd, value);
     }
 }
 fn emit_bounded_add(
+    isa: Isa,
     code: &mut Vec<u8>,
-    fixups: &LiteralFixups,
+    literals: &LiteralPool,
     rd: u8,
     rs1: u8,
     value: i64,
     literal_scratch: u8,
 ) -> Result<(), String> {
-    if ((WIDE_IMM_MIN as i64)..=(WIDE_IMM_MAX as i64)).contains(&value) {
+    if let Some(immediate) = isa.fit_imm(value) {
         push_word(
             code,
-            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, rd, rs1, value as i8),
+            isa.encode_ri(instruction::wide::arithmetic::ADDI, rd, rs1, immediate),
         );
         return Ok(());
     }
     if literal_scratch == rd || literal_scratch == rs1 {
         return Err("bounded add literal scratch must differ from both operands".to_owned());
     }
-    emit_i64_literal_load(code, fixups, literal_scratch, value);
+    emit_i64_literal_load(code, literals, literal_scratch, value);
     push_word(
         code,
-        encoding::wide::encode_rr(instruction::wide::arithmetic::ADD, rd, rs1, literal_scratch),
+        isa.encode_rr(instruction::wide::arithmetic::ADD, rd, rs1, literal_scratch),
     );
     Ok(())
 }
@@ -648,6 +656,15 @@ fn signed_branch_plan(op: BinaryOp, left: u8, right: u8) -> Option<(u8, u8, u8)>
 /// adjacent jump block. The remaining edge uses one relaxed transfer, so code generation never
 /// grows a conditional into a three-word branch-plus-two-jumps sequence.
 fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), String> {
+    if let [block] = function.blocks.as_slice()
+        && block.label == function.entry
+        && matches!(
+            block.terminator,
+            Terminator::Return(_) | Terminator::Return2(_, _) | Terminator::ReturnN(_)
+        )
+    {
+        return Ok(());
+    }
     let mut label_to_index = HashMap::with_capacity(function.blocks.len());
     for (index, block) in function.blocks.iter().enumerate() {
         if label_to_index.insert(block.label, index).is_some() {
@@ -677,29 +694,15 @@ fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), 
         .into_iter()
         .map(Some)
         .collect::<Vec<_>>();
-    let mut scheduled = vec![false; original_len];
     let mut ordered = Vec::with_capacity(original_len);
-    let mut heads = Vec::with_capacity(original_len);
-    heads.push(entry_index);
-    heads.extend((0..original_len).filter(|index| *index != entry_index));
     enum TraceAction {
         Follow(usize),
         Stop,
         Bridge { label: ir::Label, target: ir::Label },
     }
-    for head in heads {
-        if scheduled[head] {
-            continue;
-        }
+    for head in std::iter::once(entry_index).chain(0..original_len) {
         let mut current = head;
-        loop {
-            if scheduled[current] {
-                break;
-            }
-            scheduled[current] = true;
-            let mut block = blocks[current]
-                .take()
-                .expect("an original block is scheduled at most once");
+        while let Some(mut block) = blocks[current].take() {
             let action = match &mut block.terminator {
                 Terminator::Branch {
                     then_bb, else_bb, ..
@@ -718,7 +721,7 @@ fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), 
                     })?;
                     let follow = [then_index, else_index]
                         .into_iter()
-                        .filter(|target| !scheduled[*target])
+                        .filter(|target| blocks[*target].is_some())
                         .min_by_key(|target| (*target != current + 1, *target));
                     if let Some(follow) = follow {
                         TraceAction::Follow(follow)
@@ -745,11 +748,7 @@ fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), 
                             block.label, function.name
                         )
                     })?;
-                    if scheduled[target] {
-                        TraceAction::Stop
-                    } else {
-                        TraceAction::Follow(target)
-                    }
+                    TraceAction::Follow(target)
                 }
                 Terminator::Return(_) | Terminator::Return2(_, _) | Terminator::ReturnN(_) => {
                     TraceAction::Stop
@@ -770,7 +769,7 @@ fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), 
             }
         }
     }
-    debug_assert!(scheduled.into_iter().all(|placed| placed));
+    debug_assert!(blocks.iter().all(Option::is_none));
     function.blocks = ordered;
     debug_assert_eq!(
         function.blocks.first().map(|block| block.label),
@@ -789,15 +788,18 @@ fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), 
     Ok(())
 }
 fn emit_load64(
+    isa: Isa,
     code: &mut Vec<u8>,
-    fixups: &LiteralFixups,
+    literals: &LiteralPool,
     rd: u8,
     base: u8,
     offset: i64,
     scratch: Option<u8>,
 ) -> Result<(), String> {
-    if rd != base && ((WIDE_IMM_MIN as i64)..=(WIDE_IMM_MAX as i64)).contains(&offset) {
-        push_word(code, encode_load64_rv(rd, base, offset as i16)?);
+    if rd != base
+        && let Some(displacement) = isa.fit_imm(offset)
+    {
+        push_word(code, isa.encode_load64(rd, base, displacement)?);
         return Ok(());
     }
     let addr_reg = if rd == base {
@@ -807,27 +809,44 @@ fn emit_load64(
     } else {
         rd
     };
-    emit_bounded_add(code, fixups, addr_reg, base, offset, LITERAL_SHIFT_REG)?;
-    push_word(code, encode_load64_rv(rd, addr_reg, 0)?);
+    emit_bounded_add(
+        isa,
+        code,
+        literals,
+        addr_reg,
+        base,
+        offset,
+        LITERAL_SHIFT_REG,
+    )?;
+    push_word(code, isa.encode_load64(rd, addr_reg, 0)?);
     Ok(())
 }
 fn emit_store64(
+    isa: Isa,
     code: &mut Vec<u8>,
-    fixups: &LiteralFixups,
+    literals: &LiteralPool,
     base: u8,
     rs: u8,
     offset: i64,
     scratch: u8,
 ) -> Result<(), String> {
-    if ((WIDE_IMM_MIN as i64)..=(WIDE_IMM_MAX as i64)).contains(&offset) {
-        push_word(code, encode_store64_rv(base, rs, offset as i16)?);
+    if let Some(displacement) = isa.fit_imm(offset) {
+        push_word(code, isa.encode_store64(base, rs, displacement)?);
         return Ok(());
     }
     if scratch == base {
         return Err("emit_store64 scratch must differ from base".to_string());
     }
-    emit_bounded_add(code, fixups, scratch, base, offset, LITERAL_SHIFT_REG)?;
-    push_word(code, encode_store64_rv(scratch, rs, 0)?);
+    emit_bounded_add(
+        isa,
+        code,
+        literals,
+        scratch,
+        base,
+        offset,
+        LITERAL_SHIFT_REG,
+    )?;
+    push_word(code, isa.encode_store64(scratch, rs, 0)?);
     Ok(())
 }
 fn stack_slot_offset_bytes(frame_prefix: usize, offset: usize) -> i64 {
@@ -835,14 +854,17 @@ fn stack_slot_offset_bytes(frame_prefix: usize, offset: usize) -> i64 {
 }
 /// Reuse a scratch base across consecutive words in a stack-resident ABI table.
 /// The caller reserves `register` until the table transfer is complete. A window
-/// spans all 32 aligned offsets representable by the signed byte immediate.
+/// spans every aligned offset representable by the target's signed displacement
+/// (2048 for the 14-bit C10 field, 32 for the 8-bit baseline field).
 struct StackTableWindow {
+    isa: Isa,
     register: u8,
     anchor: Option<i64>,
 }
 impl StackTableWindow {
-    fn new(register: u8) -> Self {
+    fn new(isa: Isa, register: u8) -> Self {
         Self {
+            isa,
             register,
             anchor: None,
         }
@@ -851,25 +873,33 @@ impl StackTableWindow {
     fn address(
         &mut self,
         code: &mut Vec<u8>,
-        fixups: &LiteralFixups,
+        literals: &LiteralPool,
         offset: usize,
     ) -> Result<(u8, i64), String> {
         let offset = i64::try_from(offset).map_err(|_| "stack table offset overflow")?;
         let sp = regalloc::SP_REG as u8;
         if let Some(anchor) = self.anchor {
             let relative = offset - anchor;
-            if (i64::from(WIDE_IMM_MIN)..=i64::from(WIDE_IMM_MAX)).contains(&relative) {
+            if self.isa.fit_imm(relative).is_some() {
                 return Ok((self.register, relative));
             }
-        } else if (i64::from(WIDE_IMM_MIN)..=i64::from(WIDE_IMM_MAX)).contains(&offset) {
+        } else if self.isa.fit_imm(offset).is_some() {
             return Ok((sp, offset));
         }
         let anchor = offset
-            .checked_sub(i64::from(WIDE_IMM_MIN))
+            .checked_sub(i64::from(self.isa.imm_min()))
             .ok_or("stack table window overflow")?;
-        emit_bounded_add(code, fixups, self.register, sp, anchor, LITERAL_SHIFT_REG)?;
+        emit_bounded_add(
+            self.isa,
+            code,
+            literals,
+            self.register,
+            sp,
+            anchor,
+            LITERAL_SHIFT_REG,
+        )?;
         self.anchor = Some(anchor);
-        Ok((self.register, i64::from(WIDE_IMM_MIN)))
+        Ok((self.register, i64::from(self.isa.imm_min())))
     }
 }
 fn encode_nop() -> u32 {
@@ -892,41 +922,59 @@ fn transfer_offset(start: usize, target: usize, kind: &str) -> Result<i64, Strin
     }
     Ok(off)
 }
-fn encode_long_transfer(op: u8, offset: i64, kind: &str) -> Result<u32, String> {
-    let offset_words = offset / 4;
-    if !(-0x80_0000..=0x7f_ffff).contains(&offset_words) {
-        return Err(format!(
-            "{kind} offset {offset} exceeds signed 24-bit word range"
-        ));
-    }
-    Ok(encoding::wide::encode_offset24(op, offset_words as i32))
+fn encode_long_transfer(isa: Isa, op: u8, offset: i64, kind: &str) -> Result<u32, String> {
+    let offset_words = i32::try_from(offset / 4)
+        .ok()
+        .filter(|words| (OFFSET24_MIN..=OFFSET24_MAX).contains(words))
+        .ok_or_else(|| format!("{kind} offset {offset} exceeds signed 24-bit word range"))?;
+    Ok(isa.encode_offset24(op, offset_words))
 }
-fn patch_jump_transfer(code: &mut [u8], start: usize, target: usize) -> Result<(), String> {
+fn patch_jump_transfer(
+    isa: Isa,
+    code: &mut [u8],
+    start: usize,
+    target: usize,
+) -> Result<(), String> {
     let offset = transfer_offset(start, target, "jump")?;
     let word = if let Ok(offset) = i32::try_from(offset)
-        && let Ok(jal) = encode_jal(0, offset)
+        && let Ok(jal) = isa.encode_jal(0, offset)
     {
         jal
     } else {
-        encode_long_transfer(instruction::wide::control::JMP, offset, "jump")?
+        encode_long_transfer(isa, instruction::wide::control::JMP, offset, "jump")?
     };
     write_word(code, start, word);
     Ok(())
 }
-fn patch_trampoline_jump(code: &mut [u8], start: usize, target: usize) -> Result<(), String> {
+fn patch_trampoline_jump(
+    isa: Isa,
+    code: &mut [u8],
+    start: usize,
+    target: usize,
+) -> Result<(), String> {
     let offset = transfer_offset(start, target, "trampoline jump")?;
-    let word = encode_long_transfer(instruction::wide::control::JMP, offset, "trampoline jump")?;
+    let word = encode_long_transfer(
+        isa,
+        instruction::wide::control::JMP,
+        offset,
+        "trampoline jump",
+    )?;
     write_word(code, start, word);
     Ok(())
 }
-fn patch_call_transfer(code: &mut [u8], start: usize, target: usize) -> Result<(), String> {
+fn patch_call_transfer(
+    isa: Isa,
+    code: &mut [u8],
+    start: usize,
+    target: usize,
+) -> Result<(), String> {
     let offset = transfer_offset(start, target, "call")?;
     let word = if let Ok(offset) = i32::try_from(offset)
-        && let Ok(jal) = encode_jal(1, offset)
+        && let Ok(jal) = isa.encode_jal(1, offset)
     {
         jal
     } else {
-        encode_long_transfer(instruction::wide::control::JALS, offset, "call")?
+        encode_long_transfer(isa, instruction::wide::control::JALS, offset, "call")?
     };
     write_word(code, start, word);
     Ok(())
@@ -943,6 +991,7 @@ struct DeferredTransfer {
     kind: TransferKind,
 }
 fn patch_or_defer_transfer(
+    isa: Isa,
     code: &mut [u8],
     at: usize,
     target: usize,
@@ -959,9 +1008,13 @@ fn patch_or_defer_transfer(
     )?;
     let direct = i32::try_from(offset)
         .ok()
-        .and_then(|offset| encode_jal(u8::from(kind == TransferKind::Call), offset).ok())
+        .and_then(|offset| {
+            isa.encode_jal(u8::from(kind == TransferKind::Call), offset)
+                .ok()
+        })
         .or_else(|| {
             encode_long_transfer(
+                isa,
                 match kind {
                     TransferKind::Jump => instruction::wide::control::JMP,
                     TransferKind::Call => instruction::wide::control::JALS,
@@ -1007,8 +1060,13 @@ struct TrampolineIsland {
 #[derive(Clone, Debug)]
 struct CodeOffsetMap {
     islands: Vec<TrampolineIsland>,
+    /// Original PCs of removed jump words, ordered by emission.
+    removed_jumps: Vec<usize>,
 }
 impl CodeOffsetMap {
+    fn compacted(&self, offset: usize) -> usize {
+        offset - 4 * self.removed_jumps.partition_point(|&at| at < offset)
+    }
     fn islands_before(&self, offset: usize) -> usize {
         self.islands
             .partition_point(|island| island.boundary < offset)
@@ -1020,14 +1078,14 @@ impl CodeOffsetMap {
     /// Map a control-flow entry boundary. Islands at the boundary execute
     /// their skip words before reaching the original instruction.
     fn entry(&self, offset: usize) -> usize {
-        offset.saturating_add(
+        self.compacted(offset).saturating_add(
             self.islands_before(offset)
                 .saturating_mul(TRAMPOLINE_ISLAND_BYTES),
         )
     }
     /// Map the original instruction at a boundary, after any inserted islands.
     fn instruction(&self, offset: usize) -> usize {
-        offset.saturating_add(
+        self.compacted(offset).saturating_add(
             self.islands_through(offset)
                 .saturating_mul(TRAMPOLINE_ISLAND_BYTES),
         )
@@ -1055,6 +1113,7 @@ fn decoded_control_target(at: usize, offset_words: i64) -> Result<usize, String>
     Ok(target)
 }
 fn scan_control_relocations(
+    isa: Isa,
     code: &[u8],
     deferred: &[DeferredTransfer],
 ) -> Result<Vec<ControlRelocation>, String> {
@@ -1103,23 +1162,23 @@ fn scan_control_relocations(
             | instruction::wide::control::BGE
             | instruction::wide::control::BLTU
             | instruction::wide::control::BGEU => (
-                i64::from(instruction::wide::imm8(word)),
+                i64::from(isa.branch_offset(word)),
                 ControlRelocationKind::Conditional(word),
             ),
             instruction::wide::control::JAL => (
-                i64::from(instruction::wide::imm16(word)),
-                ControlRelocationKind::Transfer(if instruction::wide::rd(word) == 0 {
+                i64::from(isa.jal_offset(word)),
+                ControlRelocationKind::Transfer(if isa.rd(word) == 0 {
                     TransferKind::Jump
                 } else {
                     TransferKind::Call
                 }),
             ),
             instruction::wide::control::JMP => (
-                i64::from(instruction::wide::imm24(word)),
+                i64::from(isa.imm24(word)),
                 ControlRelocationKind::Transfer(TransferKind::Jump),
             ),
             instruction::wide::control::JALS => (
-                i64::from(instruction::wide::imm24(word)),
+                i64::from(isa.imm24(word)),
                 ControlRelocationKind::Transfer(TransferKind::Call),
             ),
             _ => continue,
@@ -1133,11 +1192,11 @@ fn scan_control_relocations(
     }
     Ok(relocations)
 }
-fn transfer_fits_signed24(start: usize, target: usize) -> bool {
+fn transfer_fits_signed24(isa: Isa, start: usize, target: usize) -> bool {
     transfer_offset(start, target, "transfer")
         .ok()
         .and_then(|offset| {
-            encode_long_transfer(instruction::wide::control::JMP, offset, "transfer").ok()
+            encode_long_transfer(isa, instruction::wide::control::JMP, offset, "transfer").ok()
         })
         .is_some()
 }
@@ -1214,14 +1273,32 @@ fn route_boundaries(
     Ok(boundaries)
 }
 fn relax_control_transfers_with_trampolines(
+    isa: Isa,
     code: Vec<u8>,
     deferred: &[DeferredTransfer],
+    short_jumps: Vec<usize>,
     hop_bytes: usize,
 ) -> Result<(Vec<u8>, CodeOffsetMap), String> {
     if hop_bytes < 8 || !hop_bytes.is_multiple_of(4) {
         return Err("trampoline hop size must be a word-aligned value of at least 8".to_owned());
     }
-    let relocations = scan_control_relocations(&code, deferred)?;
+    let relocations = scan_control_relocations(isa, &code, deferred)?;
+    if deferred.is_empty() {
+        // Every ordinary transfer already has its shortest legal encoding. With no islands
+        // and no removable words, both the instruction and entry maps are the identity.
+        if short_jumps.is_empty() {
+            return Ok((
+                code,
+                CodeOffsetMap {
+                    islands: Vec::new(),
+                    removed_jumps: short_jumps,
+                },
+            ));
+        }
+        return short_branches::compact(code, relocations, short_jumps);
+    }
+    // Adding islands can lengthen a branch. Keep the original branch + jump pairs on
+    // this path so the island planner can always route their long transfers.
     let mut routed = relocations
         .iter()
         .enumerate()
@@ -1229,7 +1306,7 @@ fn relax_control_transfers_with_trampolines(
             let ControlRelocationKind::Transfer(_) = relocation.kind else {
                 return None;
             };
-            (relocation.deferred || !transfer_fits_signed24(relocation.at, relocation.target))
+            (relocation.deferred || !transfer_fits_signed24(isa, relocation.at, relocation.target))
                 .then_some(index)
         })
         .collect::<BTreeSet<_>>();
@@ -1247,7 +1324,10 @@ fn relax_control_transfers_with_trampolines(
             }
         }
         islands.sort_unstable();
-        let offset_map = CodeOffsetMap { islands };
+        let offset_map = CodeOffsetMap {
+            islands,
+            removed_jumps: Vec::new(),
+        };
         let mut newly_routed = Vec::new();
         for (index, relocation) in relocations.iter().enumerate() {
             if routed.contains(&index)
@@ -1256,6 +1336,7 @@ fn relax_control_transfers_with_trampolines(
                 continue;
             }
             if !transfer_fits_signed24(
+                isa,
                 offset_map.instruction(relocation.at),
                 offset_map.entry(relocation.target),
             ) {
@@ -1295,7 +1376,8 @@ fn relax_control_transfers_with_trampolines(
         {
             push_word(
                 &mut relaxed,
-                encode_jal(0, 8).expect("two-word trampoline skip always fits JAL"),
+                isa.encode_jal(0, 8)
+                    .expect("two-word trampoline skip always fits JAL"),
             );
             push_word(&mut relaxed, encode_nop());
             island_cursor += 1;
@@ -1310,25 +1392,7 @@ fn relax_control_transfers_with_trampolines(
         match relocation.kind {
             ControlRelocationKind::Conditional(word) => {
                 let target = offset_map.entry(relocation.target);
-                let byte_offset = transfer_offset(source, target, "conditional branch")?;
-                let word_offset = byte_offset / 4;
-                let word_offset = i8::try_from(word_offset).map_err(|_| {
-                    format!(
-                        "conditional branch at {source} exceeds signed 8-bit word range after trampoline relaxation"
-                    )
-                })?;
-                write_word(
-                    &mut relaxed,
-                    source,
-                    encoding::wide::encode_branch(
-                        instruction::wide::opcode(word),
-                        u8::try_from(instruction::wide::rd(word))
-                            .expect("decoded wide destination register fits u8"),
-                        u8::try_from(instruction::wide::rs1(word))
-                            .expect("decoded wide source register fits u8"),
-                        word_offset,
-                    ),
-                );
+                patch_conditional(isa, &mut relaxed, source, target, word, false)?;
             }
             ControlRelocationKind::Transfer(kind) => {
                 let target = island_positions[index]
@@ -1336,48 +1400,62 @@ fn relax_control_transfers_with_trampolines(
                     .copied()
                     .unwrap_or_else(|| offset_map.entry(relocation.target));
                 match kind {
-                    TransferKind::Jump => patch_jump_transfer(&mut relaxed, source, target)?,
-                    TransferKind::Call => patch_call_transfer(&mut relaxed, source, target)?,
+                    TransferKind::Jump => patch_jump_transfer(isa, &mut relaxed, source, target)?,
+                    TransferKind::Call => patch_call_transfer(isa, &mut relaxed, source, target)?,
                 }
                 for (ordinal, island) in island_positions[index].iter().copied().enumerate() {
                     let target = island_positions[index]
                         .get(ordinal + 1)
                         .copied()
                         .unwrap_or_else(|| offset_map.entry(relocation.target));
-                    patch_trampoline_jump(&mut relaxed, island, target)?;
+                    patch_trampoline_jump(isa, &mut relaxed, island, target)?;
                 }
             }
         }
     }
     Ok((relaxed, offset_map))
 }
-fn patch_indexed_literal_load(
+fn patch_conditional(
+    isa: Isa,
     code: &mut [u8],
-    start: usize,
-    rd: u8,
-    index: u16,
-    kind: LiteralKindV1,
-) {
-    let opcode = match kind {
+    source: usize,
+    target: usize,
+    word: u32,
+    invert: bool,
+) -> Result<(), String> {
+    let byte_offset = transfer_offset(source, target, "conditional branch")?;
+    let word_offset = isa.fit_imm(byte_offset / 4).ok_or_else(|| {
+        let bits = match isa {
+            Isa::C10 => 14,
+            Isa::Baseline => 8,
+        };
+        format!(
+            "conditional branch at {source} exceeds signed {bits}-bit word range after relaxation"
+        )
+    })?;
+    let (lhs, rhs) = isa.branch_registers(word);
+    // The low opcode bit pairs BEQ/BNE, BLT/BGE and BLTU/BGEU.
+    let opcode = instruction::wide::opcode(word) ^ u8::from(invert);
+    write_word(
+        code,
+        source,
+        isa.encode_branch(opcode, lhs, rhs, word_offset),
+    );
+    Ok(())
+}
+fn emit_literal_load(code: &mut Vec<u8>, literals: &LiteralPool, rd: u8, key: DataKey) {
+    let opcode = match key.literal_kind() {
         LiteralKindV1::PointerTlv => instruction::wide::memory::LDLIT,
         LiteralKindV1::I64 => instruction::wide::memory::LDI64,
     };
-    write_word(
-        code,
-        start,
-        encoding::wide::encode_literal(opcode, rd, index),
-    );
+    let (index, _) = literals.keys.borrow_mut().insert_full(key);
+    // Keep the instruction width and destination even in an oversized program.
+    // LiteralPool::finish rejects the full directory before artifact assembly.
+    let index = u16::try_from(index).unwrap_or(u16::MAX);
+    push_word(code, literals.isa.encode_literal(opcode, rd, index));
 }
-#[cfg(test)]
-fn patch_literal_load(code: &mut [u8], start: usize, rd: u8, index: u16) {
-    patch_indexed_literal_load(code, start, rd, index, LiteralKindV1::PointerTlv);
-}
-fn emit_literal_load(code: &mut Vec<u8>, fixups: &LiteralFixups, rd: u8, key: DataKey) {
-    let off = reserve_word(code);
-    fixups.borrow_mut().push((off, rd, key));
-}
-fn emit_i64_literal_load(code: &mut Vec<u8>, fixups: &LiteralFixups, rd: u8, value: i64) {
-    emit_literal_load(code, fixups, rd, DataKey(DataKind::I64, value.to_string()));
+fn emit_i64_literal_load(code: &mut Vec<u8>, literals: &LiteralPool, rd: u8, value: i64) {
+    emit_literal_load(code, literals, rd, DataKey::I64(value));
 }
 fn validate_literal_count(count: usize) -> Result<(), String> {
     if count > usize::from(u16::MAX) + 1 {
@@ -1388,57 +1466,44 @@ fn validate_literal_count(count: usize) -> Result<(), String> {
     }
     Ok(())
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum DataKind {
-    I64,
-    Account,
-    AssetDef,
-    NftId,
-    AssetId,
-    Name,
-    Json,
-    Domain,
-    String,
-    Blob,
-    NoritoBytes,
-    DataSpaceId,
-    AxtDescriptor,
-    AxtAnchoredSpendV1,
-    ProofBlob,
-    SoracloudRequest,
-    SoracloudResponse,
-    Int,
-    Decimal,
-    Quantity,
-}
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DataKey(DataKind, String);
-type LiteralFixup = (usize, u8, DataKey);
-type LiteralFixups = RefCell<Vec<LiteralFixup>>;
-impl DataKind {
-    const fn literal_kind(self) -> LiteralKindV1 {
+enum DataKey {
+    I64(i64),
+    Pointer(ir::DataRefKind, String),
+    // A source string and a blob can share a spelling but encode different bytes.
+    Utf8(String),
+}
+impl DataKey {
+    const fn literal_kind(&self) -> LiteralKindV1 {
         match self {
-            Self::I64 => LiteralKindV1::I64,
-            Self::Account
-            | Self::AssetDef
-            | Self::NftId
-            | Self::AssetId
-            | Self::Name
-            | Self::Json
-            | Self::Domain
-            | Self::String
-            | Self::Blob
-            | Self::NoritoBytes
-            | Self::DataSpaceId
-            | Self::AxtDescriptor
-            | Self::AxtAnchoredSpendV1
-            | Self::ProofBlob
-            | Self::SoracloudRequest
-            | Self::SoracloudResponse
-            | Self::Int
-            | Self::Decimal
-            | Self::Quantity => LiteralKindV1::PointerTlv,
+            Self::I64(_) => LiteralKindV1::I64,
+            Self::Pointer(..) | Self::Utf8(_) => LiteralKindV1::PointerTlv,
         }
+    }
+}
+struct LiteralPool {
+    isa: Isa,
+    keys: RefCell<IndexSet<DataKey>>,
+}
+impl LiteralPool {
+    fn new(isa: Isa) -> Self {
+        Self {
+            isa,
+            keys: RefCell::default(),
+        }
+    }
+
+    fn finish(
+        self,
+        datarefs: impl IntoIterator<Item = DataKey>,
+    ) -> Result<IndexSet<DataKey>, String> {
+        let mut keys = self.keys.into_inner();
+        // Constructor-only datarefs follow the keys first used by executable code.
+        for key in datarefs {
+            keys.insert(key);
+        }
+        validate_literal_count(keys.len())?;
+        Ok(keys)
     }
 }
 fn pointer_type_for_kind(kind: ir::DataRefKind) -> Option<PointerType> {
@@ -1464,29 +1529,6 @@ fn pointer_type_for_kind(kind: ir::DataRefKind) -> Option<PointerType> {
         Quantity => Some(PointerType::Quantity),
     }
 }
-fn data_key_for_pointer(kind: ir::DataRefKind, value: &str) -> DataKey {
-    use ir::DataRefKind::*;
-    match kind {
-        Account => DataKey(DataKind::Account, value.to_owned()),
-        AssetDef => DataKey(DataKind::AssetDef, value.to_owned()),
-        Name => DataKey(DataKind::Name, value.to_owned()),
-        Json => DataKey(DataKind::Json, value.to_owned()),
-        NftId => DataKey(DataKind::NftId, value.to_owned()),
-        AssetId => DataKey(DataKind::AssetId, value.to_owned()),
-        Domain => DataKey(DataKind::Domain, value.to_owned()),
-        Blob => DataKey(DataKind::Blob, value.to_owned()),
-        NoritoBytes => DataKey(DataKind::NoritoBytes, value.to_owned()),
-        DataSpaceId => DataKey(DataKind::DataSpaceId, value.to_owned()),
-        AxtDescriptor => DataKey(DataKind::AxtDescriptor, value.to_owned()),
-        AxtAnchoredSpendV1 => DataKey(DataKind::AxtAnchoredSpendV1, value.to_owned()),
-        ProofBlob => DataKey(DataKind::ProofBlob, value.to_owned()),
-        SoracloudRequest => DataKey(DataKind::SoracloudRequest, value.to_owned()),
-        SoracloudResponse => DataKey(DataKind::SoracloudResponse, value.to_owned()),
-        Int => DataKey(DataKind::Int, value.to_owned()),
-        Decimal => DataKey(DataKind::Decimal, value.to_owned()),
-        Quantity => DataKey(DataKind::Quantity, value.to_owned()),
-    }
-}
 fn quantity_literal_data_key(
     func_idx: usize,
     value: ir::Temp,
@@ -1497,7 +1539,10 @@ fn quantity_literal_data_key(
         return Ok(None);
     };
     match dataref_kind_map.get(&(func_idx, value)) {
-        Some(ir::DataRefKind::Quantity) => Ok(Some(DataKey(DataKind::Quantity, raw.clone()))),
+        Some(ir::DataRefKind::Quantity) => Ok(Some(DataKey::Pointer(
+            ir::DataRefKind::Quantity,
+            raw.clone(),
+        ))),
         other => Err(format!(
             "quantity host boundary received compiler literal `{raw}` with pointer kind {other:?}"
         )),
@@ -1516,7 +1561,7 @@ fn state_path_literal_data_key(
         Some(ir::DataRefKind::NoritoBytes)
             if state_path_from_norito_literal(raw).is_some() =>
         {
-            Ok(Some(DataKey(DataKind::NoritoBytes, raw.clone())))
+            Ok(Some(DataKey::Pointer(ir::DataRefKind::NoritoBytes, raw.clone())))
         }
         Some(ir::DataRefKind::NoritoBytes) => Err(
             "durable state syscall received literal NoritoBytes that do not contain a canonical StatePath"
@@ -1527,14 +1572,14 @@ fn state_path_literal_data_key(
         )),
     }
 }
-fn encode_pointer_tlv_bytes(
+fn encode_pointer_payload(
     kind: ir::DataRefKind,
     raw: &str,
     is_string_literal: bool,
-) -> Option<Vec<u8>> {
+) -> Option<(PointerType, Vec<u8>)> {
     use ir::DataRefKind as DRK;
     use iroha_primitives::json::Json;
-    let (type_id, payload) = match kind {
+    Some(match kind {
         DRK::Account => {
             let id = iroha_data_model::account::AccountId::parse_encoded(raw).ok()?;
             (
@@ -1680,7 +1725,14 @@ fn encode_pointer_tlv_bytes(
                 ivm_abi::codec::encode_canonical_norito(&value).ok()?,
             )
         }
-    };
+    })
+}
+fn encode_pointer_tlv_bytes(
+    kind: ir::DataRefKind,
+    raw: &str,
+    is_string_literal: bool,
+) -> Option<Vec<u8>> {
+    let (type_id, payload) = encode_pointer_payload(kind, raw, is_string_literal)?;
     let mut out = Vec::with_capacity(2 + 1 + 4 + payload.len() + 32);
     out.extend_from_slice(&(type_id as u16).to_be_bytes());
     out.push(1u8);
@@ -1724,10 +1776,29 @@ pub enum CompilerMode {
 /// Caller-selectable deployment policy.
 #[derive(Clone, Debug)]
 pub struct CompilerOptions {
-    /// Force ZK mode bit in header even if program does not use ZK opcodes.
+    /// Force ZK mode bit in header even if program does not use ZK operations.
     pub force_zk: bool,
-    /// Maximum execution cycles to encode in the artifact header.
-    pub max_cycles: u64,
+    /// Exact named ABI V1 host profile required by the generated artifact.
+    /// This compiler option grants no root permission; governance must select the same profile.
+    pub host_policy: crate::SyscallPolicy,
+    /// Engine whose header and instruction encoding the artifact uses.
+    ///
+    /// [`IvmEngine::Baseline`](crate::IvmEngine::Baseline), the default, emits the frozen
+    /// encoding of the installed baseline selection (the anchor compiler's output): the engine
+    /// [`SyscallPolicy::AbiV1`](crate::SyscallPolicy::AbiV1) runs on every root. It exists only for
+    /// that policy. [`IvmEngine::C10`](crate::IvmEngine::C10) is an explicit target
+    /// ([`CompilerOptions::c10`]): its ABI V1 surface is the
+    /// [`IvmProfileId::C10_ABI_V1`](crate::IvmProfileId::C10_ABI_V1) profile, which no root selects
+    /// yet, and it is the only engine of the runtime-lifecycle policy. Both read the same source
+    /// language; the engine changes the bytes, never the accepted program.
+    pub engine: crate::IvmEngine,
+    /// Trace bound written into the header of a ZK-mode artifact: one built with `force_zk` or
+    /// using ZK operations. A non-ZK artifact always carries a zero bound because gas, supplied
+    /// by the caller, is the only execution budget and admission rejects a bound without ZK mode.
+    pub zk_trace_cycles: NonZeroU64,
+    /// Cycle ceiling written into every baseline-engine header (the anchor's `max_cycles`).
+    /// A C10 artifact ignores it.
+    pub baseline_max_cycles: NonZeroU64,
     /// Chain discriminant used to validate and lower canonical account literals.
     ///
     /// Capturing this in compiler policy keeps offline builds deterministic and
@@ -1741,11 +1812,35 @@ pub struct CompilerOptions {
     /// harness without a deployable CNTR section.
     pub mode: CompilerMode,
 }
+impl CompilerOptions {
+    /// The default options with the explicit C10 target ([`crate::IvmEngine::C10`]).
+    #[must_use]
+    pub fn c10() -> Self {
+        Self {
+            engine: crate::IvmEngine::C10,
+            ..Self::default()
+        }
+    }
+
+    /// Execution profile the artifact targets: the engine's profile of the selected host policy.
+    ///
+    /// # Errors
+    /// The baseline engine implements only the ABI V1 interface profile.
+    pub fn target_profile(&self) -> Result<crate::IvmProfileId, String> {
+        crate::IvmProfileId::of_engine_policy(self.engine, self.host_policy).ok_or_else(|| {
+            "the baseline engine implements only the ABI V1 host profile; the contract lifecycle host profile requires the C10 engine (`CompilerOptions::c10`)"
+                .to_owned()
+        })
+    }
+}
 impl Default for CompilerOptions {
     fn default() -> Self {
         Self {
             force_zk: false,
-            max_cycles: DEFAULT_MAX_CYCLES,
+            host_policy: crate::SyscallPolicy::AbiV1,
+            engine: crate::IvmEngine::Baseline,
+            zk_trace_cycles: DEFAULT_ZK_TRACE_CYCLES,
+            baseline_max_cycles: DEFAULT_BASELINE_MAX_CYCLES,
             chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
             mode: CompilerMode::Production,
         }
@@ -1756,7 +1851,7 @@ impl Default for CompilerOptions {
 mod tests;
 /// Convenience wrapper for encoding `rd = rs1 + rs2` using the canonical wide layout.
 pub fn encode_add(rd: u8, rs1: u8, rs2: u8) -> u32 {
-    encoding::wide::encode_rr(instruction::wide::arithmetic::ADD, rd, rs1, rs2)
+    Isa::C10.encode_rr(instruction::wide::arithmetic::ADD, rd, rs1, rs2)
 }
 /// Encode `rd = rs1 + imm` using the canonical wide register–immediate format.
 ///
@@ -1770,107 +1865,40 @@ pub fn encode_add(rd: u8, rs1: u8, rs2: u8) -> u32 {
 /// ```
 /// use kotodama_lang::compiler::encode_addi;
 /// let word = encode_addi(1, 1, 7).expect("addi"); // addi x1, x1, 7
-/// assert_eq!(word, 0x2001_0107);
+/// assert_eq!(word, 0x2008_4007);
 /// ```
 pub fn encode_addi(rd: u8, rs1: u8, imm: i16) -> Result<u32, String> {
-    if !(WIDE_IMM_MIN..=WIDE_IMM_MAX).contains(&(imm as i32)) {
-        return Err(format!(
-            "encode_addi immediate {imm} out of range; use emit_addi for chunked emission"
-        ));
-    }
-    Ok(encoding::wide::encode_ri(
-        instruction::wide::arithmetic::ADDI,
-        rd,
-        rs1,
-        imm as i8,
-    ))
+    Isa::C10.encode_addi(rd, rs1, imm)
 }
 /// Encode a 64-bit load (`rd <- [rs1 + imm]`) using the canonical wide layout.
 #[inline]
 pub fn encode_load64_rv(rd: u8, rs1: u8, imm: i16) -> Result<u32, String> {
-    if !(WIDE_IMM_MIN..=WIDE_IMM_MAX).contains(&(imm as i32)) {
-        return Err(format!(
-            "encode_load64_rv offset {imm} out of wide range; use emit_load64"
-        ));
-    }
-    Ok(encoding::wide::encode_load(
-        instruction::wide::memory::LOAD64,
-        rd,
-        rs1,
-        imm as i8,
-    ))
+    Isa::C10.encode_load64(rd, rs1, imm)
 }
 /// Encode a 64-bit store (`[rs1 + imm] <- rs2`) using the canonical wide layout.
 #[inline]
 pub fn encode_store64_rv(rs1: u8, rs2: u8, imm: i16) -> Result<u32, String> {
-    if !(WIDE_IMM_MIN..=WIDE_IMM_MAX).contains(&(imm as i32)) {
-        return Err(format!(
-            "encode_store64_rv offset {imm} out of wide range; use emit_store64"
-        ));
-    }
-    Ok(encoding::wide::encode_store(
-        instruction::wide::memory::STORE64,
-        rs1,
-        rs2,
-        imm as i8,
-    ))
+    Isa::C10.encode_store64(rs1, rs2, imm)
 }
 /// Encode a branch using the canonical wide layout. `funct3` selects the branch condition.
-/// Encoding for B‑type branches (BEQ/BNE/BLT/BGE/BLTU/BGEU).
+/// Encoding for B‑type branches (BEQ/BNE/BLT/BGE/BLTU/BGEU). `imm` is a word-aligned byte
+/// offset; the encoded signed 14-bit word offset reaches every `i16` multiple of four.
 pub fn encode_branch_rv(funct3: u8, rs1: u8, rs2: u8, imm: i16) -> Result<u32, String> {
-    if (imm & 0x3) != 0 {
-        return Err(format!(
-            "encode_branch_rv requires word-aligned offset, got {imm}"
-        ));
-    }
-    let offset_words = (imm / 4) as i32;
-    if !(WIDE_IMM_MIN..=WIDE_IMM_MAX).contains(&offset_words) {
-        return Err(format!(
-            "encode_branch_rv offset {imm} out of wide range; use emit_branch"
-        ));
-    }
-    let op = match funct3 {
-        0x0 => instruction::wide::control::BEQ,
-        0x1 => instruction::wide::control::BNE,
-        0x4 => instruction::wide::control::BLT,
-        0x5 => instruction::wide::control::BGE,
-        0x6 => instruction::wide::control::BLTU,
-        0x7 => instruction::wide::control::BGEU,
-        other => {
-            return Err(format!("unsupported branch funct3 {other}"));
-        }
-    };
-    Ok(encoding::wide::encode_branch(
-        op,
-        rs1,
-        rs2,
-        offset_words as i8,
-    ))
+    Isa::C10.encode_branch_rv(funct3, rs1, rs2, imm)
 }
 /// Encode a jump-and-link (`JAL`) in the canonical wide layout. Use `rd = 0` for a plain jump.
+/// `imm` is a word-aligned byte offset whose word count must fit the signed 19-bit field.
 pub fn encode_jal(rd: u8, imm: i32) -> Result<u32, String> {
-    if (imm % 4) != 0 {
-        return Err(format!(
-            "encode_jal requires word-aligned offset, got {imm}"
-        ));
-    }
-    let offset_words = imm / 4;
-    if !(-0x8000..=0x7fff).contains(&offset_words) {
-        return Err(format!("encode_jal offset {imm} exceeds 16-bit word range"));
-    }
-    Ok(encoding::wide::encode_jump(
-        instruction::wide::control::JAL,
-        rd,
-        offset_words as i16,
-    ))
+    Isa::C10.encode_jal(rd, imm)
 }
 #[cfg(test)]
 mod test_mode_tests {
     use super::*;
+    use ivm_abi::error::VmTrap;
     #[test]
     fn production_mode_rejects_test_functions_instead_of_stripping_them() {
         let src = include_str!("compiler/fixtures/v1/c175.ko");
-        let production = Compiler::new_with_options(CompilerOptions::default());
+        let production = Compiler::new_with_options(CompilerOptions::c10());
         let error = production
             .compile_source_with_manifest_and_report(src)
             .expect_err("production mode must reject local test declarations");
@@ -1880,7 +1908,7 @@ mod test_mode_tests {
         );
         let test_mode = Compiler::new_with_options(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         });
         let (code, _manifest, report) = test_mode
             .compile_source_with_manifest_and_report(src)
@@ -1896,7 +1924,9 @@ mod test_mode_tests {
         stale_abi[17] ^= 1;
         assert!(matches!(
             ProgramMetadata::parse(&stale_abi),
-            Err(ivm_abi::VMError::ArtifactAbiHashMismatch { .. })
+            Err(ivm_abi::VMError::Trap(
+                VmTrap::ArtifactAbiHashMismatch { .. }
+            ))
         ));
         assert!(
             report
@@ -1918,7 +1948,7 @@ mod test_mode_tests {
                 .all(|entry| entry.function_name != "helper"),
             "an ordinary unreachable private function must not become a test root"
         );
-        let production_code = Compiler::new()
+        let production_code = Compiler::new_c10()
             .compile_source("seiyaku ProductionFixture { view fn inspect() authorize(anyone) {} }")
             .expect("compile production contract");
         let production_metadata =
@@ -1936,7 +1966,7 @@ mod test_mode_tests {
         for mode in [CompilerMode::Test, CompilerMode::Production] {
             let output = Compiler::new_with_options(CompilerOptions {
                 mode,
-                ..CompilerOptions::default()
+                ..CompilerOptions::c10()
             })
             .compile_source_output(source, None)
             .expect("compile public wrapper");
@@ -1958,10 +1988,8 @@ mod test_mode_tests {
                 .0
                 .iter()
                 .map(|chunk| u32::from_le_bytes(*chunk))
-                .filter(|word| {
-                    instruction::wide::opcode(*word) == instruction::wide::system::SYSTEM
-                })
-                .map(encoding::wide::decode_syscallx)
+                .filter(|word| instruction::wide::opcode(*word) == instruction::wide::system::SCALL)
+                .map(encoding::wide::decode_scall)
                 .collect::<Vec<_>>();
             assert_eq!(
                 syscalls
@@ -1987,7 +2015,7 @@ mod test_mode_tests {
     #[test]
     fn production_rejects_tests_before_resolving_test_only_helpers() {
         let test_only_call_src = include_str!("compiler/fixtures/v1/c176.ko");
-        let production = Compiler::new_with_options(CompilerOptions::default());
+        let production = Compiler::new_with_options(CompilerOptions::c10());
         let error = production
             .compile_source_with_manifest_and_report(test_only_call_src)
             .expect_err("production rejects tests before resolving their calls");
@@ -1997,7 +2025,7 @@ mod test_mode_tests {
         );
         let test_mode = Compiler::new_with_options(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         });
         let error = test_mode
             .compile_source(test_only_call_src)
@@ -2008,11 +2036,11 @@ mod test_mode_tests {
         );
     }
     #[test]
-    fn test_mode_helpers_emit_private_scallx_syscalls() {
+    fn test_mode_helpers_emit_private_scall_syscalls() {
         let src = include_str!("compiler/fixtures/v1/c177.ko");
         let compiler = Compiler::new_with_options(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         });
         let code = compiler.compile_source(src).expect("compile test helpers");
         let metadata = ProgramMetadata::parse(&code).expect("parse metadata");
@@ -2040,7 +2068,7 @@ mod test_mode_tests {
             ),
         ] {
             assert_eq!(builtin.syscall(), Some(syscall), "{builtin:?}");
-            let needle = encoding::wide::encode_syscallx(syscall).to_le_bytes();
+            let needle = encoding::wide::encode_scall(syscall).to_le_bytes();
             assert!(
                 code_region
                     .windows(needle.len())
@@ -2068,7 +2096,7 @@ mod test_mode_tests {
             let source = format!(
                 "seiyaku Demo {{ permission Probe;  kotoage fn probe() authorize(Probe) {{ let _value = {call}; }} }}"
             );
-            let error = Compiler::new()
+            let error = Compiler::new_c10()
                 .compile_source(&source)
                 .expect_err("implicit prelude helper must be unknown");
             assert!(
@@ -2078,9 +2106,9 @@ mod test_mode_tests {
         }
     }
     #[test]
-    fn decimal_operators_use_extended_nominal_syscalls() {
+    fn decimal_operators_use_nominal_numeric_syscalls() {
         let source = include_str!("compiler/fixtures/v1/c178.ko");
-        let code = Compiler::new()
+        let code = Compiler::new_c10()
             .compile_source(source)
             .expect("compile dynamic decimal operators");
         for syscall in [
@@ -2088,10 +2116,10 @@ mod test_mode_tests {
             syscalls::SYSCALL_DECIMAL_MUL,
             syscalls::SYSCALL_DECIMAL_DIV_EXACT,
         ] {
-            let encoded = encoding::wide::encode_syscallx(syscall).to_le_bytes();
+            let encoded = encoding::wide::encode_scall(syscall).to_le_bytes();
             assert!(
                 code.windows(encoded.len()).any(|window| window == encoded),
-                "missing extended decimal syscall {syscall:#x}"
+                "missing decimal syscall {syscall:#x}"
             );
         }
     }
@@ -2100,7 +2128,7 @@ mod test_mode_tests {
     fn every_typed_query_page_compiles_with_a_structural_public_schema() {
         use ivm_abi::entrypoint::{EntrypointValueTypeNodeV1 as Node, EntrypointValueTypeV1};
         let source = include_str!("compiler/fixtures/v1/c179.ko");
-        let artifact = Compiler::new()
+        let artifact = Compiler::new_c10()
             .compile_source(source)
             .expect("compile every typed query-page projection");
         let parsed = ProgramMetadata::parse(&artifact).expect("parse typed query-page metadata");
@@ -2171,7 +2199,7 @@ mod test_mode_tests {
             );
         }
         assert_eq!(encoded_schemas.len(), 5);
-        let syscall = encoding::wide::encode_syscallx(syscalls::SYSCALL_CORE_QUERY_PAGE);
+        let syscall = encoding::wide::encode_scall(syscalls::SYSCALL_CORE_QUERY_PAGE);
         assert_eq!(
             artifact[parsed.code_offset..]
                 .as_chunks::<4>()
@@ -2187,7 +2215,7 @@ mod test_mode_tests {
     #[test]
     fn ordinary_struct_entrypoint_names_come_from_the_exact_abi_schema() {
         let source = include_str!("compiler/fixtures/v1/c180.ko");
-        let artifact = Compiler::new()
+        let artifact = Compiler::new_c10()
             .compile_source(source)
             .expect("compile ordinary user-struct entrypoint");
         let parsed = ProgramMetadata::parse(&artifact)
@@ -2236,25 +2264,25 @@ mod test_mode_tests {
         );
     }
     #[test]
-    fn quantity_div_round_uses_one_extended_nominal_syscall() {
+    fn quantity_div_round_uses_one_nominal_syscall() {
         let source = include_str!("compiler/fixtures/v1/c181.ko");
-        let code = Compiler::new()
+        let code = Compiler::new_c10()
             .compile_source(source)
             .expect("compile rounded quantity division");
-        let encoded = encoding::wide::encode_syscallx(syscalls::SYSCALL_QUANTITY_DIV_DECIMAL_ROUND)
+        let encoded = encoding::wide::encode_scall(syscalls::SYSCALL_QUANTITY_DIV_DECIMAL_ROUND)
             .to_le_bytes();
         assert_eq!(
             code.windows(encoded.len())
                 .filter(|window| *window == encoded)
                 .count(),
             1,
-            "dynamic rounded division must lower to one extended quantity syscall"
+            "dynamic rounded division must lower to one quantity syscall"
         );
     }
     #[test]
     fn manifest_state_descriptors_use_canonical_type_names() {
         let src = include_str!("compiler/fixtures/v1/c182.ko");
-        let (_code, manifest) = Compiler::new()
+        let (_code, manifest) = Compiler::new_c10()
             .compile_source_with_manifest(src)
             .expect("compile state schema");
         let states = manifest.states.expect("state schema");
@@ -2303,13 +2331,13 @@ mod test_mode_tests {
     }
     #[test]
     fn compiler_enforces_the_exact_runtime_state_schema_node_limit() {
-        Compiler::new()
+        Compiler::new_c10()
             .compile_source(&wide_durable_state_source(
                 ivm_abi::state_value::MAX_STATE_VALUE_NODES - 1,
                 false,
             ))
             .expect("one struct plus 255 leaves is exactly 256 runtime schema nodes");
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(&wide_durable_state_source(
                 ivm_abi::state_value::MAX_STATE_VALUE_NODES,
                 false,
@@ -2324,7 +2352,7 @@ mod test_mode_tests {
     }
     #[test]
     fn used_state_reports_the_exact_runtime_schema_limit_before_lowering() {
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(&wide_durable_state_source(
                 ivm_abi::state_value::MAX_STATE_VALUE_NODES,
                 true,
@@ -2347,7 +2375,7 @@ mod test_mode_tests {
         let canonical = {
             let _ambient =
                 norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-            Compiler::new()
+            Compiler::new_c10()
                 .compile_source(source)
                 .expect("compile with default canonical Norito flags")
         };
@@ -2355,7 +2383,7 @@ mod test_mode_tests {
             let alternate_flags =
                 norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
             let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            Compiler::new()
+            Compiler::new_c10()
                 .compile_source(source)
                 .expect("compile independently of ambient Norito flags")
         };
@@ -2462,7 +2490,7 @@ mod test_mode_tests {
     #[test]
     fn contract_identity_is_preserved_in_artifact_and_manifest() {
         let source = include_str!("compiler/fixtures/v1/c184.ko");
-        let (artifact, manifest) = Compiler::new()
+        let (artifact, manifest) = Compiler::new_c10()
             .compile_source_with_manifest(source)
             .expect("compile named seiyaku");
         let interface = ProgramMetadata::parse(&artifact)
@@ -2475,7 +2503,7 @@ mod test_mode_tests {
     #[test]
     fn user_facing_type_first_counter_example_compiles_as_a_complete_contract() {
         let source = include_str!("compiler/fixtures/v1/c185.ko");
-        let (artifact, manifest) = Compiler::new()
+        let (artifact, manifest) = Compiler::new_c10()
             .compile_source_with_manifest(source)
             .expect("compile the normative type-first Counter example");
         let interface = ProgramMetadata::parse(&artifact)
@@ -2528,7 +2556,7 @@ mod test_mode_tests {
     #[test]
     fn whole_program_dce_removes_unused_private_code_and_extra_dispatch_wrappers() {
         let source = include_str!("compiler/fixtures/v1/c188.ko");
-        let (artifact, _manifest, report) = Compiler::new()
+        let (artifact, _manifest, report) = Compiler::new_c10()
             .compile_source_with_manifest_and_report(source)
             .expect("compile whole-program DCE fixture");
         assert!(
@@ -2583,7 +2611,7 @@ mod test_mode_tests {
     #[test]
     fn whole_program_dce_preserves_lifecycle_trigger_helpers_and_cntr_targets() {
         let source = include_str!("compiler/fixtures/v1/c189.ko");
-        let (artifact, _manifest, report) = Compiler::new()
+        let (artifact, _manifest, report) = Compiler::new_c10()
             .compile_source_with_manifest_and_report(source)
             .expect("compile lifecycle reachability fixture");
         let emitted = report
@@ -2642,9 +2670,9 @@ mod test_mode_tests {
         super::local_structural_controls::split_spill(include_str!("compiler/fixtures/v1/c190.ko"));
     }
     #[test]
-    fn structured_branches_use_two_words_and_fuse_signed_comparisons() {
+    fn structured_branches_reach_near_targets_directly_and_fuse_signed_comparisons() {
         let source = include_str!("compiler/fixtures/v1/c191.ko");
-        let (artifact, _manifest, report) = Compiler::new()
+        let (artifact, _manifest, report) = Compiler::new_c10()
             .compile_source_with_manifest_and_report(source)
             .expect("compile branch optimization fixture");
         let metadata = ProgramMetadata::parse(&artifact).expect("parse branch artifact");
@@ -2673,20 +2701,16 @@ mod test_mode_tests {
                 )
             })
             .unwrap_or_else(|| panic!("boolean branch; words={choose:08x?}"));
-        assert_eq!(
-            instruction::wide::imm8(choose[branch_index]),
-            2,
-            "the conditional must skip exactly one relaxed transfer"
-        );
-        assert!(matches!(
+        assert!(instruction::wide::imm14(choose[branch_index]) > 1);
+        assert!(!matches!(
             instruction::wide::opcode(choose[branch_index + 1]),
             instruction::wide::control::JAL | instruction::wide::control::JMP
         ));
         let ordered = function_words("ordered");
         assert!(
             ordered.iter().any(|word| {
-                instruction::wide::opcode(*word) == instruction::wide::system::SYSTEM
-                    && encoding::wide::decode_syscallx(*word) == syscalls::SYSCALL_INT_LT
+                instruction::wide::opcode(*word) == instruction::wide::system::SCALL
+                    && encoding::wide::decode_scall(*word) == syscalls::SYSCALL_INT_LT
             }),
             "adaptive int comparison must use the exact INT_LT syscall"
         );
@@ -2715,12 +2739,9 @@ mod test_mode_tests {
             "the compiler-owned bounded List loop must branch directly on its scalar transport comparison: {copied_length:08x?}"
         );
         for (index, word) in fused_branches {
-            assert_eq!(
-                instruction::wide::imm8(*word),
-                2,
-                "the fused conditional must skip exactly one relaxed transfer"
-            );
-            assert!(matches!(
+            let target = index.checked_add_signed(instruction::wide::imm14(*word) as isize);
+            assert!(target.is_some_and(|target| target < copied_length.len()));
+            assert!(!matches!(
                 copied_length
                     .get(index + 1)
                     .map(|word| instruction::wide::opcode(*word)),
@@ -2814,7 +2835,58 @@ mod test_mode_tests {
         );
     }
     #[test]
-    fn valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words() {
+    fn compact_branch_layout_handles_nonfirst_entries_and_single_block_returns() {
+        let block = |label, terminator| ir::BasicBlock {
+            label: ir::Label(label),
+            instrs: Vec::new(),
+            terminator,
+        };
+        let mut function = ir::Function {
+            name: "layout".to_owned(),
+            params: Vec::new(),
+            blocks: vec![
+                block(7, Terminator::Jump(ir::Label(7))),
+                block(31, Terminator::Return(None)),
+                block(19, Terminator::Jump(ir::Label(31))),
+            ],
+            entry: ir::Label(19),
+            location: SourceLocation { line: 1, column: 1 },
+        };
+        super::layout_compact_branch_fallthrough(&mut function).unwrap();
+        assert_eq!(
+            function
+                .blocks
+                .iter()
+                .map(|block| block.label.0)
+                .collect::<Vec<_>>(),
+            [19, 31, 7]
+        );
+        for terminator in [
+            Terminator::Return(Some(ir::Temp(0))),
+            Terminator::Return2(ir::Temp(0), ir::Temp(1)),
+            Terminator::ReturnN(vec![ir::Temp(2)]),
+        ] {
+            function.blocks = vec![block(19, terminator)];
+            let original = function.blocks.as_ptr();
+            super::layout_compact_branch_fallthrough(&mut function).unwrap();
+            assert_eq!(function.blocks.as_ptr(), original);
+        }
+        function.entry = ir::Label(31);
+        assert!(
+            super::layout_compact_branch_fallthrough(&mut function)
+                .unwrap_err()
+                .contains("missing entry block")
+        );
+        function.entry = ir::Label(19);
+        function.blocks[0].terminator = Terminator::Jump(ir::Label(31));
+        assert!(
+            super::layout_compact_branch_fallthrough(&mut function)
+                .unwrap_err()
+                .contains("targets missing block")
+        );
+    }
+    #[test]
+    fn many_diamonds_and_bounded_backedges_use_direct_conditionals() {
         let mut source = String::from(include_str!("compiler/fixtures/v1/c192.ko"));
         for value in 1..=64 {
             source.push_str(&format!(
@@ -2822,7 +2894,7 @@ mod test_mode_tests {
             ));
         }
         source.push_str(include_str!("compiler/fixtures/v1/c193.ko"));
-        let (artifact, _manifest, report) = Compiler::new()
+        let (artifact, _manifest, report) = Compiler::new_c10()
             .compile_source_with_manifest_and_report(&source)
             .expect("compile merge-heavy diamonds and bounded backedges");
         let metadata = ProgramMetadata::parse(&artifact).expect("parse branch stress artifact");
@@ -2854,17 +2926,19 @@ mod test_mode_tests {
                     continue;
                 }
                 conditional_count += 1;
-                assert_eq!(
-                    instruction::wide::imm8(*word),
-                    2,
-                    "{name} conditional must skip exactly one transfer: {words:08x?}"
+                let displacement = instruction::wide::imm14(*word);
+                let target = index.checked_add_signed(displacement as isize);
+                assert!(target.is_some_and(|target| target < words.len()), "{name}");
+                assert!(
+                    displacement != 2
+                        || !matches!(
+                            words
+                                .get(index + 1)
+                                .map(|next| instruction::wide::opcode(*next)),
+                            Some(instruction::wide::control::JAL | instruction::wide::control::JMP)
+                        ),
+                    "{name} still has a conditional skip over a jump"
                 );
-                assert!(matches!(
-                    words
-                        .get(index + 1)
-                        .map(|next| instruction::wide::opcode(*next)),
-                    Some(instruction::wide::control::JAL | instruction::wide::control::JMP)
-                ));
             }
             assert!(conditional_count > 0, "{name} must retain conditional CFGs");
         }
@@ -2872,7 +2946,7 @@ mod test_mode_tests {
     #[test]
     fn compile_report_excludes_dead_and_unreachable_instructions() {
         let source = include_str!("compiler/fixtures/v1/c194.ko");
-        let (artifact, _manifest, report) = Compiler::new()
+        let (artifact, _manifest, report) = Compiler::new_c10()
             .compile_source_with_manifest_and_report(source)
             .expect("compile dead-code optimization fixture");
         let answer = report
@@ -2897,9 +2971,21 @@ mod test_mode_tests {
     #[test]
     fn compile_report_sidecars_are_hash_bound_and_preserve_locations() {
         let source = include_str!("compiler/fixtures/v1/c195.ko");
-        let (_artifact, _manifest, mut report) = Compiler::new()
+        let (artifact, _manifest, mut report) = Compiler::new_c10()
             .compile_source_with_manifest_and_report(source)
             .expect("compile sidecar fixture");
+        let parsed = ProgramMetadata::parse(&artifact).expect("parse sidecar fixture");
+        let code_len = (artifact.len() - parsed.code_offset) as u64;
+        assert_eq!(report.source_map.last().unwrap().pc_end, code_len);
+        assert_eq!(report.source_map.len(), report.budget_report.len());
+        for (function, budget) in report.source_map.iter().zip(&report.budget_report) {
+            assert_eq!(function.function_name, budget.function_name);
+            assert_eq!(
+                (function.pc_start, function.pc_end),
+                (budget.pc_start, budget.pc_end)
+            );
+            assert_eq!(Some(&function.source), budget.source.as_ref());
+        }
         let source_file = crate::source::SourceFile::new(
             crate::source::SourceId(0),
             "contracts/sidecar.ko",
@@ -2938,6 +3024,21 @@ mod test_mode_tests {
                 .expect("parse budget sidecar");
         assert_eq!(source_map["sidecar_version"].as_u64(), Some(1));
         assert_eq!(source_map["kind"].as_str(), Some("source-map"));
+        let entries = source_map["entries"]
+            .as_array()
+            .expect("source-map entries");
+        let symbolized = report.symbolized_source_map();
+        assert_eq!(entries.len(), symbolized.len());
+        for (entry, location) in entries.iter().zip(symbolized) {
+            assert_eq!(
+                entry["function_name"].as_str(),
+                Some(location.function_name.as_str())
+            );
+            assert_eq!(
+                entry["source_path"].as_str(),
+                location.source.source_path.as_deref()
+            );
+        }
         assert_eq!(
             source_map["artifact_hash"].as_str(),
             Some(report.artifact_hash.to_string().as_str())
@@ -2960,7 +3061,7 @@ mod test_mode_tests {
     #[test]
     fn legacy_source_facade_cannot_bypass_canonical_resolution_audits() {
         let source = include_str!("compiler/fixtures/v1/c196.ko");
-        let compiler = Compiler::new();
+        let compiler = Compiler::new_c10();
         let diagnostics = crate::session::CompilerSession::new(compiler.opts.clone())
             .build(crate::session::CompileRequest {
                 source,
@@ -3003,6 +3104,11 @@ impl Compiler {
             lang,
             opts: CompilerOptions::default(),
         }
+    }
+    /// Create a new compiler for the explicit C10 target ([`CompilerOptions::c10`]).
+    #[must_use]
+    pub fn new_c10() -> Self {
+        Self::new_with_options(CompilerOptions::c10())
     }
     /// Create a new compiler with custom options.
     pub fn new_with_options(opts: CompilerOptions) -> Self {
@@ -3061,13 +3167,25 @@ impl Compiler {
         typed: TypedProgram,
         source_name: Option<&str>,
     ) -> Result<LoweredCompilation, DiagnosticBundle> {
-        if self.opts.max_cycles == 0 {
+        if self.opts.mode == CompilerMode::Test
+            && self.opts.host_policy != crate::SyscallPolicy::AbiV1
+        {
             return Err(native_diagnostic_bundle(
                 "K4001",
                 DiagnosticPhase::Artifact,
                 source_name,
                 None,
-                "the selected max_cycles ceiling must be greater than zero".to_owned(),
+                "the contract lifecycle host profile requires a deployable CNTR artifact"
+                    .to_owned(),
+            ));
+        }
+        if let Err(message) = self.opts.target_profile() {
+            return Err(native_diagnostic_bundle(
+                "K4001",
+                DiagnosticPhase::Artifact,
+                source_name,
+                None,
+                message,
             ));
         }
         if typed.unit.kind != SourceUnitKind::Seiyaku {
@@ -3248,6 +3366,8 @@ impl Compiler {
         if ir_prog.functions.is_empty() {
             return Err(i18n::translate(self.lang, Message::NoFunctions));
         }
+        let profile = self.opts.target_profile()?;
+        let isa = Isa::of(profile.engine());
         let statement_sources = statement_sources::Sources::take(&mut ir_prog, &typed);
         let mut statement_seeds = Vec::new();
         for function in &mut ir_prog.functions {
@@ -3918,25 +4038,19 @@ impl Compiler {
                 skipped_reasons,
             });
         }
-        // Data section builder and fixups.
-        // Norito blobs for AccountId/AssetDefinitionId placed in data section
-        let mut data_bytes: Vec<u8> = Vec::new();
-        let mut data_offsets: HashMap<DataKey, u64> = HashMap::new();
-        // Literal table fixups: each becomes one indexed pointer or scalar load.
-        // Code-generation callbacks share this explicit compilation-local
-        // recorder; there is no thread-local or process-global registry.
-        let fixups = LiteralFixups::default();
+        // First-use indices are independent of instruction offsets and branch relaxation.
+        let literals = LiteralPool::new(isa);
         // Compile every function retained by whole-program reachability and stitch
         // them together. Track global code, per-function start offsets, and fixups
         // for inter-block control flow.
         // Raw execution never implies a source-level entrypoint. Offset zero is
         // deliberately non-dispatching; hosts must select a CNTR `entry_pc`.
         let mut code: Vec<u8> = Vec::new();
-        push_word(&mut code, encoding::wide::encode_halt());
+        push_word(&mut code, isa.encode_halt());
         let mut uses_zk_global = false;
-        let mut uses_vector_global = false;
         let mut call_fixups: Vec<(usize, String, String)> = Vec::new();
         let mut deferred_transfers: Vec<DeferredTransfer> = Vec::new();
+        let mut short_jumps = Vec::new();
         // Each branch evaluates and stages its original descriptor/code first.
         // The terminal body belongs to the first emitting function's complete
         // byte range, and every other site reaches it with a normal relaxed jump.
@@ -3981,24 +4095,10 @@ impl Compiler {
             let func_base = *func_start_offsets.get(&func.name).unwrap();
             let initial_nominal_abort_sites = nominal_abort_sites.len();
             // Every retained function has one table ABI and an authenticated callable root.
-            let is_entry = false;
-            let saves_return_address = !is_entry && regalloc::has_internal_calls(func);
+            let saves_return_address = regalloc::has_internal_calls(func);
             let alloc = regalloc::allocate_with_splitting(func);
             let local_sources = local_emission::Plan::new(func, &alloc)?;
-            let mut saved_regs: Vec<u8> = if is_entry {
-                Vec::new()
-            } else {
-                alloc
-                    .used_registers()
-                    .into_iter()
-                    .map(|register| register as u8)
-                    .collect()
-            };
-            saved_regs.retain(|register| {
-                !regalloc::CALLER_CLOBBERED_REGS.contains(&usize::from(*register))
-            });
-            saved_regs.sort_unstable();
-            saved_regs.dedup();
+            let saved_regs = alloc.saved_registers();
             let state_value_table_words = func
                 .blocks
                 .iter()
@@ -4080,29 +4180,15 @@ impl Compiler {
                     .get()
                     .and_then(|result| result.register(value, allocation_position.get()))
             };
-            let publish_tlv_word = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-            );
+            let publish_tlv_word = isa.encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV);
             let publish_tlv = publish_tlv_word.to_le_bytes();
-            let push_syscall_imm8 = |code: &mut Vec<u8>, number: u32| {
-                push_word(
-                    code,
-                    encoding::wide::encode_sys(instruction::wide::system::SCALL, number as u8),
-                );
-            };
-            let pointer_to_word = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                syscalls::SYSCALL_POINTER_TO_NORITO as u8,
-            );
+
+            let pointer_to_word = isa.encode_scall(syscalls::SYSCALL_POINTER_TO_NORITO);
             let pointer_to_bytes = pointer_to_word.to_le_bytes();
-            let pointer_from_word = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                syscalls::SYSCALL_POINTER_FROM_NORITO as u8,
-            );
+            let pointer_from_word = isa.encode_scall(syscalls::SYSCALL_POINTER_FROM_NORITO);
             let pointer_from_bytes = pointer_from_word.to_le_bytes();
             let emit_split_reloads = |position: usize,
-                                      tuples: &HashMap<ir::Temp, Vec<ir::Temp>>,
+                                      tuples: &HashMap<ir::Temp, &[ir::Temp]>,
                                       code: &mut Vec<u8>|
              -> Result<(), String> {
                 for reload in alloc.reloads_at(position) {
@@ -4118,8 +4204,9 @@ impl Compiler {
                         )
                     })?;
                     emit_load64(
+                        isa,
                         code,
-                        &fixups,
+                        &literals,
                         reload.register as u8,
                         sp,
                         stack_slot_offset_bytes(spill_base, *offset),
@@ -4137,7 +4224,7 @@ impl Compiler {
                     Ok(register as u8)
                 } else if let Some(off) = alloc.stack.get(t) {
                     let total = stack_slot_offset_bytes(spill_base, *off);
-                    emit_load64(code, &fixups, scratch, sp, total, Some(scratch))?;
+                    emit_load64(isa, code, &literals, scratch, sp, total, Some(scratch))?;
                     Ok(scratch)
                 } else {
                     Ok(0)
@@ -4150,13 +4237,13 @@ impl Compiler {
                 if kind == ir::DataRefKind::Blob
                     && string_literal_temps.contains(&(func_idx, *temp))
                 {
-                    DataKey(DataKind::String, value.to_owned())
+                    DataKey::Utf8(value.to_owned())
                 } else {
-                    data_key_for_pointer(kind, value)
+                    DataKey::Pointer(kind, value.to_owned())
                 }
             };
             let emit_syscall_values_with_kinds = |values: &[ir::Temp],
-                                                  pointer_kinds: Option<&[DataKind]>,
+                                                  pointer_kinds: Option<&[DRK]>,
                                                   code: &mut Vec<u8>|
              -> Result<(), String> {
                 let mut register_moves = Vec::new();
@@ -4177,7 +4264,7 @@ impl Compiler {
                         // use the same parallel register/spill custody below.
                         literal_loads.push((
                             target,
-                            DataKey(
+                            DataKey::Pointer(
                                 *kinds.get(index).ok_or_else(|| {
                                     "syscall pointer argument kind is missing".to_owned()
                                 })?,
@@ -4185,9 +4272,9 @@ impl Compiler {
                             ),
                         ));
                     } else if let Some(kind) = dataref_kind_map.get(&(func_idx, *temp)).copied()
-                        && let Some(value) = string_map.get(&(func_idx, *temp)).cloned()
+                        && let Some(value) = string_map.get(&(func_idx, *temp))
                     {
-                        literal_loads.push((target, literal_data_key(temp, kind, &value)));
+                        literal_loads.push((target, literal_data_key(temp, kind, value)));
                     } else if let Some(source) = retained_register(*temp) {
                         register_moves.push((target, source));
                     } else if let Some(source) =
@@ -4203,15 +4290,15 @@ impl Compiler {
                 // Consume every register source before a literal or stack
                 // materialization overwrites an ABI destination. Cycles
                 // use the dedicated non-allocatable scratch register.
-                emit_parallel_register_moves(code, register_moves, scratch1)?;
+                emit_parallel_register_moves(isa, code, register_moves, scratch1)?;
                 for (target, key) in literal_loads {
-                    emit_literal_load(code, &fixups, target, key);
+                    emit_literal_load(code, &literals, target, key);
                 }
                 for (target, offset) in stack_loads {
-                    emit_load64(code, &fixups, target, sp, offset, Some(scratch1))?;
+                    emit_load64(isa, code, &literals, target, sp, offset, Some(scratch1))?;
                 }
                 for target in zero_loads {
-                    push_word(code, encode_addi(target, 0, 0)?);
+                    push_word(code, isa.encode_addi(target, 0, 0)?);
                 }
                 Ok(())
             };
@@ -4244,20 +4331,20 @@ impl Compiler {
                             {
                                 emit_literal_load(
                                     code,
-                                    &fixups,
+                                    &literals,
                                     10,
                                     literal_data_key(temp, kind, value),
                                 );
                             } else {
                                 let source = src_reg(temp, scratch1, code)?;
-                                push_word(code, encode_addi(10, source, 0)?);
+                                push_word(code, isa.encode_addi(10, source, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
                             if index == 0 {
-                                push_word(code, encode_addi(scratch2, 10, 0)?);
+                                push_word(code, isa.encode_addi(scratch2, 10, 0)?);
                             } else {
-                                push_word(code, encode_addi(11, 10, 0)?);
-                                push_word(code, encode_addi(10, scratch2, 0)?);
+                                push_word(code, isa.encode_addi(11, 10, 0)?);
+                                push_word(code, isa.encode_addi(10, scratch2, 0)?);
                             }
                         }
                         return Ok(());
@@ -4289,28 +4376,21 @@ impl Compiler {
                               code: &mut Vec<u8>|
              -> Result<(), String> {
                 if spilled {
-                    emit_store64(code, &fixups, sp, from, offset, scratch2)?;
+                    emit_store64(isa, code, &literals, sp, from, offset, scratch2)?;
                 }
                 Ok(())
             };
             let load_pointer = |temp: &ir::Temp,
                                 target: u8,
                                 scratch: u8,
-                                kind: DataKind,
+                                kind: DRK,
                                 code: &mut Vec<u8>|
              -> Result<(), String> {
                 if let Some(value) = string_map.get(&(func_idx, *temp)) {
-                    let kind = if kind == DataKind::Blob
-                        && string_literal_temps.contains(&(func_idx, *temp))
-                    {
-                        DataKind::String
-                    } else {
-                        kind
-                    };
-                    emit_literal_load(code, &fixups, target, DataKey(kind, value.clone()));
+                    emit_literal_load(code, &literals, target, literal_data_key(temp, kind, value));
                 } else {
                     let source = src_reg(temp, scratch, code)?;
-                    push_word(code, encode_addi(target, source, 0)?);
+                    push_word(code, isa.encode_addi(target, source, 0)?);
                 }
                 Ok(())
             };
@@ -4321,20 +4401,20 @@ impl Compiler {
                         return Ok(());
                     }
                     let (rd, spilled, offset) = dst_reg(dest);
-                    local_emission::emit_move(code, rd, 10)?;
+                    local_emission::emit_move(isa, code, rd, 10)?;
                     spill_back(dest, rd, spilled, offset, code)
                 };
             let shared_epilogue = frame_emission::shared_epilogue_label(func, saved_regs.len());
             let mut block_offsets: HashMap<usize, usize> = HashMap::new();
             let mut jump_fixups: Vec<JumpFixup> = Vec::new();
             let mut branch_fixups: Vec<BranchFixup> = Vec::new();
-            // Tuple materialization map per function
-            let mut tuple_map: std::collections::HashMap<ir::Temp, Vec<ir::Temp>> =
-                Default::default();
+            // Each virtual tuple refers to the field operands of its defining IR pack.
+            let mut tuple_map: HashMap<ir::Temp, &[ir::Temp]> = HashMap::new();
             let mut next_allocation_position = 0usize;
             for (block_index, bb) in func.blocks.iter().enumerate() {
+                let mut statement_cursor = statement_sources.block(func_idx, bb.label, &func.name);
                 // This block begins with no inherited physical-register facts.
-                let mut numeric_zero = numeric_zero::Block::new(code.len());
+                let mut numeric_zero = numeric_zero::Block::new(isa, code.len());
                 let next_label = func.blocks.get(block_index + 1).map(|next| next.label);
                 block_offsets.insert(bb.label.0, code.len() - func_base);
                 // Emit a frame only when spills, callee-saved registers, or a
@@ -4342,8 +4422,9 @@ impl Compiler {
                 if bb.label == func.entry && local_frame > 0 {
                     let sp = regalloc::SP_REG as u8;
                     emit_bounded_add(
+                        isa,
                         &mut code,
-                        &fixups,
+                        &literals,
                         sp,
                         sp,
                         -(local_frame as i64),
@@ -4352,12 +4433,13 @@ impl Compiler {
                     let scratch_base = if sp != scratch1 { scratch1 } else { scratch2 };
                     if saves_return_address {
                         let ra = 1u8;
-                        emit_store64(&mut code, &fixups, sp, ra, 0, scratch_base)?;
+                        emit_store64(isa, &mut code, &literals, sp, ra, 0, scratch_base)?;
                     }
                     if local_sources.stores_argument_base {
                         emit_store64(
+                            isa,
                             &mut code,
-                            &fixups,
+                            &literals,
                             sp,
                             10,
                             frame.argument_base_slot as i64,
@@ -4365,16 +4447,18 @@ impl Compiler {
                         )?;
                     }
                     emit_store64(
+                        isa,
                         &mut code,
-                        &fixups,
+                        &literals,
                         sp,
                         12,
                         frame.result_base_slot as i64,
                         scratch_base,
                     )?;
                     frame_emission::emit_saved_registers(
+                        isa,
                         &mut code,
-                        &fixups,
+                        &literals,
                         &saved_regs,
                         save_base,
                         false,
@@ -4384,7 +4468,7 @@ impl Compiler {
                     // The incoming authenticated table is already captured by
                     // the original call kernel. Keep its exact base through the
                     // consecutive parameter reads; private frame geometry stays.
-                    local_emission::emit_move(&mut code, scratch1, 10)?;
+                    local_emission::emit_move(isa, &mut code, scratch1, 10)?;
                 }
                 let fused_relational = match (&bb.terminator, bb.instrs.last()) {
                     (
@@ -4432,57 +4516,50 @@ impl Compiler {
                         Instr::StringConst { dest, value } => {
                             // Materialize string literals as Blob pointers via the literal table.
                             let (rd, spilled, imm) = dst_reg(dest);
-                            let key = DataKey(DataKind::String, value.clone());
-                            emit_literal_load(&mut code, &fixups, rd, key);
+                            let key = DataKey::Utf8(value.clone());
+                            emit_literal_load(&mut code, &literals, rd, key);
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::Const { dest, value } => {
                             let (rd, spilled, imm) = dst_reg(dest);
-                            let imm_val = *value;
-                            if ((WIDE_IMM_MIN as i64)..=(WIDE_IMM_MAX as i64)).contains(&imm_val) {
-                                emit_addi(&mut code, rd, 0, imm_val);
+                            if let Some(immediate) = isa.fit_imm(*value) {
+                                push_word(&mut code, isa.encode_addi(rd, 0, immediate)?);
                             } else {
-                                emit_i64_literal_load(&mut code, &fixups, rd, imm_val);
+                                emit_i64_literal_load(&mut code, &literals, rd, *value);
                             }
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::TuplePack { dest, items } => {
-                            tuple_map.insert(*dest, items.clone());
-                            // no code
+                            tuple_map.insert(*dest, items);
                         }
                         Instr::TupleGet { dest, tuple, index } => {
                             // rd = item(index)
                             let (rd, spilled, imm) = dst_reg(dest);
-                            let tuple_items = tuple_map.get(tuple).cloned();
-                            if let Some(items) = tuple_items {
-                                if let Some(src_t) = items.get(*index) {
-                                    if let Some(child_items) = tuple_map.get(src_t).cloned() {
-                                        // Selecting a nested product only selects its leaf view;
-                                        // no aggregate register or stack slot exists to copy.
-                                        tuple_map.insert(*dest, child_items);
-                                        continue;
-                                    }
-                                    if let (Some(kind), Some(literal)) = (
-                                        dataref_kind_map.get(&(func_idx, *src_t)).copied(),
-                                        string_map.get(&(func_idx, *src_t)).cloned(),
-                                    ) {
-                                        let key = literal_data_key(src_t, kind, &literal);
-                                        emit_literal_load(&mut code, &fixups, rd, key);
-                                    } else {
-                                        let rs = src_reg(src_t, scratch1, &mut code)?;
-                                        emit_addi(&mut code, rd, rs, 0);
-                                    }
-                                    tuple_map.remove(dest);
+                            let field = tuple_map
+                                .get(tuple)
+                                .copied()
+                                .and_then(|items| items.get(*index));
+                            if let Some(src_t) = field {
+                                if let Some(&child_items) = tuple_map.get(src_t) {
+                                    // Nested products select a view over the original IR operands.
+                                    tuple_map.insert(*dest, child_items);
+                                    continue;
+                                }
+                                if let (Some(kind), Some(literal)) = (
+                                    dataref_kind_map.get(&(func_idx, *src_t)).copied(),
+                                    string_map.get(&(func_idx, *src_t)),
+                                ) {
+                                    let key = literal_data_key(src_t, kind, literal);
+                                    emit_literal_load(&mut code, &literals, rd, key);
                                 } else {
-                                    // Out of bounds: move zero
-                                    emit_addi(&mut code, rd, 0, 0);
-                                    tuple_map.remove(dest);
+                                    let rs = src_reg(src_t, scratch1, &mut code)?;
+                                    emit_addi(isa, &mut code, rd, rs, 0);
                                 }
                             } else {
-                                // Unknown tuple: move zero
-                                emit_addi(&mut code, rd, 0, 0);
-                                tuple_map.remove(dest);
+                                // Unknown tuple or out-of-bounds index.
+                                emit_addi(isa, &mut code, rd, 0, 0);
                             }
+                            tuple_map.remove(dest);
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::Binary {
@@ -4498,29 +4575,29 @@ impl Compiler {
                                     int_const_map.get(&(func_idx, *right)) == Some(&0i64);
                                 if let Some(kind) =
                                     dataref_kind_map.get(&(func_idx, *left)).copied()
-                                    && let Some(lit) = string_map.get(&(func_idx, *left)).cloned()
+                                    && let Some(lit) = string_map.get(&(func_idx, *left))
                                     && right_zero
                                 {
                                     let (rd, spilled, imm) = dst_reg(dest);
-                                    let key = literal_data_key(left, kind, &lit);
-                                    emit_literal_load(&mut code, &fixups, rd, key);
+                                    let key = literal_data_key(left, kind, lit);
+                                    emit_literal_load(&mut code, &literals, rd, key);
                                     spill_back(dest, rd, spilled, imm, &mut code)?;
                                     continue;
                                 } else if let Some(kind) =
                                     dataref_kind_map.get(&(func_idx, *right)).copied()
-                                    && let Some(lit) = string_map.get(&(func_idx, *right)).cloned()
+                                    && let Some(lit) = string_map.get(&(func_idx, *right))
                                     && left_zero
                                 {
                                     let (rd, spilled, imm) = dst_reg(dest);
-                                    let key = literal_data_key(right, kind, &lit);
-                                    emit_literal_load(&mut code, &fixups, rd, key);
+                                    let key = literal_data_key(right, kind, lit);
+                                    emit_literal_load(&mut code, &literals, rd, key);
                                     spill_back(dest, rd, spilled, imm, &mut code)?;
                                     continue;
                                 } else if left_zero || right_zero {
                                     let (rd, spilled, imm) = dst_reg(dest);
                                     let src = if left_zero { right } else { left };
                                     let rs = src_reg(src, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(rd, rs, 0)?);
+                                    push_word(&mut code, isa.encode_addi(rd, rs, 0)?);
                                     spill_back(dest, rd, spilled, imm, &mut code)?;
                                     continue;
                                 }
@@ -4539,13 +4616,10 @@ impl Compiler {
                                         BinaryOp::Mul => instruction::wide::arithmetic::MUL,
                                         _ => unreachable!(),
                                     };
-                                    push_word(
-                                        &mut code,
-                                        encoding::wide::encode_rr(opcode, rd, rs1, rs2),
-                                    );
+                                    push_word(&mut code, isa.encode_rr(opcode, rd, rs1, rs2));
                                 }
                                 BinaryOp::And => {
-                                    let word = encoding::wide::encode_rr(
+                                    let word = isa.encode_rr(
                                         instruction::wide::arithmetic::AND,
                                         rd,
                                         rs1,
@@ -4554,7 +4628,7 @@ impl Compiler {
                                     push_word(&mut code, word);
                                 }
                                 BinaryOp::Or => {
-                                    let word = encoding::wide::encode_rr(
+                                    let word = isa.encode_rr(
                                         instruction::wide::arithmetic::OR,
                                         rd,
                                         rs1,
@@ -4563,7 +4637,7 @@ impl Compiler {
                                     push_word(&mut code, word);
                                 }
                                 BinaryOp::Eq => {
-                                    let word = encoding::wide::encode_rr(
+                                    let word = isa.encode_rr(
                                         instruction::wide::arithmetic::SEQ,
                                         rd,
                                         rs1,
@@ -4572,7 +4646,7 @@ impl Compiler {
                                     push_word(&mut code, word);
                                 }
                                 BinaryOp::Ne => {
-                                    let word = encoding::wide::encode_rr(
+                                    let word = isa.encode_rr(
                                         instruction::wide::arithmetic::SNE,
                                         rd,
                                         rs1,
@@ -4585,17 +4659,12 @@ impl Compiler {
                                         .expect("relational operator has a signed comparison plan");
                                     push_word(
                                         &mut code,
-                                        encoding::wide::encode_rr(
-                                            instruction::wide::arithmetic::SLT,
-                                            rd,
-                                            a,
-                                            b,
-                                        ),
+                                        isa.encode_rr(instruction::wide::arithmetic::SLT, rd, a, b),
                                     );
                                     if invert {
                                         push_word(
                                             &mut code,
-                                            encoding::wide::encode_ri(
+                                            isa.encode_ri(
                                                 instruction::wide::arithmetic::XORI,
                                                 rd,
                                                 rd,
@@ -4606,21 +4675,11 @@ impl Compiler {
                                 }
                                 BinaryOp::Div => push_word(
                                     &mut code,
-                                    encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::DIV,
-                                        rd,
-                                        rs1,
-                                        rs2,
-                                    ),
+                                    isa.encode_rr(instruction::wide::arithmetic::DIV, rd, rs1, rs2),
                                 ),
                                 BinaryOp::Mod => push_word(
                                     &mut code,
-                                    encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::REM,
-                                        rd,
-                                        rs1,
-                                        rs2,
-                                    ),
+                                    isa.encode_rr(instruction::wide::arithmetic::REM, rd, rs1, rs2),
                                 ),
                             }
                             spill_back(dest, rd, spilled, imm, &mut code)?;
@@ -4639,30 +4698,30 @@ impl Compiler {
                                 if let Some(literal) = string_map.get(&(func_idx, *temp)).cloned() {
                                     emit_literal_load(
                                         code,
-                                        &fixups,
+                                        &literals,
                                         target,
-                                        DataKey(DataKind::Int, literal),
+                                        DataKey::Pointer(DRK::Int, literal),
                                     );
                                 } else {
                                     let source = src_reg(temp, scratch, code)?;
-                                    push_word(code, encode_addi(target, source, 0)?);
+                                    push_word(code, isa.encode_addi(target, source, 0)?);
                                 }
                                 Ok(())
                             };
                             load_int(left, 10, scratch1, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
                             load_int(right, 10, scratch1, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
                             let syscall = match op {
                                 BinaryOp::Add => syscalls::SYSCALL_INT_WRAP_ADD,
                                 BinaryOp::Sub => syscalls::SYSCALL_INT_WRAP_SUB,
                                 BinaryOp::Mul => syscalls::SYSCALL_INT_WRAP_MUL,
                                 _ => unreachable!("wrapping binary IR accepts only +, -, and *"),
                             };
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::Unary { dest, op, operand } => {
@@ -4672,7 +4731,7 @@ impl Compiler {
                                 UnaryOp::Neg => {
                                     push_word(
                                         &mut code,
-                                        encoding::wide::encode_rr(
+                                        isa.encode_rr(
                                             instruction::wide::arithmetic::NEG,
                                             rd,
                                             rs,
@@ -4684,7 +4743,7 @@ impl Compiler {
                                     // boolean not (0/1) via XORI with 1
                                     push_word(
                                         &mut code,
-                                        encoding::wide::encode_ri(
+                                        isa.encode_ri(
                                             instruction::wide::arithmetic::XORI,
                                             rd,
                                             rs,
@@ -4699,16 +4758,16 @@ impl Compiler {
                             if let Some(literal) = string_map.get(&(func_idx, *operand)).cloned() {
                                 emit_literal_load(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     10,
-                                    DataKey(DataKind::Int, literal),
+                                    DataKey::Pointer(DRK::Int, literal),
                                 );
                             } else {
                                 let source = src_reg(operand, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, source, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, source, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_INT_WRAP_NEG);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_INT_WRAP_NEG);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::Abs { dest, src } | Instr::Isqrt { dest, src } => {
@@ -4719,7 +4778,7 @@ impl Compiler {
                                 Instr::Isqrt { .. } => instruction::wide::arithmetic::ISQRT,
                                 _ => unreachable!(),
                             };
-                            let word = encoding::wide::encode_rr(opcode, rd, rs, 0);
+                            let word = isa.encode_rr(opcode, rd, rs, 0);
                             push_word(&mut code, word);
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
@@ -4743,25 +4802,25 @@ impl Compiler {
                                 Instr::Mean { .. } => instruction::wide::arithmetic::MEAN,
                                 _ => unreachable!(),
                             };
-                            push_word(&mut code, encoding::wide::encode_rr(opcode, rd, rs1, rs2));
+                            push_word(&mut code, isa.encode_rr(opcode, rd, rs1, rs2));
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::Copy { dest, src } => {
-                            if let Some(items) = tuple_map.get(src).cloned() {
+                            if let Some(&items) = tuple_map.get(src) {
                                 tuple_map.insert(*dest, items);
                                 continue;
                             }
                             tuple_map.remove(dest);
                             let (rd, spilled, imm) = dst_reg(dest);
                             if let Some(kind) = dataref_kind_map.get(&(func_idx, *src)).copied()
-                                && let Some(lit) = string_map.get(&(func_idx, *src)).cloned()
+                                && let Some(lit) = string_map.get(&(func_idx, *src))
                             {
-                                let key = literal_data_key(src, kind, &lit);
-                                emit_literal_load(&mut code, &fixups, rd, key);
+                                let key = literal_data_key(src, kind, lit);
+                                emit_literal_load(&mut code, &literals, rd, key);
                             } else {
                                 let rs = src_reg(src, scratch1, &mut code)?;
                                 if rd != rs {
-                                    push_word(&mut code, encode_addi(rd, rs, 0)?);
+                                    push_word(&mut code, isa.encode_addi(rd, rs, 0)?);
                                 }
                             }
                             spill_back(dest, rd, spilled, imm, &mut code)?;
@@ -4776,8 +4835,9 @@ impl Compiler {
                                 || instruction_index >= local_sources.parameter_prefix_words
                             {
                                 emit_load64(
+                                    isa,
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     scratch1,
                                     sp,
                                     frame.argument_base_slot as i64,
@@ -4785,22 +4845,14 @@ impl Compiler {
                                 )?;
                             }
                             emit_load64(
+                                isa,
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 rd,
                                 scratch1,
                                 (idx * 8) as i64,
                                 Some(scratch2),
                             )?;
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::Poseidon2 { dest, a, b } => {
-                            uses_zk = true;
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs1 = src_reg(a, scratch1, &mut code)?;
-                            let rs2 = src_reg(b, scratch2, &mut code)?;
-                            let word = encoding::wide::encode_poseidon2(rd, rs1, rs2);
-                            push_word(&mut code, word);
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::Pubkgen { .. } | Instr::Valcom { .. } => {
@@ -4813,12 +4865,13 @@ impl Compiler {
                             let value_register = src_reg(value, scratch1, &mut code)?;
                             let blind_register = src_reg(blind, scratch2, &mut code)?;
                             emit_private_numeric_valcom_arguments(
+                                isa,
                                 &mut code,
                                 value_register,
                                 blind_register,
                                 scratchd,
                             )?;
-                            push_syscall(&mut code, syscalls::SYSCALL_PRIVATE_NUMERIC_VALCOM);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_PRIVATE_NUMERIC_VALCOM);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::MintAsset {
@@ -4838,9 +4891,9 @@ impl Compiler {
                                 ));
                             }
                             // r10 = &AccountId
-                            load_pointer(account, 10, scratch1, DataKind::Account, &mut code)?;
+                            load_pointer(account, 10, scratch1, DRK::Account, &mut code)?;
                             // r11 = &AssetDefinitionId
-                            load_pointer(asset, 11, scratch2, DataKind::AssetDef, &mut code)?;
+                            load_pointer(asset, 11, scratch2, DRK::AssetDef, &mut code)?;
                             // r12 = canonical &Quantity
                             if let Some(key) = quantity_literal_data_key(
                                 func_idx,
@@ -4848,26 +4901,26 @@ impl Compiler {
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 12, key);
+                                emit_literal_load(&mut code, &literals, 12, key);
                             } else {
                                 let r_amt = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_amt, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, r_amt, 0)?);
                             }
                             // Mirror TLVs for r10 and r11 into INPUT to satisfy pointer-ABI validation.
                             // Publish r10 and preserve it in x13.
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(13, 10, 0)?);
                             // Publish r11: x10 <- x11; publish; x11 <- x10.
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
                             // Publish r12 (amount): x10 <- x12; publish; x12 <- x10.
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
                             // Restore account pointer: x10 <- x13.
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_MINT_ASSET);
+                            push_word(&mut code, isa.encode_addi(10, 13, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_MINT_ASSET);
                         }
                         Instr::BurnAsset {
                             account,
@@ -4875,249 +4928,249 @@ impl Compiler {
                             amount,
                         } => {
                             // r10 = &AccountId
-                            load_pointer(account, 10, scratch2, DataKind::Account, &mut code)?;
+                            load_pointer(account, 10, scratch2, DRK::Account, &mut code)?;
                             // r11 = &AssetDefinitionId
-                            load_pointer(asset, 11, scratch2, DataKind::AssetDef, &mut code)?;
+                            load_pointer(asset, 11, scratch2, DRK::AssetDef, &mut code)?;
                             if let Some(key) = quantity_literal_data_key(
                                 func_idx,
                                 *amount,
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 12, key);
+                                emit_literal_load(&mut code, &literals, 12, key);
                             } else {
                                 let r_amt = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_amt, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, r_amt, 0)?);
                             }
                             // Mirror TLVs for r10 and r11 into INPUT to satisfy pointer‑ABI validation.
                             // Publish r10 and preserve it in x13.
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(13, 10, 0)?);
                             // Publish r11: x10 <- x11; publish; x11 <- x10.
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
                             // Publish r12 (amount): x10 <- x12; publish; x12 <- x10.
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
                             // Restore account pointer: x10 <- x13.
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_BURN_ASSET);
+                            push_word(&mut code, isa.encode_addi(10, 13, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_BURN_ASSET);
                         }
                         Instr::RegisterDomain { domain } => {
                             // Pointer-ABI: load DomainId TLV pointer into x10; or move from runtime pointer.
                             if let Some(dom_str) = string_map.get(&(func_idx, *domain)) {
-                                let key_dom = DataKey(DataKind::Domain, dom_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_dom);
+                                let key_dom = DataKey::Pointer(DRK::Domain, dom_str.clone());
+                                emit_literal_load(&mut code, &literals, 10, key_dom);
                             } else {
                                 let r_dom = src_reg(domain, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_dom, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r_dom, 0)?);
                             }
                             // Mirror TLV into INPUT to satisfy pointer‑ABI validation in hosts.
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_REGISTER_DOMAIN);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_REGISTER_DOMAIN);
                         }
                         Instr::UnregisterDomain { domain } => {
                             if let Some(dom_str) = string_map.get(&(func_idx, *domain)) {
-                                let key_dom = DataKey(DataKind::Domain, dom_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_dom);
+                                let key_dom = DataKey::Pointer(DRK::Domain, dom_str.clone());
+                                emit_literal_load(&mut code, &literals, 10, key_dom);
                             } else {
                                 let r_dom = src_reg(domain, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_dom, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r_dom, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_UNREGISTER_DOMAIN);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_UNREGISTER_DOMAIN);
                         }
                         Instr::UnregisterAccount { account } => {
                             if let Some(acc_str) = string_map.get(&(func_idx, *account)) {
-                                let key_acc = DataKey(DataKind::Account, acc_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_acc);
+                                let key_acc = DataKey::Pointer(DRK::Account, acc_str.clone());
+                                emit_literal_load(&mut code, &literals, 10, key_acc);
                             } else {
                                 let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_UNREGISTER_ACCOUNT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_UNREGISTER_ACCOUNT);
                         }
                         Instr::RegisterAccount { account } => {
                             if let Some(acc_str) = string_map.get(&(func_idx, *account)) {
-                                let key_acc = DataKey(DataKind::Account, acc_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_acc);
+                                let key_acc = DataKey::Pointer(DRK::Account, acc_str.clone());
+                                emit_literal_load(&mut code, &literals, 10, key_acc);
                             } else {
                                 let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_REGISTER_ACCOUNT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_REGISTER_ACCOUNT);
                         }
                         Instr::AddSignatory { account, signatory }
                         | Instr::RemoveSignatory { account, signatory } => {
                             if let Some(acc_str) = string_map.get(&(func_idx, *account)) {
-                                let key_acc = DataKey(DataKind::Account, acc_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_acc);
+                                let key_acc = DataKey::Pointer(DRK::Account, acc_str.clone());
+                                emit_literal_load(&mut code, &literals, 10, key_acc);
                             } else {
                                 let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             if let Some(json) = string_map.get(&(func_idx, *signatory)) {
-                                let key_json = DataKey(DataKind::Json, json.clone());
-                                emit_literal_load(&mut code, &fixups, 11, key_json);
+                                let key_json = DataKey::Pointer(DRK::Json, json.clone());
+                                emit_literal_load(&mut code, &literals, 11, key_json);
                             } else {
                                 let r = src_reg(signatory, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             let syscall = match instr {
                                 Instr::AddSignatory { .. } => syscalls::SYSCALL_ADD_SIGNATORY,
                                 _ => syscalls::SYSCALL_REMOVE_SIGNATORY,
                             };
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                         }
                         Instr::SetAccountQuorum { account, quorum } => {
                             if let Some(acc_str) = string_map.get(&(func_idx, *account)) {
-                                let key_acc = DataKey(DataKind::Account, acc_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_acc);
+                                let key_acc = DataKey::Pointer(DRK::Account, acc_str.clone());
+                                emit_literal_load(&mut code, &literals, 10, key_acc);
                             } else {
                                 let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             let r_quorum = src_reg(quorum, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, r_quorum, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, r_quorum, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_SET_ACCOUNT_QUORUM);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SET_ACCOUNT_QUORUM);
                         }
                         Instr::UnregisterAsset { asset } => {
-                            load_pointer(asset, 10, scratch1, DataKind::AssetDef, &mut code)?;
+                            load_pointer(asset, 10, scratch1, DRK::AssetDef, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_UNREGISTER_ASSET);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_UNREGISTER_ASSET);
                         }
                         Instr::TransferDomain { domain, to } => {
                             // Load domain into x10 and publish; keep a copy in x12
                             if let Some(dom_str) = string_map.get(&(func_idx, *domain)) {
-                                let key_dom = DataKey(DataKind::Domain, dom_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_dom);
+                                let key_dom = DataKey::Pointer(DRK::Domain, dom_str.clone());
+                                emit_literal_load(&mut code, &literals, 10, key_dom);
                             } else {
                                 let r_dom = src_reg(domain, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_dom, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r_dom, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?); // x12 = x10
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?); // x12 = x10
                             // Load 'to' AccountId into x11
                             if let Some(to_str) = string_map.get(&(func_idx, *to)) {
-                                let key_to = DataKey(DataKind::Account, to_str.clone());
-                                emit_literal_load(&mut code, &fixups, 11, key_to);
+                                let key_to = DataKey::Pointer(DRK::Account, to_str.clone());
+                                emit_literal_load(&mut code, &literals, 11, key_to);
                             } else {
                                 let r_to = src_reg(to, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_to, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, r_to, 0)?);
                             }
                             // Publish 'to' TLV: x10 <- x11; publish; x11 <- x10
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
                             // Restore domain pointer: x10 <- x12
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             // SCALL transfer
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_TRANSFER_DOMAIN);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_TRANSFER_DOMAIN);
                         }
                         Instr::RegisterPeer { json } => {
                             // r10 = &Json
-                            load_pointer(json, 10, scratch1, DataKind::Json, &mut code)?;
+                            load_pointer(json, 10, scratch1, DRK::Json, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_REGISTER_PEER);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_REGISTER_PEER);
                         }
                         Instr::UnregisterPeer { json } => {
-                            load_pointer(json, 10, scratch1, DataKind::Json, &mut code)?;
+                            load_pointer(json, 10, scratch1, DRK::Json, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_UNREGISTER_PEER);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_UNREGISTER_PEER);
                         }
                         Instr::CreateTrigger { json } => {
-                            load_pointer(json, 10, scratch1, DataKind::Json, &mut code)?;
+                            load_pointer(json, 10, scratch1, DRK::Json, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_CREATE_TRIGGER);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_CREATE_TRIGGER);
                         }
                         Instr::RemoveTrigger { name } => {
-                            load_pointer(name, 10, scratch1, DataKind::Name, &mut code)?;
+                            load_pointer(name, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_REMOVE_TRIGGER);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_REMOVE_TRIGGER);
                         }
                         Instr::SetTriggerEnabled { name, enabled } => {
-                            load_pointer(name, 10, scratch1, DataKind::Name, &mut code)?;
+                            load_pointer(name, 10, scratch1, DRK::Name, &mut code)?;
                             // enabled value to r11
                             let r_en = src_reg(enabled, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, r_en, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, r_en, 0)?);
                             // Mirror name TLV
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_SET_TRIGGER_ENABLED);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SET_TRIGGER_ENABLED);
                         }
                         Instr::CreateRole { name, json } => {
                             // r10 = &Name, r11 = &Json
-                            load_pointer(name, 10, scratch1, DataKind::Name, &mut code)?;
-                            load_pointer(json, 11, scratch2, DataKind::Json, &mut code)?;
+                            load_pointer(name, 10, scratch1, DRK::Name, &mut code)?;
+                            load_pointer(json, 11, scratch2, DRK::Json, &mut code)?;
                             code.extend_from_slice(&publish_tlv); // r10
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_CREATE_ROLE);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_CREATE_ROLE);
                         }
                         Instr::DeleteRole { name } => {
-                            load_pointer(name, 10, scratch1, DataKind::Name, &mut code)?;
+                            load_pointer(name, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_DELETE_ROLE);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_DELETE_ROLE);
                         }
                         Instr::GrantRole { account, name }
                         | Instr::RevokeRole { account, name } => {
                             // r10=&AccountId, r11=&Name
-                            load_pointer(account, 10, scratch1, DataKind::Account, &mut code)?;
-                            load_pointer(name, 11, scratch2, DataKind::Name, &mut code)?;
+                            load_pointer(account, 10, scratch1, DRK::Account, &mut code)?;
+                            load_pointer(name, 11, scratch2, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv); // r10
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             let num = match instr {
                                 Instr::GrantRole { .. } => syscalls::SYSCALL_GRANT_ROLE,
                                 _ => syscalls::SYSCALL_REVOKE_ROLE,
                             };
-                            push_syscall_imm8(&mut code, num);
+                            push_syscall(isa, &mut code, num);
                         }
                         Instr::GrantPermission { account, token }
                         | Instr::RevokePermission { account, token } => {
                             // r10 = &AccountId; r11 = &Name or &Json
-                            load_pointer(account, 10, scratch1, DataKind::Account, &mut code)?;
+                            load_pointer(account, 10, scratch1, DRK::Account, &mut code)?;
                             // token pointer
                             if let Some(nm) = string_map.get(&(func_idx, *token)) {
                                 // Assume Name unless starts with '{' then Json
                                 let dk = if nm.starts_with("{") {
-                                    DataKey(DataKind::Json, nm.clone())
+                                    DataKey::Pointer(DRK::Json, nm.clone())
                                 } else {
-                                    DataKey(DataKind::Name, nm.clone())
+                                    DataKey::Pointer(DRK::Name, nm.clone())
                                 };
-                                emit_literal_load(&mut code, &fixups, 11, dk);
+                                emit_literal_load(&mut code, &literals, 11, dk);
                             } else {
                                 let r = src_reg(token, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, r, 0)?);
                             }
                             // Mirror both
                             code.extend_from_slice(&publish_tlv); // r10
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             let num = match instr {
                                 Instr::GrantPermission { .. } => syscalls::SYSCALL_GRANT_PERMISSION,
                                 _ => syscalls::SYSCALL_REVOKE_PERMISSION,
                             };
-                            push_syscall_imm8(&mut code, num);
+                            push_syscall(isa, &mut code, num);
                         }
                         Instr::GrantContractPermission {
                             account,
@@ -5128,44 +5181,44 @@ impl Compiler {
                             permission,
                         } => {
                             // r10 = &AccountId; r11 = &Name containing the declared permission name.
-                            load_pointer(account, 10, scratch1, DataKind::Account, &mut code)?;
-                            load_pointer(permission, 11, scratch2, DataKind::Name, &mut code)?;
+                            load_pointer(account, 10, scratch1, DRK::Account, &mut code)?;
+                            load_pointer(permission, 11, scratch2, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             let number = match instr {
                                 Instr::GrantContractPermission { .. } => {
                                     syscalls::SYSCALL_GRANT_CONTRACT_PERMISSION
                                 }
                                 _ => syscalls::SYSCALL_REVOKE_CONTRACT_PERMISSION,
                             };
-                            push_syscall_imm8(&mut code, number);
+                            push_syscall(isa, &mut code, number);
                         }
                         Instr::ZkVerify { number, payload } => {
                             // Load/move payload pointer into x10
-                            load_pointer(payload, 10, scratch1, DataKind::NoritoBytes, &mut code)?;
+                            load_pointer(payload, 10, scratch1, DRK::NoritoBytes, &mut code)?;
                             // Mirror into INPUT to satisfy pointer‑ABI validation
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, *number);
+                            push_syscall(isa, &mut code, *number);
                             uses_zk = true;
                         }
                         Instr::ExecutionSummary { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_EXECUTION_SUMMARY);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_EXECUTION_SUMMARY);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::Alloc { dest, bytes } => {
                             let r = src_reg(bytes, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_ALLOC);
+                            push_word(&mut code, isa.encode_addi(10, r, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_ALLOC);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::GrowHeap { dest, bytes } => {
                             let r = src_reg(bytes, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_GROW_HEAP);
+                            push_word(&mut code, isa.encode_addi(10, r, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_GROW_HEAP);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::GetMerklePath {
@@ -5175,16 +5228,16 @@ impl Compiler {
                             root_output,
                         } => {
                             let address_reg = src_reg(address, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, address_reg, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, address_reg, 0)?);
                             let output_reg = src_reg(output, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, output_reg, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, output_reg, 0)?);
                             if let Some(root_output) = root_output {
                                 let root_reg = src_reg(root_output, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, root_reg, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, root_reg, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(12, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, 0, 0)?);
                             }
-                            push_syscall(&mut code, syscalls::SYSCALL_GET_MERKLE_PATH);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_GET_MERKLE_PATH);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::GetMerkleCompact {
@@ -5195,22 +5248,22 @@ impl Compiler {
                             root_output,
                         } => {
                             let address_reg = src_reg(address, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, address_reg, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, address_reg, 0)?);
                             let output_reg = src_reg(output, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, output_reg, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, output_reg, 0)?);
                             if let Some(max_depth) = max_depth {
                                 let depth_reg = src_reg(max_depth, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, depth_reg, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, depth_reg, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(12, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, 0, 0)?);
                             }
                             if let Some(root_output) = root_output {
                                 let root_reg = src_reg(root_output, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(13, root_reg, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, root_reg, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, 0, 0)?);
                             }
-                            push_syscall(&mut code, syscalls::SYSCALL_GET_MERKLE_COMPACT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_GET_MERKLE_COMPACT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::GetRegisterMerkleCompact {
@@ -5221,40 +5274,44 @@ impl Compiler {
                             root_output,
                         } => {
                             let index_reg = src_reg(register_index, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, index_reg, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, index_reg, 0)?);
                             let output_reg = src_reg(output, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, output_reg, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, output_reg, 0)?);
                             if let Some(max_depth) = max_depth {
                                 let depth_reg = src_reg(max_depth, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, depth_reg, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, depth_reg, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(12, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, 0, 0)?);
                             }
                             if let Some(root_output) = root_output {
                                 let root_reg = src_reg(root_output, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(13, root_reg, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, root_reg, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, 0, 0)?);
                             }
-                            push_syscall(&mut code, syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT);
+                            push_syscall(
+                                isa,
+                                &mut code,
+                                syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT,
+                            );
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::VerifyProof { dest, payload } => {
-                            load_pointer(payload, 10, scratch1, DataKind::NoritoBytes, &mut code)?;
+                            load_pointer(payload, 10, scratch1, DRK::NoritoBytes, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_VERIFY_PROOF);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_VERIFY_PROOF);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::PresentX509 { dest, payload } => {
                             // Public and internal `bytes` parameters use Blob carriers.
                             // The existing metered normalizer preserves the exact payload
                             // while supplying the bridge's required NoritoBytes pointer type.
-                            load_pointer(payload, 10, scratch1, DataKind::Blob, &mut code)?;
+                            load_pointer(payload, 10, scratch1, DRK::Blob, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
                             push_word(
                                 &mut code,
-                                encode_addi(
+                                isa.encode_addi(
                                     11,
                                     0,
                                     i16::try_from(
@@ -5263,7 +5320,8 @@ impl Compiler {
                                     .expect("X509 operation tag fits i16"),
                                 )?,
                             );
-                            push_syscall_imm8(
+                            push_syscall(
+                                isa,
                                 &mut code,
                                 syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
                             );
@@ -5271,58 +5329,82 @@ impl Compiler {
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::VendorExecuteInstruction { payload, kind } => {
-                            load_pointer(payload, 10, scratch1, DataKind::NoritoBytes, &mut code)?;
-                            // Mirror into INPUT to satisfy pointer‑ABI validation
+                            let kernel_call =
+                                !matches!(kind, ir::VendorInstructionKind::SubmitBallot);
+                            if kernel_call
+                                && self.opts.host_policy
+                                    != crate::SyscallPolicy::AbiV1RuntimeLifecycle
+                            {
+                                return Err("runtime obligation calls require iroha.ivm.runtime_lifecycle.v1".to_owned());
+                            }
+                            let carrier = if kernel_call {
+                                DRK::Blob
+                            } else {
+                                DRK::NoritoBytes
+                            };
+                            load_pointer(payload, 10, scratch1, carrier, &mut code)?;
+                            // Preserve bytes while giving the tagged bridge its required carrier.
                             code.extend_from_slice(&publish_tlv);
+                            if kernel_call {
+                                push_syscall(
+                                    isa,
+                                    &mut code,
+                                    syscalls::SYSCALL_NORMALIZE_NORITO_BYTES,
+                                );
+                            }
                             let operation_tag = match kind {
                                 ir::VendorInstructionKind::SubmitBallot => {
                                     syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT
                                 }
+                                ir::VendorInstructionKind::RegisterRuntimeObligation => syscalls::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION,
+                                ir::VendorInstructionKind::CompleteRuntimeObligation => syscalls::SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION,
                             };
                             push_word(
                                 &mut code,
-                                encode_addi(
+                                isa.encode_addi(
                                     11,
                                     0,
                                     i16::try_from(operation_tag)
                                         .expect("instruction operation tag fits i16"),
                                 )?,
                             );
-                            push_syscall_imm8(
+                            push_syscall(
+                                isa,
                                 &mut code,
                                 syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
                             );
                         }
                         Instr::VendorExecuteQuery { dest, payload } => {
-                            load_pointer(payload, 10, scratch1, DataKind::NoritoBytes, &mut code)?;
+                            load_pointer(payload, 10, scratch1, DRK::NoritoBytes, &mut code)?;
                             // Mirror into INPUT to satisfy pointer‑ABI validation
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(
+                            push_syscall(
+                                isa,
                                 &mut code,
                                 syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY,
                             );
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::QueryExecuteNorito { dest, payload } => {
-                            load_pointer(payload, 10, scratch1, DataKind::NoritoBytes, &mut code)?;
+                            load_pointer(payload, 10, scratch1, DRK::NoritoBytes, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_QUERY_EXECUTE_NORITO);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_QUERY_EXECUTE_NORITO);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::QueryGet { dest, key, syscall } => {
                             let r = src_reg(key, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, *syscall);
+                            push_syscall(isa, &mut code, *syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::CoreQueryGet { dest, key, entity } => {
                             let rkey = src_reg(key, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, rkey, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, rkey, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            emit_addi(&mut code, 10, 0, entity.as_u64() as i64);
-                            push_syscall(&mut code, syscalls::SYSCALL_CORE_QUERY_GET);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            emit_addi(isa, &mut code, 10, 0, entity.as_u64() as i64);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_CORE_QUERY_GET);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::CoreQueryPage {
@@ -5339,28 +5421,28 @@ impl Compiler {
                                     &mut code,
                                 )?;
                                 code.extend_from_slice(&publish_tlv);
-                                push_word(&mut code, encode_addi(13, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, 10, 0)?);
                             } else {
                                 emit_values_to_syscall_registers(&[*offset, *limit], &mut code)?;
-                                push_word(&mut code, encode_addi(12, 11, 0)?);
-                                push_word(&mut code, encode_addi(11, 10, 0)?);
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, 11, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, 0, 0)?);
                             }
-                            emit_addi(&mut code, 10, 0, entity.as_u64() as i64);
-                            push_word(&mut code, encode_addi(14, 0, 0)?);
-                            push_word(&mut code, encode_addi(15, 0, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_CORE_QUERY_PAGE);
+                            emit_addi(isa, &mut code, 10, 0, entity.as_u64() as i64);
+                            push_word(&mut code, isa.encode_addi(14, 0, 0)?);
+                            push_word(&mut code, isa.encode_addi(15, 0, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_CORE_QUERY_PAGE);
                             // Preserve both syscall results before assigning
                             // allocator-selected destinations: either result
                             // may itself be allocated to r10 or r11.
-                            push_word(&mut code, encode_addi(scratch1, 10, 0)?);
-                            push_word(&mut code, encode_addi(scratch2, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(scratch1, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(scratch2, 11, 0)?);
                             let (items_reg, items_spilled, items_imm) = dst_reg(items_dest);
-                            push_word(&mut code, encode_addi(items_reg, scratch1, 0)?);
+                            push_word(&mut code, isa.encode_addi(items_reg, scratch1, 0)?);
                             spill_back(items_dest, items_reg, items_spilled, items_imm, &mut code)?;
                             let (offset_reg, offset_spilled, offset_imm) =
                                 dst_reg(next_offset_dest);
-                            push_word(&mut code, encode_addi(offset_reg, scratch2, 0)?);
+                            push_word(&mut code, isa.encode_addi(offset_reg, scratch2, 0)?);
                             spill_back(
                                 next_offset_dest,
                                 offset_reg,
@@ -5374,15 +5456,15 @@ impl Compiler {
                             account,
                             asset,
                         } => {
-                            load_pointer(account, 10, scratch1, DataKind::Account, &mut code)?;
-                            load_pointer(asset, 11, scratch2, DataKind::AssetDef, &mut code)?;
+                            load_pointer(account, 10, scratch1, DRK::Account, &mut code)?;
+                            load_pointer(asset, 11, scratch2, DRK::AssetDef, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_GET_ACCOUNT_BALANCE);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_GET_ACCOUNT_BALANCE);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::GetPublicInput { dest, key } => {
@@ -5392,50 +5474,50 @@ impl Compiler {
                             {
                                 emit_literal_load(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     10,
-                                    DataKey(DataKind::Name, raw_key.clone()),
+                                    DataKey::Pointer(DRK::Name, raw_key.clone()),
                                 );
                             } else {
                                 let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_GET_PUBLIC_INPUT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_GET_PUBLIC_INPUT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::GetPrivateInput { dest, index, kind } => {
                             uses_zk = true;
                             let r = src_reg(index, scratch1, &mut code)?;
-                            emit_get_private_input_arguments(&mut code, r, *kind, scratchd)?;
-                            push_syscall(&mut code, syscalls::SYSCALL_GET_PRIVATE_INPUT);
+                            emit_get_private_input_arguments(isa, &mut code, r, *kind, scratchd)?;
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_GET_PRIVATE_INPUT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::CommitOutput => {
-                            push_syscall(&mut code, syscalls::SYSCALL_COMMIT_OUTPUT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_COMMIT_OUTPUT);
                         }
                         Instr::SmartContractLifecycle { payload, syscall } => {
-                            load_pointer(payload, 10, scratch1, DataKind::NoritoBytes, &mut code)?;
+                            load_pointer(payload, 10, scratch1, DRK::NoritoBytes, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, *syscall);
+                            push_syscall(isa, &mut code, *syscall);
                         }
 
                         Instr::ZkRootsGet { dest, payload }
                         | Instr::ZkVoteGetTally { dest, payload } => {
-                            load_pointer(payload, 10, scratch1, DataKind::NoritoBytes, &mut code)?;
+                            load_pointer(payload, 10, scratch1, DRK::NoritoBytes, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             let syscall = match instr {
                                 Instr::ZkRootsGet { .. } => syscalls::SYSCALL_ZK_ROOTS_GET,
                                 Instr::ZkVoteGetTally { .. } => syscalls::SYSCALL_ZK_VOTE_GET_TALLY,
                                 _ => unreachable!(),
                             };
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::VrfEpochSeed { dest, epoch } => {
                             let epoch = src_reg(epoch, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, epoch, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_VRF_EPOCH_SEED);
+                            push_word(&mut code, isa.encode_addi(10, epoch, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_VRF_EPOCH_SEED);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::SoracloudHostCall {
@@ -5444,16 +5526,17 @@ impl Compiler {
                             syscall,
                         } => {
                             let r = src_reg(request, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, *syscall);
+                            push_syscall(isa, &mut code, *syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::SubscriptionBill => {
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_SUBSCRIPTION_BILL);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SUBSCRIPTION_BILL);
                         }
                         Instr::SubscriptionRecordUsage => {
-                            push_syscall_imm8(
+                            push_syscall(
+                                isa,
                                 &mut code,
                                 syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
                             );
@@ -5539,9 +5622,9 @@ impl Compiler {
                                     })?;
                             // Store as NoritoBytes in data and emit load into dest
                             let hex_payload = hex::encode(bytes);
-                            let key = DataKey(DataKind::NoritoBytes, hex_payload);
+                            let key = DataKey::Pointer(DRK::NoritoBytes, hex_payload);
                             let (rd, spilled, imm) = dst_reg(dest);
-                            emit_literal_load(&mut code, &fixups, rd, key);
+                            emit_literal_load(&mut code, &literals, rd, key);
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::RegisterAsset {
@@ -5552,25 +5635,25 @@ impl Compiler {
                             owning_domain,
                         } => {
                             if let Some(asset_str) = string_map.get(&(func_idx, *asset)) {
-                                let key_asset = DataKey(DataKind::AssetDef, asset_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_asset);
+                                let key_asset = DataKey::Pointer(DRK::AssetDef, asset_str.clone());
+                                emit_literal_load(&mut code, &literals, 10, key_asset);
                             } else {
                                 let r_asset = src_reg(asset, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_asset, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r_asset, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(15, 10, 0)?);
-                            load_pointer(owning_domain, 10, scratch1, DataKind::Domain, &mut code)?;
+                            push_word(&mut code, isa.encode_addi(15, 10, 0)?);
+                            load_pointer(owning_domain, 10, scratch1, DRK::Domain, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(14, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 15, 0)?);
+                            push_word(&mut code, isa.encode_addi(14, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 15, 0)?);
                             let r_name = src_reg(name, scratch1, &mut code)?;
                             let r_spec = src_reg(spec, scratch2, &mut code)?;
                             let r_mint = src_reg(mintable, scratchd, &mut code)?;
-                            push_word(&mut code, encode_addi(11, r_name, 0)?);
-                            push_word(&mut code, encode_addi(12, r_spec, 0)?);
-                            push_word(&mut code, encode_addi(13, r_mint, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_REGISTER_ASSET);
+                            push_word(&mut code, isa.encode_addi(11, r_name, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, r_spec, 0)?);
+                            push_word(&mut code, isa.encode_addi(13, r_mint, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_REGISTER_ASSET);
                         }
                         Instr::TransferAsset {
                             from,
@@ -5580,51 +5663,45 @@ impl Compiler {
                             dataspace,
                         } => {
                             // Pointer-ABI: accept literal pointers (from string_map) or runtime pointers.
-                            load_pointer(from, 10, scratch2, DataKind::Account, &mut code)?;
-                            load_pointer(to, 11, scratch2, DataKind::Account, &mut code)?;
-                            load_pointer(asset, 12, scratch2, DataKind::AssetDef, &mut code)?;
+                            load_pointer(from, 10, scratch2, DRK::Account, &mut code)?;
+                            load_pointer(to, 11, scratch2, DRK::Account, &mut code)?;
+                            load_pointer(asset, 12, scratch2, DRK::AssetDef, &mut code)?;
                             if let Some(key) = quantity_literal_data_key(
                                 func_idx,
                                 *amount,
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 13, key);
+                                emit_literal_load(&mut code, &literals, 13, key);
                             } else {
                                 let r_amt = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(13, r_amt, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, r_amt, 0)?);
                             }
-                            load_pointer(
-                                dataspace,
-                                14,
-                                scratch2,
-                                DataKind::DataSpaceId,
-                                &mut code,
-                            )?;
+                            load_pointer(dataspace, 14, scratch2, DRK::DataSpaceId, &mut code)?;
                             // Mirror TLVs for r10, r11, r12, r14 into INPUT.
                             // r10
                             code.extend_from_slice(&publish_tlv);
                             // Preserve the `from` account TLV pointer (x15) before x10 gets reused.
-                            push_word(&mut code, encode_addi(15, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(15, 10, 0)?);
                             // r11
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
                             // r12
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
                             // r13 (amount)
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 13, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(13, 10, 0)?);
                             // r14 (dataspace)
-                            push_word(&mut code, encode_addi(10, 14, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 14, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(14, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(14, 10, 0)?);
                             // Restore `from` pointer into r10 before issuing the syscall
-                            push_word(&mut code, encode_addi(10, 15, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_TRANSFER_ASSET_SCOPED);
+                            push_word(&mut code, isa.encode_addi(10, 15, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_TRANSFER_ASSET_SCOPED);
                         }
                         Instr::TransferBatchAsset {
                             from,
@@ -5632,33 +5709,33 @@ impl Compiler {
                             asset,
                             amount,
                         } => {
-                            load_pointer(from, 10, scratch2, DataKind::Account, &mut code)?;
-                            load_pointer(to, 11, scratch2, DataKind::Account, &mut code)?;
-                            load_pointer(asset, 12, scratch2, DataKind::AssetDef, &mut code)?;
+                            load_pointer(from, 10, scratch2, DRK::Account, &mut code)?;
+                            load_pointer(to, 11, scratch2, DRK::Account, &mut code)?;
+                            load_pointer(asset, 12, scratch2, DRK::AssetDef, &mut code)?;
                             if let Some(key) = quantity_literal_data_key(
                                 func_idx,
                                 *amount,
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 13, key);
+                                emit_literal_load(&mut code, &literals, 13, key);
                             } else {
                                 let r_amt = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(13, r_amt, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, r_amt, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(14, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(14, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 13, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 14, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_TRANSFER_V1);
+                            push_word(&mut code, isa.encode_addi(13, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 14, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_TRANSFER_V1);
                         }
                         Instr::EscrowOpenOffer {
                             escrow,
@@ -5666,43 +5743,43 @@ impl Compiler {
                             amount,
                             evidence_hashes,
                         } => {
-                            load_pointer(escrow, 10, scratch2, DataKind::Name, &mut code)?;
-                            load_pointer(asset, 11, scratch2, DataKind::AssetDef, &mut code)?;
+                            load_pointer(escrow, 10, scratch2, DRK::Name, &mut code)?;
+                            load_pointer(asset, 11, scratch2, DRK::AssetDef, &mut code)?;
                             if let Some(key) = quantity_literal_data_key(
                                 func_idx,
                                 *amount,
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 12, key);
+                                emit_literal_load(&mut code, &literals, 12, key);
                             } else {
                                 let r_amount = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_amount, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, r_amount, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(14, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(14, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
                             if let Some(evidence_hashes) = evidence_hashes {
                                 let r_evidence = src_reg(evidence_hashes, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_evidence, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r_evidence, 0)?);
                                 code.extend_from_slice(&publish_tlv);
-                                push_word(&mut code, encode_addi(13, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, 10, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, 0, 0)?);
                             }
-                            push_word(&mut code, encode_addi(10, 14, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_ESCROW_OPEN_OFFER);
+                            push_word(&mut code, isa.encode_addi(10, 14, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_ESCROW_OPEN_OFFER);
                         }
                         Instr::EscrowAccept { escrow }
                         | Instr::EscrowMarkPaymentSent { escrow }
                         | Instr::EscrowRelease { escrow }
                         | Instr::EscrowCancel { escrow } => {
-                            load_pointer(escrow, 10, scratch1, DataKind::Name, &mut code)?;
+                            load_pointer(escrow, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             let syscall = match instr {
                                 Instr::EscrowAccept { .. } => syscalls::SYSCALL_ESCROW_ACCEPT,
@@ -5713,25 +5790,25 @@ impl Compiler {
                                 Instr::EscrowCancel { .. } => syscalls::SYSCALL_ESCROW_CANCEL,
                                 _ => unreachable!(),
                             };
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                         }
                         Instr::EscrowOpenDispute {
                             escrow,
                             evidence_hashes,
                         } => {
-                            load_pointer(escrow, 10, scratch1, DataKind::Name, &mut code)?;
+                            load_pointer(escrow, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             if let Some(evidence_hashes) = evidence_hashes {
-                                push_word(&mut code, encode_addi(14, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(14, 10, 0)?);
                                 let r_evidence = src_reg(evidence_hashes, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_evidence, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r_evidence, 0)?);
                                 code.extend_from_slice(&publish_tlv);
-                                push_word(&mut code, encode_addi(11, 10, 0)?);
-                                push_word(&mut code, encode_addi(10, 14, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, 14, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(11, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, 0, 0)?);
                             }
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_ESCROW_OPEN_DISPUTE);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_ESCROW_OPEN_DISPUTE);
                         }
                         Instr::EscrowResolveDispute {
                             escrow,
@@ -5745,10 +5822,10 @@ impl Compiler {
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 11, key);
+                                emit_literal_load(&mut code, &literals, 11, key);
                             } else {
                                 let r_buyer = src_reg(buyer_amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_buyer, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, r_buyer, 0)?);
                             }
                             if let Some(key) = quantity_literal_data_key(
                                 func_idx,
@@ -5756,74 +5833,52 @@ impl Compiler {
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 12, key);
+                                emit_literal_load(&mut code, &literals, 12, key);
                             } else {
                                 let r_seller = src_reg(seller_amount, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_seller, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, r_seller, 0)?);
                             }
-                            load_pointer(escrow, 10, scratch1, DataKind::Name, &mut code)?;
+                            load_pointer(escrow, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(14, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(14, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
                             if let Some(evidence_hashes) = evidence_hashes {
                                 let r_evidence = src_reg(evidence_hashes, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_evidence, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r_evidence, 0)?);
                                 code.extend_from_slice(&publish_tlv);
-                                push_word(&mut code, encode_addi(13, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, 10, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, 0, 0)?);
                             }
-                            push_word(&mut code, encode_addi(10, 14, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_ESCROW_RESOLVE_DISPUTE);
+                            push_word(&mut code, isa.encode_addi(10, 14, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_ESCROW_RESOLVE_DISPUTE);
                         }
                         Instr::TransferBatchBegin => {
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_TRANSFER_V1_BATCH_BEGIN);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_TRANSFER_V1_BATCH_BEGIN);
                         }
                         Instr::TransferBatchEnd => {
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_TRANSFER_V1_BATCH_END);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_TRANSFER_V1_BATCH_END);
                         }
                         Instr::CreateNftsForAllUsers => {
-                            push_syscall_imm8(
+                            push_syscall(
+                                isa,
                                 &mut code,
                                 syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
                             );
                         }
                         Instr::SetExecutionDepth { value } => {
                             let r_val = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r_val, 0)?);
-                            push_syscall_imm8(
+                            push_word(&mut code, isa.encode_addi(10, r_val, 0)?);
+                            push_syscall(
+                                isa,
                                 &mut code,
                                 syscalls::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH,
                             );
-                        }
-                        Instr::SetVl { value } => {
-                            let raw = int_const_map.get(&(func_idx, *value)).copied().ok_or_else(
-                                || {
-                                    let err =
-                                        "setvl expects a literal int in range 0..=255".to_string();
-                                    i18n::translate(self.lang, Message::SemanticError(&err))
-                                },
-                            )?;
-                            if !(0..=u8::MAX as i64).contains(&raw) {
-                                let err =
-                                    format!("setvl value must be in range 0..=255, got {raw}");
-                                return Err(i18n::translate(
-                                    self.lang,
-                                    Message::SemanticError(&err),
-                                ));
-                            }
-                            let word = encoding::wide::encode_rr(
-                                instruction::wide::crypto::SETVL,
-                                0,
-                                0,
-                                raw as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
                         }
                         Instr::SetAccountDetail {
                             account,
@@ -5837,157 +5892,160 @@ impl Compiler {
                             // key: Name::parse("k"), value: Json::parse("{}"))` where only key/value
                             // are literals and account is provided by the host.
                             // r10 = &AccountId
-                            load_pointer(account, 10, scratch1, DataKind::Account, &mut code)?;
+                            load_pointer(account, 10, scratch1, DRK::Account, &mut code)?;
                             // r11 = &Name
-                            load_pointer(key, 11, scratch2, DataKind::Name, &mut code)?;
+                            load_pointer(key, 11, scratch2, DRK::Name, &mut code)?;
                             // r12 = &Json
-                            load_pointer(value, 12, scratch1, DataKind::Json, &mut code)?;
+                            load_pointer(value, 12, scratch1, DRK::Json, &mut code)?;
                             // Mirror all three TLVs into INPUT to satisfy pointer‑ABI validation; preserve registers.
                             // Publish r10
                             code.extend_from_slice(&publish_tlv);
                             // Preserve the account TLV pointer in x13 for the final syscall
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(13, 10, 0)?);
                             // Publish r11: x10 <- x11; publish; x11 <- x10
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
                             // Publish r12: x10 <- x12; publish; x12 <- x10
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
                             // Restore account pointer into x10 before issuing the syscall
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_SET_ACCOUNT_DETAIL);
+                            push_word(&mut code, isa.encode_addi(10, 13, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SET_ACCOUNT_DETAIL);
                         }
                         Instr::CreateNft { nft, owner } => {
-                            load_pointer(nft, 10, scratch1, DataKind::NftId, &mut code)?;
-                            load_pointer(owner, 11, scratch2, DataKind::Account, &mut code)?;
+                            load_pointer(nft, 10, scratch1, DRK::NftId, &mut code)?;
+                            load_pointer(owner, 11, scratch2, DRK::Account, &mut code)?;
                             // Mirror TLVs into INPUT for r10 and r11
                             code.extend_from_slice(&publish_tlv); // r10
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_NFT_MINT_ASSET);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_NFT_MINT_ASSET);
                         }
                         Instr::SetNftData { nft, key, json } => {
                             // Load literals or move regs
                             let k_nft = string_map
                                 .get(&(func_idx, *nft))
-                                .map(|s| DataKey(DataKind::NftId, s.clone()));
+                                .map(|s| DataKey::Pointer(DRK::NftId, s.clone()));
                             let k_key = string_map
                                 .get(&(func_idx, *key))
-                                .map(|s| DataKey(DataKind::Name, s.clone()));
+                                .map(|s| DataKey::Pointer(DRK::Name, s.clone()));
                             let k_json = string_map
                                 .get(&(func_idx, *json))
-                                .map(|s| DataKey(DataKind::Json, s.clone()));
+                                .map(|s| DataKey::Pointer(DRK::Json, s.clone()));
                             if let Some(kn) = k_nft {
-                                emit_literal_load(&mut code, &fixups, 10, kn);
+                                emit_literal_load(&mut code, &literals, 10, kn);
                             } else {
                                 let r = src_reg(nft, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             if let Some(kk) = k_key {
-                                emit_literal_load(&mut code, &fixups, 11, kk);
+                                emit_literal_load(&mut code, &literals, 11, kk);
                             } else {
                                 let r = src_reg(key, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, r, 0)?);
                             }
                             if let Some(kj) = k_json {
-                                emit_literal_load(&mut code, &fixups, 12, kj);
+                                emit_literal_load(&mut code, &literals, 12, kj);
                             } else {
                                 let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(12, r, 0)?);
                             }
                             // Mirror all pointer arguments into INPUT.
                             code.extend_from_slice(&publish_tlv); // r10
-                            push_word(&mut code, encode_addi(scratch1, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(scratch1, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch1, 0)?);
-                            push_word(&mut code, encode_addi(11, scratch2, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, scratch1, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, scratch2, 0)?);
                             // SCALL
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_NFT_SET_METADATA);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_NFT_SET_METADATA);
                         }
                         Instr::BurnNft { nft } => {
-                            load_pointer(nft, 10, scratch1, DataKind::NftId, &mut code)?;
+                            load_pointer(nft, 10, scratch1, DRK::NftId, &mut code)?;
                             // Mirror into INPUT
                             code.extend_from_slice(&publish_tlv);
                             // SCALL
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_NFT_BURN_ASSET);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_NFT_BURN_ASSET);
                         }
                         Instr::TransferNft { from, nft, to } => {
-                            load_pointer(from, 10, scratch1, DataKind::Account, &mut code)?;
-                            load_pointer(nft, 11, scratch2, DataKind::NftId, &mut code)?;
-                            load_pointer(to, 12, scratchd, DataKind::Account, &mut code)?;
+                            load_pointer(from, 10, scratch1, DRK::Account, &mut code)?;
+                            load_pointer(nft, 11, scratch2, DRK::NftId, &mut code)?;
+                            load_pointer(to, 12, scratchd, DRK::Account, &mut code)?;
                             // Mirror TLVs into INPUT for r10, r11, r12
                             code.extend_from_slice(&publish_tlv); // r10
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(13, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 12, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_NFT_TRANSFER_ASSET);
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, 13, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_NFT_TRANSFER_ASSET);
                         }
                         Instr::DataRef { .. } => {
-                            // No code emitted; data is accessed at use sites via fixups.
+                            // No code emitted; data is accessed at use sites by indexed loads.
                         }
                         Instr::GetAuthority { dest } => {
                             // Request host to provide a pointer to the authority AccountId in x10
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_GET_AUTHORITY);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_GET_AUTHORITY);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::SysvarAuthority { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_AUTHORITY);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SYSVAR_AUTHORITY);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::CurrentTimeMs { dest } => {
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_CURRENT_TIME_MS);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_CURRENT_TIME_MS);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::BlockHeight { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::BlockTimeMs { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::ChainId { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_CHAIN_ID);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SYSVAR_CHAIN_ID);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::ContractAddress { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::Entrypoint { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_ENTRYPOINT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SYSVAR_ENTRYPOINT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::ResolveAccountAlias { dest, alias } => {
-                            load_pointer(alias, 10, scratch1, DataKind::Blob, &mut code)?;
+                            load_pointer(alias, 10, scratch1, DRK::Blob, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::GetTriggerEvent { dest } => {
                             emit_literal_load(
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 10,
-                                DataKey(DataKind::Name, TRIGGER_EVENT_PUBLIC_INPUT_KEY.to_string()),
+                                DataKey::Pointer(
+                                    DRK::Name,
+                                    TRIGGER_EVENT_PUBLIC_INPUT_KEY.to_string(),
+                                ),
                             );
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_GET_PUBLIC_INPUT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_GET_PUBLIC_INPUT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::CallContract {
@@ -5998,14 +6056,15 @@ impl Compiler {
                             argument_words,
                             ..
                         } => {
-                            load_pointer(contract, 10, scratch1, DataKind::Blob, &mut code)?;
-                            load_pointer(binding, 11, scratch1, DataKind::NoritoBytes, &mut code)?;
+                            load_pointer(contract, 10, scratch1, DRK::Blob, &mut code)?;
+                            load_pointer(binding, 11, scratch1, DRK::NoritoBytes, &mut code)?;
                             let table = src_reg(payload, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(12, table, 0)?);
-                            emit_i64_literal_load(&mut code, &fixups, 13, *argument_words as i64);
+                            push_word(&mut code, isa.encode_addi(12, table, 0)?);
+                            emit_i64_literal_load(&mut code, &literals, 13, *argument_words as i64);
                             emit_bounded_add(
+                                isa,
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 14,
                                 sp,
                                 frame.outgoing_result_base as i64,
@@ -6013,16 +6072,17 @@ impl Compiler {
                             )?;
                             emit_i64_literal_load(
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 15,
                                 dests.len().max(1) as i64,
                             );
-                            push_syscall(&mut code, syscalls::SYSCALL_CALL_CONTRACT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_CALL_CONTRACT);
                             for (index, destination) in dests.iter().enumerate() {
                                 let (rd, spilled, imm) = dst_reg(destination);
                                 emit_load64(
+                                    isa,
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     rd,
                                     sp,
                                     (frame.outgoing_result_base + index * 8) as i64,
@@ -6046,10 +6106,8 @@ impl Compiler {
                             ..
                         } => {
                             let destinations = match instr {
-                                Instr::InvokeEntrypointAs { dest, .. } => {
-                                    dest.iter().copied().collect::<Vec<_>>()
-                                }
-                                Instr::InvokeEntrypointAsMulti { dests, .. } => dests.clone(),
+                                Instr::InvokeEntrypointAs { dest, .. } => dest.as_slice(),
+                                Instr::InvokeEntrypointAsMulti { dests, .. } => dests.as_slice(),
                                 _ => unreachable!("test invocation selected above"),
                             };
                             let result_words = destinations.len().max(1);
@@ -6059,32 +6117,35 @@ impl Compiler {
                                 );
                             }
                             if let Some(actor) = actor {
-                                load_pointer(actor, 10, scratch1, DataKind::Blob, &mut code)?;
+                                load_pointer(actor, 10, scratch1, DRK::Blob, &mut code)?;
                             } else {
-                                push_word(&mut code, encode_addi(10, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, 0, 0)?);
                             }
-                            load_pointer(entrypoint, 11, scratch1, DataKind::Blob, &mut code)?;
+                            load_pointer(entrypoint, 11, scratch1, DRK::Blob, &mut code)?;
                             let rs_payload = src_reg(payload, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(12, rs_payload, 0)?);
-                            emit_i64_literal_load(&mut code, &fixups, 13, *argument_words as i64);
+                            push_word(&mut code, isa.encode_addi(12, rs_payload, 0)?);
+                            emit_i64_literal_load(&mut code, &literals, 13, *argument_words as i64);
                             emit_bounded_add(
+                                isa,
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 14,
                                 sp,
                                 frame.outgoing_result_base as i64,
                                 LITERAL_SHIFT_REG,
                             )?;
-                            emit_i64_literal_load(&mut code, &fixups, 15, result_words as i64);
+                            emit_i64_literal_load(&mut code, &literals, 15, result_words as i64);
                             push_syscall(
+                                isa,
                                 &mut code,
                                 syscalls::SYSCALL_KOTO_TEST_INVOKE_ENTRYPOINT_AS,
                             );
                             for (index, destination) in destinations.iter().enumerate() {
                                 let (rd, spilled, imm) = dst_reg(destination);
                                 emit_load64(
+                                    isa,
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     rd,
                                     sp,
                                     (frame.outgoing_result_base + index * 8) as i64,
@@ -6100,23 +6161,31 @@ impl Compiler {
                             argument_words,
                             expectation,
                         } => {
-                            load_pointer(actor, 10, scratch1, DataKind::Blob, &mut code)?;
-                            load_pointer(entrypoint, 11, scratch1, DataKind::Blob, &mut code)?;
+                            load_pointer(actor, 10, scratch1, DRK::Blob, &mut code)?;
+                            load_pointer(entrypoint, 11, scratch1, DRK::Blob, &mut code)?;
                             let rs_payload = src_reg(payload, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(12, rs_payload, 0)?);
-                            emit_i64_literal_load(&mut code, &fixups, 13, *argument_words as i64);
-                            load_pointer(expectation, 14, scratch1, DataKind::Blob, &mut code)?;
-                            push_word(&mut code, encode_addi(15, 0, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_KOTO_TEST_EXPECT_REJECT_AS);
+                            push_word(&mut code, isa.encode_addi(12, rs_payload, 0)?);
+                            emit_i64_literal_load(&mut code, &literals, 13, *argument_words as i64);
+                            load_pointer(expectation, 14, scratch1, DRK::Blob, &mut code)?;
+                            push_word(&mut code, isa.encode_addi(15, 0, 0)?);
+                            push_syscall(
+                                isa,
+                                &mut code,
+                                syscalls::SYSCALL_KOTO_TEST_EXPECT_REJECT_AS,
+                            );
                         }
                         Instr::ActorAccount { dest, actor } => {
-                            load_pointer(actor, 10, scratch1, DataKind::Blob, &mut code)?;
-                            push_syscall(&mut code, syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT);
+                            load_pointer(actor, 10, scratch1, DRK::Blob, &mut code)?;
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::ActorPublicKey { dest, actor } => {
-                            load_pointer(actor, 10, scratch1, DataKind::Blob, &mut code)?;
-                            push_syscall(&mut code, syscalls::SYSCALL_KOTO_TEST_ACTOR_PUBLIC_KEY);
+                            load_pointer(actor, 10, scratch1, DRK::Blob, &mut code)?;
+                            push_syscall(
+                                isa,
+                                &mut code,
+                                syscalls::SYSCALL_KOTO_TEST_ACTOR_PUBLIC_KEY,
+                            );
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::ActorSign {
@@ -6124,24 +6193,24 @@ impl Compiler {
                             actor,
                             message,
                         } => {
-                            load_pointer(actor, 10, scratch1, DataKind::Blob, &mut code)?;
+                            load_pointer(actor, 10, scratch1, DRK::Blob, &mut code)?;
                             if let Some(message_raw) = string_map.get(&(func_idx, *message)) {
                                 if let Some(kind) = dataref_kind_map.get(&(func_idx, *message)) {
                                     emit_literal_load(
                                         &mut code,
-                                        &fixups,
+                                        &literals,
                                         11,
                                         literal_data_key(message, *kind, message_raw),
                                     );
                                 } else {
                                     let rs_message = src_reg(message, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(11, rs_message, 0)?);
+                                    push_word(&mut code, isa.encode_addi(11, rs_message, 0)?);
                                 }
                             } else {
                                 let rs_message = src_reg(message, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, rs_message, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, rs_message, 0)?);
                             }
-                            push_syscall(&mut code, syscalls::SYSCALL_KOTO_TEST_ACTOR_SIGN);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_KOTO_TEST_ACTOR_SIGN);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::Call { callee, args, .. }
@@ -6151,7 +6220,7 @@ impl Compiler {
                                 .ok_or_else(|| format!("missing call signature for `{callee}`"))?;
                             // Consume every argument before staging descriptor registers. Table
                             // scratch is disjoint from spills and is reused for each loop call.
-                            let mut argument_window = StackTableWindow::new(scratchd);
+                            let mut argument_window = StackTableWindow::new(isa, scratchd);
                             for (index, value) in args.iter().enumerate() {
                                 let source = if let Some(kind) =
                                     dataref_kind_map.get(&(func_idx, *value)).copied()
@@ -6159,7 +6228,7 @@ impl Compiler {
                                 {
                                     emit_literal_load(
                                         &mut code,
-                                        &fixups,
+                                        &literals,
                                         scratch1,
                                         literal_data_key(value, kind, literal),
                                     );
@@ -6169,12 +6238,13 @@ impl Compiler {
                                 };
                                 let (table_base, table_offset) = argument_window.address(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     frame.outgoing_argument_base + index * 8,
                                 )?;
                                 emit_store64(
+                                    isa,
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     table_base,
                                     source,
                                     table_offset,
@@ -6182,21 +6252,23 @@ impl Compiler {
                                 )?;
                             }
                             if args.is_empty() {
-                                push_word(&mut code, encode_addi(10, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, 0, 0)?);
                             } else {
                                 emit_bounded_add(
+                                    isa,
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     10,
                                     sp,
                                     frame.outgoing_argument_base as i64,
                                     LITERAL_SHIFT_REG,
                                 )?;
                             }
-                            emit_i64_literal_load(&mut code, &fixups, 11, args.len() as i64);
+                            emit_i64_literal_load(&mut code, &literals, 11, args.len() as i64);
                             emit_bounded_add(
+                                isa,
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 12,
                                 sp,
                                 frame.outgoing_result_base as i64,
@@ -6204,17 +6276,15 @@ impl Compiler {
                             )?;
                             emit_i64_literal_load(
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 13,
                                 signature.result_word_count() as i64,
                             );
                             let at = reserve_word(&mut code);
                             call_fixups.push((at, callee.clone(), func.name.clone()));
                             let destinations = match instr {
-                                Instr::Call { dest, .. } => {
-                                    dest.iter().copied().collect::<Vec<_>>()
-                                }
-                                Instr::CallMulti { dests, .. } => dests.clone(),
+                                Instr::Call { dest, .. } => dest.as_slice(),
+                                Instr::CallMulti { dests, .. } => dests.as_slice(),
                                 _ => unreachable!("call instruction selected above"),
                             };
                             if !destinations.is_empty()
@@ -6224,17 +6294,18 @@ impl Compiler {
                                     "call to `{callee}` has an inconsistent result table"
                                 ));
                             }
-                            let mut result_window = StackTableWindow::new(scratch1);
+                            let mut result_window = StackTableWindow::new(isa, scratch1);
                             for (index, destination) in destinations.iter().enumerate() {
                                 let (rd, spilled, imm) = dst_reg(destination);
                                 let (table_base, table_offset) = result_window.address(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     frame.outgoing_result_base + index * 8,
                                 )?;
                                 emit_load64(
+                                    isa,
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     rd,
                                     table_base,
                                     table_offset,
@@ -6243,33 +6314,13 @@ impl Compiler {
                                 spill_back(destination, rd, spilled, imm, &mut code)?;
                             }
                         }
-                        Instr::Poseidon6 { dest, args } => {
-                            uses_zk = true;
-                            // POSEIDON6 consumes one canonical six-register window.
-                            // Register allocation treats this instruction as an ABI
-                            // clobber, so every operand remains in a preserved home while
-                            // this fixed window is staged.
-                            let rs_base = regalloc::RET_REG as u8;
-                            for (offset, arg) in args.iter().enumerate() {
-                                let target = rs_base
-                                    + u8::try_from(offset)
-                                        .expect("POSEIDON6 register offset fits in u8");
-                                let source = src_reg(arg, scratch1, &mut code)?;
-                                if source != target {
-                                    push_word(&mut code, encode_addi(target, source, 0)?);
-                                }
-                            }
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encoding::wide::encode_poseidon6(rd, rs_base));
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
                         Instr::Sm3Hash { dest, message }
                         | Instr::Sha256Hash { dest, message }
                         | Instr::Sha3Hash { dest, message }
                         | Instr::Blake2b256Hash { dest, message }
                         | Instr::Keccak256Hash { dest, message }
                         | Instr::IrohaHash { dest, message } => {
-                            load_pointer(message, 10, scratch1, DataKind::Blob, &mut code)?;
+                            load_pointer(message, 10, scratch1, DRK::Blob, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             let syscall = match instr {
                                 Instr::Sm3Hash { .. } => syscalls::SYSCALL_SM3_HASH,
@@ -6280,7 +6331,7 @@ impl Compiler {
                                 Instr::IrohaHash { .. } => syscalls::SYSCALL_IROHA_HASH,
                                 _ => unreachable!(),
                             };
-                            push_syscall_imm8(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::Sm2Verify {
@@ -6292,35 +6343,32 @@ impl Compiler {
                         } => {
                             let load_blob_into_x10 =
                                 |code: &mut Vec<u8>,
-                                 fixups: &LiteralFixups,
+                                 literals: &LiteralPool,
                                  temp: &ir::Temp|
                                  -> Result<(), String> {
                                     if let Some(bytes) = string_map.get(&(func_idx, *temp)) {
                                         let key =
                                             literal_data_key(temp, ir::DataRefKind::Blob, bytes);
-                                        emit_literal_load(code, fixups, 10, key);
+                                        emit_literal_load(code, literals, 10, key);
                                     } else {
                                         let rs = src_reg(temp, scratch1, code)?;
-                                        push_word(code, encode_addi(10, rs, 0)?);
+                                        push_word(code, isa.encode_addi(10, rs, 0)?);
                                     }
                                     code.extend_from_slice(&publish_tlv);
                                     Ok(())
                                 };
-                            load_blob_into_x10(&mut code, &fixups, signature)?;
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            load_blob_into_x10(&mut code, &fixups, public_key)?;
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            load_blob_into_x10(&mut code, &literals, signature)?;
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            load_blob_into_x10(&mut code, &literals, public_key)?;
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
                             if let Some(dist) = distid {
-                                load_blob_into_x10(&mut code, &fixups, dist)?;
-                                push_word(&mut code, encode_addi(13, 10, 0)?);
+                                load_blob_into_x10(&mut code, &literals, dist)?;
+                                push_word(&mut code, isa.encode_addi(13, 10, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(13, 0, 0)?);
                             }
-                            load_blob_into_x10(&mut code, &fixups, message)?;
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM2_VERIFY as u8,
-                            );
+                            load_blob_into_x10(&mut code, &literals, message)?;
+                            let call = isa.encode_scall(syscalls::SYSCALL_SM2_VERIFY);
                             code.extend_from_slice(&call.to_le_bytes());
                             spill_syscall_result(dest, &mut code)?;
                         }
@@ -6333,31 +6381,28 @@ impl Compiler {
                         } => {
                             let load_blob_into_x10 =
                                 |code: &mut Vec<u8>,
-                                 fixups: &LiteralFixups,
+                                 literals: &LiteralPool,
                                  temp: &ir::Temp|
                                  -> Result<(), String> {
                                     if let Some(bytes) = string_map.get(&(func_idx, *temp)) {
                                         let key =
                                             literal_data_key(temp, ir::DataRefKind::Blob, bytes);
-                                        emit_literal_load(code, fixups, 10, key);
+                                        emit_literal_load(code, literals, 10, key);
                                     } else {
                                         let rs = src_reg(temp, scratch1, code)?;
-                                        push_word(code, encode_addi(10, rs, 0)?);
+                                        push_word(code, isa.encode_addi(10, rs, 0)?);
                                     }
                                     code.extend_from_slice(&publish_tlv);
                                     Ok(())
                                 };
-                            load_blob_into_x10(&mut code, &fixups, signature)?;
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            load_blob_into_x10(&mut code, &fixups, public_key)?;
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            load_blob_into_x10(&mut code, &literals, signature)?;
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            load_blob_into_x10(&mut code, &literals, public_key)?;
+                            push_word(&mut code, isa.encode_addi(12, 10, 0)?);
                             let rs = src_reg(scheme, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(13, rs, 0)?);
-                            load_blob_into_x10(&mut code, &fixups, message)?;
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_VERIFY_SIGNATURE as u8,
-                            );
+                            push_word(&mut code, isa.encode_addi(13, rs, 0)?);
+                            load_blob_into_x10(&mut code, &literals, message)?;
+                            let call = isa.encode_scall(syscalls::SYSCALL_VERIFY_SIGNATURE);
                             code.extend_from_slice(&call.to_le_bytes());
                             spill_syscall_result(dest, &mut code)?;
                         }
@@ -6371,10 +6416,10 @@ impl Compiler {
                             let publish_bytes = publish_tlv;
                             let mut load_blob =
                                 |temp: &ir::Temp, target: Option<u8>| -> Result<(), String> {
-                                    load_pointer(temp, 10, scratch1, DataKind::Blob, &mut code)?;
+                                    load_pointer(temp, 10, scratch1, DRK::Blob, &mut code)?;
                                     code.extend_from_slice(&publish_bytes);
                                     if let Some(rd) = target {
-                                        push_word(&mut code, encode_addi(rd, 10, 0)?);
+                                        push_word(&mut code, isa.encode_addi(rd, 10, 0)?);
                                     }
                                     Ok(())
                                 };
@@ -6382,10 +6427,7 @@ impl Compiler {
                             load_blob(aad, Some(12))?;
                             load_blob(nonce, Some(11))?;
                             load_blob(key, None)?;
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM4_GCM_SEAL as u8,
-                            );
+                            let call = isa.encode_scall(syscalls::SYSCALL_SM4_GCM_SEAL);
                             code.extend_from_slice(&call.to_le_bytes());
                             spill_syscall_result(dest, &mut code)?;
                         }
@@ -6399,10 +6441,10 @@ impl Compiler {
                             let publish_bytes = publish_tlv;
                             let mut load_blob =
                                 |temp: &ir::Temp, target: Option<u8>| -> Result<(), String> {
-                                    load_pointer(temp, 10, scratch1, DataKind::Blob, &mut code)?;
+                                    load_pointer(temp, 10, scratch1, DRK::Blob, &mut code)?;
                                     code.extend_from_slice(&publish_bytes);
                                     if let Some(rd) = target {
-                                        push_word(&mut code, encode_addi(rd, 10, 0)?);
+                                        push_word(&mut code, isa.encode_addi(rd, 10, 0)?);
                                     }
                                     Ok(())
                                 };
@@ -6410,10 +6452,7 @@ impl Compiler {
                             load_blob(aad, Some(12))?;
                             load_blob(nonce, Some(11))?;
                             load_blob(key, None)?;
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM4_GCM_OPEN as u8,
-                            );
+                            let call = isa.encode_scall(syscalls::SYSCALL_SM4_GCM_OPEN);
                             code.extend_from_slice(&call.to_le_bytes());
                             spill_syscall_result(dest, &mut code)?;
                         }
@@ -6428,10 +6467,10 @@ impl Compiler {
                             let publish_bytes = publish_tlv;
                             let mut load_blob =
                                 |temp: &ir::Temp, target: Option<u8>| -> Result<(), String> {
-                                    load_pointer(temp, 10, scratch1, DataKind::Blob, &mut code)?;
+                                    load_pointer(temp, 10, scratch1, DRK::Blob, &mut code)?;
                                     code.extend_from_slice(&publish_bytes);
                                     if let Some(rd) = target {
-                                        push_word(&mut code, encode_addi(rd, 10, 0)?);
+                                        push_word(&mut code, isa.encode_addi(rd, 10, 0)?);
                                     }
                                     Ok(())
                                 };
@@ -6441,14 +6480,11 @@ impl Compiler {
                             load_blob(key, None)?;
                             if let Some(tlen) = tag_len {
                                 let rs = src_reg(tlen, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(14, rs, 0)?);
+                                push_word(&mut code, isa.encode_addi(14, rs, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(14, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(14, 0, 0)?);
                             }
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM4_CCM_SEAL as u8,
-                            );
+                            let call = isa.encode_scall(syscalls::SYSCALL_SM4_CCM_SEAL);
                             code.extend_from_slice(&call.to_le_bytes());
                             spill_syscall_result(dest, &mut code)?;
                         }
@@ -6463,10 +6499,10 @@ impl Compiler {
                             let publish_bytes = publish_tlv;
                             let mut load_blob =
                                 |temp: &ir::Temp, target: Option<u8>| -> Result<(), String> {
-                                    load_pointer(temp, 10, scratch1, DataKind::Blob, &mut code)?;
+                                    load_pointer(temp, 10, scratch1, DRK::Blob, &mut code)?;
                                     code.extend_from_slice(&publish_bytes);
                                     if let Some(rd) = target {
-                                        push_word(&mut code, encode_addi(rd, 10, 0)?);
+                                        push_word(&mut code, isa.encode_addi(rd, 10, 0)?);
                                     }
                                     Ok(())
                                 };
@@ -6476,14 +6512,11 @@ impl Compiler {
                             load_blob(key, None)?;
                             if let Some(tlen) = tag_len {
                                 let rs = src_reg(tlen, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(14, rs, 0)?);
+                                push_word(&mut code, isa.encode_addi(14, rs, 0)?);
                             } else {
-                                push_word(&mut code, encode_addi(14, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(14, 0, 0)?);
                             }
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM4_CCM_OPEN as u8,
-                            );
+                            let call = isa.encode_scall(syscalls::SYSCALL_SM4_CCM_OPEN);
                             code.extend_from_slice(&call.to_le_bytes());
                             spill_syscall_result(dest, &mut code)?;
                         }
@@ -6491,16 +6524,16 @@ impl Compiler {
                             let rs1 = src_reg(left, scratch1, &mut code)?;
                             let rs2 = src_reg(right, scratch2, &mut code)?;
                             // Skip ABORT when the values are equal.
-                            let skip_word = encode_branch_rv(0x0, rs1, rs2, 8)?;
+                            let skip_word = isa.encode_branch_rv(0x0, rs1, rs2, 8)?;
                             push_word(&mut code, skip_word);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_ABORT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_ABORT);
                         }
                         Instr::Assert { cond } => {
                             let rs = src_reg(cond, scratch1, &mut code)?;
                             // Skip ABORT when the condition is true (i.e., != 0).
-                            let skip_word = encode_branch_rv(0x1, rs, 0, 8)?;
+                            let skip_word = isa.encode_branch_rv(0x1, rs, 0, 8)?;
                             push_word(&mut code, skip_word);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_ABORT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_ABORT);
                         }
                         Instr::AbortIf {
                             cond,
@@ -6517,24 +6550,24 @@ impl Compiler {
                             if share_nominal_abort {
                                 nominal_abort_sites.push(reserve_word(&mut code));
                             } else {
-                                compact_emission::emit_nominal_abort_tail(&mut code)?;
+                                compact_emission::emit_nominal_abort_tail(isa, &mut code)?;
                             }
                             let distance = i16::try_from(code.len() - branch_offset)
                                 .map_err(|_| "nominal abort branch exceeds encoding range")?;
-                            let branch = encode_branch_rv(0x0, rs, 0, distance)?;
+                            let branch = isa.encode_branch_rv(0x0, rs, 0, distance)?;
                             code[branch_offset..branch_offset + 4]
                                 .copy_from_slice(&branch.to_le_bytes());
                         }
                         Instr::Info { msg } => {
                             let r_msg = src_reg(msg, scratch1, &mut code)?;
                             // Move message to r10 and issue debug log syscall.
-                            push_word(&mut code, encode_addi(10, r_msg, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_DEBUG_LOG);
+                            push_word(&mut code, isa.encode_addi(10, r_msg, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_DEBUG_LOG);
                         }
                         Instr::DebugPrint { value } => {
                             let r_value = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r_value, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_DEBUG_PRINT);
+                            push_word(&mut code, isa.encode_addi(10, r_value, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_DEBUG_PRINT);
                         }
                         Instr::DebugLog { payload } => {
                             if let Some(kind) = dataref_kind_map.get(&(func_idx, *payload))
@@ -6542,54 +6575,47 @@ impl Compiler {
                             {
                                 emit_literal_load(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     10,
                                     literal_data_key(payload, *kind, raw),
                                 );
                             } else {
                                 let r_payload = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_payload, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r_payload, 0)?);
                             }
-                            push_syscall(&mut code, syscalls::SYSCALL_DEBUG_LOG);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_DEBUG_LOG);
                         }
                         Instr::MapNew { dest } => {
                             let (rd, spilled, imm) = dst_reg(dest);
                             // Request 16 bytes plus alignment slop (8 bytes) in case the heap
                             // baseline is not aligned at 8-byte granularity.
-                            emit_addi(&mut code, 10, 0, 24);
+                            emit_addi(isa, &mut code, 10, 0, 24);
                             // SCALL ALLOC
-                            let sys = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_ALLOC as u8,
-                            );
+                            let sys = isa.encode_scall(syscalls::SYSCALL_ALLOC);
                             code.extend_from_slice(&sys.to_le_bytes());
                             // Align x10 to the next 8-byte boundary: x10 = (x10 + 7) & !7
-                            emit_addi(&mut code, 10, 10, 7);
-                            let andi = encoding::wide::encode_ri(
-                                instruction::wide::arithmetic::ANDI,
-                                10,
-                                10,
-                                -8,
-                            );
+                            emit_addi(isa, &mut code, 10, 10, 7);
+                            let andi =
+                                isa.encode_ri(instruction::wide::arithmetic::ANDI, 10, 10, -8);
                             code.extend_from_slice(&andi.to_le_bytes());
                             // Zero-initialize the single key/value pair to keep Map::new deterministic.
-                            emit_addi(&mut code, scratch1, 0, 0);
-                            emit_store64(&mut code, &fixups, 10, scratch1, 0, scratch2)?;
-                            emit_store64(&mut code, &fixups, 10, scratch1, 8, scratch2)?;
+                            emit_addi(isa, &mut code, scratch1, 0, 0);
+                            emit_store64(isa, &mut code, &literals, 10, scratch1, 0, scratch2)?;
+                            emit_store64(isa, &mut code, &literals, 10, scratch1, 8, scratch2)?;
                             // dest = x10
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(rd, 10, 0)?);
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::PointerFromString { .. } => {
-                            // Marker instruction; literal data handled at use-sites via fixups/string_map.
+                            // Marker instruction; literal data loaded by index at its use sites.
                         }
                         Instr::PointerToNorito { dest, value } => {
                             let pointer_kind = dataref_kind_map.get(&(func_idx, *value)).copied();
                             if let Some(kind) = pointer_kind
-                                && let Some(lit) = string_map.get(&(func_idx, *value)).cloned()
+                                && let Some(lit) = string_map.get(&(func_idx, *value))
                             {
-                                let key = literal_data_key(value, kind, &lit);
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                let key = literal_data_key(value, kind, lit);
+                                emit_literal_load(&mut code, &literals, 10, key);
                             } else {
                                 if string_map.contains_key(&(func_idx, *value))
                                     && pointer_kind.is_none()
@@ -6602,7 +6628,7 @@ impl Compiler {
                                     ));
                                 }
                                 let rs = src_reg(value, scratch1, &mut code)?;
-                                local_emission::emit_move(&mut code, 10, rs)?;
+                                local_emission::emit_move(isa, &mut code, 10, rs)?;
                             }
                             // The existing synchronous consumer validates the original owned
                             // public envelope before reading it; no pointer escapes this call.
@@ -6623,14 +6649,14 @@ impl Compiler {
                                 )
                             })? as u16;
                             if let Some(bytes) = string_map.get(&(func_idx, *blob)).cloned() {
-                                let key = DataKey(DataKind::NoritoBytes, bytes);
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                let key = DataKey::Pointer(DRK::NoritoBytes, bytes);
+                                emit_literal_load(&mut code, &literals, 10, key);
                             } else {
                                 let rs = src_reg(blob, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, rs, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            emit_addi(&mut code, 11, 0, type_id as i64);
+                            emit_addi(isa, &mut code, 11, 0, type_id as i64);
                             code.extend_from_slice(&pointer_from_bytes);
                             spill_syscall_result(dest, &mut code)?;
                         }
@@ -6643,22 +6669,22 @@ impl Compiler {
                              -> Result<(), String> {
                                 if let Some(kind) =
                                     dataref_kind_map.get(&(func_idx, *temp)).copied()
-                                    && let Some(lit) = string_map.get(&(func_idx, *temp)).cloned()
+                                    && let Some(lit) = string_map.get(&(func_idx, *temp))
                                 {
-                                    let key = literal_data_key(temp, kind, &lit);
-                                    emit_literal_load(code, &fixups, target, key);
+                                    let key = literal_data_key(temp, kind, lit);
+                                    emit_literal_load(code, &literals, target, key);
                                 } else {
                                     let rs = src_reg(temp, scratch, code)?;
-                                    push_word(code, encode_addi(target, rs, 0)?);
+                                    push_word(code, isa.encode_addi(target, rs, 0)?);
                                 }
                                 Ok(())
                             };
                             load_ptr(left, 10, scratch1, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
                             load_ptr(right, 10, scratch2, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_TLV_EQ);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_TLV_EQ);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::MapGet { dest, map, key } => {
@@ -6678,8 +6704,8 @@ impl Compiler {
                                 }
                             }
                             if let Some(rflag) = flag_reg {
-                                emit_load64(&mut code, &fixups, rflag, rmap, 0, None)?;
-                                let eq = encoding::wide::encode_rr(
+                                emit_load64(isa, &mut code, &literals, rflag, rmap, 0, None)?;
+                                let eq = isa.encode_rr(
                                     instruction::wide::arithmetic::SEQ,
                                     rflag,
                                     rflag,
@@ -6695,10 +6721,10 @@ impl Compiler {
                                 } else {
                                     None
                                 };
-                                emit_load64(&mut code, &fixups, rd, rmap, 8, value_scratch)?;
+                                emit_load64(isa, &mut code, &literals, rd, rmap, 8, value_scratch)?;
                                 push_word(
                                     &mut code,
-                                    encoding::wide::encode_rr(
+                                    isa.encode_rr(
                                         instruction::wide::arithmetic::MUL,
                                         rd,
                                         rd,
@@ -6707,23 +6733,14 @@ impl Compiler {
                                 );
                             } else {
                                 // Fall back to using rd for the flag and reuse rkey (spilled) for value.
-                                emit_load64(&mut code, &fixups, rd, rmap, 0, None)?;
-                                let eq = encoding::wide::encode_rr(
-                                    instruction::wide::arithmetic::SEQ,
-                                    rd,
-                                    rd,
-                                    rkey,
-                                );
+                                emit_load64(isa, &mut code, &literals, rd, rmap, 0, None)?;
+                                let eq =
+                                    isa.encode_rr(instruction::wide::arithmetic::SEQ, rd, rd, rkey);
                                 push_word(&mut code, eq);
-                                emit_load64(&mut code, &fixups, rkey, rmap, 8, None)?;
+                                emit_load64(isa, &mut code, &literals, rkey, rmap, 8, None)?;
                                 push_word(
                                     &mut code,
-                                    encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::MUL,
-                                        rd,
-                                        rkey,
-                                        rd,
-                                    ),
+                                    isa.encode_rr(instruction::wide::arithmetic::MUL, rd, rkey, rd),
                                 );
                             }
                             spill_back(dest, rd, spilled, imm, &mut code)?;
@@ -6736,7 +6753,15 @@ impl Compiler {
                             } else {
                                 None
                             };
-                            emit_load64(&mut code, &fixups, rd, rbase, *imm as i64, scratch)?;
+                            emit_load64(
+                                isa,
+                                &mut code,
+                                &literals,
+                                rd,
+                                rbase,
+                                *imm as i64,
+                                scratch,
+                            )?;
                             spill_back(dest, rd, spilled, imm_spill, &mut code)?;
                         }
                         Instr::Load64 { dest, address } => {
@@ -6747,7 +6772,7 @@ impl Compiler {
                             } else {
                                 None
                             };
-                            emit_load64(&mut code, &fixups, rd, raddress, 0, scratch)?;
+                            emit_load64(isa, &mut code, &literals, rd, raddress, 0, scratch)?;
                             spill_back(dest, rd, spilled, imm_spill, &mut code)?;
                         }
                         Instr::Store64Imm { base, imm, value } => {
@@ -6759,7 +6784,7 @@ impl Compiler {
                             };
                             let rvalue = if let Some(kind) =
                                 dataref_kind_map.get(&(func_idx, *value)).copied()
-                                && let Some(literal) = string_map.get(&(func_idx, *value)).cloned()
+                                && let Some(literal) = string_map.get(&(func_idx, *value))
                                 && !string_literal_temps.contains(&(func_idx, *value))
                             {
                                 // DataRef emits no standalone instruction: every
@@ -6769,9 +6794,9 @@ impl Compiler {
                                 // native-JSON word table.
                                 emit_literal_load(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     value_scratch,
-                                    literal_data_key(value, kind, &literal),
+                                    literal_data_key(value, kind, literal),
                                 );
                                 value_scratch
                             } else {
@@ -6784,8 +6809,9 @@ impl Compiler {
                                     "no scratch register available for 64-bit list store".to_owned()
                                 })?;
                             emit_store64(
+                                isa,
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 rbase,
                                 rvalue,
                                 i64::from(*imm),
@@ -6801,14 +6827,14 @@ impl Compiler {
                             };
                             let rvalue = if let Some(kind) =
                                 dataref_kind_map.get(&(func_idx, *value)).copied()
-                                && let Some(literal) = string_map.get(&(func_idx, *value)).cloned()
+                                && let Some(literal) = string_map.get(&(func_idx, *value))
                                 && !string_literal_temps.contains(&(func_idx, *value))
                             {
                                 emit_literal_load(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     value_scratch,
-                                    literal_data_key(value, kind, &literal),
+                                    literal_data_key(value, kind, literal),
                                 );
                                 value_scratch
                             } else {
@@ -6820,7 +6846,15 @@ impl Compiler {
                                 .ok_or_else(|| {
                                     "no scratch register available for 64-bit list store".to_owned()
                                 })?;
-                            emit_store64(&mut code, &fixups, raddress, rvalue, 0, address_scratch)?;
+                            emit_store64(
+                                isa,
+                                &mut code,
+                                &literals,
+                                raddress,
+                                rvalue,
+                                0,
+                                address_scratch,
+                            )?;
                         }
                         Instr::MapSet { map, key, value } => {
                             // Minimal map layout: [0..8) key, [8..16) value
@@ -6829,9 +6863,9 @@ impl Compiler {
                             let rval = src_reg(value, scratchd, &mut code)?;
                             // Encode 64-bit store of key at offset 0
                             let scratch_base = if rmap != scratch1 { scratch1 } else { scratch2 };
-                            emit_store64(&mut code, &fixups, rmap, rkey, 0, scratch_base)?;
+                            emit_store64(isa, &mut code, &literals, rmap, rkey, 0, scratch_base)?;
                             // Encode 64-bit store of value at offset 8
-                            emit_store64(&mut code, &fixups, rmap, rval, 8, scratch_base)?;
+                            emit_store64(isa, &mut code, &literals, rmap, rval, 8, scratch_base)?;
                         }
                         Instr::MapLoadPair {
                             dest_key,
@@ -6849,14 +6883,30 @@ impl Compiler {
                             } else {
                                 None
                             };
-                            emit_load64(&mut code, &fixups, rd_k, rmap, base_off, key_scratch)?;
+                            emit_load64(
+                                isa,
+                                &mut code,
+                                &literals,
+                                rd_k,
+                                rmap,
+                                base_off,
+                                key_scratch,
+                            )?;
                             spill_back(dest_key, rd_k, spilled_k, imm_k, &mut code)?;
                             let val_scratch = if rd_v == rmap {
                                 Some(if rmap != scratch1 { scratch1 } else { scratch2 })
                             } else {
                                 None
                             };
-                            emit_load64(&mut code, &fixups, rd_v, rmap, base_off + 8, val_scratch)?;
+                            emit_load64(
+                                isa,
+                                &mut code,
+                                &literals,
+                                rd_v,
+                                rmap,
+                                base_off + 8,
+                                val_scratch,
+                            )?;
                             spill_back(dest_val, rd_v, spilled_v, imm_v, &mut code)?;
                         }
                         Instr::StateGet { dest, path } => {
@@ -6868,10 +6918,10 @@ impl Compiler {
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                emit_literal_load(&mut code, &literals, 10, key);
                             } else {
                                 let r = src_reg(path, scratch1, &mut code)?;
-                                local_emission::emit_move(&mut code, 10, r)?;
+                                local_emission::emit_move(isa, &mut code, 10, r)?;
                             }
                             // The existing synchronous consumer validates the original owned
                             // public envelope before reading it; no pointer escapes this call.
@@ -6879,7 +6929,7 @@ impl Compiler {
                             if state_operands::retain_publication() {
                                 code.extend_from_slice(&publish_tlv);
                             }
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_STATE_GET);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_GET);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::StateSet { path, value } => {
@@ -6896,27 +6946,21 @@ impl Compiler {
                                     &string_map,
                                     &dataref_kind_map,
                                 )? {
-                                    emit_literal_load(&mut code, &fixups, 10, key);
+                                    emit_literal_load(&mut code, &literals, 10, key);
                                 } else {
                                     let r = src_reg(path, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(10, r, 0)?);
+                                    push_word(&mut code, isa.encode_addi(10, r, 0)?);
                                 }
                                 // Load value into r11
-                                load_pointer(
-                                    value,
-                                    11,
-                                    scratch1,
-                                    DataKind::NoritoBytes,
-                                    &mut code,
-                                )?;
+                                load_pointer(value, 11, scratch1, DRK::NoritoBytes, &mut code)?;
                                 // Publish both; preserve published path for the final syscall.
                                 code.extend_from_slice(&publish_tlv); // r10
-                                push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                                push_word(&mut code, encode_addi(10, 11, 0)?);
+                                push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                                 code.extend_from_slice(&publish_tlv);
-                                push_word(&mut code, encode_addi(11, 10, 0)?);
-                                push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                                push_syscall_imm8(&mut code, syscalls::SYSCALL_STATE_SET);
+                                push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
+                                push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_SET);
                                 continue;
                             }
                             let _ = state_path_literal_data_key(
@@ -6927,10 +6971,10 @@ impl Compiler {
                             )?;
                             emit_syscall_values_with_kinds(
                                 &[*path, *value],
-                                Some(&[DataKind::NoritoBytes, DataKind::NoritoBytes]),
+                                Some(&[DRK::NoritoBytes, DRK::NoritoBytes]),
                                 &mut code,
                             )?;
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_STATE_SET);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_SET);
                         }
                         Instr::StateDel { path } => {
                             // r10=&NoritoBytes(StatePath); publish; SCALL.
@@ -6940,13 +6984,13 @@ impl Compiler {
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                emit_literal_load(&mut code, &literals, 10, key);
                             } else {
                                 let r = src_reg(path, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_STATE_DEL);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_DEL);
                         }
                         Instr::StateScan {
                             page,
@@ -6965,21 +7009,21 @@ impl Compiler {
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                emit_literal_load(&mut code, &literals, 10, key);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
                             let skip = i16::try_from(publish_tlv.len() + 12)
                                 .map_err(|_| "cursor publication branch too large")?;
-                            push_word(&mut code, encode_branch_rv(0x0, 11, 0, skip)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
+                            push_word(&mut code, isa.encode_branch_rv(0x0, 11, 0, skip)?);
+                            push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
                             for register in 13..=15 {
-                                push_word(&mut code, encode_addi(register, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(register, 0, 0)?);
                             }
-                            push_syscall(&mut code, syscalls::SYSCALL_STATE_SCAN);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_SCAN);
                             // Store spilled outputs before parallel register moves so
                             // allocator destinations cannot destroy an unread result.
                             let mut moves = Vec::new();
@@ -6989,12 +7033,14 @@ impl Compiler {
                                 let source = 10 + index as u8;
                                 let (target, spilled, offset) = dst_reg(destination);
                                 if spilled {
-                                    emit_store64(&mut code, &fixups, sp, source, offset, scratch2)?;
+                                    emit_store64(
+                                        isa, &mut code, &literals, sp, source, offset, scratch2,
+                                    )?;
                                 } else if alloc.regs.contains_key(destination) {
                                     moves.push((target, source));
                                 }
                             }
-                            emit_parallel_register_moves(&mut code, moves, scratch1)?;
+                            emit_parallel_register_moves(isa, &mut code, moves, scratch1)?;
                         }
                         Instr::StateMapKeyAt {
                             dest,
@@ -7003,11 +7049,11 @@ impl Compiler {
                             index,
                         } => {
                             let page_reg = src_reg(page, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, page_reg, 0)?);
-                            load_pointer(base, 11, scratch1, DataKind::Name, &mut code)?;
+                            push_word(&mut code, isa.encode_addi(10, page_reg, 0)?);
+                            load_pointer(base, 11, scratch1, DRK::Name, &mut code)?;
                             let index_reg = src_reg(index, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(12, index_reg, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_STATE_MAP_KEY_AT);
+                            push_word(&mut code, isa.encode_addi(12, index_reg, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_MAP_KEY_AT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::StateValueEncode {
@@ -7032,9 +7078,9 @@ impl Compiler {
                             {
                                 emit_literal_load(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     10,
-                                    DataKey(DataKind::NoritoBytes, raw),
+                                    DataKey::Pointer(DRK::NoritoBytes, raw),
                                 );
                                 spill_syscall_result(dest, &mut code)?;
                             } else {
@@ -7044,18 +7090,17 @@ impl Compiler {
                                             .to_string(),
                                     );
                                 }
-                                let mut state_window = StackTableWindow::new(scratch1);
+                                let mut state_window = StackTableWindow::new(isa, scratch1);
                                 for (index, word) in words.iter().enumerate() {
                                     let source = if let Some(kind) =
                                         dataref_kind_map.get(&(func_idx, *word)).copied()
-                                        && let Some(literal) =
-                                            string_map.get(&(func_idx, *word)).cloned()
+                                        && let Some(literal) = string_map.get(&(func_idx, *word))
                                     {
                                         emit_literal_load(
                                             &mut code,
-                                            &fixups,
+                                            &literals,
                                             scratch2,
-                                            literal_data_key(word, kind, &literal),
+                                            literal_data_key(word, kind, literal),
                                         );
                                         scratch2
                                     } else {
@@ -7071,10 +7116,11 @@ impl Compiler {
                                                 .to_string()
                                         })?;
                                     let (table_base, table_offset) =
-                                        state_window.address(&mut code, &fixups, offset)?;
+                                        state_window.address(&mut code, &literals, offset)?;
                                     emit_store64(
+                                        isa,
                                         &mut code,
-                                        &fixups,
+                                        &literals,
                                         table_base,
                                         source,
                                         table_offset,
@@ -7083,29 +7129,29 @@ impl Compiler {
                                 }
                                 if let Some(kind) =
                                     dataref_kind_map.get(&(func_idx, *schema)).copied()
-                                    && let Some(literal) =
-                                        string_map.get(&(func_idx, *schema)).cloned()
+                                    && let Some(literal) = string_map.get(&(func_idx, *schema))
                                 {
                                     emit_literal_load(
                                         &mut code,
-                                        &fixups,
+                                        &literals,
                                         10,
-                                        literal_data_key(schema, kind, &literal),
+                                        literal_data_key(schema, kind, literal),
                                     );
                                 } else {
                                     let schema_reg = src_reg(schema, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(10, schema_reg, 0)?);
+                                    push_word(&mut code, isa.encode_addi(10, schema_reg, 0)?);
                                 }
                                 emit_bounded_add(
+                                    isa,
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     11,
                                     sp,
                                     state_value_table_base as i64,
                                     LITERAL_SHIFT_REG,
                                 )?;
-                                emit_addi(&mut code, 12, 0, words.len() as i64);
-                                push_syscall(&mut code, syscalls::SYSCALL_STATE_VALUE_ENCODE);
+                                emit_addi(isa, &mut code, 12, 0, words.len() as i64);
+                                push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_VALUE_ENCODE);
                                 spill_syscall_result(dest, &mut code)?;
                             }
                         }
@@ -7116,13 +7162,13 @@ impl Compiler {
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                emit_literal_load(&mut code, &literals, 10, key);
                             } else {
                                 let r = src_reg(path, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_STATE_HAS);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_HAS);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::StateLen { dest, path } => {
@@ -7132,13 +7178,13 @@ impl Compiler {
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                emit_literal_load(&mut code, &literals, 10, key);
                             } else {
                                 let r = src_reg(path, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_STATE_LEN);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_LEN);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::StateCount { dest, prefix } => {
@@ -7148,28 +7194,28 @@ impl Compiler {
                                 &string_map,
                                 &dataref_kind_map,
                             )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                emit_literal_load(&mut code, &literals, 10, key);
                             } else {
                                 let r = src_reg(prefix, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_STATE_COUNT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_COUNT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::IntFromI64 { dest, value } | Instr::IntFromU64 { dest, value } => {
                             let rv = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, rv, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, rv, 0)?);
                             let syscall = match instr {
                                 Instr::IntFromI64 { .. } => syscalls::SYSCALL_INT_FROM_I64,
                                 Instr::IntFromU64 { .. } => syscalls::SYSCALL_INT_FROM_U64,
                                 _ => unreachable!("matched scalar-to-int conversions"),
                             };
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::IntToI64 { dest, value } | Instr::IntToU64 { dest, value } => {
-                            load_pointer(value, 10, scratch1, DataKind::Int, &mut code)?;
+                            load_pointer(value, 10, scratch1, DRK::Int, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             let syscall = match instr {
                                 Instr::IntToI64 { .. } => syscalls::SYSCALL_INT_TO_I64,
@@ -7179,9 +7225,9 @@ impl Compiler {
                             // Scalar-only host boundaries preserve the exact numeric fault.
                             // Reserved operands and the trap failure mode are all zero.
                             for register in 11..=14 {
-                                push_word(&mut code, encode_addi(register, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(register, 0, 0)?);
                             }
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::NumericConvert {
@@ -7192,15 +7238,15 @@ impl Compiler {
                         } => {
                             if let Some(s) = string_map.get(&(func_idx, *value)) {
                                 let data_kind = match source {
-                                    ir::WideNumericKind::Int => DataKind::Int,
-                                    ir::WideNumericKind::Decimal => DataKind::Decimal,
-                                    ir::WideNumericKind::Quantity => DataKind::Quantity,
+                                    ir::WideNumericKind::Int => DRK::Int,
+                                    ir::WideNumericKind::Decimal => DRK::Decimal,
+                                    ir::WideNumericKind::Quantity => DRK::Quantity,
                                 };
-                                let key = DataKey(data_kind, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                let key = DataKey::Pointer(data_kind, s.clone());
+                                emit_literal_load(&mut code, &literals, 10, key);
                             } else {
                                 let r = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
                             let syscall = match (source, destination) {
@@ -7226,9 +7272,9 @@ impl Compiler {
                                 }
                             };
                             for register in 11..=14 {
-                                push_word(&mut code, encode_addi(register, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(register, 0, 0)?);
                             }
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::NumericTryConvert {
@@ -7239,19 +7285,19 @@ impl Compiler {
                         } => {
                             if let Some(s) = string_map.get(&(func_idx, *value)) {
                                 let data_kind = match source {
-                                    ir::WideNumericKind::Int => DataKind::Int,
-                                    ir::WideNumericKind::Decimal => DataKind::Decimal,
-                                    ir::WideNumericKind::Quantity => DataKind::Quantity,
+                                    ir::WideNumericKind::Int => DRK::Int,
+                                    ir::WideNumericKind::Decimal => DRK::Decimal,
+                                    ir::WideNumericKind::Quantity => DRK::Quantity,
                                 };
                                 emit_literal_load(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     10,
-                                    DataKey(data_kind, s.clone()),
+                                    DataKey::Pointer(data_kind, s.clone()),
                                 );
                             } else {
                                 let r = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
                             let syscall = match (source, destination) {
@@ -7269,32 +7315,32 @@ impl Compiler {
                                 }
                             };
                             for register in 11..=13 {
-                                push_word(&mut code, encode_addi(register, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(register, 0, 0)?);
                             }
                             push_word(
                                 &mut code,
-                                encode_addi(
+                                isa.encode_addi(
                                     ivm_abi::numeric::NUMERIC_FAILURE_MODE_REGISTER as u8,
                                     0,
                                     ivm_abi::numeric::NUMERIC_FAILURE_STATUS as i16,
                                 )?,
                             );
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                             let (result_reg, result_spilled, result_imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(result_reg, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(result_reg, 10, 0)?);
                             spill_back(dest, result_reg, result_spilled, result_imm, &mut code)?;
                         }
                         Instr::NumericStatus { dest } => {
                             let (status_reg, status_spilled, status_imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(status_reg, 11, 0)?);
+                            push_word(&mut code, isa.encode_addi(status_reg, 11, 0)?);
                             spill_back(dest, status_reg, status_spilled, status_imm, &mut code)?;
                         }
                         Instr::NumericNeg { dest, value, kind } => {
                             if let Some(kind) = dataref_kind_map.get(&(func_idx, *value)).copied()
-                                && let Some(lit) = string_map.get(&(func_idx, *value)).cloned()
+                                && let Some(lit) = string_map.get(&(func_idx, *value))
                             {
-                                let key = literal_data_key(value, kind, &lit);
-                                emit_literal_load(&mut code, &fixups, 10, key);
+                                let key = literal_data_key(value, kind, lit);
+                                emit_literal_load(&mut code, &literals, 10, key);
                             } else {
                                 if string_map.contains_key(&(func_idx, *value))
                                     && !dataref_kind_map.contains_key(&(func_idx, *value))
@@ -7307,11 +7353,11 @@ impl Compiler {
                                     ));
                                 }
                                 let r = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
                             for register in 11..=14 {
-                                push_word(&mut code, encode_addi(register, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(register, 0, 0)?);
                             }
                             let syscall = match kind {
                                 ir::WideNumericKind::Int => syscalls::SYSCALL_INT_NEG,
@@ -7322,7 +7368,7 @@ impl Compiler {
                                     );
                                 }
                             };
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::NumericBinary {
@@ -7335,7 +7381,7 @@ impl Compiler {
                             result_kind,
                         } => {
                             emit_numeric_operands(left, right, &mut code)?;
-                            numeric_zero.emit_trap_inputs(&mut code, &fixups)?;
+                            numeric_zero.emit_trap_inputs(&mut code)?;
                             let num = match (left_kind, op, right_kind, result_kind) {
                                 (
                                     ir::WideNumericKind::Int,
@@ -7430,7 +7476,7 @@ impl Compiler {
                                     ));
                                 }
                             };
-                            push_syscall(&mut code, num);
+                            push_syscall(isa, &mut code, num);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::NumericRound {
@@ -7451,17 +7497,17 @@ impl Compiler {
                                 #[cfg(test)]
                                 if compact_emission::retain_scalar() {
                                     code.extend_from_slice(&publish_tlv);
-                                    push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                                    push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
                                     for register in 11..=13 {
-                                        push_word(&mut code, encode_addi(10, register, 0)?);
+                                        push_word(&mut code, isa.encode_addi(10, register, 0)?);
                                         code.extend_from_slice(&publish_tlv);
-                                        push_word(&mut code, encode_addi(register, 10, 0)?);
+                                        push_word(&mut code, isa.encode_addi(register, 10, 0)?);
                                     }
-                                    push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                                    push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
                                 }
                                 // The original numeric consumer snapshots, authenticates and
                                 // meters each owned public envelope, including the scale Int.
-                                push_word(&mut code, encode_addi(15, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(15, 0, 0)?);
                                 let syscall = match op {
                                     ir::NumericRoundOp::DecimalMulDiv => {
                                         syscalls::SYSCALL_DECIMAL_MUL_DIV_ROUND
@@ -7475,7 +7521,7 @@ impl Compiler {
                                         );
                                     }
                                 };
-                                push_syscall(&mut code, syscall);
+                                push_syscall(isa, &mut code, syscall);
                                 spill_syscall_result(dest, &mut code)?;
                             } else {
                                 #[cfg(test)]
@@ -7489,32 +7535,32 @@ impl Compiler {
                                             if let Some(kind) =
                                                 dataref_kind_map.get(&(func_idx, *temp)).copied()
                                                 && let Some(lit) =
-                                                    string_map.get(&(func_idx, *temp)).cloned()
+                                                    string_map.get(&(func_idx, *temp))
                                             {
                                                 emit_literal_load(
                                                     code,
-                                                    &fixups,
+                                                    &literals,
                                                     target,
-                                                    literal_data_key(temp, kind, &lit),
+                                                    literal_data_key(temp, kind, lit),
                                                 );
                                             } else {
                                                 let rs = src_reg(temp, scratch, code)?;
-                                                push_word(code, encode_addi(target, rs, 0)?);
+                                                push_word(code, isa.encode_addi(target, rs, 0)?);
                                             }
                                             Ok(())
                                         };
                                     load_ptr(dividend, 10, scratch1, &mut code)?;
                                     code.extend_from_slice(&publish_tlv);
-                                    push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                                    push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
                                     load_ptr(divisor, 10, scratch1, &mut code)?;
                                     code.extend_from_slice(&publish_tlv);
-                                    push_word(&mut code, encode_addi(11, 10, 0)?);
+                                    push_word(&mut code, isa.encode_addi(11, 10, 0)?);
                                     load_ptr(scale, 10, scratch1, &mut code)?;
                                     code.extend_from_slice(&publish_tlv);
-                                    push_word(&mut code, encode_addi(12, 10, 0)?);
-                                    push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                                    push_word(&mut code, isa.encode_addi(12, 10, 0)?);
+                                    push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
                                     let rounding = src_reg(mode, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(13, rounding, 0)?);
+                                    push_word(&mut code, isa.encode_addi(13, rounding, 0)?);
                                     true
                                 } else {
                                     false
@@ -7527,7 +7573,7 @@ impl Compiler {
                                         &mut code,
                                     )?;
                                 }
-                                push_word(&mut code, encode_addi(14, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(14, 0, 0)?);
                                 let syscall = match op {
                                     ir::NumericRoundOp::DecimalMulDiv
                                     | ir::NumericRoundOp::QuantityMulDiv => {
@@ -7545,7 +7591,7 @@ impl Compiler {
                                         syscalls::SYSCALL_QUANTITY_RATIO_ROUND
                                     }
                                 };
-                                push_syscall(&mut code, syscall);
+                                push_syscall(isa, &mut code, syscall);
                                 spill_syscall_result(dest, &mut code)?;
                             }
                         }
@@ -7555,17 +7601,17 @@ impl Compiler {
                             mode,
                             op,
                         } => {
-                            load_pointer(value, 10, scratch1, DataKind::Decimal, &mut code)?;
+                            load_pointer(value, 10, scratch1, DRK::Decimal, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 0, 0)?);
-                            push_word(&mut code, encode_addi(12, 0, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 0, 0)?);
+                            push_word(&mut code, isa.encode_addi(12, 0, 0)?);
                             match (op, mode) {
                                 (ir::DecimalToIntOp::Truncate, None) => {
-                                    push_word(&mut code, encode_addi(13, 0, 0)?);
+                                    push_word(&mut code, isa.encode_addi(13, 0, 0)?);
                                 }
                                 (ir::DecimalToIntOp::Round, Some(mode)) => {
                                     let rounding = src_reg(mode, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(13, rounding, 0)?);
+                                    push_word(&mut code, isa.encode_addi(13, rounding, 0)?);
                                 }
                                 _ => {
                                     return Err(
@@ -7574,8 +7620,9 @@ impl Compiler {
                                     );
                                 }
                             }
-                            push_word(&mut code, encode_addi(14, 0, 0)?);
+                            push_word(&mut code, isa.encode_addi(14, 0, 0)?);
                             push_syscall(
+                                isa,
                                 &mut code,
                                 match op {
                                     ir::DecimalToIntOp::Truncate => {
@@ -7586,8 +7633,8 @@ impl Compiler {
                                     }
                                 },
                             );
-                            push_word(&mut code, encode_branch_rv(0x0, 11, 0, 8)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_ABORT);
+                            push_word(&mut code, isa.encode_branch_rv(0x0, 11, 0, 8)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_ABORT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::NumericCompare {
@@ -7662,7 +7709,7 @@ impl Compiler {
                                     ));
                                 }
                             };
-                            push_syscall(&mut code, num);
+                            push_syscall(isa, &mut code, num);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::DirectHelperSyscall {
@@ -7682,25 +7729,24 @@ impl Compiler {
                                     for (index, arg) in args.iter().enumerate() {
                                         if let Some(kind) =
                                             dataref_kind_map.get(&(func_idx, *arg)).copied()
-                                            && let Some(lit) =
-                                                string_map.get(&(func_idx, *arg)).cloned()
+                                            && let Some(lit) = string_map.get(&(func_idx, *arg))
                                         {
                                             emit_literal_load(
                                                 &mut code,
-                                                &fixups,
+                                                &literals,
                                                 10,
-                                                literal_data_key(arg, kind, &lit),
+                                                literal_data_key(arg, kind, lit),
                                             );
                                         } else {
                                             let source = src_reg(arg, scratch1, &mut code)?;
-                                            push_word(&mut code, encode_addi(10, source, 0)?);
+                                            push_word(&mut code, isa.encode_addi(10, source, 0)?);
                                         }
                                         code.extend_from_slice(&publish_tlv);
                                         if index == 0 && args.len() == 2 {
-                                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                                            push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
                                         } else if index == 1 {
-                                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                                            push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
                                         }
                                     }
                                     true
@@ -7713,9 +7759,9 @@ impl Compiler {
                                     emit_values_to_syscall_registers(args, &mut code)?;
                                 }
                                 for register in (10 + args.len() as u8)..=14 {
-                                    push_word(&mut code, encode_addi(register, 0, 0)?);
+                                    push_word(&mut code, isa.encode_addi(register, 0, 0)?);
                                 }
-                                push_syscall(&mut code, *syscall);
+                                push_syscall(isa, &mut code, *syscall);
                                 spill_syscall_result(dest, &mut code)?;
                             } else {
                                 if local_emission::parallel_state_decode(*syscall, args.len())
@@ -7753,11 +7799,10 @@ impl Compiler {
                                     })?;
                                         if let Some(kind) =
                                             dataref_kind_map.get(&(func_idx, *arg)).copied()
-                                            && let Some(lit) =
-                                                string_map.get(&(func_idx, *arg)).cloned()
+                                            && let Some(lit) = string_map.get(&(func_idx, *arg))
                                         {
-                                            let key = literal_data_key(arg, kind, &lit);
-                                            emit_literal_load(&mut code, &fixups, target, key);
+                                            let key = literal_data_key(arg, kind, lit);
+                                            emit_literal_load(&mut code, &literals, target, key);
                                         } else {
                                             let scratch = if target == scratch1 {
                                                 scratch2
@@ -7765,11 +7810,11 @@ impl Compiler {
                                                 scratch1
                                             };
                                             let r = src_reg(arg, scratch, &mut code)?;
-                                            push_word(&mut code, encode_addi(target, r, 0)?);
+                                            push_word(&mut code, isa.encode_addi(target, r, 0)?);
                                         }
                                     }
                                 }
-                                push_syscall(&mut code, *syscall);
+                                push_syscall(isa, &mut code, *syscall);
                                 spill_syscall_result(dest, &mut code)?;
                             }
                         }
@@ -7785,16 +7830,16 @@ impl Compiler {
                                 }
                                 emit_literal_load(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     10,
-                                    DataKey(DataKind::Name, s.clone()),
+                                    DataKey::Pointer(DRK::Name, s.clone()),
                                 );
                             } else {
                                 let source = src_reg(name, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, source, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, source, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_STATE_PATH_FROM_NAME);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_STATE_PATH_FROM_NAME);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::PathMapKeyNorito {
@@ -7810,28 +7855,29 @@ impl Compiler {
                                 // r10=&Name base; publish; r11=&NoritoBytes blob; publish;
                                 // SCALL BUILD_PATH_KEY_NORITO -> &NoritoBytes(StatePath).
                                 if let Some(s) = string_map.get(&(func_idx, *base)) {
-                                    let kb = DataKey(DataKind::Name, s.clone());
-                                    emit_literal_load(&mut code, &fixups, 10, kb);
+                                    let kb = DataKey::Pointer(DRK::Name, s.clone());
+                                    emit_literal_load(&mut code, &literals, 10, kb);
                                 } else {
                                     let r = src_reg(base, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(10, r, 0)?);
+                                    push_word(&mut code, isa.encode_addi(10, r, 0)?);
                                 }
                                 code.extend_from_slice(&publish_tlv);
                                 if let Some(s) = string_map.get(&(func_idx, *key_blob)) {
-                                    let kb = DataKey(DataKind::NoritoBytes, s.clone());
-                                    emit_literal_load(&mut code, &fixups, 11, kb);
+                                    let kb = DataKey::Pointer(DRK::NoritoBytes, s.clone());
+                                    emit_literal_load(&mut code, &literals, 11, kb);
                                 } else {
                                     let r = src_reg(key_blob, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(11, r, 0)?);
+                                    push_word(&mut code, isa.encode_addi(11, r, 0)?);
                                 }
                                 // INPUT_PUBLISH_TLV always operates on r10, so preserve the published
                                 // base pointer while mirroring the key blob through r10.
-                                push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                                push_word(&mut code, encode_addi(10, 11, 0)?);
+                                push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, 11, 0)?);
                                 code.extend_from_slice(&publish_tlv);
-                                push_word(&mut code, encode_addi(11, 10, 0)?);
-                                push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                                push_syscall_imm8(
+                                push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
+                                push_syscall(
+                                    isa,
                                     &mut code,
                                     syscalls::SYSCALL_BUILD_PATH_KEY_NORITO,
                                 );
@@ -7840,28 +7886,28 @@ impl Compiler {
                             }
                             emit_syscall_values_with_kinds(
                                 &[*base, *key_blob],
-                                Some(&[DataKind::Name, DataKind::NoritoBytes]),
+                                Some(&[DRK::Name, DRK::NoritoBytes]),
                                 &mut code,
                             )?;
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_BUILD_PATH_KEY_NORITO);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_BUILD_PATH_KEY_NORITO);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::JsonEncode { dest, json } => {
                             // r10=&Json; publish; SCALL JSON_ENCODE; move r10
-                            load_pointer(json, 10, scratch1, DataKind::Json, &mut code)?;
+                            load_pointer(json, 10, scratch1, DRK::Json, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_JSON_ENCODE);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_JSON_ENCODE);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::JsonDecode { dest, blob } => {
                             // r10=&NoritoBytes or &Blob; publish; SCALL JSON_DECODE; move
-                            load_pointer(blob, 10, scratch1, DataKind::NoritoBytes, &mut code)?;
+                            load_pointer(blob, 10, scratch1, DRK::NoritoBytes, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_JSON_DECODE);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_JSON_DECODE);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::JsonObject { dest } => {
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_JSON_OBJECT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_JSON_OBJECT);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::JsonSetInt {
@@ -7870,22 +7916,22 @@ impl Compiler {
                             key,
                             value,
                         } => {
-                            load_pointer(json, 10, scratch1, DataKind::Json, &mut code)?;
+                            load_pointer(json, 10, scratch1, DRK::Json, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
                             if let Some(s) = string_map.get(&(func_idx, *key)) {
-                                let kb = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, kb);
+                                let kb = DataKey::Pointer(DRK::Name, s.clone());
+                                emit_literal_load(&mut code, &literals, 10, kb);
                             } else {
                                 let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
                             let value_reg = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(12, value_reg, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_JSON_SET_I64);
+                            push_word(&mut code, isa.encode_addi(12, value_reg, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_JSON_SET_I64);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::JsonSetAccountId {
@@ -7901,10 +7947,10 @@ impl Compiler {
                              -> Result<(), String> {
                                 if let Some(kind) =
                                     dataref_kind_map.get(&(func_idx, *temp)).copied()
-                                    && let Some(lit) = string_map.get(&(func_idx, *temp)).cloned()
+                                    && let Some(lit) = string_map.get(&(func_idx, *temp))
                                 {
-                                    let key = literal_data_key(temp, kind, &lit);
-                                    emit_literal_load(code, &fixups, target, key);
+                                    let key = literal_data_key(temp, kind, lit);
+                                    emit_literal_load(code, &literals, target, key);
                                 } else {
                                     if string_map.contains_key(&(func_idx, *temp))
                                         && !dataref_kind_map.contains_key(&(func_idx, *temp))
@@ -7917,27 +7963,27 @@ impl Compiler {
                                         ));
                                     }
                                     let rs = src_reg(temp, scratch, code)?;
-                                    push_word(code, encode_addi(target, rs, 0)?);
+                                    push_word(code, isa.encode_addi(target, rs, 0)?);
                                 }
                                 Ok(())
                             };
                             load_ptr(json, 10, scratch1, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
                             load_ptr(key, 10, scratch1, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
                             load_ptr(value, 12, scratch1, &mut code)?;
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_JSON_SET_ACCOUNT_ID);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_JSON_SET_ACCOUNT_ID);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::TlvLen { dest, value } => {
                             // r10=&TLV; publish; SCALL TLV_LEN; move r10 (len) to dest
                             let r = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, r, 0)?);
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_TLV_LEN);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_TLV_LEN);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::JsonGetNumeric {
@@ -7946,14 +7992,15 @@ impl Compiler {
                             key,
                             kind,
                         } => {
-                            load_pointer(json, 10, scratch1, DataKind::Json, &mut code)?;
+                            load_pointer(json, 10, scratch1, DRK::Json, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            load_pointer(key, 10, scratch1, DataKind::Name, &mut code)?;
+                            push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
+                            load_pointer(key, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
                             push_syscall(
+                                isa,
                                 &mut code,
                                 match kind {
                                     ir::WideNumericKind::Int => syscalls::SYSCALL_JSON_GET_INT,
@@ -7976,14 +8023,14 @@ impl Compiler {
                         | Instr::JsonGetString { dest, json, key }
                         | Instr::JsonGetBool { dest, json, key } => {
                             // Typed JSON getters return one active-only Option handle in r10.
-                            load_pointer(json, 10, scratch1, DataKind::Json, &mut code)?;
+                            load_pointer(json, 10, scratch1, DRK::Json, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             // Both args must be in INPUT for pointer-ABI validation.
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            load_pointer(key, 10, scratch1, DataKind::Name, &mut code)?;
+                            push_word(&mut code, isa.encode_addi(scratch2, 10, 0)?);
+                            load_pointer(key, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, scratch2, 0)?);
                             let syscall = match instr {
                                 Instr::JsonGetJson { .. } => syscalls::SYSCALL_JSON_GET_JSON,
                                 Instr::JsonGetName { .. } => syscalls::SYSCALL_JSON_GET_NAME,
@@ -7999,75 +8046,67 @@ impl Compiler {
                                 Instr::JsonGetBool { .. } => syscalls::SYSCALL_JSON_GET_BOOL,
                                 _ => unreachable!(),
                             };
-                            // `push_syscall` keeps the 8-bit form for the original
-                            // getters and uses the extended form above 0xFF.
-                            push_syscall(&mut code, syscall);
+                            push_syscall(isa, &mut code, syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::NameDecode { dest, blob } => {
                             // r10=&NoritoBytes; publish; SCALL NAME_DECODE; move
-                            load_pointer(blob, 10, scratch1, DataKind::NoritoBytes, &mut code)?;
+                            load_pointer(blob, 10, scratch1, DRK::NoritoBytes, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_NAME_DECODE);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_NAME_DECODE);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::SchemaEncode { dest, schema, json } => {
                             // r10=&Name; publish; r11=&Json; publish; SCALL
-                            load_pointer(schema, 10, scratch1, DataKind::Name, &mut code)?;
+                            load_pointer(schema, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch1, 10, 0)?);
-                            load_pointer(json, 10, scratch2, DataKind::Json, &mut code)?;
+                            push_word(&mut code, isa.encode_addi(scratch1, 10, 0)?);
+                            load_pointer(json, 10, scratch2, DRK::Json, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch1, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_SCHEMA_ENCODE);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, scratch1, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SCHEMA_ENCODE);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::SchemaDecode { dest, schema, blob } => {
                             // r10=&Name; publish; r11=&NoritoBytes or &Blob; publish; SCALL
-                            load_pointer(schema, 10, scratch1, DataKind::Name, &mut code)?;
+                            load_pointer(schema, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch1, 10, 0)?);
-                            load_pointer(blob, 10, scratch2, DataKind::NoritoBytes, &mut code)?;
+                            push_word(&mut code, isa.encode_addi(scratch1, 10, 0)?);
+                            load_pointer(blob, 10, scratch2, DRK::NoritoBytes, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch1, 0)?);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_SCHEMA_DECODE);
+                            push_word(&mut code, isa.encode_addi(11, 10, 0)?);
+                            push_word(&mut code, isa.encode_addi(10, scratch1, 0)?);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SCHEMA_DECODE);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::SchemaInfo { dest, schema } => {
-                            load_pointer(schema, 10, scratch1, DataKind::Name, &mut code)?;
+                            load_pointer(schema, 10, scratch1, DRK::Name, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_SCHEMA_INFO);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_SCHEMA_INFO);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::VrfVerify { dest, request } => {
-                            load_pointer(request, 10, scratch1, DataKind::Blob, &mut code)?;
+                            load_pointer(request, 10, scratch1, DRK::Blob, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_VRF_VERIFY);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_VRF_VERIFY);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::VrfVerifyBatch { dest, batch } => {
-                            load_pointer(batch, 10, scratch1, DataKind::Blob, &mut code)?;
+                            load_pointer(batch, 10, scratch1, DRK::Blob, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_VRF_VERIFY_BATCH);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_VRF_VERIFY_BATCH);
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::AxtBegin { descriptor } => {
-                            load_pointer(
-                                descriptor,
-                                10,
-                                scratch1,
-                                DataKind::AxtDescriptor,
-                                &mut code,
-                            )?;
+                            load_pointer(descriptor, 10, scratch1, DRK::AxtDescriptor, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_AXT_BEGIN);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_AXT_BEGIN);
                         }
                         Instr::AxtTouch { dsid, manifest } => {
-                            load_pointer(dsid, 10, scratch1, DataKind::DataSpaceId, &mut code)?;
+                            load_pointer(dsid, 10, scratch1, DRK::DataSpaceId, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             if let Some(m) = manifest {
                                 if let Some(s) = string_map.get(&(func_idx, *m)) {
@@ -8080,51 +8119,44 @@ impl Compiler {
                                             Message::SemanticError(&err),
                                         ));
                                     }
-                                    let key = DataKey(DataKind::NoritoBytes, s.clone());
-                                    emit_literal_load(&mut code, &fixups, 11, key);
+                                    let key = DataKey::Pointer(DRK::NoritoBytes, s.clone());
+                                    emit_literal_load(&mut code, &literals, 11, key);
                                 } else {
                                     let r = src_reg(m, scratch2, &mut code)?;
-                                    push_word(&mut code, encode_addi(11, r, 0)?);
+                                    push_word(&mut code, isa.encode_addi(11, r, 0)?);
                                 }
                                 code.extend_from_slice(&publish_tlv);
                             } else {
-                                push_word(&mut code, encode_addi(11, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, 0, 0)?);
                             }
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_AXT_TOUCH);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_AXT_TOUCH);
                         }
                         Instr::StageAnchoredSpend { spend } => {
-                            load_pointer(
-                                spend,
-                                10,
-                                scratch1,
-                                DataKind::AxtAnchoredSpendV1,
-                                &mut code,
-                            )?;
+                            load_pointer(spend, 10, scratch1, DRK::AxtAnchoredSpendV1, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
-                            push_syscall_imm8(
+                            push_syscall(
+                                isa,
                                 &mut code,
                                 syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND,
                             );
                         }
                         Instr::VerifyDsProof { dsid, proof } => {
-                            load_pointer(dsid, 10, scratch1, DataKind::DataSpaceId, &mut code)?;
+                            load_pointer(dsid, 10, scratch1, DRK::DataSpaceId, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             if let Some(p) = proof {
-                                load_pointer(p, 11, scratch2, DataKind::ProofBlob, &mut code)?;
+                                load_pointer(p, 11, scratch2, DRK::ProofBlob, &mut code)?;
                                 code.extend_from_slice(&publish_tlv);
                             } else {
-                                push_word(&mut code, encode_addi(11, 0, 0)?);
+                                push_word(&mut code, isa.encode_addi(11, 0, 0)?);
                             }
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_VERIFY_DS_PROOF);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_VERIFY_DS_PROOF);
                         }
                         Instr::AxtCommit => {
-                            push_syscall_imm8(&mut code, syscalls::SYSCALL_AXT_COMMIT);
+                            push_syscall(isa, &mut code, syscalls::SYSCALL_AXT_COMMIT);
                         }
                     }
-                    statement_sources.record(
+                    statement_cursor.record(
                         &mut statement_seeds,
-                        &func.name,
-                        bb.label,
                         instruction_index,
                         instruction_start,
                         code.len(),
@@ -8141,10 +8173,14 @@ impl Compiler {
                     terminator @ (Terminator::Return(_)
                     | Terminator::Return2(_, _)
                     | Terminator::ReturnN(_)) => {
-                        let values = match terminator {
-                            Terminator::Return(value) => value.iter().copied().collect::<Vec<_>>(),
-                            Terminator::Return2(first, second) => vec![*first, *second],
-                            Terminator::ReturnN(values) => values.clone(),
+                        let pair;
+                        let values: &[ir::Temp] = match terminator {
+                            Terminator::Return(value) => value.as_slice(),
+                            Terminator::Return2(first, second) => {
+                                pair = [*first, *second];
+                                &pair
+                            }
+                            Terminator::ReturnN(values) => values,
                             _ => unreachable!("return terminator selected above"),
                         };
                         let result_count = values.len().max(1);
@@ -8155,15 +8191,16 @@ impl Compiler {
                             ));
                         }
                         emit_load64(
+                            isa,
                             &mut code,
-                            &fixups,
+                            &literals,
                             scratchd,
                             sp,
                             frame.result_base_slot as i64,
                             Some(scratch2),
                         )?;
                         if values.is_empty() {
-                            emit_store64(&mut code, &fixups, scratchd, 0, 0, scratch2)?;
+                            emit_store64(isa, &mut code, &literals, scratchd, 0, 0, scratch2)?;
                         }
                         for (index, value) in values.iter().enumerate() {
                             let source = if let Some(kind) =
@@ -8172,7 +8209,7 @@ impl Compiler {
                             {
                                 emit_literal_load(
                                     &mut code,
-                                    &fixups,
+                                    &literals,
                                     scratch1,
                                     literal_data_key(value, kind, literal),
                                 );
@@ -8181,8 +8218,9 @@ impl Compiler {
                                 src_reg(value, scratch1, &mut code)?
                             };
                             emit_store64(
+                                isa,
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 scratchd,
                                 source,
                                 (index * 8) as i64,
@@ -8191,18 +8229,23 @@ impl Compiler {
                         }
                         // Publish only after every slot has been written. Runtime return
                         // validation independently checks ownership, coverage, and role tags.
-                        push_word(&mut code, encode_addi(10, scratchd, 0)?);
-                        emit_i64_literal_load(&mut code, &fixups, 11, result_count as i64);
+                        push_word(&mut code, isa.encode_addi(10, scratchd, 0)?);
+                        emit_i64_literal_load(&mut code, &literals, 11, result_count as i64);
                         if let Some(label) = shared_epilogue {
-                            let at = reserve_word(&mut code);
-                            jump_fixups.push(JumpFixup {
-                                at,
-                                target_label: label,
-                            });
+                            // C10 can fall through from the final block into the restore.
+                            // The baseline profile pins its emitted instruction bytes.
+                            if next_label.is_some() || isa == Isa::Baseline {
+                                let at = reserve_word(&mut code);
+                                jump_fixups.push(JumpFixup {
+                                    at,
+                                    target_label: label,
+                                });
+                            }
                         } else {
                             frame_emission::emit_epilogue(
+                                isa,
                                 &mut code,
-                                &fixups,
+                                &literals,
                                 &saved_regs,
                                 save_base,
                                 saves_return_address,
@@ -8233,11 +8276,9 @@ impl Compiler {
                             (0x1, src_reg(cond, scratch1, &mut code)?, 0)
                         };
                         if next_label == Some(*then_bb) {
-                            // True falls through by skipping the one-word false
-                            // transfer. This is the common structured-CFG layout
-                            // and keeps the complete conditional transfer to two
-                            // words even when the false target needs JMP.
-                            push_word(&mut code, encode_branch_rv(funct3, rs1, rs2, 8)?);
+                            // Stage the false edge as a jump. C10 shortens the pair once
+                            // the destination block has a known PC.
+                            push_word(&mut code, isa.encode_branch_rv(funct3, rs1, rs2, 8)?);
                             let transfer_at = reserve_word(&mut code);
                             branch_fixups.push(BranchFixup::One {
                                 transfer_at,
@@ -8247,7 +8288,7 @@ impl Compiler {
                             // False falls through. Every supported branch opcode
                             // is paired with its logical inverse in the adjacent
                             // opcode (`BEQ/BNE`, `BLT/BGE`, `BLTU/BGEU`).
-                            push_word(&mut code, encode_branch_rv(funct3 ^ 1, rs1, rs2, 8)?);
+                            push_word(&mut code, isa.encode_branch_rv(funct3 ^ 1, rs1, rs2, 8)?);
                             let transfer_at = reserve_word(&mut code);
                             branch_fixups.push(BranchFixup::One {
                                 transfer_at,
@@ -8261,10 +8302,8 @@ impl Compiler {
                         }
                     }
                 }
-                statement_sources.record(
+                statement_cursor.record(
                     &mut statement_seeds,
-                    &func.name,
-                    bb.label,
                     bb.instrs.len(),
                     terminator_start,
                     code.len(),
@@ -8281,8 +8320,9 @@ impl Compiler {
             if let Some(label) = shared_epilogue {
                 block_offsets.insert(label, code.len() - func_base);
                 frame_emission::emit_epilogue(
+                    isa,
                     &mut code,
-                    &fixups,
+                    &literals,
                     &saved_regs,
                     save_base,
                     saves_return_address,
@@ -8298,6 +8338,7 @@ impl Compiler {
                 })?;
                 let target_pc = func_base + target_off;
                 patch_or_defer_transfer(
+                    isa,
                     &mut code,
                     fix.at,
                     target_pc,
@@ -8317,10 +8358,15 @@ impl Compiler {
                                 target_label, func.name
                             )
                         })?;
+                        let target_pc = func_base + target;
+                        if isa == Isa::C10 && short_branches::fits(transfer_at, target_pc) {
+                            short_jumps.push(transfer_at);
+                        }
                         patch_or_defer_transfer(
+                            isa,
                             &mut code,
                             transfer_at,
-                            func_base + target,
+                            target_pc,
                             TransferKind::Jump,
                             &mut deferred_transfers,
                         )?;
@@ -8335,7 +8381,7 @@ impl Compiler {
                 // Only a taken nominal-abort edge reaches this compiler-owned
                 // tail; the canonical syscall marks the VM halted before return.
                 nominal_abort_tail = Some(code.len());
-                compact_emission::emit_nominal_abort_tail(&mut code)?;
+                compact_emission::emit_nominal_abort_tail(isa, &mut code)?;
             }
             let function_end = code.len() as u64;
             let debug_seed = &mut function_debug_seeds[debug_seed_index];
@@ -8345,6 +8391,7 @@ impl Compiler {
         if let Some(target) = nominal_abort_tail {
             for at in nominal_abort_sites {
                 patch_or_defer_transfer(
+                    isa,
                     &mut code,
                     at,
                     target,
@@ -8359,6 +8406,7 @@ impl Compiler {
                 i18n::translate(self.lang, Message::SemanticError("unknown callee"))
             })?;
             patch_or_defer_transfer(
+                isa,
                 &mut code,
                 *at,
                 target,
@@ -8367,15 +8415,13 @@ impl Compiler {
             )?;
         }
         let (relaxed_code, code_offsets) = relax_control_transfers_with_trampolines(
+            isa,
             code,
             &deferred_transfers,
+            short_jumps,
             TRAMPOLINE_HOP_BYTES,
         )?;
         code = relaxed_code;
-        let mut fixups = fixups.into_inner();
-        for (at, _, _) in &mut fixups {
-            *at = code_offsets.instruction(*at);
-        }
         for offset in func_start_offsets.values_mut() {
             *offset = code_offsets.entry(*offset);
         }
@@ -8397,17 +8443,36 @@ impl Compiler {
             seed.start = code_offsets.entry(seed.start);
             seed.end = code_offsets.entry(seed.end);
         }
-        uses_vector_global |= detect_vector_usage(&code);
-        uses_zk_global |= detect_zk_usage(&code);
         // Build metadata and finalize program (with data appended).
         // Resolve mode bits from emitted operations and compiler-owned build policy.
-        let mut mode = 0u8;
-        if uses_zk_global || self.opts.force_zk {
-            mode |= metadata::mode::ZK;
-        }
-        if uses_vector_global {
-            mode |= metadata::mode::VECTOR;
-        }
+        let (mode, max_cycles) = match isa {
+            Isa::C10 => {
+                let zk_mode = uses_zk_global || self.opts.force_zk;
+                (
+                    if zk_mode { metadata::mode::ZK } else { 0 },
+                    // The header bound is the ZK trace bound only; gas, supplied by the
+                    // caller, is the sole execution budget of every artifact.
+                    if zk_mode {
+                        self.opts.zk_trace_cycles.get()
+                    } else {
+                        0
+                    },
+                )
+            }
+            Isa::Baseline => {
+                // The baseline header derives its ZK and VECTOR bits from the emitted opcodes as
+                // well and carries the compiler's cycle ceiling for every artifact.
+                uses_zk_global |= baseline_uses_zk(&code);
+                let mut mode = 0u8;
+                if uses_zk_global || self.opts.force_zk {
+                    mode |= ivm_abi::baseline::mode::ZK;
+                }
+                if baseline_uses_vector(&code) {
+                    mode |= ivm_abi::baseline::mode::VECTOR;
+                }
+                (mode, self.opts.baseline_max_cycles.get())
+            }
+        };
         let meta = ProgramMetadata {
             version_major: 1,
             // Every profile uses the sole current header. Test harnesses omit
@@ -8415,89 +8480,41 @@ impl Compiler {
             // production artifacts embed their admitted contract interface.
             version_minor: 1,
             mode,
-            vector_length: 0,
-            max_cycles: self.opts.max_cycles,
+            max_cycles,
             abi_version: KOTODAMA_ABI_VERSION,
         };
         // Build the packed typed-data section and its stable indexed table.
         use iroha_crypto::Hash as IrohaHash;
         use iroha_data_model::prelude::*;
         use iroha_primitives::json::Json;
-        // Stable key order based on first occurrence in fixups. Also include datarefs seen even if unused
-        // in emitted code to ensure TLVs are generated (useful for constructor-only samples/tests).
-        let mut key_order: IndexSet<DataKey> = IndexSet::new();
-        for (_, _, k) in &fixups {
-            key_order.insert(k.clone());
-        }
-        // Extend with datarefs not already present
-        for (k, v) in &datarefs {
-            let dk = match k {
-                DRK::Account => DataKey(DataKind::Account, v.clone()),
-                DRK::AssetDef => DataKey(DataKind::AssetDef, v.clone()),
-                DRK::Name => DataKey(DataKind::Name, v.clone()),
-                DRK::Json => DataKey(DataKind::Json, v.clone()),
-                DRK::NftId => DataKey(DataKind::NftId, v.clone()),
-                DRK::AssetId => DataKey(DataKind::AssetId, v.clone()),
-                DRK::Domain => DataKey(DataKind::Domain, v.clone()),
-                DRK::Blob => DataKey(DataKind::Blob, v.clone()),
-                DRK::NoritoBytes => DataKey(DataKind::NoritoBytes, v.clone()),
-                DRK::DataSpaceId => DataKey(DataKind::DataSpaceId, v.clone()),
-                DRK::AxtDescriptor => DataKey(DataKind::AxtDescriptor, v.clone()),
-                DRK::AxtAnchoredSpendV1 => DataKey(DataKind::AxtAnchoredSpendV1, v.clone()),
-                DRK::ProofBlob => DataKey(DataKind::ProofBlob, v.clone()),
-                DRK::SoracloudRequest => DataKey(DataKind::SoracloudRequest, v.clone()),
-                DRK::SoracloudResponse => DataKey(DataKind::SoracloudResponse, v.clone()),
-                DRK::Int => DataKey(DataKind::Int, v.clone()),
-                DRK::Decimal => DataKey(DataKind::Decimal, v.clone()),
-                DRK::Quantity => DataKey(DataKind::Quantity, v.clone()),
-            };
-            key_order.insert(dk);
-        }
-        validate_literal_count(key_order.len())?;
-        let mut get_or_insert_data = |key: &DataKey| -> Result<u64, String> {
-            if let Some(off) = data_offsets.get(key) {
-                return Ok(*off);
-            }
-            if let DataKey(DataKind::I64, raw) = key {
-                let value = raw.parse::<i64>().map_err(|error| {
-                    format!("invalid compiler-owned int literal `{raw}`: {error}")
-                })?;
-                let off = data_bytes.len() as u64;
-                data_bytes.extend_from_slice(&value.to_le_bytes());
-                data_offsets.insert(key.clone(), off);
-                return Ok(off);
-            }
-            let numeric_kind = match key.0 {
-                DataKind::Int => Some(DRK::Int),
-                DataKind::Decimal => Some(DRK::Decimal),
-                DataKind::Quantity => Some(DRK::Quantity),
-                _ => None,
-            };
-            if let Some(kind) = numeric_kind {
-                let bytes = encode_pointer_tlv_bytes(kind, &key.1, false).ok_or_else(|| {
-                    let error = format!(
-                        "invalid {} literal `{}`",
-                        match kind {
-                            DRK::Int => "int",
-                            DRK::Decimal => "decimal",
-                            DRK::Quantity => "quantity",
-                            _ => unreachable!("numeric kind selected above"),
-                        },
-                        key.1
-                    );
-                    i18n::translate(self.lang, Message::SemanticError(&error))
-                })?;
-                let off = data_bytes.len() as u64;
-                data_bytes.extend_from_slice(&bytes);
-                data_offsets.insert(key.clone(), off);
-                return Ok(off);
-            }
-            let (type_id, mut payload) = match key {
-                DataKey(DataKind::I64, _) => unreachable!("int literals return above"),
-                DataKey(DataKind::Int | DataKind::Decimal | DataKind::Quantity, _) => {
-                    unreachable!("numeric literals return above")
+        let key_order = literals.finish(
+            datarefs
+                .into_iter()
+                .map(|(kind, value)| DataKey::Pointer(kind, value)),
+        )?;
+        // key_order already interns each distinct literal. Append its wire bytes directly
+        // to the artifact and fill its one directory entry at the current relative offset.
+        let append_literal = |out: &mut Vec<u8>, key: DataKey| -> Result<(), String> {
+            let (type_id, payload) = match key {
+                DataKey::I64(value) => {
+                    out.extend_from_slice(&value.to_le_bytes());
+                    return Ok(());
                 }
-                DataKey(DataKind::Account, s) => {
+                DataKey::Pointer(kind @ (DRK::Int | DRK::Decimal | DRK::Quantity), ref raw) => {
+                    let (type_id, payload) =
+                        encode_pointer_payload(kind, raw, false).ok_or_else(|| {
+                            let name = match kind {
+                                DRK::Int => "int",
+                                DRK::Decimal => "decimal",
+                                DRK::Quantity => "quantity",
+                                _ => unreachable!("numeric kind selected above"),
+                            };
+                            let error = format!("invalid {name} literal `{raw}`");
+                            i18n::translate(self.lang, Message::SemanticError(&error))
+                        })?;
+                    (type_id as u16, payload)
+                }
+                DataKey::Pointer(DRK::Account, ref s) => {
                     let id = AccountId::parse_encoded(s).map_err(|e| {
                         let err = format!("invalid AccountId literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
@@ -8512,7 +8529,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::AssetDef, s) => {
+                DataKey::Pointer(DRK::AssetDef, ref s) => {
                     let id = AssetDefinitionId::parse_address_literal(s).map_err(|e| {
                         let err = format!("invalid AssetDefinitionId literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
@@ -8527,7 +8544,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::NftId, s) => {
+                DataKey::Pointer(DRK::NftId, ref s) => {
                     let id: iroha_data_model::nft::NftId = s.parse().map_err(|e| {
                         let err = format!("invalid NftId literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
@@ -8542,7 +8559,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::AssetId, s) => {
+                DataKey::Pointer(DRK::AssetId, ref s) => {
                     let id: iroha_data_model::asset::AssetId = s.parse().map_err(|e| {
                         let err = format!("invalid AssetId literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
@@ -8557,7 +8574,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::Name, s) => {
+                DataKey::Pointer(DRK::Name, ref s) => {
                     let nm: Name = s.parse().map_err(|e| {
                         let err = format!("invalid Name literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
@@ -8572,7 +8589,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::Json, s) => {
+                DataKey::Pointer(DRK::Json, ref s) => {
                     // JSON literals must be valid JSON text. (Use `norito_bytes` for opaque bytes.)
                     let value = norito::json::parse_value(s).map_err(|e| {
                         let err = format!("invalid JSON literal `{s}`: {e}");
@@ -8592,7 +8609,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::Domain, s) => {
+                DataKey::Pointer(DRK::Domain, ref s) => {
                     let id = iroha_model_base::domain::DomainId::parse_fully_qualified(s).map_err(
                         |e| {
                             let err = format!("invalid DomainId literal `{s}`: {e}");
@@ -8609,22 +8626,22 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::String, s) => (6u16, s.as_bytes().to_vec()),
-                DataKey(DataKind::Blob, s) => (
+                DataKey::Utf8(s) => (PointerType::Blob as u16, s.into_bytes()),
+                DataKey::Pointer(DRK::Blob, ref s) => (
                     6u16,
                     decode_hex_or_raw_bytes(s).map_err(|e| {
                         let err = format!("invalid Blob literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
                     })?,
                 ),
-                DataKey(DataKind::NoritoBytes, s) => {
+                DataKey::Pointer(DRK::NoritoBytes, ref s) => {
                     let bytes = decode_hex_or_raw_bytes(s).map_err(|e| {
                         let err = format!("invalid NoritoBytes literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
                     })?;
                     (9u16, bytes)
                 }
-                DataKey(DataKind::DataSpaceId, s) => {
+                DataKey::Pointer(DRK::DataSpaceId, ref s) => {
                     if let Some(raw) = parse_u64_literal(s) {
                         let id = iroha_model_base::topology::DataSpaceId::new(raw);
                         (
@@ -8659,7 +8676,7 @@ impl Compiler {
                         )
                     }
                 }
-                DataKey(DataKind::AxtDescriptor, s) => {
+                DataKey::Pointer(DRK::AxtDescriptor, ref s) => {
                     let value = pointer_literals::axt_descriptor(s).map_err(|error| {
                         i18n::translate(self.lang, Message::SemanticError(&error))
                     })?;
@@ -8673,7 +8690,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::AxtAnchoredSpendV1, s) => {
+                DataKey::Pointer(DRK::AxtAnchoredSpendV1, ref s) => {
                     let value = pointer_literals::axt_anchored_spend(s).map_err(|error| {
                         i18n::translate(self.lang, Message::SemanticError(&error))
                     })?;
@@ -8687,7 +8704,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::ProofBlob, s) => {
+                DataKey::Pointer(DRK::ProofBlob, ref s) => {
                     let bytes = decode_hex_or_raw_bytes(s).map_err(|e| {
                         let err = format!("invalid ProofBlob literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
@@ -8712,7 +8729,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::SoracloudRequest, s) => {
+                DataKey::Pointer(DRK::SoracloudRequest, ref s) => {
                     let bytes = decode_hex_or_raw_bytes(s).map_err(|e| {
                         let err = format!("invalid SoracloudRequest literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
@@ -8738,7 +8755,7 @@ impl Compiler {
                             })?,
                     )
                 }
-                DataKey(DataKind::SoracloudResponse, s) => {
+                DataKey::Pointer(DRK::SoracloudResponse, ref s) => {
                     let bytes = decode_hex_or_raw_bytes(s).map_err(|e| {
                         let err = format!("invalid SoracloudResponse literal `{s}`: {e}");
                         i18n::translate(self.lang, Message::SemanticError(&err))
@@ -8765,27 +8782,19 @@ impl Compiler {
                     )
                 }
             };
-            // TLV envelope: type_id (be), version=1, len (be u32), payload, hash (32 bytes blake2b-32)
-            let mut v = Vec::with_capacity(2 + 1 + 4 + payload.len() + 32);
-            v.extend_from_slice(&type_id.to_be_bytes());
-            v.push(1u8);
-            v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            v.append(&mut payload);
-            let h = IrohaHash::new(&v[2 + 1 + 4..]);
-            v.extend_from_slice(h.as_ref());
-            let bytes = v;
-            let off = data_bytes.len() as u64;
-            data_bytes.extend_from_slice(&bytes);
-            data_offsets.insert(key.clone(), off);
-            Ok(off)
+            out.extend_from_slice(&type_id.to_be_bytes());
+            out.push(1);
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(&payload);
+            out.extend_from_slice(IrohaHash::new(&payload).as_ref());
+            Ok(())
         };
-        let entrypoint_start_offsets = func_start_offsets.clone();
         let entrypoint_descriptors = build_entrypoint_descriptors(
             &typed,
             &access_sets,
             &ir_prog.functions,
             &hint_reports,
-            &entrypoint_start_offsets,
+            &func_start_offsets,
         )?;
         if self.opts.mode == CompilerMode::Production
             && let Some(entrypoint) = entrypoint_descriptors.iter().find(|entrypoint| {
@@ -8809,103 +8818,88 @@ impl Compiler {
             &state_descriptors,
             include_hints,
         )?;
-        let message_entries = build_message_entries(&typed.message_entries);
-        let mut feature_bits = 0u64;
-        if meta.mode & metadata::mode::ZK != 0 {
-            feature_bits |= CONTRACT_FEATURE_BIT_ZK;
-        }
-        if meta.mode & metadata::mode::VECTOR != 0 {
-            feature_bits |= CONTRACT_FEATURE_BIT_VECTOR;
+        // The descriptors now own the information needed from the typed HIR and IR.
+        // Release their bodies and lookup tables before encoding the artifact.
+        drop((
+            ir_prog,
+            typed.items,
+            typed.hir_nodes,
+            typed.states,
+            typed.triggers,
+        ));
+        let mut feature_bits = if meta.mode & metadata::mode::ZK != 0 {
+            CONTRACT_FEATURE_BIT_ZK
+        } else {
+            0
+        };
+        if isa == Isa::Baseline && meta.mode & ivm_abi::baseline::mode::VECTOR != 0 {
+            feature_bits |= ivm_abi::baseline::CONTRACT_FEATURE_BIT_VECTOR;
         }
         let contract_interface = EmbeddedContractInterfaceV1 {
             callables,
-            seiyaku_name: typed.unit.name.clone(),
+            seiyaku_name: typed.unit.name,
             compiler_fingerprint: COMPILER_FINGERPRINT.to_owned(),
-            abi_hash: crate::syscalls::compute_abi_hash(crate::SyscallPolicy::AbiV1),
+            abi_hash: profile.abi_hash(),
             features_bitmap: feature_bits,
-            access_set_hints: access_set_hints.clone(),
-            permissions: typed.permissions.clone(),
-            events: typed.events.clone(),
-            kotoba: message_entries.clone(),
-            entrypoints: entrypoint_descriptors.clone(),
-            error_types: typed.error_types.clone(),
-            enum_types: typed.enum_types.clone(),
-            error_messages: typed.error_messages.clone(),
+            access_set_hints,
+            permissions: typed.permissions,
+            events: typed.events,
+            kotoba: build_message_entries(typed.message_entries),
+            entrypoints: entrypoint_descriptors,
+            error_types: typed.error_types,
+            enum_types: typed.enum_types,
+            error_messages: typed.error_messages,
             states: state_descriptors,
         };
-        // Compute the indexed literal table and patch LDLIT/LDI64 words.
         // Production contracts use `[header | CNTR | LTLB? | code]`; local
         // test harnesses use the generic `[header | LTLB? | code]` profile.
-        let meta_bytes = meta.encode();
-        let contract_section = match self.opts.mode {
-            CompilerMode::Production => contract_interface.encode_section(),
-            CompilerMode::Test => Vec::new(),
+        let meta_bytes = match isa {
+            Isa::C10 => meta.encode_for_policy(self.opts.host_policy),
+            // A Kotodama artifact leaves the logical vector length at the runtime default.
+            Isa::Baseline => ivm_abi::baseline::encode_header(&meta, 0),
         };
-        let need_literals = !key_order.is_empty();
-        // Literal table length and offsets
-        let lit_count = key_order.len() as u64;
-        let lit_size = lit_count * 8;
-        let lit_header_size: u64 = if need_literals { 16 } else { 0 };
-        let data_base_rel = lit_header_size + lit_size;
-        let mut lit_bytes: Vec<u8> = Vec::with_capacity(lit_size as usize);
-        for k in key_order.iter() {
-            let data_off = get_or_insert_data(k)?;
-            let relative_offset = data_base_rel
-                .checked_add(data_off)
-                .ok_or_else(|| "literal table offset overflow".to_owned())?;
-            let descriptor = encode_literal_descriptor(k.0.literal_kind(), relative_offset)
-                .ok_or_else(|| {
-                    format!(
-                        "literal table offset {relative_offset} exceeds the ABI-v1 56-bit domain"
-                    )
-                })?;
-            lit_bytes.extend_from_slice(&descriptor.to_le_bytes());
-        }
         // Sora Nexus contracts still have legitimate dynamic ledger operations
         // whose exact account/asset keys are only known from the call payload.
         // Keep emitting compiler-owned fallback hints for those paths and let
         // the scheduler's dynamic prepass/conservative fallback serialize them.
-        // Patch each one-word load with the stable table index assigned above.
-        for (at, rd, key) in &fixups {
-            let index = key_order
-                .get_index_of(key)
-                .expect("literal fixup key must have a stable table index");
-            patch_indexed_literal_load(
-                &mut code,
-                *at,
-                *rd,
-                u16::try_from(index).expect("literal count validated against u16 index range"),
-                key.0.literal_kind(),
-            );
-        }
         // Final layout assembly
-        let mut out = meta_bytes;
-        out.extend_from_slice(&contract_section);
-        let mut post_pad: usize = 0;
-        if need_literals {
-            let total_prefix = contract_section.len()
-                + lit_header_size as usize
-                + lit_size as usize
-                + data_bytes.len();
-            let rem = total_prefix % 4;
-            if rem != 0 {
-                post_pad = 4 - rem;
-            }
-        }
-        if need_literals {
-            let data_len = data_bytes.len() as u32;
+        let header_len = meta_bytes.len();
+        let mut out = match self.opts.mode {
+            CompilerMode::Production => contract_interface.encode_section_with_prefix(meta_bytes),
+            CompilerMode::Test => meta_bytes,
+        };
+        if !key_order.is_empty() {
+            let section_start = out.len();
             out.extend_from_slice(&LITERAL_SECTION_MAGIC);
-            out.extend_from_slice(&(lit_count as u32).to_le_bytes());
-            out.extend_from_slice(&(post_pad as u32).to_le_bytes());
-            out.extend_from_slice(&data_len.to_le_bytes());
-            out.extend_from_slice(&lit_bytes);
-            out.extend_from_slice(&data_bytes);
-            if post_pad != 0 {
-                out.resize(out.len() + post_pad, 0u8);
+            out.extend_from_slice(&(key_order.len() as u32).to_le_bytes());
+            // Reserve the padding length, data length and fixed-width directory.
+            let entries_start = section_start + 16;
+            let data_start = entries_start + 8 * key_order.len();
+            out.resize(data_start, 0);
+            for (index, key) in key_order.into_iter().enumerate() {
+                let relative = (out.len() - section_start) as u64;
+                let descriptor = encode_literal_descriptor(key.literal_kind(), relative)
+                    .ok_or_else(|| {
+                        format!("literal table offset {relative} exceeds the ABI-v1 56-bit domain")
+                    })?;
+                let at = entries_start + index * 8;
+                out[at..at + 8].copy_from_slice(&descriptor.to_le_bytes());
+                append_literal(&mut out, key)?;
             }
+            let data_len = u32::try_from(out.len() - data_start)
+                .map_err(|_| "literal data exceeds the ABI-v1 32-bit section length")?;
+            // Alignment is relative to the end of the engine-specific header.
+            let prefix = out.len() - header_len;
+            let padding = (4 - prefix % 4) % 4;
+            out[section_start + 8..section_start + 12]
+                .copy_from_slice(&(padding as u32).to_le_bytes());
+            out[section_start + 12..entries_start].copy_from_slice(&data_len.to_le_bytes());
+            out.resize(out.len() + padding, 0);
         }
         let code_start = out.len();
         out.extend_from_slice(&code);
+        let code_len = code.len();
+        drop(code);
         // Optional debug: dump compiled image as hex for tests/debugging when requested.
         if cfg!(any(test, debug_assertions)) && std::env::var_os("IVM_COMPILER_DEBUG").is_some() {
             let mut pairs: Vec<_> = func_start_offsets.iter().collect();
@@ -8933,13 +8927,14 @@ impl Compiler {
             eprintln!("[kotodama-compile] header+lit(first64) | code(first64): {hex}");
         }
         let compile_report = build_compile_report(
+            isa,
             metadata::contract_code_hash(&out),
-            &function_debug_seeds,
-            &statement_seeds,
-            code.len(),
+            function_debug_seeds,
+            statement_seeds,
+            code_len,
             source_name.as_deref(),
             &typed.source_files,
-            hint_diagnostics.clone(),
+            hint_diagnostics,
         );
         Ok(CompilationArtifacts {
             bytes: out,
@@ -8965,6 +8960,23 @@ impl Compiler {
         let (bytes, manifest, _report) = self.compile_source_with_manifest_and_report(src)?;
         Ok((bytes, manifest))
     }
+    /// A lifecycle contract owns its privileged entrypoints in its deployed CNTR image.
+    /// Validate and lower the complete source before selecting the test roots, so state
+    /// initialization, trigger targets and references to private helpers are checked intact.
+    pub(crate) fn compile_lifecycle_test_harness(
+        &self,
+        program: TypedProgram,
+        source_name: &str,
+    ) -> Result<crate::session::CompileOutput, DiagnosticBundle> {
+        let mut lowered = self.lower_typed_program(program, Some(source_name))?;
+        lowered.typed.items.retain(|item| {
+            let TypedItem::Function(function) = item;
+            function.modifiers.kind == FunctionKind::Private
+        });
+        lowered.typed.triggers.clear();
+        lowered.executable_roots = executable_ir_roots(&lowered.typed, true);
+        self.compile_lowered_program(lowered, Some(source_name))
+    }
     /// Compile already linked typed HIR with native phase-aware diagnostics.
     pub(crate) fn compile_typed_program_with_manifest_and_report_diagnostics(
         &self,
@@ -8972,6 +8984,14 @@ impl Compiler {
         source_name: Option<&str>,
     ) -> Result<crate::session::CompileOutput, DiagnosticBundle> {
         let lowered = self.lower_typed_program(program, source_name)?;
+        self.compile_lowered_program(lowered, source_name)
+    }
+
+    fn compile_lowered_program(
+        &self,
+        lowered: LoweredCompilation,
+        source_name: Option<&str>,
+    ) -> Result<crate::session::CompileOutput, DiagnosticBundle> {
         let ssa = self.construct_ssa_program(lowered)?;
         let optimized = self.optimize_ssa_program(ssa)?;
         let codegen = self.destroy_ssa_program(optimized)?;
@@ -9025,8 +9045,11 @@ impl Compiler {
             compile_report,
             contract_interface: generated_contract_interface,
         } = artifacts;
-        let parsed = crate::metadata::ProgramMetadata::parse(&bytes)
-            .map_err(|e| format!("manifest parse header: {e}"))?;
+        let parsed = crate::metadata::ProgramMetadata::parse_for_profile(
+            &bytes,
+            self.opts.target_profile()?,
+        )
+        .map_err(|e| format!("manifest parse header: {e}"))?;
         let contract_interface = match (self.opts.mode, parsed.contract_interface) {
             (CompilerMode::Production, Some(embedded)) => {
                 if embedded != generated_contract_interface {
@@ -9054,11 +9077,11 @@ impl Compiler {
         }
         let meta = parsed.metadata;
         // First release: emit manifests only for ABI v1
-        let policy = match meta.abi_version {
-            1 => crate::SyscallPolicy::AbiV1,
+        let profile = match meta.abi_version {
+            1 => parsed.profile,
             v => return Err(format!("unsupported abi_version {v}; expected 1")),
         };
-        let abi_hash_bytes = crate::syscalls::compute_abi_hash(policy);
+        let abi_hash_bytes = profile.abi_hash();
         if contract_interface.abi_hash != abi_hash_bytes {
             return Err(
                 "manifest assembly: compiler-owned interface abi_hash does not match the compiler ABI"
@@ -9114,20 +9137,21 @@ impl Compiler {
         Ok((bytes, manifest, report.access_hint_diagnostics))
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn build_compile_report(
+    isa: Isa,
     artifact_hash: iroha_crypto::Hash,
-    function_debug_seeds: &[FunctionDebugSeed],
-    statement_seeds: &[statement_sources::Seed],
+    mut function_debug_seeds: Vec<FunctionDebugSeed>,
+    statement_seeds: Vec<statement_sources::Seed>,
     code_len: usize,
     source_path: Option<&str>,
     source_files: &BTreeMap<crate::source::SourceId, crate::source::SourceFile>,
     access_hint_diagnostics: AccessHintDiagnostics,
 ) -> CompileReport {
-    let mut entries = function_debug_seeds.to_vec();
-    entries.sort_by_key(|seed| seed.pc_start);
-    let mut source_map = Vec::new();
-    let mut budget_report = Vec::with_capacity(entries.len());
-    for seed in &entries {
+    function_debug_seeds.sort_by_key(|seed| seed.pc_start);
+    let mut source_map = Vec::with_capacity(function_debug_seeds.len());
+    let mut budget_report = Vec::with_capacity(function_debug_seeds.len());
+    for seed in function_debug_seeds {
         let pc_end = seed.pc_end.min(code_len as u64);
         let function_range = seed.source;
         let source =
@@ -9141,21 +9165,22 @@ fn build_compile_report(
             source: source.clone(),
         });
         budget_report.push(EmbeddedFunctionBudgetReportV1 {
-            function_name: seed.name.clone(),
+            function_name: seed.name,
             pc_start: seed.pc_start,
             pc_end,
             bytecode_bytes,
             bytecode_words,
             frame_bytes: seed.frame_bytes,
             jump_span_words: bytecode_words,
-            jump_range_risk: bytecode_words > i16::MAX as u32,
+            // An intra-function transfer beyond the direct `JAL` word range needs `JMP`/`JALS`.
+            jump_range_risk: i64::from(bytecode_words) > i64::from(isa.jal_offset_max()),
             source: Some(source),
         });
     }
     let statement_map = statement_seeds
-        .iter()
+        .into_iter()
         .map(|seed| EmbeddedSourceMapEntryV1 {
-            function_name: seed.function_name.clone(),
+            function_name: seed.function_name,
             pc_start: seed.start as u64,
             pc_end: seed.end.min(code_len) as u64,
             source: embedded_source_location(
@@ -9392,20 +9417,20 @@ fn collect_dynamic_access_hints(
     ))
 }
 fn build_message_entries(
-    entries: &[super::ast::MessageEntry],
+    entries: Vec<super::ast::MessageEntry>,
 ) -> Vec<iroha_data_model::smart_contract::manifest::KotobaTranslationEntry> {
     entries
-        .iter()
+        .into_iter()
         .map(
             |entry| iroha_data_model::smart_contract::manifest::KotobaTranslationEntry {
-                msg_id: entry.msg_id.clone(),
+                msg_id: entry.msg_id,
                 translations: entry
                     .translations
-                    .iter()
+                    .into_iter()
                     .map(|translation| {
                         iroha_data_model::smart_contract::manifest::KotobaTranslation {
-                            lang: translation.lang.clone(),
-                            text: translation.text.clone(),
+                            lang: translation.lang,
+                            text: translation.text,
                         }
                     })
                     .collect(),
@@ -9811,32 +9836,48 @@ fn propagate_transitive_access_hints(
             }
         }
     }
-    // Snapshot-based fixed point is deterministic and naturally handles SCCs.
-    // Every iteration only adds set members, so termination is guaranteed even
-    // if a malformed/pre-semantic IR graph contains recursion.
+    if callees.iter().all(IndexSet::is_empty) {
+        return;
+    }
+    propagate_hint_keys(&callees, access_sets, |set| &mut set.reads);
+    propagate_hint_keys(&callees, access_sets, |set| &mut set.writes);
+    propagate_hint_keys(&callees, hint_skips, |skips| skips);
+}
+
+fn propagate_hint_keys<T>(
+    callees: &[IndexSet<usize>],
+    rows: &mut [T],
+    keys: impl Fn(&mut T) -> &mut IndexSet<String>,
+) {
+    if rows.iter_mut().all(|row| keys(row).is_empty()) {
+        return;
+    }
+    let mut new_keys = vec![0..0; rows.len()];
     loop {
-        let access_snapshot = access_sets.to_vec();
-        let skip_snapshot = hint_skips.to_vec();
-        let mut changed = false;
-        for caller_index in 0..ir_prog.functions.len() {
-            for &callee_index in &callees[caller_index] {
-                let before = (
-                    access_sets[caller_index].reads.len(),
-                    access_sets[caller_index].writes.len(),
-                    hint_skips[caller_index].len(),
-                );
-                access_sets[caller_index].union_with(&access_snapshot[callee_index]);
-                hint_skips[caller_index].extend(skip_snapshot[callee_index].iter().cloned());
-                let after = (
-                    access_sets[caller_index].reads.len(),
-                    access_sets[caller_index].writes.len(),
-                    hint_skips[caller_index].len(),
-                );
-                changed |= before != after;
-            }
+        // Each IndexSet only appends. Freeze the ends for this round so a
+        // caller sees additions in callee order even when the graph is cyclic.
+        for (range, row) in new_keys.iter_mut().zip(&mut *rows) {
+            *range = range.end..keys(row).len();
         }
-        if !changed {
-            break;
+        if new_keys.iter().all(|range| range.is_empty()) {
+            return;
+        }
+        for (caller, targets) in callees.iter().enumerate() {
+            for &callee in targets {
+                let range = &new_keys[callee];
+                if caller == callee || range.is_empty() {
+                    continue;
+                }
+                let [destination, source] = rows
+                    .get_disjoint_mut([caller, callee])
+                    .expect("distinct caller and callee indices");
+                let destination = keys(destination);
+                for key in &keys(source).as_slice()[range.clone()] {
+                    if !destination.contains(key) {
+                        destination.insert(key.clone());
+                    }
+                }
+            }
         }
     }
 }
@@ -10468,7 +10509,7 @@ fn record_isi_access(
     }
 }
 fn decode_norito_literal_payload(raw: &str) -> Option<Vec<u8>> {
-    // `DataKind::NoritoBytes` wraps these exact source bytes in the emitted
+    // `DataRefKind::NoritoBytes` wraps these exact source bytes in the emitted
     // pointer TLV. Access analysis must inspect that exact payload: unwrapping a
     // source-level TLV here would analyze an inner frame that the host never
     // receives.
@@ -11873,8 +11914,6 @@ fn classify_ir_access(instr: &ir::Instr) -> IrAccessClass {
         | ir::Instr::Mean { .. }
         | ir::Instr::Isqrt { .. }
         | ir::Instr::LoadVar { .. }
-        | ir::Instr::Poseidon2 { .. }
-        | ir::Instr::Poseidon6 { .. }
         | ir::Instr::Pubkgen { .. }
         | ir::Instr::Valcom { .. }
         | ir::Instr::AssertEq { .. }
@@ -11969,7 +12008,6 @@ fn classify_ir_access(instr: &ir::Instr) -> IrAccessClass {
             access_class_for_builtin(Builtin::CreateNftsForAllUsers)
         }
         ir::Instr::SetExecutionDepth { .. } => access_class_for_builtin(Builtin::SetExecutionDepth),
-        ir::Instr::SetVl { .. } => access_class_for_builtin(Builtin::SetVl),
         ir::Instr::SetAccountDetail { .. } => access_class_for_builtin(Builtin::SetAccountMetadata),
         ir::Instr::CreateNft { .. } => access_class_for_builtin(Builtin::NftMintAsset),
         ir::Instr::SetNftData { .. } => access_class_for_builtin(Builtin::NftSetMetadata),
@@ -12061,6 +12099,12 @@ fn classify_ir_access(instr: &ir::Instr) -> IrAccessClass {
         ir::Instr::PresentX509 { .. } => access_class_for_builtin(Builtin::PresentX509),
         ir::Instr::VendorExecuteInstruction { kind, .. } => access_class_for_builtin(match kind {
             ir::VendorInstructionKind::SubmitBallot => Builtin::ScExecuteSubmitBallot,
+            ir::VendorInstructionKind::RegisterRuntimeObligation => {
+                Builtin::RegisterRuntimeObligation
+            }
+            ir::VendorInstructionKind::CompleteRuntimeObligation => {
+                Builtin::CompleteRuntimeObligation
+            }
         }),
         ir::Instr::VendorExecuteQuery { .. } => access_class_for_builtin(Builtin::ExecuteQuery),
         ir::Instr::QueryExecuteNorito { .. } => {
@@ -12121,45 +12165,6 @@ fn classify_ir_access(instr: &ir::Instr) -> IrAccessClass {
             access_class_for_builtin(Builtin::SoracloudReadCommittedState)
         }
     }
-}
-fn detect_vector_usage(code: &[u8]) -> bool {
-    const VECTOR_OPS: [u8; 14] = [
-        instruction::wide::crypto::VADD32,
-        instruction::wide::crypto::VADD64,
-        instruction::wide::crypto::VAND,
-        instruction::wide::crypto::VXOR,
-        instruction::wide::crypto::VOR,
-        instruction::wide::crypto::VROT32,
-        instruction::wide::crypto::SHA256BLOCK,
-        instruction::wide::crypto::AESENC,
-        instruction::wide::crypto::AESDEC,
-        instruction::wide::crypto::SETVL,
-        instruction::wide::crypto::PARBEGIN,
-        instruction::wide::crypto::PAREND,
-        instruction::wide::memory::LOAD128,
-        instruction::wide::memory::STORE128,
-    ];
-    code.as_chunks::<4>().0.iter().any(|chunk| {
-        let word = u32::from_le_bytes(*chunk);
-        let opcode = instruction::wide::opcode(word);
-        VECTOR_OPS.contains(&opcode)
-    })
-}
-fn detect_zk_usage(code: &[u8]) -> bool {
-    const ZK_OPS: [u8; 7] = [
-        instruction::wide::zk::ASSERT,
-        instruction::wide::zk::ASSERT_EQ,
-        instruction::wide::zk::FADD,
-        instruction::wide::zk::FSUB,
-        instruction::wide::zk::FMUL,
-        instruction::wide::zk::FINV,
-        instruction::wide::zk::ASSERT_RANGE,
-    ];
-    code.as_chunks::<4>().0.iter().any(|chunk| {
-        let word = u32::from_le_bytes(*chunk);
-        let opcode = instruction::wide::opcode(word);
-        ZK_OPS.contains(&opcode)
-    })
 }
 pub mod test_helpers {
     use super::*;
@@ -12321,6 +12326,9 @@ fn validate_codegen_supported(tp: &semantic::TypedProgram) -> Result<(), Vec<ir:
             | EK::Bytes(_)
             | EK::Ident(_)
             | EK::OptionNone => Ok(()),
+            EK::Old(_) | EK::SpecResult | EK::Quantified { .. } | EK::Spec { .. } => {
+                Err("a specification expression cannot be executed".to_owned())
+            }
         }
     }
     fn block_ok(b: &semantic::TypedBlock) -> Result<(), String> {
@@ -12329,7 +12337,7 @@ fn validate_codegen_supported(tp: &semantic::TypedProgram) -> Result<(), Vec<ir:
                 S::Let { value, .. } => expr_ok(value)?,
                 S::Expr(e) => expr_ok(e)?,
                 S::Return(Some(e)) => expr_ok(e)?,
-                S::Return(None) | S::Break | S::Continue => {}
+                S::Return(None) | S::Break | S::Continue | S::Prove(_) => {}
                 S::If {
                     cond,
                     then_branch,

@@ -583,7 +583,57 @@ payloads round-trip cleanly alongside the Torii APIs.【crates/sorafs_node/tests
   authoritative readback, and only then publishes the checkpoint and unlinks
   its prefix. Manual mode is the default and rejects every checkpoint candidate
   at startup; authority mode recovers only the exact approved checkpoint and
-  rejects missing, substituted, stale, or test-marked providers. Native ingest
+  rejects missing, substituted, stale, or test-marked providers.
+  A capture refused at the archive's entry or byte bound holds its committed
+  decision, so a bound reached stops that node committing, and a network whose
+  provider seats reach it together loses quorum. In authority mode one
+  supervised `irohad` worker prevents this. When either bound is three quarters
+  used it starts a retention cycle, which compacts down to half of that bound
+  and ends. Each step prunes at most 1,024 records or 64 MiB. A step prunes only
+  anchors this process already proved, through its fresh walk at open and its
+  captures since, so it checks no commit certificates: it needs each hash in the
+  durable journal, and the target's block id, read down from the nearest local
+  history checkpoint. The chain's sparse checkpoints reach back a bounded
+  distance, so the first step of a cycle can read every frame from there down to
+  its target. That walk leaves checkpoints behind it, so later steps read a
+  handful of frames. The next open's walk rechecks that id, and the periodic audit
+  rereads the frames, the records and the checkpoint meanwhile. The commit path
+  waits on none of this: the file and authority work holds no index lock, the
+  writer only swaps the published checkpoint into memory, and the commit's retained
+  walk continues over the new base. A pruned file's capacity is freed only after
+  its unlink, so a reopen never finds more record files than the bound. The floor
+  never rises above the exact admission anchor of a non-terminal job or a page
+  being admitted, and it always keeps the tip record. All three archive readers
+  share a local lease registry. After reading a page, a runtime must acquire an
+  exact height-and-hash lease before admitting any row; a retired anchor refuses
+  admission and restarts the scan. These leases do not expire. Ordinary ingest
+  retains its page lease through each row's durable boundary; completed-Musubi
+  capture retains it through inventory admission and the prepared approval CAS.
+  The worker locks the registry before reading sealed active-job pins and holds
+  that fence through compaction, so a job's transition from page lease to durable
+  outbox cannot disappear between snapshots. A failed retention attempt blocks new
+  leases until exact approved-floor recovery succeeds: locally present bytes below
+  an approved but unpublished floor cannot authorize admission. Recovery preserves
+  all obligation pins and ignores only advisory continuation hints recorded while
+  admission was blocked. A poisoned registry refuses admission and retention until
+  restart reauthenticates the sealed outbox and archive. Recent scan continuations retain
+  separate two-hour hints; their expiry never releases an admission lease.
+  A fence's generation is the one its checkpoint binds: preparation requires it
+  exactly, and installation and recovery accept a later one, because captures
+  only append above the fence and the base and prefix are compared directly.
+  Before startup archive reconciliation, the daemon opens the qualified sealed
+  job outbox once and retains its exclusive writer ownership. Every pending job's
+  exact admission cursor must resolve before startup can reconcile or compact;
+  a missing, retired or substituted anchor refuses startup. The same outbox and
+  retained lock move into the node, with path, policy and authority binding
+  rechecked rather than reopened. At capacity, startup may compact bounded
+  prefixes under the qualified authority while preserving those pending anchors
+  and retry the exact held commit. If active obligations prevent enough space
+  being reclaimed, startup still refuses without dropping jobs or lowering caps.
+  Manual mode cannot compact without a qualified retention authority; its worker
+  warns from the high watermark onward. Long-lived active obligations can still
+  exhaust capacity; preserve their history and the pending jobs when resolving it.
+  Native ingest
   uses authenticated publisher staging, assignment-authorized source transport,
   same-State completion signing and durable local checkpoints. Deployments
   choosing the external pool, external signer or sealed retention authority
@@ -777,7 +827,9 @@ revision, durable finality, provider admission, pin owner and retention before
 consumption, on every read (including buffered reads and EOF), immediately
 before serialized storage publication, and before success. The prepublication
 callback releases its native State view before storage performs its commit;
-refusal leaves the transaction in staging for cleanup and releases its quota
+an unchanged head never permits reuse of a prior successful authority check
+across provider-admission expiry or a durable-finality read refusal.
+Refusal leaves the transaction in staging for cleanup and releases its quota
 reservations. Failures remain terminal for that reader. Ordinary ingest still verifies every
 chunk, full payload digest, PoR and reconstructed CAR before publishing storage;
 only the existing durable completion path submits provider completion.
@@ -787,11 +839,13 @@ paid pin, exact automatic assignment revision and canonical order digest, with
 an independently selected historical block floor and fresh challenge. Its
 completion phase additionally requires every assigned provider's accepted native
 completion. The publisher verifies the exact signed assertion's successful
-execution with `SumeragiFinalityVerifier` and a contiguous lineage of canonical
-`SumeragiFinalityProof` frames carrying embedded commit certificates. The shared
-verifier authenticates exact execution, parent hash/result and lag-2 committee
-selection. Genesis carries a result-only certificate; it has no fabricated quorum
-certificate. A returned height, hash or HTTP success alone is insufficient.
+execution with `verify_sorafs_publication_v1`. The canonical
+`SorafsPublicationProofV1` carries epoch-boundary certificates, the executing
+block's commit certificate and Merkle paths for the exact signed assertion and
+its joined execution output. `SumeragiCommitVerifierV1` starts from the client's
+independently selected checkpoint and authenticates each epoch boundary under
+the incumbent quorum before accepting successor authority. The proof contains
+no block bodies. A returned height, hash or HTTP success alone is insufficient.
 
 `sorafs_cli deploy` requires `--finality-checkpoint=PATH`, an independently trusted
 canonical `SumeragiFinalityCheckpoint` for the independently configured
@@ -800,17 +854,19 @@ genesis, selected initial roster, certified tip and at most two predecessor
 decisions required by the shared verifier. It is an explicitly selected trust
 root, never material selected from the response being verified. Input is capped
 at `MAX_FINALITY_CHECKPOINT_BYTES` (68 MiB) before bounded canonical decoding.
-The checkpoint must be within 1,023 blocks of each assertion. The proof route
-retains `CanReadAllLedgerData` because the existing authenticated carrier includes
-a full executed block. Discovery supplies candidate provider Torii origins;
+The checkpoint must precede each assertion's executing block, with at most 256
+epoch-boundary certificates between them. The proof route authenticates the
+requesting account and returns only its own assertion's inclusion; it requires
+no ledger-wide read permission. Discovery supplies candidate provider Torii origins;
 repeatable `--provider-url=HTTPS_ORIGIN` arguments add explicit candidates.
 Publication has a ten-minute monotonic deadline and a 32 MiB proof-response bound.
-Assignment/completion proof files and the verified next checkpoint are retained
-in the deploy output directory. Only successful authenticated execution advances
-the checkpoint, using a private same-directory temporary file, file sync, atomic
-replacement and directory sync. The four-validator harness derives its initial
-trust from its independently constructed and validated signed genesis and roster,
-then verifies the current genesis proof and contiguous certified successors.
+Assignment and completion proof files are retained in the deploy output directory.
+Both assertions bind the same independently selected checkpoint; publication
+evidence does not replace it. Verified publication evidence retains explicit
+ownership and exposes only the certified height and completion phase. The
+four-validator harness derives its initial trust from its independently
+constructed and validated signed genesis and roster, then verifies each compact
+publication proof under that checkpoint.
 Success requires both native finalized completion
 and digest/length verification of every packaged gateway asset. The default
 retention deadline is UTC packaging time plus one day.
@@ -827,7 +883,9 @@ same immutable State view, durable finalized ancestry, admission, permission,
 assignment revision and exact completion payload. Expiration checks use both
 finalized consensus time and local UTC; completion epochs remain consensus-bound.
 
-Complete publisher staging is the initial source. Optional
+Complete publisher staging is the initial source. While a payload is still being staged,
+the outbox persists the next poll and the number of actual source failures. A timed-out
+fetch or a rejected payload consumes the configured retry budget. Optional
 `native_source_origins` maps canonical provider-id hex to explicit HTTPS origins;
 only numeric loopback HTTP origins are permitted for local networks. Redirects,
 environment proxies and encoded HTTP response bodies are disabled.

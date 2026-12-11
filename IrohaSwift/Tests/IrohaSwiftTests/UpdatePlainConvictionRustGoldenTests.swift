@@ -113,7 +113,7 @@ final class UpdatePlainConvictionRustGoldenTests: XCTestCase {
             privateKey: Data(repeating: 1, count: 32)
         )
         let signingAccount = try AccountAddress
-            .fromAccount(publicKey: signingKey.publicKey())
+            .fromAccount(publicKey: signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
             .toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         XCTAssertEqual(signingAccount, owner)
         let request = UpdatePlainConvictionRequest(

@@ -20,10 +20,11 @@ use iroha_executor_data_model::permission::governance::{
     CanManageParliament, CanSubmitGovernanceBallot,
 };
 use iroha_primitives::json::Json;
+use iroha_primitives::nonzero;
 use iroha_test_samples::ALICE_ID;
 use ivm::{IVM, PointerType, ProgramMetadata, encoding, instruction, syscalls as ivm_sys};
+use ivm_abi::error::VmTrap;
 use mv::storage::StorageReadOnly as _;
-use nonzero_ext::nonzero;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(7 + payload.len() + 32);
@@ -158,18 +159,10 @@ fn generic_native_verification_cannot_authorize_vendor_ballot() {
     vm.set_register(10, ptr);
     let mut code = Vec::new();
     code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_sys::SYSCALL_VERIFY_PROOF as u8,
-        )
-        .to_le_bytes(),
+        &encoding::wide::encode_scall(ivm_sys::SYSCALL_VERIFY_PROOF).to_le_bytes(),
     );
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut prog = ProgramMetadata {
-        vector_length: 4,
-        ..ProgramMetadata::default()
-    }
-    .encode();
+    let mut prog = ProgramMetadata::default().encode();
     prog.extend_from_slice(&code);
     vm.load_program(&prog).expect("load verify");
     vm.run().expect("run verify");
@@ -203,18 +196,11 @@ fn generic_native_verification_cannot_authorize_vendor_ballot() {
     // 2) Generic programs cannot enter the operation-specific contract bridge.
     let mut code2 = Vec::new();
     code2.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION as u8,
-        )
-        .to_le_bytes(),
+        &encoding::wide::encode_scall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION)
+            .to_le_bytes(),
     );
     code2.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut prog2 = ProgramMetadata {
-        vector_length: 4,
-        ..ProgramMetadata::default()
-    }
-    .encode();
+    let mut prog2 = ProgramMetadata::default().encode();
     prog2.extend_from_slice(&code2);
     let nullifier = derive_ballot_nullifier("zkvote", &state.network_id, "e1", &commit_bytes);
     let sb = iroha_data_model::isi::zk::SubmitBallot {
@@ -234,25 +220,37 @@ fn generic_native_verification_cannot_authorize_vendor_ballot() {
     vm.set_register(10, ptr2);
     assert!(match (
         &(vm.load_program(&prog2)),
-        &(ivm::VMError::GenericSyscallNotAllowed {
+        &(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {
             syscall: ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
-        })
+        }))
     ) {
         (
-            Err(ivm::VMError::GenericSyscallNotAllowed {
+            Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                 syscall: actual_field_0,
-            }),
-            ivm::VMError::GenericSyscallNotAllowed {
+            })),
+            ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                 syscall: expected_field_0,
-            },
+            }),
         ) => actual_field_0 == expected_field_0,
         _ => false,
     });
     // Generic verification creates no queued instruction or governance authority.
+    assert_eq!(
+        CoreHost::with_host(&mut vm, |host| host.queued_effect_count()),
+        0,
+        "generic verification must queue no effect"
+    );
+    // This component transaction has no signed-root budget, so applying host effects is
+    // refused before any effect, whatever the queue holds.
+    let error = CoreHost::with_host(&mut vm, |host| host.apply_queued(&mut stx, &authority))
+        .expect_err("host effects require an exact signed-root budget");
     assert!(
-        CoreHost::with_host(&mut vm, |host| host.apply_queued(&mut stx, &authority))
-            .expect("empty generic effect queue")
-            .is_empty()
+        matches!(
+            error,
+            iroha_data_model::ValidationFail::InternalError(ref reason)
+                if reason == "instruction effects have no exact signed-root budget"
+        ),
+        "{error:?}"
     );
     assert!(stx.world.elections().get(&"e1".to_owned()).is_none());
 }

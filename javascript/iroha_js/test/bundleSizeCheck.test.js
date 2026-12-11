@@ -377,6 +377,7 @@ test("browser graph audit derives every explicit browser-conditioned package exp
     await readFile(new URL("../package.json", import.meta.url), "utf8"),
   );
   assert.deepEqual(listExplicitBrowserExports(pkg), [
+    { target: "./dist/anonymousBallot.js", subpaths: ["./anonymous-ballot"] },
     { target: "./dist/nft.js", subpaths: ["./nft"] },
     { target: "./dist/public/address.js", subpaths: ["./address"] },
     { target: "./dist/browser.js", subpaths: ["./browser"] },
@@ -415,6 +416,7 @@ test("browser graph audit derives every explicit browser-conditioned package exp
     },
     { target: "./dist/race.js", subpaths: ["./race"] },
     { target: "./dist/classedRace.js", subpaths: ["./classed-race"] },
+    { target: "./dist/gameProofWorker.js", subpaths: ["./game-proof-worker"] },
     { target: "./dist/game.js", subpaths: ["./game"] },
     { target: "./dist/petal.js", subpaths: ["./petal"] },
   ]);
@@ -566,11 +568,15 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
     findForbiddenBrowserInputs(Object.keys(result.metafile.inputs)),
     [],
   );
-  // Exact observed closure includes event declarations, typed faults, durable
-  // schemas, product identities, and the two shared Norito metadata/value owners.
-  // Noble 2 removes the separate hash wrappers and shares one hashes owner
-  // with Bip39; the reviewed local module membership is unchanged.
-  assert.equal(Object.keys(result.metafile.inputs).length, 127);
+  const inputs = Object.keys(result.metafile.inputs);
+  for (const owner of [
+    "dist/anonymousBallot.js",
+    "dist/sccpRead.js",
+    "dist/toriiErrorEnvelope.js",
+  ]) {
+    assert.ok(inputs.includes(owner), owner);
+  }
+  assert.equal(inputs.length, 168);
   assertSplitByteInventory(result, metrics);
   assert.deepEqual(metrics.lazyChunks.map(({ specifier }) => specifier), [
     "./sumeragiTyped.js",
@@ -614,10 +620,10 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    ["toriiClient.js", { modules: 154 }],
-    ["transactionCodec.js (browser)", { modules: 72 }],
-    ["nexusApp.js (browser)", { modules: 81 }],
-    ["canonicalRequest.js (browser)", { modules: 45 }],
+    ["toriiClient.js", { modules: 196 }],
+    ["transactionCodec.js (browser)", { modules: 108 }],
+    ["nexusApp.js (browser)", { modules: 119 }],
+    ["canonicalRequest.js (browser)", { modules: 52 }],
   ]);
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {
@@ -663,6 +669,13 @@ test("bundle targets retain canonical module ownership and accurate byte invento
       );
     }
     if (target.label === "toriiClient.js") {
+      for (const owner of [
+        "src/kagemushaWalletRead.js",
+        "src/sccpRead.js",
+        "src/toriiErrorEnvelope.js",
+      ]) {
+        assert.ok(Object.hasOwn(result.metafile.inputs, owner), owner);
+      }
       const replicationInput = Object.keys(result.metafile.inputs).filter((input) =>
         /(?:^|[/\\])sorafsReplicationResponses\.js$/u.test(input),
       );
@@ -677,18 +690,24 @@ test("bundle targets retain canonical module ownership and accurate byte invento
       assert.ok(optional, "the existing optional closure must remain audited");
       assert.equal(includesReplication(optional.outputs), true,
         "replication responses belong to the existing audited optional closure");
-      assert.equal(
-        Object.keys(result.metafile.inputs).some(
-          (input) =>
-            input.includes("@noble/curves") && input.includes("bls12-381"),
+      const emitsFullBls = Object.values(result.metafile.outputs).some(({ inputs }) =>
+        Object.entries(inputs).some(([input, { bytesInOutput }]) =>
+          input.includes("@noble/curves") && input.includes("bls12-381") && bytesInOutput > 0,
         ),
-        false,
-        "Torii must use the local synchronous BLS validator, not bundle noble's full curve implementation",
       );
+      assert.equal(emitsFullBls, false, "Torii emits zero bytes from Noble's full BLS implementation");
       assertSplitByteInventory(result, splitMetrics);
       assert.deepEqual(
         splitMetrics.lazyChunks.map(({ specifier }) => specifier),
         ["./toriiOptional.js", "./sumeragiTyped.js"],
+      );
+    }
+    if (target.label === "nexusApp.js (browser)") {
+      assert.ok(
+        result.metafile.inputs["dist/connect.browser.js"]?.imports.some(
+          ({ path }) => path === "dist/nativeAccountInspection.js",
+        ),
+        "browser Connect must use the shared native account identity validator",
       );
     }
     assert.deepEqual(actual, expected.get(target.label), target.label);
@@ -722,7 +741,7 @@ test("Kotodama compiler browser export excludes Node and Buffer shims", async ()
   // Exact CNTR comparison includes trigger AccountIds, JSON metadata, and frame
   // validation. Those canonical value codecs are shared with manifest encoding.
   // Noble 2's Ed25519 helpers add one net dependency after hash consolidation.
-  assert.equal(inputs.length, 56);
+  assert.equal(inputs.length, 57);
   for (const owner of [
     "noritoContractMetadata.js", "noritoValueCodecs.js", "noritoContractCodecs.js",
     "entrypointSchema.js", "contractDeclarations.js", "embeddedStateSchema.js",

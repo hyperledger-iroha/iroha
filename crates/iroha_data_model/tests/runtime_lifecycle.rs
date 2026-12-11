@@ -8,8 +8,8 @@ use iroha_data_model::{
     block::BlockHeader,
     runtime::{
         definition::{
-            BindingV1, CompletionClosureV1, DefinitionDescriptorV1, DefinitionId, RootSelectionV1,
-            SelectionId,
+            BindingV1, CompletionClosureV1, DefinitionDescriptorV1, DefinitionId,
+            RestrictionEntryV1, RestrictionV1, RootSelectionV1, SelectionError, SelectionId,
         },
         lifecycle::{
             ChangeSetEndorsementV1, ChangeSetError, ChangeSetId, ChangeSetV1, ContainmentError,
@@ -265,6 +265,209 @@ fn rebinding_breaks_a_signed_expectation() {
     );
 }
 
+#[test]
+fn captured_expectations_follow_transitive_bindings_and_terminate_execution_cycles() {
+    let (mut catalog, _, mut selection, change) = add_call();
+    for descriptor in change.publish {
+        publish(&mut catalog, descriptor);
+    }
+    let interfaces: Vec<_> = selection
+        .bindings
+        .iter()
+        .map(|binding| binding.interface)
+        .collect();
+    for binding in &mut selection.bindings {
+        let DefinitionDescriptorV1::Implementation(mut descriptor) =
+            catalog[&binding.implementation].clone()
+        else {
+            panic!("fixture binds an implementation");
+        };
+        // The immutable artifact graph stays acyclic: implementations refer to interfaces.
+        // Resolving the interfaces creates the cycle in the execution graph.
+        descriptor.invokes = sorted(interfaces.clone());
+        binding.implementation = publish(
+            &mut catalog,
+            DefinitionDescriptorV1::Implementation(descriptor),
+        );
+        selection.active.push(binding.implementation);
+    }
+    selection.active = sorted(selection.active);
+    let expectation =
+        ExpectationV1::capture(&selection, &catalog, &["iroha.bond.claim.v1".into()], false)
+            .expect("the finite closure of an execution cycle is captured");
+    assert_eq!(expectation.bindings, selection.bindings);
+    assert!(expectation.definitions.contains(&selection.kernel));
+    assert!(
+        expectation
+            .definitions
+            .contains(&selection.commitment_profile)
+    );
+    for storage in &selection.installed_storage {
+        assert!(expectation.definitions.contains(storage));
+    }
+    assert_eq!(
+        expectation.check_call(&selection, "iroha.bond.call.v1", 10),
+        Ok(())
+    );
+    assert_eq!(
+        norito::decode_from_bytes::<ExpectationV1>(&norito::to_bytes(&expectation).unwrap())
+            .unwrap(),
+        expectation,
+    );
+    assert_eq!(
+        norito::json::from_str::<ExpectationV1>(&norito::json::to_json(&expectation).unwrap())
+            .unwrap(),
+        expectation,
+    );
+    let mut rebound = selection.clone();
+    let nested = rebound
+        .bindings
+        .iter_mut()
+        .find(|binding| binding.wire_id == "iroha.bond.call.v1")
+        .unwrap();
+    nested.implementation = selection.kernel;
+    assert_eq!(
+        expectation.check(&rebound),
+        Err(RuntimeRejectionV1::ExpectationMismatch {
+            wire_id: Some("iroha.bond.call.v1".into()),
+        })
+    );
+}
+
+#[test]
+fn unrelated_additions_preserve_narrow_consent_but_require_new_opaque_consent() {
+    let (mut catalog, predecessor, successor, change) = add_call();
+    for descriptor in change.publish {
+        publish(&mut catalog, descriptor);
+    }
+    let narrow = ExpectationV1::capture(
+        &predecessor,
+        &catalog,
+        &["iroha.bond.claim.v1".into()],
+        false,
+    )
+    .unwrap();
+    let opaque = ExpectationV1::capture(&predecessor, &catalog, &[], true).unwrap();
+    assert_eq!(narrow.check(&successor), Ok(()));
+    assert_eq!(
+        opaque.check(&successor),
+        Err(RuntimeRejectionV1::ExpectationMismatch { wire_id: None })
+    );
+    assert_eq!(
+        narrow.check_call(&successor, "iroha.bond.call.v1", 10),
+        Err(RuntimeRejectionV1::ExpectationMismatch {
+            wire_id: Some("iroha.bond.call.v1".into()),
+        })
+    );
+    let recaptured = ExpectationV1::capture(&successor, &catalog, &[], true).unwrap();
+    assert_eq!(
+        recaptured.check_call(&successor, "iroha.bond.call.v1", 10),
+        Ok(())
+    );
+}
+
+#[test]
+fn expectation_capture_refuses_unbound_or_malformed_source_selections() {
+    let (mut catalog, _, mut selection) = bond_root();
+    assert_eq!(
+        ExpectationV1::capture(&selection, &catalog, &["missing".into()], false),
+        Err(SelectionError::Unbound("missing".into()))
+    );
+    let original = selection.bindings[0].implementation;
+    catalog.remove(&original);
+    assert_eq!(
+        ExpectationV1::capture(&selection, &catalog, &[], true),
+        Err(SelectionError::Unpublished(original))
+    );
+    selection.active.push(selection.active[0]);
+    assert_eq!(
+        ExpectationV1::capture(&selection, &catalog, &[], true),
+        Err(SelectionError::NonCanonical("active"))
+    );
+}
+
+#[test]
+fn deferred_expectations_honor_restrictions_at_their_effective_height() {
+    let (catalog, _, mut selection) = bond_root();
+    let expectation = ExpectationV1::capture(&selection, &catalog, &[], true).unwrap();
+    let target = selection.bindings[0].implementation;
+    for restriction in [
+        RestrictionV1::AdmissionClosed(20),
+        RestrictionV1::CompletionOnly(20),
+        RestrictionV1::Disabled(20),
+    ] {
+        selection.restrictions = vec![RestrictionEntryV1 {
+            definition: target,
+            restriction,
+        }];
+        assert_eq!(expectation.check_at(&selection, 19), Ok(()));
+        assert_eq!(
+            expectation.check_at(&selection, 20),
+            Err(RuntimeRejectionV1::DefinitionRestricted {
+                definition: target,
+                restriction,
+            })
+        );
+    }
+    selection.restrictions[0].restriction = RestrictionV1::Deprecated(20);
+    assert_eq!(expectation.check_at(&selection, 20), Ok(()));
+}
+
+#[test]
+fn restrictions_outside_the_captured_closure_do_not_revoke_consent() {
+    let (mut catalog, predecessor, mut successor, change) = add_call();
+    for descriptor in change.publish {
+        publish(&mut catalog, descriptor);
+    }
+    let expectation = ExpectationV1::capture(
+        &predecessor,
+        &catalog,
+        &["iroha.bond.claim.v1".into()],
+        false,
+    )
+    .unwrap();
+    let unrelated = successor
+        .bindings
+        .iter()
+        .find(|binding| binding.wire_id == "iroha.bond.call.v1")
+        .unwrap()
+        .implementation;
+    successor.restrictions = vec![RestrictionEntryV1 {
+        definition: unrelated,
+        restriction: RestrictionV1::Disabled(20),
+    }];
+    assert_eq!(expectation.check_at(&successor, 20), Ok(()));
+}
+
+#[test]
+fn expectations_reject_execution_profile_changes_and_retired_dependencies() {
+    let (catalog, _, selection) = bond_root();
+    let expectation = ExpectationV1::capture(&selection, &catalog, &[], true).unwrap();
+    for changed in [
+        RootSelectionV1 {
+            kernel: selection.services_profile,
+            ..selection.clone()
+        },
+        RootSelectionV1 {
+            services_profile: selection.kernel,
+            ..selection.clone()
+        },
+        RootSelectionV1 {
+            commitment_profile: selection.kernel,
+            ..selection.clone()
+        },
+        RootSelectionV1 {
+            installed_storage: Vec::new(),
+            ..selection.clone()
+        },
+    ] {
+        assert_eq!(
+            expectation.check_at(&changed, 10),
+            Err(RuntimeRejectionV1::ExpectationMismatch { wire_id: None })
+        );
+    }
+}
+
 fn attestation(
     change: &ChangeSetV1,
     committee: [u8; 32],
@@ -518,4 +721,319 @@ fn malformed_payload_rejection_round_trips_and_names_its_wire_id() {
         rejection
     );
     assert!(rejection.to_string().contains("iroha.bond.call.v1"));
+}
+
+/// The JSON of a change set, whose shapes the published OpenAPI schema closes.
+///
+/// `scripts/tests/check_openapi_fail_closed_test.py` validates this same fixture against that
+/// schema, so a new variant reaches the schema through the coverage check here.
+mod change_set_json_fixture {
+    use std::collections::BTreeSet;
+
+    use iroha_data_model::runtime::{
+        definition::{
+            BindingV1, CarrierFieldV1, CarrierNodeV1, CarrierSchemaV1, CarrierVariantV1,
+            CommitmentProfileDescriptorV1, CompletionClosureV1, DefinitionDescriptorV1,
+            DefinitionId, EntrypointV1, EventDescriptorV1, HostProfileDescriptorV1,
+            ImplementationCodeV1, ImplementationDescriptorV1, InterfaceDescriptorV1,
+            KernelDescriptorV1, MigrationDescriptorV1, ParameterDescriptorV1,
+            PermissionDescriptorV1, ProjectionV1, ResourceLimitsV1, SchemaV1, SelectionId,
+            ServiceEntryV1, ServicesProfileDescriptorV1, StorageDescriptorV1, StorageShapeV1,
+        },
+        lifecycle::{ChangeSetV1, RestrictionKindV1, RootScopeV1, SelectionTransitionV1},
+    };
+    use iroha_schema::IntoSchema;
+    use norito::json::Value;
+
+    const FIXTURE: &str = include_str!("../../../fixtures/governance/runtime_change_set_v1.json");
+    const LIMITS: ResourceLimitsV1 = ResourceLimitsV1 {
+        max_gas: u64::MAX,
+        max_effects: 64,
+        max_call_depth: 8,
+    };
+    const WIRE_ID: &str = "iroha.fixture.call.v1";
+
+    fn id(seed: u8) -> DefinitionId {
+        DefinitionId([seed; 32])
+    }
+
+    fn codec(name: &str) -> SchemaV1 {
+        SchemaV1::Codec(format!("norito:{name}@1.0.0"))
+    }
+
+    fn every_carrier_node() -> SchemaV1 {
+        SchemaV1::Carrier(CarrierSchemaV1 {
+            nodes: vec![
+                CarrierNodeV1::Unit,
+                CarrierNodeV1::Bool,
+                CarrierNodeV1::U8,
+                CarrierNodeV1::U16,
+                CarrierNodeV1::U32,
+                CarrierNodeV1::U64,
+                CarrierNodeV1::U128,
+                CarrierNodeV1::I64,
+                CarrierNodeV1::String { max_bytes: 64 },
+                CarrierNodeV1::Bytes { max_bytes: 64 },
+                CarrierNodeV1::AccountId,
+                CarrierNodeV1::AssetDefinitionId,
+                CarrierNodeV1::Hash,
+                CarrierNodeV1::Option { inner: 0 },
+                CarrierNodeV1::Vec {
+                    element: 1,
+                    max_len: 8,
+                },
+                CarrierNodeV1::Map {
+                    key: 2,
+                    value: 3,
+                    max_len: 8,
+                },
+                CarrierNodeV1::Struct {
+                    fields: vec![CarrierFieldV1 {
+                        name: "first".into(),
+                        node: 4,
+                    }],
+                },
+                CarrierNodeV1::Enum {
+                    variants: vec![CarrierVariantV1 {
+                        discriminant: 0,
+                        name: "only".into(),
+                        node: 16,
+                    }],
+                },
+            ],
+        })
+    }
+
+    fn native_code(module: &str) -> ImplementationCodeV1 {
+        ImplementationCodeV1::Native {
+            module: module.into(),
+            reference_closure: [4; 32],
+        }
+    }
+
+    fn implementation(
+        entrypoint: EntrypointV1,
+        code: ImplementationCodeV1,
+        host_profile: Option<DefinitionId>,
+    ) -> DefinitionDescriptorV1 {
+        DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {
+            entrypoint,
+            code,
+            reads: vec![id(5)],
+            writes: vec![id(5)],
+            scans: vec![id(5)],
+            events: vec![id(1)],
+            permissions: vec![id(6)],
+            parameters: vec![id(7)],
+            invokes: vec![id(3)],
+            host_profile,
+            services_profile: id(8),
+            limits: LIMITS,
+        })
+    }
+
+    /// One value of every JSON shape a published definition or a transition can take. It is a
+    /// codec fixture that nothing applies, so its identities are arbitrary.
+    fn every_json_shape() -> ChangeSetV1 {
+        ChangeSetV1 {
+            network: super::network(),
+            root: RootScopeV1::Universal,
+            predecessor: SelectionId([0x21; 32]),
+            successor: SelectionId([0x22; 32]),
+            effective_height: 120,
+            publish: vec![
+                DefinitionDescriptorV1::Interface(InterfaceDescriptorV1 {
+                    wire_id: WIRE_ID.into(),
+                    payload: codec("iroha.fixture.Call"),
+                    rejection_codes: vec!["fixture_rejected".into()],
+                    events: vec![id(1)],
+                    metering_class: "iroha.fixture".into(),
+                    contract_statement: [2; 32],
+                }),
+                implementation(
+                    EntrypointV1::Instructions(vec![id(3)]),
+                    native_code("iroha.fixture.instructions"),
+                    None,
+                ),
+                implementation(
+                    EntrypointV1::Hook("iroha.fixture.hook".into()),
+                    ImplementationCodeV1::Ivm {
+                        code_hash: [9; 32],
+                        entrypoint: "main".into(),
+                    },
+                    Some(id(10)),
+                ),
+                implementation(
+                    EntrypointV1::Query("iroha.fixture.query".into()),
+                    native_code("iroha.fixture.query"),
+                    None,
+                ),
+                DefinitionDescriptorV1::Storage(StorageDescriptorV1 {
+                    namespace: "world.fixture_table".into(),
+                    shape: StorageShapeV1::Table {
+                        key: codec("iroha.fixture.Key"),
+                    },
+                    value: codec("iroha.fixture.Value"),
+                    initial: None,
+                    invariants: [11; 32],
+                    projection: ProjectionV1::BareNorito,
+                }),
+                DefinitionDescriptorV1::Storage(StorageDescriptorV1 {
+                    namespace: "world.fixture_cell".into(),
+                    shape: StorageShapeV1::Cell,
+                    value: codec("iroha.fixture.Value"),
+                    initial: Some(vec![1, 2, 3]),
+                    invariants: [11; 32],
+                    projection: ProjectionV1::Semantic("iroha.fixture.projection@1.0.0".into()),
+                }),
+                DefinitionDescriptorV1::Event(EventDescriptorV1 {
+                    name: "iroha.fixture.event".into(),
+                    schema: every_carrier_node(),
+                }),
+                DefinitionDescriptorV1::Permission(PermissionDescriptorV1 {
+                    name: "iroha.fixture.permission".into(),
+                    payload: codec("iroha.fixture.Permission"),
+                }),
+                DefinitionDescriptorV1::Parameter(ParameterDescriptorV1 {
+                    name: "iroha.fixture.parameter".into(),
+                    schema: codec("iroha.fixture.Parameter"),
+                    initial: vec![4, 5],
+                }),
+                DefinitionDescriptorV1::HostProfile(HostProfileDescriptorV1 {
+                    abi_version: 1,
+                    abi_hash: [12; 32],
+                    metering: [13; 32],
+                }),
+                DefinitionDescriptorV1::ServicesProfile(ServicesProfileDescriptorV1 {
+                    services: vec![ServiceEntryV1 {
+                        name: "iroha.fixture.service".into(),
+                        reference_closure: [14; 32],
+                    }],
+                }),
+                DefinitionDescriptorV1::CommitmentProfile(CommitmentProfileDescriptorV1 {
+                    scheme: "iroha.fixture.scheme".into(),
+                    parameters: [15; 32],
+                }),
+                DefinitionDescriptorV1::Kernel(KernelDescriptorV1 {
+                    name: "iroha.fixture.kernel".into(),
+                    reference_closure: [16; 32],
+                }),
+                DefinitionDescriptorV1::Migration(MigrationDescriptorV1 {
+                    code: native_code("iroha.fixture.migration"),
+                    from: vec![id(17)],
+                    to: vec![id(18)],
+                    cursor: codec("iroha.fixture.Cursor"),
+                    host_profile: None,
+                    services_profile: id(8),
+                    limits: LIMITS,
+                }),
+            ],
+            transitions: vec![
+                SelectionTransitionV1::InstallStorage(id(5)),
+                SelectionTransitionV1::RetireStorage(id(19)),
+                SelectionTransitionV1::Activate(id(3)),
+                SelectionTransitionV1::Deactivate(id(20)),
+                SelectionTransitionV1::Bind(BindingV1 {
+                    wire_id: WIRE_ID.into(),
+                    interface: id(3),
+                    implementation: id(21),
+                }),
+                SelectionTransitionV1::Unbind("iroha.fixture.retired.v1".into()),
+                SelectionTransitionV1::Restrict {
+                    definition: id(20),
+                    restriction: RestrictionKindV1::Deprecated,
+                },
+                SelectionTransitionV1::Restrict {
+                    definition: id(20),
+                    restriction: RestrictionKindV1::AdmissionClosed,
+                },
+                SelectionTransitionV1::Restrict {
+                    definition: id(20),
+                    restriction: RestrictionKindV1::CompletionOnly,
+                },
+                SelectionTransitionV1::Restrict {
+                    definition: id(20),
+                    restriction: RestrictionKindV1::Disabled,
+                },
+                SelectionTransitionV1::Lift(id(20)),
+                SelectionTransitionV1::SetKernel(id(22)),
+                SelectionTransitionV1::SetCommitmentProfile(id(23)),
+                SelectionTransitionV1::SetServicesProfile(id(8)),
+                SelectionTransitionV1::RetainCompletion(CompletionClosureV1 {
+                    obligation: [24; 32],
+                    definitions: vec![id(3)],
+                }),
+                SelectionTransitionV1::ReleaseCompletion([24; 32]),
+            ],
+            qualification: [0x5a; 32],
+        }
+    }
+
+    fn variant_tags<T: IntoSchema + 'static>() -> Vec<String> {
+        let schema = T::schema();
+        let Some(iroha_schema::Metadata::Enum(metadata)) = schema.get::<T>() else {
+            panic!("{} must keep its closed enum schema", T::type_name());
+        };
+        metadata
+            .variants
+            .iter()
+            .map(|variant| variant.tag.clone())
+            .collect()
+    }
+
+    fn collect_kinds(value: &Value, kinds: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(kind)) = map.get("kind") {
+                    kinds.insert(kind.clone());
+                }
+                for child in map.values() {
+                    collect_kinds(child, kinds);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|child| collect_kinds(child, kinds)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_fixture_is_the_encoder_output_of_every_definition_and_transition_shape() {
+        let change_set = every_json_shape();
+        for definition in &change_set.publish {
+            definition
+                .validate()
+                .expect("the fixture's definitions follow their format rules");
+        }
+        let encoded = norito::json::to_json(&change_set).expect("encode the fixture change set");
+        let encoded_value: Value = norito::json::from_str(&encoded).expect("encoded JSON parses");
+        let fixture_value: Value = norito::json::from_str(FIXTURE).expect("fixture JSON parses");
+        assert_eq!(
+            encoded_value, fixture_value,
+            "fixtures/governance/runtime_change_set_v1.json is not the encoder's output: {encoded}"
+        );
+        let decoded: ChangeSetV1 = norito::json::from_str(FIXTURE).expect("fixture decodes");
+        assert_eq!(decoded, change_set);
+
+        let mut kinds = BTreeSet::new();
+        collect_kinds(&fixture_value, &mut kinds);
+        for tag in [
+            variant_tags::<DefinitionDescriptorV1>(),
+            variant_tags::<SelectionTransitionV1>(),
+            variant_tags::<SchemaV1>(),
+            variant_tags::<CarrierNodeV1>(),
+            variant_tags::<ImplementationCodeV1>(),
+            variant_tags::<EntrypointV1>(),
+            variant_tags::<StorageShapeV1>(),
+            variant_tags::<ProjectionV1>(),
+            variant_tags::<RestrictionKindV1>(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(
+                kinds.contains(&tag),
+                "the fixture and the OpenAPI schema need the `{tag}` variant"
+            );
+        }
+    }
 }

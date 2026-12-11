@@ -6,13 +6,13 @@
 //!
 //! | Modules | Owner |
 //! |---|---|
-//! | [`init`], [`params`], [`admission`], [`fees`] | ws31 (inbound eligibility arms: ws41) |
-//! | [`hook`], [`commitment`] | ws30 |
-//! | [`outbound`], [`escrow`], [`conservation`], [`recipients`] | ws32 |
-//! | [`registry`], [`governance`], [`controls`], [`light_clients`] (Parliament half) | ws33 |
-//! | [`light_clients`] (advance half), [`inbound`], [`settle`], [`voids`], [`self_claim`] | ws41 |
-//! | [`read`] (views served by Torii) | ws35 |
-//! | [`parliament_iface`] (the one seam to Parliament-owned functions; stubs today) | WP-S5, WP-S9 |
+//! | [`init`](crate::smartcontracts::isi::sccp::init), [`params`](crate::smartcontracts::isi::sccp::params), [`admission`](crate::smartcontracts::isi::sccp::admission), [`fees`](crate::smartcontracts::isi::sccp::fees) | ws31 (inbound eligibility arms: ws41) |
+//! | [`hook`](crate::smartcontracts::isi::sccp::hook), [`commitment`](crate::smartcontracts::isi::sccp::commitment) | ws30 |
+//! | [`outbound`](crate::smartcontracts::isi::sccp::outbound), [`escrow`](crate::smartcontracts::isi::sccp::escrow), [`conservation`](crate::smartcontracts::isi::sccp::conservation), [`recipients`](crate::smartcontracts::isi::sccp::recipients) | ws32 |
+//! | [`registry`](crate::smartcontracts::isi::sccp::registry), [`governance`](crate::smartcontracts::isi::sccp::governance), [`controls`](crate::smartcontracts::isi::sccp::controls), [`light_clients`](crate::smartcontracts::isi::sccp::light_clients) (Parliament half) | ws33 |
+//! | [`light_clients`](crate::smartcontracts::isi::sccp::light_clients) (advance half), [`inbound`](crate::smartcontracts::isi::sccp::inbound), [`settle`](crate::smartcontracts::isi::sccp::settle), [`voids`](crate::smartcontracts::isi::sccp::voids), [`self_claim`](crate::smartcontracts::isi::sccp::self_claim) | ws41 |
+//! | [`read`](crate::smartcontracts::isi::sccp::read) (views served by Torii) | ws35 |
+//! | [`parliament_iface`](crate::smartcontracts::isi::sccp::parliament_iface) (the one seam to Parliament-owned functions; stubs today) | WP-S5, WP-S9 |
 //!
 //! With SCCP absent (no `sccp_parameters`), the hook is a no-op and admission classifies no
 //! transaction as SCCP-exempt, so block production and queue behavior are unchanged.

@@ -22,13 +22,21 @@ impl CapturingHost {
 }
 
 impl IVMHost for CapturingHost {
-    fn prepare_syscall(&self, number: u32, vm: &IVM) -> Result<u64, VMError> {
+    fn prepare_syscall(
+        &self,
+        number: u32,
+        vm: ivm::host::SyscallQuote<'_>,
+    ) -> Result<u64, VMError> {
         self.inner.prepare_syscall(number, vm)
     }
 
-    fn syscall(&mut self, number: u32, vm: &mut IVM) -> Result<u64, VMError> {
+    fn syscall(
+        &mut self,
+        number: u32,
+        vm: &mut dyn ivm::host::SyscallContext,
+    ) -> Result<u64, VMError> {
         if number == syscalls::SYSCALL_DEBUG_LOG {
-            let log = vm.validate_tlv(vm.register(10))?;
+            let log = vm.public_tlv(vm.public_register(10)?)?;
             assert_eq!(log.type_id, PointerType::NoritoBytes);
             self.logs.push(log.payload.to_vec());
         }
@@ -51,7 +59,7 @@ fn kotodama_source_rejects_retired_integer_codec_helpers() {
             }
         }
     "#;
-    let error = KotodamaCompiler::new()
+    let error = KotodamaCompiler::new_c10()
         .compile_source(src)
         .expect_err("source-level integer codec helpers are compiler-internal");
     assert!(error.contains("codec::encode_i64"), "{error}");
@@ -69,7 +77,7 @@ fn debug_info_logs_full_width_int_envelope_at_runtime() {
             }
         }
     "#;
-    let artifact = KotodamaCompiler::new()
+    let artifact = KotodamaCompiler::new_c10()
         .compile_source(source)
         .expect("compile wide Int debug logging");
     let mut vm = IVM::new(u64::MAX);

@@ -8,6 +8,7 @@
 //!
 //! Use output to calibrate a target `ns_per_gas` scalar for your baseline CPU and
 //! to tune `ivm_gas_limit_per_block` for a desired block time (e.g., ~200 ms).
+use ivm_abi::error::VmTrap;
 #[path = "support/gas_policy.rs"]
 mod gas_policy;
 
@@ -28,7 +29,6 @@ fn assemble(code: &[u8]) -> Vec<u8> {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     }
@@ -125,7 +125,7 @@ fn wrap_v1(value: &BigInt) -> BigInt {
 }
 fn bench_numeric_limb_work(c: &mut Criterion) {
     let mut group = c.benchmark_group("ivm-numeric-limb-cal");
-    let entry_instruction = encoding::wide::encode_syscallx(ivm::syscalls::SYSCALL_INT_NEG);
+    let entry_instruction = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_INT_NEG);
     let mut entry_program = ProgramMetadata::default_for(1, 1, 1).encode();
     entry_program.extend_from_slice(&entry_instruction.to_le_bytes());
     entry_program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
@@ -143,7 +143,7 @@ fn bench_numeric_limb_work(c: &mut Criterion) {
         vm.set_host(DefaultHost::new());
         let start_remaining = vm.remaining_gas();
         assert!(
-            matches!(vm.run(), Err(VMError::PointerAbiFault(__actual_error_field)) if __actual_error_field == (PointerAbiFaultV1::InvalidAddress))
+            matches!(vm.run(), Err(VMError::Trap(VmTrap::PointerAbiFault(__actual_error_field))) if __actual_error_field == (PointerAbiFaultV1::InvalidAddress))
         );
         assert_eq!(
             start_remaining - vm.remaining_gas(),
@@ -467,7 +467,7 @@ fn run_benchmarks(c: &mut Criterion) {
     // backend latency against the consensus factor of four gas per limb-work
     // unit. Run this on every release baseline; see kotodama_numeric_v1.md.
     bench_numeric_limb_work(c);
-    // You can extend with more: logic ops, shifts, branches, loads/stores, vector ops, crypto ops.
+    // You can extend with more: logic ops, shifts, branches, loads/stores.
 }
 /// Entry point for the benchmark binary.
 fn main() {

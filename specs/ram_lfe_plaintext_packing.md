@@ -183,8 +183,12 @@ sixteen for 65,536 slots. Each needs its own Galois key.
 Its centered `l1` norm is the same for every slot: 8,256 for `F257` and
 12,903,442,129 for `t = 786433` at `N = 2^16`. A plaintext multiplication
 multiplies the public noise bound by that norm, so a mask costs 14 bits for
-`F257` and 34 bits for the fully splitting prime. Masks are built without
-branching on the slot index, which may be hidden.
+`F257` and 34 bits for the fully splitting prime. Mask construction selects
+the powers for the hidden slot index over a fixed public number of bits, then
+writes the geometric progression directly at the public stride. For F257
+with 128 slots, the centered magnitudes are exactly 1 through 128, so setup
+computes their sum in closed form. Other effective moduli use the same
+coefficient progression to sum the magnitudes in constant scratch space.
 
 **Scalar-subalgebra check.** For `F257` a plaintext is a slot vector exactly
 when every coefficient off the stride is zero: `N - 128` zero conditions plus
@@ -259,7 +263,7 @@ scalar path, measured with `iroha_measurement` under
 | Evaluation total | 15,269.7 ms | 39,761.9 ms | 2.60 |
 | Evaluation-key generation | 10,222.6 ms | 31,657.8 ms | 3.10 |
 | Evaluation total, fastest to slowest of 3 and 3 runs | 15,240.6 ms to 16,756.1 ms | 38,850.0 ms to 39,861.2 ms | |
-| Evaluation keys (canonical frames) | 2,112.0 MiB | 6,188.0 MiB | 2.93 |
+| Evaluation keys (recorded historical frames) | 2,112.0 MiB | 6,188.0 MiB | 2.93 |
 | Input ciphertext (recorded historical frame) | 22.0 MiB | 25.0 MiB | 1.14 |
 | Process peak resident memory | 2,651.2 MiB | 6,809.9 MiB | 2.57 |
 | Main and special primes | 22 + 2 of 50 and 60 bits | 25 + 3 of 60 and 60 bits | |

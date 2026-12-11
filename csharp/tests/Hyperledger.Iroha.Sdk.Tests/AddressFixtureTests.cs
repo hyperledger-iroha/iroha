@@ -109,8 +109,9 @@ public sealed class AddressFixtureTests
         var overflowException = Assert.Throws<AccountAddressException>(() =>
             AccountAddress.Parse(overflow));
 
-        Assert.Equal(AccountAddressErrorCode.InvalidI105Discriminant, overflowException.Code);
-        Assert.Contains("unsigned 16-bit integer", overflowException.Message, StringComparison.Ordinal);
+        // As in Rust, 65536 is no u16 reading, and each shorter reading takes payload digits
+        // that then fail the checksum.
+        Assert.Equal(AccountAddressErrorCode.ChecksumMismatch, overflowException.Code);
 
         foreach (var nonAsciiOrSigned in new[]
         {
@@ -145,8 +146,9 @@ public sealed class AddressFixtureTests
             var exception = Assert.Throws<AccountAddressException>(() =>
                 AccountAddress.Parse(noncanonical));
 
-            Assert.Equal(AccountAddressErrorCode.UnsupportedAddressFormat, exception.Code);
-            Assert.Contains("canonical I105 form", exception.Message, StringComparison.Ordinal);
+            // As in Rust, a sentinel with a leading zero is no canonical reading of any chain.
+            Assert.Equal(AccountAddressErrorCode.MissingI105Sentinel, exception.Code);
+            Assert.Contains("chain-discriminant sentinel", exception.Message, StringComparison.Ordinal);
         }
     }
 
@@ -339,7 +341,7 @@ public sealed class AddressFixtureTests
     public void UnknownCurveIdentifiersAreRejected()
     {
         var publicKey = Enumerable.Repeat((byte)0x11, 32).ToArray();
-        foreach (var curveIdentifier in new byte[] { 0, 6, 7, 8, 9, 16, byte.MaxValue })
+        foreach (var curveIdentifier in new byte[] { 0, 6, 7, 8, 9, 18, byte.MaxValue })
         {
             var exception = Assert.Throws<AccountAddressException>(() =>
                 AccountAddress.FromPublicKey(publicKey, (CurveId)curveIdentifier));

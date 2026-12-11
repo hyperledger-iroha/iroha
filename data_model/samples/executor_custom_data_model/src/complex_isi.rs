@@ -16,7 +16,7 @@ mod isi {
         derive::{JsonDeserialize, JsonSerialize},
         json,
     };
-    use std::{borrow::ToOwned, boxed::Box, format, string::String, vec::Vec};
+    use std::{borrow::ToOwned, boxed::Box, string::String};
     #[derive(Debug, IntoSchema)]
     pub enum CustomInstructionExpr {
         Core(CoreExpr),
@@ -165,7 +165,6 @@ mod expression {
         format,
         string::{String, ToString},
         vec,
-        vec::Vec,
     };
     /// Struct for type checking and converting expression results.
     #[derive(Debug, TypeId)]

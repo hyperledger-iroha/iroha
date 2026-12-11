@@ -6,7 +6,10 @@ use iroha_data_model::{
     isi::Upgrade,
     parameter::{BlockParameter, CustomParameter},
     proof::{ProofAttachment, ProofBox, VerifyingKeyId},
-    transaction::{FeePaymentIntent, IvmBytecode, TransactionBuilder, signed::MultisigSignatures},
+    transaction::{
+        FeePaymentIntent, IvmBytecode, TransactionBuilder,
+        signed::{MultisigSignatures, TransactionSignatureError},
+    },
 };
 use std::{num::NonZeroU32, panic::AssertUnwindSafe};
 
@@ -53,6 +56,28 @@ fn builder(key: &KeyPair, index: u32, instructions: Vec<InstructionBox>) -> Tran
 fn sign(key: &KeyPair, index: u32, instructions: Vec<InstructionBox>) -> SignedTransaction {
     builder(key, index, instructions)
         .try_sign(key.private_key())
+        .unwrap()
+}
+
+/// A transaction of `key`'s account that carries `key` as its bound witness
+/// but `foreign`'s signature, so that verification reaches the signature step
+/// and fails there. Re-pointing a signed transaction with `with_authority`
+/// keeps the signer's witness and fails earlier, at the binding
+/// (`specs/account_id_commitment.md` section 5.3, step W4).
+fn foreign_signed(
+    key: &KeyPair,
+    foreign: &KeyPair,
+    index: u32,
+    instructions: Vec<InstructionBox>,
+) -> SignedTransaction {
+    let builder = builder(key, index, instructions);
+    let signature = iroha_crypto::Signature::try_new(
+        foreign.private_key(),
+        iroha_crypto::HashOf::new(builder.payload()).as_ref(),
+    )
+    .unwrap();
+    builder
+        .try_build_with_signature(signature, key.public_key())
         .unwrap()
 }
 
@@ -258,9 +283,23 @@ fn normalization_rejects_repairing_an_invalid_original_signature() {
         b"invalid-original-signature".to_vec(),
         iroha_crypto::Algorithm::Ed25519,
     );
-    let invalid = sign(&foreign, 1, vec![SetParameter::new(block_limit(7)).into()])
+    let repointed = sign(&foreign, 1, vec![SetParameter::new(block_limit(7)).into()])
         .with_authority(AccountId::new(key.public_key().clone()));
-    assert!(invalid.verify_signature().is_err());
+    assert_eq!(
+        repointed.verify_signature(),
+        Err(TransactionSignatureError::AuthorityWitnessMismatch)
+    );
+    let invalid = foreign_signed(
+        &key,
+        &foreign,
+        1,
+        vec![SetParameter::new(block_limit(7)).into()],
+    );
+    let refusal = invalid.verify_signature().unwrap_err();
+    assert!(
+        !matches!(refusal, TransactionSignatureError::AuthorityWitnessMismatch),
+        "the bound witness must reach the signature step: {refusal:?}"
+    );
     let source = [sign(&key, 0, vec![marker("carrier")]), invalid];
     let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
         normalize_parameter_transactions(&source, [], &handshake("chosen"), &key)
@@ -433,7 +472,7 @@ fn normalization_authenticates_unchanged_original_transaction_sources() {
         .external_transactions()
         .cloned()
         .collect::<Vec<_>>();
-    inputs[2] = replacement.clone();
+    inputs[2] = replacement;
     let forged = GenesisBlock(
         SignedBlock::try_genesis_with_da_proof_policies(
             inputs.clone(),
@@ -445,7 +484,7 @@ fn normalization_authenticates_unchanged_original_transaction_sources() {
         .unwrap(),
     );
     reject_original_envelope(&forged, &key, InvalidGenesisError::UnexpectedAuthority);
-    inputs[2] = replacement.with_authority(AccountId::new(key.public_key().clone()));
+    inputs[2] = foreign_signed(&key, &foreign, 2, vec![marker("retained-source")]);
     let corrupt = GenesisBlock(
         SignedBlock::try_genesis_with_da_proof_policies(
             inputs,
@@ -565,7 +604,7 @@ fn normalization_rejects_rejected_outputs_in_a_supplied_complete_envelope() {
         &key,
         InvalidGenesisError::RejectedOutput(GenesisOutputRejection {
             output_index: 0,
-            reason: Box::new(reason),
+            reason: Box::new(reason.into()),
         }),
     );
 }

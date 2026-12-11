@@ -9,6 +9,7 @@ fn fixture() -> (
 ) {
     let parameters = AggregateStarkParametersV1 {
         proof_magic: *b"JON1",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: AggregateFriCommitmentLayoutV1::Paired,
         security_lanes: 2,
@@ -27,7 +28,7 @@ fn fixture() -> (
     };
     let domains = AggregateStarkDomainsV1 {
         digest_context: TransparentStarkDigestContextV1::new(
-            PrivacyProtocolIdV1::IrohaZkX509StarkP256V1,
+            PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1,
             b"joined-trace-tests-v1",
         ),
         base_leaf: b"joined-test-base-leaf",

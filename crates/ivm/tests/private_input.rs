@@ -1,5 +1,6 @@
 //! Typed private-input ABI boundary tests.
 use ivm::{IVM, Memory, ProgramMetadata, VMError, encoding, host::DefaultHost, syscalls};
+use ivm_abi::error::VmTrap;
 use ivm_abi::private_input::{PrivateInputKindV1, PrivateInputRecordV1};
 fn private_input_program() -> Vec<u8> {
     let mut program = ProgramMetadata {
@@ -9,12 +10,7 @@ fn private_input_program() -> Vec<u8> {
     }
     .encode();
     program.extend_from_slice(
-        &encoding::wide::encode_sys(
-            ivm::instruction::wide::system::SCALL,
-            u8::try_from(syscalls::SYSCALL_GET_PRIVATE_INPUT)
-                .expect("private-input syscall fits compact SCALL"),
-        )
-        .to_le_bytes(),
+        &encoding::wide::encode_scall(syscalls::SYSCALL_GET_PRIVATE_INPUT).to_le_bytes(),
     );
     program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     program
@@ -49,7 +45,10 @@ fn private_input_index_rejects_high_bits_without_usize_truncation() {
     vm.set_register(11, PrivateInputKindV1::Int.tag());
     vm.load_program(&private_input_program())
         .expect("load private-input program");
-    assert!(matches!(vm.run(), Err(VMError::PermissionDenied)));
+    assert!(matches!(
+        vm.run(),
+        Err(VMError::Trap(VmTrap::PermissionDenied))
+    ));
 }
 #[test]
 fn wrong_requested_kind_fails_before_private_heap_allocation() {
@@ -59,7 +58,10 @@ fn wrong_requested_kind_fails_before_private_heap_allocation() {
     vm.set_register(11, PrivateInputKindV1::Decimal.tag());
     vm.load_program(&private_input_program())
         .expect("load private-input program");
-    assert!(matches!(vm.run(), Err(VMError::NoritoInvalid)));
+    assert!(matches!(
+        vm.run(),
+        Err(VMError::Trap(VmTrap::NoritoInvalid))
+    ));
     assert_eq!(
         vm.alloc_heap(1).expect("probe untouched heap"),
         Memory::HEAP_START
@@ -80,7 +82,10 @@ fn malformed_bounded_record_is_metered_and_fails_before_allocation() {
     vm.set_register(11, PrivateInputKindV1::Int.tag());
     vm.load_program(&private_input_program())
         .expect("load private-input program");
-    assert!(matches!(vm.run(), Err(VMError::NoritoInvalid)));
+    assert!(matches!(
+        vm.run(),
+        Err(VMError::Trap(VmTrap::NoritoInvalid))
+    ));
     assert_eq!(
         vm.alloc_heap(1).expect("probe untouched heap"),
         Memory::HEAP_START
@@ -94,7 +99,7 @@ fn unaffordable_private_input_does_not_decode_or_allocate() {
     vm.set_register(11, PrivateInputKindV1::Int.tag());
     vm.load_program(&private_input_program())
         .expect("load private-input program");
-    assert!(matches!(vm.run(), Err(VMError::OutOfGas)));
+    assert!(matches!(vm.run(), Err(VMError::Trap(VmTrap::OutOfGas))));
     assert_eq!(
         vm.alloc_heap(1).expect("probe untouched heap"),
         Memory::HEAP_START

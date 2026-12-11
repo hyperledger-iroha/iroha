@@ -55,6 +55,24 @@ impl AuthorJob {
             }
         }
     }
+
+    /// Move the verified original table, payload and exact codeword into one stream.
+    /// The worker retains this stream until Core releases dissemination after persistence.
+    pub(super) fn poll_stream(
+        &mut self,
+        budget: &AllocationBudget,
+        crypto: &dyn Crypto,
+        signer: &dyn Signer,
+    ) -> Result<PayloadDissemination, AuthoringError> {
+        let authored = self.poll(budget, crypto, signer)?;
+        Ok(PayloadDissemination {
+            source: authored.body.source().clone(),
+            body: authored.body,
+            codeword: Some(authored.codeword),
+            row: None,
+            verified: true,
+        })
+    }
 }
 
 /// A bounded incoming acquisition with one retained refused original relay chunk.
@@ -210,6 +228,22 @@ impl PayloadDissemination {
         }
     }
 
+    pub(super) fn body(&self) -> &AvailableBody {
+        &self.body
+    }
+
+    /// The durable barrier returns a clone sharing these exact immutable allocations.
+    /// Independently supplied owners must go through the regular verification path.
+    pub(super) fn owns_body(&self, body: &AvailableBody) -> bool {
+        self.source == *body.source()
+            && self.body.header() == body.header()
+            && std::ptr::eq(
+                self.body.availability().as_slice(),
+                body.availability().as_slice(),
+            )
+            && std::ptr::eq(self.body.payload().as_slice(), body.payload().as_slice())
+    }
+
     /// Exact mandatory manifest; publishing it alone supplies no reconstructed custody.
     pub fn manifest(&self) -> PayloadManifest {
         PayloadManifest {
@@ -221,6 +255,34 @@ impl PayloadDissemination {
     /// Index whose original backing awaits shared-control admission, if any.
     pub fn pending_index(&self) -> Option<usize> {
         self.row.as_ref().map(|(index, _)| *index)
+    }
+
+    /// Advance an admitted wire row. Send all systematic rows first so each
+    /// stripe reaches decoding rank before repair traffic in the lossless case.
+    /// Both passes retain the original signed indices and cover the whole codeword.
+    pub(super) fn next_row_index(&self, index: usize) -> usize {
+        let count = self
+            .codeword
+            .as_ref()
+            .expect("admitted original row")
+            .shape()
+            .chunk_count();
+        let layout = self.source.config().epoch.da_layout;
+        let data = usize::from(layout.data_shards);
+        let parity = usize::from(layout.parity_shards);
+        let width = data + parity;
+        let next = index + 1;
+        match index % width + 1 {
+            end if end == data => {
+                if next + parity == count {
+                    data
+                } else {
+                    next + parity
+                }
+            }
+            end if end == width => (next + data).min(count),
+            _ => next,
+        }
     }
 
     /// Materialize an indexed original signed row from the single retained funded codeword.
@@ -322,6 +384,88 @@ impl PayloadDissemination {
 mod indexed_tests {
     use super::*;
     use crate::sumeragi::{crypto::BlsCrypto, driver::payload_worker_tests::Fixture};
+    use iroha_sumeragi::{
+        crypto::AggregationError,
+        types::{AggregateSignature, Hash32, Signature},
+    };
+    use std::cell::Cell;
+
+    #[test]
+    fn local_author_stream_reuses_only_its_original_verified_body_and_codeword() {
+        struct VerifyCount(BlsCrypto, Cell<usize>);
+        impl Crypto for VerifyCount {
+            fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
+                self.0.hash_chunks(chunks)
+            }
+            fn verify(&self, key: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+                self.1.set(self.1.get() + 1);
+                self.0.verify(key, msg, sig)
+            }
+            fn aggregate(
+                &self,
+                sigs: &[Signature],
+            ) -> Result<AggregateSignature, AggregationError> {
+                self.0.aggregate(sigs)
+            }
+            fn verify_aggregate(
+                &self,
+                keys: &[&PublicKey],
+                msg: &[u8],
+                sig: &AggregateSignature,
+            ) -> bool {
+                self.0.verify_aggregate(keys, msg, sig)
+            }
+            fn verify_aggregate_multi(
+                &self,
+                groups: &[(Vec<&PublicKey>, Vec<u8>)],
+                sig: &AggregateSignature,
+            ) -> bool {
+                self.0.verify_aggregate_multi(groups, sig)
+            }
+        }
+        let f = Fixture::new();
+        let crypto = VerifyCount(BlsCrypto::new(), Cell::new(0));
+        let mut header = f.body.header().clone();
+        header.availability_digest = Hash32::ZERO;
+        let mut job = AuthorJob::new(
+            1,
+            f.source.config().clone(),
+            header,
+            f.body.payload().clone(),
+        );
+        let mut stream = job.poll_stream(&f.budget, &crypto, &*f.signers[0]).unwrap();
+        let released = stream.body().clone();
+        assert!(stream.owns_body(&released));
+        assert_eq!(released, f.body);
+        assert!(
+            !stream.owns_body(&f.body),
+            "independently signed table has a different owner"
+        );
+        let count = stream.codeword.as_ref().unwrap().shape().chunk_count();
+        assert_eq!(crypto.1.get(), 1 + count);
+        let mut original_rows = Vec::new();
+        for index in 0..count {
+            original_rows.push(stream.chunk(index, &f.budget, &crypto).unwrap().unwrap());
+        }
+        assert_eq!(
+            crypto.1.get(),
+            1 + count,
+            "same author never repeats table pairings"
+        );
+        let mut restored = PayloadDissemination::new(f.source.clone(), f.body.clone(), None);
+        for (index, original) in original_rows.into_iter().enumerate() {
+            assert_eq!(
+                restored.chunk(index, &f.budget, &crypto).unwrap(),
+                Some(original)
+            );
+        }
+        assert_eq!(
+            crypto.1.get(),
+            2 * (1 + count),
+            "restored stream verifies its complete table"
+        );
+    }
+
     #[test]
     fn refused_indexed_row_retains_exact_backing_until_same_index_retry() {
         let f = Fixture::new();

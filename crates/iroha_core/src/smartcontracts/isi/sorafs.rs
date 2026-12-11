@@ -20,7 +20,7 @@ use iroha_data_model::{
         MUSUBI_MIN_HEALTHY_REPLICAS_V1, MusubiArchiveLocationKeyV1, MusubiProviderLocationKeyV1,
         MusubiReplicationOrderArchiveBindingV1, MusubiReplicationOrderLocationReferenceV1,
     },
-    permission::{Permission, Permissions},
+    permission::Permission,
     query::{
         error::{FindError, QueryExecutionFail},
         sorafs::prelude::{
@@ -1685,21 +1685,28 @@ fn has_permission(
     authority: &AccountId,
     permission: &str,
 ) -> bool {
+    has_sorafs_permission(&state_transaction.world, authority, permission)
+}
+
+/// Check the same null-payload direct or role grant used by ordinary SoraFS instructions.
+pub(crate) fn has_sorafs_permission(
+    world: &impl crate::state::WorldReadOnly,
+    authority: &AccountId,
+    permission: &str,
+) -> bool {
     let matches = |grant: &Permission| {
         // Borrow canonical JSON so null remains distinct from "null", including
         // when the enclosing instruction has exhausted its decode allocation budget.
         grant.name() == permission && grant.payload().get().as_str() == "null"
     };
-    let direct = state_transaction
-        .world
-        .account_permissions
+    let direct = world
+        .account_permissions()
         .get(authority)
         .is_some_and(|perms| perms.iter().any(matches));
     direct
-        || state_transaction
-            .world
+        || world
             .account_roles_iter(authority)
-            .filter_map(|role_id| state_transaction.world.roles.get(role_id))
+            .filter_map(|role_id| world.roles().get(role_id))
             .any(|role| role.permissions().any(matches))
 }
 fn require_permission(
@@ -1721,16 +1728,9 @@ fn grant_repair_worker_permission(
     provider_id: ProviderId,
 ) {
     let permission = Permission::from(CanOperateSorafsRepair { provider_id });
-    if let Some(perms) = state_transaction.world.account_permissions.get_mut(owner) {
-        perms.insert(permission);
-    } else {
-        let mut perms = Permissions::new();
-        perms.insert(permission);
-        state_transaction
-            .world
-            .account_permissions
-            .insert(owner.clone(), perms);
-    }
+    state_transaction
+        .world
+        .add_account_permission(owner, permission);
 }
 fn revoke_repair_worker_permission(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1738,9 +1738,9 @@ fn revoke_repair_worker_permission(
     provider_id: ProviderId,
 ) {
     let permission = Permission::from(CanOperateSorafsRepair { provider_id });
-    if let Some(perms) = state_transaction.world.account_permissions.get_mut(owner) {
-        perms.remove(&permission);
-    }
+    state_transaction
+        .world
+        .remove_account_permission(owner, &permission);
 }
 #[allow(clippy::too_many_lines)]
 fn verify_council_envelope(
@@ -8434,14 +8434,8 @@ mod sorafs_tests {
     }
     #[test]
     fn sorafs_account_fixtures_are_distinct_valid_ed25519_identities() {
-        assert_eq!(
-            alice().expect_single_signatory().algorithm(),
-            Algorithm::Ed25519
-        );
-        assert_eq!(
-            bob().expect_single_signatory().algorithm(),
-            Algorithm::Ed25519
-        );
+        assert_eq!(alice().single_key_algorithm(), Ok(Algorithm::Ed25519));
+        assert_eq!(bob().single_key_algorithm(), Ok(Algorithm::Ed25519));
         assert_ne!(alice(), bob());
     }
     #[test]

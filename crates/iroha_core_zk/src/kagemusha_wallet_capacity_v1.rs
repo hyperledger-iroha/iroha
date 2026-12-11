@@ -7,15 +7,15 @@
 //! admission memory budget of the relations that prove the step and fold it; one prover runs
 //! at a time, so the check takes the largest relation budget.
 //!
-//! Each relation has two budgets ([`KagemushaWalletProvingMemoryV1`]): the fused quotient, which
+//! Each relation has two budgets ([`crate::kagemusha_wallet_capacity_v1::KagemushaWalletProvingMemoryV1`]): the fused quotient, which
 //! transforms every coset column at once and is the fastest, and the lean quotient, which
-//! evaluates the same terms in passes of at most [`KAGEMUSHA_WALLET_LEAN_QUOTIENT_COLUMNS_V1`]
+//! evaluates the same terms in passes of at most [`crate::kagemusha_wallet_capacity_v1::KAGEMUSHA_WALLET_LEAN_QUOTIENT_COLUMNS_V1`]
 //! columns and costs extra coset FFTs. Admission requires the lean bound, so a phone with less
 //! memory still pays offline. Each proof of a fold proves fused whenever the memory available
 //! when the fold started covers its own relation's fused bound, so small relations stay fused
 //! while a larger one needs passes; below that bound, every column's worth of memory above the
 //! relation's lean bound widens the passes by one column, so more memory means fewer passes
-//! and fewer FFTs ([`kagemusha_wallet_quotient_columns_v1`]). Both plans write identical proof
+//! and fewer FFTs ([`crate::kagemusha_wallet_capacity_v1::kagemusha_wallet_quotient_columns_v1`]). Both plans write identical proof
 //! bytes.
 //!
 //! Both bounds come from the installed, authenticated relation descriptors and checkpoint

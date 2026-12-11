@@ -1595,6 +1595,10 @@ fn verify_repro_signature(
             iroha_crypto::mldsa65_validate_signature_encoding(signature.payload())
                 .map_err(iroha_crypto::SignatureEncodingError::into_error)?;
         }
+        Ok(Algorithm::MlDsa87) => {
+            iroha_crypto::mldsa87_validate_signature_encoding(signature.payload())
+                .map_err(iroha_crypto::SignatureEncodingError::into_error)?;
+        }
         _ => {}
     }
     signature.verify(public_key, body)

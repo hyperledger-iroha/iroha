@@ -44,6 +44,7 @@ mod execution;
 mod keyed_read;
 #[path = "block_store/publication.rs"]
 mod publication;
+use super::executor::witnessed_block::PreparedWireIdentity;
 use committed_read::CommittedRead;
 
 /// A block the executor prepared for commit: what the block store writes for it.
@@ -55,11 +56,48 @@ pub struct StagedBlock {
     pub executed: SharedSignedBlock,
 }
 
+/// The original measured graph stays immutable while the authorization owns its handle.
+/// Under a codec budget the final traversal still owes its full work and refusal checks.
+pub(crate) fn can_reuse_publication_wire(
+    measured: &SharedSignedBlock,
+    block: &SharedSignedBlock,
+    wire_bytes: u64,
+    archive_limit: u64,
+) -> bool {
+    // The limit covers the payload. Close to the boundary, let the codec check its
+    // exact prefix, header and padding and return the original acceptance or refusal.
+    wire_bytes <= archive_limit
+        && SharedSignedBlock::ptr_eq(measured, block)
+        && !norito::core::decode_limits_active()
+        && !norito::core::encode_work_accounting_active()
+}
+
+/// The measured certificate-free identity of this exact, successfully appended graph.
+/// Only a fresh, successful Kura publication may record the measurement.
+pub(crate) struct AppendedWireIdentity<'block> {
+    block: &'block SharedSignedBlock,
+    identity: (u64, iroha_crypto::Hash),
+}
+
+impl AppendedWireIdentity<'_> {
+    /// Borrow the original graph alongside the measurement taken before its durable write.
+    pub(crate) fn measurement(&self) -> (&SharedSignedBlock, (u64, iroha_crypto::Hash)) {
+        (self.block, self.identity)
+    }
+}
+
+#[derive(Debug)]
+struct StagingSlot {
+    staged: StagedBlock,
+    prepared: Option<PreparedWireIdentity>,
+    appended: Option<(u64, iroha_crypto::Hash)>,
+}
+
 /// The single-slot hand-off from the executor worker's `prepare` to the driver's
 /// block-store `append`. Both retain the same certified frame through retries.
 #[derive(Clone, Debug, Default)]
 pub struct Staging {
-    slot: Arc<Mutex<Option<StagedBlock>>>,
+    slot: Arc<Mutex<Option<StagingSlot>>>,
 }
 
 impl Staging {
@@ -71,7 +109,19 @@ impl Staging {
 
     /// Stage `block`, replacing whatever was staged.
     pub fn stage(&self, block: StagedBlock) {
-        *self.slot.lock() = Some(block);
+        self.replace(block, None);
+    }
+
+    pub(super) fn stage_prepared(&self, block: StagedBlock, prepared: &PreparedWireIdentity) {
+        self.replace(block, Some(prepared.clone()));
+    }
+
+    fn replace(&self, block: StagedBlock, prepared: Option<PreparedWireIdentity>) {
+        *self.slot.lock() = Some(StagingSlot {
+            staged: block,
+            prepared,
+            appended: None,
+        });
     }
 
     /// The staged block of `block_hash`, if that is what is staged.
@@ -80,8 +130,52 @@ impl Staging {
         self.slot
             .lock()
             .as_ref()
+            .map(|slot| &slot.staged)
             .filter(|staged| staged.block_hash == *block_hash)
             .cloned()
+    }
+
+    fn get_for_append(
+        &self,
+        block_hash: &Hash32,
+    ) -> Option<(StagedBlock, Option<PreparedWireIdentity>)> {
+        let slot = self.slot.lock();
+        let slot = slot
+            .as_ref()
+            .filter(|slot| slot.staged.block_hash == *block_hash)?;
+        Some((slot.staged.clone(), slot.prepared.clone()))
+    }
+
+    // Do not attach an acknowledgment to a different slot occupant if staging
+    // changed while the store was validating or writing the original.
+    fn record_append(&self, staged: &StagedBlock, identity: (u64, iroha_crypto::Hash)) {
+        let Some(mut slot) = self.slot.try_lock() else {
+            return;
+        };
+        if let Some(slot) = slot.as_mut()
+            && slot.staged.block_hash == staged.block_hash
+            && SharedSignedBlock::ptr_eq(&slot.staged.executed, &staged.executed)
+        {
+            slot.appended = Some(identity);
+        }
+    }
+
+    /// Borrow a successful append measurement only while the caller retains that graph.
+    pub(super) fn appended_identity<'block>(
+        &self,
+        staged: &'block StagedBlock,
+    ) -> Option<AppendedWireIdentity<'block>> {
+        let slot = self.slot.try_lock()?;
+        let slot = slot.as_ref()?;
+        if slot.staged.block_hash != staged.block_hash
+            || !SharedSignedBlock::ptr_eq(&slot.staged.executed, &staged.executed)
+        {
+            return None;
+        }
+        Some(AppendedWireIdentity {
+            block: &staged.executed,
+            identity: slot.appended?,
+        })
     }
 
     /// Drop the staged block.
@@ -372,6 +466,54 @@ impl BlockStore for KuraBlockStore {
     }
     fn entry(&self, height: u64) -> Result<Option<SyncEntry>, Attempt<io::Error>> {
         self.read_committed(height, CommittedRead::poll_metadata)
+    }
+    fn startup_headers(
+        &self,
+        first: u64,
+        last: u64,
+    ) -> Result<Option<Vec<BlockHeader>>, Attempt<io::Error>> {
+        let Some(floor) = self.kura.checkpoint_prefix_height() else {
+            return Ok(None);
+        };
+        if first > last || first > floor {
+            return Ok(None);
+        }
+        let prefix_end = last.min(floor);
+        let prefix = self
+            .schedule
+            .checkpoint_headers(first, prefix_end)?
+            .ok_or_else(|| {
+                invalid("omitted startup history has no independent portable authority")
+            })?;
+        if prefix_end == last {
+            return Ok(Some(prefix));
+        }
+        let count =
+            usize::try_from(last - first + 1).map_err(|error| invalid(error.to_string()))?;
+        let layout = std::alloc::Layout::array::<BlockHeader>(count)
+            .map_err(|error| invalid(error.to_string()))?;
+        norito::core::classify_decode_attempt(|| {
+            norito::core::reserve_decode_allocation(layout.size())
+        })
+        .map_err(|error| {
+            crate::execution_attempt::canonical_decode_attempt_error(error, |error| {
+                invalid(error.to_string())
+            })
+        })?;
+        let mut headers = Vec::new();
+        headers.try_reserve_exact(count).map_err(|original| {
+            Attempt::Deferred(
+                iroha_allocation::AllocatorRefusal::from_vec_reserve(original, layout).into(),
+            )
+        })?;
+        headers.extend(prefix);
+        for height in prefix_end + 1..=last {
+            headers.push(
+                self.header(height)?
+                    .ok_or_else(|| invalid("missing original post-checkpoint startup header"))?,
+            );
+        }
+        Ok(Some(headers))
     }
     fn append(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
         self.write(body, qc)

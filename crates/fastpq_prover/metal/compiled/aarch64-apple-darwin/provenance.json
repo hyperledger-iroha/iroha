@@ -5,10 +5,10 @@
   "language": "macos-metal2.4",
   "library": {
     "path": "fastpq.metallib",
-    "bytes": 145070,
-    "sha256": "16efe2d21b3a865de8a0cb094910aebd1b68a3319063a96b93c16d635c10f140"
+    "bytes": 145262,
+    "sha256": "d1df1750e5f3736c0f19666782f4720341c9fd70e17abdf182582dc201e75f75"
   },
-  "source_sha256": "bba20561bc225f0725ab725391af7ebbc7b86c466f0fac4f8bb2d19a756f0249",
+  "source_sha256": "4c91d333fe62b9a1afc6451bb0140dd39a08750c5d2f8306dcb8c19acf03dd17",
   "sources": [
     {
       "path": "crates/fastpq_prover/metal/include/params.h",
@@ -42,8 +42,8 @@
     },
     {
       "path": "crates/fastpq_prover/metal/kernels/keccak256.metal",
-      "bytes": 3035,
-      "sha256": "8cbe25e1f11035372c142923109b1e0ceb61621fcc43310ce0ef808b47a0b2b9"
+      "bytes": 7342,
+      "sha256": "80dca7ac346e836de4eeec0fbfd4dbcc2167d0277fbc6f3130b2e160702251c4"
     },
     {
       "path": "crates/fastpq_prover/metal/kernels/bn254.metal",
@@ -83,25 +83,25 @@
     "compiler": {
       "invocation_name": "metal",
       "resolved_executable_name": "metal",
-      "sha256": "ac3dcce4f331e301def076a2280c973c978f72e6622f8576eb3f7c34d1486dd6",
+      "sha256": "b5a27d6aa4f412e7e1a15ee8a6da1f0c02f5fad66203398ac0368cc580c4cc0a",
       "version_stdout": "",
-      "version_stderr": "Apple metal version 32023.921 (metalfe-32023.921.6)\nTarget: air64-apple-darwin27.0.0\nThread model: posix\nInstalledDir: /private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.1.266.1.gWoTg4/Metal.xctoolchain/usr/metal/current/bin\n",
+      "version_stderr": "Apple metal version 32023.922 (metalfe-32023.922.4)\nTarget: air64-apple-darwin27.2.0\nThread model: posix\nInstalledDir: /private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.2.47.0.YY8i2N/Metal.xctoolchain/usr/metal/current/bin\n",
       "help_stdout_sha256": "4b8d8a1d2747148e19ada314e07c4e27e4ea9510632a6df67dc4bdfff663422b",
       "help_stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "linker": {
       "invocation_name": "metallib",
       "resolved_executable_name": "air-lld",
-      "sha256": "08555936a88a025585ae6415ebe8b27e6092670868d92f9677cdcfa9730c340d",
-      "version_stdout": "AIR-LLD 32023.921 (metalfe-32023.921.6) (compatible with legacy metallib linker)\n",
+      "sha256": "3510ace70e1652fe2cf70c1608df0ce0660339c5a656f4e8bb4522fedfb8a86c",
+      "version_stdout": "AIR-LLD 32023.922 (metalfe-32023.922.4) (compatible with legacy metallib linker)\n",
       "version_stderr": "",
       "help_stdout_sha256": "e23a418aedcf5a17a97e3fc05418faeba93673679a465bb8ec48ab0fb018754a",
       "help_stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     }
   },
   "generation_records_sha256": [
-    "2040482c19b7dd11df6879a1456661a9f0eb055e44b933b697e3873196539803",
-    "0266f312729511f1488c799cafe0c4d09376fe9a7f3e0022f2589390a3b55af2"
+    "ea90950cd278bf2f3bb29d3132fdf25512847602ee8cd9127f0ed8f2d165f049",
+    "36d3c34da2db5f5ed17ab1c0ab941e7a24d54b6a9a7b8fe194807c8930086cd6"
   ],
   "repeated_original_library_bytes_equal": true,
   "signed_provenance": false,

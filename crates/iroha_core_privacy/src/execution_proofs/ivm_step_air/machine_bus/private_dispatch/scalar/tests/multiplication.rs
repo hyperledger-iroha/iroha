@@ -49,10 +49,12 @@ fn checked(instruction: u32, inputs: &[(usize, u64, bool)]) -> (Program, ScalarF
             0
         }
     );
+    // Two-register forms join both source tags into the destination.
+    let joined = p[SCALAR_LEFT][BEFORE_TAG] == F::ONE || p[SCALAR_RIGHT][BEFORE_TAG] == F::ONE;
     assert_eq!(
         p[SCALAR_DESTINATION][AFTER_TAG],
         if has_destination(instruction) {
-            p[SCALAR_LEFT][BEFORE_TAG]
+            F(u64::from(joined))
         } else {
             F::ZERO
         }
@@ -231,6 +233,8 @@ fn private_multiply_exact_three_gas_and_unavailable_extended_arithmetic_are_boun
         3
     )));
     assert!(is_supported(enc::encode_rr(wide::arithmetic::GCD, 4, 2, 3)));
-    // Vector arithmetic still needs its original vector-state relation.
-    assert!(!is_supported(enc::encode_rr(wide::crypto::VADD64, 4, 2, 3)));
+    // Host calls need their own syscall relation, and an unassigned opcode
+    // byte selects no scalar equations at all.
+    assert!(!is_supported(enc::encode_rr(wide::system::SCALL, 4, 2, 3)));
+    assert!(!is_supported(enc::encode_rr(0x8B, 4, 2, 3)));
 }

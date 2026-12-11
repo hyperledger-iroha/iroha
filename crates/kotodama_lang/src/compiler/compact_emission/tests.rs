@@ -6,7 +6,7 @@ use crate::session::{CompileOutput, CompileRequest, CompilerSession};
 pub(super) fn compile(source: &str, scalar: bool) -> CompileOutput {
     crate::session::run_with_compiler_stack(|| {
         let build = || {
-            CompilerSession::default()
+            CompilerSession::c10()
                 .build(CompileRequest {
                     source,
                     source_name: Some("compact_emission.ko"),
@@ -68,11 +68,7 @@ fn syscall_words(output: &CompileOutput, number: u32) -> usize {
     let offset = ProgramMetadata::parse(&output.artifact)
         .unwrap()
         .code_offset;
-    let word = if let Ok(number) = u8::try_from(number) {
-        encoding::wide::encode_sys(instruction::wide::system::SCALL, number)
-    } else {
-        encoding::wide::encode_syscallx(number)
-    };
+    let word = encoding::wide::encode_scall(number);
     output.artifact[offset..]
         .as_chunks::<4>()
         .0
@@ -83,13 +79,13 @@ fn syscall_words(output: &CompileOutput, number: u32) -> usize {
 #[test]
 fn shared_nominal_abort_body_keeps_original_publication_reserved_inputs_and_terminal_consumer() {
     let mut code = Vec::new();
-    emit_nominal_abort_tail(&mut code).unwrap();
+    emit_nominal_abort_tail(Isa::C10, &mut code).unwrap();
     let mut expected = Vec::new();
-    push_syscall(&mut expected, syscalls::SYSCALL_INPUT_PUBLISH_TLV);
+    push_syscall(Isa::C10, &mut expected, syscalls::SYSCALL_INPUT_PUBLISH_TLV);
     for register in 12..=15 {
         push_word(&mut expected, encode_addi(register, 0, 0).unwrap());
     }
-    push_syscall(&mut expected, syscalls::SYSCALL_CONTRACT_ABORT);
+    push_syscall(Isa::C10, &mut expected, syscalls::SYSCALL_CONTRACT_ABORT);
     assert_eq!(code, expected);
     assert_eq!(code.len(), 24);
 }
@@ -103,10 +99,7 @@ fn shared_nominal_abort_scope_preserves_all_original_callable_frames_and_full_er
     assert_eq!(syscall_words(&after, syscalls::SYSCALL_CONTRACT_ABORT), 1);
     assert_eq!(before.artifact.len() - after.artifact.len(), 16);
     let parsed = ProgramMetadata::parse(&after.artifact).unwrap();
-    let abort_word = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        syscalls::SYSCALL_CONTRACT_ABORT as u8,
-    );
+    let abort_word = encoding::wide::encode_scall(syscalls::SYSCALL_CONTRACT_ABORT);
     let abort_pc = after.artifact[parsed.code_offset..]
         .as_chunks::<4>()
         .0
@@ -216,7 +209,7 @@ fn canonical_dlmm_compact_emission_measures_full_artifact_and_exact_unchanged_me
 fn compile_with_injected(instructions: Vec<Instr>, scalar: bool) -> Result<Vec<u8>, String> {
     crate::session::run_with_compiler_stack(|| {
         let build = || {
-            let options = CompilerOptions::default();
+            let options = CompilerOptions::c10();
             let session = CompilerSession::new(options.clone());
             let source_name = "compact_invalid_literal.ko";
             let parsed = session
@@ -357,10 +350,7 @@ fn shared_nominal_abort_cross_function_jump_keeps_complete_caller_and_target_ran
         .iter()
         .map(|bytes| u32::from_le_bytes(*bytes))
         .collect::<Vec<_>>();
-    let abort = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        syscalls::SYSCALL_CONTRACT_ABORT as u8,
-    );
+    let abort = encoding::wide::encode_scall(syscalls::SYSCALL_CONTRACT_ABORT);
     let abort_pc = words.iter().position(|word| *word == abort).unwrap() as u64 * 4;
     let tail_pc = abort_pc.checked_sub(20).unwrap();
     let owner = after
@@ -396,7 +386,7 @@ fn shared_nominal_abort_cross_function_jump_keeps_complete_caller_and_target_ran
             }
             let offset = match instruction::wide::opcode(*word) {
                 instruction::wide::control::JAL if instruction::wide::rd(*word) == 0 => {
-                    i64::from(instruction::wide::imm16(*word))
+                    i64::from(instruction::wide::jal_offset(*word))
                 }
                 instruction::wide::control::JMP => i64::from(instruction::wide::imm24(*word)),
                 _ => return false,

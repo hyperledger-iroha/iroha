@@ -17,11 +17,17 @@ use ff::PrimeField;
 use iroha_data_model::kagemusha::kagemusha_wallet_v1::*;
 use iroha_pasta::{Ep, Eq, Fp, Fq, PastaCurve, msm::MemoryBudget};
 use iroha_plonk::{
-    DescriptorBinding, Protocol, VerifyingKey,
-    cs::{CurveV1, InstanceModeV1, InstanceType, ProofSuffixV1, TranscriptV2},
-    pcs::ipa::PinnedParams,
-    transcript::generator_coordinates,
-    verifier::verify_full_cancellable,
+    AccumulatorError, DescriptorBinding, PendingAccumulator, Protocol, VerifyingKey, batch_decide,
+    cs::{
+        CurveV1, InstanceModeV1, InstanceType, ProofSuffixV1, TranscriptV2,
+        descriptor::{ExprNodeV1, ExprV1, LookupV1},
+    },
+    pcs::ipa::{
+        GeneratorClaim, PinnedParams,
+        accumulator::{CURVE_BYTE_PALLAS, CURVE_BYTE_VESTA},
+    },
+    transcript::{encode_point, generator_coordinates},
+    verifier::{accumulate_generator_cancellable, verify_full_cancellable},
 };
 use iroha_plonk_recursion::{ACCUMULATOR_BYTES, AccumulatorT, K};
 
@@ -183,9 +189,31 @@ fn authority<T>(value: Result<T, KagemushaWalletValidationErrorV1>) -> Result<T,
     value.map_err(|_| Error::Authority)
 }
 
+/// Whether a wallet circuit reads instance cells.
+///
+/// Only the folding wrap builds these, and no selected definition admits it. Validators on a
+/// build from before that expression node refuse such a descriptor while decoding it, so wallet
+/// admission refuses it with the same error: `InstallVerifierPack` then has one verdict on every
+/// build and a rolling upgrade cannot split on it. Admitting instance cells takes a new governed
+/// definition (`specs/live_runtime_upgrades.md`), not the removal of this check.
+pub(crate) fn reads_instance_cell(gates: &[Vec<ExprV1>], lookups: &[LookupV1]) -> bool {
+    let reads = |expression: &ExprV1| {
+        expression
+            .iter()
+            .any(|node| matches!(node, ExprNodeV1::InstanceCell(..)))
+    };
+    gates.iter().flatten().any(reads)
+        || lookups
+            .iter()
+            .any(|lookup| lookup.inputs.iter().chain(&lookup.tables).any(reads))
+}
+
 fn binding(descriptor: &[u8], curve: CurveV1, lineage: bool) -> Result<DescriptorBinding, Error> {
     let binding = DescriptorBinding::decode_v2(descriptor).map_err(|_| Error::Profile)?;
     let d = binding.descriptor();
+    if reads_instance_cell(&d.gates, &d.lookups) {
+        return Err(Error::Profile);
+    }
     let (lengths, types): (&[u32], &[InstanceType]) = if lineage {
         (
             &[1, 2, u32::try_from(K).map_err(|_| Error::Profile)?],
@@ -703,6 +731,279 @@ impl ArtifactSet {
         vesta
             .decide_cancellable(&self.vesta, budget, cancellation)
             .map_err(recursion_error)?;
+        Ok(())
+    }
+}
+
+// One deferred σ verification: its installed selector, statement instance and exact proof.
+#[derive(Debug, Clone)]
+struct DeferredSigmaV1 {
+    selector: (u8, u32),
+    instances: [Vec<Fp>; 1],
+    proof: Vec<u8>,
+}
+
+/// Deferred final proof work of objects that passed every other check under one verifier set.
+///
+/// Each σ entry passed its statement, selector and exact-length checks; its complete PIPA-R
+/// verification runs in [`ArtifactSet::decide_deferred`]. Each Omega passed every check of
+/// [`ArtifactSet::verify_lineage`] except its three generator decisions (its own opening and
+/// both transported accumulators), which are kept here as pending claims. Private fields: a
+/// caller cannot add a claim of its own, and nothing here is acceptance until
+/// `decide_deferred` consumes it successfully. Batched decisions use the deterministic
+/// BLAKE2b weights over every item (a zero weight decides each item individually).
+#[derive(Debug)]
+pub struct KagemushaWalletDeferredProofsV1 {
+    manifest_digest: [u8; 32],
+    sigmas: Vec<DeferredSigmaV1>,
+    pallas: Vec<PendingAccumulator<Ep>>,
+    vesta: Vec<PendingAccumulator<Eq>>,
+}
+
+impl KagemushaWalletDeferredProofsV1 {
+    /// Whether nothing is deferred.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sigmas.is_empty() && self.pallas.is_empty() && self.vesta.is_empty()
+    }
+
+    /// Deferred σ proofs and generator claims.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.sigmas.len() + self.pallas.len() + self.vesta.len()
+    }
+
+    /// Move every entry of `other`, deferred under the same installation, into `self`.
+    ///
+    /// # Errors
+    /// [`Error::RuntimeBinding`] for another installation; neither set changes.
+    pub fn append(&mut self, mut other: Self) -> Result<(), Error> {
+        if other.manifest_digest != self.manifest_digest {
+            return Err(Error::RuntimeBinding);
+        }
+        self.sigmas.append(&mut other.sigmas);
+        self.pallas.append(&mut other.pallas);
+        self.vesta.append(&mut other.vesta);
+        Ok(())
+    }
+}
+
+// The transported accumulator `G || u[0..16]` as the identical pending IPA claim
+// `G = <s(u), g>` that `PinnedParams::decide_folded_generator` decides for both owners.
+fn pending_claim<C: PastaCurve>(
+    claim: &AccumulatorT<C>,
+    curve: u8,
+) -> Result<PendingAccumulator<C>, Error> {
+    let mut bytes = Vec::with_capacity(34 + ACCUMULATOR_BYTES);
+    bytes.extend_from_slice(&[0; 32]);
+    bytes.push(curve);
+    bytes.push(u8::try_from(K).map_err(|_| Error::Profile)?);
+    bytes.extend_from_slice(&claim.to_bytes());
+    PendingAccumulator::from_bytes(&bytes).map_err(|_| Error::Proof)
+}
+
+// A base-field PIPA-R VK has no scalar transcript representation. Its succinct
+// owner returns the provenance-free generator equation after checking the exact
+// descriptor, key, instances and opening equation. Batch those equations directly;
+// never project the base-field VK binding into a scalar field.
+fn pending_generator<C: PastaCurve>(
+    claim: &GeneratorClaim<C>,
+    curve: u8,
+) -> Result<PendingAccumulator<C>, Error> {
+    let mut bytes = Vec::with_capacity(66 + 32 * claim.challenges().len());
+    bytes.extend_from_slice(&[0; 32]);
+    bytes.push(curve);
+    bytes.push(u8::try_from(claim.k()).map_err(|_| Error::Profile)?);
+    bytes.extend_from_slice(&encode_point::<C>(claim.g()));
+    for challenge in claim.challenges() {
+        bytes.extend_from_slice(challenge.to_repr().as_ref());
+    }
+    PendingAccumulator::from_bytes(&bytes).map_err(|_| Error::Proof)
+}
+
+fn accumulator_error(error: AccumulatorError) -> Error {
+    match error {
+        AccumulatorError::ParamsTooSmall { .. } | AccumulatorError::UnsupportedK { .. } => {
+            Error::Profile
+        }
+        _ => Error::Proof,
+    }
+}
+
+impl ArtifactSet {
+    /// An empty deferred set bound to this installation.
+    #[must_use]
+    pub const fn deferred_proofs(&self) -> KagemushaWalletDeferredProofsV1 {
+        KagemushaWalletDeferredProofsV1 {
+            manifest_digest: self.manifest_digest,
+            sigmas: Vec::new(),
+            pallas: Vec::new(),
+            vesta: Vec::new(),
+        }
+    }
+
+    /// [`Self::verify_package_proofs_cancellable`] with the σ verification and the carried
+    /// Omega's three generator decisions deferred into `deferred`. On error `deferred` is
+    /// unchanged.
+    ///
+    /// # Errors
+    /// What the ordinary path rejects before its deferred work, or cancellation.
+    pub fn defer_package_proofs_cancellable(
+        &self,
+        package: &KagemushaWalletPackageV1,
+        deferred: &mut KagemushaWalletDeferredProofsV1,
+        budget: MemoryBudget,
+        cancellation: Option<&iroha_pasta::CancellationToken>,
+    ) -> Result<(), Error> {
+        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        authority(package.statement.validate_for_scheme(&self.scheme))?;
+        authority(self.allowlist.check_package(package))?;
+        let (kind, mask) = package.verifying_key_selector();
+        let mut staged = self.deferred_proofs();
+        self.defer_step_proof(
+            &package.statement,
+            &package.step_proof,
+            kind,
+            mask,
+            &mut staged,
+        )?;
+        if let Some(lineage) = package.lineage.lineage() {
+            self.defer_lineage_cancellable(lineage, &mut staged, budget, cancellation)?;
+        }
+        deferred.append(staged)
+    }
+
+    /// The pre-checks of the ordinary σ verification, with the complete PIPA-R verification
+    /// deferred into `deferred`. On error `deferred` is unchanged.
+    ///
+    /// # Errors
+    /// Another scheme, selector or exact proof length.
+    pub fn defer_step_proof(
+        &self,
+        statement: &KagemushaWalletStatementV1,
+        proof: &KagemushaWalletStepProofV1,
+        kind: KagemushaWalletOperationKindV1,
+        mask: u32,
+        deferred: &mut KagemushaWalletDeferredProofsV1,
+    ) -> Result<(), Error> {
+        if deferred.manifest_digest != self.manifest_digest {
+            return Err(Error::RuntimeBinding);
+        }
+        authority(statement.validate_for_scheme(&self.scheme))?;
+        authority(self.allowlist.check_step_proof(kind, mask, proof))?;
+        let key = self.steps.get(&(kind.tag(), mask)).ok_or(Error::Profile)?;
+        let digest = authority(statement.statement_digest())?;
+        let instance = Option::<Fp>::from(Fp::from_repr(digest)).ok_or(Error::Authority)?;
+        if proof.bytes.len() != key.proof_bytes {
+            return Err(Error::Proof);
+        }
+        deferred.sigmas.push(DeferredSigmaV1 {
+            selector: (kind.tag(), mask),
+            instances: [vec![instance]],
+            proof: proof.bytes.clone(),
+        });
+        Ok(())
+    }
+
+    /// Every check of [`Self::verify_lineage_cancellable`] except its three generator
+    /// decisions, which are deferred into `deferred`. On error `deferred` is unchanged.
+    ///
+    /// # Errors
+    /// What the ordinary path rejects before its decisions, or cancellation.
+    pub fn defer_lineage_cancellable(
+        &self,
+        lineage: &KagemushaWalletLineageV1,
+        deferred: &mut KagemushaWalletDeferredProofsV1,
+        budget: MemoryBudget,
+        cancellation: Option<&iroha_pasta::CancellationToken>,
+    ) -> Result<(), Error> {
+        verification_counts::record_lineage();
+        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        if deferred.manifest_digest != self.manifest_digest {
+            return Err(Error::RuntimeBinding);
+        }
+        authority(self.allowlist.check_lineage(lineage))?;
+        if lineage.public.scheme_id != self.scheme.scheme_id()
+            || lineage.public.relation_id != self.scheme.relation_id
+        {
+            return Err(Error::Authority);
+        }
+        let (proof, pallas, vesta) = decode_transport(&lineage.proof, self.lineage.proof_bytes)?;
+        let digest = lineage_digest(
+            &lineage.public,
+            self.allowlist.lineage_verifying_key_digest,
+            &pallas,
+        )?;
+        let (x, y) = generator_coordinates::<Eq>(vesta.g());
+        let mut challenges = Vec::with_capacity(K);
+        for value in vesta.challenges() {
+            challenges
+                .push(Option::<Fq>::from(Fq::from_repr(value.to_repr())).ok_or(Error::Proof)?);
+        }
+        let instances = [
+            vec![Option::<Fq>::from(Fq::from_repr(digest)).ok_or(Error::Proof)?],
+            vec![x, y],
+            challenges,
+        ];
+        let opening = accumulate_generator_cancellable(
+            &self.lineage.params,
+            &self.lineage.binding,
+            &self.lineage.vk,
+            &instances,
+            proof,
+            budget,
+            cancellation,
+        )
+        .map_err(verification_error)?;
+        let opening = pending_generator(&opening, CURVE_BYTE_PALLAS)?;
+        let pallas = pending_claim(&pallas, CURVE_BYTE_PALLAS)?;
+        let vesta = pending_claim(&vesta, CURVE_BYTE_VESTA)?;
+        deferred.pallas.extend([opening, pallas]);
+        deferred.vesta.push(vesta);
+        Ok(())
+    }
+
+    /// Decide every deferred entry: each σ opening equation, then one Pallas and one
+    /// Vesta batch decision covering all σ/Omega generator obligations. Consumes the set;
+    /// nothing is accepted unless every opening and both complete batches hold.
+    ///
+    /// # Errors
+    /// Another installation, any failed σ or decision, cancellation or local unavailability.
+    pub fn decide_deferred(
+        &self,
+        deferred: KagemushaWalletDeferredProofsV1,
+        budget: MemoryBudget,
+        cancellation: Option<&iroha_pasta::CancellationToken>,
+    ) -> Result<(), Error> {
+        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        if deferred.manifest_digest != self.manifest_digest {
+            return Err(Error::RuntimeBinding);
+        }
+        let KagemushaWalletDeferredProofsV1 {
+            sigmas,
+            pallas,
+            mut vesta,
+            ..
+        } = deferred;
+        for sigma in &sigmas {
+            let key = self.steps.get(&sigma.selector).ok_or(Error::Profile)?;
+            let claim = accumulate_generator_cancellable(
+                key.params.as_ref(),
+                &key.binding,
+                &key.vk,
+                &sigma.instances,
+                &sigma.proof,
+                budget,
+                cancellation,
+            )
+            .map_err(verification_error)?;
+            vesta.push(pending_generator(&claim, CURVE_BYTE_VESTA)?);
+        }
+        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        batch_decide(pallas, self.lineage.params.as_ref(), budget).map_err(accumulator_error)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        batch_decide(vesta, self.vesta.as_ref(), budget).map_err(accumulator_error)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
         Ok(())
     }
 }

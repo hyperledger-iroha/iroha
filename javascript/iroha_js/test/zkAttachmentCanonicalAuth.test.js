@@ -14,7 +14,7 @@ const NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xa7));
 const FOREIGN_NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xb9));
 const PRIVATE_KEY = Buffer.alloc(32, 0x31);
 const PUBLIC_KEY = Buffer.from(ed25519.getPublicKey(PRIVATE_KEY));
-const ACCOUNT_ID = AccountAddress.fromAccount({ publicKey: PUBLIC_KEY }).toI105();
+const ACCOUNT_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: PUBLIC_KEY }).toI105();
 const CANONICAL_AUTH = Object.freeze({ accountId: ACCOUNT_ID, privateKey: PRIVATE_KEY });
 
 function client(fetchImpl, options = {}) {

@@ -354,7 +354,7 @@ pub struct RuntimeUpgradeListItem {
     Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
 )]
 #[norito_schema(name = "iroha_torii::runtime::RuntimeUpgradesListResponse")]
-/// The selection the universal root executes, the committee that attests change sets, and
+/// The selection this execution root executes, the committee that attests change sets, and
 /// every recorded change set.
 pub struct RuntimeUpgradesListResponse {
     /// Identity of the committed selection, 32-byte lowercase hex: the predecessor a new
@@ -1488,7 +1488,8 @@ pub async fn handle_runtime_metrics(
         upgrade_events_total: counters,
     })
 }
-/// GET /v1/runtime/abi/hash — return the canonical ABI hash for the node's active policy.
+/// GET /v1/runtime/abi/hash — return the baseline ABI V1 descriptor hash.
+/// Named host profiles are discovered through the root's committed selection and definitions.
 #[expect(
     clippy::unused_async,
     reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
@@ -1496,7 +1497,7 @@ pub async fn handle_runtime_metrics(
 pub async fn handle_runtime_abi_hash(
     _state: Arc<iroha_core::state::State>,
 ) -> Result<RuntimeAbiHashResponse, crate::Error> {
-    // First release: single policy V1
+    // Preserve this route's baseline policy identity; named profiles remain explicit.
     let h = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
     Ok(RuntimeAbiHashResponse {
         policy: "V1".to_string(),
@@ -1656,6 +1657,159 @@ pub async fn handle_runtime_propose_upgrade(
         request.provenance,
     )
 }
+#[derive(
+    Debug,
+    Clone,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeDraftUpgradeRequest")]
+/// Body of POST /v1/runtime/upgrades/draft: the addition of this node's release to activate, and
+/// from which height (`specs/live_runtime_upgrades.md` §4, §6).
+pub struct RuntimeDraftUpgradeRequest {
+    /// Native module of the addition.
+    pub addition: String,
+    /// First height executed under the successor selection.
+    pub effective_height: u64,
+    /// Digest of the qualification evidence for the successor composition, 32-byte hex.
+    pub qualification_hex: String,
+}
+#[derive(
+    Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeDraftUpgradeResponse")]
+/// The change set that activates one addition of this node's release.
+pub struct RuntimeDraftUpgradeResponse {
+    /// Change-set identity, 32-byte lowercase hex: what release signers endorse and validators
+    /// attest.
+    pub id_hex: String,
+    /// The change set to endorse and propose.
+    pub change_set: iroha_data_model::runtime::lifecycle::ChangeSetV1,
+}
+/// POST /v1/runtime/upgrades/draft — draft, from this node's release catalog and the committed
+/// selection, the change set that activates the addition in the body at its effective height
+/// (`specs/live_runtime_upgrades.md` §4, §6). It publishes the addition's definitions the root
+/// lacks, installs its storage, activates its interfaces and implementation and binds its wire
+/// IDs. Release signers endorse its root-bound identity. For the Universal root,
+/// `POST /v1/runtime/upgrades/propose` drafts the SORA Parliament proposal. A founded child
+/// uses its administrator certificate instead. Every validator independently attests support;
+/// scheduling checks the root's committed notice and provenance.
+///
+/// # Errors
+/// Returns an error when the qualification is not 32 bytes of hex, the addition is not one of this
+/// release, or its activation does not apply to the committed selection (an earlier addition is
+/// not active yet, or this one already is).
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
+pub async fn handle_runtime_draft_upgrade(
+    state: Arc<iroha_core::state::State>,
+    NoritoJson(request): NoritoJson<RuntimeDraftUpgradeRequest>,
+) -> Result<RuntimeDraftUpgradeResponse, crate::Error> {
+    let qualification = hex_32("qualification", &request.qualification_hex)?;
+    let modules = iroha_core::runtime::draftable_modules()
+        .map_err(|error| runtime_conversion_error(format!("release catalog: {error}")))?;
+    if !modules.contains(&request.addition.as_str()) {
+        return Err(runtime_conversion_error(format!(
+            "{} is not an addition of this release, which adds: {}",
+            request.addition,
+            modules.join(", ")
+        )));
+    }
+    let view = state.view();
+    let change_set = iroha_core::runtime::draft_addition(
+        view.world(),
+        *view.network_id(),
+        &request.addition,
+        request.effective_height,
+        qualification,
+    )
+    .map_err(|error| runtime_conversion_error(error.to_string()))?;
+    let id = change_set
+        .id()
+        .map_err(|error| runtime_conversion_error(format!("change-set identity: {error}")))?;
+    Ok(RuntimeDraftUpgradeResponse {
+        id_hex: hex::encode(id.0),
+        change_set,
+    })
+}
+#[derive(
+    Debug,
+    Clone,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_torii::runtime::RuntimeDraftMigrationRequest")]
+/// Body of POST /v1/runtime/migrations/draft: the migration of this node's release, the step to
+/// draft and from which height (`specs/live_runtime_upgrades.md` §5.4).
+pub struct RuntimeDraftMigrationRequest {
+    /// Native module of the migration.
+    pub migration: String,
+    /// The step: `start` (install the successor storage and activate the migration),
+    /// `cut_over` (make the successor authoritative and drain the old storage) or `retire`
+    /// (retire the drained old storage and deactivate the migration).
+    pub step: String,
+    /// First height executed under the successor selection.
+    pub effective_height: u64,
+    /// Digest of the qualification evidence for the successor composition, 32-byte hex.
+    pub qualification_hex: String,
+}
+/// POST /v1/runtime/migrations/draft — draft, from this node's release catalog and the committed
+/// selection, the change set of one step of a migration (`specs/live_runtime_upgrades.md` §5.4).
+/// Release signers endorse its root-bound identity. The Universal root schedules it through
+/// SORA Parliament and a founded child through its administrator certificate. Every validator
+/// independently attests it. A root admits a migration only once it has
+/// activated the kernel's lifecycle State, and a cut-over or a retirement only once the
+/// migration's record allows it; the activation enforces both.
+///
+/// # Errors
+/// Returns an error when the qualification is not 32 bytes of hex, the step is unknown, the
+/// migration is not one of this release, or the step does not apply to the committed selection.
+#[expect(
+    clippy::unused_async,
+    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
+)]
+pub async fn handle_runtime_draft_migration(
+    state: Arc<iroha_core::state::State>,
+    NoritoJson(request): NoritoJson<RuntimeDraftMigrationRequest>,
+) -> Result<RuntimeDraftUpgradeResponse, crate::Error> {
+    use iroha_core::runtime::catalog::MigrationStep;
+    let qualification = hex_32("qualification", &request.qualification_hex)?;
+    let step = match request.step.as_str() {
+        "start" => MigrationStep::Start,
+        "cut_over" => MigrationStep::CutOver,
+        "retire" => MigrationStep::Retire,
+        other => {
+            return Err(runtime_conversion_error(format!(
+                "{other} is not a migration step: start, cut_over or retire"
+            )));
+        }
+    };
+    let view = state.view();
+    let change_set = iroha_core::runtime::migration::draft_step(
+        view.world(),
+        *view.network_id(),
+        &request.migration,
+        step,
+        request.effective_height,
+        qualification,
+    )
+    .map_err(|error| runtime_conversion_error(error.to_string()))?;
+    let id = change_set
+        .id()
+        .map_err(|error| runtime_conversion_error(format!("change-set identity: {error}")))?;
+    Ok(RuntimeDraftUpgradeResponse {
+        id_hex: hex::encode(id.0),
+        change_set,
+    })
+}
 /// POST /v1/runtime/upgrades/cancel/{id} — draft the SORA Parliament proposal that withdraws
 /// a scheduled change set.
 ///
@@ -1673,12 +1827,17 @@ pub async fn handle_runtime_cancel_upgrade(
 fn change_set_id(
     id: &str,
 ) -> Result<iroha_data_model::runtime::lifecycle::ChangeSetId, crate::Error> {
-    let bytes = hex::decode(id.trim_start_matches("0x"))
-        .map_err(|_| runtime_conversion_error("invalid id".into()))?;
-    let id: [u8; 32] = bytes
+    Ok(iroha_data_model::runtime::lifecycle::ChangeSetId(hex_32(
+        "id", id,
+    )?))
+}
+/// 32 bytes from their hex form, with or without a `0x` prefix.
+fn hex_32(what: &str, value: &str) -> Result<[u8; 32], crate::Error> {
+    let bytes = hex::decode(value.trim_start_matches("0x"))
+        .map_err(|_| runtime_conversion_error(format!("invalid {what}")))?;
+    bytes
         .try_into()
-        .map_err(|_| runtime_conversion_error("invalid id length".into()))?;
-    Ok(iroha_data_model::runtime::lifecycle::ChangeSetId(id))
+        .map_err(|_| runtime_conversion_error(format!("invalid {what} length")))
 }
 /// The release digest of `build` and this release's catalog.
 fn runtime_release(
@@ -1689,6 +1848,19 @@ fn runtime_release(
     let digest = iroha_core::runtime::attestation::release_digest(build, catalog)
         .map_err(|error| runtime_conversion_error(format!("release digest: {error}")))?;
     Ok((catalog, digest))
+}
+/// Keep an unfinished support check out of the deterministic HTTP conversion-error path.
+fn runtime_support_attempt_error<E: std::fmt::Display>(
+    error: iroha_core::execution_attempt::ExecutionAttemptError<E>,
+) -> crate::Error {
+    match error {
+        iroha_core::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+            crate::Error::TransactionAdmissionDeferred(original)
+        }
+        iroha_core::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+            runtime_conversion_error(error.to_string())
+        }
+    }
 }
 /// POST /v1/runtime/upgrades/attest/{id} — sign, with this node's validator key, its support
 /// for the scheduled change set `id`, and draft the instruction that records it for an operator
@@ -1729,13 +1901,26 @@ pub async fn handle_runtime_attest_upgrade(
         signer,
         release,
     )
-    .map_err(|error| runtime_conversion_error(error.to_string()))?;
-    let boxed: iroha_data_model::isi::InstructionBox =
-        iroha_data_model::isi::runtime_upgrade::AttestRuntimeSupportV1 { attestation }.into();
+    .map_err(runtime_support_attempt_error)?;
+    let boxed = support_attestation_instruction(attestation);
     Ok(ProposeUpgradeResponse {
         ok: true,
         tx_instructions: vec![instruction_box_to_tx_instr(&boxed)],
     })
+}
+/// Preserve the authenticated change set's root in the instruction the operator relays.
+fn support_attestation_instruction(
+    attestation: iroha_data_model::runtime::lifecycle::SignedSupportAttestationV1,
+) -> iroha_data_model::isi::InstructionBox {
+    use iroha_data_model::runtime::lifecycle::RootScopeV1;
+    match attestation.attestation.root {
+        RootScopeV1::Universal => {
+            iroha_data_model::isi::runtime_upgrade::AttestRuntimeSupportV1 { attestation }.into()
+        }
+        RootScopeV1::DataSpace(_) => {
+            iroha_data_model::isi::child_runtime::AttestChildRuntimeSupportV1 { attestation }.into()
+        }
+    }
 }
 /// GET /v1/runtime/release — this node's release, whether it executes the committed selection,
 /// and whether it executes the successor of each scheduled change set, naming the first
@@ -1753,13 +1938,16 @@ pub async fn handle_runtime_release(
     state: Arc<iroha_core::state::State>,
     build: &iroha_torii_shared::status::BuildStatus,
 ) -> Result<RuntimeReleaseResponse, crate::Error> {
-    use iroha_core::runtime::attestation::{ReleaseSupport, release_support, successor_selection};
+    use iroha_core::runtime::attestation::{
+        ReleaseSupport, committed_release_support, successor_release_support,
+    };
     let (catalog, release) = runtime_release(build)?;
-    let support = |selection: &iroha_data_model::runtime::definition::RootSelectionV1| {
+    let support = |selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+                   observed: ReleaseSupport| {
         let id = selection
             .id()
             .map_err(|error| runtime_conversion_error(format!("selection identity: {error}")))?;
-        let missing = match release_support(catalog, selection) {
+        let missing = match observed {
             ReleaseSupport::Supported => None,
             ReleaseSupport::Missing(definition) => Some(hex::encode(definition.0)),
         };
@@ -1770,15 +1958,22 @@ pub async fn handle_runtime_release(
         })
     };
     let world = state.world_view();
-    let selection = support(world.runtime_selection())?;
+    let observed = committed_release_support(catalog, &world)
+        .map_err(|original| runtime_support_attempt_error(original.into_attempt()))?;
+    let selection = support(world.runtime_selection(), observed)?;
     let mut scheduled = Vec::new();
     for (id, record) in world.runtime_change_sets().iter() {
         if record.status != iroha_data_model::runtime::lifecycle::ChangeSetStatusV1::Scheduled {
             continue;
         }
-        let (successor, unresolved) = match successor_selection(&world, *id) {
-            Ok((_, successor)) => (Some(support(&successor)?), None),
-            Err(error) => (None, Some(error.to_string())),
+        let (successor, unresolved) = match successor_release_support(&world, *id) {
+            Ok((_, successor, observed)) => (Some(support(&successor, observed)?), None),
+            Err(iroha_core::execution_attempt::ExecutionAttemptError::Rejected(error)) => {
+                (None, Some(error.to_string()))
+            }
+            Err(original @ iroha_core::execution_attempt::ExecutionAttemptError::Deferred(_)) => {
+                return Err(runtime_support_attempt_error(original));
+            }
         };
         scheduled.push(RuntimeChangeSetSupport {
             id_hex: hex::encode(id.0),
@@ -1803,6 +1998,29 @@ mod tests {
     use http_body_util::BodyExt as _;
     use iroha_core::{kura::Kura, query::store::LiveQueryStore, state::State};
     use iroha_crypto::Algorithm;
+
+    #[test]
+    fn original_runtime_support_refusal_remains_service_unavailable() {
+        use axum::response::IntoResponse as _;
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, 0, usize::MAX, usize::MAX);
+        let original = norito::with_decode_limits_scope(limits, || {
+            norito::core::classify_decode_attempt(|| {
+                norito::core::read_seq_len_slice(&1_u64.to_le_bytes())
+            })
+            .unwrap_err()
+        });
+        let expected = original.local_refusal().unwrap();
+        let error = runtime_support_attempt_error(
+            iroha_core::runtime::attestation::ReleaseSupportError::Codec(original).into_attempt(),
+        );
+        assert!(
+            matches!(&error, crate::Error::TransactionAdmissionDeferred(actual) if actual.decode_refusal() == Some(&expected))
+        );
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     #[test]
     fn runtime_upgrade_instruction_drafts_use_canonical_wire_ids_and_frames() {
@@ -1858,6 +2076,39 @@ mod tests {
             checked_projection_account(0x51),
             checked_projection_account(0x52)
         );
+    }
+    #[tokio::test]
+    async fn a_migration_draft_names_a_known_step_of_a_compiled_migration() {
+        let state = std::sync::Arc::new(State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let request = |step: &str| {
+            NoritoJson(RuntimeDraftMigrationRequest {
+                migration: "iroha.test.migration.v1".into(),
+                step: step.into(),
+                effective_height: 10,
+                qualification_hex: hex::encode([7; 32]),
+            })
+        };
+        let unknown_step = handle_runtime_draft_migration(state.clone(), request("cutover"))
+            .await
+            .expect_err("an unknown step");
+        assert!(
+            format!("{unknown_step:?}").contains("is not a migration step"),
+            "{unknown_step:?}"
+        );
+        // This release compiles no migration, so every step of a named one is refused.
+        for step in ["start", "cut_over", "retire"] {
+            let error = handle_runtime_draft_migration(state.clone(), request(step))
+                .await
+                .expect_err("not a migration of this release");
+            assert!(
+                format!("{error:?}").contains("iroha.test.migration.v1"),
+                "{step}: {error:?}"
+            );
+        }
     }
     #[tokio::test]
     async fn runtime_abi_hash_matches_ivm() {
@@ -2034,7 +2285,7 @@ mod tests {
                 .iter()
                 .map(|row| row.protocol_id)
                 .collect::<Vec<_>>(),
-            iroha_data_model::privacy::PrivacyProtocolIdV1::ALL
+            iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::ALL
         );
         let jindo = &manifest.protocols[6];
         assert_eq!(
@@ -2605,6 +2856,212 @@ mod tests {
         assert!(response.items.is_empty());
     }
 
+    #[tokio::test]
+    async fn the_node_drafts_the_activation_of_an_addition_of_its_release() {
+        use iroha_data_model::runtime::lifecycle::SelectionTransitionV1;
+        let state = std::sync::Arc::new(State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let catalog = iroha_core::runtime::release_catalog().expect("release catalog");
+        let addition = catalog
+            .additions
+            .first()
+            .expect("this release adds after its baseline");
+        let body = format!(
+            r#"{{"addition":"{}","effective_height":40,"qualification_hex":"{}"}}"#,
+            addition.module,
+            hex::encode([0x07; 32])
+        );
+        let request: RuntimeDraftUpgradeRequest =
+            norito::json::from_str(&body).expect("the documented body decodes");
+
+        let response = handle_runtime_draft_upgrade(state.clone(), NoritoJson(request.clone()))
+            .await
+            .expect("draft");
+        let change_set = &response.change_set;
+        assert_eq!(
+            response.id_hex,
+            hex::encode(change_set.id().expect("change-set identity").0)
+        );
+        assert_eq!(change_set.network, *state.view().network_id());
+        assert_eq!(change_set.predecessor, catalog.baseline_id);
+        assert_eq!(change_set.effective_height, 40);
+        assert_eq!(change_set.qualification, [0x07; 32]);
+        assert!(
+            change_set
+                .transitions
+                .contains(&SelectionTransitionV1::Activate(addition.implementation)),
+            "the change set activates the addition's implementation"
+        );
+
+        let refusal = |result: Result<RuntimeDraftUpgradeResponse, crate::Error>| match result {
+            Err(crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+            ))) => message,
+            other => panic!("expected a refused draft, got {other:?}"),
+        };
+        let keyed = handle_runtime_draft_upgrade(
+            state.clone(),
+            NoritoJson(RuntimeDraftUpgradeRequest {
+                addition: iroha_data_model::runtime::keyed_state::PROFILE_NAME.into(),
+                ..request.clone()
+            }),
+        )
+        .await
+        .expect("draft keyed profile adoption from the current selection");
+        assert!(matches!(
+            &keyed.change_set.transitions[..],
+            [SelectionTransitionV1::SetKernel(_)]
+        ));
+        assert_eq!(keyed.change_set.predecessor, catalog.baseline_id);
+        // A lone Permission definition drafts through the same route.
+        let publishing = handle_runtime_draft_upgrade(
+            state.clone(),
+            NoritoJson(RuntimeDraftUpgradeRequest {
+                addition: iroha_core::runtime::content_publish_permission::MODULE.into(),
+                ..request.clone()
+            }),
+        )
+        .await
+        .expect("draft the content-publishing permission from the current selection");
+        let permission = iroha_core::runtime::content_publish_permission::descriptor()
+            .id()
+            .expect("permission identity");
+        assert!(matches!(
+            &publishing.change_set.transitions[..],
+            [SelectionTransitionV1::Activate(id)] if *id == permission
+        ));
+        assert_eq!(publishing.change_set.predecessor, catalog.baseline_id);
+        // Parameter-only additions have no implementation entry in the catalog.
+        let policies = handle_runtime_draft_upgrade(
+            state.clone(),
+            NoritoJson(RuntimeDraftUpgradeRequest {
+                addition: "iroha.parameter.content_and_router_policy.v1".into(),
+                ..request.clone()
+            }),
+        )
+        .await
+        .expect("draft the committed content, router and quota policies");
+        assert_eq!(policies.change_set.predecessor, catalog.baseline_id);
+        // `content_policy_v1`, `settlement_router_policy_v1` and `nexus_quota_policy_v1`.
+        assert_eq!(policies.change_set.transitions.len(), 3);
+        for definition in catalog.parameter_definitions() {
+            assert!(
+                policies
+                    .change_set
+                    .transitions
+                    .contains(&SelectionTransitionV1::Activate(definition))
+            );
+        }
+        let unknown = refusal(
+            handle_runtime_draft_upgrade(
+                state.clone(),
+                NoritoJson(RuntimeDraftUpgradeRequest {
+                    addition: "iroha.test.unknown".to_owned(),
+                    ..request.clone()
+                }),
+            )
+            .await,
+        );
+        assert!(
+            unknown.contains(addition.module),
+            "the refusal names what the release adds: {unknown}"
+        );
+        refusal(
+            handle_runtime_draft_upgrade(
+                state,
+                NoritoJson(RuntimeDraftUpgradeRequest {
+                    qualification_hex: "07".to_owned(),
+                    ..request
+                }),
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_drafts_c10_registration_storage_and_service_from_the_installed_root() {
+        use iroha_data_model::{
+            ivm_c10::{RegisterSmartContractCodeC10V1, RegisterTriggerC10V1},
+            runtime::{definition::DefinitionDescriptorV1, lifecycle::SelectionTransitionV1},
+        };
+        let state = Arc::new(State::new_for_testing(
+            iroha_core::state::World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let catalog = iroha_core::runtime::release_catalog().unwrap();
+        let module = "iroha.runtime.ivm_c10.v1";
+        let addition = catalog
+            .additions
+            .iter()
+            .find(|a| a.module == module)
+            .unwrap();
+        let response = handle_runtime_draft_upgrade(
+            state.clone(),
+            NoritoJson(RuntimeDraftUpgradeRequest {
+                addition: module.into(),
+                effective_height: 40,
+                qualification_hex: hex::encode([0xc1; 32]),
+            }),
+        )
+        .await
+        .unwrap();
+        let change = response.change_set;
+        assert_eq!(response.id_hex, hex::encode(change.id().unwrap().0));
+        assert_eq!(change.predecessor, catalog.baseline_id);
+        assert_ne!(change.successor, change.predecessor);
+        assert_eq!(change.effective_height, 40);
+        assert_eq!(change.qualification, [0xc1; 32]);
+        let published = catalog
+            .baseline_definitions
+            .iter()
+            .map(|id| (*id, catalog.definitions[id].clone()))
+            .collect::<BTreeMap<_, _>>();
+        let applied = change.apply(&catalog.baseline, &published).unwrap();
+        let services = applied.selection.services_profile;
+        assert_ne!(services, catalog.baseline.services_profile);
+        let DefinitionDescriptorV1::Implementation(template) =
+            &catalog.definitions[&addition.implementation]
+        else {
+            panic!("C10 registration template must be an implementation");
+        };
+        for wire in [
+            RegisterSmartContractCodeC10V1::WIRE_ID,
+            RegisterTriggerC10V1::WIRE_ID,
+        ] {
+            let binding = applied
+                .selection
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == wire)
+                .expect("successor must bind the C10 registration");
+            // Composition publishes the registration with the successor's services.
+            let DefinitionDescriptorV1::Implementation(implementation) =
+                &applied.published[&binding.implementation]
+            else {
+                panic!("C10 registration must bind a published implementation");
+            };
+            assert_eq!(implementation.code, template.code);
+            assert_eq!(implementation.services_profile, services);
+        }
+        for id in addition.storage.values() {
+            assert!(
+                change
+                    .transitions
+                    .contains(&SelectionTransitionV1::InstallStorage(*id))
+            );
+        }
+        assert!(
+            change
+                .transitions
+                .contains(&SelectionTransitionV1::SetServicesProfile(services))
+        );
+        assert_eq!(*state.view().world().runtime_selection(), catalog.baseline);
+    }
+
     /// A change set that only deprecates the baseline's native bundle, so this release
     /// executes its successor.
     fn deprecate_baseline_bundle(
@@ -2755,6 +3212,59 @@ mod tests {
             successor.selection_id_hex,
             hex::encode(change_set.successor.0)
         );
+    }
+
+    #[test]
+    fn support_drafts_preserve_signed_root_in_the_exact_instruction_family() {
+        use iroha_data_model::{
+            isi::{
+                child_runtime::AttestChildRuntimeSupportV1, runtime_upgrade::AttestRuntimeSupportV1,
+            },
+            runtime::lifecycle::{RootScopeV1, SupportAttestationV1},
+        };
+        let key = validator_keys().remove(0);
+        let change = deprecate_baseline_bundle(150);
+        for root in [
+            RootScopeV1::Universal,
+            RootScopeV1::DataSpace(iroha_model_base::topology::DataSpaceId::new(
+                (1_u64 << 42) + 9,
+            )),
+        ] {
+            let signed = SupportAttestationV1 {
+                network: change.network,
+                root,
+                change_set: change.id().unwrap(),
+                predecessor: change.predecessor,
+                successor: change.successor,
+                committee: [3; 32],
+                tested_checkpoint: 100,
+                valid_from: 150,
+                valid_until: 151,
+                release: [4; 32],
+                validator: key.public_key().clone(),
+            }
+            .sign(key.private_key())
+            .unwrap();
+            let instruction = support_attestation_instruction(signed.clone());
+            let actual = match root {
+                RootScopeV1::Universal => {
+                    &instruction
+                        .as_any()
+                        .downcast_ref::<AttestRuntimeSupportV1>()
+                        .unwrap()
+                        .attestation
+                }
+                RootScopeV1::DataSpace(_) => {
+                    &instruction
+                        .as_any()
+                        .downcast_ref::<AttestChildRuntimeSupportV1>()
+                        .unwrap()
+                        .attestation
+                }
+            };
+            assert_eq!(actual, &signed);
+            actual.verify().unwrap();
+        }
     }
 
     #[tokio::test]

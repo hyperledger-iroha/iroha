@@ -887,8 +887,6 @@ fn drive_append(
         output.seek(SeekFrom::Start(0))?;
         output.write_all(&SidecarIndexLayout::base_header(pending.height))?;
         output.write_all(&entry.to_bytes())?;
-        let gap = layout.base_height - pending.height - 1;
-        zero_entries(&mut output, gap)?;
         let length = layout
             .entry_count
             .checked_mul(PIPELINE_INDEX_ENTRY_SIZE_U64)
@@ -896,10 +894,12 @@ fn drive_append(
         let mut source = original(&files.index)?;
         check(namespace, &namespace.index_path, source)?;
         source.seek(SeekFrom::Start(layout.entries_offset))?;
-        if io::copy(&mut source.take(length), &mut output)? != length {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        output.set_len(pending.index_length)?;
+        sidecar_index_extents::copy_prepend_suffix(
+            source,
+            output,
+            pending.index_length - length,
+            length,
+        )?;
         output.flush()?;
         if pending.sync {
             sync_indexed_sidecar_index(output)?;
@@ -947,11 +947,10 @@ fn drive_append(
         let mut index = original(&files.index)?;
         check(namespace, &namespace.index_path, index)?;
         if pending.entry_position > layout.aligned_len {
-            index.seek(SeekFrom::Start(layout.aligned_len))?;
-            zero_entries(
-                &mut index,
-                (pending.entry_position - layout.aligned_len) / PIPELINE_INDEX_ENTRY_SIZE_U64,
-            )?;
+            // Rebuild a possibly partial retry from the original aligned EOF.
+            // Extending supplies the same zero entries as explicit writes.
+            index.set_len(layout.aligned_len)?;
+            sidecar_index_extents::extend_gap(index, layout.aligned_len, pending.entry_position)?;
         }
         index.seek(SeekFrom::Start(pending.entry_position))?;
         index.write_all(&entry.to_bytes())?;
@@ -990,16 +989,6 @@ fn drive_append(
         barriers(namespace, data, index)?;
     }
     owner(namespace)?.revalidate()
-}
-
-fn zero_entries(output: &mut &File, count: u64) -> io::Result<()> {
-    if count > MAX_INDEXED_SIDECAR_GAP_ENTRIES {
-        return Err(invalid_state("native sidecar filler exceeds limit"));
-    }
-    for _ in 0..count {
-        output.write_all(&[0; PIPELINE_INDEX_ENTRY_SIZE])?;
-    }
-    Ok(())
 }
 
 fn validate_index(data: &File, index: &File, required_heights: &BTreeSet<u64>) -> io::Result<()> {

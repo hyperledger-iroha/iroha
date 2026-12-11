@@ -6,8 +6,8 @@ use base64::Engine as _;
 use http_body_util::BodyExt as _;
 use iroha_core::{queue::Queue, state::World};
 use iroha_data_model::{account::AccountId, transaction::TransactionBuilder};
+use iroha_primitives::nonzero;
 use iroha_torii::NoritoJson;
-use nonzero_ext::nonzero;
 use norito::json;
 use std::sync::Arc;
 use tower::ServiceExt as _;
@@ -16,22 +16,24 @@ fn checked_vk_post_authority_fixture() -> iroha_crypto::KeyPair {
         .expect("generate checked ZK VK POST authority fixture keypair")
 }
 #[test]
-fn vk_post_authority_fixture_uses_checked_ed25519_key_generation() {
+fn vk_post_authority_fixture_uses_checked_default_key_generation() {
+    // The authority only names the account of unsigned drafts and signs nothing on a chain,
+    // so it keeps the default algorithm.
     let key_pair = checked_vk_post_authority_fixture();
     let algorithm = key_pair
         .public_key()
         .try_algorithm()
         .expect("fixture VK POST public key has a valid algorithm");
-    assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
+    assert_eq!(algorithm, iroha_crypto::Algorithm::default());
 }
 #[tokio::test]
 async fn vk_register_update_return_unsigned_local_signing_drafts() {
-    // A signed genesis authenticates the crypto policy that drafts are checked against.
+    // Fee quotes read the committed root fee policy that authenticated genesis authors.
     let chain = iroha_core::sumeragi::test_chain::CertifiedTestChain::start(
-        iroha_core::sumeragi::test_chain::TestChainConfig::new(World::new(), 1),
+        iroha_core::sumeragi::test_chain::TestChainConfig::new(World::new(), 1_000),
     )
-    .expect("original VK draft genesis");
-    let state = chain.state().clone();
+    .expect("original signed genesis");
+    let state = Arc::clone(chain.state());
     let queue_cfg = iroha_config::parameters::actual::Queue {
         capacity: nonzero!(8usize),
         capacity_per_user: nonzero!(8usize),

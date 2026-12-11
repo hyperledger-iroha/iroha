@@ -22,11 +22,12 @@ use iroha_data_model::{
     isi::privacy::SubmitPrivacyProofV1,
     prelude::{AccountId, AssetDefinitionId, NetworkId},
     privacy::{
-        PrivacyConsensusLimitsV1, PrivacyPolicyIdV1, PrivacyProofBytesV1, PrivacyProofEnvelopeV1,
-        PrivacyProofV1, PrivacyProtocolIdV1, PrivacyStatementContextV1, PrivacyStatementV1,
-        PrivacyTransactionIntentDigestV1, PrivacyZkAcePolicyLifecycleV1,
-        PrivacyZkAcePolicyRecordV1, PrivacyZkAcePolicyRecordValidationErrorV1,
-        PrivacyZkAceReplayNullifierV1, ZkAcePqAuthorizationStatementV1,
+        PrivacyConsensusLimitsV1, PrivacyPolicyIdV1, PrivacyProofBytesV1,
+        PrivacyRuntimeProofEnvelopeV1, PrivacyRuntimeProofV1, PrivacyRuntimeProtocolIdV1,
+        PrivacyRuntimeStatementV1, PrivacyStatementContextV1, PrivacyTransactionIntentDigestV1,
+        PrivacyZkAcePolicyLifecycleV1, PrivacyZkAcePolicyRecordV1,
+        PrivacyZkAcePolicyRecordValidationErrorV1, PrivacyZkAceReplayNullifierV1,
+        ZkAcePqAuthorizationStatementV1,
     },
     transaction::{
         FeePaymentIntent, SignedTransaction, TransactionBuilder, TransactionPayload,
@@ -495,25 +496,58 @@ fn validate_signing_authority_v1(
     authority: &AccountId,
     private_key: &PrivateKey,
 ) -> Result<(), ZkAcePrivacyActionBuildErrorV1> {
-    let expected = authority
-        .try_signatory()
-        .ok_or(ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority)?;
-    let derived = PublicKey::from(private_key.clone());
-    if expected != &derived {
-        return Err(ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch);
+    if authority.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority);
     }
-    Ok(())
+    // The signing key must be the single key of the authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2).
+    let derived = PublicKey::from(private_key.clone());
+    authority
+        .bind_signer_key(&derived)
+        .map(|_| ())
+        .map_err(|_| ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+}
+/// The constructor's failure for a refused signing of the exact payload.
+///
+/// An authority that this single-key constructor cannot sign for (multisig, a
+/// protocol account, or a multisig policy mismatch) is unsupported; a key or
+/// witness that does not bind the authority is a key mismatch
+/// (`specs/account_id_commitment.md` section 5.3, steps W1 to W4). A malformed
+/// witness and every backend failure stay a signing failure.
+/// [`validate_signing_authority_v1`] refuses the first two kinds before
+/// signing, so these arms are its second line.
+fn signing_error_v1(error: TransactionSignatureError) -> ZkAcePrivacyActionBuildErrorV1 {
+    match error {
+        TransactionSignatureError::UnsupportedMultisigAuthority
+        | TransactionSignatureError::ProtocolAuthority
+        | TransactionSignatureError::AuthorityPolicyMismatch => {
+            ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority
+        }
+        TransactionSignatureError::AuthorityKeyMismatch
+        | TransactionSignatureError::AuthorityWitnessMismatch => {
+            ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch
+        }
+        TransactionSignatureError::InvalidFeePaymentIntent(_) => {
+            ZkAcePrivacyActionBuildErrorV1::InvalidTransactionContext
+        }
+        _ => ZkAcePrivacyActionBuildErrorV1::TransactionSigning,
+    }
 }
 fn transaction_payload_v1(
     context: &ZkAcePrivacyActionTransactionContextV1,
-    envelope: PrivacyProofEnvelopeV1,
+    envelope: PrivacyRuntimeProofEnvelopeV1,
 ) -> Result<TransactionPayload, ZkAcePrivacyActionBuildErrorV1> {
     let mut builder = TransactionBuilder::new(
         context.network_id,
         context.authority.clone(),
         context.fee_payment.clone(),
     )
-    .with_instructions([SubmitPrivacyProofV1::new(envelope)])
+    .with_instructions([SubmitPrivacyProofV1::new(
+        envelope
+            .try_into()
+            .map_err(|_| ZkAcePrivacyActionBuildErrorV1::InvalidTransactionContext)?,
+    )])
     .with_metadata(context.metadata.clone());
     builder.set_creation_time(context.creation_time);
     if let Some(ttl) = context.time_to_live {
@@ -528,11 +562,11 @@ fn transaction_payload_v1(
 }
 /// Bind the proof-free envelope used only to derive the transaction intent.
 fn placeholder_envelope_v1(
-    statement: PrivacyStatementV1,
-) -> Result<PrivacyProofEnvelopeV1, ZkAcePrivacyActionBuildErrorV1> {
-    PrivacyProofEnvelopeV1::bind_v1(
+    statement: PrivacyRuntimeStatementV1,
+) -> Result<PrivacyRuntimeProofEnvelopeV1, ZkAcePrivacyActionBuildErrorV1> {
+    PrivacyRuntimeProofEnvelopeV1::bind_v1(
         statement,
-        PrivacyProofV1::ZkAcePqAuthorizationV1(PrivacyProofBytesV1::new(Vec::new())),
+        PrivacyRuntimeProofV1::ZkAcePqAuthorizationV1(PrivacyProofBytesV1::new(Vec::new())),
     )
     .map_err(|_| ZkAcePrivacyActionBuildErrorV1::EnvelopeValidation)
 }
@@ -563,7 +597,7 @@ where
     if transfer.policy.lifecycle != PrivacyZkAcePolicyLifecycleV1::Active {
         return Err(ZkAcePrivacyActionBuildErrorV1::PolicyNotActive);
     }
-    let profile = compiled_privacy_profile_v1(PrivacyProtocolIdV1::ZkAcePqAuthorizationV1)
+    let profile = compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1)
         .map_err(|_| ZkAcePrivacyActionBuildErrorV1::CompiledProfileUnavailable)?;
     validate_identity_commitment_v1(&transfer, witness)?;
     let native_statement = ZkAcePqAuthorizationStatementV1 {
@@ -588,7 +622,8 @@ where
         authorization_epoch: transfer.policy.authorization_epoch,
         replay_nullifier: PrivacyZkAceReplayNullifierV1::default(),
     };
-    let draft_statement = PrivacyStatementV1::ZkAcePqAuthorizationV1(native_statement.clone());
+    let draft_statement =
+        PrivacyRuntimeStatementV1::ZkAcePqAuthorizationV1(native_statement.clone());
     let draft_payload = transaction_payload_v1(context, placeholder_envelope_v1(draft_statement)?)?;
     let transaction_intent_digest = draft_payload
         .privacy_transaction_intent_digest_v1()
@@ -601,7 +636,8 @@ where
         .map_err(|_| ZkAcePrivacyActionBuildErrorV1::AuthorizationDigest)?;
     final_statement.replay_nullifier =
         witness.replay_nullifier_v1(&authorization_digest, &context.network_id);
-    let typed_statement = PrivacyStatementV1::ZkAcePqAuthorizationV1(final_statement.clone());
+    let typed_statement =
+        PrivacyRuntimeStatementV1::ZkAcePqAuthorizationV1(final_statement.clone());
     let statement_digest = typed_statement
         .digest()
         .map_err(|_| ZkAcePrivacyActionBuildErrorV1::StatementDigest)?;
@@ -619,9 +655,9 @@ where
     if proof_bytes != ZK_ACE_PRIVACY_MAX_PROOF_BYTES_V1 {
         return Err(ZkAcePrivacyActionBuildErrorV1::EnvelopeValidation);
     }
-    let final_envelope = PrivacyProofEnvelopeV1::bind_v1(
+    let final_envelope = PrivacyRuntimeProofEnvelopeV1::bind_v1(
         typed_statement,
-        PrivacyProofV1::ZkAcePqAuthorizationV1(PrivacyProofBytesV1::new(proof)),
+        PrivacyRuntimeProofV1::ZkAcePqAuthorizationV1(PrivacyProofBytesV1::new(proof)),
     )
     .map_err(|_| ZkAcePrivacyActionBuildErrorV1::EnvelopeValidation)?;
     if !profile.matches_envelope_v1(&final_envelope) {
@@ -743,18 +779,7 @@ pub fn sign_prepared_zk_ace_privacy_transfer_v1(
     let signed_transaction = TransactionBuilder::from_payload(prepared.payload)
         .map_err(|_| ZkAcePrivacyActionBuildErrorV1::InvalidTransactionContext)?
         .try_sign(private_key)
-        .map_err(|error| match error {
-            TransactionSignatureError::UnsupportedMultisigAuthority => {
-                ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority
-            }
-            TransactionSignatureError::AuthorityKeyMismatch => {
-                ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch
-            }
-            TransactionSignatureError::InvalidFeePaymentIntent(_) => {
-                ZkAcePrivacyActionBuildErrorV1::InvalidTransactionContext
-            }
-            _ => ZkAcePrivacyActionBuildErrorV1::TransactionSigning,
-        })?;
+        .map_err(signing_error_v1)?;
     let signed_intent = signed_transaction
         .privacy_transaction_intent_digest_v1()
         .map_err(|_| ZkAcePrivacyActionBuildErrorV1::SignedIntentMismatch)?;
@@ -837,6 +862,43 @@ mod tests {
     fn key_pair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("derive deterministic ZK-ACE test key")
+    }
+    #[test]
+    fn signing_refusals_map_to_the_constructor_failure_kinds() {
+        for error in [
+            TransactionSignatureError::UnsupportedMultisigAuthority,
+            TransactionSignatureError::ProtocolAuthority,
+            TransactionSignatureError::AuthorityPolicyMismatch,
+        ] {
+            assert!(matches!(
+                signing_error_v1(error),
+                ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority
+            ));
+        }
+        for error in [
+            TransactionSignatureError::AuthorityKeyMismatch,
+            TransactionSignatureError::AuthorityWitnessMismatch,
+        ] {
+            assert!(matches!(
+                signing_error_v1(error),
+                ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch
+            ));
+        }
+        assert!(matches!(
+            signing_error_v1(TransactionSignatureError::InvalidFeePaymentIntent(
+                "fee".to_owned()
+            )),
+            ZkAcePrivacyActionBuildErrorV1::InvalidTransactionContext
+        ));
+        for error in [
+            TransactionSignatureError::MalformedAuthorityWitness("key".to_owned()),
+            TransactionSignatureError::CryptoError("backend".to_owned()),
+        ] {
+            assert!(matches!(
+                signing_error_v1(error),
+                ZkAcePrivacyActionBuildErrorV1::TransactionSigning
+            ));
+        }
     }
     fn account(seed: u8) -> AccountId {
         AccountId::new(key_pair(seed).public_key().clone())
@@ -1064,6 +1126,23 @@ mod tests {
         ));
     }
     #[test]
+    fn signing_key_must_be_the_single_key_of_the_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let signer = key_pair(1);
+        assert!(validate_signing_authority_v1(&account(1), signer.private_key()).is_ok());
+        assert!(matches!(
+            validate_signing_authority_v1(&account(2), signer.private_key()),
+            Err(ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+        ));
+        let member = MultisigMember::new(signer.public_key().clone(), 1).expect("member");
+        let multisig =
+            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
+        assert!(matches!(
+            validate_signing_authority_v1(&multisig, signer.private_key()),
+            Err(ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority)
+        ));
+    }
+    #[test]
     fn identity_binding_rejects_wrong_witness_independently_of_engine_availability() {
         let (transfer, valid_witness) = transfer_and_witness();
         assert!(validate_identity_commitment_v1(&transfer, &valid_witness).is_ok());
@@ -1097,7 +1176,7 @@ mod tests {
             ),
             Err(ZkAcePrivacyActionBuildErrorV1::CompiledProfileUnavailable)
         ));
-        let protocol_id = PrivacyProtocolIdV1::ZkAcePqAuthorizationV1;
+        let protocol_id = PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1;
         assert!(matches!(
             compiled_privacy_profile_v1(protocol_id),
             Err(iroha_core_privacy::privacy_profiles::CompiledPrivacyProfileErrorV1::EngineUnavailable {

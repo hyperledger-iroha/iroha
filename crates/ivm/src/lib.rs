@@ -10,11 +10,11 @@
 //! follow the layout of the specification:
 //!
 //! * [`instruction`] – opcode constants and bit-field helpers
-//! * [`decoder`] – fixed-width 32-bit instruction decoder
-//! * [`memory`] – region based memory with permission checks
+//! * `decoder` – [`decode`] reads fixed-width 32-bit instructions
+//! * `memory` – [`Memory`] provides region based memory with permission checks
 //! * [`gas`] – gas accounting utilities
 //! * [`host`] – syscall trait and default implementation
-//! * [`vector`] – SIMD helpers and crypto primitives
+//! * `vector` – SIMD helpers and crypto primitives such as [`sha256_compress`]
 //! * [`zk`] – zero‑knowledge mode support
 //!
 //! Run `cargo doc --open` to build the API reference locally. Documentation for
@@ -28,8 +28,10 @@ mod acceleration_cost;
 mod aes;
 pub mod analysis;
 mod argument_record;
-pub mod axt;
+#[cfg(feature = "beep")]
+mod beep;
 pub mod bn254_vec;
+mod branch_hint;
 mod byte_merkle_tree;
 pub mod cache_memory;
 mod call_frame;
@@ -69,7 +71,6 @@ pub mod execution_packets;
 /// Local, prepaid interpreter snapshots for diagnostic AIR development only.
 pub mod execution_step_recorder;
 mod execution_summary;
-pub mod field;
 pub mod field_dispatch;
 #[cfg(test)]
 mod frame_identity_tests;
@@ -85,6 +86,7 @@ pub mod list;
 mod memory;
 pub mod merkle_utils;
 mod metadata;
+pub mod metrics;
 /// Stable Kotodama V1 numeric ABI tags and register conventions.
 pub mod numeric {
     pub use ivm_abi::numeric::*;
@@ -122,14 +124,11 @@ mod vector;
 pub mod zk;
 mod zk_poseidon;
 pub mod zk_verify;
-use iroha_telemetry::metrics::{StackSettingsSnapshot, record_stack_limits};
 use std::sync::{Mutex, OnceLock};
 // Host concurrency policy and declared state access.
 pub mod parallel;
 /// Canonical host-independent builders for generated executor fixtures.
 pub mod prebuilt_fixtures;
-/// Bounded direct-IVM movement adapter for the independent-root unit prototype.
-pub mod game_unit_step;
 // Test/fixture helpers (public for tests and dev tools)
 pub mod predecoder_fixtures;
 // Re-export AES helpers used by benches and downstream users.
@@ -147,22 +146,27 @@ pub use crate::argument_record::{
     PreparedArgumentRecord, argument_record_decode_count, prepare_argument_record_with_gas_limit,
     reset_argument_record_decode_count, validate_argument_record,
 };
-pub use crate::gas::{cost_of, cost_of_with_vector_len};
+pub use crate::gas::cost_of;
 // Re-export stable mode bits so tests/users can import `ivm::ivm_mode::*`.
 pub use crate::metadata::mode as ivm_mode;
 // Re-export the canonical Merkle tree from iroha_crypto for general use.
 pub use crate::contract_artifact::{
     ContractArtifactError, KotoTestHarnessContract, VerifiedContractArtifact, prepare_contract,
-    prepare_contract_with_memory_budget, prepare_koto_test_contract, verify_contract_artifact,
+    prepare_contract_for_policy, prepare_contract_for_profile, prepare_contract_with_memory_budget,
+    prepare_contract_with_memory_budget_for_profile, prepare_koto_test_contract,
+    verify_contract_artifact, verify_contract_artifact_for_policy,
+    verify_contract_artifact_for_profile, verify_contract_artifact_with_declared_profile,
     verify_contract_artifact_with_memory_budget,
+    verify_contract_artifact_with_memory_budget_for_profile,
 };
 pub use crate::metadata::{
-    CONTRACT_DEBUG_SECTION_MAGIC, CONTRACT_FEATURE_BIT_VECTOR, CONTRACT_FEATURE_BIT_ZK,
-    CONTRACT_FEATURE_KNOWN_BITS, EmbeddedContractDebugInfoV1, EmbeddedContractInterfaceV1,
-    EmbeddedEntrypointDescriptor, EmbeddedFunctionBudgetReportV1, EmbeddedSourceLocation,
-    EmbeddedSourceMapEntryV1, EmbeddedStateDescriptor, EmbeddedStateFieldDescriptor,
-    EmbeddedStateType, HEADER_SIZE, LiteralKindV1, MAGIC as METADATA_MAGIC, ProgramMetadata,
-    VECTOR_LENGTH_MAX, contract_code_hash, decode_literal_descriptor, encode_literal_descriptor,
+    CONTRACT_DEBUG_SECTION_MAGIC, CONTRACT_FEATURE_BIT_ZK, CONTRACT_FEATURE_KNOWN_BITS,
+    EmbeddedContractDebugInfoV1, EmbeddedContractInterfaceV1, EmbeddedEntrypointDescriptor,
+    EmbeddedFunctionBudgetReportV1, EmbeddedSourceLocation, EmbeddedSourceMapEntryV1,
+    EmbeddedStateDescriptor, EmbeddedStateFieldDescriptor, EmbeddedStateType,
+    HEADER_ABI_HASH_OFFSET, HEADER_ABI_VERSION_OFFSET, HEADER_BUDGET_OFFSET, HEADER_SIZE,
+    LiteralKindV1, MAGIC as METADATA_MAGIC, ProgramMetadata, contract_code_hash,
+    decode_literal_descriptor, encode_literal_descriptor,
 };
 pub use crate::prepared::PreparedContract;
 pub use crate::signature::{Ed25519BatchItem, verify_ed25519_batch_items_into};
@@ -186,16 +190,17 @@ pub use crate::{
     },
     decoder::decode,
     error::{
-        ExecutionDeferral, HostOutputResource, Perm, VMError, VmBudgetSnapshot, VmExecutionContext,
-        VmExecutionDiagnostic, VmSourceLocation, VmTrapKind,
+        ExecutionDeferral, HostOutputResource, Perm, VMError, VmBudgetSnapshot, VmDeferral,
+        VmErrorRef, VmExecutionContext, VmExecutionDiagnostic, VmSourceLocation, VmTrap,
+        VmTrapKind,
     },
-    execution_summary::{EXECUTION_SUMMARY_VERSION_V1, ExecutionSummary},
+    execution_summary::{BaselineExecutionSummary, EXECUTION_SUMMARY_VERSION_V1, ExecutionSummary},
     field_dispatch::{Avx2Field, Avx512Field, FieldArithmetic, NeonField, ScalarField, Sse2Field},
     host::IVMHost,
     iso20022::*,
     ivm::{
-        IVM, RuntimeTemplate, RuntimeTemplateResetError, TraceMode, VmCycleBudget,
-        set_banner_enabled,
+        BaselineConstraint, IVM, RuntimeTemplate, RuntimeTemplateResetError, TraceMode,
+        VmCycleBudget, set_banner_enabled,
     },
     ivm_cache::{
         CacheStats, DecodedOp, IvmCache, global_cache, global_counters, global_get, global_stats,
@@ -215,7 +220,7 @@ pub use crate::{
 };
 pub use crate::{
     mock_wsv::{AccountId, AssetDefinitionId, MockWorldStateView, PermissionToken, WsvHost},
-    registers::{REGISTER_MERKLE_PATH_DEPTH, Registers},
+    registers::{BASELINE_REGISTER_COUNT, REGISTER_MERKLE_PATH_DEPTH, Registers},
     signature::{SignatureScheme, verify_signature},
     state_overlay::{DurableStateOverlay, DurableStateSnapshot},
     vector::{
@@ -233,6 +238,9 @@ pub use iroha_crypto::{MerkleProof, MerkleTree};
 pub use ivm_abi::SyscallPolicy;
 /// Canonical Kotodama V1 dynamic state-access hint validation.
 pub use ivm_abi::access_hints;
+/// Frozen header, instruction and encoding definitions of the baseline engine that ABI V1
+/// artifacts run on.
+pub use ivm_abi::baseline;
 /// Canonical V1 function call-table descriptors and limits.
 pub use ivm_abi::call;
 /// Canonical Norito framing helpers shared by ABI producers and consumers.
@@ -249,6 +257,8 @@ pub use ivm_abi::error_types;
 pub use ivm_abi::state_cursor;
 /// Canonical schemas and records used for durable Kotodama V1 state values.
 pub use ivm_abi::state_value;
+/// Engine and compiled profile identities behind the one [`IVM`] facade.
+pub use ivm_abi::{HeaderLayout, IvmEngine, IvmProfileId};
 /// Public Norito-typed request envelopes for VRF syscalls.
 pub mod vrf;
 /// Optional acceleration policy applied at runtime by hosts.
@@ -523,7 +533,8 @@ pub struct StackSizeOutcome {
 ///
 /// Hosts should call this early in process startup (before creating VMs) to
 /// avoid oversubscription when multiple thread pools are present. Passing
-/// `None` for a bound keeps the automatic value (number of physical cores).
+/// `None` for a bound keeps the automatic value (available parallelism, or one
+/// worker if the operating system cannot provide an estimate).
 /// After resolving "auto" bounds, `min <= max` is enforced by clamping `min` down.
 pub fn set_scheduler_thread_limits(min_threads: Option<usize>, max_threads: Option<usize>) {
     crate::parallel::set_default_scheduler_limits(min_threads, max_threads);
@@ -531,7 +542,9 @@ pub fn set_scheduler_thread_limits(min_threads: Option<usize>, max_threads: Opti
 /// Validate and apply native stack sizes for scheduler and prover pools.
 ///
 /// Guest stack geometry is fixed by [`IvmStackPolicy::V1`] and is deliberately
-/// not accepted by this operational configuration API.
+/// not accepted by this operational configuration API. The returned outcome is
+/// the complete record of what was applied; hosts publish it to their own
+/// telemetry.
 pub fn apply_stack_sizes(scheduler_bytes: usize, prover_bytes: usize) -> StackSizeOutcome {
     let sched = scheduler_bytes.clamp(MIN_STACK_BYTES, MAX_STACK_BYTES);
     let prover = prover_bytes.clamp(MIN_STACK_BYTES, MAX_STACK_BYTES);
@@ -545,21 +558,6 @@ pub fn apply_stack_sizes(scheduler_bytes: usize, prover_bytes: usize) -> StackSi
     };
     set_scheduler_stack_size(sched);
     set_prover_stack_size(prover);
-    let guest_policy = IvmStackPolicy::V1;
-    record_stack_limits(StackSettingsSnapshot {
-        requested_scheduler_bytes: outcome.requested_scheduler_bytes as u64,
-        requested_prover_bytes: outcome.requested_prover_bytes as u64,
-        requested_guest_bytes: guest_policy.maximum_stack_bytes(),
-        scheduler_bytes: outcome.scheduler_bytes as u64,
-        prover_bytes: outcome.prover_bytes as u64,
-        guest_bytes: guest_policy.maximum_stack_bytes(),
-        scheduler_clamped: outcome.scheduler_clamped,
-        prover_clamped: outcome.prover_clamped,
-        guest_clamped: false,
-        pool_fallback_total: 0,
-        budget_hit_total: 0,
-        gas_to_stack_multiplier: guest_policy.bytes_per_gas(),
-    });
     outcome
 }
 /// Initialize the global Rayon thread pool with `num_threads` workers.
@@ -634,41 +632,29 @@ mod tests {
         }
     }
     #[test]
-    fn apply_stack_sizes_clamps_and_records_snapshot() {
-        record_stack_limits(StackSettingsSnapshot::default());
+    fn apply_stack_sizes_clamps_and_reports_requests() {
         let outcome = apply_stack_sizes(1, usize::MAX);
-        assert!(
-            outcome.scheduler_clamped,
-            "scheduler stack should clamp low values"
-        );
-        assert!(
-            outcome.prover_clamped,
-            "prover stack should clamp high values"
-        );
-        let snapshot = iroha_telemetry::metrics::stack_settings_snapshot();
         assert_eq!(
-            snapshot.scheduler_bytes, MIN_STACK_BYTES as u64,
-            "scheduler stack should clamp to minimum"
+            outcome,
+            StackSizeOutcome {
+                requested_scheduler_bytes: 1,
+                requested_prover_bytes: usize::MAX,
+                scheduler_bytes: MIN_STACK_BYTES,
+                prover_bytes: MAX_STACK_BYTES,
+                scheduler_clamped: true,
+                prover_clamped: true,
+            },
+            "out-of-range requests clamp to the supported native stack range"
         );
-        assert_eq!(
-            snapshot.prover_bytes, MAX_STACK_BYTES as u64,
-            "prover stack should clamp to maximum"
-        );
-        assert_eq!(
-            snapshot.guest_bytes,
-            IvmStackPolicy::V1.maximum_stack_bytes(),
-            "telemetry must expose the fixed V1 guest-stack ceiling"
-        );
-        assert_eq!(
-            snapshot.gas_to_stack_multiplier,
-            IvmStackPolicy::V1.bytes_per_gas(),
-            "telemetry must expose the fixed V1 gas policy"
-        );
-        let _ = apply_stack_sizes(32 * 1024 * 1024, 32 * 1024 * 1024);
+        let in_range = 32 * 1024 * 1024;
+        let outcome = apply_stack_sizes(in_range, in_range);
+        assert_eq!(outcome.scheduler_bytes, in_range);
+        assert_eq!(outcome.prover_bytes, in_range);
+        assert!(!outcome.scheduler_clamped && !outcome.prover_clamped);
     }
     #[test]
     fn init_global_rayon_reports_existing_pool() {
-        let threads = num_cpus::get_physical().max(1);
+        let threads = crate::parallel::configured_thread_count(0);
         let first = init_global_rayon(threads);
         assert!(
             first.is_ok() || first.is_err(),

@@ -10,6 +10,9 @@
 //! Notes
 //! - JSON parsing uses Norito's serde wrappers via the `NoritoJson` extractor.
 //! - Keep responses stable and explicit; map input errors to 400.
+pub(crate) mod anonymous_drafts;
+pub(crate) mod sorafs_authority;
+
 use crate::{
     JsonBody, NoritoJson, NoritoJsonWithBytes,
     json_macros::{JsonDeserialize, JsonSerialize},
@@ -273,6 +276,20 @@ fn is_stored_typed_proposal_fingerprint(world: &impl WorldReadOnly, selector: &s
         return false;
     };
     world.governance_proposals().get(&proposal_id).is_some()
+        || selected_sorafs_authority_proposal(
+            world.runtime_selection(),
+            world
+                .sorafs_authority_proposals()
+                .get(&proposal_id)
+                .is_some(),
+        )
+}
+
+fn selected_sorafs_authority_proposal(
+    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+    hosted: bool,
+) -> bool {
+    hosted && iroha_core::runtime::sorafs_authority_enabled(selection).ok() == Some(true)
 }
 
 fn reject_typed_proposal_ballot_selector(
@@ -735,6 +752,9 @@ pub async fn handle_gov_capabilities(
             "/v1/gov/parliament/attempts/{governance_attempt_id}".to_owned(),
             "/v1/gov/parliament/attempts/{governance_attempt_id}/plan".to_owned(),
             "/v1/gov/parliament/transitions/draft".to_owned(),
+            "/v1/gov/sorafs/authority/proposals/{id}".to_owned(),
+            "/v1/gov/sorafs/authority/heads/{id}".to_owned(),
+            "/v1/gov/sorafs/authority/leases/{id}".to_owned(),
             "/v1/gov/ballots/plain".to_owned(),
             "/v1/validation-fee/proposals".to_owned(),
             "/v1/validation-fee/proposals/{proposal_id}".to_owned(),
@@ -868,6 +888,94 @@ pub async fn handle_gov_parliament_attempt_plan(
             })
             .collect(),
     }))
+}
+
+/// Largest anonymous-ballot board projection: the scope's authenticated context (at most
+/// `BALLOT_CONTEXT_MAX_BYTES_V1`) with its window facts and its corpus.
+pub const MAX_ANONYMOUS_BALLOT_BOARD_READ_BYTES_V1: usize = 1024 * 1024;
+/// Largest anonymous-attempt projection: every election, assignment and body of the attempt.
+pub const MAX_ANONYMOUS_PARLIAMENT_ATTEMPT_READ_BYTES_V1: usize = 16 * 1024 * 1024;
+
+/// GET `/v1/gov/anonymous-ballots/boards/{scope}` — the public board of one ballot scope.
+///
+/// The canonical Norito bytes of the board World keeps for `scope`, from one committed
+/// query view: its sealed context, its casting window and its whole corpus. Nothing in it is
+/// secret, and nothing in the request selects a credential or a nullifier.
+///
+/// # Errors
+/// A conversion error for a scope that is not 128 lowercase hexadecimal characters, a
+/// not-found error while no sealed board has the scope, and an internal error for a record
+/// above the defensive response bound.
+pub fn handle_gov_anonymous_ballot_board_read(
+    state: &iroha_core::state::State,
+    scope: &str,
+) -> Result<Vec<u8>, crate::Error> {
+    let mut bytes = [0_u8; 64];
+    if scope.len() != 128
+        || !scope
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || hex::decode_to_slice(scope, &mut bytes).is_err()
+    {
+        return Err(crate::routing::conversion_error(
+            "scope must be exactly 128 lowercase hexadecimal characters".to_owned(),
+        ));
+    }
+    let scope = iroha_data_model::governance::anonymous_ballot::BallotScopeV1::new(bytes);
+    let view = state.query_view();
+    let board = view
+        .world()
+        .parliament_anonymous_boards()
+        .get(&scope)
+        .ok_or_else(|| crate::Error::AppNotFound {
+            code: "anonymous_ballot_board_not_found",
+            message: "no sealed anonymous-ballot board has this scope".to_owned(),
+        })?;
+    norito::core::to_bytes_bounded(board, MAX_ANONYMOUS_BALLOT_BOARD_READ_BYTES_V1).map_err(|_| {
+        crate::Error::Query(iroha_data_model::ValidationFail::InternalError(
+            "anonymous-ballot board projection exceeds its framed Norito bound".into(),
+        ))
+    })
+}
+
+/// GET `/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}` — one attempt of the
+/// anonymous Parliament family.
+///
+/// The canonical Norito bytes of the attempt's reducer state, from one committed query
+/// view: its elections and assignments, the bodies with their phases and the committed
+/// schedule a client plans against. It never includes credential secrets or a ballot.
+///
+/// # Errors
+/// A conversion error for a noncanonical identifier, a not-found error for an unknown
+/// attempt, and an internal error for a state above the defensive response bound.
+pub fn handle_gov_anonymous_parliament_attempt_read(
+    state: &iroha_core::state::State,
+    governance_attempt_id: &str,
+) -> Result<Vec<u8>, crate::Error> {
+    let governance_attempt_id = governance_attempt_id
+        .parse::<iroha_data_model::governance::types::GovernanceAttemptId>()
+        .map_err(|_| {
+            crate::routing::conversion_error(
+                "governance_attempt_id must be exactly 64 lowercase hexadecimal characters"
+                    .to_owned(),
+            )
+        })?;
+    let view = state.query_view();
+    let attempt = view
+        .world()
+        .parliament_anonymous_attempts()
+        .get(&governance_attempt_id)
+        .ok_or_else(|| crate::Error::AppNotFound {
+            code: "anonymous_parliament_attempt_not_found",
+            message: "no anonymous Parliament attempt has this identifier".to_owned(),
+        })?;
+    norito::core::to_bytes_bounded(attempt, MAX_ANONYMOUS_PARLIAMENT_ATTEMPT_READ_BYTES_V1).map_err(
+        |_| {
+            crate::Error::Query(iroha_data_model::ValidationFail::InternalError(
+                "anonymous Parliament attempt projection exceeds its framed Norito bound".into(),
+            ))
+        },
+    )
 }
 
 /// GET `/v1/gov/parliament/attempts/{governance_attempt_id}` — read one attempt.
@@ -1329,6 +1437,11 @@ pub async fn handle_gov_get_proposal(
 ) -> Result<JsonBody<ProposalGetResponse>, crate::Error> {
     let id_arr = parse_exact_lower_hex32_path("proposal id", &id.0)?;
     let world = state.world_view();
+    if world.sorafs_authority_proposals().get(&id_arr).is_some() {
+        return Err(crate::routing::conversion_error(
+            "hosted SoraFS authority proposal: use /v1/gov/sorafs/authority/proposals/{id}".into(),
+        ));
+    }
     let found = world.governance_proposals().get(&id_arr).cloned();
     Ok(JsonBody(ProposalGetResponse {
         found: found.is_some(),
@@ -1918,7 +2031,12 @@ pub async fn handle_gov_contract_get(
             "active contract record disagrees with its world-state binding",
         ));
     }
-    let verified = ivm::verify_contract_artifact(&record.code_bytes).map_err(|error| {
+    // The stored artifact is verified under the profile this root resolves for its bytes.
+    let verified = ivm::verify_contract_artifact_for_profile(
+        &record.code_bytes,
+        iroha_core::smartcontracts::ivm::artifact_profile(view.world(), &record.code_bytes),
+    )
+    .map_err(|error| {
         governed_contract_invariant(format!(
             "active contract artifact failed independent verification: {error}"
         ))
@@ -2052,8 +2170,7 @@ pub async fn handle_gov_propose_deploy(
     }
     let code_hash_bytes = body.code_hash.into_bytes();
     let abi_hash_bytes = body.abi_hash.into_bytes();
-    let expected_abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-    if abi_hash_bytes != expected_abi_hash {
+    if !iroha_core::smartcontracts::ivm::known_selected_abi(&state.world_view(), &abi_hash_bytes) {
         return Err(crate::Error::Query(
             iroha_data_model::ValidationFail::QueryFailed(
                 iroha_data_model::query::error::QueryExecutionFail::Conversion(format!(

@@ -41,10 +41,10 @@ and its scope without prescribing the operator's key-storage implementation.
 - `admission_reconcile_interval_ms` defaults to 1,000 and accepts 1–60,000. It
   schedules bounded native callback recovery without enabling unrelated services. Each background
   tick completes native finality, policy, permission and pending-prefix preparation. An empty
-  prefix leaves that tick unsigned and reports only an idle scheduling outcome, never an
-  authenticated empty result or readiness. Pending work still requires its original signed Check
-  and complete delivery/acknowledgement proofs; startup qualification and reconciliation always
-  perform their signed Checks. No empty result is cached between ticks or across restart.
+  prefix leaves that tick unsigned. An exact single-record prefix owned by the live foreground
+  admission can also defer the background check. The foreground still performs its own signed
+  checks, delivery and acknowledgement. Every other nonempty prefix follows normal signed
+  recovery. Each tick rechecks the current prefix and authority.
 - `admission_operation_timeout_ms` defaults to 30,000 and accepts 1–60,000. One
   absolute monotonic deadline begins before the admission worker queue and covers
   native transactions, callbacks, acknowledgements and final serving confirmation.
@@ -74,6 +74,13 @@ digest and canonical Manifest binding. `ToriiRuntimeDeps` receives
 independent deployment input bound to that complete digest; neither client may
 bootstrap it from its own response. Registry slot 11 carries the one capability
 and its two separately injected transports.
+
+The managed Configure and Enroll journals retain the bounded canonical custody proof
+at each selected certified cut before publishing its immutable intent or body reservation.
+After a restart or a later block, the attester and paid dispatch paths verify that frame
+against the original Global checkpoint, provider, owner, signer binding and qualified
+World schema. Each also verifies the fresh predecessor required by its signing boundary.
+A pre-existing journal can acquire missing evidence only at its original certified cut.
 
 ## Native custody authority
 
@@ -195,7 +202,10 @@ The coordinator rejects a generic role-11 Sign reservation. Its stream-token
 entry point checks the exact canonical body against the borrowed domain-prefixed
 signing bytes and passes a sealed body, time-window and request-digest review to
 the source's purpose-specific Reserve. The source must independently rederive
-that review and perform the finalized CAS. The daemon native source performs
+that review and perform the finalized CAS. The reservation lasts at most 60 seconds from
+its finalized Reserve execution. Before accepting the grant, the coordinator
+verifies custody continuity at the finalized BeforeProvider Check and requires
+the original reservation to remain live. The daemon native source performs
 this CAS through the actual signed transaction queue and authenticates the resulting
 Reserve, Complete and independent phase-specific Checks against its State and
 durable Kura finality. It compares each mutation to its original signed transaction

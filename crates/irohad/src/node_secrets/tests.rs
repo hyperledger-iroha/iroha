@@ -443,6 +443,56 @@ fn onboarding_authority_key_must_match_the_authority() {
     }
 }
 
+#[test]
+fn onboarding_authority_file_must_hold_the_key_that_binds_the_authority() {
+    let fixture = SecretsFixture::new();
+    let key_pair = signer_key(0x4C);
+    let path = fixture.write(
+        NodeSecretFile::OnboardingAuthority,
+        &signer_record(&key_pair),
+    );
+    let mut config = data_dir_config(&fixture);
+    let onboarding = |authority: AccountId| iroha_config::parameters::actual::AccountOnboarding {
+        authority,
+        private_key_file: path.clone(),
+        signer: key_pair.clone(),
+        credentials: Vec::new(),
+        additional_permissions: Vec::new(),
+        fee_sponsor_program_id: None,
+        lease_term_years: std::num::NonZeroU8::new(1).expect("lease term"),
+        auto_renew: None,
+    };
+    config.torii.account_onboarding =
+        Some(onboarding(AccountId::new(key_pair.public_key().clone())));
+    verify_onboarding_authority_key(&fixture.data_dir, &config)
+        .expect("the file holds the authority's key");
+    let mismatch = Some(NodeSecretsErrorV1::BindingMismatch {
+        file: NodeSecretFile::OnboardingAuthority,
+        detail: "the key is not the signatory of torii.account_onboarding.authority",
+    });
+    config.torii.account_onboarding = Some(onboarding(AccountId::new(
+        signer_key(0x4D).public_key().clone(),
+    )));
+    assert_eq!(
+        verify_onboarding_authority_key(&fixture.data_dir, &config).err(),
+        mismatch
+    );
+    config.torii.account_onboarding = Some(onboarding(AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key_pair.public_key().clone(), 1)
+                    .expect("multisig member"),
+            ],
+        )
+        .expect("multisig policy"),
+    )));
+    assert_eq!(
+        verify_onboarding_authority_key(&fixture.data_dir, &config).err(),
+        mismatch
+    );
+}
+
 /// A parsed minimal configuration whose `data_dir` is the fixture.
 fn data_dir_config(fixture: &SecretsFixture) -> Config {
     let mut config = minimal_parser_config();

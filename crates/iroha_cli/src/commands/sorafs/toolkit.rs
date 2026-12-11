@@ -1,6 +1,8 @@
 //! Local SoraFS artifact compilation, validation, signing and archive packaging.
 
+pub mod bootstrap;
 pub mod instruction;
+pub mod provision;
 pub mod validation;
 
 use super::ensure_parent_dir;
@@ -18,10 +20,11 @@ use kotodama_lang::{
 use norito::json::{Map, Value};
 use rand::rngs::SysRng;
 use sorafs_car::{
-    CarBuildPlan, CarChunk, CarWriteStats, CarWriter, ChunkStore, PorMerkleTree,
+    CarBuildPlan, CarChunk, CarStreamingWriter, CarWriteStats,
     fetch_plan::{TOOLKIT_PACK_REPORT_SCHEMA_V1, try_chunk_fetch_specs_to_json},
+    payload_verifier::por_commitment,
+    streaming_input::{SourceCarInput, SourcePayloadReader},
 };
-use sorafs_chunker::ChunkProfile;
 use sorafs_manifest::{
     ChunkingProfileV1, DagCodecId, GovernanceProofs, ManifestBuilder, ManifestV1, PinPolicy,
     StorageClass as ManifestStorageClass, chunker_registry,
@@ -29,7 +32,7 @@ use sorafs_manifest::{
 };
 use std::{
     fs,
-    io::{self, Read, Write as _},
+    io::{self, Read, Seek as _, Write as _},
     path::{Path, PathBuf},
 };
 use tiny_keccak::{Hasher as _, Sha3};
@@ -37,6 +40,24 @@ use tiny_keccak::{Hasher as _, Sha3};
 /// Local compiler and archive operations.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
+    /// Prepare, sign or assemble a local SoraFS all-four-validator repair certificate.
+    Repair {
+        /// Independent I105 account chain discriminant for public JSON (Taira: 369).
+        #[arg(long, global = true, default_value_t = 753)]
+        account_chain_discriminant: u16,
+        /// Offline repair operation.
+        #[command(subcommand)]
+        command: bootstrap::Command,
+    },
+    /// Prepare ordinary provider provisioning and signed public artifacts offline.
+    Provision {
+        /// Independent I105 account chain discriminant for public JSON (Taira: 369).
+        #[arg(long, global = true, default_value_t = 753)]
+        account_chain_discriminant: u16,
+        /// Offline provisioning operation.
+        #[command(subcommand)]
+        command: provision::Command,
+    },
     /// Compile a Kotodama source into an IVM artifact for publication.
     Compile(CompileArgs),
     /// Package a payload into a CAR and manifest bundle.
@@ -79,7 +100,9 @@ impl Command {
     pub(crate) fn is_artifact_tool(&self) -> bool {
         matches!(
             self,
-            Self::Instruction(_)
+            Self::Repair { .. }
+                | Self::Provision { .. }
+                | Self::Instruction(_)
                 | Self::Validate(_)
                 | Self::Sign(_)
                 | Self::ReleaseManifest(_)
@@ -93,6 +116,26 @@ impl Command {
         self,
     ) -> std::result::Result<std::process::ExitCode, validation::CliError> {
         match self {
+            Self::Repair {
+                account_chain_discriminant,
+                command,
+            } => {
+                let _account_context =
+                    iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                        account_chain_discriminant,
+                    );
+                command.run()
+            }
+            Self::Provision {
+                account_chain_discriminant,
+                command,
+            } => {
+                let _account_context =
+                    iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                        account_chain_discriminant,
+                    );
+                command.run()
+            }
             Self::Instruction(command) => Ok(command.run()),
             Self::Validate(command) => command.run(),
             Self::Sign(args) => validation::run_sign(args),
@@ -237,7 +280,9 @@ impl CompileArgs {
             })
         }
         .map_err(|error| eyre!(error))?;
-        let abi_version = ivm::ProgramMetadata::parse(&output.artifact)
+        let profile = ivm::IvmProfileId::declared(&output.artifact)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        let abi_version = ivm::ProgramMetadata::parse_for_profile(&output.artifact, profile)
             .wrap_err("compiler produced an invalid IVM artifact")?
             .metadata
             .abi_version;
@@ -295,6 +340,15 @@ fn output_identity(path: &Path) -> Result<PathBuf> {
 /// Archive, manifest, and optional hybrid-envelope publication outputs.
 #[derive(clap::Args, Debug)]
 pub struct PackArgs {
+    /// Absolute Unix-second deadline for paid pin retention. Core registers or
+    /// approves the manifest only when this is more than 24 hours (86 400 s) after
+    /// that block's time, because its automatic replication order must end first;
+    /// pack refuses a deadline within 24 hours of now.
+    #[arg(long = "pin-retention-epoch")]
+    pub pin_retention_epoch: u64,
+    /// Number of provider replicas requested by the manifest.
+    #[arg(long = "pin-min-replicas", default_value_t = 3)]
+    pub pin_min_replicas: u16,
     /// Payload path (file or directory) to package into a CAR archive.
     pub input: PathBuf,
     /// Path to write the Norito manifest (`.to`). If omitted, no manifest file is emitted.
@@ -334,6 +388,8 @@ impl PackArgs {
     #[allow(clippy::too_many_lines)]
     fn pack(self) -> Result<String> {
         let PackArgs {
+            pin_retention_epoch,
+            pin_min_replicas,
             input,
             manifest_out,
             car_out,
@@ -343,19 +399,43 @@ impl PackArgs {
             hybrid_recipient_x25519,
             hybrid_recipient_kyber,
         } = self;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .wrap_err("system clock precedes Unix epoch")?
+            .as_secs();
+        // Core builds an automatic replication order at registration, or at council
+        // approval when that is required; its 24-hour ingest deadline must precede
+        // the retention epoch.
+        let minimum = now.saturating_add(u64::from(
+            iroha_data_model::sorafs::pin_registry::SORAFS_AUTO_REPLICATION_ORDER_INGEST_DEADLINE_SECS_V1,
+        ));
+        if pin_retention_epoch <= minimum || pin_min_replicas == 0 {
+            return Err(eyre!(
+                "pin retention must be a future absolute Unix deadline more than 24 hours away (Core refuses an earlier one at registration) and replicas must be positive"
+            ));
+        }
+        validate_pack_outputs(
+            &input,
+            &[
+                car_out.as_deref(),
+                manifest_out.as_deref(),
+                hybrid_envelope_out.as_deref(),
+                hybrid_envelope_json_out.as_deref(),
+                json_out.as_deref().filter(|path| *path != Path::new("-")),
+            ],
+        )?;
         let descriptor = chunker_registry::default_descriptor();
-        let (plan, payload) = build_pack_plan(&input, descriptor.profile)?;
-        if plan.chunk_profile != descriptor.profile {
-            return Err(eyre!("computed chunk plan used unexpected profile"));
-        }
-        let mut chunk_store = ChunkStore::with_profile(descriptor.profile);
-        chunk_store
-            .ingest_plan(&payload, &plan)
-            .wrap_err("failed to ingest the validated CAR plan into the PoR chunk store")?;
-        if chunk_store.por_tree().chunks().len() != plan.chunks.len() {
-            return Err(eyre!("chunk store PoR layout diverged from CAR plan"));
-        }
-        let car_stats = write_pack_car(car_out.as_ref(), &plan, &payload)?;
+        // The source is read in bounded passes; its payload is never held in memory.
+        let SourceCarInput {
+            plan, mut payload, ..
+        } = SourceCarInput::open(&input, descriptor.profile)
+            .wrap_err_with(|| format!("failed to plan payload `{}`", input.display()))?;
+        let (por_root, _) = por_commitment(&plan, &mut payload)
+            .wrap_err("failed to derive the PoR commitment of the CAR plan")?;
+        payload
+            .rewind()
+            .wrap_err("failed to rewind the planned payload")?;
+        let car_stats = write_pack_car(car_out.as_ref(), &plan, &mut payload)?;
         if car_stats.chunk_profile != descriptor.profile {
             return Err(eyre!("computed CAR used unexpected chunking profile"));
         }
@@ -398,14 +478,14 @@ impl PackArgs {
             .dag_codec(DagCodecId(car_stats.dag_codec))
             .chunking_profile(chunk_profile.clone())
             .chunk_digest_sha3_256(chunk_digest_sha3)
-            .por_root(*chunk_store.por_tree().root())
+            .por_root(por_root)
             .content_length(plan.content_length)
             .car_digest(car_archive_digest)
             .car_size(car_stats.car_size)
             .pin_policy(PinPolicy {
-                min_replicas: 3,
+                min_replicas: pin_min_replicas,
                 storage_class: ManifestStorageClass::Hot,
-                retention_epoch: 86_400,
+                retention_epoch: pin_retention_epoch,
             })
             .governance(GovernanceProofs::default());
         if !metadata.is_empty() {
@@ -474,7 +554,6 @@ impl PackArgs {
             manifest: &manifest,
             manifest_bytes: &manifest_bytes,
             manifest_digest: &manifest_digest,
-            por_tree: chunk_store.por_tree(),
         })?;
         let report_object = report
             .as_object_mut()
@@ -536,43 +615,72 @@ struct PackReportContext<'a> {
     manifest: &'a ManifestV1,
     manifest_bytes: &'a [u8],
     manifest_digest: &'a blake3::Hash,
-    por_tree: &'a PorMerkleTree,
 }
-fn build_pack_plan(input: &Path, profile: ChunkProfile) -> Result<(CarBuildPlan, Vec<u8>)> {
-    let metadata =
-        fs::metadata(input).wrap_err_with(|| format!("failed to access `{}`", input.display()))?;
-    if metadata.is_dir() {
-        CarBuildPlan::from_directory_with_profile(input, profile)
-            .map_err(|err| eyre!("car planning failed: {err}"))
-    } else if metadata.is_file() {
-        let payload = fs::read(input)
-            .wrap_err_with(|| format!("failed to read input `{}`", input.display()))?;
-        let plan = CarBuildPlan::single_file_with_profile(&payload, profile)
-            .map_err(|err| eyre!("car planning failed: {err}"))?;
-        Ok((plan, payload))
-    } else {
-        Err(eyre!("input must be a file or directory"))
+/// Refuse outputs that would replace the input, land inside a directory input or replace each other.
+///
+/// This runs before the input is read and creates no directories, so a refused command leaves the
+/// payload and every earlier artifact unchanged.
+fn validate_pack_outputs(input: &Path, outputs: &[Option<&Path>]) -> Result<()> {
+    let source = fs::canonicalize(input)
+        .wrap_err_with(|| format!("failed to access `{}`", input.display()))?;
+    let mut identities = Vec::new();
+    for path in outputs.iter().copied().flatten() {
+        let identity = pack_output_identity(path)?;
+        if identity.starts_with(&source) {
+            return Err(eyre!(
+                "pack output `{}` must not replace or be inside the pack input",
+                path.display()
+            ));
+        }
+        if identities.contains(&identity) {
+            return Err(eyre!(
+                "pack output `{}` must not replace another pack output",
+                path.display()
+            ));
+        }
+        identities.push(identity);
     }
+    Ok(())
+}
+/// Resolve an output through existing links without creating its missing parent directories.
+fn pack_output_identity(path: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(identity) => return Ok(identity),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .wrap_err_with(|| format!("failed to resolve pack output `{}`", path.display()));
+        }
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| eyre!("pack output `{}` must name a file", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(pack_output_identity(parent)?.join(name))
 }
 fn write_pack_car(
     car_out: Option<&PathBuf>,
     plan: &CarBuildPlan,
-    payload: &[u8],
+    payload: &mut SourcePayloadReader,
 ) -> Result<CarWriteStats> {
-    let writer = CarWriter::new(plan, payload).wrap_err("failed to prepare CAR writer")?;
+    let writer = CarStreamingWriter::new(plan);
     if let Some(path) = car_out {
         ensure_parent_dir(path)?;
         let file = fs::File::create(path)
             .wrap_err_with(|| format!("failed to create `{}`", path.display()))?;
         let mut buf = io::BufWriter::new(file);
-        let stats = writer.write_to(&mut buf).wrap_err("failed to write CAR")?;
+        let stats = writer
+            .write_from_reader(payload, &mut buf)
+            .wrap_err("failed to write CAR")?;
         buf.flush()
             .wrap_err_with(|| format!("failed to flush `{}`", path.display()))?;
         Ok(stats)
     } else {
-        let mut sink = io::sink();
         writer
-            .write_to(&mut sink)
+            .write_from_reader(payload, io::sink())
             .wrap_err("failed to compute CAR metadata")
     }
 }
@@ -812,11 +920,11 @@ fn build_pack_report(ctx: &PackReportContext<'_>) -> Result<Value> {
     );
     report_obj.insert(
         "por_root_hex".into(),
-        Value::from(encode(ctx.por_tree.root())),
+        Value::from(encode(ctx.manifest.por_root)),
     );
     report_obj.insert(
         "por_chunk_count".into(),
-        Value::from(ctx.por_tree.chunks().len() as u64),
+        Value::from(ctx.plan.chunks.len() as u64),
     );
     Ok(Value::Object(report_obj))
 }
@@ -827,6 +935,8 @@ mod tests {
     use super::*;
     use clap::Parser as _;
     use norito::decode_from_bytes;
+    use sorafs_car::CarWriter;
+    use sorafs_chunker::ChunkProfile;
     use tempfile::TempDir;
 
     const SOURCE: &str = include_str!("../../../../kotodama_lang/src/samples/kotodama_swap.ko");
@@ -1008,6 +1118,62 @@ mod tests {
     }
 
     #[test]
+    fn toolkit_pack_requires_explicit_future_pin_deadline() {
+        let base = ["iroha", "app", "sorafs", "toolkit", "pack", "unopened-path"];
+        assert!(crate::Args::try_parse_from(base).is_err());
+        assert!(
+            crate::Args::try_parse_from(base.into_iter().chain([
+                "--pin-retention-epoch",
+                "4000000000",
+                "--pin-min-replicas",
+                "3"
+            ]))
+            .is_ok()
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after Unix epoch")
+            .as_secs();
+        for (pin_retention_epoch, pin_min_replicas) in
+            [(86_400, 3), (now + 3_600, 3), (4_000_000_000, 0)]
+        {
+            let args = PackArgs {
+                pin_retention_epoch,
+                pin_min_replicas,
+                input: PathBuf::from("unopened-path"),
+                manifest_out: None,
+                car_out: None,
+                json_out: None,
+                hybrid_envelope_out: None,
+                hybrid_envelope_json_out: None,
+                hybrid_recipient_x25519: None,
+                hybrid_recipient_kyber: None,
+            };
+            assert!(
+                args.pack()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("future absolute Unix")
+            );
+        }
+        // Two days out passes the policy check; only the absent input then refuses.
+        let accepted = PackArgs {
+            pin_retention_epoch: now + 2 * 86_400,
+            pin_min_replicas: 3,
+            input: PathBuf::from("unopened-path"),
+            manifest_out: None,
+            car_out: None,
+            json_out: None,
+            hybrid_envelope_out: None,
+            hybrid_envelope_json_out: None,
+            hybrid_recipient_x25519: None,
+            hybrid_recipient_kyber: None,
+        };
+        let error = accepted.pack().unwrap_err().to_string();
+        assert!(!error.contains("future absolute Unix"), "{error}");
+    }
+
+    #[test]
     fn toolkit_pack_emits_manifest_and_report() {
         let temp = TempDir::new().expect("temp dir");
         let payload_path = temp.path().join("payload.bin");
@@ -1016,6 +1182,8 @@ mod tests {
         let car_path = temp.path().join("payload.car");
         let json_path = temp.path().join("report.json");
         let args = PackArgs {
+            pin_retention_epoch: 4_000_000_000,
+            pin_min_replicas: 3,
             input: payload_path,
             manifest_out: Some(manifest_path.clone()),
             car_out: Some(car_path.clone()),
@@ -1031,6 +1199,8 @@ mod tests {
         let manifest_bytes = fs::read(&manifest_path).expect("read manifest");
         let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes).expect("decode manifest");
         assert_eq!(manifest.content_length, 13);
+        assert_eq!(manifest.pin_policy.min_replicas, 3);
+        assert_eq!(manifest.pin_policy.retention_epoch, 4_000_000_000);
         let car_bytes = fs::read(&car_path).expect("read CAR archive");
         assert_eq!(manifest.car_size, car_bytes.len() as u64);
         let archive_digest = *blake3::hash(&car_bytes).as_bytes();
@@ -1045,6 +1215,16 @@ mod tests {
             "local pack prints the exact report without a client context"
         );
         let report: Value = norito::json::from_slice(&report_bytes).expect("decode report");
+        // A metadata-only pass over the same source derives the published statistics.
+        let mut source = SourceCarInput::open(
+            &temp.path().join("payload.bin"),
+            chunker_registry::default_descriptor().profile,
+        )
+        .expect("plan source");
+        let stats = write_pack_car(None, &source.plan, &mut source.payload)
+            .expect("metadata-only CAR pass");
+        assert_eq!(stats.car_size, car_bytes.len() as u64);
+        assert_eq!(*stats.car_archive_digest.as_bytes(), archive_digest);
         assert_eq!(
             report.get("car_archive_digest_hex").and_then(Value::as_str),
             Some(archive_digest_hex.as_str())
@@ -1115,6 +1295,8 @@ mod tests {
         let car_path = temp.path().join("payload.car");
         let report_path = temp.path().join("report.json");
         let args = PackArgs {
+            pin_retention_epoch: 4_000_000_000,
+            pin_min_replicas: 3,
             input: site,
             manifest_out: Some(manifest_path.clone()),
             car_out: Some(car_path.clone()),
@@ -1154,6 +1336,89 @@ mod tests {
             report.get("car_archive_digest_hex").and_then(Value::as_str),
             Some(expected.as_str())
         );
+    }
+    fn plain_pack_args(input: PathBuf) -> PackArgs {
+        PackArgs {
+            pin_retention_epoch: 4_000_000_000,
+            pin_min_replicas: 3,
+            input,
+            manifest_out: None,
+            car_out: None,
+            json_out: None,
+            hybrid_envelope_out: None,
+            hybrid_envelope_json_out: None,
+            hybrid_recipient_x25519: None,
+            hybrid_recipient_kyber: None,
+        }
+    }
+    #[test]
+    fn toolkit_pack_outputs_cannot_replace_the_payload_or_each_other() {
+        let temp = TempDir::new().expect("temp dir");
+        let payload = temp.path().join("payload.bin");
+        fs::write(&payload, b"payload-bytes").expect("write payload");
+        let missing = temp.path().join("not-created");
+        for (car_out, json_out) in [
+            (payload.clone(), missing.join("report.json")),
+            (missing.join("artifact"), missing.join("artifact")),
+        ] {
+            let mut args = plain_pack_args(payload.clone());
+            args.car_out = Some(car_out);
+            args.json_out = Some(json_out);
+            let error = args.pack().expect_err("conflicting outputs").to_string();
+            assert!(error.contains("must not replace"), "{error}");
+            assert_eq!(
+                fs::read(&payload).expect("preserved payload"),
+                b"payload-bytes"
+            );
+            assert!(!missing.exists(), "a refused pack creates no directories");
+        }
+        let mut args = plain_pack_args(payload);
+        args.car_out = Some(missing.join("payload.car"));
+        args.json_out = Some(missing.join("report.json"));
+        args.pack().expect("distinct outputs in a new directory");
+        assert!(missing.join("payload.car").is_file());
+        assert!(missing.join("report.json").is_file());
+    }
+    #[test]
+    fn toolkit_pack_outputs_cannot_land_inside_a_directory_input() {
+        let temp = TempDir::new().expect("temp dir");
+        let site = temp.path().join("site");
+        fs::create_dir(&site).expect("site directory");
+        fs::write(site.join("index.html"), b"<html></html>").expect("site file");
+        let mut args = plain_pack_args(site.clone());
+        args.car_out = Some(site.join("new").join("site.car"));
+        let error = args
+            .pack()
+            .expect_err("output inside the input")
+            .to_string();
+        assert!(error.contains("inside the pack input"), "{error}");
+        assert!(!site.join("new").exists());
+        // A sibling that only shares the directory's name prefix stays valid.
+        let mut args = plain_pack_args(site);
+        args.car_out = Some(temp.path().join("site.car"));
+        args.pack().expect("sibling output");
+        assert!(temp.path().join("site.car").is_file());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn toolkit_pack_output_collisions_resolve_symlinks() {
+        let temp = TempDir::new().expect("temp dir");
+        let site = temp.path().join("site");
+        fs::create_dir(&site).expect("site directory");
+        let page = site.join("index.html");
+        fs::write(&page, b"<html></html>").expect("site file");
+        let directory_alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&site, &directory_alias).expect("directory alias");
+        let file_alias = temp.path().join("alias.car");
+        std::os::unix::fs::symlink(&page, &file_alias).expect("file alias");
+        for car_out in [directory_alias.join("site.car"), file_alias] {
+            let mut args = plain_pack_args(site.clone());
+            args.car_out = Some(car_out);
+            let error = args.pack().expect_err("aliased output").to_string();
+            assert!(error.contains("inside the pack input"), "{error}");
+        }
+        assert_eq!(fs::read(&page).expect("preserved page"), b"<html></html>");
+        assert_eq!(fs::read_dir(&site).expect("site entries").count(), 1);
     }
     #[test]
     fn hybrid_manifest_aad_appends_filename() {

@@ -97,13 +97,11 @@ fn signed_activate(
             ),
             _ => Error::Invalid("activation signed transaction encoding"),
         })?;
-    let public = transaction
-        .authority()
-        .try_signatory()
-        .ok_or(Error::Invalid("activation single account key"))?;
-    let (algorithm, key) = public
-        .try_to_bytes()
-        .map_err(|_| Error::Invalid("activation account key"))?;
+    let (algorithm, key) = ledger_outcome::bound_single_key(
+        &transaction,
+        "activation single account key",
+        "activation signed transaction authority",
+    )?;
     let canonical = norito::core::classify_decode_attempt(|| transaction.encode_wire_v1())
         .map_err(|error| decode_attempt_error(error, Error::Invalid("activation wire")))?;
     if canonical != bytes

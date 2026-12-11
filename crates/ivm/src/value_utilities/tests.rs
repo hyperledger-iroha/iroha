@@ -1,5 +1,6 @@
 //! Exact utility values, gas/refusal ordering and original allocation ownership.
 use super::*;
+use crate::error::{VmDeferral, VmTrap};
 use crate::host::{DefaultHost, IVMHost};
 
 fn input(vm: &mut IVM, kind: PointerType, bytes: &[u8]) -> u64 {
@@ -62,7 +63,7 @@ fn unaffordable_concat_precedes_digest_validation_and_output_allocation() {
         execute(syscalls::SYSCALL_BLOB_CONCAT, &mut vm)
             .unwrap_err()
             .into_unmetered(),
-        VMError::OutOfGas
+        VMError::Trap(VmTrap::OutOfGas)
     ));
     assert_eq!(vm.register(10), pointer);
 }
@@ -139,7 +140,7 @@ fn funded_refusal_preserves_original_pool_and_retries() {
     pool.set_limit_bytes(baseline);
     assert!(matches!(
         execute(syscalls::SYSCALL_VALUE_ENCODE, &mut vm),
-        Err(VMError::AllocationDeferred(_))
+        Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
     ));
     assert_eq!(vm.register(10), before);
     assert_eq!(pool.reserved_bytes(), baseline);
@@ -228,5 +229,50 @@ fn fixed_stack_int_formatting_covers_zero_sign_and_signed_512_bit_edges() {
             payload(&vm, vm.register(10), PointerType::Blob).unwrap(),
             expected.as_bytes()
         );
+    }
+}
+
+#[test]
+fn malformed_utility_input_cannot_charge_more_than_the_reserved_base() {
+    use crate::{CoreHost, IvmProfileId, ProgramMetadata};
+    for (number, wrong_type) in [
+        (syscalls::SYSCALL_VALUE_ENCODE, PointerType::Blob),
+        (syscalls::SYSCALL_VALUE_TO_STRING, PointerType::Blob),
+        (syscalls::SYSCALL_BLOB_CONCAT, PointerType::NoritoBytes),
+        (syscalls::SYSCALL_UTF8_VALIDATE, PointerType::NoritoBytes),
+    ] {
+        let profile = IvmProfileId::BASELINE_ABI_V1;
+        let mut program = ProgramMetadata::default().encode_for_profile(profile, 0);
+        program.extend((0x6200_0000_u32 | number).to_le_bytes());
+        program.extend(0x4900_0000_u32.to_le_bytes());
+        for ledger in [false, true] {
+            for budget in [1, BASE_GAS - 1, BASE_GAS, BASE_GAS + 1] {
+                let mut vm = IVM::new(100);
+                if ledger {
+                    vm.set_host(CoreHost::new());
+                }
+                // The SYSTEM instruction costs five before the host reservation.
+                vm.set_gas_limit(5 + budget);
+                vm.load_program_for_profile(&program, profile).unwrap();
+                let pointer = input(&mut vm, wrong_type, b"wrong kind");
+                vm.set_register(10, pointer);
+                let pc = vm.pc();
+                let failure = vm.run().unwrap_err();
+                if budget < BASE_GAS {
+                    assert!(
+                        matches!(failure, VMError::Trap(VmTrap::OutOfGas)),
+                        "{failure:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(failure, VMError::Trap(VmTrap::NoritoInvalid)),
+                        "{failure:?}"
+                    );
+                }
+                assert_eq!(vm.remaining_gas(), budget.saturating_sub(BASE_GAS));
+                assert_eq!(vm.pc(), pc);
+                assert_eq!(vm.register(10), pointer);
+            }
+        }
     }
 }

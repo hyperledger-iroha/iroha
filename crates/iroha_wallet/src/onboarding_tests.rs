@@ -172,6 +172,41 @@ fn proof_required_retains_authenticated_result_without_inventing_a_transaction()
 }
 
 #[test]
+fn multisig_issuer_is_refused_before_any_request() {
+    use iroha::data_model::account::{MultisigMember, MultisigPolicy};
+    let _profile = ChainDiscriminantGuard::enter(0x02f1);
+    let (config, operation) = onboarding_fixture(false);
+    let OperationV1::Onboarding(onboarding) = operation.operation else {
+        unreachable!()
+    };
+    let member = MultisigMember::new(config.key_pair.public_key().clone(), 1).unwrap();
+    let issuer = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+    assert_eq!(
+        canonical_issuer(&issuer.to_string())
+            .unwrap_err()
+            .to_string(),
+        "issuer must be an exact canonical single-signatory account ID"
+    );
+    let request = OnboardingRequest {
+        alias: onboarding.request.alias.clone(),
+        issuer,
+        permissions: onboarding.request.permissions.clone(),
+        fee_payment: operation.fee_payment,
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("multisig-issuer");
+    let error = OnboardingService::new(config)
+        .unwrap()
+        .prepare_onboarding(&request, "token", &PreparationOptions::default(), &path)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "onboarding issuer must be single-signatory"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
 fn faucet_requires_exact_independent_policy_and_signed_target() {
     let _profile = ChainDiscriminantGuard::enter(0x02f1);
     let (config, operation) = faucet_fixture();

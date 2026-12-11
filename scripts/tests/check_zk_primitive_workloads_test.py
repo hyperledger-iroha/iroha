@@ -25,6 +25,9 @@ import zk_rust_lexical_index as rust_index  # noqa: E402
 import zk_semantic_profile_reference as profile_reference  # noqa: E402
 
 SPEC_PATH = ROOT / checker.DEFAULT_SPEC
+# The statement identity of every privacy protocol is computed once, in the frozen Exact12 wire
+# grammar; runtime statements delegate to it.
+STATEMENT_DIGEST_PRODUCER = ("crates/iroha_data_model/src/privacy/exact12_wire.rs", "privacy_wire_statement_digest")
 
 
 def load_spec() -> dict:
@@ -233,7 +236,7 @@ class ScanChecks(TreeFixture):
             self.assertEqual(use["class"], "proof-internal", consumer)
             self.assertIn("privacy-substrate.outer-sha3-384", use["roles"], consumer)
         # IVM syscall primitives are classified under the ivm consumer.
-        for primitive in ("blake2b", "blake2s", "keccak", "sha3", "sm3", "sha2-256", "iroha-hash", "pedersen"):
+        for primitive in ("blake2b", "keccak", "sha3", "sm3", "sha2-256", "iroha-hash", "pedersen"):
             self.assertEqual(self.spec["consumers"]["ivm"]["uses"][primitive]["class"], "role", primitive)
         self.assertIn("streebog", files["crates/iroha_crypto/src/signature/gost.rs"])
         self.assertIn("crates/ivm/src/host.rs", files)
@@ -270,11 +273,11 @@ class ScanChecks(TreeFixture):
 
     def test_a_role_must_be_listed_by_its_consumer(self) -> None:
         spec = self.mutated()
-        spec["consumers"]["ivm"]["uses"]["blake2s"]["roles"] = []
-        spec["consumers"]["ivm"]["uses"]["blake2s"]["class"] = "label-only"
+        spec["consumers"]["ivm"]["uses"]["sm3"]["roles"] = []
+        spec["consumers"]["ivm"]["uses"]["sm3"]["class"] = "label-only"
         self.assertReported(
             self.consumer_errors(spec),
-            "role ivm.opcode-blake2s: consumer ivm does not list it under its use of blake2s",
+            "role ivm.syscall-sm3-hash: consumer ivm does not list it under its use of sm3",
         )
         spec = self.mutated()
         self.role(spec, "kaigi.authorization-identity")["consumer"] = "axt"
@@ -332,7 +335,13 @@ class ScanChecks(TreeFixture):
             for primitive in self.spec["digest_primitives"]
             if primitive["kind"] == "watch"
         }
-        self.assertFalse(any(watch[name]["in_use"] for name in ("sinsemilla", "merlin", "kmac")))
+        self.assertFalse(any(watch[name]["in_use"] for name in ("sinsemilla", "kmac")))
+        # The Ed25519 singleton batch uses Merlin transcript framing over STROBE.
+        self.assertTrue(watch["merlin"]["in_use"])
+        self.assertEqual(watch["merlin"]["owners"], [{
+            "path": "crates/iroha_crypto/src/signature/ed25519.rs",
+            "symbol": "fn singleton_weight(",
+        }])
         # Vendored BoringSSL carries RIPEMD-160; no Iroha source may own it.
         self.assertTrue(all(owner["path"].startswith("vendor/") for owner in watch["ripemd"]["owners"]))
 
@@ -341,6 +350,16 @@ class ScannerUnits(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.scanner = checker.Scanner(load_spec())
+
+    def test_native_game_kernel_hash_belongs_to_ledger_core(self) -> None:
+        path = "crates/iroha_core/src/smartcontracts/isi/game_partition/unit_step.rs"
+        primitives = self.scanner.primitives_in((ROOT / path).read_bytes(), path)
+        self.assertEqual(primitives, ["iroha-hash"])
+        self.assertEqual(self.scanner.unit_of(path, primitives), ("crates/iroha_core#zk", "file"))
+        self.assertEqual(self.scanner.consumer_of(path), "ledger-core")
+        files = load_spec()["scan"]["files"]
+        self.assertEqual(files[path], primitives)
+        self.assertNotIn("crates/ivm/src/game_unit_step.rs", files)
 
     def test_tokens_respect_their_boundaries(self) -> None:
         cases = {
@@ -380,7 +399,7 @@ class ScannerUnits(unittest.TestCase):
             "lowercase Git SHA-1 object": ["sha1"],
             "shake-256 tape": ["shake"],
             # CamelCase type names.
-            "DaProofScheme::MerkleSha256": ["sha2-256"],
+            "DaProofScheme::SorafsPorBlake3": ["blake3"],
             "PrivacyEngineIdV1::NativeGoldilocksSha3_384StarkFri": ["sha3"],
             "starkFriSha3_384Goldilocks": ["sha3"],
             "ed25519::Ed25519Sha512::parse": ["sha2-512"],
@@ -820,27 +839,27 @@ class ProducerLedgerChecks(TreeFixture):
             self.assertEqual(fresh["producer_ledger"]["production"][path][name], ledger["production"][path][name])
 
     def test_an_unlisted_or_stale_producer_fails(self) -> None:
-        path = "crates/iroha_data_model/src/privacy/statements.rs"
+        path, name = STATEMENT_DIGEST_PRODUCER
         spec = self.mutated()
-        del spec["producer_ledger"]["production"][path]["PrivacyStatementV1::digest"]
-        self.assertReported(self.producer_errors(spec), f"producer {path} PrivacyStatementV1::digest: calls ['blake3'] and is not listed")
+        del spec["producer_ledger"]["production"][path][name]
+        self.assertReported(self.producer_errors(spec), f"producer {path} {name}: calls ['blake3'] and is not listed")
         spec = self.mutated()
         spec["producer_ledger"]["production"][path]["removed_digest"] = {"primitives": ["blake3"], "domains": [], "returns": "", "role": "privacy.record-digest-blake3"}
         self.assertReported(self.producer_errors(spec), "is listed but no longer calls a digest in production")
         spec = self.mutated()
-        spec["producer_ledger"]["production"][path]["PrivacyStatementV1::digest"]["domains"] = ["other"]
+        spec["producer_ledger"]["production"][path][name]["domains"] = ["other"]
         self.assertReported(self.producer_errors(spec), "recorded domains")
         spec = self.mutated()
         spec["producer_ledger"]["test_only_counts"] = {}
         self.assertReported(self.producer_errors(spec), "`test_only_counts` differs from the tree")
 
     def test_a_producer_needs_a_role_of_its_primitive(self) -> None:
-        path = "crates/iroha_data_model/src/privacy/statements.rs"
+        path, name = STATEMENT_DIGEST_PRODUCER
         spec = self.mutated()
-        spec["producer_ledger"]["production"][path]["PrivacyStatementV1::digest"]["role"] = ""
+        spec["producer_ledger"]["production"][path][name]["role"] = ""
         self.assertReported(self.producer_errors(spec), "role '' does not exist")
         spec = self.mutated()
-        spec["producer_ledger"]["production"][path]["PrivacyStatementV1::digest"]["role"] = "kaigi.relation-poseidon"
+        spec["producer_ledger"]["production"][path][name]["role"] = "kaigi.relation-poseidon"
         self.assertReported(self.producer_errors(spec), "which the function does not call")
         # Every named consumer keeps at least one assigned producer.
         spec = self.mutated()
@@ -851,14 +870,12 @@ class ProducerLedgerChecks(TreeFixture):
         self.assertReported(self.producer_errors(spec), "no production producer is assigned to a role of consumer confidential")
 
     def test_refresh_keeps_role_assignments_and_leaves_new_producers_unassigned(self) -> None:
-        path = "crates/iroha_data_model/src/privacy/statements.rs"
+        path, name = STATEMENT_DIGEST_PRODUCER
         spec = self.mutated()
-        del spec["producer_ledger"]["production"][path]["PrivacyStatementV1::digest"]
+        del spec["producer_ledger"]["production"][path][name]
         fresh = checker.refreshed(spec, self.derived)["producer_ledger"]["production"][path]
-        self.assertEqual(fresh["PrivacyStatementV1::digest"]["role"], "")
-        self.assertEqual(
-            fresh["BootleLanternIssuerPolicyV1::computed_record_digest"]["role"], "privacy.record-digest-sha256"
-        )
+        self.assertEqual(fresh[name]["role"], "")
+        self.assertEqual(fresh["PrivacyRootPublicationV1::digest"]["role"], "privacy.record-digest-blake3")
 
     def test_producers_are_derived_lexically(self) -> None:
         ledger = {

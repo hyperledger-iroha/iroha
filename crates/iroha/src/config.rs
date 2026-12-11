@@ -4,7 +4,6 @@ use crate::{
     data_model::{NetworkId, prelude::*},
 };
 use core::str::FromStr;
-use derive_more::Display;
 use error_stack::{AttachmentKind, FrameKind, Report, ResultExt};
 use eyre::Result;
 use iroha_config_base::{env::ReadEnv, read::ConfigReader, toml::TomlSource};
@@ -80,8 +79,13 @@ pub const DEFAULT_TORII_REQUEST_TIMEOUT: Duration = Duration::from_secs(70);
 /// Whether to add a random transaction nonce by default.
 pub const DEFAULT_TRANSACTION_NONCE: bool = false;
 /// Valid web auth login string. See [`WebLogin::from_str`]
-#[derive(Debug, Display, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebLogin(SmallStr);
+impl fmt::Display for WebLogin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
 impl FromStr for WebLogin {
     type Err = eyre::ErrReport;
     /// Validates that the string is a valid web login
@@ -590,7 +594,21 @@ mod tests {
         assert!(resolve_network_identity(None, Some(file.path())).is_err());
     }
 
-    use assertables::assert_contains;
+    /// Assert that `container.contains(containee)` holds, reporting both on failure.
+    macro_rules! assert_contains {
+        ($container:expr, $containee:expr $(,)?) => {
+            match (&$container, &$containee) {
+                (container, containee) => assert!(
+                    container.contains(*containee),
+                    "assertion failed: `{}` does not contain `{}`\n container: {:?}\n containee: {:?}",
+                    stringify!($container),
+                    stringify!($containee),
+                    container,
+                    containee,
+                ),
+            }
+        };
+    }
     use iroha_config_base::env::MockEnv;
     use iroha_crypto::ExposedPrivateKey;
     use std::{collections::HashSet, io::Write};
@@ -619,6 +637,40 @@ mod tests {
             let invalid_json = json::to_json(&invalid).expect("invalid login JSON");
             assert!(json::from_json::<WebLogin>(&invalid_json).is_err());
         }
+    }
+
+    #[test]
+    fn web_login_display_preserves_small_string_formatting() {
+        for sample in [
+            String::new(),
+            "alice".into(),
+            "Δ🔥東京".into(),
+            "line\nquoted\"\\".into(),
+            "a".repeat(33),
+        ] {
+            let login: WebLogin = sample.parse().expect("login without a colon");
+            // SmallStr prints its complete contents without applying padding
+            // or precision; WebLogin preserves that formatting contract.
+            assert_eq!(format!("{login}"), sample);
+            assert_eq!(format!("{login:>32}"), sample);
+            assert_eq!(format!("{login:🦀^32.3}"), sample);
+            assert_eq!(format!("{login:+#032.3}"), sample);
+        }
+    }
+
+    #[test]
+    fn web_login_display_propagates_formatter_failure() {
+        use std::fmt::Write as _;
+
+        struct FailingWriter;
+        impl fmt::Write for FailingWriter {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+
+        let login: WebLogin = "alice".parse().expect("valid login");
+        assert_eq!(write!(FailingWriter, "{login}"), Err(fmt::Error));
     }
 
     #[test]
@@ -866,6 +918,41 @@ mod tests {
         );
     }
     #[test]
+    fn account_private_key_file_accepts_expanded_ml_dsa_keys() {
+        for algorithm in [
+            iroha_crypto::Algorithm::MlDsa,
+            iroha_crypto::Algorithm::MlDsa87,
+        ] {
+            let pair = KeyPair::try_from_seed(vec![42; 32], algorithm).unwrap();
+            let encoded = ExposedPrivateKey(pair.private_key().clone()).to_string();
+            assert!(encoded.len() > 4096);
+            let mut key_file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(key_file, "{encoded}").unwrap();
+            key_file.flush().unwrap();
+
+            let mut table = config_sample();
+            let account = table.get_mut("account").unwrap().as_table_mut().unwrap();
+            account.remove("private_key");
+            account.insert(
+                "public_key".into(),
+                toml::Value::String(pair.public_key().to_string()),
+            );
+            account.insert(
+                "private_key_file".into(),
+                toml::Value::String(key_file.path().to_string_lossy().into_owned()),
+            );
+            let config = ConfigReader::new()
+                .with_toml_source(TomlSource::inline(table))
+                .read_and_complete::<user::Root>()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(config.key_pair.public_key(), pair.public_key());
+            assert!(config.key_pair.private_key() == pair.private_key());
+        }
+    }
+
+    #[test]
     fn load_table_preserves_source_path_for_relative_key_files() {
         let mut table = config_sample();
         let account = table
@@ -1021,10 +1108,11 @@ mod tests {
         file.write_all(toml::to_string(&config_sample()).unwrap().as_bytes())
             .unwrap();
         let config = Config::load(LoadPath::Default(file.path())).unwrap();
-        assert_eq!(
-            config.account.expect_single_signatory().to_string(),
+        let expected: iroha_crypto::PublicKey =
             "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-        );
+                .parse()
+                .unwrap();
+        assert_eq!(config.account, AccountId::new(expected));
     }
     #[test]
     fn load_file_requires_and_parses_the_selected_file() {
@@ -1181,7 +1269,10 @@ mod tests {
         for (name, replacement) in [
             ("network.identity", Vec::new()),
             ("network.identity", vec![b'x'; 513]),
-            ("account.key", vec![b'x'; 4097]),
+            (
+                "account.key",
+                vec![b'x'; iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES + 1],
+            ),
             ("account.key", b"not a canonical key\n".to_vec()),
         ] {
             let key = path.with_file_name(name);

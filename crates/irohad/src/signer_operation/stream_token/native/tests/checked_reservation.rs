@@ -33,7 +33,7 @@ impl PreparedReview {
             },
             profile_handle: "sorafs.sf1@1.0.0".into(),
             max_streams: 2,
-            ttl_epoch: now + 60,
+            ttl_epoch: now - 1 + 900,
             rate_limit_bytes: 1024,
             issued_at: now - 1,
             requests_per_minute: 60,
@@ -58,7 +58,7 @@ impl PreparedReview {
     fn reserve(
         &self,
         source: &NativeStreamTokenSourceV1,
-    ) -> Result<SignerOperationReservationV1, SignerOperationErrorV1> {
+    ) -> Result<SignerStreamTokenReservedV1, SignerOperationErrorV1> {
         source.reserve_stream_token(
             &SignerOperationReservationRequestV1 {
                 intent: &self.reviewed.intent,
@@ -75,7 +75,7 @@ impl PreparedReview {
 }
 
 struct NativeAttempt {
-    result: Result<SignerOperationReservationV1, SignerOperationErrorV1>,
+    result: Result<SignerStreamTokenReservedV1, SignerOperationErrorV1>,
     actions: Vec<Action>,
     fixture: Fixture,
     reviewed: StreamTokenReviewedV1,
@@ -171,7 +171,8 @@ fn finalized_current_check_cannot_reserve_with_substituted_local_custody() {
 #[test]
 fn reservation_returns_only_after_its_distinct_finalized_before_provider_check() {
     let attempt = attempt_reservation(false);
-    let reservation = attempt.result.unwrap();
+    let grant = attempt.result.unwrap();
+    let reservation = grant.reservation;
     let [
         Action::Check(current),
         Action::Reserve(reviewed),
@@ -192,6 +193,15 @@ fn reservation_returns_only_after_its_distinct_finalized_before_provider_check()
         panic!("a Current or later-phase Check cannot stand in for BeforeProvider");
     };
     assert_eq!(row.operation.reservation, reservation);
+    assert_eq!(
+        reservation.expires_at_unix_ms - row.reserved_execution.recorded_at_unix_ms,
+        MAX_RESERVATION_MS
+    );
+    assert_eq!(
+        before.reviewed.request.expires_at_unix_ms - before.reviewed.request.issued_at_unix_ms,
+        900_000
+    );
+    assert!(grant.custody.now_unix_ms >= row.reserved_execution.recorded_at_unix_ms);
     assert_eq!(row.operation.outcome, StreamTokenOutcomeV1::Reserved);
     let current = capture_stream_token_authority_v1(
         &attempt.fixture.state.view(),
@@ -206,12 +216,14 @@ fn reservation_returns_only_after_its_distinct_finalized_before_provider_check()
 #[test]
 fn checked_context_rejects_a_genuine_capability_after_its_original_deadline() {
     let mut fixture = Fixture::new_at(now_ms() - 5_000);
-    let source = source_with_timeout(&fixture, queue(), Duration::from_secs(5));
+    // The capability must outlive its own genuine signing and finalization on a loaded
+    // machine; its expiry below is bounded by this original deadline, not by setup time.
+    let source = source_with_timeout(&fixture, queue(), Duration::from_secs(20));
     let reviewed = reviewed(&source);
-    let started = std::time::Instant::now();
     let prepared = source
         .prepare_check(&reviewed, Phase::Current(reviewed.intent.previous_audit))
         .unwrap();
+    let deadline = prepared.deadline();
     let signed = source
         .transactions
         .sign(prepared.instruction(), true, prepared.deadline())
@@ -228,8 +240,16 @@ fn checked_context_rejects_a_genuine_capability_after_its_original_deadline() {
     source.checked_context(&checked).unwrap();
     // Wait out this genuine capability's original interval. No refreshed challenge,
     // clock injection, private capability constructor or deadline mutation is used.
-    while checked.ensure_live().is_ok() {
-        assert!(started.elapsed() < Duration::from_secs(6));
+    // Each sample precedes its liveness probe, so a delayed thread cannot fail the bound.
+    loop {
+        let sampled = std::time::Instant::now();
+        if checked.ensure_live().is_err() {
+            break;
+        }
+        assert!(
+            sampled < deadline + Duration::from_secs(1),
+            "a genuine capability outlived its original deadline"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(matches!(

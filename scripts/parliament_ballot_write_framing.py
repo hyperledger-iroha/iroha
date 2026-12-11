@@ -14,13 +14,13 @@ from pathlib import Path
 import types
 
 CIRCUIT = "scripts/parliament_ballot_oracle_log_circuit.py"
-ACCOUNTING = "docs/validation/parliament_ballot_ideal_sampler_accounting/report.json"
-RECEIPT = "docs/validation/parliament_ballot_oracle_log_circuit/receipt.json"
+ACCOUNTING = "docs/validation/parliament_ballot_resource_bindings_20261118/ideal_sampler_accounting/report.json"
+RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261118/oracle_log_circuit/receipt.json"
 PINS = {
-    CIRCUIT: "d045f66581f7a50bcb4e696b0346a192724f5d0858a21c23343bb35478d5c558",
-    ACCOUNTING: "32f13e842ac39f7f3c3d08ae2135a8ebdffd442acc776002e2229c36610ad043",
-    RECEIPT: "216843ae4c5c60d9aeca12f23fc7ec48e84b87dff35c0a68e354dedc5fc129c4",
-    "docs/validation/parliament_ballot_oracle_log_circuit/report.json": "dad7ce8147caa2de70adcfabfb03911e396fd21b76828fa2dce0ab6e9b2b735b",
+    CIRCUIT: "73b59dcf8d3cd53df629608322deebafae60cc040b5742a5b2b630708c708d82",
+    ACCOUNTING: "1822617ab4f5b10f60abbec6a862a05658bb349b690811b235e39b6cf82a71e0",
+    RECEIPT: "ade837e8265c57e9bf0cfb67c91209a2b75319ea6b1c4edc7dbf28689be0fdd4",
+    "docs/validation/parliament_ballot_resource_bindings_20261118/oracle_log_circuit/report.json": "27ba265647795ccaf3f02cbc88d7c44324d10415eba43115532387517b49f624",
     "specs/parliament_ballot_b6_oracle_log_circuit.md": "de33b603bfc281238b348f082a2316a645f1d236894e7837ee95078ddbc1d673",
 }
 PREFIX = b"PARL/FAEST/v1"
@@ -301,6 +301,7 @@ def report(root: Path, requests: int, length_bits: int) -> dict:
                          "existing_staging_wires_reused": length_bits+8*(MAX_KEY_BYTES+VALUE_BYTES) if requests else 0,
                          "append_operations_upper_bound": requests*(MAX_TRIALS+2)},
             "source_sha256_before": before, "source_sha256_after": after,
+            "row_build_scope": accounting["row_build_scope"],
             "explicit_supplied_canonical_field_register_boundary": True,
             "prior_combined_interface_honest_read_envelope_bytes": honest_read_envelope,
             "shared_length_width_satisfies_prior_honest_envelope": (1 << length_bits) > honest_read_envelope,

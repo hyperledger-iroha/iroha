@@ -1,5 +1,6 @@
 //! Canonical public X.509 ownership-signing preparation for foreign-language wallets.
 //!
+//! The statement archive uses the frozen Exact12 `PrivacyStatementV1` schema.
 //! This boundary accepts no subject key or private witness. Canonical preparation
 //! does not authenticate State, establish readiness, prove, pair a host or submit.
 

@@ -1,4 +1,18 @@
 // Native event regressions use a real installed compiler artifact and exact invocation binding.
+/// Hold the cache configuration for a test that compares its State's pool bytes.
+///
+/// The prepared contract is retained in the State's evictable cache, so a cache-limit change
+/// made by a parallel test would release its pool credit between two readings. Writers of the
+/// configuration wait while this guard lives.
+fn exclusive_cache_configuration() -> ivm::ivm_cache::CacheLimitsGuard {
+    use iroha_config::parameters::defaults::pipeline;
+    ivm::ivm_cache::CacheLimitsGuard::new(ivm::ivm_cache::CacheLimits {
+        capacity: pipeline::CACHE_SIZE,
+        max_bytes: pipeline::IVM_CACHE_MAX_BYTES,
+        max_decoded_ops: pipeline::IVM_CACHE_MAX_DECODED_OPS,
+    })
+}
+
 fn native_event_runtime(source: &str, selector: &str) -> (State, ContractAddress, CoreHost, IVM) {
     let authority = ALICE_ID.clone();
     let state = contract_test_state(&authority);
@@ -7,9 +21,10 @@ fn native_event_runtime(source: &str, selector: &str) -> (State, ContractAddress
     let record = crate::smartcontracts::code::fetch_bound_contract_record(&view, &address)
         .expect("registry read")
         .expect("installed native event artifact");
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(record.code_bytes.clone()))
-        .expect("admitted native event artifact");
-    let metadata = ivm::ProgramMetadata::parse(&record.code_bytes).unwrap();
+    let prepared =
+        crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(record.code_bytes.clone()))
+            .expect("admitted native event artifact");
+    let metadata = crate::ivm_test_support::parse_declared(&record.code_bytes).unwrap();
     let entry_pc =
         metadata.prefix_len() as u64 + prepared.entrypoint_descriptor(selector).unwrap().entry_pc;
     let mut host = CoreHost::new(authority);
@@ -20,8 +35,11 @@ fn native_event_runtime(source: &str, selector: &str) -> (State, ContractAddress
     .map_err(crate::execution_attempt::expect_completed_rejection)
     .expect("authorized event entrypoint");
     let mut vm = IVM::new(1_000_000);
-    vm.load_program(&record.code_bytes)
-        .expect("load exact event artifact");
+    vm.load_program_for_profile(
+        &record.code_bytes,
+        crate::ivm_test_support::declared_profile(&record.code_bytes),
+    )
+    .expect("load exact event artifact");
     vm.set_register(1, vm.memory.code_len());
     vm.set_program_counter(entry_pc).unwrap();
     drop(view);
@@ -124,6 +142,7 @@ seiyaku NativeEventOrder {
 
 #[test]
 fn native_event_result_error_destroys_emission_graph_and_original_credit() {
+    let _configuration = exclusive_cache_configuration();
     let source = r"
 seiyaku RejectedNativeEvent {
   error enum Reason { Refused = 1 }
@@ -151,6 +170,7 @@ seiyaku RejectedNativeEvent {
 
 #[test]
 fn native_event_rejects_invalid_ordinal_boolean_and_unauthenticated_context_before_capture() {
+    let _configuration = exclusive_cache_configuration();
     let source = r"
 seiyaku GuardedNativeEvent {
   event Changed { bool flag; }
@@ -167,10 +187,13 @@ seiyaku GuardedNativeEvent {
     let before = budget.reserved_bytes();
     assert!(matches!(
         (
-            &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, &vm)),
-            &(ivm::VMError::DecodeError)
+            &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, vm.syscall_quote())),
+            &(ivm::VMError::Trap(VmTrap::DecodeError))
         ),
-        (Err(ivm::VMError::DecodeError), ivm::VMError::DecodeError)
+        (
+            Err(ivm::VMError::Trap(VmTrap::DecodeError)),
+            ivm::VMError::Trap(VmTrap::DecodeError)
+        )
     ));
     assert!(host.queued.is_empty());
     vm.set_register(10, 0);
@@ -185,24 +208,24 @@ seiyaku GuardedNativeEvent {
     host.execution_class = HostExecutionClass::View;
     assert!(matches!(
         (
-            &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, &vm)),
-            &(ivm::VMError::PermissionDenied)
+            &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, vm.syscall_quote())),
+            &(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ),
         (
-            Err(ivm::VMError::PermissionDenied),
-            ivm::VMError::PermissionDenied
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+            ivm::VMError::Trap(VmTrap::PermissionDenied)
         )
     ));
     host.execution_class = HostExecutionClass::Contract;
     host.current_entrypoint_authorization = None;
     assert!(matches!(
         (
-            &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, &vm)),
-            &(ivm::VMError::PermissionDenied)
+            &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, vm.syscall_quote())),
+            &(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ),
         (
-            Err(ivm::VMError::PermissionDenied),
-            ivm::VMError::PermissionDenied
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+            ivm::VMError::Trap(VmTrap::PermissionDenied)
         )
     ));
     assert_eq!(budget.reserved_bytes(), before);
@@ -210,6 +233,7 @@ seiyaku GuardedNativeEvent {
 
 #[test]
 fn native_event_private_operands_and_foreign_program_cannot_capture() {
+    let _configuration = exclusive_cache_configuration();
     let source = r"
 seiyaku PrivateEventOperands {
   event Changed { bool flag; }
@@ -229,12 +253,12 @@ seiyaku PrivateEventOperands {
         vm.registers.set_tag(register, true);
         assert!(matches!(
             (
-                &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, &vm)),
-                &(ivm::VMError::PrivacyViolation)
+                &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, vm.syscall_quote())),
+                &(ivm::VMError::Trap(VmTrap::PrivacyViolation))
             ),
             (
-                Err(ivm::VMError::PrivacyViolation),
-                ivm::VMError::PrivacyViolation
+                Err(ivm::VMError::Trap(VmTrap::PrivacyViolation)),
+                ivm::VMError::Trap(VmTrap::PrivacyViolation)
             )
         ));
         assert!(host.queued.is_empty());
@@ -246,12 +270,12 @@ seiyaku PrivateEventOperands {
     authorization.code_hash = Hash::new(b"different authenticated program");
     assert!(matches!(
         (
-            &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, &vm)),
-            &(ivm::VMError::PermissionDenied)
+            &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, vm.syscall_quote())),
+            &(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ),
         (
-            Err(ivm::VMError::PermissionDenied),
-            ivm::VMError::PermissionDenied
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+            ivm::VMError::Trap(VmTrap::PermissionDenied)
         )
     ));
     assert!(host.queued.is_empty());
@@ -259,6 +283,7 @@ seiyaku PrivateEventOperands {
 
 #[test]
 fn native_event_local_capacity_refusal_has_no_effect_and_retries_with_original_budget() {
+    let _configuration = exclusive_cache_configuration();
     let source = r"
 seiyaku EventCapacity {
   event Changed { bool flag; }
@@ -301,9 +326,15 @@ fn native_event_preparation_does_not_traverse_guest_values_before_gas_reservatio
     vm.set_register(10, 0);
     vm.set_register(11, u64::MAX);
     vm.set_register(12, 1);
+    vm.set_gas_limit(31);
+    assert!(matches!(
+        host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, vm.syscall_quote()),
+        Err(ivm::VMError::Trap(VmTrap::OutOfGas))
+    ));
+    assert!(host.queued.is_empty());
     vm.set_gas_limit(32);
     assert_eq!(
-        host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, &vm)
+        host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, vm.syscall_quote())
             .unwrap(),
         32
     );
@@ -312,8 +343,14 @@ fn native_event_preparation_does_not_traverse_guest_values_before_gas_reservatio
         .syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, &mut vm)
         .unwrap_err();
     assert!(matches!(
-        (&(error.as_unmetered()), &(ivm::VMError::DecodeError)),
-        (ivm::VMError::DecodeError, ivm::VMError::DecodeError)
+        (
+            &(error.as_unmetered()),
+            &(ivm::VMError::Trap(VmTrap::DecodeError))
+        ),
+        (
+            VmErrorRef::Trap(VmTrap::DecodeError),
+            ivm::VMError::Trap(VmTrap::DecodeError)
+        )
     ));
     assert_eq!(error.metered_gas(), Some(32));
     assert!(host.queued.is_empty());
@@ -324,8 +361,14 @@ fn native_event_preparation_does_not_traverse_guest_values_before_gas_reservatio
         .syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, &mut vm)
         .unwrap_err();
     assert!(matches!(
-        (&(error.as_unmetered()), &(ivm::VMError::OutOfGas)),
-        (ivm::VMError::OutOfGas, ivm::VMError::OutOfGas)
+        (
+            &(error.as_unmetered()),
+            &(ivm::VMError::Trap(VmTrap::OutOfGas))
+        ),
+        (
+            VmErrorRef::Trap(VmTrap::OutOfGas),
+            ivm::VMError::Trap(VmTrap::OutOfGas)
+        )
     ));
     assert_eq!(error.metered_gas(), Some(32));
     assert!(host.queued.is_empty());

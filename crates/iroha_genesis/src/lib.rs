@@ -47,7 +47,6 @@ pub use bounded_manifest::{
     validate_genesis_manifest_json,
 };
 use core::num::NonZeroU64;
-use derive_more::Constructor;
 use eyre::{Result, WrapErr, eyre};
 use iroha_config::parameters::defaults::confidential::RULES_VERSION;
 #[cfg(test)]
@@ -222,14 +221,27 @@ pub fn validate_prepared_genesis_bundle(
         .external_transactions()
         .next()
         .ok_or_else(|| eyre!("signed genesis contains no external transactions"))?;
-    let embedded_signer = first
-        .authority()
-        .try_signatory()
-        .ok_or_else(|| eyre!("genesis authority must be one canonical single-key account"))?;
-    if embedded_signer != public_key {
-        return Err(eyre!(
-            "signed genesis signer {embedded_signer} differs from verifier key {public_key}"
-        ));
+    // The verifier key must be the single key of the genesis authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2); a mismatch names the key the transaction carries for it.
+    let not_single_key = || eyre!("genesis authority must be one canonical single-key account");
+    match first.authority().bind_signer_key(public_key) {
+        Ok(_) => {}
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            return Err(not_single_key());
+        }
+        Err(_) => {
+            // The carried witness names the signer only once it is bound to
+            // the authority (section 5.3, W1 to W4).
+            let witness = first
+                .bound_authority_witness()
+                .map_err(|error| eyre!("signed genesis authority witness is refused: {error}"))?
+                .view();
+            let embedded_signer = witness.single_public_key().map_err(|_| not_single_key())?;
+            return Err(eyre!(
+                "signed genesis signer {embedded_signer} differs from verifier key {public_key}"
+            ));
+        }
     }
     {
         let mut signatures = block.signatures();
@@ -484,7 +496,7 @@ fn validate_signed_manifest_binding(
 }
 /// Genesis block, represented as a thin wrapper around a signed block.
 ///
-/// If an executor upgrade is specified (see [`RawGenesisTransaction::executor`]), the first transaction
+/// If the [`RawGenesisTransaction`] specifies an executor upgrade, the first transaction
 /// must contain a single [`Upgrade`] instruction; otherwise it may contain parameters or other instructions.
 /// Subsequent transactions can contain parameter settings, instructions, topology change, and IVM triggers.
 /// Callers can access the wrapped [`SignedBlock`] via tuple struct syntax (`GenesisBlock.0`).
@@ -2859,7 +2871,7 @@ impl norito::json::JsonDeserialize for IvmPath {
 }
 /// Human-readable alternative to [`Trigger`] whose action executes IVM
 /// bytecode instead of a native instruction sequence.
-#[derive(Debug, Clone, JsonSerialize, JsonDeserialize, IntoSchema, Encode, Decode, Constructor)]
+#[derive(Debug, Clone, JsonSerialize, JsonDeserialize, IntoSchema, Encode, Decode)]
 #[norito(decode_from_slice)]
 pub struct GenesisIvmTrigger {
     /// Unique trigger identifier.
@@ -2906,6 +2918,12 @@ impl GenesisIvmAction {
     }
 }
 impl GenesisIvmTrigger {
+    /// Construct a genesis IVM trigger from its identifier and action.
+    #[inline]
+    pub const fn new(id: TriggerId, action: GenesisIvmAction) -> Self {
+        Self { id, action }
+    }
+
     fn try_into_with_ivm_bytecode_budget(self, total: &mut usize) -> Result<Trigger> {
         Ok(Trigger::new(
             self.id,

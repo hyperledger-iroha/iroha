@@ -21,6 +21,20 @@ fn written(directory: &Path, name: &str) -> File {
 }
 
 #[test]
+fn same_directory_publication_needs_no_global_fence() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let temporary = tempfile::tempdir().unwrap();
+    let dir = temporary.path();
+    durability_fence().unwrap();
+    let staged = written(dir, "staged");
+    crate::sync_file_before_rename(&staged).unwrap();
+    std::fs::rename(dir.join("staged"), dir.join("published")).unwrap();
+    File::open(dir).unwrap().sync_all().unwrap();
+    assert_eq!(durability_fence().unwrap(), 0);
+    assert_eq!(std::fs::read(dir.join("published")).unwrap(), b"kagemusha");
+}
+
+#[test]
 fn ordered_syncs_need_one_fence_per_device_and_a_clean_device_none() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let temporary = tempfile::tempdir().unwrap();

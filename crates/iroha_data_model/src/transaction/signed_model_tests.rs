@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Domain, Level,
     account::{MultisigMember, MultisigPolicy},
+    isi::privacy::SubmitPrivacyProofV1,
     prelude::{Log, Register, TriggerId},
     privacy::{
         IROHA_JINDO_FIELD_ELEMENT_BYTES_V1, IROHA_JINDO_LATTICE_COMMITMENT_BYTES_V1,
@@ -64,10 +65,19 @@ fn fallible_external_hash_is_exact_original_intent_under_inherited_scope() {
         norito::with_decode_limits_scope(limits, || signed.try_hash_as_entrypoint()).unwrap();
     assert_eq!(actual, expected);
     let prehash = HashOf::try_new(signed.payload()).unwrap();
-    let signatory = signed.authority().try_signatory().unwrap();
+    let signatory = signed
+        .bound_authority_witness()
+        .unwrap()
+        .view()
+        .single_public_key()
+        .unwrap();
     assert!(
-        iroha_crypto::verify_signature_borrowed(&signed.signature().0, signatory, prehash.as_ref())
-            .is_ok()
+        iroha_crypto::verify_signature_borrowed(
+            &signed.signature().0,
+            &signatory,
+            prehash.as_ref()
+        )
+        .is_ok()
     );
     signed.verify_signature().unwrap();
 }
@@ -107,9 +117,15 @@ fn encode_default_norito_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     }
     encoded
 }
+/// The signed transaction V1 wire `canonical` with its one `Log` instruction's wire ID
+/// replaced by the Rust type name.
+///
+/// A signed transaction has four fields: signature, payload, multisig bundle and the
+/// authority witness (`specs/account_id_commitment.md` section 5.2). Only the payload is
+/// rewritten; the other three are carried through byte for byte.
 fn signed_transaction_with_log_type_name_alias(canonical: &[u8]) -> Vec<u8> {
     assert_eq!(canonical.first(), Some(&1), "signed transaction V1 prefix");
-    let mut signed = split_default_norito_fields(&canonical[1..], 3);
+    let mut signed = split_default_norito_fields(&canonical[1..], 4);
     let mut payload = split_default_norito_fields(&signed[1], 9);
 
     assert_eq!(&payload[3][..4], &0_u32.to_le_bytes());
@@ -554,23 +570,28 @@ fn draft_privacy_submission() -> SubmitPrivacyProofV1 {
                 .collect(),
         },
     );
-    SubmitPrivacyProofV1::new(PrivacyProofEnvelopeV1 {
-        wire_magic: crate::privacy::PrivacyProofWireMagicV1::default(),
-        catalog_commitment: crate::privacy::PrivacyExact12CatalogCommitmentV1::default(),
-        protocol_id,
-        proof_system_id: PrivacyProofSystemIdV1::JindoPolynomialCommitment,
-        engine_id: protocol_id.expected_engine(),
-        parameter_id,
-        parameter_digest,
-        verifier_digest,
-        statement_schema_digest,
-        engine_manifest_digest,
-        statement_digest: PrivacyStatementDigestV1::new([0; 32]),
-        statement,
-        proof: PrivacyProofV1::IrohaJindoPolynomialCommitmentV1(PrivacyProofBytesV1::new(vec![
-            0xA5, 0x5A, 1,
-        ])),
-    })
+    SubmitPrivacyProofV1::new(
+        (PrivacyProofEnvelopeV1 {
+            wire_magic: crate::privacy::PrivacyProofWireMagicV1::default(),
+            catalog_commitment: crate::privacy::PrivacyExact12CatalogCommitmentV1::default(),
+            protocol_id,
+            proof_system_id: PrivacyProofSystemIdV1::JindoPolynomialCommitment,
+            engine_id: crate::privacy::PrivacyRuntimeProtocolIdV1::from(protocol_id)
+                .expected_engine(),
+            parameter_id,
+            parameter_digest,
+            verifier_digest,
+            statement_schema_digest,
+            engine_manifest_digest,
+            statement_digest: PrivacyStatementDigestV1::new([0; 32]),
+            statement,
+            proof: PrivacyProofV1::IrohaJindoPolynomialCommitmentV1(PrivacyProofBytesV1::new(
+                vec![0xA5, 0x5A, 1],
+            )),
+        })
+        .try_into()
+        .expect("frozen Exact12 test input"),
+    )
 }
 fn privacy_payload_with_executable(executable: Executable) -> TransactionPayload {
     TransactionBuilder::new_with_time(
@@ -594,7 +615,7 @@ fn draft_zk_ace_privacy_payload() -> TransactionPayload {
         submission.envelope.protocol_id = PrivacyProtocolIdV1::ZkAcePqAuthorizationV1;
         submission.envelope.proof_system_id = PrivacyProofSystemIdV1::StarkFriSha3_384Goldilocks;
         submission.envelope.engine_id =
-            PrivacyProtocolIdV1::ZkAcePqAuthorizationV1.expected_engine();
+            crate::privacy::PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1.expected_engine();
         submission.envelope.statement =
             PrivacyStatementV1::ZkAcePqAuthorizationV1(ZkAcePqAuthorizationStatementV1 {
                 context,
@@ -625,7 +646,8 @@ fn draft_vega_privacy_payload() -> TransactionPayload {
         submission.envelope.protocol_id = protocol_id;
         submission.envelope.proof_system_id =
             PrivacyProofSystemIdV1::VegaNeutronNovaSpartanHyraxT256;
-        submission.envelope.engine_id = protocol_id.expected_engine();
+        submission.envelope.engine_id =
+            crate::privacy::PrivacyRuntimeProtocolIdV1::from(protocol_id).expected_engine();
         submission.envelope.statement =
             PrivacyStatementV1::VegaExistingCredentialZkV1(VegaExistingCredentialStatementV1 {
                 context,
@@ -671,7 +693,8 @@ fn draft_ivm_private_note_privacy_payload() -> TransactionPayload {
         let protocol_id = PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
         submission.envelope.protocol_id = protocol_id;
         submission.envelope.proof_system_id = PrivacyProofSystemIdV1::StarkFriSha3_384Goldilocks;
-        submission.envelope.engine_id = protocol_id.expected_engine();
+        submission.envelope.engine_id =
+            crate::privacy::PrivacyRuntimeProtocolIdV1::from(protocol_id).expected_engine();
         let mut statement = IrohaIvmPrivateNoteStarkStatementV1 {
             context,
             asset_definition_id: sample_fee_asset(),
@@ -1217,8 +1240,9 @@ fn privacy_mixed_batch_binds_exact_direct_member_and_contract_order() {
         .privacy_transaction_intent_binding_if_present_v1()
         .expect("mixed binding")
         .expect("direct submission");
+    let submission_envelope = submission.runtime_envelope();
     assert_eq!(bound, intent);
-    assert_eq!(submission.envelope.statement.context().action_index, 0);
+    assert_eq!(submission_envelope.statement.context().action_index, 0);
     let Executable::Batch(items) = &payload.instructions else {
         unreachable!()
     };
@@ -1660,7 +1684,7 @@ fn privacy_transaction_intent_binds_every_independent_payload_field() {
     );
     assert_submission_bound!("engine tag", |submission: &mut SubmitPrivacyProofV1| {
         submission.envelope.engine_id =
-            PrivacyProtocolIdV1::ZkAcePqAuthorizationV1.expected_engine();
+            crate::privacy::PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1.expected_engine();
     });
     assert_submission_bound!(
         "envelope parameter id",
@@ -2115,8 +2139,8 @@ fn with_instructions_accepts_instruction_box() {
     .with_metadata(Metadata::default())
     .sign(key_pair.private_key());
     assert_eq!(
-        tx.authority().expect_single_signatory(),
-        key_pair.public_key()
+        tx.authority(),
+        &AccountId::new(key_pair.public_key().clone())
     );
     if let Executable::Instructions(v) = tx.instructions() {
         assert_eq!(v.len(), 1);
@@ -2195,7 +2219,9 @@ fn transaction_builder_exports_signable_payload_and_accepts_external_signature()
     signature
         .verify(key_pair.public_key(), &payload_hash_bytes)
         .expect("checked external transaction fixture signature verifies prehash");
-    let signed = builder.build_with_signature(signature);
+    let signed = builder
+        .try_build_with_signature(signature, key_pair.public_key())
+        .expect("the authority's own key");
     assert!(signed.verify_signature().is_ok());
 }
 #[test]
@@ -2470,6 +2496,11 @@ fn signed_transaction_versioned_decode_keeps_instruction_type_name_alias_opaque(
         .expect("an unknown wire ID keeps the transaction decodable");
     assert_ne!(decoded, signed_tx);
     assert_ne!(decoded.hash(), signed_tx.hash());
+    assert_eq!(
+        decoded.carried_authority_witness(),
+        signed_tx.carried_authority_witness(),
+        "the rewrite carries the witness field through"
+    );
     let Executable::Instructions(instructions) = decoded.instructions() else {
         panic!("an instruction executable");
     };
@@ -2502,12 +2533,14 @@ fn signed_transaction_fixed_v1_wire_binds_full_authorization_proof() {
     .expect("one-of-two multisig policy");
     let builder = TransactionBuilder::new(
         test_network_id(0x32),
-        AccountId::new_multisig(policy),
+        AccountId::new_multisig(policy.clone()),
         FeePaymentIntent::authority(Vec::new(), None),
     )
     .with_instructions([Log::new(Level::INFO, "authorization-sensitive wire".into())]);
-    let first_proof = builder.clone().sign_multisig([signer_a.private_key()]);
-    let second_proof = builder.sign_multisig([signer_b.private_key()]);
+    let first_proof = builder
+        .clone()
+        .sign_multisig_with_policy(&policy, [signer_a.private_key()]);
+    let second_proof = builder.sign_multisig_with_policy(&policy, [signer_b.private_key()]);
     first_proof
         .verify_signature()
         .expect("first proof is valid");
@@ -2728,6 +2761,7 @@ fn transaction_entrypoint_versioned_roundtrip_matches_fixed_v1_wire() {
 fn transaction_entrypoint_versioned_decode_keeps_nested_instruction_type_name_alias_opaque() {
     let signed_tx = sample_signed_transaction();
     let canonical_signed = signed_tx.encode_versioned();
+    let witness = signed_tx.carried_authority_witness().encode();
     let canonical = TransactionEntrypoint::from(signed_tx);
     let canonical_entrypoint = canonical.encode_versioned();
     assert_eq!(
@@ -2747,6 +2781,11 @@ fn transaction_entrypoint_versioned_decode_keeps_nested_instruction_type_name_al
     let TransactionEntrypoint::External(transaction) = &decoded else {
         panic!("an external entrypoint");
     };
+    assert_eq!(
+        transaction.carried_authority_witness().encode(),
+        witness,
+        "the rewrite carries the witness field through"
+    );
     let Executable::Instructions(instructions) = transaction.instructions() else {
         panic!("an instruction executable");
     };
@@ -2829,7 +2868,7 @@ fn sign_rejects_mismatched_signatory_without_rewriting_payload() {
             .unwrap();
     let key_pair = iroha_crypto::KeyPair::from_private_key(private_key).unwrap();
     let authority = AccountId::new(stored_public_key.clone());
-    assert_ne!(authority.expect_single_signatory(), key_pair.public_key());
+    assert_ne!(authority, AccountId::new(key_pair.public_key().clone()));
     let error = TransactionBuilder::new(
         chain,
         authority.clone(),
@@ -2838,7 +2877,7 @@ fn sign_rejects_mismatched_signatory_without_rewriting_payload() {
     .try_sign(key_pair.private_key())
     .expect_err("signing must preserve and reject a mismatched authority");
     assert_eq!(error, TransactionSignatureError::AuthorityKeyMismatch);
-    assert_eq!(authority.expect_single_signatory(), &stored_public_key);
+    assert_eq!(authority, AccountId::new(stored_public_key.clone()));
 }
 #[test]
 fn entrypoint_hashes_match_direct_encoding() {
@@ -2934,6 +2973,107 @@ fn capture_current_privacy_transaction_intent_kats() {
             hex::encode(digest.as_bytes())
         );
     }
+}
+
+#[test]
+fn canonical_identities_equal_their_independent_derivations() {
+    let base = sample_signed_transaction();
+    let private_key: iroha_crypto::PrivateKey =
+        "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
+            .parse()
+            .unwrap();
+    let mut bundled = base.clone();
+    let member = MultisigSignature::new(0, base.signature().0.clone());
+    bundled.set_multisig_signatures(MultisigSignatures::new(vec![member]));
+    let mut metadata = Metadata::default();
+    metadata.insert(
+        "note".parse().unwrap(),
+        iroha_primitives::json::Json::new("canonical identities"),
+    );
+    let annotated = TransactionBuilder::new(
+        test_network_id(0x11),
+        base.authority().clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "annotated".into())])
+    .with_metadata(metadata)
+    .sign(&private_key);
+    // More than 16 KiB of payload: multi-byte length prefixes at every framed level.
+    let large = TransactionBuilder::new(
+        test_network_id(0x11),
+        base.authority().clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions((0..2_000).map(|index| Log::new(Level::INFO, format!("entry {index}"))))
+    .sign(&private_key);
+    for signed in [base, bundled, annotated, large] {
+        let mut payload = Vec::new();
+        let payload_len = norito::codec::encode_adaptive_into(signed.payload(), &mut payload)
+            .expect("payload encodes");
+        let mut envelope = Vec::new();
+        let envelope_len =
+            norito::codec::encode_adaptive_into(&signed, &mut envelope).expect("envelope encodes");
+        assert_eq!(envelope.len(), envelope_len);
+        let cold = signed.clone();
+        let identities = cold.canonical_identities().expect("derive identities");
+        assert_eq!(identities.payload_hash, HashOf::new(signed.payload()));
+        assert_eq!(identities.envelope_hash, HashOf::new(&signed));
+        assert_eq!(identities.envelope_len, envelope_len);
+        assert!(identities.envelope_len > payload_len);
+        assert_eq!(identities.entrypoint.hash(), signed.hash_as_entrypoint());
+        assert!(identities.entrypoint.is_of(&cold));
+        assert!(
+            cold.entrypoint_hash.0.get().is_none(),
+            "derivation leaves the memo cold"
+        );
+        identities.entrypoint.install();
+        assert_eq!(
+            cold.entrypoint_hash.0.get(),
+            Some(&signed.hash_as_entrypoint())
+        );
+        // A warm memo is read, and the other identities are unchanged.
+        let warm = cold.canonical_identities().expect("derive warm identities");
+        assert_eq!(warm.entrypoint.hash(), signed.hash_as_entrypoint());
+        assert_eq!(warm.envelope_hash, identities.envelope_hash);
+        assert_eq!(warm.payload_hash, identities.payload_hash);
+    }
+}
+
+#[test]
+fn prepared_entrypoint_identity_leaves_a_cold_memo_cold_until_installed() {
+    let signed = sample_signed_transaction();
+    let expected = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(Hash::from(
+        HashOf::new(&ExternalEntrypointRef(signed.payload())),
+    ));
+    let identity = signed
+        .prepare_entrypoint_identity()
+        .expect("prepare identity");
+    assert_eq!(identity.hash(), expected);
+    assert!(
+        signed.entrypoint_hash.0.get().is_none(),
+        "preparation leaves the memo cold"
+    );
+    assert!(identity.is_of(&signed));
+    let clone = signed.clone();
+    assert!(
+        !identity.is_of(&clone),
+        "identity is bound to its own object"
+    );
+    assert!(clone.entrypoint_hash.0.get().is_none());
+    identity.install();
+    assert_eq!(signed.entrypoint_hash.0.get(), Some(&expected));
+    assert!(
+        clone.entrypoint_hash.0.get().is_none(),
+        "only its own memo is initialized"
+    );
+    // A warm memo is read and installing again keeps the equal value.
+    let warm = signed
+        .prepare_entrypoint_identity()
+        .expect("read warm identity");
+    assert_eq!(warm.hash(), expected);
+    warm.install();
+    assert_eq!(signed.hash_as_entrypoint(), expected);
+    assert_eq!(clone.hash_as_entrypoint(), expected);
 }
 
 #[test]

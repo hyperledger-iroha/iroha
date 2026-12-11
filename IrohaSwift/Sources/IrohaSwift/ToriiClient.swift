@@ -201,8 +201,7 @@ func exactCanonicalToriiAccountAddress(
 
 /// Returns the universal account-controller identity without the I105 display discriminator.
 func exactToriiAccountIdentityPayload(_ raw: String) throws -> Data {
-    try exactCanonicalToriiAccountAddress(raw).address
-        .compactNoritoAccountControllerPayload()
+    try AccountIdCodec.encode(exactCanonicalToriiAccountAddress(raw).address)
 }
 
 /// Compares canonical I105 literals by universal account identity, not display discriminator.
@@ -1995,8 +1994,7 @@ enum ToriiIdentifierReceiptCanonicalEncoder {
                     "payload.accountId must be an exact canonical account identifier."
                 )
             }
-            return try exactCanonicalToriiAccountAddress(raw).address
-                .compactNoritoAccountControllerPayload()
+            return try AccountIdCodec.encode(exactCanonicalToriiAccountAddress(raw).address)
         } catch {
             throw ToriiClientError.invalidPayload(
                 "payload.accountId must be a canonical account identifier."
@@ -2858,6 +2856,10 @@ enum ToriiIdentifierReceiptVerifier {
                 prefixedAlgorithm = .secp256k1
             case "ml-dsa", "mldsa", "mldsa65", "ml-dsa-65", "ml_dsa_65", "ml_dsa-65":
                 prefixedAlgorithm = .mlDsa
+            case "ml-dsa-87":
+                prefixedAlgorithm = .mlDsa87
+            case "aigis-sig2-sm3":
+                prefixedAlgorithm = .aigisSig2Sm3
             case "bls_normal", "bls-normal", "blsnormal":
                 prefixedAlgorithm = .blsNormal
             case "bls_small", "bls-small", "blssmall":
@@ -2913,6 +2915,13 @@ enum ToriiIdentifierReceiptVerifier {
             algorithm = .blsSmall
         case 0xee:
             algorithm = .mlDsa
+        case 0x1212:
+            algorithm = .mlDsa87
+        case 0x300011:
+            guard AigisSig2Sm3.isValidPublicKey(payload) else {
+                throw ToriiClientError.invalidPayload("resolverPublicKey is not a valid Aigis-Sig2 public key.")
+            }
+            algorithm = .aigisSig2Sm3
         case 0x1200:
             algorithm = .gost2012_256A
         case 0x1201:
@@ -3008,17 +3017,17 @@ enum ToriiIdentifierReceiptVerifier {
                 return verified
             }
             throw ToriiClientError.invalidPayload("SM2 receipt verification is unavailable.")
-        case .mlDsa:
-            // The protocol discriminant is fixed to ML-DSA-65 even though the
-            // general-purpose bridge also exposes suites 44 and 87.
-            let suite = MlDsaSuite.mlDsa65
+        case .aigisSig2Sm3:
+            return try AigisSig2Sm3.verify(publicKey: publicKey, message: message, signature: signature)
+        case .mlDsa, .mlDsa87:
+            let suite: MlDsaSuite = algorithm == .mlDsa87 ? .mlDsa87 : .mlDsa65
             let params = suite.parameters()
             guard publicKey.count == params.publicKeyLength,
                   signature.count == params.signatureLength else {
                 return false
             }
             if let verified = NoritoNativeBridge.shared.verifyDetached(
-                algorithm: .mlDsa,
+                algorithm: algorithm,
                 publicKey: publicKey,
                 message: message,
                 signature: signature
@@ -3693,7 +3702,7 @@ public enum ToriiAccountOnboardingReceiptVerifier {
                 throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
             }
             let canonical = try exactCanonicalToriiAccountAddress(literal)
-            guard let controller = canonical.address.singleControllerInfo() else {
+            guard let controller = AccountIdCodec.singleKey(of: canonical.address) else {
                 throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
             }
             let keyMaterial = try splitControllerKey(
@@ -3752,8 +3761,7 @@ extension ToriiClient {
                                           fileManager: FileManager) throws {
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
         let requestURL = directory.appendingPathComponent("da_request.json")
-        let rendered = try prettyPrintedJSON(from: body)
-        try rendered.write(to: requestURL, options: .atomic)
+        try body.write(to: requestURL, options: .atomic)
     }
 
     static func persistDaReceiptArtifacts(responseBody: Data,
@@ -3761,6 +3769,7 @@ extension ToriiClient {
                                           directory: URL,
                                           fileManager: FileManager) throws {
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
+        try responseBody.write(to: directory.appendingPathComponent("da_response.json"), options: .atomic)
         let receiptURL = directory.appendingPathComponent("da_receipt.json")
         let rendered = try prettyPrintedJSON(from: responseBody)
         try rendered.write(to: receiptURL, options: .atomic)
@@ -4762,7 +4771,7 @@ public struct ToriiConnectSessionResponse: Decodable, Sendable, Equatable {
         }
         appPublicKey = try decodeConnectBase64URL(
             ToriiConnectJSON.requireExactString(raw, key: "app_pk", field: "app_pk"),
-            byteCount: 32,
+            byteCount: 1184,
             field: "app_pk"
         )
         nonce = try decodeConnectBase64URL(
@@ -8711,8 +8720,7 @@ fileprivate enum ToriiVerifyingKeyDraftValidation {
         guard decodedNetworkId == expectedNetworkId else {
             throw invalid("verifying-key transaction draft changed the configured network")
         }
-        let expectedAuthority = try AccountAddress.parseEncoded(request.authority)
-            .compactNoritoAccountControllerPayload()
+        let expectedAuthority = try AccountIdCodec.encode(AccountAddress.parseEncoded(request.authority))
         guard authority == expectedAuthority else {
             throw invalid("verifying-key transaction draft changed the requested authority")
         }
@@ -9141,12 +9149,20 @@ fileprivate enum ToriiVerifyingKeyDraftValidation {
     }
 }
 
+/// Strict reader for one Norito payload in a named layout.
+///
+/// The layout defaults to `.compact`, the layout of every current ledger wire.
+/// A decoder that supports another layout passes it explicitly; the reader
+/// never infers a layout from the bytes.
 struct ToriiVerifyingKeyCompactReader {
     private let data: Data
     private var offset = 0
+    /// Layout of the payload being read.
+    let layout: NoritoWireLayout
 
-    init(_ data: Data) {
+    init(_ data: Data, layout: NoritoWireLayout = .compact) {
         self.data = data
+        self.layout = layout
     }
 
     var isFinished: Bool { offset == data.count }
@@ -9173,7 +9189,12 @@ struct ToriiVerifyingKeyCompactReader {
         }
     }
 
+    /// Per-value length prefix: a shortest-form varint in the compact and dense
+    /// layouts, a `u64` in the fixed layout.
     mutating func takeLength(_ field: String) throws -> UInt64 {
+        if layout == .fixed {
+            return try takeUInt64(field)
+        }
         var value: UInt64 = 0
         var shift: UInt64 = 0
         for count in 1...10 {
@@ -9194,12 +9215,57 @@ struct ToriiVerifyingKeyCompactReader {
         throw ToriiClientError.invalidPayload("\(field) compact length is overlong")
     }
 
+    /// Element count of a sequence, map or set: a `u64` in the current layouts,
+    /// a shortest-form varint in the dense layout.
+    mutating func takeCount(_ field: String) throws -> UInt64 {
+        if layout == .dense {
+            return try takeLength(field)
+        }
+        return try takeUInt64(field)
+    }
+
+    /// Enum discriminant: a `u32` in the current layouts, its shortest-form
+    /// varint in the dense layout.
+    mutating func takeEnumTag(_ field: String) throws -> UInt32 {
+        guard layout == .dense else {
+            return try takeUInt32(field)
+        }
+        let tag = try takeLength(field)
+        guard tag <= UInt64(UInt32.max) else {
+            throw ToriiClientError.invalidPayload("\(field) enum discriminant overflows UInt32")
+        }
+        return UInt32(tag)
+    }
+
     mutating func takeField(_ field: String) throws -> Data {
         let length = try takeLength("\(field).length")
         guard length <= UInt64(Int.max) else {
             throw ToriiClientError.invalidPayload("\(field) exceeds the runtime bound")
         }
         return try takeBytes(Int(length), field: field)
+    }
+
+    /// The `count` elements of a fixed `[u8; N]` or of a `u8` element sequence:
+    /// canonical `[len = 1][byte]` runs in the current layouts, raw bytes in the
+    /// dense layout.
+    mutating func takeByteElements(_ count: Int, field: String) throws -> Data {
+        if layout == .dense {
+            return try takeBytes(count, field: field)
+        }
+        guard count >= 0, count <= (data.count - offset) / 2 else {
+            throw ToriiClientError.invalidPayload("\(field) is truncated")
+        }
+        var bytes = Data()
+        bytes.reserveCapacity(count)
+        for _ in 0..<count {
+            guard try takeLength(field) == 1 else {
+                throw ToriiClientError.invalidPayload(
+                    "\(field) byte fields must each contain exactly one byte"
+                )
+            }
+            bytes.append(try takeUInt8(field))
+        }
+        return bytes
     }
 
     mutating func takeBytes(_ count: Int, field: String) throws -> Data {
@@ -14736,7 +14802,7 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
             expectedPrefix: nil
         ).chainDiscriminant,
               let derivedAuthority = try? AccountId.makeI105(
-                publicKey: publicKey,
+                publicKey: publicKey, algorithm: "ed25519",
                 networkPrefix: prefix
               ),
               derivedAuthority == authority else {
@@ -14813,8 +14879,7 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
               body.isFinished,
               source == (try encodeExpectedSourceAsset(request)),
               quantity == (try CanonicalNorito.encodeCompactQuantity(request.amount)),
-              destination == (try AccountAddress.parseEncoded(request.destination)
-                  .compactNoritoAccountControllerPayload()) else {
+              destination == (try AccountIdCodec.encode(AccountAddress.parseEncoded(request.destination))) else {
             throw ToriiClientError.invalidPayload(
                 "asset transfer instruction differs from the exact source, amount, or destination."
             )
@@ -14829,8 +14894,7 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
         }
         var source = CompactNoritoWriter()
         source.writeField(
-            try AccountAddress.parseEncoded(request.authority)
-                .compactNoritoAccountControllerPayload()
+            try AccountIdCodec.encode(AccountAddress.parseEncoded(request.authority))
         )
         var encodedDefinition = CompactNoritoWriter()
         encodedDefinition.writeByteFields(definition)
@@ -20678,27 +20742,13 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let normalized = try normalizeDaCommitmentProofRequest(requestBody)
         let encoder = JSONEncoder()
         let body = try encoder.encode(normalized)
-        let request = try makeRequest(path: "/v1/da/commitments/prove",
-                                      method: .post,
-                                      body: body,
-                                      headers: [
-                                        "Content-Type": "application/json",
-                                        "Accept": "application/json"
-                                      ])
-        let data = try await data(for: request)
+        let data = try await postDaProof(path: "/v1/da/commitments/prove", body: body)
         return try decodeJSON(ToriiDaCommitmentProofResponse?.self, from: data)
     }
 
     public func verifyDaCommitment(proof: ToriiDaCommitmentProof) async throws -> ToriiDaCommitmentVerifyResponse {
         let encoder = JSONEncoder()
-        let request = try makeRequest(path: "/v1/da/commitments/verify",
-                                      method: .post,
-                                      body: try encoder.encode(proof),
-                                      headers: [
-                                        "Content-Type": "application/json",
-                                        "Accept": "application/json"
-                                      ])
-        let data = try await data(for: request)
+        let data = try await postDaProof(path: "/v1/da/commitments/verify", body: try encoder.encode(proof))
         return try decodeJSON(ToriiDaCommitmentVerifyResponse.self, from: data)
     }
 
@@ -20721,28 +20771,33 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let normalized = try normalizeDaPinIntentQueryRequest(requestBody)
         let encoder = JSONEncoder()
         let body = try encoder.encode(normalized)
-        let request = try makeRequest(path: "/v1/da/pin-intents/prove",
-                                      method: .post,
-                                      body: body,
-                                      headers: [
-                                        "Content-Type": "application/json",
-                                        "Accept": "application/json"
-                                      ])
-        let data = try await data(for: request)
+        let data = try await postDaProof(path: "/v1/da/pin-intents/prove", body: body)
         return try decodeJSON(ToriiDaPinIntentProof?.self, from: data)
     }
 
     public func verifyDaPinIntent(proof: ToriiDaPinIntentProof) async throws -> ToriiDaPinIntentVerifyResponse {
         let encoder = JSONEncoder()
-        let request = try makeRequest(path: "/v1/da/pin-intents/verify",
-                                      method: .post,
-                                      body: try encoder.encode(proof),
-                                      headers: [
-                                        "Content-Type": "application/json",
-                                        "Accept": "application/json"
-                                      ])
-        let data = try await data(for: request)
+        let data = try await postDaProof(path: "/v1/da/pin-intents/verify", body: try encoder.encode(proof))
         return try decodeJSON(ToriiDaPinIntentVerifyResponse.self, from: data)
+    }
+
+    private func postDaProof(path: String, body: Data) async throws -> Data {
+        guard let canonicalRequestAuth else {
+            throw ToriiClientError.invalidPayload("DA proof operations require canonical account credentials")
+        }
+        guard body.count <= 64 * 1024 else {
+            throw ToriiClientError.invalidPayload("DA proof request exceeds the 64 KiB route limit")
+        }
+        let request = try makeCanonicalAccountRequest(
+            path: path, method: .post, body: body,
+            headers: ["Content-Type": "application/json", "Accept": "application/json"],
+            canonicalAuth: canonicalRequestAuth
+        )
+        let (data, response) = try await sendBoundedResponse(request, context: "DA proof", maximumBytes: 8 * 1024 * 1024)
+        try ensureStatus(response, equals: 200, responseBody: data)
+        try ensureResponseMediaType(response, equals: "application/json")
+        try rejectDuplicateJSONKeys(data, context: "DA proof response")
+        return data
     }
 
     public func fetchDaPayloadViaGateway(
@@ -20884,31 +20939,64 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                              noSubmit: Bool = false,
                              fileManager: FileManager = .default) async throws -> ToriiDaIngestSubmitResult {
         let builder = ToriiDaIngestRequestBuilder(submission: submission)
-        let (body, artifacts) = try builder.makeRequestBody()
-        if let artifactDirectory {
-            try ToriiClient.persistDaRequestArtifacts(body: body,
-                                                      directory: artifactDirectory,
-                                                      fileManager: fileManager)
+        let multipart = submission.wireBytes.count > ToriiDaUpload.partBytes
+        let (body, artifacts) = try builder.makeRequestBody(includePayload: !multipart || artifactDirectory != nil)
+        func persistRequest() throws {
+            if let artifactDirectory {
+                try ToriiClient.persistDaRequestArtifacts(body: body, directory: artifactDirectory, fileManager: fileManager)
+            }
         }
         if noSubmit {
+            try persistRequest()
             return ToriiDaIngestSubmitResult(status: "prepared",
                                              duplicate: false,
                                              receipt: nil,
                                              artifacts: artifacts,
                                              pdpCommitmentHeaderBase64: nil)
         }
-        let request = try makeRequest(
-            path: "/v1/da/ingest",
-            method: .post,
-            body: body,
-            headers: [
-                "Content-Type": "application/json",
-                "Accept": "application/json"
-            ]
-        )
-        let (data, response) = try await send(request)
-        try ensureStatus(response, equals: 202, responseBody: data)
+        guard let canonicalRequestAuth, localSigningContext?.networkId == submission.networkId,
+              canonicalRequestAuth.accountId.utf8.elementsEqual(submission.owner.utf8) else {
+            throw ToriiClientError.invalidPayload("DA requires canonical account credentials for its exact network and I105 owner")
+        }
+        try persistRequest()
+        func post(_ path: String, _ body: Data, _ status: Int) async throws -> (Data, HTTPURLResponse) {
+            let request = try makeCanonicalAccountRequest(path: path, method: .post, body: body,
+                headers: ["Content-Type": "application/json", "Accept": "application/json"], canonicalAuth: canonicalRequestAuth)
+            let (data, response) = try await sendBoundedResponse(request, context: "DA ingest",
+                                                                 maximumBytes: status == 200 ? 1024 : 4 * 1024 * 1024)
+            try ensureStatus(response, equals: status, responseBody: data)
+            try ensureResponseMediaType(response, equals: "application/json")
+            try rejectDuplicateJSONKeys(data, context: "DA ingest response")
+            return (data, response)
+        }
+        let data: Data
+        let response: HTTPURLResponse
+        if multipart {
+            let metadata = artifactDirectory == nil ? body : try builder.makeRequestBody(includePayload: false).body
+            (data, response) = try await ToriiDaUpload.transfer(submission, metadata: metadata, post: post)
+        } else {
+            (data, response) = try await post("/v1/da/ingest", body, 202)
+        }
         let payload = try decodeJSON(ToriiDaIngestSubmitPayload.self, from: data)
+        let hasPinWitness = submission.pinScopeSignature != nil
+        switch payload.status {
+        case "pending_pin_authorization" where !hasPinWitness, "accepted" where hasPinWitness || payload.duplicate:
+            break
+        default:
+            throw ToriiClientError.invalidPayload("DA acknowledgement status does not match the submitted pin authorization")
+        }
+        guard let scope = payload.pinScope, let receipt = payload.receipt,
+              scope.networkId == submission.networkId,
+              scope.owner.utf8.elementsEqual(submission.owner.utf8),
+              scope.laneId == submission.laneId, scope.epoch == submission.epoch,
+              scope.sequence == submission.sequence, scope.storageTicket == receipt.storageTicket,
+              scope.manifestHash == receipt.manifestHash,
+              scope.requestAuthorizationDigest.upperHexString() == artifacts.signingDigestHex,
+              receipt.laneId == submission.laneId, receipt.epoch == submission.epoch,
+              receipt.blobHashHex == artifacts.payloadHashHex,
+              receipt.clientBlobIdHex == artifacts.clientBlobIdHex else {
+            throw ToriiClientError.invalidPayload("Torii DA status, pin scope or receipt differs from the signed request")
+        }
         let headerValue = response.value(forHTTPHeaderField: ToriiPdpCommitmentHeader)
         if let artifactDirectory {
             try ToriiClient.persistDaReceiptArtifacts(responseBody: data,
@@ -20920,6 +21008,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             status: payload.status,
             duplicate: payload.duplicate,
             receipt: payload.receipt,
+            pinScope: payload.pinScope,
             artifacts: artifacts,
             pdpCommitmentHeaderBase64: headerValue
         )
@@ -21505,7 +21594,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             expectedPrefix: nil
         ).chainDiscriminant,
               let derivedAuthority = try? AccountId.makeI105(
-                  publicKey: publicKey,
+                  publicKey: publicKey, algorithm: "ed25519",
                   networkPrefix: prefix
               ),
               derivedAuthority == draft.request.authority else {
@@ -23267,7 +23356,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let address = try exactCanonicalToriiAccountAddress(canonicalAuth.accountId).address
         let signer = try SigningKey.ed25519(privateKey: canonicalAuth.privateKey)
-        guard let controller = address.singleControllerInfo(), controller.algorithm == .ed25519,
+        guard let controller = AccountIdCodec.singleKey(of: address), controller.algorithm == .ed25519,
               controller.publicKey == (try signer.publicKey()) else {
             throw ToriiClientError.invalidPayload("enrollment requires the direct account signer")
         }
@@ -24147,6 +24236,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             "X-Iroha-Signature",
             "X-Iroha-Timestamp-Ms",
             "X-Iroha-Nonce",
+            "X-Iroha-Public-Key",
             "X-Iroha-Witness",
             "X-Iroha-Operator-Public-Key",
             "X-Iroha-Operator-Timestamp-Ms",
@@ -24216,7 +24306,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             ToriiCanonicalRequest.headerAccount,
             ToriiCanonicalRequest.headerSignature,
             ToriiCanonicalRequest.headerTimestampMs,
-            ToriiCanonicalRequest.headerNonce
+            ToriiCanonicalRequest.headerNonce,
+            ToriiCanonicalRequest.headerPublicKey
         ]
         guard !(Array(defaultHeaders.keys) + Array(headers.keys)).contains(where: { candidate in
             managedHeaders.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }

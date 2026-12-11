@@ -6,6 +6,42 @@ impl AtomicPrivateSettlementV1 {
     /// Supported manifest version.
     pub const VERSION: u8 = ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1;
 
+    /// The sponsor's multisig policy, once it binds [`Self::sponsor`]
+    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
+    /// single-key sponsor.
+    ///
+    /// [`Self::validate_sponsor`] maps the error to `SponsorWitness`.
+    ///
+    /// TODO(account-id cutover): checks the carried `sponsor_policy` field,
+    /// which the manifest digest and the carrier payload cover, with
+    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
+    /// embedded in the sponsor ID, so this never fails.
+    ///
+    /// # Errors
+    ///
+    /// From the cutover, [`SignerPolicyError`] for a protocol sponsor, for a
+    /// policy whose presence does not match the sponsor's class, and for a
+    /// policy that is not the sponsor's.
+    pub fn sponsor_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.sponsor.embedded_signer_policy()
+    }
+
+    /// Check the sponsor (section 6.2): its witness, then that a multisig
+    /// sponsor's quorum fits the native carrier signing bound.
+    ///
+    /// TODO(account-id cutover): maps a [`Self::sponsor_policy`] error to
+    /// `PrivateSettlementValidityErrorV1::SponsorWitness`, then checks the
+    /// geometry of the bound policy. Until then it is
+    /// [`validate_private_settlement_sponsor_v1`] of the sponsor.
+    ///
+    /// # Errors
+    ///
+    /// [`PrivateSettlementValidityErrorV1::SponsorQuorum`] when the threshold
+    /// needs more than the fixed maximum number of signatures.
+    pub fn validate_sponsor(&self) -> Result<(), PrivateSettlementValidityErrorV1> {
+        validate_private_settlement_sponsor_v1(&self.sponsor)
+    }
+
     pub(super) fn bundle_id_material(&self) -> PrivateSettlementBundleIdMaterialV1 {
         PrivateSettlementBundleIdMaterialV1 {
             network_id: self.network_id,
@@ -131,7 +167,7 @@ impl PrivateSettlementProofProfileV1 {
     #[must_use]
     pub fn digest(self) -> Hash {
         match self {
-            Self::IvmPrivateNoteFixed2In3Out => Hash::prehashed(
+            Self::IvmPrivateNoteFixed2In3OutMaskedQuotient => Hash::prehashed(
                 Sha256::digest(PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1).into(),
             ),
         }
@@ -386,5 +422,41 @@ impl PrivateSettlementDeltaV1 {
             return Err(PrivateSettlementValidationError::DeltaStatementMismatch);
         }
         Ok(())
+    }
+}
+
+impl PrivateSettlementBundleIdMaterialV1 {
+    /// The sponsor's multisig policy, once it binds [`Self::sponsor`]
+    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
+    /// single-key sponsor. A [`PrivateSettlementProofIntentV1`] reaches it
+    /// through its material.
+    ///
+    /// [`Self::validate_sponsor`] maps the error to `SponsorWitness`.
+    ///
+    /// TODO(account-id cutover): checks the carried `sponsor_policy` field,
+    /// which the bundle ID covers, with [`AccountId::bind_signer_policy`].
+    /// Until then the policy is the one embedded in the sponsor ID, so this
+    /// never fails.
+    ///
+    /// # Errors
+    ///
+    /// From the cutover, [`SignerPolicyError`] for a protocol sponsor, for a
+    /// policy whose presence does not match the sponsor's class, and for a
+    /// policy that is not the sponsor's.
+    pub fn sponsor_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.sponsor.embedded_signer_policy()
+    }
+
+    /// Check the sponsor as [`AtomicPrivateSettlementV1::validate_sponsor`]
+    /// does.
+    ///
+    /// TODO(account-id cutover): as [`AtomicPrivateSettlementV1::validate_sponsor`].
+    ///
+    /// # Errors
+    ///
+    /// [`PrivateSettlementValidityErrorV1::SponsorQuorum`] when the threshold
+    /// needs more than the fixed maximum number of signatures.
+    pub fn validate_sponsor(&self) -> Result<(), PrivateSettlementValidityErrorV1> {
+        validate_private_settlement_sponsor_v1(&self.sponsor)
     }
 }

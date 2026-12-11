@@ -17,6 +17,144 @@ use iroha_torii_shared::{
 use sorafs_node::evidence_viewer::EVIDENCE_VIEWER_MAX_OPAQUE_TOKEN_BYTES_V1;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[test]
+fn runtime_release_schema_matches_native_build_selection_and_scheduled_support() {
+    use crate::runtime::{
+        RuntimeChangeSetSupport, RuntimeReleaseResponse, RuntimeSelectionSupport,
+    };
+
+    let response = RuntimeReleaseResponse {
+        build: iroha_torii_shared::status::BuildStatus {
+            version: "3.0.0".into(),
+            git_commit_sha: "a".repeat(40),
+            dpn_validator_release_commit: "b".repeat(40),
+            cargo_features: "daemon,default".into(),
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            wire_schema_hash: "c".repeat(64),
+        },
+        release_digest_hex: "d".repeat(64),
+        selection: RuntimeSelectionSupport {
+            selection_id_hex: "e".repeat(64),
+            supported: true,
+            missing_definition_hex: None,
+        },
+        scheduled: vec![
+            RuntimeChangeSetSupport {
+                id_hex: "a".repeat(64),
+                effective_height: 42,
+                successor: Some(RuntimeSelectionSupport {
+                    selection_id_hex: "b".repeat(64),
+                    supported: false,
+                    missing_definition_hex: Some("c".repeat(64)),
+                }),
+                unresolved: None,
+            },
+            RuntimeChangeSetSupport {
+                id_hex: "f".repeat(64),
+                effective_height: u64::MAX,
+                successor: None,
+                unresolved: Some("original successor refusal".into()),
+            },
+        ],
+    };
+    let native = norito::json::to_value(&response).expect("native release JSON");
+    let decoded: RuntimeReleaseResponse =
+        norito::json::from_value(native.clone()).expect("native release JSON roundtrip");
+    assert_eq!(norito::json::to_value(&decoded).unwrap(), native);
+    let spec = compiled_spec();
+    let schemas = component_schemas(spec);
+    for (name, value) in [
+        ("RuntimeReleaseResponse", &native),
+        ("BuildStatus", &native["build"]),
+        ("RuntimeSelectionSupport", &native["selection"]),
+        (
+            "RuntimeSelectionSupport",
+            &native["scheduled"][0]["successor"],
+        ),
+        ("RuntimeChangeSetSupport", &native["scheduled"][0]),
+        ("RuntimeChangeSetSupport", &native["scheduled"][1]),
+    ] {
+        let fields: Vec<_> = value
+            .as_object()
+            .expect("native DTO object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_strict_object_schema(schemas, name, &fields, &[]);
+    }
+    for value in schemas["BuildStatus"]["properties"]
+        .as_object()
+        .unwrap()
+        .values()
+    {
+        assert_eq!(value["type"].as_str(), Some("string"));
+    }
+    let release = &schemas["RuntimeReleaseResponse"]["properties"];
+    assert_eq!(
+        release["build"]["$ref"].as_str(),
+        Some("#/components/schemas/BuildStatus")
+    );
+    assert_eq!(
+        release["selection"]["$ref"].as_str(),
+        Some("#/components/schemas/RuntimeSelectionSupport")
+    );
+    assert_eq!(release["scheduled"]["type"].as_str(), Some("array"));
+    assert_eq!(
+        release["scheduled"]["items"]["$ref"].as_str(),
+        Some("#/components/schemas/RuntimeChangeSetSupport")
+    );
+    let selection = &schemas["RuntimeSelectionSupport"]["properties"];
+    let scheduled = &schemas["RuntimeChangeSetSupport"]["properties"];
+    assert_eq!(selection["supported"]["type"].as_str(), Some("boolean"));
+    assert_eq!(
+        selection["missing_definition_hex"]["anyOf"][1],
+        norito::json!({"type": "null"})
+    );
+    assert_eq!(
+        scheduled["successor"]["anyOf"],
+        norito::json!([
+            {"$ref": "#/components/schemas/RuntimeSelectionSupport"}, {"type": "null"}
+        ])
+    );
+    assert_eq!(
+        scheduled["unresolved"]["anyOf"],
+        norito::json!([
+            {"type": "string"}, {"type": "null"}
+        ])
+    );
+    for schema in [
+        &release["release_digest_hex"],
+        &selection["selection_id_hex"],
+        &selection["missing_definition_hex"]["anyOf"][0],
+        &scheduled["id_hex"],
+    ] {
+        assert_eq!(schema["type"].as_str(), Some("string"));
+        assert_eq!(schema["pattern"].as_str(), Some("^[0-9a-f]{64}$"));
+        assert_eq!(schema["minLength"].as_u64(), Some(64));
+        assert_eq!(schema["maxLength"].as_u64(), Some(64));
+    }
+    assert_eq!(
+        scheduled["effective_height"]["type"].as_str(),
+        Some("integer")
+    );
+    assert_eq!(
+        scheduled["effective_height"]["format"].as_str(),
+        Some("uint64")
+    );
+    assert_eq!(scheduled["effective_height"]["minimum"].as_u64(), Some(0));
+    assert_eq!(
+        scheduled["effective_height"]["maximum"].as_u64(),
+        Some(u64::MAX)
+    );
+    assert_eq!(native["selection"]["missing_definition_hex"], Value::Null);
+    assert_eq!(native["scheduled"][0]["unresolved"], Value::Null);
+    assert_eq!(native["scheduled"][1]["successor"], Value::Null);
+    assert_eq!(
+        native["scheduled"][1]["effective_height"].as_u64(),
+        Some(u64::MAX)
+    );
+}
+
 #[cfg(feature = "app_api")]
 #[test]
 fn explorer_feeds_share_list_query_and_page_contract() {
@@ -46,15 +184,34 @@ fn explorer_feeds_share_list_query_and_page_contract() {
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from(["filter", "select", "limit", "cursor"])
         );
+        // Block summaries are fixed-size rows; only the block feed pages 1,000 of them.
+        let (query_schema, max_limit) = if feed == "blocks" {
+            ("ExplorerBlockListQuery", 1_000)
+        } else {
+            ("ExplorerListQuery", 100)
+        };
         assert_eq!(
             post["requestBody"]["content"]["application/json"]["schema"]["$ref"].as_str(),
-            Some("#/components/schemas/ExplorerListQuery")
+            Some(format!("#/components/schemas/{query_schema}").as_str())
         );
+        assert_eq!(
+            spec["components"]["schemas"][query_schema]["properties"]["limit"]["maximum"].as_u64(),
+            Some(max_limit)
+        );
+        let get_limit = parameters
+            .iter()
+            .find(|value| value["name"].as_str() == Some("limit"))
+            .expect("GET limit");
+        assert_eq!(get_limit["schema"]["maximum"].as_u64(), Some(max_limit));
         let reference = get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
             .as_str()
             .expect("page schema");
         let page = &spec["components"]["schemas"]
             [reference.strip_prefix("#/components/schemas/").unwrap()];
+        assert_eq!(
+            page["properties"]["items"]["maxItems"].as_u64(),
+            Some(max_limit)
+        );
         assert_eq!(
             page["required"]
                 .as_array()
@@ -166,6 +323,7 @@ const TRANSACTION_ACCEPTANCE_BAD_REQUEST_REJECT_CODES: &[&str] = &[
     "PRTRY:TX_SIGNATURE_MISSING",
     "PRTRY:TX_SIGNATURE_UNKNOWN_SIGNER",
     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
+    "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
     "ED07",
     "PRTRY:ROUTE_UNRESOLVED",
 ];
@@ -490,6 +648,8 @@ fn expected_read_operation(method: &str, path: &str) -> bool {
                 path,
                 "/v1/amx/debit-approval/{height}"
                     | "/v1/accounts/query"
+                    | "/v1/roles/query"
+                    | "/v1/accounts/{account_id}/roles/query"
                     | "/v1/accounts/inspect"
                     | "/v1/accounts/{account_id}/assets/query"
                     | "/v1/assets/{definition_id}/holders/query"
@@ -505,6 +665,7 @@ fn expected_read_operation(method: &str, path: &str) -> bool {
                     | "/v1/contracts/activity/query"
                     | "/v1/contracts/events/query"
                     | "/v1/ledger/authority-originals"
+                    | "/v1/ledger/state-proof/{height}"
                     | "/v1/explorer/accounts/query"
                     | "/v1/explorer/asset-definitions/query"
                     | "/v1/explorer/assets/query"
@@ -808,22 +969,26 @@ fn package_openapi_authority_is_canonical_norito_json() {
 fn privacy_protocol_policy_schema_matches_native_limits_and_future_updates() {
     use iroha_data_model::privacy::{
         JindoLimitsV1, PrivacyConsensusLimitsV1, PrivacyConsensusPolicyUpdateV1,
-        PrivacyConsensusPolicyV1, PrivacyProtocolIdV1, PrivacyProtocolLimitsUpdateV1,
-        PrivacyProtocolLimitsV1, PrivacyProtocolPolicyV1,
+        PrivacyConsensusPolicyV1, PrivacyProtocolLimitsUpdateV1, PrivacyProtocolPolicyV1,
+        PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1,
     };
-    let protocol_id = PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1;
     let update = PrivacyProtocolLimitsUpdateV1 {
         scheduled_at_height: 7,
         effective_at_height: 8,
-        next_limits: PrivacyProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(JindoLimitsV1 {
-            max_polynomial_count: 3,
-        }),
+        next_limits: PrivacyRuntimeProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(
+            JindoLimitsV1 {
+                max_polynomial_count: 3,
+            },
+        ),
     };
     let policy = PrivacyProtocolPolicyV1 {
         protocol_id,
-        current_limits: PrivacyProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(JindoLimitsV1 {
-            max_polynomial_count: 2,
-        }),
+        current_limits: PrivacyRuntimeProtocolLimitsV1::IrohaJindoPolynomialCommitmentV1(
+            JindoLimitsV1 {
+                max_polynomial_count: 2,
+            },
+        ),
         pending_update: Some(update),
     };
     policy
@@ -928,9 +1093,9 @@ fn privacy_protocol_policy_schema_matches_native_limits_and_future_updates() {
         let variants = schemas["PrivacyProtocolLimitsV1"]["oneOf"]
             .as_array()
             .expect("closed native protocol limits");
-        assert_eq!(variants.len(), PrivacyProtocolIdV1::COUNT);
-        for (variant, protocol_id) in variants.iter().zip(PrivacyProtocolIdV1::ALL) {
-            let limits = PrivacyProtocolLimitsV1::canonical_default_v1(protocol_id);
+        assert_eq!(variants.len(), PrivacyRuntimeProtocolIdV1::COUNT);
+        for (variant, protocol_id) in variants.iter().zip(PrivacyRuntimeProtocolIdV1::ALL) {
+            let limits = PrivacyRuntimeProtocolLimitsV1::canonical_default_v1(protocol_id);
             let native = norito::json::to_value(&limits).unwrap();
             assert_eq!(
                 native
@@ -1124,7 +1289,7 @@ fn account_onboarding_current_state_openapi_is_one_closed_v1_observation() {
         .get("parameters")
         .and_then(Value::as_array)
         .expect("atomic onboarding auth headers");
-    assert_eq!(parameters.len(), 5);
+    assert_eq!(parameters.len(), 6);
     let parameter_names = parameters
         .iter()
         .map(|parameter| {
@@ -1142,6 +1307,7 @@ fn account_onboarding_current_state_openapi_is_one_closed_v1_observation() {
         BTreeSet::from([
             "X-Iroha-Account",
             "X-Iroha-Nonce",
+            "X-Iroha-Public-Key",
             "X-Iroha-Signature",
             "X-Iroha-Timestamp-Ms",
             "X-Iroha-Witness",
@@ -3213,6 +3379,59 @@ fn musubi_provider_bundle_attestation_and_exact_release_contract_is_static() {
         Some("#/components/schemas/RegisterMusubiProviderBundleAttestationV1")
     );
 }
+#[test]
+fn transaction_admission_deferral_is_documented_on_admitting_routes() {
+    // Review round 3B, F3: these operations run Core admission before their own checks and
+    // answer 503 `transaction_admission_deferred` with `Retry-After` when it cannot complete.
+    let document = canonical_document();
+    for path in [
+        "/v1/pipeline/transactions/batch",
+        "/v1/sorafs/pin/register",
+        "/v1/multisig/propose",
+        "/v1/multisig/approve",
+        "/v1/multisig/cancel",
+        "/v1/contracts/call/multisig/propose",
+        "/v1/contracts/call/multisig/approve",
+        "/v1/accounts/recovery/propose",
+        "/v1/accounts/recovery/approve",
+        "/v1/accounts/recovery/cancel",
+        "/v1/accounts/recovery/finalize",
+        "/v1/accounts/recovery/policy/set",
+    ] {
+        let responses = openapi_operation(&document, path, "post")
+            .get("responses")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("POST {path} responses"));
+        let deferred = responses
+            .get("503")
+            .unwrap_or_else(|| panic!("POST {path} documents 503"));
+        assert!(
+            deferred["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("transaction_admission_deferred")),
+            "POST {path} names the deferral code"
+        );
+        assert_eq!(
+            deferred["headers"]["Retry-After"]["schema"]["type"].as_str(),
+            Some("integer"),
+            "POST {path} Retry-After"
+        );
+        assert_eq!(
+            deferred["content"]["application/json"]["schema"]["$ref"].as_str(),
+            Some("#/components/schemas/ErrorEnvelope"),
+            "POST {path} envelope"
+        );
+        // The deferral sends no reject code; the header names only the route's other
+        // unavailability, so it publishes no closed list that could include the deferral.
+        assert!(
+            response_documents_reject_code(responses, "503")
+                && deferred["headers"]["x-iroha-reject-code"]["schema"]
+                    .get("enum")
+                    .is_none(),
+            "POST {path} reject code is open and excludes the deferral"
+        );
+    }
+}
 // The shared typed contract macros must precede every lexical consumer.
 include!("tests/sorafs_contracts.rs");
 include!("tests/sorafs_publication_contracts.rs");
@@ -3233,6 +3452,7 @@ include!("tests/sorafs_pop_contracts.rs");
 include!("tests/vpn_da.rs");
 include!("tests/sumeragi_lanes_contract.rs");
 mod catalog_and_contracts;
+mod role_lifecycle_contracts;
 mod sccp_native_contract;
 
 #[test]

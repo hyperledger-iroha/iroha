@@ -776,7 +776,13 @@ impl<V> ProductionPublicationRuntimeV1<V> {
         let response = self
             .http
             .coordinate_storage(&self.storage_coordinator_url, &coordination_request)
-            .map_err(map_transport_error)?;
+            .map_err(|error| {
+                if error.is_operation_busy() {
+                    PublicationBackendError::pending_native_operation()
+                } else {
+                    map_transport_error(error)
+                }
+            })?;
         if response.archive.registration_projection()
             != registered.archive.registration_projection()
         {
@@ -1696,7 +1702,13 @@ impl<V: PublicationCleanPackageValidatorV1> PublicationRuntimeServicesV1
         let response = self
             .http
             .readback_provider(&gateway.readback, &readback_request)
-            .map_err(map_transport_error)?;
+            .map_err(|error| {
+                if error.is_operation_busy() {
+                    PublicationBackendError::pending_native_operation()
+                } else {
+                    map_transport_error(error)
+                }
+            })?;
         Ok(PublicationReadbackEvidenceV1 {
             provider: response.provider,
             location_id: response.location_id,
@@ -2661,6 +2673,10 @@ private_key = "{}"
     ) -> SignedTransaction {
         let signer = KeyPair::try_from_seed(vec![signer_seed; 32], Algorithm::Ed25519)
             .expect("provider checkpoint signer");
+        // The publication authority is the account of the 0x51 fixture key
+        // (`write_client_config`); a different `signer_seed` signs outside it.
+        let publisher = KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519)
+            .expect("publication authority key");
         let mut builder = TransactionBuilder::new(
             request.network_id(),
             request.publisher.clone(),
@@ -2670,7 +2686,9 @@ private_key = "{}"
         builder.set_creation_time(Duration::from_millis(1_000));
         let signature = Signature::try_new(signer.private_key(), &builder.payload_hash_bytes())
             .expect("sign provider checkpoint transaction payload");
-        builder.build_with_signature(signature)
+        builder
+            .try_build_with_signature(signature, publisher.public_key())
+            .expect("the publication authority is the account of its fixture key")
     }
     #[test]
     fn provider_attestation_checkpoint_decode_limits_admit_maximum_approval_set() {

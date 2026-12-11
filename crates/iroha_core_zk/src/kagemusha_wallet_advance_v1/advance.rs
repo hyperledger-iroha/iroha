@@ -52,6 +52,7 @@ use super::{
         KagemushaWalletCompletionExpectationV1, KagemushaWalletCompletionFrameV1,
         kagemusha_wallet_load_completion_v1, kagemusha_wallet_stage_completion_v1,
     },
+    decode_resource::read_model,
     layout::{
         KAGEMUSHA_WALLET_BALLAST_NAME_V1, KagemushaWalletCustodyDirV1, KagemushaWalletSlotIdV1,
         kagemusha_wallet_fixed_name_v1, kagemusha_wallet_list_dir_v1,
@@ -207,6 +208,28 @@ impl KagemushaWalletAdvanceCapsuleV1 for KagemushaWalletRecoveryCapsuleV1 {
 // Package. Its Coordinator authenticates source maps and re-derives the frozen successor
 // before calling Advance; this provider interface owns the durable signing boundary.
 pub trait KagemushaWalletTransitionOwnerV1<C, R> {
+    /// Recheck live controls after capacity reservation and before any durable
+    /// successor selection. Recovery never repeats this pre-selection gate.
+    /// Existing owners perform their fresh checks in their coordinator.
+    ///
+    /// # Errors
+    /// Rejects an operation whose live controls no longer permit selection.
+    fn before_selection(&self, _capsule: &C) -> Result<(), KagemushaWalletProviderErrorV1> {
+        Ok(())
+    }
+    /// Verify any protected debit evidence at the durable, anchored Selected marker, including
+    /// recovery with a completion already staged. A failure keeps the debit pending.
+    ///
+    /// # Errors
+    /// Refuses an owner whose protected evidence cannot authenticate this selected capsule.
+    fn require_selected(
+        &self,
+        _capsule: &C,
+        _marker: &KagemushaWalletMarkerRecordV1,
+    ) -> Result<(), KagemushaWalletProviderErrorV1> {
+        Ok(())
+    }
+
     /// Exact `receipt-body` transcript for `capsule` whose frame digest is `capsule_digest`.
     ///
     /// # Errors
@@ -365,6 +388,25 @@ pub(super) enum FinishedV1<R> {
     Stalled(KagemushaWalletProviderErrorV1),
 }
 
+/// Only completed invalid input becomes NotPerformed; unfinished local reads stay retryable.
+enum RequestValidationErrorV1 {
+    NotPerformed(KagemushaWalletNotPerformedV1),
+    Provider(KagemushaWalletProviderErrorV1),
+}
+impl From<KagemushaWalletNotPerformedV1> for RequestValidationErrorV1 {
+    fn from(reason: KagemushaWalletNotPerformedV1) -> Self {
+        Self::NotPerformed(reason)
+    }
+}
+impl RequestValidationErrorV1 {
+    fn project(error: KagemushaWalletProviderErrorV1, field: &'static str) -> Self {
+        match error {
+            error @ KagemushaWalletProviderErrorV1::DecodeResource(_) => Self::Provider(error),
+            _ => Self::NotPerformed(invalid(field)),
+        }
+    }
+}
+
 fn invalid(field: &'static str) -> KagemushaWalletNotPerformedV1 {
     KagemushaWalletNotPerformedV1::Invalid { field }
 }
@@ -402,9 +444,22 @@ where
         owner: &dyn KagemushaWalletTransitionOwnerV1<C, R>,
         request: &KagemushaWalletAdvanceRequestV1<C>,
     ) -> Result<KagemushaWalletAdvanceOutcomeV1<R>, KagemushaWalletProviderErrorV1> {
+        self.advance_with_local_policy(slot, owner, owner, request, |_| Ok(()))
+    }
+
+    /// Evaluate newly installed local policy only for a fresh selection, after retained
+    /// outcomes and stale requests have been resolved, inside the exclusive provider.
+    pub(crate) fn advance_with_local_policy(
+        &mut self,
+        slot: &KagemushaWalletSlotIdV1,
+        incumbent: &dyn KagemushaWalletTransitionOwnerV1<C, R>,
+        owner: &dyn KagemushaWalletTransitionOwnerV1<C, R>,
+        request: &KagemushaWalletAdvanceRequestV1<C>,
+        check: impl FnOnce(&mut Self) -> Result<(), KagemushaWalletProviderErrorV1>,
+    ) -> Result<KagemushaWalletAdvanceOutcomeV1<R>, KagemushaWalletProviderErrorV1> {
         let operation_id = request.operation_id;
         // A0.
-        let current = match self.reconcile_slot(slot, Some(owner))? {
+        let current = match self.reconcile_slot(slot, Some(incumbent))? {
             KagemushaWalletSlotStatusV1::Enrollment(record)
             | KagemushaWalletSlotStatusV1::Released(record) => record,
             KagemushaWalletSlotStatusV1::Pending(record) => {
@@ -453,7 +508,10 @@ where
             owner,
         ) {
             Ok(validated) => validated,
-            Err(reason) => return Ok(KagemushaWalletAdvanceOutcomeV1::NotPerformed(reason)),
+            Err(RequestValidationErrorV1::NotPerformed(reason)) => {
+                return Ok(KagemushaWalletAdvanceOutcomeV1::NotPerformed(reason));
+            }
+            Err(RequestValidationErrorV1::Provider(error)) => return Err(error),
         };
         let durable = self
             .cache
@@ -471,6 +529,8 @@ where
                 KagemushaWalletNotPerformedV1::CapacityWait,
             ));
         }
+        check(self)?;
+        owner.before_selection(&request.capsule)?;
         // A4-A12: the slot is unverified until a release re-caches it.
         self.poison(slot);
         self.commit(
@@ -497,7 +557,50 @@ where
         slot: &KagemushaWalletSlotIdV1,
         operation_id: &[u8; 32],
     ) -> Result<KagemushaWalletLookupV1<R>, KagemushaWalletProviderErrorV1> {
-        let answer = self.lookup_answer(slot, operation_id)?;
+        self.lookup_reconciling(slot, operation_id, None)
+    }
+
+    /// Read retained outputs under the exact Released marker signed into a restricted account
+    /// challenge. A changed or restored source requires a new authenticated session. No transition
+    /// owner is available here, so a recovered read can never dispatch a receipt signature.
+    pub(crate) fn lookup_after_completion_loss(
+        &mut self,
+        slot: &KagemushaWalletSlotIdV1,
+        expected_marker: &[u8; 32],
+        operation_id: &[u8; 32],
+    ) -> Result<KagemushaWalletLookupV1<R>, KagemushaWalletProviderErrorV1> {
+        let super::OutputSourceV1::ReleasedWithoutCompletion(record) = self.output_source(slot)?
+        else {
+            return Err(KagemushaWalletProviderErrorV1::Invalid {
+                field: "output recovery source changed",
+            });
+        };
+        if record.marker_file_digest() != expected_marker {
+            return Err(KagemushaWalletProviderErrorV1::Invalid {
+                field: "output recovery marker changed",
+            });
+        }
+        let answer = if record
+            .head()
+            .is_some_and(|(_, current, _)| current == *operation_id)
+        {
+            KagemushaWalletLookupV1::DeliveryDataLoss
+        } else {
+            self.lookup_older(slot, &record, operation_id)?
+        };
+        self.require_storage()?;
+        Ok(answer)
+    }
+
+    /// Resolve an output while optionally finishing a selected operation with its Native owner.
+    /// Reconciliation and exact-byte lookup share the same delivery-loss classification.
+    pub(crate) fn lookup_reconciling(
+        &mut self,
+        slot: &KagemushaWalletSlotIdV1,
+        operation_id: &[u8; 32],
+        owner: Option<&dyn KagemushaWalletTransitionOwnerV1<C, R>>,
+    ) -> Result<KagemushaWalletLookupV1<R>, KagemushaWalletProviderErrorV1> {
+        let answer = self.lookup_answer(slot, operation_id, owner)?;
         self.require_storage()?;
         Ok(answer)
     }
@@ -507,8 +610,9 @@ where
         &mut self,
         slot: &KagemushaWalletSlotIdV1,
         operation_id: &[u8; 32],
+        owner: Option<&dyn KagemushaWalletTransitionOwnerV1<C, R>>,
     ) -> Result<KagemushaWalletLookupV1<R>, KagemushaWalletProviderErrorV1> {
-        let status = match self.reconcile_slot(slot, None) {
+        let status = match self.reconcile_slot(slot, owner) {
             Ok(status) => status,
             Err(KagemushaWalletProviderErrorV1::LostCustody(
                 KagemushaWalletLostCustodyV1::CompletionLost,
@@ -742,14 +846,14 @@ where
         capsule_digest: &[u8; 32],
         boot: &Result<[u8; 32], KagemushaWalletUnavailableV1>,
         owner: &dyn KagemushaWalletTransitionOwnerV1<C, R>,
-    ) -> Result<(KagemushaWalletMarkerRecordV1, Vec<u8>), KagemushaWalletNotPerformedV1> {
+    ) -> Result<(KagemushaWalletMarkerRecordV1, Vec<u8>), RequestValidationErrorV1> {
         if KagemushaWalletExpectedHeadV1::of(current) != Some(request.expected) {
-            return Err(KagemushaWalletNotPerformedV1::StaleHead);
+            return Err(KagemushaWalletNotPerformedV1::StaleHead.into());
         }
         let capsule = &request.capsule;
         let state = capsule
             .head_marker_state()
-            .map_err(|_| invalid("capsule"))?;
+            .map_err(|error| RequestValidationErrorV1::project(error, "capsule"))?;
         let KagemushaWalletMarkerStateV1::Head {
             operation_id,
             head,
@@ -757,16 +861,16 @@ where
             ..
         } = state
         else {
-            return Err(invalid("capsule.head"));
+            return Err(invalid("capsule.head").into());
         };
         if state_capsule_digest != *capsule_digest {
-            return Err(invalid("capsule.digest"));
+            return Err(invalid("capsule.digest").into());
         }
         if request.operation_id != operation_id || capsule.operation_id() != operation_id {
-            return Err(invalid("operation_id"));
+            return Err(invalid("operation_id").into());
         }
         if request.new_head != head {
-            return Err(invalid("new_head"));
+            return Err(invalid("new_head").into());
         }
         // For Send, Unload and Retiring, the native Coordinator requires the source-selected
         // durable fold of this expected head and exact equality with capsule Ω(pred) before
@@ -774,9 +878,9 @@ where
         // them. Advance independently binds the capsule to the currently selected head below.
         let bound = capsule
             .bound_proof_digest()
-            .map_err(|_| invalid("proof_digest"))?;
+            .map_err(|error| RequestValidationErrorV1::project(error, "proof_digest"))?;
         if request.proof_digest != bound {
-            return Err(invalid("proof_digest"));
+            return Err(invalid("proof_digest").into());
         }
         let linked = match current.phase() {
             KagemushaWalletMarkerPhaseV1::Enrollment => {
@@ -789,20 +893,23 @@ where
             }
         };
         if !linked {
-            return Err(invalid("capsule.predecessor"));
+            return Err(invalid("capsule.predecessor").into());
         }
         // What is staged must be readable under the marker's binding in every later reconcile.
-        C::decode_frame(frame, &C::marker_binding(current.marker()))
-            .map_err(|_| invalid("capsule.binding"))?;
+        read_model(
+            || C::decode_frame(frame, &C::marker_binding(current.marker())),
+            "capsule.binding",
+        )
+        .map_err(|error| RequestValidationErrorV1::project(error, "capsule.binding"))?;
         let selected = current
             .select(state, kagemusha_wallet_boot_stamp_v1(boot))
             .map_err(|_| invalid("capsule.successor"))?;
         capsule
             .require_marker(selected.marker())
-            .map_err(|_| invalid("capsule.marker"))?;
+            .map_err(|error| RequestValidationErrorV1::project(error, "capsule.marker"))?;
         let receipt_body = owner
             .receipt_body(capsule, capsule_digest)
-            .map_err(|_| invalid("receipt_body"))?;
+            .map_err(|error| RequestValidationErrorV1::project(error, "receipt_body"))?;
         Ok((selected, receipt_body))
     }
 
@@ -989,6 +1096,9 @@ where
             });
         }
         let record = selected.record();
+        if let Err(error) = owner.require_selected(capsule, record) {
+            return Ok(FinishedV1::Stalled(error));
+        }
         let binding = R::marker_binding(record.marker());
         let expectation = KagemushaWalletCompletionExpectationV1::Selected {
             selected_generation: capability.generation(),

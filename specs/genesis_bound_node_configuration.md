@@ -1,7 +1,16 @@
 # Genesis-bound node configuration
 
 Status: proposal for owner decision (2026-10-29). Step 1, the field-level
-mismatch diagnostic, is implemented; G1 and G2 below are not.
+mismatch diagnostic, is implemented. The `[settlement.router]` section and the
+validity keys of `[content]` are removed from the node schema (owner decision
+of 2026-11-11) and their values are protocol constants until a governed change
+set activates the typed parameters `content_policy_v1` and
+`settlement_router_policy_v1` (implemented, see "Frozen-baseline constraint on
+G2"). The `[nexus.uploaded_models]` section and the two DA ingest quota
+ceilings of `[nexus.da]` are removed the same way, until a change set
+activates `nexus_quota_policy_v1`. G1 and the other typed parameters of G2 are
+not implemented. G2 as first written is superseded by the frozen-baseline
+constraint below.
 
 ## Problem
 
@@ -41,6 +50,22 @@ them; the digests read their committed value or protocol default.
 `[pipeline]`, `[zk]` and `[fraud_monitoring]` keep only node-local resources, so
 they can no longer cause a genesis policy mismatch.
 
+## What is fixed by the protocol
+
+These values have no node key and no committed parameter. The digests hash the
+protocol constant, which equals the former `iroha_config` default.
+
+| Family | Fixed value | Census entry |
+| --- | --- | --- |
+| Settlement router inputs | former `[settlement.router]` defaults, until a change set activates `settlement_router_policy_v1` | `cfg.settlement_router` (done) |
+| Content-bundle limits and defaults | former `[content]` defaults, until a change set activates `content_policy_v1` | `cfg.content` (done) |
+| Uploaded-model ceilings and per-account DA ingest quotas | former `[nexus.uploaded_models]` and `[nexus.da]` quota defaults, until a change set activates `nexus_quota_policy_v1` | `cfg.nexus.bounds` (done) |
+| Content publisher allow-list | empty: publishing is the executor's admission decision | `cfg.content` (done) |
+| Content default read authorization mode | `Public`: a bundle manifest states any other mode | `cfg.content` (done) |
+
+The node schema has no `[settlement]` section, and `[content]` keeps gateway
+resources only.
+
 ## What a node file still restates
 
 ### Nexus/AMX context (G1 scope)
@@ -59,7 +84,7 @@ named by `nexus_amx_context_fields_v1`:
 | `[nexus.fusion]` | `floor_teu`, `exit_teu`, `observation_slots`, `max_window_slots` |
 | `[nexus.autoscale]` | `enabled`, `min_lane_id`, `max_lane_id_exclusive`, `target_block_ms`, `scale_out_latency_ratio`, `scale_in_latency_ratio`, `scale_out_utilization_ratio`, `scale_in_utilization_ratio`, `scale_out_window_blocks`, `scale_in_window_blocks`, `cooldown_blocks`, `per_lane_target_tps` |
 | `[nexus.commit]` | `window_slots` |
-| `[nexus.da]` | `q_in_slot_total`, `q_in_slot_per_ds_min`, `sample_size_base`, `sample_size_max`, `threshold_base`, `per_attester_shards`, `ingest_quota_window_blocks`, `ingest_quota_max_count_per_account`, `ingest_quota_max_bytes_per_account` |
+| `[nexus.da]` | `q_in_slot_total`, `q_in_slot_per_ds_min`, `sample_size_base`, `sample_size_max`, `threshold_base`, `per_attester_shards`, `ingest_quota_window_blocks` |
 | `[nexus.da.audit]` | `sample_size`, `window_count`, `interval_ms` |
 | `[nexus.da.recovery]` | `request_timeout_ms` |
 | `[nexus.da.rotation]` | `max_hits_per_window`, `window_slots`, `seed_tag`, `latency_decay` |
@@ -67,7 +92,11 @@ named by `nexus_amx_context_fields_v1`:
 The context also holds protocol-fixed projection versions and reserved autoscale
 metadata, which are not editable node configuration, and values genesis execution fixes (root fee policy,
 committed AMX budgets, public-lane validators, lane lineage, autoscale
-transition height). Execution recomputes those; no node file sets them.
+transition height). Execution recomputes those; no node file sets them. Its two
+DA ingest quota ceilings (`nexus.da.ingest_quota_max_count_per_account`,
+`nexus.da.ingest_quota_max_bytes_per_account`) keep their signed first-release
+values (`NexusConsensusQuotaSlotsV1::FROZEN`); the quotas a chain applies are
+its committed `nexus_quota_policy_v1` or that policy's protocol default.
 
 ### Execution policy outside the context (G2 scope)
 
@@ -78,15 +107,16 @@ counts are fields in that catalog.
 | --- | --- | --- |
 | `[gov]` | 88 (`governance.*`) | `cfg.governance` |
 | `[oracle]` | 29 (`oracle.*`) | `cfg.oracle` |
-| `[content]` | 11 (`content.*`) | `cfg.content` |
-| `[settlement.router]` | 7 (`settlement.router.*`) | `cfg.settlement_router` |
 | `[nexus.endorsement]` | `committee_keys`, `quorum` | `cfg.nexus.policy` |
 | `[nexus.governance]` | `default_module`, `modules` | `cfg.nexus.policy` |
 | `[nexus.hf_shared_leases]` | `drain_grace` | `cfg.nexus.policy` |
-| `[nexus.uploaded_models]` | `max_plaintext_bytes_per_model`, `max_chunk_count_per_model` | `cfg.nexus.bounds` |
-| `[nexus.atomic_private_settlement]` | 15 (policy and bounds) | `cfg.nexus.policy`, `cfg.nexus.bounds`, `cfg.nexus.settlement_activation` |
 | `[nexus.compliance]` | `enabled`, `audit_only`, loaded policy-set digest | `cfg.nexus.policy` |
 | `[nexus.registry]` | loaded lane-manifest policy-set digest | `cfg.nexus.policy` |
+
+The Nexus consensus-policy preimage still carries the atomic private-settlement
+and uploaded-model and DA ingest quota slots, at their frozen first-release
+values; no node file restates them. Private-settlement validity is the
+committed privacy policy, and the quotas are `nexus_quota_policy_v1`.
 
 ## Step 1: field-level diagnostics (implemented)
 
@@ -186,6 +216,163 @@ A chain that fails the rule needs a new genesis. Keeping a node-configuration
 source for chains without the parameters would be a second source per fact and
 a compatibility path, which the first release prohibits.
 
+## Frozen-baseline constraint on G2 (2026-11-11)
+
+A root that runs the live-upgrade foundation executes its frozen baseline
+unchanged (`specs/live_runtime_upgrades.md` §1.1, §4). Recognizing a new typed
+custom parameter is new behaviour: a `CanSetParameters` holder can submit
+`SetParameter` for any unreserved custom identifier, the baseline stores it
+without interpretation, and a binary that validated or applied it would disagree
+with one that does not while both execute the same selection. Two rules follow.
+
+1. A G2 parameter is published by a release addition and activated by a governed
+   change set. Until the root's selection activates it, every binary stores the
+   identifier opaquely, and validation, restore, projection, the State cells, the
+   digests and the executor-migration ownership list all ignore it. The checkpoint
+   policy of the lifecycle addition is the pattern
+   (`crates/iroha_core/src/runtime/checkpoint.rs`, `admit_parameter`). Activation
+   defines what happens to a value stored before it.
+2. Adoption is never a reset. The paragraphs above that tie Taira's adoption to a
+   public reset and prescribe a new genesis for a chain that fails the rule are
+   superseded: such a chain adopts by change set, with the addition's activation
+   installing the values its signed genesis bound.
+
+Removing a node key and fixing its value at the former default is not new
+behaviour for a chain whose configuration never set the key: both binaries
+compute the same results, and the digest and State-cell terms keep their bytes.
+`[settlement.router]`, the `[content]` validity keys, `[nexus.uploaded_models]`
+and the two DA ingest quota ceilings of `[nexus.da]` were removed this way.
+Neither `configs/soranexus/nexus/config.toml` (Minamoto) nor
+`configs/soranexus/taira/config.toml` sets one; a chain whose signed genesis
+bound another value fails its genesis policy check at startup, and a validator
+file that still names a removed key fails to load.
+
+### Implemented: content limits and router inputs
+
+`content_policy_v1` (`iroha_data_model::content_policy::ContentPolicyV1`) and
+`settlement_router_policy_v1`
+(`iroha_data_model::settlement_router_policy::SettlementRouterPolicyV1`)
+follow rule 1.
+
+- **Publication.** The release catalog publishes one Parameter definition per
+  parameter: its identifier, the Norito schema of the typed record and the
+  canonical bytes of its protocol default
+  (`crates/iroha_core/src/runtime/catalog/parameters.rs`). Nothing else is
+  published for it, so the definition activates from every selection a root
+  may run, Taira's included. `draft_addition` drafts the change set under the
+  module name `iroha.parameter.content_and_router_policy.v1`.
+- **Recognition** (`crates/iroha_core/src/runtime/committed_policy.rs`). A root
+  recognizes a parameter while its definition is active and no `Disabled`
+  restriction names it. Nothing stores recognition: every reader derives it
+  from the selection and parameters version it reads (block construction, views,
+  `State::content_snapshot` and `settlement_snapshot`, the State execution-policy
+  digest, and each side of the `state.content` and `state.settlement` cells), so
+  restore, snapshots and the undo side of a cell need no further rule. A root
+  that does not recognize a parameter decodes nothing and applies the protocol
+  constants.
+- **Values stored before activation.** The change set that makes a parameter
+  recognized (activation, or lifting its `Disabled` restriction) writes the
+  definition's initial value over whatever the root stored while the identifier
+  was opaque, so such a value never becomes policy. The initial value is the
+  protocol default, which equals the constants, so activation changes no
+  committed byte. For these two parameters the values a signed genesis bound
+  (rule 2) are those constants on every tracked network, so the initial value
+  is also what rule 2 requires.
+- **Recognized.** `SetParameter` admits only a valid policy, executor
+  reconciliation can neither declare, replace nor retire the parameter, and a
+  value committed in block N governs block N + 1 on, like every committed
+  policy.
+- **Retirement.** Block construction freezes policy before block start applies
+  the height's change sets, so a change set that stops recognizing a parameter
+  (a `Disabled` restriction or deactivation) lapses unless the committed value
+  equals the initial value. That keeps its own block, like every later one, at
+  the constants the successor selection requires (`live_runtime_upgrades.md`
+  §6, "Scheduling"); governance sets the value back first. §7.1 defines the
+  other restrictions for interfaces and implementations only; they do not
+  change a parameter.
+- **Local refusal.** Writing the initial value goes through the funded
+  parameter owner. A finite-pool refusal stays a local storage refusal the node
+  retries; any other refusal is a release defect and stops the node at that
+  height. Neither turns an activation into a lapse.
+
+### Implemented: uploaded-model and DA ingest quotas
+
+`nexus_quota_policy_v1` (`iroha_data_model::nexus_quota_policy::NexusQuotaPolicyV1`)
+carries the plaintext-byte and chunk ceilings of one uploaded-model bundle and
+the count and byte ceilings of one account's DA ingests in a quota window. It
+follows rule 1 exactly as the two parameters above: the release publishes its
+Parameter definition beside theirs, the change set drafted under the same
+module activates whichever of the three a root does not recognize yet, and
+recognition, the initial value, admission and retirement follow the same rules.
+Validation refuses a zero DA ceiling; a zero uploaded-model ceiling refuses
+every bundle.
+
+- **Freezing.** Block construction freezes the quotas of the predecessor with
+  the other construction inputs (`StaticExecutionPolicy::nexus_quotas`).
+  Uploaded-model registration and DA ingest staging read that value; static
+  block validation reads the value of the State the block builds on, the
+  predecessor's selection and parameters for a same-height replacement
+  (`StateQueryView::nexus_quotas_for_validation`).
+- **Signed commitments.** The Nexus consensus-policy preimage, its State
+  encoding and the Nexus/AMX context keep the four quota slots at their
+  first-release values (`NexusConsensusQuotaSlotsV1::FROZEN` in
+  `iroha_config`), as the atomic private-settlement slots already are. The
+  execution-policy digest, the `state.nexus` cell and the signed context
+  therefore never move with a governed quota change, and the protocol default
+  equals the frozen slots, so a chain that never set a quota key keeps every
+  signed byte.
+- **Node configuration.** The node schema has no `[nexus.uploaded_models]`
+  section, and `[nexus.da]` keeps only `ingest_quota_window_blocks`, which the
+  consensus-policy digest still binds.
+
+### Implemented: content publishers
+
+The deleted `[content]` publisher allow-list became an executor permission
+(owner decision of 2026-11-11). Recognizing a new permission name is new
+behaviour too, so `CanPublishContentBundle`
+(`iroha_executor_data_model::permission::content`) follows rule 1 the same way
+(`crates/iroha_core/src/runtime/content_publish_permission.rs`).
+
+- **Publication.** The release catalog publishes one Permission definition for
+  it, outside `INITIAL_EXECUTOR_PERMISSION_NAMES`, so the frozen baseline's
+  inventory is unchanged. Nothing else is published for it: `iroha.grant` and
+  `iroha.revoke` keep whichever implementation the root selected, the
+  restricted-read successor included, and each reaches the same Initial rule
+  for this name. `draft_addition` drafts the change set under the module name
+  `iroha.permission.content_publish.v1`.
+- **Recognition.** Every reader derives it from the selection it executes. A
+  root that has not selected the definition executes exactly as the frozen
+  baseline does: the Initial executor admits `PublishContentBundle` and
+  `RetireContentBundle` in genesis only. A root that selected it also admits,
+  after genesis, publishing by an account holding the exact unit permission
+  directly while no restriction of any kind names the definition, and
+  retirement by the bundle's creator.
+- **Grants.** On a root that selected the definition, the permission is a
+  direct account grant, the deleted allow-list one entry per account. No role
+  carries it: Core refuses to put it in a role for every executor, so only its
+  issuer confers it. Only a `CanSetParameters` holder grants or revokes it; a
+  holder cannot delegate it and may renounce its own grant. Any restriction
+  (`live_runtime_upgrades.md` §7.1, Permissions) refuses new grants and keeps
+  revocation, so the grant set only shrinks while it lasts.
+- **Activation.** A change set that activates the definition lapses while any
+  account or role holds a permission of this name, so a token granted under
+  the baseline's rules never becomes publishing authority.
+- **Retirement.** A change set that retires the definition lapses while any
+  account or role holds it, or while any content bundle published after
+  genesis remains, expired ones included. Retiring returns
+  `RetireContentBundle` to the baseline's genesis-only rule and nothing prunes
+  expired bundles, so such a bundle would lose its only removal path; a grant
+  left behind would be an unknown token that blocks a later activation.
+  Governance keeps the definition restricted until both clear.
+- **Cleanup.** While the definition is selected, revoking a held direct grant
+  and retiring a bundle published after genesis run as completion work under
+  closed admission and completion-only. A change set that would leave
+  `iroha.revoke` unbound or disabled lapses while a direct grant remains, and
+  one that would do so to `RetireContentBundle` lapses while such a bundle
+  remains. Nothing else waits for them: they pin no completion closure, so a
+  rebinding of either instruction, a kernel or profile change and an executor
+  replacement proceed.
+
 ## Alternatives not proposed
 
 - Publish execution-policy and Nexus-policy preimages and invert them into
@@ -204,7 +391,7 @@ a compatibility path, which the first release prohibits.
 ## Decisions requested
 
 1. Adopt G1, including removal of the G1 keys from the `iroha3d` node schema.
-2. Adopt G2 as the completion of F.4 for `[gov]`, `[oracle]`, `[content]`,
-   `[settlement.router]` and the Nexus service rows.
+2. Adopt G2, under the frozen-baseline constraint, as the completion of F.4
+   for `[gov]`, `[oracle]` and the Nexus service rows.
 3. Tie Taira's G2 adoption to its next public reset.
 4. Approve the Minamoto recomputation test as the G2 activation gate.

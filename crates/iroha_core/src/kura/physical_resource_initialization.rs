@@ -1,15 +1,23 @@
 // Included at Kura module scope. Preparation/re-audit only; never a scrape path.
 
-const PHYSICAL_RESOURCE_OWNED_TREE_NAMES: [&str; 4] = [
+const PHYSICAL_RESOURCE_OWNED_TREE_NAMES: [&str; 5] = [
     "blocks",
     "retired/blocks",
     "retired/lane_geometry",
     fastpq_artifact_store::DIRECTORY,
+    checkpoint_prefix::DIRECTORY,
 ];
+
+/// Number of fixed store-root files declared by `Kura::physical_resource_fixed_root_files`.
+///
+/// The declaration and the scope's exact-shape check share this one count, so a
+/// newly owned root file cannot enter one without the other.
+const PHYSICAL_RESOURCE_FIXED_ROOT_FILE_COUNT: usize = 9;
 
 /// Exact Kura-managed physical scope, excluding delegated consensus stores.
 ///
-/// The total-byte owner enumerates these declared trees, eight fixed root files. In particular,
+/// The total-byte owner enumerates these declared trees and the
+/// `PHYSICAL_RESOURCE_FIXED_ROOT_FILE_COUNT` fixed root files. In particular,
 /// Consensus WAL/body/certificate files have independent writers and
 /// are not part of this inventory. The `.kura.lock` process-control descriptor
 /// is also excluded; it is not a retained data-budget artifact. No entire-store-root
@@ -59,7 +67,9 @@ impl KuraPhysicalResourceScope {
         store_root: &Path,
     ) -> std::result::Result<(), resource_inventory::Unavailable> {
         use resource_inventory::Unavailable as Missing;
-        if self.trees.len() != PHYSICAL_RESOURCE_OWNED_TREE_NAMES.len() || self.files.len() != 8 {
+        if self.trees.len() != PHYSICAL_RESOURCE_OWNED_TREE_NAMES.len()
+            || self.files.len() != PHYSICAL_RESOURCE_FIXED_ROOT_FILE_COUNT
+        {
             return Err(Missing::OwnerMismatch);
         }
         let canonical = |path: &Path| {
@@ -130,7 +140,9 @@ impl Kura {
         PHYSICAL_RESOURCE_OWNED_TREE_NAMES.map(|name| self.store_root.join(name))
     }
 
-    fn physical_resource_fixed_root_files(&self) -> [PathBuf; 8] {
+    fn physical_resource_fixed_root_files(
+        &self,
+    ) -> [PathBuf; PHYSICAL_RESOURCE_FIXED_ROOT_FILE_COUNT] {
         let root = &self.store_root;
         let query = root.join(crate::query::index_status::QueryIndexJournal::JOURNAL_FILE);
         let projection = root.join(crate::query::projection_checkpoint_journal::QueryProjectionCheckpointJournal::JOURNAL_FILE);
@@ -144,6 +156,7 @@ impl Kura {
             geometry.with_extension("norito.restore.tmp"),
             geometry,
             root.join(membership_storage::SEGMENT_NAME),
+            root.join(runtime_boundary::FILE_NAME),
         ]
     }
 
@@ -182,6 +195,7 @@ impl Kura {
             crate::query::index_status::QueryIndexJournal::JOURNAL_FILE,
             crate::query::projection_checkpoint_journal::QueryProjectionCheckpointJournal::JOURNAL_FILE,
             membership_storage::SEGMENT_NAME,
+            runtime_boundary::FILE_NAME,
         ].contains(&stable)
             || (name.starts_with("lane_geometry_journal.norito")
                 && lane_geometry::resource_evidence_file_kind(name).is_some())

@@ -337,8 +337,10 @@ impl BaseFixture {
             .external_transactions()
             .next()
             .unwrap()
-            .authority()
-            .try_signatory()
+            .bound_authority_witness()
+            .expect("the genesis transaction's witness binds its authority")
+            .view()
+            .single_public_key()
             .unwrap()
             .to_string();
         mutate(
@@ -610,6 +612,19 @@ fn genuinely_resigned_application_still_cannot_change_native_genesis_policy_or_a
             .unwrap(),
         "scale",
         Value::from(3u64),
+    );
+    assert!(fixture.load().is_err());
+}
+#[test]
+fn genuinely_resigned_application_cannot_pin_a_key_other_than_the_genesis_authority() {
+    let mut fixture = BaseFixture::new();
+    let other = KeyPair::from_seed(vec![0x5a; 32], Algorithm::Ed25519);
+    mutate(
+        native_installation_mut(&mut fixture.app)
+            .get_mut("consensus")
+            .unwrap(),
+        "genesisPublicKey",
+        Value::String(other.public_key().to_string()),
     );
     assert!(fixture.load().is_err());
 }
@@ -1305,4 +1320,5 @@ fn android_policy_naming_an_unqualified_or_unknown_vendor_adapter_fails_configur
     fixture.load().unwrap();
 }
 
+mod boi_tests;
 mod universal_tests;

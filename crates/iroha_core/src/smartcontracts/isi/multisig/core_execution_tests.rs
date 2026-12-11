@@ -8,8 +8,8 @@ fn multisig_executes_fi_registration_alias_batch_with_uaid_account() {
     assert_multisig_executes_fi_registration_alias_batch(true);
 }
 #[test]
-fn checked_keypair_helper_preserves_default_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+fn checked_keypair_helper_uses_an_admitted_algorithm() {
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
 }
 fn register_account_in_domain(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -436,11 +436,9 @@ fn initial_executor_runs_multisig_flow() {
         .initial_crypto_policy(source)
         .expect("select original signed crypto policy")
         .inspect(Clone::clone);
-    let mut policies = Some(
-        original
-            .initial_policies(source)
-            .expect("select policies from original signed genesis"),
-    );
+    let mut policies = original
+        .initial_policies(source)
+        .expect("select policies from original signed genesis");
     let generation = prepared.state.state_view_generation();
     // The same recorder owns pristine policy installation and the tested instruction.
     let (mut block, recording) = prepared

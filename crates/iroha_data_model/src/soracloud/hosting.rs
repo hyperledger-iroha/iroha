@@ -3367,8 +3367,8 @@ impl SoraServiceAuditEventV1 {
                 .assignment
                 .placement
                 .validator_account_id
-                .try_signatory()
-                != Some(&self.signer)
+                .bind_signer_key(&self.signer)
+                .is_err()
         {
             return Err(invalid_field(
                 "sora service audit event",

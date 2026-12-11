@@ -3,7 +3,10 @@
 //! The HTTP layer persists only encrypted sidecars, authenticates the bundle
 //! sponsor for uploads, binds auditor access to the exact request-signing key,
 //! and returns explicitly allowlisted projections.  It never accepts or emits
-//! auditor plaintext or private note openings.
+//! auditor plaintext or private note openings.  On every shipping route,
+//! proof verification, signing and sidecar reads and writes run on the
+//! blocking pool under node-local in-flight bounds; excess requests are shed
+//! with typed retryable errors.
 
 #[path = "private_settlement_context.rs"]
 mod context;
@@ -16,10 +19,15 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use iroha_core::private_settlement::sidecar_store::{
+    admit_private_settlement_provisional_upload_v1,
+    recheck_private_settlement_provisional_upload_v1,
+};
 use iroha_core::private_settlement::{
     PrivateSettlementAvailabilityErrorV1, PrivateSettlementAvailabilitySignerV1,
-    PrivateSettlementFileSidecarStoreV1, PrivateSettlementPhaseErrorV1,
-    PrivateSettlementPhaseSignerV1, PrivateSettlementReconciliationCandidateV1,
+    PrivateSettlementCommitteeErrorV1, PrivateSettlementFileSidecarStoreV1,
+    PrivateSettlementPhaseErrorV1, PrivateSettlementPhaseSignerV1,
+    PrivateSettlementReconciliationCandidateV1, PrivateSettlementReconciliationOutcomeV1,
     PrivateSettlementRestrictedSidecarV1, PrivateSettlementSidecarLifecycleV1,
     PrivateSettlementSidecarStoreConfigV1, PrivateSettlementSidecarStoreErrorV1,
     PrivateSettlementSidecarStoreOutcomeV1, fetch_private_settlement_auditor_view_v1,
@@ -28,6 +36,7 @@ use iroha_core::private_settlement::{
 use iroha_core::state::{StateReadOnly as _, StorageReadOnly as _, WorldReadOnly as _};
 use iroha_crypto::{Hash, PublicKey};
 use iroha_data_model::{
+    account::AccountId,
     isi::private_settlement::{
         AbortAtomicPrivateSettlementV1, FinalizeAtomicPrivateSettlementV1,
         RegisterAtomicPrivateSettlementPrepareV1,
@@ -55,7 +64,13 @@ use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementPhaseCertificateResponseV1, PrivateSettlementPhaseCertificatesResponseV1,
     PrivateSettlementPhaseVoteResponseV1, PrivateSettlementPrepareVoteRequestV1,
 };
-use std::{str::FromStr as _, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    str::FromStr as _,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Kura-relative owner-only directory for encrypted private-settlement sidecars.
 pub const PRIVATE_SETTLEMENT_SIDECAR_DIRECTORY_V1: &str = "private-settlement-sidecars-v1";
@@ -124,7 +139,192 @@ fn governed_sidecar_store_config_v1(
 ) -> Result<PrivateSettlementSidecarStoreConfigV1, PrivateSettlementSidecarStoreErrorV1> {
     let max_records = usize::try_from(config.sidecar_max_records.get())
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::ConfigurationInvalid)?;
-    PrivateSettlementSidecarStoreConfigV1::new(max_records, config.sidecar_max_total_bytes.get())
+    let max_unbound_records_per_sponsor =
+        usize::try_from(config.sidecar_max_unbound_records_per_sponsor.get())
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::ConfigurationInvalid)?;
+    PrivateSettlementSidecarStoreConfigV1::new(max_records, config.sidecar_max_total_bytes.get())?
+        .with_sponsor_quota(
+            max_unbound_records_per_sponsor,
+            config.sidecar_max_unbound_bytes_per_sponsor.get(),
+        )
+}
+
+/// `Retry-After` seconds for a request shed by [`PrivateSettlementRequestAdmissionV1`].
+const PRIVATE_SETTLEMENT_SHED_RETRY_AFTER_SECONDS_V1: &str = "1";
+
+/// Why a private-settlement request was shed before any blocking work started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateSettlementSheddingV1 {
+    /// Every permit of the request's class is in use on this node.
+    Overloaded,
+    /// The authenticated account already has its whole in-flight share here.
+    AccountBusy,
+}
+
+impl PrivateSettlementSheddingV1 {
+    fn response(self) -> Response {
+        let (status, code) = match self {
+            Self::Overloaded => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_overloaded",
+            ),
+            Self::AccountBusy => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "private_settlement_account_busy",
+            ),
+        };
+        let mut response = error_response(status, code);
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static(PRIVATE_SETTLEMENT_SHED_RETRY_AFTER_SECONDS_V1),
+        );
+        response
+    }
+}
+
+/// Who a private-settlement request is charged to.
+#[derive(Clone, Copy)]
+enum PrivateSettlementPrincipalV1<'a> {
+    /// A canonical-request account: the sponsor routes.
+    Account(&'a AccountId),
+    /// An operator key: the committee-proof and auditor routes.
+    Operator,
+    /// No authentication: the bundle-status route.
+    Public,
+}
+
+/// Node-local in-flight bounds for private-settlement HTTP work.
+///
+/// Every handler that verifies a proof, signs, reads or writes a sidecar
+/// takes one permit before its blocking job starts and holds it until the job
+/// ends, even when the client disconnects. Account, operator and public
+/// requests draw on separate pools of `max_inflight_requests` permits each, so
+/// unauthenticated status polling cannot starve sponsors, committee members or
+/// auditors. One account may hold at most `max_inflight_requests_per_account`
+/// of the account pool. A request that finds no permit is shed at once with a
+/// typed retryable error; nothing queues.
+#[derive(Clone)]
+struct PrivateSettlementRequestAdmissionV1 {
+    accounts: Arc<Semaphore>,
+    operators: Arc<Semaphore>,
+    public: Arc<Semaphore>,
+    max_per_account: usize,
+    inflight_by_account: Arc<Mutex<BTreeMap<AccountId, usize>>>,
+}
+
+impl PrivateSettlementRequestAdmissionV1 {
+    fn new(config: &iroha_config::parameters::actual::NexusAtomicPrivateSettlement) -> Self {
+        let permits = |value: std::num::NonZeroU32| {
+            usize::try_from(value.get())
+                .unwrap_or(usize::MAX)
+                .min(Semaphore::MAX_PERMITS)
+        };
+        let max_inflight = permits(config.max_inflight_requests);
+        Self {
+            accounts: Arc::new(Semaphore::new(max_inflight)),
+            operators: Arc::new(Semaphore::new(max_inflight)),
+            public: Arc::new(Semaphore::new(max_inflight)),
+            max_per_account: permits(config.max_inflight_requests_per_account),
+            inflight_by_account: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    fn admit(
+        &self,
+        principal: PrivateSettlementPrincipalV1<'_>,
+    ) -> Result<PrivateSettlementAdmittedV1, PrivateSettlementSheddingV1> {
+        let pool = match principal {
+            PrivateSettlementPrincipalV1::Account(_) => &self.accounts,
+            PrivateSettlementPrincipalV1::Operator => &self.operators,
+            PrivateSettlementPrincipalV1::Public => &self.public,
+        };
+        let permit = Arc::clone(pool)
+            .try_acquire_owned()
+            .map_err(|_| PrivateSettlementSheddingV1::Overloaded)?;
+        let PrivateSettlementPrincipalV1::Account(account) = principal else {
+            return Ok(PrivateSettlementAdmittedV1 {
+                _account: None,
+                _permit: permit,
+            });
+        };
+        let mut inflight = self
+            .inflight_by_account
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let held = inflight.get(account).copied().unwrap_or(0);
+        if held >= self.max_per_account {
+            return Err(PrivateSettlementSheddingV1::AccountBusy);
+        }
+        inflight.insert(account.clone(), held.saturating_add(1));
+        drop(inflight);
+        Ok(PrivateSettlementAdmittedV1 {
+            _account: Some(PrivateSettlementAccountLeaseV1 {
+                account: account.clone(),
+                inflight_by_account: Arc::clone(&self.inflight_by_account),
+            }),
+            _permit: permit,
+        })
+    }
+}
+
+/// One admitted request: its pool permit and, for accounts, its account lease.
+///
+/// The account lease is declared first so it is released before the permit.
+struct PrivateSettlementAdmittedV1 {
+    _account: Option<PrivateSettlementAccountLeaseV1>,
+    _permit: OwnedSemaphorePermit,
+}
+
+/// One unit of an account's in-flight share; dropping it returns the unit.
+struct PrivateSettlementAccountLeaseV1 {
+    account: AccountId,
+    inflight_by_account: Arc<Mutex<BTreeMap<AccountId, usize>>>,
+}
+
+impl Drop for PrivateSettlementAccountLeaseV1 {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .inflight_by_account
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = inflight.get_mut(&self.account) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                inflight.remove(&self.account);
+            }
+        }
+    }
+}
+
+/// Run admitted work on the blocking pool, off the async executor.
+///
+/// This follows `execute_admitted_blocking_v1` in `privacy_issuance_api.rs`:
+/// the admission guard moves into the worker, so the permit stays held until
+/// the work ends even if the client disconnects and this future is dropped.
+/// A worker that panics or is cancelled answers 503
+/// `private_settlement_service_unavailable`.
+async fn run_admitted_blocking_v1<T, F>(
+    admitted: PrivateSettlementAdmittedV1,
+    work: F,
+) -> Result<T, Response>
+where
+    F: FnOnce() -> Result<T, Response> + Send + 'static,
+    T: Send + 'static,
+{
+    crate::panic_recovery::join_recoverable(crate::panic_recovery::spawn_blocking_recoverable(
+        move || {
+            let output = work();
+            drop(admitted);
+            output
+        },
+    ))
+    .await
+    .unwrap_or_else(|_| {
+        Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "private_settlement_service_unavailable",
+        ))
+    })
 }
 
 /// Route-local durable runtime installed as an Axum extension.
@@ -133,6 +333,7 @@ pub struct PrivateSettlementToriiRuntimeV1 {
     store: Option<Arc<PrivateSettlementFileSidecarStoreV1>>,
     availability_signer: Option<Arc<PrivateSettlementAvailabilitySignerV1>>,
     phase_signer: Option<Arc<PrivateSettlementPhaseSignerV1>>,
+    admission: PrivateSettlementRequestAdmissionV1,
 }
 
 impl PrivateSettlementToriiRuntimeV1 {
@@ -152,11 +353,13 @@ impl PrivateSettlementToriiRuntimeV1 {
     ) -> Result<Self, PrivateSettlementSidecarStoreErrorV1> {
         let nexus = state.nexus_snapshot();
         let config = nexus.atomic_private_settlement;
+        let admission = PrivateSettlementRequestAdmissionV1::new(&config);
         if emergency_fast {
             return Ok(Self {
                 store: None,
                 availability_signer: None,
                 phase_signer: None,
+                admission,
             });
         }
         if availability_signer.is_none() || phase_signer.is_none() {
@@ -171,6 +374,7 @@ impl PrivateSettlementToriiRuntimeV1 {
             store: Some(Arc::new(store)),
             availability_signer,
             phase_signer,
+            admission,
         })
     }
 
@@ -178,9 +382,9 @@ impl PrivateSettlementToriiRuntimeV1 {
         clippy::result_large_err,
         reason = "HTTP rejections retain the complete Axum response at this transport boundary."
     )]
-    fn store(&self) -> Result<&PrivateSettlementFileSidecarStoreV1, Response> {
+    fn store(&self) -> Result<Arc<PrivateSettlementFileSidecarStoreV1>, Response> {
         self.store
-            .as_deref()
+            .clone()
             .ok_or_else(private_settlement_unavailable)
     }
 
@@ -188,9 +392,9 @@ impl PrivateSettlementToriiRuntimeV1 {
         clippy::result_large_err,
         reason = "HTTP rejections retain the complete Axum response at this transport boundary."
     )]
-    fn availability_signer(&self) -> Result<&PrivateSettlementAvailabilitySignerV1, Response> {
+    fn availability_signer(&self) -> Result<Arc<PrivateSettlementAvailabilitySignerV1>, Response> {
         self.availability_signer
-            .as_deref()
+            .clone()
             .ok_or_else(private_settlement_unavailable)
     }
 
@@ -198,10 +402,31 @@ impl PrivateSettlementToriiRuntimeV1 {
         clippy::result_large_err,
         reason = "HTTP rejections retain the complete Axum response at this transport boundary."
     )]
-    fn phase_signer(&self) -> Result<&PrivateSettlementPhaseSignerV1, Response> {
+    fn phase_signer(&self) -> Result<Arc<PrivateSettlementPhaseSignerV1>, Response> {
         self.phase_signer
-            .as_deref()
+            .clone()
             .ok_or_else(private_settlement_unavailable)
+    }
+
+    /// Admit `work` for `principal` and run it on the blocking pool.
+    ///
+    /// A shed request answers 503 `private_settlement_overloaded` or 429
+    /// `private_settlement_account_busy`, both with `Retry-After`, before any
+    /// work starts.
+    async fn run_blocking<T, F>(
+        &self,
+        principal: PrivateSettlementPrincipalV1<'_>,
+        work: F,
+    ) -> Result<T, Response>
+    where
+        F: FnOnce() -> Result<T, Response> + Send + 'static,
+        T: Send + 'static,
+    {
+        let admitted = self
+            .admission
+            .admit(principal)
+            .map_err(PrivateSettlementSheddingV1::response)?;
+        run_admitted_blocking_v1(admitted, work).await
     }
 
     fn reconciliation_store(&self) -> Option<Arc<PrivateSettlementFileSidecarStoreV1>> {
@@ -272,6 +497,24 @@ mod runtime_startup_tests {
                 "Emergency Fast must not create the durable sidecar store"
             );
         }
+    }
+
+    #[test]
+    fn reconciliation_page_job_is_synchronous_and_owns_the_page_read() {
+        // The tick hands this whole function to a blocking worker; it needs no
+        // async runtime, so the page read and the State snapshot never run on
+        // the executor.
+        let state = state();
+        let directory = tempfile::tempdir().expect("temporary sidecar directory");
+        let store_root = directory.path().join("restricted-sidecars");
+        let config = PrivateSettlementSidecarStoreConfigV1::new(4, 1024 * 1024)
+            .expect("bounded sidecar configuration");
+        let store = PrivateSettlementFileSidecarStoreV1::open(&store_root, config)
+            .expect("open empty sidecar store");
+        assert_eq!(
+            reconcile_private_settlement_page_v1(&store, &state, None),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -363,6 +606,255 @@ mod runtime_startup_tests {
 }
 
 #[cfg(test)]
+mod request_admission_tests {
+    use std::num::NonZeroU32;
+
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    use super::*;
+
+    fn admission(max_inflight: u32, per_account: u32) -> PrivateSettlementRequestAdmissionV1 {
+        PrivateSettlementRequestAdmissionV1::new(
+            &iroha_config::parameters::actual::NexusAtomicPrivateSettlement {
+                max_inflight_requests: NonZeroU32::new(max_inflight).expect("non-zero bound"),
+                max_inflight_requests_per_account: NonZeroU32::new(per_account)
+                    .expect("non-zero bound"),
+                ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
+            },
+        )
+    }
+
+    fn account(seed: u8) -> AccountId {
+        AccountId::new(
+            KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        )
+    }
+
+    async fn refusal(response: Response) -> (StatusCode, Option<String>, String) {
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .map(|value| value.to_str().expect("ASCII Retry-After").to_owned());
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("bounded refusal body");
+        let envelope = crate::decode_error_envelope(&body, crate::ResponseFormat::Json)
+            .expect("typed refusal envelope");
+        (status, retry_after, envelope.code().to_owned())
+    }
+
+    #[test]
+    fn one_account_is_capped_while_other_accounts_and_classes_proceed() {
+        let admission = admission(3, 2);
+        let (busy, other) = (account(1), account(2));
+        let first = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&busy))
+            .expect("first request of the busy account");
+        let _second = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&busy))
+            .expect("second request of the busy account");
+        assert_eq!(
+            admission
+                .admit(PrivateSettlementPrincipalV1::Account(&busy))
+                .err(),
+            Some(PrivateSettlementSheddingV1::AccountBusy),
+            "the account's own share is exhausted"
+        );
+        let _other = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&other))
+            .expect("another account proceeds while the first is capped");
+        assert_eq!(
+            admission
+                .admit(PrivateSettlementPrincipalV1::Account(&account(3)))
+                .err(),
+            Some(PrivateSettlementSheddingV1::Overloaded),
+            "the account pool is exhausted"
+        );
+        let _operator = admission
+            .admit(PrivateSettlementPrincipalV1::Operator)
+            .expect("operator requests draw on their own pool");
+        let _public = admission
+            .admit(PrivateSettlementPrincipalV1::Public)
+            .expect("public requests draw on their own pool");
+        drop(first);
+        let _again = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&busy))
+            .expect("a finished request returns its permit and account unit");
+    }
+
+    #[test]
+    fn released_account_units_leave_no_entries_behind() {
+        let admission = admission(4, 2);
+        let sponsor = account(4);
+        let guards = [
+            admission.admit(PrivateSettlementPrincipalV1::Account(&sponsor)),
+            admission.admit(PrivateSettlementPrincipalV1::Account(&sponsor)),
+        ];
+        assert!(guards.iter().all(Result::is_ok));
+        assert_eq!(
+            admission
+                .inflight_by_account
+                .lock()
+                .expect("account map")
+                .get(&sponsor),
+            Some(&2)
+        );
+        drop(guards);
+        assert!(
+            admission
+                .inflight_by_account
+                .lock()
+                .expect("account map")
+                .is_empty(),
+            "the per-account map is bounded by the requests in flight"
+        );
+        assert_eq!(admission.accounts.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn shed_requests_answer_typed_retryable_refusals() {
+        assert_eq!(
+            refusal(PrivateSettlementSheddingV1::Overloaded.response()).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                "private_settlement_overloaded".to_owned()
+            )
+        );
+        assert_eq!(
+            refusal(PrivateSettlementSheddingV1::AccountBusy.response()).await,
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("1".to_owned()),
+                "private_settlement_account_busy".to_owned()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_refusals_keep_their_typed_codes() {
+        assert_eq!(
+            refusal(map_store_error(
+                PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded
+            ))
+            .await,
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                None,
+                "private_settlement_sponsor_quota_exceeded".to_owned()
+            )
+        );
+        assert_eq!(
+            refusal(map_store_error(
+                PrivateSettlementSidecarStoreErrorV1::NotAdmissible
+            ))
+            .await,
+            (
+                StatusCode::FORBIDDEN,
+                None,
+                "private_settlement_upload_not_admissible".to_owned()
+            )
+        );
+        for (inner, status, retry_after, code) in [
+            (
+                PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded,
+                StatusCode::TOO_MANY_REQUESTS,
+                None,
+                "private_settlement_sponsor_quota_exceeded",
+            ),
+            (
+                PrivateSettlementSidecarStoreErrorV1::CapacityExceeded,
+                StatusCode::INSUFFICIENT_STORAGE,
+                None,
+                "private_settlement_capacity_exceeded",
+            ),
+            (
+                PrivateSettlementSidecarStoreErrorV1::Conflict,
+                StatusCode::CONFLICT,
+                None,
+                "private_settlement_conflict",
+            ),
+            (
+                PrivateSettlementSidecarStoreErrorV1::AdmissionPending,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                "private_settlement_admission_pending",
+            ),
+        ] {
+            assert_eq!(
+                refusal(map_store_error(inner)).await,
+                (status, retry_after.clone(), code.to_owned()),
+                "the store refusal keeps its typed code"
+            );
+            assert_eq!(
+                refusal(map_availability_error(
+                    PrivateSettlementAvailabilityErrorV1::AdmissionRefused(inner)
+                ))
+                .await,
+                (status, retry_after, code.to_owned()),
+                "a refusal from persist_and_sign keeps the store's typed code"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_work_holds_its_permit_until_it_ends() {
+        let admission = admission(1, 1);
+        let guard = admission
+            .admit(PrivateSettlementPrincipalV1::Public)
+            .expect("the only public permit");
+        let probe = admission.clone();
+        let during = run_admitted_blocking_v1(guard, move || {
+            Ok(probe.admit(PrivateSettlementPrincipalV1::Public).err())
+        })
+        .await
+        .expect("blocking job completes");
+        assert_eq!(
+            during,
+            Some(PrivateSettlementSheddingV1::Overloaded),
+            "the running job still holds its permit"
+        );
+        assert!(
+            admission
+                .admit(PrivateSettlementPrincipalV1::Public)
+                .is_ok(),
+            "the permit returns when the job ends"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panicking_job_answers_503_and_returns_its_permit() {
+        let admission = admission(1, 1);
+        let sponsor = account(5);
+        let guard = admission
+            .admit(PrivateSettlementPrincipalV1::Account(&sponsor))
+            .expect("the only account permit");
+        let failed = run_admitted_blocking_v1(guard, || -> Result<(), Response> {
+            panic!("injected private-settlement worker panic")
+        })
+        .await
+        .expect_err("a panicking job fails closed");
+        assert_eq!(
+            refusal(failed).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                "private_settlement_service_unavailable".to_owned()
+            )
+        );
+        assert!(
+            admission
+                .admit(PrivateSettlementPrincipalV1::Account(&sponsor))
+                .is_ok(),
+            "the permit and account unit return after a panic"
+        );
+    }
+}
+
+#[cfg(test)]
 mod governed_sidecar_store_config_tests {
     use std::num::{NonZeroU32, NonZeroU64};
 
@@ -389,11 +881,32 @@ mod governed_sidecar_store_config_tests {
             sidecar_max_records: NonZeroU32::new(17).expect("non-zero record bound"),
             sidecar_max_total_bytes: NonZeroU64::new(23 * 1024 * 1024)
                 .expect("non-zero byte bound"),
+            sidecar_max_unbound_records_per_sponsor: NonZeroU32::new(5)
+                .expect("non-zero sponsor record bound"),
+            sidecar_max_unbound_bytes_per_sponsor: NonZeroU64::new(7 * 1024 * 1024)
+                .expect("non-zero sponsor byte bound"),
+            ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
         };
 
         let store = governed_sidecar_store_config_v1(&config).expect("bounded store config");
         assert_eq!(store.max_records(), 17);
         assert_eq!(store.max_total_bytes(), 23 * 1024 * 1024);
+        assert_eq!(store.max_unbound_records_per_sponsor(), 5);
+        assert_eq!(store.max_unbound_bytes_per_sponsor(), 7 * 1024 * 1024);
+    }
+
+    #[test]
+    fn share_retention_must_equal_expiry_plus_the_governed_window() {
+        assert!(retention_is_governed_v1(4_116, 20, 4_096));
+        assert!(!retention_is_governed_v1(4_115, 20, 4_096));
+        assert!(
+            !retention_is_governed_v1(4_117, 20, 4_096),
+            "a longer uploader-chosen custody period is refused"
+        );
+        assert!(
+            !retention_is_governed_v1(u64::MAX, u64::MAX, 1),
+            "an overflowing governed retention admits nothing"
+        );
     }
 
     #[test]
@@ -458,6 +971,44 @@ mod governed_sidecar_store_config_tests {
             10,
             u64::MAX,
         ));
+    }
+
+    #[test]
+    fn late_prepare_certificate_handoff_is_only_a_registered_repair_in_the_commit_window() {
+        use PhaseCertificateHandoffV1::{Ordinary, RegisteredPrepareRepair};
+        let (prepare_deadline, commit_deadline) = (20, 30);
+        // The vote column is the vote routes' rule: no Prepare vote after the
+        // Prepare deadline, although the registered Prepare QC is still handed off.
+        for (phase, height, expected, vote) in [
+            (PrivateSettlementPhaseV1::Prepare, 20, Some(Ordinary), true),
+            (
+                PrivateSettlementPhaseV1::Prepare,
+                21,
+                Some(RegisteredPrepareRepair),
+                false,
+            ),
+            (
+                PrivateSettlementPhaseV1::Prepare,
+                30,
+                Some(RegisteredPrepareRepair),
+                false,
+            ),
+            (PrivateSettlementPhaseV1::Prepare, 31, None, false),
+            (PrivateSettlementPhaseV1::Commit, 20, Some(Ordinary), true),
+            (PrivateSettlementPhaseV1::Commit, 30, Some(Ordinary), true),
+            (PrivateSettlementPhaseV1::Commit, 31, None, false),
+        ] {
+            assert_eq!(
+                phase_certificate_handoff_v1(phase, height, prepare_deadline, commit_deadline),
+                expected,
+                "{phase:?} certificate at height {height}"
+            );
+            assert_eq!(
+                phase_request_within_deadline_v1(phase, height, prepare_deadline, commit_deadline),
+                vote,
+                "{phase:?} vote at height {height}"
+            );
+        }
     }
 
     #[test]
@@ -562,37 +1113,92 @@ mod governed_sidecar_store_config_tests {
         let store = PrivateSettlementFileSidecarStoreV1::open(&store_root, config)
             .expect("open empty sidecar store");
 
-        let removed = reconcile_and_prune_private_settlement_page_v1(&store, Vec::new(), 10)
+        let removed =
+            reconcile_and_prune_private_settlement_page_v1(&store, Vec::new(), 10, |_| {
+                panic!("an empty page takes no new snapshot")
+            })
             .expect("empty reconciliation page still prunes");
 
         assert_eq!(removed, 0);
     }
 }
 
-struct PrivateSettlementReconciliationWorkV1 {
-    payload_digest: Hash,
+/// Committed terminal rows of one bundle at one committed height.
+struct PrivateSettlementCommittedRowsV1 {
+    authoritative_height: u64,
     receipt: Option<iroha_data_model::nexus::PrivateSettlementReceiptV1>,
     abort: Option<iroha_data_model::nexus::PrivateSettlementAbortReceiptV1>,
 }
 
-fn reconcile_and_prune_private_settlement_page_v1(
+struct PrivateSettlementReconciliationWorkV1 {
+    payload_digest: Hash,
+    bundle_id: Hash,
+    receipt: Option<iroha_data_model::nexus::PrivateSettlementReceiptV1>,
+    abort: Option<iroha_data_model::nexus::PrivateSettlementAbortReceiptV1>,
+}
+
+/// Reconcile one page's records against their snapshotted rows, then prune.
+///
+/// A writer can advance a record from a newer committed view between the
+/// page snapshot and its reconciliation; the store then reports a stale
+/// observation and writes nothing. That record is reconciled once more from
+/// `resnapshot`, a new committed view of its bundle's rows. A record still
+/// stale after that stays pending until the next page reaches it. Every
+/// other store refusal stops the reconciler.
+fn reconcile_and_prune_private_settlement_page_v1<R>(
     store: &PrivateSettlementFileSidecarStoreV1,
     work: Vec<PrivateSettlementReconciliationWorkV1>,
     authoritative_height: u64,
-) -> Result<usize, PrivateSettlementReconciliationFailureV1> {
+    mut resnapshot: R,
+) -> Result<usize, PrivateSettlementReconciliationFailureV1>
+where
+    R: FnMut(
+        Hash,
+    )
+        -> Result<PrivateSettlementCommittedRowsV1, PrivateSettlementReconciliationFailureV1>,
+{
     for item in work {
-        store
-            .reconcile_terminal_state(
+        // Committed rows are found by bundle; one naming another final manifest
+        // of the same intent is set aside by the store, not treated as failure.
+        let outcome = store
+            .reconcile_committed_state_v1(
                 item.payload_digest,
                 item.receipt.as_ref(),
                 item.abort.as_ref(),
                 authoritative_height,
             )
             .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
+        if outcome == PrivateSettlementReconciliationOutcomeV1::StaleObservation {
+            let fresh = resnapshot(item.bundle_id)?;
+            store
+                .reconcile_committed_state_v1(
+                    item.payload_digest,
+                    fresh.receipt.as_ref(),
+                    fresh.abort.as_ref(),
+                    fresh.authoritative_height,
+                )
+                .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
+        }
     }
     store
         .prune(authoritative_height)
         .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)
+}
+
+/// Read one bundle's committed terminal rows from a new committed view.
+fn snapshot_private_settlement_committed_rows_v1(
+    state: &iroha_core::state::State,
+    bundle_id: Hash,
+) -> Result<PrivateSettlementCommittedRowsV1, PrivateSettlementReconciliationFailureV1> {
+    let view = state.view();
+    let authoritative_height = u64::try_from(view.height())
+        .map_err(|_| PrivateSettlementReconciliationFailureV1::HeightUnavailable)?;
+    let world = view.world();
+    Ok(PrivateSettlementCommittedRowsV1 {
+        authoritative_height,
+        receipt: world.private_settlement_receipt_v1(&bundle_id).cloned(),
+        abort: world.private_settlement_abort_v1(&bundle_id).copied(),
+    })
 }
 
 fn snapshot_private_settlement_reconciliation_work_v1(
@@ -610,6 +1216,7 @@ fn snapshot_private_settlement_reconciliation_work_v1(
         .into_iter()
         .map(|candidate| PrivateSettlementReconciliationWorkV1 {
             payload_digest: candidate.payload_digest,
+            bundle_id: candidate.bundle_id,
             receipt: world
                 .private_settlement_receipt_v1(&candidate.bundle_id)
                 .cloned(),
@@ -646,34 +1253,47 @@ impl PrivateSettlementReconciliationFailureV1 {
     }
 }
 
+/// One reconciliation page: read it, snapshot committed rows, reconcile and prune.
+///
+/// Every step takes the store mutex or a State view, so the whole page runs on
+/// a blocking worker and never on the async executor.
+fn reconcile_private_settlement_page_v1(
+    store: &PrivateSettlementFileSidecarStoreV1,
+    state: &iroha_core::state::State,
+    cursor: Option<Hash>,
+) -> Result<Option<Hash>, PrivateSettlementReconciliationFailureV1> {
+    let page = store
+        .reconciliation_page(cursor, PRIVATE_SETTLEMENT_RECONCILIATION_PAGE_RECORDS_V1)
+        .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
+    if page.next_cursor.is_some() && page.next_cursor == cursor {
+        return Err(PrivateSettlementReconciliationFailureV1::CursorDidNotAdvance);
+    }
+    let (authoritative_height, work) =
+        snapshot_private_settlement_reconciliation_work_v1(state, page.candidates)?;
+    reconcile_and_prune_private_settlement_page_v1(
+        store,
+        work,
+        authoritative_height,
+        |bundle_id| snapshot_private_settlement_committed_rows_v1(state, bundle_id),
+    )?;
+    Ok(page.next_cursor)
+}
+
 async fn reconcile_private_settlement_finality_tick_v1(
     store: Arc<PrivateSettlementFileSidecarStoreV1>,
     state: Arc<iroha_core::state::State>,
     mut cursor: Option<Hash>,
 ) -> Result<Option<Hash>, PrivateSettlementReconciliationFailureV1> {
     for _ in 0..PRIVATE_SETTLEMENT_RECONCILIATION_MAX_PAGES_PER_TICK_V1 {
-        let page = store
-            .reconciliation_page(cursor, PRIVATE_SETTLEMENT_RECONCILIATION_PAGE_RECORDS_V1)
-            .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
-        if page.next_cursor.is_some() && page.next_cursor == cursor {
-            return Err(PrivateSettlementReconciliationFailureV1::CursorDidNotAdvance);
-        }
-        let (authoritative_height, work) =
-            snapshot_private_settlement_reconciliation_work_v1(&state, page.candidates)?;
         let blocking_store = Arc::clone(&store);
-        crate::panic_recovery::join_recoverable(crate::panic_recovery::spawn_blocking_recoverable(
-            move || {
-                reconcile_and_prune_private_settlement_page_v1(
-                    &blocking_store,
-                    work,
-                    authoritative_height,
-                )
-                .map(|_| ())
-            },
-        ))
+        let blocking_state = Arc::clone(&state);
+        cursor = crate::panic_recovery::join_recoverable(
+            crate::panic_recovery::spawn_blocking_recoverable(move || {
+                reconcile_private_settlement_page_v1(&blocking_store, &blocking_state, cursor)
+            }),
+        )
         .await
         .map_err(|_| PrivateSettlementReconciliationFailureV1::BlockingWorkerFailed)??;
-        cursor = page.next_cursor;
         if cursor.is_none() {
             break;
         }
@@ -740,11 +1360,6 @@ pub fn spawn_private_settlement_finality_reconciliation_v1(
     }))
 }
 
-#[derive(Clone, Debug, crate::json_macros::JsonSerialize)]
-struct PrivateSettlementApiErrorV1 {
-    code: String,
-}
-
 #[cfg(feature = "test-network-private-settlement-route-control")]
 const PRIVATE_SETTLEMENT_TEST_NETWORK_STATE_EVIDENCE_DOMAIN_V1: &[u8] =
     b"iroha:test-network:private-settlement:combined-state-evidence:v1\0";
@@ -797,12 +1412,12 @@ fn private_settlement_test_network_peer_is_local_v1(
 }
 
 fn error_response(status: StatusCode, code: &'static str) -> Response {
-    let mut response = JsonBody(PrivateSettlementApiErrorV1 {
-        code: code.to_owned(),
-    })
-    .into_response();
-    *response.status_mut() = status;
-    response
+    let (_, message) = crate::generic_error_for_status(status);
+    (
+        status,
+        JsonBody(iroha_torii_shared::ErrorEnvelope::new(code, message)),
+    )
+        .into_response()
 }
 
 /// Capture all replicated evidence from the same original immutable publication.
@@ -969,9 +1584,48 @@ fn map_store_error(error: PrivateSettlementSidecarStoreErrorV1) -> Response {
             StatusCode::INSUFFICIENT_STORAGE,
             "private_settlement_capacity_exceeded",
         ),
+        // Clears once earlier records of the sponsor receive a Prepare
+        // certificate, finalize, are released by an exact committed receipt,
+        // or are pruned after their signed retention height.
+        PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded => error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "private_settlement_sponsor_quota_exceeded",
+        ),
+        // Committed state, as this validator currently sees it, does not
+        // entitle this exact leg to custody. A committed receipt or abort for
+        // the bundle keeps the same bytes refused for good; a view still
+        // behind the head the leg extends can change, and so can a network
+        // mask in force that excludes the class of the leg's audit policy.
+        // Not retried by the SDK.
+        PrivateSettlementSidecarStoreErrorV1::NotAdmissible => error_response(
+            StatusCode::FORBIDDEN,
+            "private_settlement_upload_not_admissible",
+        ),
+        // Another request for the same digest or leg is being admitted; the
+        // retry returns its outcome once it is durable or refused.
+        PrivateSettlementSidecarStoreErrorV1::AdmissionPending => {
+            let mut response = error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_admission_pending",
+            );
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static(
+                    PRIVATE_SETTLEMENT_SHED_RETRY_AFTER_SECONDS_V1,
+                ),
+            );
+            response
+        }
+        // The verifier ran out of a local resource before judging the proof;
+        // the upload may verify on a retry. Same envelope and one-second hint
+        // as a request shed for overload.
+        PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted => {
+            PrivateSettlementSheddingV1::Overloaded.response()
+        }
         PrivateSettlementSidecarStoreErrorV1::StoreAlreadyOpen
         | PrivateSettlementSidecarStoreErrorV1::Corrupt
-        | PrivateSettlementSidecarStoreErrorV1::Backend => error_response(
+        | PrivateSettlementSidecarStoreErrorV1::Backend
+        | PrivateSettlementSidecarStoreErrorV1::VerificationFault => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "private_settlement_service_unavailable",
         ),
@@ -990,11 +1644,31 @@ fn map_availability_error(error: PrivateSettlementAvailabilityErrorV1) -> Respon
             StatusCode::BAD_REQUEST,
             "private_settlement_invalid_request",
         ),
+        PrivateSettlementAvailabilityErrorV1::AdmissionRefused(error) => map_store_error(error),
     }
 }
 
 fn map_phase_error(_: PrivateSettlementPhaseErrorV1) -> Response {
     error_response(StatusCode::BAD_REQUEST, "private_settlement_phase_rejected")
+}
+
+/// The Prepare-vote answer. A refusal is the uniform phase rejection. A
+/// native proof verifier that stopped before it judged the proof is answered
+/// as on the share route; no vote was signed and nothing was staged, so a
+/// later vote request for the same leg verifies again.
+fn map_prepare_vote_error(error: PrivateSettlementCommitteeErrorV1) -> Response {
+    match error {
+        PrivateSettlementCommitteeErrorV1::Rejected => {
+            map_phase_error(PrivateSettlementPhaseErrorV1)
+        }
+        PrivateSettlementCommitteeErrorV1::VerifierResourceLimit => {
+            PrivateSettlementSheddingV1::Overloaded.response()
+        }
+        PrivateSettlementCommitteeErrorV1::VerifierFault => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "private_settlement_service_unavailable",
+        ),
+    }
 }
 
 #[expect(
@@ -1041,13 +1715,14 @@ fn active_config_at_view(
     }
     let admitted = state
         .admitted_privacy_protocol_v1(
-            iroha_data_model::privacy::PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
         )
         .map_err(|_| private_settlement_unavailable())?;
     iroha_core_privacy::privacy_engines::atomic_private_settlement::validate_atomic_private_settlement_profile_v1()
         .map_err(|_| private_settlement_unavailable())?;
-    let iroha_data_model::privacy::PrivacyProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(limits) =
-        admitted.protocol_limits()
+    let iroha_data_model::privacy::PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(
+        limits,
+    ) = admitted.protocol_limits()
     else {
         return Err(private_settlement_unavailable());
     };
@@ -1069,7 +1744,7 @@ fn active_config_at_view(
         policy
             .validate_protocol_policy(state.world().privacy_protocol_policies().get(
                 &iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
-                    iroha_data_model::privacy::PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+                    iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
                 ),
             ))
             .map_err(|_| private_settlement_unavailable())?;
@@ -1147,32 +1822,100 @@ fn audit_threshold_meets_governed_floor(policy_min_approvals: u8, governed_floor
     u16::from(policy_min_approvals) >= governed_floor
 }
 
+/// A new upload must sign exactly the governed retention: its expiry plus
+/// the committed `sidecar_retention_blocks`. The uploader cannot choose a
+/// longer custody period for this validator's disk.
+fn retention_is_governed_v1(
+    retention_until_height: u64,
+    expiry_height: u64,
+    sidecar_retention_blocks: u64,
+) -> bool {
+    expiry_height.checked_add(sidecar_retention_blocks) == Some(retention_until_height)
+}
+
+/// Validate a caller-supplied committee authority, roster proofs of
+/// possession included, against `view`. This is cryptographic work, so it
+/// runs only on the blocking pool under a permit.
 fn committee_authority_is_authoritative(
-    app: &SharedAppState,
+    view: &iroha_core::state::StateView<'_>,
     authority_context_height: u64,
     authority: &iroha_data_model::nexus::PrivateSettlementCommitteeAuthorityV1,
 ) -> bool {
-    let view = app.state.view();
-    validate_private_settlement_committee_authority_v1(&view, authority_context_height, authority)
+    validate_private_settlement_committee_authority_v1(view, authority_context_height, authority)
         .is_ok()
 }
 
+/// Which manifest form a private-settlement route carries.
+///
+/// An availability-share request carries the provisional manifest: every
+/// leg's availability-certificate digest is the reserved zero, because the
+/// committees sign that exact material before any certificate exists. Every
+/// later route (promotion, Prepare, Commit, phase certificates, carrier
+/// submission) carries the final manifest with every certificate digest set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateSettlementManifestStageV1 {
+    Provisional,
+    Certified,
+}
+
+/// Structural manifest check for the form `stage` requires.
+fn manifest_shape_admissible_v1(
+    manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    stage: PrivateSettlementManifestStageV1,
+) -> bool {
+    match stage {
+        PrivateSettlementManifestStageV1::Provisional => manifest.validate_provisional().is_ok(),
+        PrivateSettlementManifestStageV1::Certified => manifest.validate().is_ok(),
+    }
+}
+
+/// Structural check of share-request material, run before any committed
+/// state or cryptography: every material binding. Provisional material
+/// validates its manifest in the provisional form, so a final manifest fails
+/// here; the share route names its manifest stage only at the phase gate.
+fn share_material_shape_admissible_v1(
+    material: &iroha_data_model::nexus::PrivateSettlementProvisionalLegMaterialV1,
+) -> bool {
+    material.validate().is_ok()
+}
+
+/// Committed height of `view`.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn view_height_v1(view: &iroha_core::state::StateView<'_>) -> Result<u64, Response> {
+    u64::try_from(view.height()).map_err(|_| {
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "private_settlement_height_unavailable",
+        )
+    })
+}
+
+/// Policy for a promotion upload, evaluated against one committed `view`.
+///
+/// Cheap structural and governed-limit checks run first; the committee
+/// authority, whose roster proofs of possession are cryptographic, last.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
 )]
 fn validate_upload_policy(
     app: &SharedAppState,
+    view: &iroha_core::state::StateView<'_>,
     request: &PrivateSettlementLegUploadRequestV1,
     stored_at_height: u64,
 ) -> Result<(), Response> {
-    validate_phase_manifest_policy(app, &request.manifest, stored_at_height)?;
-    let config = active_config(app, stored_at_height)?;
-    if !committee_authority_is_authoritative(
+    validate_phase_manifest_policy_at_view(
         app,
-        request.manifest.authority_context_height,
-        &request.committee_authority,
-    ) || request.manifest.network_id != app.state.network_id
+        view,
+        &request.manifest,
+        stored_at_height,
+        PrivateSettlementManifestStageV1::Certified,
+    )?;
+    let config = active_config_at_view(stored_at_height, view)?;
+    if request.manifest.network_id != app.state.network_id
         || request.manifest.legs.len() > usize::from(config.max_participants)
         || request
             .manifest
@@ -1192,6 +1935,11 @@ fn validate_upload_policy(
         || !config.permits_padding(request.payload.audit_capsule.padding)
         || request.payload.availability.body.retention_until_height
             < stored_at_height.saturating_add(config.sidecar_retention_blocks)
+        || !committee_authority_is_authoritative(
+            view,
+            request.manifest.authority_context_height,
+            &request.committee_authority,
+        )
     {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -1201,23 +1949,39 @@ fn validate_upload_policy(
     Ok(())
 }
 
+/// Policy for an availability-share request, evaluated against one
+/// committed `view`.
+///
+/// The request carries provisional material, so the manifest is checked in
+/// its provisional form, together with every material binding, before any
+/// committed state is read. The committee authority's cryptographic checks
+/// run last.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
 )]
 fn validate_availability_share_policy(
     app: &SharedAppState,
+    view: &iroha_core::state::StateView<'_>,
     request: &PrivateSettlementAvailabilityShareRequestV1,
     stored_at_height: u64,
 ) -> Result<(), Response> {
-    validate_phase_manifest_policy(app, &request.material.manifest, stored_at_height)?;
-    let config = active_config(app, stored_at_height)?;
     let material = &request.material;
-    if !committee_authority_is_authoritative(
+    if !share_material_shape_admissible_v1(material) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "private_settlement_invalid_request",
+        ));
+    }
+    validate_phase_manifest_policy_at_view(
         app,
-        material.manifest.authority_context_height,
-        &material.committee_authority,
-    ) || material.manifest.network_id != app.state.network_id
+        view,
+        &material.manifest,
+        stored_at_height,
+        PrivateSettlementManifestStageV1::Provisional,
+    )?;
+    let config = active_config_at_view(stored_at_height, view)?;
+    if material.manifest.network_id != app.state.network_id
         || material.manifest.legs.len() > usize::from(config.max_participants)
         || material
             .manifest
@@ -1234,7 +1998,16 @@ fn validate_availability_share_policy(
         || !config.permits_padding(material.audit_capsule.padding)
         || material.availability_body.retention_until_height
             < stored_at_height.saturating_add(config.sidecar_retention_blocks)
-        || material.validate().is_err()
+        || !retention_is_governed_v1(
+            material.availability_body.retention_until_height,
+            material.manifest.expiry_height,
+            config.sidecar_retention_blocks,
+        )
+        || !committee_authority_is_authoritative(
+            view,
+            material.manifest.authority_context_height,
+            &material.committee_authority,
+        )
     {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -1244,6 +2017,7 @@ fn validate_availability_share_policy(
     Ok(())
 }
 
+/// Common manifest policy of the phase routes, at a fresh committed view.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -1252,12 +2026,34 @@ fn validate_phase_manifest_policy(
     app: &SharedAppState,
     manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
     authoritative_height: u64,
+    stage: PrivateSettlementManifestStageV1,
 ) -> Result<(), Response> {
-    let view = app.state.view();
-    let config = active_config_at_view(authoritative_height, &view)?;
+    validate_phase_manifest_policy_at_view(
+        app,
+        &app.state.view(),
+        manifest,
+        authoritative_height,
+        stage,
+    )
+}
+
+/// Common manifest policy: the structural form `stage` requires, the
+/// network, the governed admission window and the sponsor account.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn validate_phase_manifest_policy_at_view(
+    app: &SharedAppState,
+    view: &iroha_core::state::StateView<'_>,
+    manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    authoritative_height: u64,
+    stage: PrivateSettlementManifestStageV1,
+) -> Result<(), Response> {
+    let config = active_config_at_view(authoritative_height, view)?;
     let protocol = view.world().privacy_protocol_policies().get(
         &iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
-            iroha_data_model::privacy::PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
         ),
     );
     let policy = iroha_data_model::privacy::PrivateSettlementPolicyV1::from_parameters(
@@ -1266,7 +2062,7 @@ fn validate_phase_manifest_policy(
     .map_err(|_| private_settlement_unavailable())?;
     let deadline =
         iroha_data_model::privacy::private_settlement_admission_deadline_v1(&policy, protocol);
-    if manifest.validate().is_err()
+    if !manifest_shape_admissible_v1(manifest, stage)
         || manifest.network_id != app.state.network_id
         || config
             .validate_admission(
@@ -1288,6 +2084,31 @@ fn validate_phase_manifest_policy(
     Ok(())
 }
 
+// The Prepare and Commit deadlines of one locally stored leg.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn phase_deadlines(
+    app: &SharedAppState,
+    store: &PrivateSettlementFileSidecarStoreV1,
+    payload_digest: Hash,
+    authoritative_height: u64,
+) -> Result<(u64, u64), Response> {
+    let config = active_config(app, authoritative_height)?;
+    let status = store
+        .public_status(payload_digest, authoritative_height)
+        .map_err(|_| map_phase_error(PrivateSettlementPhaseErrorV1))?;
+    let prepare_deadline = status
+        .stored_at_height
+        .saturating_add(config.audit_timeout_blocks)
+        .saturating_add(config.prepare_timeout_blocks);
+    Ok((
+        prepare_deadline,
+        prepare_deadline.saturating_add(config.commit_timeout_blocks),
+    ))
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -1299,27 +2120,161 @@ fn validate_phase_deadline(
     phase: PrivateSettlementPhaseV1,
     authoritative_height: u64,
 ) -> Result<(), Response> {
-    let config = active_config(app, authoritative_height)?;
-    let status = store
-        .public_status(payload_digest, authoritative_height)
-        .map_err(|_| map_phase_error(PrivateSettlementPhaseErrorV1))?;
-    let prepare_deadline = status
-        .stored_at_height
-        .saturating_add(config.audit_timeout_blocks)
-        .saturating_add(config.prepare_timeout_blocks);
-    let deadline = match phase {
-        PrivateSettlementPhaseV1::Prepare => prepare_deadline,
-        PrivateSettlementPhaseV1::Commit => {
-            prepare_deadline.saturating_add(config.commit_timeout_blocks)
-        }
-    };
-    if authoritative_height > deadline {
+    let (prepare_deadline, commit_deadline) =
+        phase_deadlines(app, store, payload_digest, authoritative_height)?;
+    if !phase_request_within_deadline_v1(
+        phase,
+        authoritative_height,
+        prepare_deadline,
+        commit_deadline,
+    ) {
         return Err(map_phase_error(PrivateSettlementPhaseErrorV1));
     }
     Ok(())
 }
 
+/// Whether a vote of `phase` at `height` is inside that phase's own deadline.
+///
+/// Votes never extend past their own phase: a Prepare vote closes at the
+/// Prepare deadline even while [`phase_certificate_handoff_v1`] still admits
+/// the registered Prepare QC as a repair.
+const fn phase_request_within_deadline_v1(
+    phase: PrivateSettlementPhaseV1,
+    height: u64,
+    prepare_deadline: u64,
+    commit_deadline: u64,
+) -> bool {
+    match phase {
+        PrivateSettlementPhaseV1::Prepare => height <= prepare_deadline,
+        PrivateSettlementPhaseV1::Commit => height <= commit_deadline,
+    }
+}
+
+/// Run the phase request policy and [`validate_phase_deadline`] as one
+/// admitted job of the sponsor's account pool.
+///
+/// The manifest policy reads committed state and the deadline reads the
+/// durable record, so neither runs on the executor before a permit. The job
+/// keeps its place before test-network route control and holds no permit
+/// while a controlled request is held; the signing job admits separately.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each argument is one independent input of the admitted phase check."
+)]
+async fn validate_phase_request_blocking_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    store: &Arc<PrivateSettlementFileSidecarStoreV1>,
+    sponsor: &AccountId,
+    manifest: iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    payload_digest: Hash,
+    phase: PrivateSettlementPhaseV1,
+    authoritative_height: u64,
+) -> Result<(), Response> {
+    let app = Arc::clone(app);
+    let store = Arc::clone(store);
+    runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Account(sponsor), move || {
+            validate_phase_manifest_policy(
+                &app,
+                &manifest,
+                authoritative_height,
+                PrivateSettlementManifestStageV1::Certified,
+            )?;
+            validate_phase_deadline(&app, &store, payload_digest, phase, authoritative_height)
+        })
+        .await
+}
+
+/// How one certificate handoff is admitted at an authoritative height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhaseCertificateHandoffV1 {
+    /// Within the certificate's own phase deadline.
+    Ordinary,
+    /// A Prepare QC past the Prepare deadline but inside the Commit window: only
+    /// the live registered barrier's certificate for an already-staged leg.
+    RegisteredPrepareRepair,
+}
+
+/// Classify a certificate handoff of `phase` at `height`; `None` is past its window.
+///
+/// Commit votes are collected until the Commit deadline, and a member votes only
+/// with its own durable Prepare QC, so a staged member that missed the Prepare
+/// handoff can still take custody of the registered certificate in that window.
+const fn phase_certificate_handoff_v1(
+    phase: PrivateSettlementPhaseV1,
+    height: u64,
+    prepare_deadline: u64,
+    commit_deadline: u64,
+) -> Option<PhaseCertificateHandoffV1> {
+    match phase {
+        PrivateSettlementPhaseV1::Prepare if height <= prepare_deadline => {
+            Some(PhaseCertificateHandoffV1::Ordinary)
+        }
+        PrivateSettlementPhaseV1::Prepare if height <= commit_deadline => {
+            Some(PhaseCertificateHandoffV1::RegisteredPrepareRepair)
+        }
+        PrivateSettlementPhaseV1::Commit if height <= commit_deadline => {
+            Some(PhaseCertificateHandoffV1::Ordinary)
+        }
+        PrivateSettlementPhaseV1::Prepare | PrivateSettlementPhaseV1::Commit => None,
+    }
+}
+
+/// Run the certificate handoff's manifest policy and classify it against the
+/// leg's deadlines as one admitted job of the sponsor's account pool.
+///
+/// This is [`validate_phase_request_blocking_v1`] for the certificate route:
+/// the same Certified manifest policy runs first, then the deadlines
+/// [`validate_phase_deadline`] uses are read once and classified by
+/// [`phase_certificate_handoff_v1`]; a handoff past its window is the same
+/// phase refusal. Committed state and the durable record are read only inside
+/// the admitted job.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each argument is one independent input of the admitted phase check."
+)]
+async fn classify_phase_certificate_request_blocking_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    store: &Arc<PrivateSettlementFileSidecarStoreV1>,
+    sponsor: &AccountId,
+    manifest: iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    payload_digest: Hash,
+    phase: PrivateSettlementPhaseV1,
+    authoritative_height: u64,
+) -> Result<PhaseCertificateHandoffV1, Response> {
+    let app = Arc::clone(app);
+    let store = Arc::clone(store);
+    runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Account(sponsor), move || {
+            validate_phase_manifest_policy(
+                &app,
+                &manifest,
+                authoritative_height,
+                PrivateSettlementManifestStageV1::Certified,
+            )?;
+            let (prepare_deadline, commit_deadline) =
+                phase_deadlines(&app, &store, payload_digest, authoritative_height)?;
+            phase_certificate_handoff_v1(
+                phase,
+                authoritative_height,
+                prepare_deadline,
+                commit_deadline,
+            )
+            .ok_or_else(|| map_phase_error(PrivateSettlementPhaseErrorV1))
+        })
+        .await
+}
+
 /// Persist sponsor-authenticated provisional bytes and issue this node's share.
+///
+/// After the sponsor check and the local committee-membership check, every
+/// step that reads committed state, runs cryptography or touches the store
+/// runs on the blocking pool under the sponsor's account permits: first the
+/// request policy, then (after any test-network route control) the
+/// admission, which re-checks the policy if a block landed in between, then
+/// the durable write and the signature.
 pub async fn handler_availability_share(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
@@ -1332,16 +2287,36 @@ pub async fn handler_availability_share(
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
-        Ok(height) => height,
-        Err(response) => return response,
-    };
     if authenticated.account != request.material.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_availability_share_policy(&app, &request, height) {
-        return response;
+    // A node outside the named committee can never sign; refuse it before
+    // any cryptography, as `persist_and_sign` would after it.
+    if !request
+        .material
+        .committee_authority
+        .validators
+        .iter()
+        .any(|validator| validator == signer.peer_id())
+    {
+        return map_availability_error(PrivateSettlementAvailabilityErrorV1::InvalidSigner);
     }
+    let policy_app = Arc::clone(&app);
+    let (request, height) = match runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                let view = policy_app.state.view();
+                let height = view_height_v1(&view)?;
+                validate_availability_share_policy(&policy_app, &view, &request, height)?;
+                Ok((request, height))
+            },
+        )
+        .await
+    {
+        Ok(checked) => checked,
+        Err(response) => return response,
+    };
     let bundle_id = request.material.manifest.bundle_id;
     #[cfg(feature = "test-network-private-settlement-route-control")]
     if let Err(response) = apply_private_settlement_route_control_v1(
@@ -1356,9 +2331,52 @@ pub async fn handler_availability_share(
     }
     let payload_digest = request.material.availability_body.payload_digest;
     let leg_ordinal = request.material.statement.leg_ordinal;
-    let (outcome, share) = match signer.persist_and_sign(store, request.material, height) {
+    let worker_app = Arc::clone(&app);
+    // Committed-state entitlement, then the store precheck with its quota
+    // and capacity reservation, then proof verification, all before
+    // `persist_and_sign` writes. Policy, World gates, verification and the
+    // stored height all use this job's single committed view. Only a
+    // successful verification yields the upload `persist_and_sign` consumes,
+    // so an exact durable retry is verified again as well, or shares the
+    // store's in-memory verdict for the same verifier input.
+    let signed = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                let upload = {
+                    let view = worker_app.state.view();
+                    let current = view_height_v1(&view)?;
+                    if current != height {
+                        validate_availability_share_policy(&worker_app, &view, &request, current)?;
+                    }
+                    admit_private_settlement_provisional_upload_v1(
+                        &view,
+                        &store,
+                        request.material,
+                        current,
+                    )
+                    .map_err(map_store_error)?
+                };
+                // The committed view is released before the write; the
+                // upload holds its reservation until the write takes it over
+                // or a refusal drops it. Right before the write, a fresh
+                // committed view repeats the entitlement, so a receipt or
+                // abort of the bundle, a move of the pool head the leg
+                // extends, or a network mask that excludes the class of the
+                // leg's audit policy, committed since admission, refuses the
+                // write and the share with 403.
+                signer
+                    .persist_and_sign(upload, |material| {
+                        let view = worker_app.state.view();
+                        recheck_private_settlement_provisional_upload_v1(&view, material)
+                    })
+                    .map_err(map_availability_error)
+            },
+        )
+        .await;
+    let (outcome, share) = match signed {
         Ok(result) => result,
-        Err(error) => return map_availability_error(error),
+        Err(response) => return response,
     };
     let disposition = match outcome {
         PrivateSettlementSidecarStoreOutcomeV1::Stored => {
@@ -1398,16 +2416,18 @@ pub async fn handler_prepare_vote(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_phase_manifest_policy(&app, &request.manifest, height) {
-        return response;
-    }
-    if let Err(response) = validate_phase_deadline(
+    if let Err(response) = validate_phase_request_blocking_v1(
         &app,
-        store,
+        &runtime,
+        &store,
+        &authenticated.account,
+        request.manifest.clone(),
         request.payload_digest,
         PrivateSettlementPhaseV1::Prepare,
         height,
-    ) {
+    )
+    .await
+    {
         return response;
     }
     #[cfg(feature = "test-network-private-settlement-route-control")]
@@ -1421,20 +2441,33 @@ pub async fn handler_prepare_vote(
     {
         return response;
     }
-    let state = app.state.view();
-    let vote = match signer.prepare_vote(
-        &state,
-        store,
-        &request.manifest,
-        request.payload_digest,
-        height,
-    ) {
+    let payload_digest = request.payload_digest;
+    let manifest = request.manifest;
+    let worker_app = Arc::clone(&app);
+    // Native proof verification and the fsynced staging write run here.
+    let vote = match runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                signer
+                    .prepare_vote(
+                        &worker_app.state.view(),
+                        &store,
+                        &manifest,
+                        payload_digest,
+                        height,
+                    )
+                    .map_err(map_prepare_vote_error)
+            },
+        )
+        .await
+    {
         Ok(vote) => vote,
-        Err(error) => return map_phase_error(error),
+        Err(response) => return response,
     };
     JsonBody(PrivateSettlementPhaseVoteResponseV1 {
         bundle_id: vote.body.bundle_id,
-        payload_digest: request.payload_digest,
+        payload_digest,
         leg_ordinal: vote.body.leg_ordinal,
         vote,
     })
@@ -1464,16 +2497,18 @@ pub async fn handler_commit_vote(
     if request.barrier.validate_shape().is_err() {
         return map_phase_error(PrivateSettlementPhaseErrorV1);
     }
-    if let Err(response) = validate_phase_manifest_policy(&app, &request.barrier.manifest, height) {
-        return response;
-    }
-    if let Err(response) = validate_phase_deadline(
+    if let Err(response) = validate_phase_request_blocking_v1(
         &app,
-        store,
+        &runtime,
+        &store,
+        &authenticated.account,
+        request.barrier.manifest.clone(),
         request.payload_digest,
         PrivateSettlementPhaseV1::Commit,
         height,
-    ) {
+    )
+    .await
+    {
         return response;
     }
     #[cfg(feature = "test-network-private-settlement-route-control")]
@@ -1487,20 +2522,33 @@ pub async fn handler_commit_vote(
     {
         return response;
     }
-    let state = app.state.view();
-    let vote = match signer.commit_vote(
-        &state,
-        store,
-        request.payload_digest,
-        &request.barrier,
-        height,
-    ) {
+    let payload_digest = request.payload_digest;
+    let barrier = request.barrier;
+    let worker_app = Arc::clone(&app);
+    // Barrier certificate verification and the durable-record read run here.
+    let vote = match runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                signer
+                    .commit_vote(
+                        &worker_app.state.view(),
+                        &store,
+                        payload_digest,
+                        &barrier,
+                        height,
+                    )
+                    .map_err(map_phase_error)
+            },
+        )
+        .await
+    {
         Ok(vote) => vote,
-        Err(error) => return map_phase_error(error),
+        Err(response) => return response,
     };
     JsonBody(PrivateSettlementPhaseVoteResponseV1 {
         bundle_id: vote.body.bundle_id,
-        payload_digest: request.payload_digest,
+        payload_digest,
         leg_ordinal: vote.body.leg_ordinal,
         vote,
     })
@@ -1527,15 +2575,22 @@ pub async fn handler_phase_certificate(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_phase_manifest_policy(&app, &request.manifest, height) {
-        return response;
-    }
     let phase = request.certificate.body.phase;
-    if let Err(response) =
-        validate_phase_deadline(&app, store, request.payload_digest, phase, height)
+    let handoff = match classify_phase_certificate_request_blocking_v1(
+        &app,
+        &runtime,
+        &store,
+        &authenticated.account,
+        request.manifest.clone(),
+        request.payload_digest,
+        phase,
+        height,
+    )
+    .await
     {
-        return response;
-    }
+        Ok(handoff) => handoff,
+        Err(response) => return response,
+    };
     #[cfg(feature = "test-network-private-settlement-route-control")]
     if let Err(response) = apply_private_settlement_route_control_v1(
         match phase {
@@ -1555,35 +2610,59 @@ pub async fn handler_phase_certificate(
         return response;
     }
     let leg_ordinal = request.certificate.body.leg_ordinal;
-    if signer
-        .persist_certificate(
-            store,
-            &request.manifest,
-            request.payload_digest,
-            request.certificate,
-            height,
+    let payload_digest = request.payload_digest;
+    let manifest = request.manifest;
+    let certificate = request.certificate;
+    let worker_app = Arc::clone(&app);
+    // Certificate verification, the fsynced write and the record read run here.
+    // A registered repair reads committed state through a fresh view taken
+    // inside the admitted job; the signer refuses it unless that view is still
+    // at the authenticated height.
+    let acknowledged = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                match handoff {
+                    PhaseCertificateHandoffV1::Ordinary => signer.persist_certificate(
+                        &store,
+                        &manifest,
+                        payload_digest,
+                        certificate,
+                        height,
+                    ),
+                    PhaseCertificateHandoffV1::RegisteredPrepareRepair => signer
+                        .persist_registered_prepare_certificate(
+                            &worker_app.state.view(),
+                            &store,
+                            &manifest,
+                            payload_digest,
+                            certificate,
+                            height,
+                        ),
+                }
+                .map_err(map_phase_error)?;
+                let status = store
+                    .public_status(payload_digest, height)
+                    .map_err(|_| map_phase_error(PrivateSettlementPhaseErrorV1))?;
+                if status.leg_ordinal != leg_ordinal
+                    || !phase_certificate_acknowledges_lifecycle_v1(phase, status.lifecycle)
+                {
+                    return Err(map_phase_error(PrivateSettlementPhaseErrorV1));
+                }
+                Ok(JsonBody(PrivateSettlementPhaseCertificateResponseV1 {
+                    bundle_id: status.bundle_id,
+                    payload_digest: status.payload_digest,
+                    leg_ordinal,
+                    phase,
+                    lifecycle: lifecycle_dto(status.lifecycle),
+                })
+                .into_response())
+            },
         )
-        .is_err()
-    {
-        return map_phase_error(PrivateSettlementPhaseErrorV1);
+        .await;
+    match acknowledged {
+        Ok(response) | Err(response) => response,
     }
-    let status = match store.public_status(request.payload_digest, height) {
-        Ok(status) => status,
-        Err(_) => return map_phase_error(PrivateSettlementPhaseErrorV1),
-    };
-    if status.leg_ordinal != leg_ordinal
-        || !phase_certificate_acknowledges_lifecycle_v1(phase, status.lifecycle)
-    {
-        return map_phase_error(PrivateSettlementPhaseErrorV1);
-    }
-    JsonBody(PrivateSettlementPhaseCertificateResponseV1 {
-        bundle_id: status.bundle_id,
-        payload_digest: status.payload_digest,
-        leg_ordinal,
-        phase,
-        lifecycle: lifecycle_dto(status.lifecycle),
-    })
-    .into_response()
 }
 
 /// Recover exact durable Prepare and Commit QCs as the immutable bundle sponsor.
@@ -1604,11 +2683,22 @@ pub async fn handler_phase_certificates_get(
     if active_config(&app, height).is_err() {
         return private_settlement_unavailable();
     }
-    let recovered = match runtime.store().and_then(|store| {
-        store
-            .sponsor_phase_certificates(payload_digest, &authenticated.account, height)
-            .map_err(map_store_error)
-    }) {
+    let store = match runtime.store() {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let sponsor = authenticated.account.clone();
+    let recovered = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                store
+                    .sponsor_phase_certificates(payload_digest, &sponsor, height)
+                    .map_err(map_store_error)
+            },
+        )
+        .await;
+    let recovered = match recovered {
         Ok(recovered) => recovered,
         Err(response) => return response,
     };
@@ -1624,6 +2714,11 @@ pub async fn handler_phase_certificates_get(
 }
 
 /// Persist one sponsor-authenticated encrypted leg through restricted DA.
+///
+/// After the sponsor check and the local committee-membership check, the
+/// request policy, whose committee-authority check is cryptographic, runs on
+/// the blocking pool under the sponsor's account permits; the promotion runs
+/// in a second admitted job after any test-network route control.
 pub async fn handler_leg_upload(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
@@ -1633,16 +2728,39 @@ pub async fn handler_leg_upload(
     let Ok(store) = runtime.store() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
-        Ok(height) => height,
-        Err(response) => return response,
+    // The runtime holds the availability signer whenever it holds a store.
+    let Ok(signer) = runtime.availability_signer() else {
+        return private_settlement_unavailable();
     };
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_upload_policy(&app, &request, height) {
-        return response;
+    // Promotion needs this node's own provisional copy, which exists only if
+    // this node is in the named committee; answer as promotion would.
+    if !request
+        .committee_authority
+        .validators
+        .iter()
+        .any(|validator| validator == signer.peer_id())
+    {
+        return private_settlement_unavailable();
     }
+    let policy_app = Arc::clone(&app);
+    let (request, height) = match runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                let view = policy_app.state.view();
+                let height = view_height_v1(&view)?;
+                validate_upload_policy(&policy_app, &view, &request, height)?;
+                Ok((request, height))
+            },
+        )
+        .await
+    {
+        Ok(checked) => checked,
+        Err(response) => return response,
+    };
     let bundle_id = request.manifest.bundle_id;
     #[cfg(feature = "test-network-private-settlement-route-control")]
     if let Err(response) = apply_private_settlement_route_control_v1(
@@ -1664,18 +2782,29 @@ pub async fn handler_leg_upload(
         payload: request.payload,
         stored_at_height: height,
     };
-    let disposition = match store.promote(sidecar) {
-        Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored) => {
-            PrivateSettlementLegUploadDispositionV1::Stored
-        }
-        Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored) => {
-            PrivateSettlementLegUploadDispositionV1::AlreadyStored
-        }
-        Err(error) => return map_store_error(error),
-    };
-    let lifecycle = match store.public_status(payload_digest, height) {
-        Ok(status) => lifecycle_dto(status.lifecycle),
-        Err(error) => return map_store_error(error),
+    // The provisional read, the fsynced promotion and the status read run here.
+    let uploaded = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || {
+                let disposition = match store.promote(sidecar).map_err(map_store_error)? {
+                    PrivateSettlementSidecarStoreOutcomeV1::Stored => {
+                        PrivateSettlementLegUploadDispositionV1::Stored
+                    }
+                    PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored => {
+                        PrivateSettlementLegUploadDispositionV1::AlreadyStored
+                    }
+                };
+                let status = store
+                    .public_status(payload_digest, height)
+                    .map_err(map_store_error)?;
+                Ok((disposition, lifecycle_dto(status.lifecycle)))
+            },
+        )
+        .await;
+    let (disposition, lifecycle) = match uploaded {
+        Ok(uploaded) => uploaded,
+        Err(response) => return response,
     };
     JsonBody(PrivateSettlementLegUploadResponseV1 {
         bundle_id,
@@ -1691,6 +2820,7 @@ pub async fn handler_leg_upload(
 pub async fn handler_leg_status(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
+    Extension(authenticated): Extension<VerifiedCanonicalRequest>,
     Path(payload_digest): Path<String>,
 ) -> Response {
     let Ok(store) = runtime.store() else {
@@ -1707,9 +2837,15 @@ pub async fn handler_leg_status(
         Ok(digest) => digest,
         Err(response) => return response,
     };
-    let status = match store.public_status(digest, height) {
+    let status = runtime
+        .run_blocking(
+            PrivateSettlementPrincipalV1::Account(&authenticated.account),
+            move || store.public_status(digest, height).map_err(map_store_error),
+        )
+        .await;
+    let status = match status {
         Ok(status) => status,
-        Err(error) => return map_store_error(error),
+        Err(response) => return response,
     };
     JsonBody(PrivateSettlementLegStatusResponseV1 {
         bundle_id: status.bundle_id,
@@ -1746,23 +2882,30 @@ pub async fn handler_committee_proof(
         Err(response) => return response,
     };
     let validator = iroha_model_base::peer::PeerId::from(authenticated.0);
-    let view = match store.fetch_for_committee(digest, &validator, height) {
-        Ok(view) => view,
-        Err(error) => return map_store_error(error),
-    };
-    JsonBody(PrivateSettlementCommitteeProofResponseV1 {
-        manifest: view.manifest,
-        audit_policy: view.policy,
-        committee_authority: view.authority,
-        statement: view.statement,
-        proof: view.proof,
-        delta: view.delta,
-        audit_approvals: view.audit_approvals,
-        audit_capsule_digest: view.audit_capsule_digest,
-        availability: view.availability,
-        lifecycle: lifecycle_dto(view.lifecycle),
-    })
-    .into_response()
+    // The response, up to a full proof, is encoded inside the admitted job.
+    let served = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
+            let view = store
+                .fetch_for_committee(digest, &validator, height)
+                .map_err(map_store_error)?;
+            Ok(JsonBody(PrivateSettlementCommitteeProofResponseV1 {
+                manifest: view.manifest,
+                audit_policy: view.policy,
+                committee_authority: view.authority,
+                statement: view.statement,
+                proof: view.proof,
+                delta: view.delta,
+                audit_approvals: view.audit_approvals,
+                audit_capsule_digest: view.audit_capsule_digest,
+                availability: view.availability,
+                lifecycle: lifecycle_dto(view.lifecycle),
+            })
+            .into_response())
+        })
+        .await;
+    match served {
+        Ok(response) | Err(response) => response,
+    }
 }
 
 #[expect(
@@ -1793,9 +2936,14 @@ fn governed_auditor_view(
     })?;
     active_config(app, height)?;
     let digest = parse_digest(payload_digest)?;
-    let authenticated =
-        fetch_private_settlement_auditor_view_v1(&state, store, digest, access_policy, signing_key)
-            .map_err(map_store_error)?;
+    let authenticated = fetch_private_settlement_auditor_view_v1(
+        &state,
+        &store,
+        digest,
+        access_policy,
+        signing_key,
+    )
+    .map_err(map_store_error)?;
     Ok((digest, height, authenticated))
 }
 
@@ -1807,15 +2955,41 @@ pub async fn handler_auditor_capsule(
     Path(payload_digest): Path<String>,
     NoritoJson(request): NoritoJson<PrivateSettlementAuditorCapsuleRequestV1>,
 ) -> Response {
+    let worker_runtime = runtime.clone();
+    // The durable-record read and the responder signature run here.
+    let served = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
+            Ok(auditor_capsule_v1(
+                &app,
+                &worker_runtime,
+                &payload_digest,
+                &request,
+                &authenticated.0,
+            ))
+        })
+        .await;
+    match served {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Blocking body of [`handler_auditor_capsule`].
+fn auditor_capsule_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    payload_digest: &str,
+    request: &PrivateSettlementAuditorCapsuleRequestV1,
+    signing_key: &PublicKey,
+) -> Response {
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
     let (payload_digest, authoritative_height, authenticated_view) = match governed_auditor_view(
-        &app,
-        &runtime,
-        &payload_digest,
+        app,
+        runtime,
+        payload_digest,
         &request.audit_policy,
-        &authenticated.0,
+        signing_key,
     ) {
         Ok(value) => value,
         Err(response) => return response,
@@ -1895,15 +3069,42 @@ pub async fn handler_auditor_approval(
     Path(payload_digest): Path<String>,
     NoritoJson(request): NoritoJson<PrivateSettlementAuditApprovalRequestV1>,
 ) -> Response {
+    let worker_runtime = runtime.clone();
+    // The durable-record read, the fsynced approval write and the responder
+    // signature run here.
+    let recorded = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
+            Ok(auditor_approval_v1(
+                &app,
+                &worker_runtime,
+                &payload_digest,
+                request,
+                &authenticated.0,
+            ))
+        })
+        .await;
+    match recorded {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Blocking body of [`handler_auditor_approval`].
+fn auditor_approval_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    payload_digest: &str,
+    request: PrivateSettlementAuditApprovalRequestV1,
+    signing_key: &PublicKey,
+) -> Response {
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
     let (digest, height, authenticated_view) = match governed_auditor_view(
-        &app,
-        &runtime,
-        &payload_digest,
+        app,
+        runtime,
+        payload_digest,
         &request.audit_policy,
-        &authenticated.0,
+        signing_key,
     ) {
         Ok(value) => value,
         Err(response) => return response,
@@ -1927,7 +3128,7 @@ pub async fn handler_auditor_approval(
         Ok(digest) => digest,
         Err(_) => return private_settlement_unavailable(),
     };
-    let config = match active_config(&app, height) {
+    let config = match active_config(app, height) {
         Ok(config) => config,
         Err(response) => return response,
     };
@@ -2109,11 +3310,18 @@ pub async fn handler_bundle_submit(
     accept: Option<crate::utils::extractors::ExtractAccept>,
     NoritoJson(request): NoritoJson<PrivateSettlementBundleSubmitRequestV1>,
 ) -> Result<Response, crate::Error> {
+    let transaction = request.transaction;
+    // Live admission's checks before step S come first (`specs/account_id_commitment.md`
+    // section 5.3; review round 3B, F5): a carrier whose witness does not bind its authority
+    // is `AuthorityWitnessMismatch`, and a foreign network is admission's envelope refusal,
+    // whatever this route's own carrier checks below would say. Those checks read the
+    // authority, the fee intent, the signature count and an encoded length, never a carried
+    // key, algorithm or member. Step S runs at submission.
+    crate::routing::submission_pre_signature_checks(&app.state, &transaction)?;
     let height = authoritative_height(&app).map_err(|_| crate::Error::AppServiceUnavailable {
         code: "private_settlement_height_unavailable",
         message: "private-settlement height is unavailable".to_owned(),
     })?;
-    let transaction = request.transaction;
     let carrier = exact_private_settlement_carrier(&transaction).map_err(|_| {
         crate::Error::AppQueryValidation {
             code: "private_settlement_invalid_carrier",
@@ -2127,7 +3335,13 @@ pub async fn handler_bundle_submit(
     };
     let (max_carrier_bytes, max_participants) = match &carrier {
         ExactPrivateSettlementCarrierV1::RegisterPrepare(register) => {
-            validate_phase_manifest_policy(&app, manifest, height).map_err(|_| invalid())?;
+            validate_phase_manifest_policy(
+                &app,
+                manifest,
+                height,
+                PrivateSettlementManifestStageV1::Certified,
+            )
+            .map_err(|_| invalid())?;
             let config = active_config(&app, height).map_err(|_| invalid())?;
             let reserved =
                 iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
@@ -2190,6 +3404,24 @@ pub async fn handler_bundle_status(
         Ok(bundle_id) => bundle_id,
         Err(response) => return response,
     };
+    let worker_runtime = runtime.clone();
+    // Unauthenticated polling draws on its own pool; the sidecar read runs here.
+    let served = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Public, move || {
+            Ok(bundle_status_v1(&app, &worker_runtime, bundle_id))
+        })
+        .await;
+    match served {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Blocking body of [`handler_bundle_status`].
+fn bundle_status_v1(
+    app: &SharedAppState,
+    runtime: &PrivateSettlementToriiRuntimeV1,
+    bundle_id: Hash,
+) -> Response {
     let view = app.state.view();
     let height = match u64::try_from(view.height()) {
         Ok(height) => height,
@@ -2265,14 +3497,30 @@ fn public_bundle_receipt(
 }
 
 /// Return public terminal state from one committed view, independently of sidecar placement.
+///
+/// A finalized receipt can be megabytes; reading, cloning and encoding it run
+/// as one admitted job of the public pool.
 pub async fn handler_bundle_receipt(
     State(app): State<SharedAppState>,
+    Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
     Path(bundle_id): Path<String>,
 ) -> Response {
     let bundle_id = match parse_digest(&bundle_id) {
         Ok(bundle_id) => bundle_id,
         Err(response) => return response,
     };
+    let served = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Public, move || {
+            Ok(bundle_receipt_v1(&app, bundle_id))
+        })
+        .await;
+    match served {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Blocking body of [`handler_bundle_receipt`].
+fn bundle_receipt_v1(app: &SharedAppState, bundle_id: Hash) -> Response {
     let view = app.state.view();
     let height = match u64::try_from(view.height()) {
         Ok(height) => height,
@@ -2296,6 +3544,10 @@ pub async fn handler_bundle_receipt(
 }
 
 #[cfg(test)]
+#[path = "private_settlement_padding_class_tests.rs"]
+mod padding_class_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
@@ -2310,6 +3562,121 @@ mod tests {
         transaction::FeePaymentIntent,
     };
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+
+    #[tokio::test]
+    async fn availability_refusals_retain_public_codes_across_typed_error_negotiation() {
+        use axum::{Router, body::Body, http::Request, routing::post};
+        use tower::ServiceExt as _;
+
+        for code in [
+            "private_settlement_invalid_request",
+            "private_settlement_phase_rejected",
+        ] {
+            let router = Router::new()
+                .route(
+                    "/",
+                    post(move || async move { error_response(StatusCode::BAD_REQUEST, code) }),
+                )
+                .layer(axum::middleware::from_fn(
+                    crate::enforce_typed_error_contract,
+                ));
+            for (mime, format) in [
+                ("application/json", crate::ResponseFormat::Json),
+                (
+                    crate::utils::NORITO_MIME_TYPE,
+                    crate::ResponseFormat::Norito,
+                ),
+            ] {
+                let request = Request::post("/")
+                    .header("accept", mime)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let envelope = crate::decode_error_envelope(&body, format).expect("public refusal");
+                assert_eq!(envelope.code(), code);
+                assert_eq!(envelope.message(), "The request is invalid.");
+                assert!(envelope.details.is_none());
+            }
+        }
+    }
+
+    /// The share route takes the provisional manifest the SDK and wallet
+    /// emit before any certificate exists; every later route takes the final
+    /// manifest. A mixed manifest passes neither.
+    #[test]
+    fn share_requests_carry_the_provisional_manifest_and_later_routes_the_final_one() {
+        use iroha_core_privacy::privacy_engines::atomic_private_settlement::test_fixtures::{
+            aps_provisional_material_fixture_v1, aps_sidecar_material_fixture_v1,
+        };
+
+        let fixture = aps_sidecar_material_fixture_v1();
+        let parts = &fixture.sidecar;
+        // Before any certificate: the request body exactly as the SDK builds
+        // it (`norito::json::to_vec` of the share request), decoded as Torii's
+        // JSON extractor does.
+        let material = aps_provisional_material_fixture_v1(
+            &parts.manifest,
+            &parts.policy,
+            &parts.authority,
+            &parts.payload,
+        );
+        let sent = PrivateSettlementAvailabilityShareRequestV1 {
+            material: material.clone(),
+        };
+        let body = norito::json::to_vec(&sent).expect("SDK share request encoding");
+        let request: PrivateSettlementAvailabilityShareRequestV1 =
+            norito::json::from_slice(&body).expect("Torii share request decoding");
+        assert_eq!(request, sent);
+        assert!(
+            share_material_shape_admissible_v1(&request.material),
+            "the SDK's first share request passes the share route's shape checks"
+        );
+        assert!(manifest_shape_admissible_v1(
+            &request.material.manifest,
+            PrivateSettlementManifestStageV1::Provisional
+        ));
+        assert!(
+            !manifest_shape_admissible_v1(
+                &request.material.manifest,
+                PrivateSettlementManifestStageV1::Certified
+            ),
+            "a provisional manifest is refused where the final one is due"
+        );
+
+        // After the certificates exist: the final manifest that promotion,
+        // the phase routes and carrier submission carry.
+        assert!(manifest_shape_admissible_v1(
+            &parts.manifest,
+            PrivateSettlementManifestStageV1::Certified
+        ));
+        assert!(!manifest_shape_admissible_v1(
+            &parts.manifest,
+            PrivateSettlementManifestStageV1::Provisional
+        ));
+        let mut final_on_share = material.clone();
+        final_on_share.manifest = parts.manifest.clone();
+        assert!(
+            !share_material_shape_admissible_v1(&final_on_share),
+            "a final manifest is refused on the share route"
+        );
+
+        // One leg certified, the other still reserved.
+        let mut mixed = material.manifest.clone();
+        mixed.legs[0].availability_certificate_digest =
+            parts.manifest.legs[0].availability_certificate_digest;
+        assert!(!manifest_shape_admissible_v1(
+            &mixed,
+            PrivateSettlementManifestStageV1::Provisional
+        ));
+        assert!(!manifest_shape_admissible_v1(
+            &mixed,
+            PrivateSettlementManifestStageV1::Certified
+        ));
+    }
 
     fn abort_carrier_manifest_fixture() -> AtomicPrivateSettlementV1 {
         let sponsor = KeyPair::from_seed(vec![0xD4; 32], Algorithm::Ed25519);
@@ -2352,6 +3719,109 @@ mod tests {
         manifest
     }
 
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn bundle_submit_admits_the_carrier_before_its_own_checks() {
+        // Review round 3B, F5: the bundle route runs live admission's checks before step S
+        // ahead of its own carrier checks. A carrier that is route-invalid (its manifest names
+        // another network, and another account authenticated the request) and whose witness
+        // does not bind its sponsor authority is refused at W4 with the admission reject
+        // code, not as an invalid carrier. The same carrier with its own binding witness gets
+        // the route's refusal. Neither reaches the queue.
+        let app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let sponsor = KeyPair::from_seed(vec![0xD4; 32], Algorithm::Ed25519);
+        let manifest = abort_carrier_manifest_fixture();
+        assert_eq!(
+            manifest.sponsor,
+            AccountId::new(sponsor.public_key().clone())
+        );
+        assert_ne!(
+            manifest.network_id,
+            *app.state.network_id_ref(),
+            "the manifest names another network, so the carrier is route-invalid"
+        );
+        let carrier = iroha_data_model::transaction::TransactionBuilder::new(
+            *app.state.network_id_ref(),
+            manifest.sponsor.clone(),
+            manifest.public_fee_intent.clone(),
+        )
+        .with_instructions([AbortAtomicPrivateSettlementV1::new(
+            manifest,
+            PrivateSettlementAbortReasonV1::ParticipantRejected,
+        )])
+        .sign(sponsor.private_key());
+        let attacker = KeyPair::from_seed(vec![0xD5; 32], Algorithm::Ed25519);
+        let forged = crate::forged_witness_transaction_for_test(&carrier, &attacker);
+        let submit = |transaction: SignedTransaction| {
+            handler_bundle_submit(
+                State(app.clone()),
+                Extension(VerifiedCanonicalRequest {
+                    account: AccountId::new(attacker.public_key().clone()),
+                    signer: attacker.public_key().clone(),
+                    verified_signers: vec![attacker.public_key().clone()],
+                    offchain_signing_key: false,
+                }),
+                HeaderMap::new(),
+                None,
+                NoritoJson(PrivateSettlementBundleSubmitRequestV1 { transaction }),
+            )
+        };
+        let reject_code = |response: &Response| {
+            response
+                .headers()
+                .get("x-iroha-reject-code")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let refusal = submit(forged)
+            .await
+            .expect_err("the carried witness does not bind the sponsor")
+            .into_response();
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            reject_code(&refusal).as_deref(),
+            Some(iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str())
+        );
+        assert_eq!(app.queue.active_len(), 0);
+        let refusal = submit(carrier)
+            .await
+            .expect_err("the honest carrier is still route-invalid")
+            .into_response();
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            reject_code(&refusal).as_deref(),
+            Some("private_settlement_invalid_carrier")
+        );
+        assert_eq!(app.queue.active_len(), 0);
+    }
+
+    #[test]
+    fn availability_shares_require_provisional_digests_and_later_phases_require_certificates() {
+        use PrivateSettlementManifestStageV1::{Certified, Provisional};
+
+        let mut manifest = abort_carrier_manifest_fixture();
+        assert!(
+            manifest_shape_admissible_v1(&manifest, Certified),
+            "certified manifest"
+        );
+        assert!(!manifest_shape_admissible_v1(&manifest, Provisional));
+
+        let reserved = Hash::prehashed([0; Hash::LENGTH]);
+        manifest.legs[0].availability_certificate_digest = reserved;
+        assert!(!manifest_shape_admissible_v1(&manifest, Provisional));
+        assert!(!manifest_shape_admissible_v1(&manifest, Certified));
+
+        manifest.legs[1].availability_certificate_digest = reserved;
+        assert!(
+            manifest_shape_admissible_v1(&manifest, Provisional),
+            "provisional manifest"
+        );
+        assert!(!manifest_shape_admissible_v1(&manifest, Certified));
+
+        manifest.legs[0].payload_digest = reserved;
+        assert!(!manifest_shape_admissible_v1(&manifest, Provisional));
+    }
+
     #[test]
     fn public_receipt_absence_is_pending_and_terminal_state_takes_precedence() {
         let manifest = abort_carrier_manifest_fixture();
@@ -2391,11 +3861,12 @@ mod tests {
 
     #[cfg(feature = "app_api")]
     fn configured_private_settlement_chain_for_test(
-        next_limits: Option<iroha_data_model::privacy::PrivacyProtocolLimitsV1>,
+        next_limits: Option<iroha_data_model::privacy::PrivacyRuntimeProtocolLimitsV1>,
     ) -> iroha_core::sumeragi::test_chain::CertifiedTestChain {
         use iroha_core::state::World;
         use iroha_data_model::{
-            isi::privacy::SchedulePrivacyProtocolLimitsUpdateV1, privacy::PrivacyProtocolIdV1,
+            isi::privacy::SchedulePrivacyProtocolLimitsUpdateV1,
+            privacy::PrivacyRuntimeProtocolIdV1,
         };
         let config = iroha_config::parameters::actual::Nexus::default();
         let mut chain_config =
@@ -2404,9 +3875,11 @@ mod tests {
         if let Some(next_limits) = next_limits {
             chain_config.genesis_instructions = vec![
                 SchedulePrivacyProtocolLimitsUpdateV1::new(
-                    PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+                    (PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1)
+                        .try_into()
+                        .expect("frozen Exact12 test input"),
                     2,
-                    next_limits,
+                    (next_limits).try_into().expect("frozen Exact12 test input"),
                 )
                 .into(),
             ];
@@ -2459,10 +3932,10 @@ mod tests {
         iroha_data_model::nexus::PrivateSettlementReceiptV1,
         iroha_data_model::nexus::PrivateSettlementAbortReceiptV1,
     ) {
-        use iroha_data_model::privacy::{IvmPrivateNoteLimitsV1, PrivacyProtocolLimitsV1};
+        use iroha_data_model::privacy::{IvmPrivateNoteLimitsV1, PrivacyRuntimeProtocolLimitsV1};
 
         let chain = configured_private_settlement_chain_for_test(Some(
-            PrivacyProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(IvmPrivateNoteLimitsV1 {
+            PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(IvmPrivateNoteLimitsV1 {
                 max_input_count: 1,
                 max_output_count: 2,
             }),
@@ -2506,6 +3979,19 @@ mod tests {
         (app, receipt, abort)
     }
 
+    /// A runtime as Emergency Fast leaves it: request pools but no sidecar store.
+    #[cfg(feature = "app_api")]
+    fn storeless_runtime_v1() -> PrivateSettlementToriiRuntimeV1 {
+        PrivateSettlementToriiRuntimeV1 {
+            store: None,
+            availability_signer: None,
+            phase_signer: None,
+            admission: PrivateSettlementRequestAdmissionV1::new(
+                &iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default(),
+            ),
+        }
+    }
+
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn terminal_receipt_reads_survive_current_admission_tightening() {
@@ -2513,12 +3999,13 @@ mod tests {
 
         let (app, receipt, abort) = terminal_read_fixture_after_admission_closure();
         let pending = Hash::new(b"unknown original remains pending");
-        // No sidecar runtime is installed: public terminal custody is World.
+        // The runtime carries no sidecar store: public terminal custody is World.
         let router = axum::Router::new()
             .route(
                 "/receipt/{bundle_id}",
                 axum::routing::get(handler_bundle_receipt),
             )
+            .layer(Extension(storeless_runtime_v1()))
             .with_state(app);
         let expected = [
             (
@@ -2581,6 +4068,9 @@ mod tests {
                 store: None,
                 availability_signer: None,
                 phase_signer: None,
+                admission: PrivateSettlementRequestAdmissionV1::new(
+                    &iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default(),
+                ),
             }))
             .with_state(app);
         let expected = [
@@ -2634,10 +4124,445 @@ mod tests {
     }
 
     #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn unauthenticated_status_polling_is_shed_with_a_typed_retryable_error() {
+        use std::num::NonZeroU32;
+        use tower::ServiceExt as _;
+
+        let (app, receipt, _) = terminal_read_fixture_after_admission_closure();
+        let runtime = PrivateSettlementToriiRuntimeV1 {
+            store: None,
+            availability_signer: None,
+            phase_signer: None,
+            admission: PrivateSettlementRequestAdmissionV1::new(
+                &iroha_config::parameters::actual::NexusAtomicPrivateSettlement {
+                    max_inflight_requests: NonZeroU32::MIN,
+                    max_inflight_requests_per_account: NonZeroU32::MIN,
+                    ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
+                },
+            ),
+        };
+        let router = axum::Router::new()
+            .route(
+                "/status/{bundle_id}",
+                axum::routing::get(handler_bundle_status),
+            )
+            .layer(Extension(runtime.clone()))
+            .with_state(app);
+        let request = || {
+            axum::http::Request::builder()
+                .uri(format!("/status/{}", receipt.manifest.bundle_id))
+                .body(axum::body::Body::empty())
+                .expect("request")
+        };
+        let held = runtime
+            .admission
+            .admit(PrivateSettlementPrincipalV1::Public)
+            .expect("hold the only public permit");
+        let shed = router
+            .clone()
+            .oneshot(request())
+            .await
+            .expect("actual handler");
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            shed.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&axum::http::HeaderValue::from_static("1"))
+        );
+        let body = axum::body::to_bytes(shed.into_body(), 4096)
+            .await
+            .expect("bounded refusal");
+        assert_eq!(
+            crate::decode_error_envelope(&body, crate::ResponseFormat::Json)
+                .expect("typed refusal")
+                .code(),
+            "private_settlement_overloaded"
+        );
+        drop(held);
+        let served = router.oneshot(request()).await.expect("actual handler");
+        assert_eq!(
+            served.status(),
+            StatusCode::OK,
+            "the same poll succeeds once a permit is free"
+        );
+    }
+
+    /// SDK transport that hands each request to an in-process Torii router.
+    ///
+    /// The router sits behind the two response layers of the public stack,
+    /// nested as in the router builder (the UTF-8 media-type normalization
+    /// wraps the typed error contract), so status, headers and body reach the
+    /// SDK as they leave Torii. It logs each response's status and
+    /// `Retry-After` header, and the `code` of each JSON error envelope.
+    #[cfg(feature = "app_api")]
+    #[derive(Debug)]
+    struct MountedRouterTransportV1 {
+        router: axum::Router,
+        runtime: tokio::runtime::Runtime,
+        served: std::sync::Mutex<Vec<(StatusCode, Option<String>)>>,
+        codes: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    #[cfg(feature = "app_api")]
+    impl MountedRouterTransportV1 {
+        fn new(router: axum::Router) -> Arc<Self> {
+            Arc::new(Self {
+                // `Router::layer` wraps outward, while the builder's
+                // `ServiceBuilder` lists the outermost layer first.
+                router: router
+                    .layer(axum::middleware::from_fn(
+                        crate::enforce_typed_error_contract,
+                    ))
+                    .layer(axum::middleware::from_fn(crate::enforce_json_utf8_charset)),
+                runtime: tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("router runtime"),
+                served: std::sync::Mutex::new(Vec::new()),
+                codes: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn serve(
+            &self,
+            request: iroha::http::TransportRequest,
+        ) -> eyre::Result<axum::http::Response<Vec<u8>>> {
+            use tower::ServiceExt as _;
+
+            let mut builder = axum::http::Request::builder()
+                .method(request.method)
+                .uri(request.url.as_str());
+            for (name, value) in request.headers {
+                builder = builder.header(name, value);
+            }
+            let response = self
+                .router
+                .clone()
+                .oneshot(builder.body(axum::body::Body::from(request.body))?)
+                .await?;
+            let (parts, body) = response.into_parts();
+            let body = axum::body::to_bytes(body, 64 * 1024).await?.to_vec();
+            let retry_after = parts
+                .headers
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|value| value.to_str().unwrap_or("non-ASCII").to_owned());
+            self.served
+                .lock()
+                .expect("served log")
+                .push((parts.status, retry_after));
+            self.codes.lock().expect("code log").push(
+                crate::decode_error_envelope(&body, crate::ResponseFormat::Json)
+                    .map(|envelope| envelope.code().to_owned()),
+            );
+            Ok(axum::http::Response::from_parts(parts, body))
+        }
+
+        fn served(&self) -> Vec<(StatusCode, Option<String>)> {
+            self.served.lock().expect("served log").clone()
+        }
+
+        fn codes(&self) -> Vec<Option<String>> {
+            self.codes.lock().expect("code log").clone()
+        }
+    }
+
+    #[cfg(feature = "app_api")]
+    impl iroha::http::HttpTransport for MountedRouterTransportV1 {
+        fn send_blocking(
+            &self,
+            request: iroha::http::TransportRequest,
+        ) -> eyre::Result<axum::http::Response<Vec<u8>>> {
+            self.runtime.block_on(self.serve(request))
+        }
+
+        fn send(&self, request: iroha::http::TransportRequest) -> iroha::http::TransportFuture<'_> {
+            Box::pin(self.serve(request))
+        }
+    }
+
+    /// An SDK client whose every request goes to `transport`, and the
+    /// network and account it signs for.
+    #[cfg(feature = "app_api")]
+    fn mounted_sdk_client_v1(
+        transport: &Arc<MountedRouterTransportV1>,
+    ) -> (iroha::client::Client, NetworkId, AccountId) {
+        let key_pair = KeyPair::from_seed(vec![0xD6; 32], Algorithm::Ed25519);
+        let account = AccountId::new(key_pair.public_key().clone());
+        let network_id = NetworkId::from_genesis_hash(
+            HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"mounted refusal network")),
+        );
+        let client = iroha::client::Client::builder(iroha::config::Config {
+            chain: iroha_model_base::chain::ChainId::from("mounted-refusals"),
+            network_id,
+            account: account.clone(),
+            account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
+            key_pair,
+            basic_auth: None,
+            api_token: None,
+            http_transport_policy: iroha::config::HttpTransportPolicy::Ordinary,
+            torii_api_url: "http://m0.test/".parse().expect("base URL"),
+            torii_request_timeout: std::time::Duration::from_secs(30),
+            transaction_ttl: std::time::Duration::from_secs(30),
+            transaction_status_timeout: std::time::Duration::from_secs(30),
+            transaction_add_nonce: true,
+            sorafs_alias_cache: iroha::config::AliasCache::default().into_policy(),
+            sorafs_anonymity_policy: iroha_service_model::soranet::AnonymityPolicy::default(),
+            sorafs_rollout_phase: iroha_service_model::soranet::RolloutPhase::default(),
+        })
+        .http_transport(transport.clone())
+        .build()
+        .expect("SDK client");
+        (client, network_id, account)
+    }
+
+    /// Four distinct committee base URLs; the transport ignores the host.
+    #[cfg(feature = "app_api")]
+    fn mounted_committee_endpoints_v1() -> [url::Url; 4] {
+        [
+            "http://m0.test/",
+            "http://m1.test/",
+            "http://m2.test/",
+            "http://m3.test/",
+        ]
+        .map(|endpoint| endpoint.parse().expect("committee endpoint"))
+    }
+
+    /// The share route's answer to one store refusal, as the SDK sees it.
+    #[cfg(feature = "app_api")]
+    fn mounted_share_refusal_v1(
+        error: PrivateSettlementSidecarStoreErrorV1,
+    ) -> (eyre::Report, Vec<(StatusCode, Option<String>)>) {
+        let transport = MountedRouterTransportV1::new(axum::Router::new().route(
+            "/v1/nexus/private-settlements/legs/availability-shares",
+            axum::routing::post(move || async move { map_store_error(error) }),
+        ));
+        let (client, network_id, account) = mounted_sdk_client_v1(&transport);
+        let (material, _) =
+            iroha_test_samples::private_settlement::availability_material_fixture_v1(
+                &network_id,
+                &account,
+            );
+        let failure = client
+            .certify_private_settlement_leg_availability_v1(
+                &mounted_committee_endpoints_v1(),
+                &material,
+            )
+            .expect_err("every committee member refuses");
+        (failure, transport.served())
+    }
+
+    /// A verifier that runs out of a local resource answers with the
+    /// overload refusal of a shed request, so the SDK retries it twice on
+    /// the one-second hint and then reports it typed. A proof that does not
+    /// verify stays 400 and a local verifier fault is a service error; the
+    /// SDK sends each of those once. The store errors are the ones
+    /// `verify_provisional_proof_once_v1` returns for those verifier results.
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn verifier_resource_failures_reach_the_sdk_as_retryable_and_invalid_proofs_do_not() {
+        use iroha::client::PrivateSettlementAdmissionError;
+
+        let hint = Some("1".to_owned());
+        let (failure, served) = mounted_share_refusal_v1(
+            PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted,
+        );
+        assert_eq!(
+            failure.downcast_ref::<PrivateSettlementAdmissionError>(),
+            Some(&PrivateSettlementAdmissionError::Overloaded {
+                retry_after: Some(std::time::Duration::from_secs(1))
+            })
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::SERVICE_UNAVAILABLE, hint.clone()); 12],
+            "each of four members is asked three times"
+        );
+
+        let (failure, served) =
+            mounted_share_refusal_v1(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
+        assert!(
+            failure
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .is_none()
+        );
+        assert_eq!(served, vec![(StatusCode::BAD_REQUEST, None); 4]);
+
+        let (failure, served) =
+            mounted_share_refusal_v1(PrivateSettlementSidecarStoreErrorV1::VerificationFault);
+        assert!(
+            failure
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .is_none()
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::SERVICE_UNAVAILABLE, hint); 4],
+            "the public layer's hint on a service error does not make it retryable"
+        );
+    }
+
+    /// The Prepare-vote route's answer to one committee error, as one SDK
+    /// vote request sees it: the error, and each response's status, hint and
+    /// code.
+    #[cfg(feature = "app_api")]
+    fn mounted_prepare_vote_refusal_v1(
+        error: PrivateSettlementCommitteeErrorV1,
+    ) -> (
+        eyre::Report,
+        Vec<(StatusCode, Option<String>)>,
+        Vec<Option<String>>,
+    ) {
+        let transport = MountedRouterTransportV1::new(axum::Router::new().route(
+            "/v1/nexus/private-settlements/phases/prepare-votes",
+            axum::routing::post(move || async move { map_prepare_vote_error(error) }),
+        ));
+        let (client, network_id, account) = mounted_sdk_client_v1(&transport);
+        let (manifest, _) =
+            iroha_test_samples::private_settlement::finalization_manifest_v1(&network_id, &account);
+        let (authority, _) = iroha_test_samples::private_settlement::finalization_authority_v1(
+            manifest.legs[0].route,
+            0,
+        );
+        let failure = client
+            .request_private_settlement_prepare_vote_v1(
+                &mounted_committee_endpoints_v1()[0],
+                &manifest,
+                manifest.legs[0].payload_digest,
+                &authority,
+            )
+            .expect_err("the member refuses the vote");
+        (failure, transport.served(), transport.codes())
+    }
+
+    /// A Prepare verifier that stops on a local resource limit or a local
+    /// fault has not judged the leg, so the vote route answers as the share
+    /// route does: the overload refusal, which the SDK's vote request resends
+    /// twice on its one-second hint before it reports it typed, or the
+    /// service error, which it sends once. A refusal stays the uniform 400
+    /// `private_settlement_phase_rejected`, sent once. The committee errors
+    /// are the ones `prepare_vote` returns for those verifier results.
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn prepare_vote_verifier_stops_are_answered_as_on_the_share_route() {
+        use iroha::client::PrivateSettlementAdmissionError;
+
+        let hint = Some("1".to_owned());
+        let code = |code: &str| Some(code.to_owned());
+        let (failure, served, codes) = mounted_prepare_vote_refusal_v1(
+            PrivateSettlementCommitteeErrorV1::VerifierResourceLimit,
+        );
+        assert_eq!(
+            failure.downcast_ref::<PrivateSettlementAdmissionError>(),
+            Some(&PrivateSettlementAdmissionError::Overloaded {
+                retry_after: Some(std::time::Duration::from_secs(1))
+            })
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::SERVICE_UNAVAILABLE, hint.clone()); 3],
+            "one vote request and two resends on the hint"
+        );
+        assert_eq!(codes, vec![code("private_settlement_overloaded"); 3]);
+
+        let (failure, served, codes) =
+            mounted_prepare_vote_refusal_v1(PrivateSettlementCommitteeErrorV1::VerifierFault);
+        assert!(
+            failure
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .is_none()
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::SERVICE_UNAVAILABLE, hint)],
+            "the public layer's hint on a service error does not make it retryable"
+        );
+        assert_eq!(codes, vec![code("private_settlement_service_unavailable")]);
+
+        let (failure, served, codes) =
+            mounted_prepare_vote_refusal_v1(PrivateSettlementCommitteeErrorV1::Rejected);
+        assert!(
+            failure
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .is_none()
+        );
+        assert_eq!(served, vec![(StatusCode::BAD_REQUEST, None)]);
+        assert_eq!(codes, vec![code("private_settlement_phase_rejected")]);
+    }
+
+    /// The handler-level refusal table is not the wire: the public response
+    /// layer adds `Retry-After: 1` to every 429 and 503, a quota refusal
+    /// included. S1's decoder keys on the exact status and code, so the SDK
+    /// reports a typed quota refusal without a replay, and retries a real
+    /// overload shed twice on its hint before reporting it typed.
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn mounted_quota_and_overload_refusals_reach_the_sdk_through_the_public_response_layer() {
+        use iroha::client::PrivateSettlementAdmissionError;
+        use std::num::NonZeroU32;
+
+        let (failure, served) =
+            mounted_share_refusal_v1(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded);
+        assert_eq!(
+            failure.downcast_ref::<PrivateSettlementAdmissionError>(),
+            Some(&PrivateSettlementAdmissionError::SponsorQuotaExceeded)
+        );
+        assert_eq!(
+            served,
+            vec![(StatusCode::TOO_MANY_REQUESTS, Some("1".to_owned())); 4],
+            "the public layer adds a hint; the SDK does not replay a quota refusal"
+        );
+
+        // The real bundle-status handler, shed while its only public permit
+        // is held.
+        let runtime = PrivateSettlementToriiRuntimeV1 {
+            store: None,
+            availability_signer: None,
+            phase_signer: None,
+            admission: PrivateSettlementRequestAdmissionV1::new(
+                &iroha_config::parameters::actual::NexusAtomicPrivateSettlement {
+                    max_inflight_requests: NonZeroU32::MIN,
+                    max_inflight_requests_per_account: NonZeroU32::MIN,
+                    ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
+                },
+            ),
+        };
+        let held = runtime
+            .admission
+            .admit(PrivateSettlementPrincipalV1::Public)
+            .expect("hold the only public permit");
+        let transport = MountedRouterTransportV1::new(
+            axum::Router::new()
+                .route(
+                    "/v1/nexus/private-settlements/bundles/{bundle_id}",
+                    axum::routing::get(handler_bundle_status),
+                )
+                .layer(Extension(runtime.clone()))
+                .with_state(crate::tests_runtime_handlers::mk_app_state_for_tests()),
+        );
+        let (client, _, _) = mounted_sdk_client_v1(&transport);
+        let failure = client
+            .private_settlement_bundle_status_v1(Hash::new(b"mounted overload bundle"))
+            .expect_err("every attempt is shed");
+        assert_eq!(
+            failure.downcast_ref::<PrivateSettlementAdmissionError>(),
+            Some(&PrivateSettlementAdmissionError::Overloaded {
+                retry_after: Some(std::time::Duration::from_secs(1))
+            })
+        );
+        assert_eq!(
+            transport.served(),
+            vec![(StatusCode::SERVICE_UNAVAILABLE, Some("1".to_owned())); 3],
+            "two retries on the one-second hint"
+        );
+        drop(held);
+    }
+
+    #[cfg(feature = "app_api")]
     #[test]
     fn settlement_admission_uses_native_defaults_and_rejects_insufficient_ordinary_policy() {
         use iroha_data_model::privacy::{
-            IvmPrivateNoteLimitsV1, PrivacyProtocolIdV1, PrivacyProtocolLimitsV1,
+            IvmPrivateNoteLimitsV1, PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1,
         };
         let chain = configured_private_settlement_chain_for_test(None);
         let view = chain.state().view();
@@ -2647,7 +4572,7 @@ mod tests {
         let row = snapshot
             .protocols
             .iter()
-            .find(|row| row.protocol_id == PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1)
+            .find(|row| row.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1)
             .unwrap();
         assert!(
             row.policy.is_none(),
@@ -2659,15 +4584,18 @@ mod tests {
             "another committed height cannot replace this view"
         );
         for (inputs, outputs) in [(1, 2), (2, 1)] {
-            let limits =
-                PrivacyProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(IvmPrivateNoteLimitsV1 {
+            let limits = PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(
+                IvmPrivateNoteLimitsV1 {
                     max_input_count: inputs,
                     max_output_count: outputs,
-                });
+                },
+            );
             let chain = configured_private_settlement_chain_for_test(Some(limits));
             let view = chain.state().view();
             let admitted = view
-                .admitted_privacy_protocol_v1(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1)
+                .admitted_privacy_protocol_v1(
+                    PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+                )
                 .expect(
                     "the genuine native protocol remains available with bounded ordinary limits",
                 );
@@ -2708,12 +4636,14 @@ mod tests {
                 .is_none()
         );
         drop(view);
-        // The real route has no PrivateSettlementToriiRuntimeV1 Extension at all.
+        // The real route carries the runtime only for its public request pool;
+        // the runtime here has no sidecar store at all.
         let router = axum::Router::new()
             .route(
                 "/v1/nexus/private-settlements/bundles/{bundle_id}/receipt",
                 axum::routing::get(handler_bundle_receipt),
             )
+            .layer(Extension(storeless_runtime_v1()))
             .with_state(app);
         let response = router
             .oneshot(
@@ -2785,19 +4715,29 @@ mod tests {
     async fn public_receipt_requires_history_and_survives_admission_closure_without_runtime() {
         let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
         let digest = Hash::new(b"unknown receipt bundle");
-        let uncommitted =
-            handler_bundle_receipt(State(app.clone()), Path(digest.to_string())).await;
+        let runtime = storeless_runtime_v1();
+        let uncommitted = handler_bundle_receipt(
+            State(app.clone()),
+            Extension(runtime.clone()),
+            Path(digest.to_string()),
+        )
+        .await;
         assert_eq!(uncommitted.status(), StatusCode::NOT_FOUND);
         let baseline = configured_private_settlement_chain_for_test(None);
         Arc::get_mut(&mut app).expect("unique receipt app").state = Arc::clone(baseline.state());
-        let available = handler_bundle_receipt(State(app.clone()), Path(digest.to_string())).await;
+        let available = handler_bundle_receipt(
+            State(app.clone()),
+            Extension(runtime.clone()),
+            Path(digest.to_string()),
+        )
+        .await;
         assert_eq!(
             available.status(),
             StatusCode::OK,
             "the native default profile serves public pending receipts without a sidecar runtime"
         );
         let chain = configured_private_settlement_chain_for_test(Some(
-            iroha_data_model::privacy::PrivacyProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(
+            iroha_data_model::privacy::PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(
                 iroha_data_model::privacy::IvmPrivateNoteLimitsV1 {
                     max_input_count: 1,
                     max_output_count: 2,
@@ -2809,14 +4749,350 @@ mod tests {
             active_config(&app, 2).is_err(),
             "new settlement admission is closed"
         );
-        let pending = handler_bundle_receipt(State(app.clone()), Path(digest.to_string())).await;
+        let pending = handler_bundle_receipt(
+            State(app.clone()),
+            Extension(runtime.clone()),
+            Path(digest.to_string()),
+        )
+        .await;
         assert_eq!(
             pending.status(),
             StatusCode::OK,
             "public receipt reads survive admission closure"
         );
-        let malformed = handler_bundle_receipt(State(app), Path("invalid-digest".to_owned())).await;
+        let malformed = handler_bundle_receipt(
+            State(app),
+            Extension(runtime),
+            Path("invalid-digest".to_owned()),
+        )
+        .await;
         assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[cfg(feature = "app_api")]
+    async fn phase_refusal_code(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("bounded refusal");
+        crate::decode_error_envelope(&body, crate::ResponseFormat::Json)
+            .expect("public refusal envelope")
+            .code()
+            .to_owned()
+    }
+
+    /// A committed chain at the shared provisional fixture's context height, with the
+    /// genuine provisional material and the same manifest after certification.
+    #[cfg(feature = "app_api")]
+    fn phase_manifest_stage_fixture() -> (
+        iroha_core::sumeragi::test_chain::CertifiedTestChain,
+        SharedAppState,
+        iroha_data_model::nexus::PrivateSettlementProvisionalLegMaterialV1,
+        AtomicPrivateSettlementV1,
+        u64,
+    ) {
+        let mut chain = configured_private_settlement_chain_for_test(None);
+        let sponsor = AccountId::new(
+            KeyPair::from_seed(vec![0xD5; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        let (material, _) =
+            iroha_test_samples::private_settlement::availability_material_fixture_v1(
+                chain.state().network_id_ref(),
+                &sponsor,
+            );
+        material
+            .manifest
+            .validate_provisional()
+            .expect("availability material carries the reserved-zero manifest");
+        let mut height = u64::try_from(chain.state().view().height()).expect("height fits u64");
+        while height < material.manifest.authority_context_height {
+            height += 1;
+            chain.commit_at(height, Vec::new());
+        }
+        assert_eq!(
+            u64::try_from(chain.state().view().height()).expect("height fits u64"),
+            height
+        );
+        let mut certified = material.manifest.clone();
+        for (ordinal, leg) in (0_u8..).zip(&mut certified.legs) {
+            leg.availability_certificate_digest = Hash::new([ordinal, 0x55]);
+        }
+        certified
+            .validate()
+            .expect("the same manifest with certificate digests is final");
+        let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let inner = Arc::get_mut(&mut app).expect("unique fixture app");
+        inner.state = chain.state().clone();
+        inner.kura = chain.kura().clone();
+        (chain, app, material, certified, height)
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn phase_manifest_policy_checks_the_stage_each_request_carries() {
+        let (_chain, app, material, certified, height) = phase_manifest_stage_fixture();
+        validate_phase_manifest_policy(
+            &app,
+            &material.manifest,
+            height,
+            PrivateSettlementManifestStageV1::Provisional,
+        )
+        .expect("availability shares admit the reserved-zero manifest");
+        validate_phase_manifest_policy(
+            &app,
+            &certified,
+            height,
+            PrivateSettlementManifestStageV1::Certified,
+        )
+        .expect("later phases admit the certified manifest");
+        for (manifest, stage) in [
+            (&certified, PrivateSettlementManifestStageV1::Provisional),
+            (
+                &material.manifest,
+                PrivateSettlementManifestStageV1::Certified,
+            ),
+        ] {
+            let refusal = validate_phase_manifest_policy(&app, manifest, height, stage)
+                .expect_err("a manifest of the other stage is refused");
+            assert_eq!(
+                phase_refusal_code(refusal).await,
+                "private_settlement_phase_rejected",
+                "{stage:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn availability_share_policy_admits_only_the_provisional_manifest() {
+        let (_chain, app, material, certified, height) = phase_manifest_stage_fixture();
+        // The fixture committee holds no live committee keys on this chain, so a request that
+        // passes the phase gate is refused afterwards by the committee-authority check.
+        let request = PrivateSettlementAvailabilityShareRequestV1 {
+            material: material.clone(),
+        };
+        assert!(share_material_shape_admissible_v1(&request.material));
+        let refusal = validate_availability_share_policy(&app, &app.state.view(), &request, height)
+            .expect_err("unregistered fixture committee");
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_invalid_request",
+            "a genuine provisional manifest passes the phase gate"
+        );
+        let mut certified_material = material;
+        certified_material.manifest = certified;
+        // The share route checks the material's shape before reading any state, so the
+        // final manifest is refused there, ahead of the phase gate and the committee check.
+        assert!(!share_material_shape_admissible_v1(&certified_material));
+        let request = PrivateSettlementAvailabilityShareRequestV1 {
+            material: certified_material,
+        };
+        let refusal = validate_availability_share_policy(&app, &app.state.view(), &request, height)
+            .expect_err("availability shares precede every certificate");
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_invalid_request"
+        );
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn leg_upload_policy_admits_only_the_certified_manifest() {
+        let (_chain, app, material, certified, height) = phase_manifest_stage_fixture();
+        let upload = |manifest: AtomicPrivateSettlementV1| PrivateSettlementLegUploadRequestV1 {
+            manifest,
+            audit_policy: material.audit_policy.clone(),
+            committee_authority: material.committee_authority.clone(),
+            payload: material.payload_with_certificate(
+                iroha_data_model::nexus::PrivateSettlementSidecarAvailabilityV1 {
+                    body: material.availability_body,
+                    signers_bitmap: 0,
+                    aggregate_signature: Vec::new(),
+                },
+            ),
+        };
+        let refusal = validate_upload_policy(
+            &app,
+            &app.state.view(),
+            &upload(material.manifest.clone()),
+            height,
+        )
+        .expect_err("uploads follow certification");
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_phase_rejected"
+        );
+        // As above, the unregistered fixture committee is refused after the phase gate.
+        let refusal = validate_upload_policy(&app, &app.state.view(), &upload(certified), height)
+            .expect_err("unregistered fixture committee");
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_invalid_request",
+            "a certified manifest passes the phase gate"
+        );
+    }
+
+    /// The certificate handoff through the actual handler, its extractors and its
+    /// first admitted job, as far as a store without a staged leg reaches: each
+    /// refusal keeps its code and position, and none writes a record.
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn phase_certificate_handler_refuses_in_order_without_mutation() {
+        use std::num::NonZeroU32;
+        use tower::ServiceExt as _;
+
+        let (_chain, app, material, certified, height) = phase_manifest_stage_fixture();
+        let directory = tempfile::tempdir().expect("temporary sidecar directory");
+        let store = Arc::new(
+            PrivateSettlementFileSidecarStoreV1::open(
+                directory.path().join("restricted-sidecars"),
+                PrivateSettlementSidecarStoreConfigV1::new(4, 1024 * 1024)
+                    .expect("bounded sidecar configuration"),
+            )
+            .expect("open empty sidecar store"),
+        );
+        let runtime = PrivateSettlementToriiRuntimeV1 {
+            store: Some(Arc::clone(&store)),
+            availability_signer: None,
+            phase_signer: Some(Arc::new(
+                PrivateSettlementPhaseSignerV1::new(KeyPair::from_seed(
+                    vec![0x42; 32],
+                    Algorithm::BlsNormal,
+                ))
+                .expect("BLS phase signer"),
+            )),
+            admission: PrivateSettlementRequestAdmissionV1::new(
+                &iroha_config::parameters::actual::NexusAtomicPrivateSettlement {
+                    max_inflight_requests_per_account: NonZeroU32::MIN,
+                    ..iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default()
+                },
+            ),
+        };
+        let sponsor_key = KeyPair::from_seed(vec![0xD5; 32], Algorithm::Ed25519);
+        let sponsor = AccountId::new(sponsor_key.public_key().clone());
+        assert_eq!(certified.sponsor, sponsor, "the fixture's sponsor");
+        let stranger_key = KeyPair::from_seed(vec![0xD6; 32], Algorithm::Ed25519);
+        let stranger = AccountId::new(stranger_key.public_key().clone());
+        let leg = &certified.legs[0];
+        let payload_digest = leg.payload_digest;
+        let request = |manifest: &AtomicPrivateSettlementV1, phase| {
+            iroha_torii_shared::private_settlement_api::PrivateSettlementPhaseCertificateRequestV1 {
+                manifest: manifest.clone(),
+                payload_digest,
+                certificate: iroha_data_model::nexus::PrivateSettlementPhaseCertificateV1 {
+                    body: iroha_data_model::nexus::PrivateSettlementPhaseBodyV1 {
+                        network_id: manifest.network_id,
+                        bundle_id: manifest.bundle_id,
+                        manifest_digest: Hash::new(b"manifest"),
+                        leg_ordinal: leg.ordinal,
+                        route: leg.route.clone(),
+                        delta_digest: leg.delta_digest,
+                        authority_digest: Hash::new(b"authority"),
+                        prepared_bundle_digest: Hash::new(b"prepared bundle"),
+                        phase,
+                        authority_context_height: manifest.authority_context_height,
+                        expiry_height: manifest.expiry_height,
+                    },
+                    authority_catalog_index: 0,
+                    signers_bitmap: 0b0111,
+                    aggregate_signature: vec![0; 96],
+                },
+            }
+        };
+        let post = |account: &AccountId,
+                    key: &KeyPair,
+                    request: &iroha_torii_shared::private_settlement_api::PrivateSettlementPhaseCertificateRequestV1| {
+            let router = axum::Router::new()
+                .route("/certificate", axum::routing::post(handler_phase_certificate))
+                .layer(Extension(runtime.clone()))
+                .layer(Extension(VerifiedCanonicalRequest {
+                    account: account.clone(),
+                    signer: key.public_key().clone(),
+                    verified_signers: vec![key.public_key().clone()],
+                    offchain_signing_key: false,
+                }))
+                .with_state(app.clone());
+            let http = axum::http::Request::post("/certificate")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    norito::json::to_vec(request).expect("request JSON"),
+                ))
+                .expect("request");
+            async move { router.oneshot(http).await.expect("actual handler") }
+        };
+        let unwritten = || {
+            assert!(
+                store.public_status(payload_digest, height).is_err(),
+                "no refusal writes a local record"
+            );
+        };
+        let prepare = request(&certified, PrivateSettlementPhaseV1::Prepare);
+
+        // The sponsor check runs before any admitted job.
+        let refusal = post(&stranger, &stranger_key, &prepare).await;
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            phase_refusal_code(refusal).await,
+            "private_settlement_sponsor_required"
+        );
+        unwritten();
+
+        // Job (a) is admitted on the sponsor's account pool and sheds with its typed
+        // code while that pool is full.
+        let held = runtime
+            .admission
+            .admit(PrivateSettlementPrincipalV1::Account(&sponsor))
+            .expect("hold the sponsor's only account permit");
+        let shed = post(&sponsor, &sponsor_key, &prepare).await;
+        assert_eq!(shed.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            shed.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&axum::http::HeaderValue::from_static("1"))
+        );
+        assert_eq!(
+            phase_refusal_code(shed).await,
+            "private_settlement_account_busy"
+        );
+        drop(held);
+        unwritten();
+
+        // Inside job (a), the Certified manifest policy precedes the classification.
+        let provisional = post(
+            &sponsor,
+            &sponsor_key,
+            &request(&material.manifest, PrivateSettlementPhaseV1::Prepare),
+        )
+        .await;
+        assert_eq!(provisional.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            phase_refusal_code(provisional).await,
+            "private_settlement_phase_rejected"
+        );
+        unwritten();
+
+        // A certified manifest reaches the classification, which needs this member's
+        // record for the deadlines; without it both phases are the phase refusal.
+        for phase in [
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        ] {
+            let refusal = post(&sponsor, &sponsor_key, &request(&certified, phase)).await;
+            assert_eq!(refusal.status(), StatusCode::BAD_REQUEST, "{phase:?}");
+            assert_eq!(
+                phase_refusal_code(refusal).await,
+                "private_settlement_phase_rejected",
+                "{phase:?}"
+            );
+            unwritten();
+        }
+        assert!(
+            runtime
+                .admission
+                .admit(PrivateSettlementPrincipalV1::Account(&sponsor))
+                .is_ok(),
+            "every admitted job returned its permit"
+        );
     }
 
     #[test]

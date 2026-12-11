@@ -231,7 +231,7 @@ use iroha_data_model::{
     smart_contract::manifest,
     transaction::{
         executable::Executable,
-        signed::{SignedTransaction, TransactionEntrypoint, TransactionResult},
+        signed::{SignedTransaction, TransactionEntrypoint},
     },
 };
 use iroha_model_base::peer::PeerId;
@@ -946,49 +946,9 @@ where
             has_more: iter.nth(offset_usize).is_some(),
         };
     }
-    let retained_capacity = offset_usize.checked_add(take);
-    let mut matched = 0_usize;
-    let mut seq: usize = 0;
-    let mut heap: BinaryHeap<PageEntry<K, T>> = BinaryHeap::new();
-    let mut collected: Vec<PageEntry<K, T>> = Vec::new();
-    for (key, item) in iter {
-        matched = matched.saturating_add(1);
-        let entry = PageEntry { key, seq, item };
-        seq = seq.saturating_add(1);
-        if retained_capacity == Some(0) {
-            continue;
-        }
-        if let Some(capacity) = retained_capacity {
-            heap.push(entry);
-            if heap.len() > capacity {
-                heap.pop();
-            }
-        } else {
-            collected.push(entry);
-        }
-    }
-    let mut entries = if retained_capacity.is_some() {
-        heap.into_vec()
-    } else {
-        collected
-    };
-    entries.sort_by(|a, b| match a.key.cmp(&b.key) {
-        Ordering::Equal => a.seq.cmp(&b.seq),
-        ord => ord,
-    });
-    let skip = offset_usize.min(entries.len());
-    let items: Vec<T> = entries
-        .into_iter()
-        .skip(skip)
-        .take(take)
-        .map(|entry| entry.item)
-        .collect();
-    let returned_until = offset.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
-    PageResult {
-        items,
-        total: (count_mode == AppCountMode::Exact).then_some(matched),
-        has_more: u64::try_from(matched).unwrap_or(u64::MAX) > returned_until,
-    }
+    let (items, matched) =
+        collect_bounded_ranked_page(iter, offset_usize, take, offset_usize.saturating_add(take));
+    page_result_from_counted_items(items, matched, offset, count_mode)
 }
 fn collect_exact_page_streaming<K, T, I>(
     iter: I,
@@ -1578,6 +1538,10 @@ pub struct RecordSoranetPrivacyShareDto {
 #[cfg(any(feature = "app_api", test))]
 pub struct AliasResolveRequestDto {
     pub alias: String,
+    /// Require controller continuity from this canonical account through native rekeys.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub rekey_from_account_id: Option<String>,
 }
 (crate::json_macros::JsonDeserialize, norito::derive::NoritoDeserialize, norito::derive::NoritoSerialize)
 #[derive(norito::NoritoSchema)]
@@ -2790,6 +2754,10 @@ pub struct RetailRecipientRouteResponseDto {
 pub struct AliasResolveResponseDto {
     pub alias: String,
     pub account_id: String,
+    /// Exact requested predecessor whose native controller continuity was checked.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub rekey_from_account_id: Option<String>,
     #[norito(skip_serializing_if = "Option::is_none")]
     pub index: Option<u64>,
     #[norito(skip_serializing_if = "Option::is_none")]
@@ -3601,8 +3569,8 @@ impl MaybeTelemetry {
         let (peers_tx, peers_rx) = watch::channel(<_>::default());
         let (_mh, time_source) = TimeSource::new_mock(core::time::Duration::default());
         let queue_cfg = iroha_config::parameters::actual::Queue {
-            capacity: nonzero_ext::nonzero!(1usize),
-            capacity_per_user: nonzero_ext::nonzero!(1usize),
+            capacity: iroha_primitives::nonzero!(1usize),
+            capacity_per_user: iroha_primitives::nonzero!(1usize),
             transaction_time_to_live: core::time::Duration::from_secs(1),
             ..Default::default()
         };
@@ -3825,12 +3793,15 @@ fn decode_app_api_detached_signature(signature_b64: &str) -> Result<Signature> {
         ))
     })
 }
+/// Decode a detached Ed25519 authority signature together with the key that
+/// made it; the key must control `expected_authority`, and the caller builds the
+/// transaction under it.
 fn decode_app_api_detached_authority_signature(
     public_key_hex: Option<&str>,
     signature_b64: Option<&str>,
     expected_authority: &AccountId,
     mismatch_message: &'static str,
-) -> Result<Signature> {
+) -> Result<(PublicKey, Signature)> {
     let public_key_hex = public_key_hex
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -3844,10 +3815,10 @@ fn decode_app_api_detached_authority_signature(
     let public_key =
         PublicKey::from_bytes(Algorithm::Ed25519, &public_key_bytes)
             .map_err(|err| conversion_error(format!("invalid public_key_hex: {err}")))?;
-    if AccountId::new(public_key) != *expected_authority {
+    if AccountId::new(public_key.clone()) != *expected_authority {
         return Err(conversion_error(mismatch_message.to_owned()));
     }
-    decode_app_api_detached_signature(signature_b64)
+    Ok((public_key, decode_app_api_detached_signature(signature_b64)?))
 }
 #[cfg(all(feature = "app_api", test))]
 mod app_api_transaction_signing_tests {
@@ -3871,6 +3842,50 @@ mod app_api_transaction_signing_tests {
             )) => message,
             other => panic!("expected conversion error, got {other:?}"),
         }
+    }
+    routing_test! { sync detached_authority_signature_returns_the_key_the_transaction_builds_under
+        use base64::Engine as _;
+        let signer = checked_app_api_fixture_keypair(
+            vec![0x5d; 32],
+            "derive detached authority signer",
+        );
+        let authority = AccountId::new(signer.public_key().clone());
+        let builder = TransactionBuilder::new(
+            routing_test_network_id(0x5d),
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
+        let signature = Signature::try_new(signer.private_key(), &builder.payload_hash_bytes())
+            .expect("sign the detached payload hash");
+        let public_key_hex = hex::encode(signer.public_key().to_bytes().1);
+        let signature_b64 = base64::engine::general_purpose::STANDARD.encode(signature.payload());
+        let (signer_key, decoded) = decode_app_api_detached_authority_signature(
+            Some(&public_key_hex),
+            Some(&signature_b64),
+            &authority,
+            "public_key_hex does not match authority",
+        )
+        .expect("the authority's own key and signature decode");
+        assert_eq!(&signer_key, signer.public_key());
+        builder
+            .try_build_with_signature(decoded, &signer_key)
+            .expect("the returned key controls the authority")
+            .verify_signature()
+            .expect("the detached signature verifies under the returned key");
+        let other = checked_app_api_fixture_keypair(
+            vec![0x5e; 32],
+            "derive unrelated detached signer",
+        );
+        let message = expect_conversion(
+            decode_app_api_detached_authority_signature(
+                Some(&public_key_hex),
+                Some(&signature_b64),
+                &AccountId::new(other.public_key().clone()),
+                "public_key_hex does not match signer_account_id",
+            )
+            .expect_err("a key that does not control the authority is refused"),
+        );
+        assert_eq!(message, "public_key_hex does not match signer_account_id");
     }
     const CONTRACT_CALL_RESPONSE_FIELDS: [&str; 15] = [
         "ok", "submitted", "dataspace", "contract_address", "code_hash_hex", "abi_hash_hex",
@@ -5136,30 +5151,7 @@ pub async fn handle_list_vk(
     state: Arc<CoreState>,
     crate::NoritoQuery(q): crate::NoritoQuery<VkListQuery>,
 ) -> Result<impl IntoResponse> {
-use iroha_data_model::confidential::ConfidentialStatus;
-fn matches_vk_filters(
-        id: &VerifyingKeyId,
-        rec: &iroha_data_model::proof::VerifyingKeyRecord,
-        backend_filter: Option<&String>,
-        status_filter: Option<ConfidentialStatus>,
-        name_contains: Option<&String>,
-    ) -> bool {
-        if let Some(b) = backend_filter
-            && &id.backend != b {
-                return false;
-            }
-        if let Some(status) = status_filter
-            && rec.status != status
-        {
-            return false;
-        }
-        if let Some(sub) = name_contains
-            && !id.name.contains(sub) {
-                return false;
-            }
-        true
-    }
-
+    use iroha_data_model::proof::VerifyingKeyRecord;
     const ENDPOINT: &str = "/v1/zk/vk";
     let pagination = enforce_app_pagination(
         q.limit.map(u64::from),
@@ -5173,51 +5165,49 @@ fn matches_vk_filters(
         .map_err(|message| conversion_error(message.to_owned()))?;
     let world = state.world_view();
 
-    let offset = pagination.offset;
-    let limit = pagination.limit;
-    let backend_filter = q.backend.clone();
-    let name_contains = q.name_contains.clone();
-
-    let (page_items, _total) = if order_desc {
-        let iter = world
-            .verifying_keys()
-            .iter()
-            .filter(|(id, rec)| {
-                matches_vk_filters(
-                    id,
-                    rec,
-                    backend_filter.as_ref(),
-                    status_filter,
-                    name_contains.as_ref(),
-                )
-            })
-            .map(|(id, rec)| {
-                (
-                    Reverse((id.name.clone(), id.backend.clone())),
-                    (id.clone(), rec.clone()),
-                )
-            });
-        collect_exact_page_streaming(iter, offset, limit, Some(pagination.cap))
+    let keys = world.verifying_keys();
+    let matches = |(id, rec): &(&VerifyingKeyId, &VerifyingKeyRecord)| {
+        status_filter.is_none_or(|status| rec.status == status)
+            && q.name_contains
+                .as_deref()
+                .is_none_or(|sub| id.name.contains(sub))
+    };
+    let (offset, limit) = (pagination.offset, pagination.limit);
+    let page_items = if let Some(backend) = q.backend.as_deref() {
+        // VerifyingKeyId orders by (backend, name). Appending NUL gives the
+        // immediate successor of this exact backend in UTF-8 lexical order.
+        let same_backend = |(id, _): &(&VerifyingKeyId, &VerifyingKeyRecord)| id.backend == backend;
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let take = usize::try_from(limit.unwrap_or(pagination.cap)).unwrap_or(usize::MAX);
+        if order_desc {
+            let end = VerifyingKeyId::new(format!("{backend}\0"), "");
+            keys.range(..end)
+                .rev()
+                .take_while(same_backend)
+                .filter(matches)
+                .skip(skip)
+                .take(take)
+                .collect()
+        } else {
+            let start = VerifyingKeyId::new(backend, "");
+            keys.range(start..)
+                .take_while(same_backend)
+                .filter(matches)
+                .skip(skip)
+                .take(take)
+                .collect()
+        }
     } else {
-        let iter = world
-            .verifying_keys()
-            .iter()
-            .filter(|(id, rec)| {
-                matches_vk_filters(
-                    id,
-                    rec,
-                    backend_filter.as_ref(),
-                    status_filter,
-                    name_contains.as_ref(),
-                )
-            })
-            .map(|(id, rec)| {
-                (
-                    (id.name.clone(), id.backend.clone()),
-                    (id.clone(), rec.clone()),
-                )
-            });
-        collect_exact_page_streaming(iter, offset, limit, Some(pagination.cap))
+        // Rank references into this view. Only returned rows need to own
+        // response data, including when the stored key has a large payload.
+        let rows = keys.iter().filter(matches);
+        if order_desc {
+            let ranked = rows.map(|(id, rec)| (Reverse((&id.name, &id.backend)), (id, rec)));
+            collect_exact_page_streaming(ranked, offset, limit, Some(pagination.cap)).0
+        } else {
+            let ranked = rows.map(|(id, rec)| ((&id.name, &id.backend), (id, rec)));
+            collect_exact_page_streaming(ranked, offset, limit, Some(pagination.cap)).0
+        }
     };
     // Build JSON
     let body = if q.ids_only.unwrap_or(false) {
@@ -5272,7 +5262,7 @@ pub struct ConnectSessionRequest {
     pub sid: String,
     /// Exact target deployment identity derived from genesis.
     pub network_id: iroha_data_model::NetworkId,
-    /// X25519 application public key (canonical base64url without padding).
+    /// ML-KEM-768 application encapsulation key (canonical base64url without padding).
     pub app_pk: String,
     /// Fresh 16-byte session nonce (canonical base64url without padding).
     pub nonce: String,
@@ -5289,7 +5279,7 @@ pub struct ConnectSessionResponse {
     pub sid: String,
     /// Exact deployment identity bound into `sid` and both deep links.
     pub network_id: iroha_data_model::NetworkId,
-    /// X25519 application public key bound into `sid`.
+    /// ML-KEM-768 application encapsulation key bound into `sid`.
     pub app_pk: String,
     /// Fresh 16-byte nonce bound into `sid`.
     pub nonce: String,
@@ -5346,13 +5336,18 @@ async fn handle_connect_session_with_rng<R: rand::rand_core::TryCryptoRng + ?Siz
     let sid_bytes: [u8; 32] = decode_canonical(&req.sid, 32)?
         .try_into()
         .map_err(|_| malformed())?;
-    let app_pk: [u8; 32] = decode_canonical(&req.app_pk, 32)?
-        .try_into()
-        .map_err(|_| malformed())?;
+    let app_pk: iroha_torii_shared::connect::AppPublicKey = decode_canonical(
+        &req.app_pk,
+        std::mem::size_of::<iroha_torii_shared::connect::AppPublicKey>(),
+    )?
+    .try_into()
+    .map_err(|_| malformed())?;
     let nonce: [u8; 16] = decode_canonical(&req.nonce, 16)?
         .try_into()
         .map_err(|_| malformed())?;
-    if app_pk.iter().all(|byte| *byte == 0) || nonce.iter().all(|byte| *byte == 0) {
+    if iroha_torii_shared::connect_sdk::validate_app_public_key(&app_pk).is_err()
+        || nonce.iter().all(|byte| *byte == 0)
+    {
         return Err(malformed());
     }
     if iroha_torii_shared::connect_sdk::derive_session_id(&network_id, &app_pk, &nonce) != sid_bytes
@@ -5381,20 +5376,20 @@ async fn handle_connect_session_with_rng<R: rand::rand_core::TryCryptoRng + ?Siz
     let wallet_uri = format!(
         "iroha://connect?sid={}&network_id={}&app_pk={}&nonce={}&node={}&v=1&role=wallet&token={}&relay={}",
         sid_b64,
-        urlencoding::encode(&network_id_literal),
+        crate::percent_encoding::encode(&network_id_literal),
         app_pk_b64,
         nonce_b64,
-        urlencoding::encode(&node),
+        crate::percent_encoding::encode(&node),
         token_wallet,
         token_relay
     );
     let app_uri = format!(
         "iroha://connect?sid={}&network_id={}&app_pk={}&nonce={}&node={}&v=1&role=app&token={}&relay={}",
         sid_b64,
-        urlencoding::encode(&network_id_literal),
+        crate::percent_encoding::encode(&network_id_literal),
         app_pk_b64,
         nonce_b64,
-        urlencoding::encode(&node),
+        crate::percent_encoding::encode(&node),
         token_app,
         token_relay
     );
@@ -5469,7 +5464,7 @@ mod connect_session_tests {
         )))
     }
     fn valid_request(network_id: NetworkId) -> ConnectSessionRequest {
-        let app_pk = [0x33; 32];
+        let app_pk = [0x33; 1184];
         let nonce = [0x44; 16];
         let sid = iroha_torii_shared::connect_sdk::derive_session_id(&network_id, &app_pk, &nonce);
         ConnectSessionRequest {
@@ -6030,9 +6025,8 @@ where
 #[iroha_futures::telemetry_future]
 pub(crate) async fn handle_v1_bridge_finality_attestation(
     state: Arc<CoreState>,
-    (status, identity, build_fingerprint): (
-        iroha_data_model::sumeragi::SumeragiStatus,
-        iroha_core::sumeragi::node::NodeIdentity,
+    (driver, build_fingerprint): (
+        Option<iroha_core::sumeragi::node::NodeHandle>,
         iroha_crypto::Hash,
     ),
     height: Option<u64>,
@@ -6040,15 +6034,43 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
     signer: KeyPair,
     format: crate::utils::ResponseFormat,
     admission: crate::QueryAdmissionPermit,
-) -> Result<(
-    Response,
-    Option<iroha_core::sumeragi::finality::AttestationRelease>,
-)> {
+) -> Result<crate::bridge_attestation::Observation> {
+    use crate::bridge_attestation::Observation;
+    use iroha_core::sumeragi::node::NodeHandle;
+
     run_admitted_blocking(
         admission,
         "bridge finality attestation worker failed",
         move || {
+            // A queued proof can outlive its original tip or its consensus driver.
+            // Acquire the immutable view before sampling status: publication can
+            // also delay view acquisition after the worker starts.
             let view = state.view();
+            let restart_required = driver.as_ref().is_some_and(NodeHandle::restart_required);
+            let status = driver.as_ref().and_then(NodeHandle::status_dto);
+            if let Some(reason) =
+                crate::bridge_attestation::startup_failure(restart_required, status.as_ref())
+            {
+                let failure_height = height.unwrap_or_else(|| {
+                    status
+                        .as_ref()
+                        .map_or(1, |status| status.committed_height.max(1))
+                });
+                return Ok(Observation::StartupFailure(
+                    crate::bridge_attestation::failure_response(
+                        reason,
+                        challenge,
+                        failure_height,
+                        None,
+                        format,
+                    ),
+                ));
+            }
+            let status = status.expect("startup classification requires an initialized status");
+            let identity = driver
+                .as_ref()
+                .expect("initialized current driver")
+                .identity();
             let height =
                 height.unwrap_or_else(|| u64::try_from(view.height()).unwrap_or(u64::MAX).max(1));
             let status_height = status.committed_height;
@@ -6058,7 +6080,7 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
                 match iroha_core::sumeragi::finality::build_attestation_with_release(
                     &view,
                     status,
-                    &identity,
+                    identity,
                     build_fingerprint,
                     height,
                     challenge,
@@ -6066,7 +6088,7 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
                 ) {
                     Ok(signed) => signed,
                     Err(err) => {
-                        return Ok((
+                        return Ok(Observation::Prepared(
                             bridge_finality_attestation_error_response(
                                 err,
                                 height,
@@ -6080,13 +6102,13 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
                         ));
                     }
                 };
-            if matches!(format, crate::utils::ResponseFormat::Norito) {
-                return Ok((
-                    crate::NoritoBody(attestation).into_response(),
-                    Some(release),
-                ));
-            }
-            Ok((pretty_json_response(&attestation)?, Some(release)))
+            let response = match format {
+                crate::utils::ResponseFormat::Norito => {
+                    crate::NoritoBody(attestation).into_response()
+                }
+                crate::utils::ResponseFormat::Json => pretty_json_response(&attestation)?,
+            };
+            Ok(Observation::Prepared(response, Some(release)))
         },
     )
     .await
@@ -8272,8 +8294,13 @@ fn bind_permanent_asset_alias_for_test(
     alias: &str,
 ) {
     use iroha_core::smartcontracts::Execute as _;
-    let header =
-        iroha_data_model::block::BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, 0, 0);
+    let header = iroha_data_model::block::BlockHeader::new(
+        iroha_primitives::nonzero!(1_u64),
+        None,
+        None,
+        0,
+        0,
+    );
     let mut block = state.block(header);
     let mut tx = block.transaction();
     iroha_data_model::isi::SetAssetDefinitionAlias::bind(
@@ -8356,8 +8383,13 @@ fn bind_account_alias_for_test(
         u64::MAX,
         iroha_model_base::metadata::Metadata::default(),
     );
-    let header =
-        iroha_data_model::block::BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, 0, 0);
+    let header = iroha_data_model::block::BlockHeader::new(
+        iroha_primitives::nonzero!(1_u64),
+        None,
+        None,
+        0,
+        0,
+    );
     let mut block = state.block(header);
     let mut tx = block.transaction();
     // Alias repair validates the parent namespace before the existing child lease.
@@ -8524,8 +8556,13 @@ fn grant_account_alias_resolve_for_test(
     };
     let permission: iroha_data_model::permission::Permission =
         iroha_executor_data_model::permission::account::CanResolveAccountAlias { scope }.into();
-    let header =
-        iroha_data_model::block::BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, 0, 0);
+    let header = iroha_data_model::block::BlockHeader::new(
+        iroha_primitives::nonzero!(1_u64),
+        None,
+        None,
+        0,
+        0,
+    );
     let mut block = state.block(header);
     let mut tx = block.transaction();
     iroha_data_model::isi::Grant::account_permission(permission, authority.clone())
@@ -8578,8 +8615,13 @@ pub fn resolve_account_alias_with_exact_permission_for_test(
     );
     let permission: iroha_data_model::permission::Permission =
         iroha_executor_data_model::permission::account::CanResolveAccountAlias { scope }.into();
-    let header =
-        iroha_data_model::block::BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, 0, 0);
+    let header = iroha_data_model::block::BlockHeader::new(
+        iroha_primitives::nonzero!(1_u64),
+        None,
+        None,
+        0,
+        0,
+    );
     let mut block = state.block(header);
     let mut tx = block.transaction();
     iroha_core::smartcontracts::Execute::execute(
@@ -9583,11 +9625,26 @@ fn evidence_fields_to_json<'a>(
         penalty_status,
     })
 }
+/// Telemetry label of a transaction authority's class: `single`, `multisig`
+/// or `protocol` (`specs/account_id_commitment.md` section 2.2).
+///
+/// No protocol authority passes admission, so `protocol` labels only the
+/// rejections of the cutover's class check.
+#[cfg(feature = "telemetry")]
+fn authority_class_label(authority: &AccountId) -> &'static str {
+    match authority.class() {
+        iroha_data_model::account::AccountClass::SingleKey => "single",
+        iroha_data_model::account::AccountClass::Multisig => "multisig",
+        iroha_data_model::account::AccountClass::Protocol => "protocol",
+    }
+}
 fn reject_direct_multisig_signing(
     state: &CoreState,
     tx: &SignedTransaction,
 ) -> Option<AcceptTransactionFail> {
-    tx.authority().controller().multisig_policy()?;
+    if tx.authority().class() != iroha_data_model::account::AccountClass::Multisig {
+        return None;
+    }
     if !state.has_account(tx.authority()) {
         return None;
     }
@@ -9611,6 +9668,24 @@ mod multisig_guard_tests {
         isi::CustomInstruction,
         role::{Role, RoleId},
     };
+    #[cfg(feature = "telemetry")]
+    routing_test! { sync authority_class_label_names_the_authority_class
+        let signer = super::checked_routing_fixture_keypair(
+            0xea,
+            iroha_crypto::Algorithm::Ed25519,
+            "derive authority class label fixture signer key",
+        );
+        let single = AccountId::new(signer.public_key().clone());
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(signer.public_key().clone(), 1).unwrap()],
+            )
+            .unwrap(),
+        );
+        assert_eq!(authority_class_label(&single), "single");
+        assert_eq!(authority_class_label(&multisig), "multisig");
+    }
     routing_test! { sync direct_multisig_signing_rejected_during_admission
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let signer_keypair = super::checked_routing_fixture_keypair(
@@ -9623,7 +9698,7 @@ mod multisig_guard_tests {
             vec![MultisigMember::new(signer_keypair.public_key().clone(), 1).unwrap()],
         )
         .unwrap();
-        let multisig_id = AccountId::new_multisig(policy);
+        let multisig_id = AccountId::new_multisig(policy.clone());
         let domain = Domain::new(domain_id.clone()).build(multisig_id.account());
         let multisig_account =
             Account::new(multisig_id.account().clone()).build(multisig_id.account());
@@ -9637,7 +9712,7 @@ mod multisig_guard_tests {
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_executable(Executable::Instructions(Vec::new().into()))
-        .sign_multisig([signer_keypair.private_key()]);
+        .sign_multisig_with_policy(&policy, [signer_keypair.private_key()]);
         tx.verify_signature().expect("valid native multisig witness");
         let rejection = reject_direct_multisig_signing(&state, &tx);
         match rejection {
@@ -9690,7 +9765,7 @@ mod multisig_guard_tests {
             vec![MultisigMember::new(signer_keypair.public_key().clone(), 1).unwrap()],
         )
         .unwrap();
-        let multisig_id = AccountId::new_multisig(policy);
+        let multisig_id = AccountId::new_multisig(policy.clone());
         let domain = Domain::new(domain_id.clone()).build(multisig_id.account());
         let multisig_account =
             Account::new(multisig_id.account().clone()).build(multisig_id.account());
@@ -9705,7 +9780,7 @@ mod multisig_guard_tests {
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_executable(Executable::Instructions(vec![custom].into()))
-        .sign_multisig([signer_keypair.private_key()]);
+        .sign_multisig_with_policy(&policy, [signer_keypair.private_key()]);
         tx.verify_signature().expect("valid native multisig witness");
         let rejection = reject_direct_multisig_signing(&state, &tx);
         match rejection {
@@ -9715,6 +9790,49 @@ mod multisig_guard_tests {
             other => panic!("custom envelope bypassed multisig admission: {other:?}"),
         }
     }
+}
+/// Ordinary admission's checks before step S of `specs/account_id_commitment.md` section 5.3
+/// (the envelope, then steps L, W1 to W4 with the bundle checks, and A) under the committed
+/// parameters and the current time.
+///
+/// A route that builds or relays a transaction for live submission runs these right after it
+/// authenticates the request or artifact, then verifies the signature (step S), and only then
+/// applies its own restrictions (its network, time window, size, instruction shape or receipt
+/// comparisons) to the admitted transaction. So a refusal keeps the precedence ordinary
+/// admission gives it: a foreign network is `TransactionDomainMismatch`, a witness that does
+/// not bind is `AuthorityWitnessMismatch` and a denied algorithm is `AlgorithmNotPermitted`,
+/// whatever the route would refuse. Exact authenticated replay and artifact-only inspection
+/// do not call this, so they stay independent of live policy.
+///
+/// # Errors
+///
+/// [`Error::TransactionAdmissionDeferred`] without a committed crypto policy or for a local
+/// implementation deferral; otherwise [`Error::AcceptTransaction`] with Core's refusal.
+pub(crate) fn submission_pre_signature_checks(
+    state: &CoreState,
+    tx: &SignedTransaction,
+) -> Result<()> {
+    let admission = crate::TransactionAdmissionContext::committed(
+        state,
+        iroha_core::tx::AdmissionTime::capture(),
+    )
+    .ok_or_else(|| {
+        Error::TransactionAdmissionDeferred(
+            ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+        )
+    })?;
+    iroha_core::tx::AcceptedTransaction::check_before_signature(
+        tx,
+        &admission.network_id,
+        admission.max_clock_drift,
+        admission.limits,
+        &admission.policy,
+        &admission.at,
+    )
+    .map_err(|error| match error.into_execution_deferred() {
+        Ok(original) => Error::TransactionAdmissionDeferred(original),
+        Err(completed) => Error::AcceptTransaction(completed),
+    })
 }
 /// Validate a transaction at Torii ingress and return the accepted form.
 pub fn accept_transaction_for_ingress(
@@ -9747,41 +9865,10 @@ pub fn accept_transaction_for_ingress(
             ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
         )
     })?;
-    if let TransactionEntrypoint::External(signed) = &tx
-        && let Some(rejection) = reject_direct_multisig_signing(state.as_ref(), signed)
-    {
-        iroha_logger::warn!(
-            authority = %signed.authority(),
-            "rejecting transaction directly signed by multisig account"
-        );
-        #[cfg(feature = "telemetry")]
-        telemetry.with_metrics(|tel| {
-            tel.inc_torii_multisig_direct_sign_reject();
-            let signature_count = signed.signature_count() as u64;
-            let signature_limit = tx_limits.max_signatures().get();
-            let authority_label = match signed.authority().controller() {
-                iroha_data_model::account::AccountController::Single(_) => "single",
-                iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-            };
-            tel.inc_torii_signature_limit_reject(signature_count, signature_limit, authority_label);
-        });
-        #[cfg(feature = "telemetry")]
-        observe_route_stage_latency(
-            telemetry,
-            "transaction",
-            "verify",
-            "error",
-            verify_started.elapsed(),
-        );
-        return Err(Error::AcceptTransaction(rejection));
-    }
     #[cfg(feature = "telemetry")]
     let (signature_count, signature_limit, authority_label) = match &tx {
         TransactionEntrypoint::External(signed) => {
-            let authority_label = match signed.authority().controller() {
-                iroha_data_model::account::AccountController::Single(_) => "single",
-                iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-            };
+            let authority_label = authority_class_label(signed.authority());
             (
                 signed.signature_count() as u64,
                 tx_limits.max_signatures().get(),
@@ -9794,10 +9881,7 @@ pub fn accept_transaction_for_ingress(
         TransactionEntrypoint::AnonymousBallot(_) => (0, 0, "anonymous_ballot"),
         TransactionEntrypoint::SealedReveal(reveal) => {
             let signed = reveal.signed_transaction();
-            let authority_label = match signed.authority().controller() {
-                iroha_data_model::account::AccountController::Single(_) => "single",
-                iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-            };
+            let authority_label = authority_class_label(signed.authority());
             (
                 signed.signature_count() as u64,
                 tx_limits.max_signatures().get(),
@@ -9814,6 +9898,37 @@ pub fn accept_transaction_for_ingress(
         crypto_policy,
     ) {
         Ok(tx) => {
+            // Direct signing by a registered multisig account is refused only once Core has
+            // admitted the transaction, and its State lookup runs only then, so Core's
+            // refusals (the envelope, the limits, witness binding and bundle presence of
+            // `specs/account_id_commitment.md` section 5.3, then the signatures) keep their
+            // order for a registered multisig authority as for any other.
+            if let TransactionEntrypoint::External(signed) = tx.entrypoint()
+                && let Some(rejection) = reject_direct_multisig_signing(state.as_ref(), signed)
+            {
+                iroha_logger::warn!(
+                    authority = %signed.authority(),
+                    "rejecting transaction directly signed by multisig account"
+                );
+                #[cfg(feature = "telemetry")]
+                telemetry.with_metrics(|tel| {
+                    tel.inc_torii_multisig_direct_sign_reject();
+                    tel.inc_torii_signature_limit_reject(
+                        signature_count,
+                        signature_limit,
+                        authority_label,
+                    );
+                });
+                #[cfg(feature = "telemetry")]
+                observe_route_stage_latency(
+                    telemetry,
+                    "transaction",
+                    "verify",
+                    "error",
+                    verify_started.elapsed(),
+                );
+                return Err(Error::AcceptTransaction(rejection));
+            }
             #[cfg(feature = "telemetry")]
             observe_route_stage_latency(
                 telemetry,
@@ -9867,21 +9982,42 @@ pub fn accept_transaction_for_ingress(
         }
     }
 }
-/// Validate an already decoded signed transaction at Torii ingress.
+/// Validate an already decoded signed transaction at Torii ingress, at an instant captured
+/// now, verifying its signature.
 pub fn accept_decoded_signed_transaction_for_ingress(
     state: &Arc<CoreState>,
     tx: DecodedVersionedSignedTransaction,
     telemetry: &MaybeTelemetry,
 ) -> Result<iroha_core::tx::AcceptedTransaction<'static>> {
-    accept_decoded_signed_transaction_for_ingress_with_precheck(state, tx, telemetry, false, None)
+    let admission = crate::TransactionAdmissionContext::committed(
+        state.as_ref(),
+        iroha_core::tx::AdmissionTime::capture(),
+    );
+    accept_decoded_signed_transaction_for_ingress_at(
+        state,
+        tx,
+        telemetry,
+        admission.as_ref(),
+        iroha_core::tx::Ed25519BatchVerdict::NotInBatch,
+    )
 }
-/// Validate an already decoded signed transaction at Torii ingress after Ed25519 precheck.
-pub fn accept_decoded_signed_transaction_for_ingress_with_precheck(
+/// Validate an already decoded signed transaction at Torii ingress under `admission` (the
+/// committed parameters and the instant of its batch, or of its own submission) with the
+/// verdict an Ed25519 batch formed under `admission` reached for it.
+///
+/// Every input of a batch is admitted here at the batch's `admission`, so its clock drift,
+/// expiry and NTS health are judged at the batch instant whatever its neighbours' signatures.
+/// A batch verdict is consumed at step S of `specs/account_id_commitment.md` section 5.3,
+/// after every earlier check has run again at that instant, so an earlier refusal keeps its
+/// precedence over a failed equation; an input the batch did not verify
+/// ([`iroha_core::tx::Ed25519BatchVerdict::NotInBatch`]) is verified at step S. `None`
+/// (no committed crypto policy) defers the input.
+pub(crate) fn accept_decoded_signed_transaction_for_ingress_at(
     state: &Arc<CoreState>,
     tx: DecodedVersionedSignedTransaction,
     telemetry: &MaybeTelemetry,
-    single_ed25519_prechecked: bool,
-    precheck_rejection: Option<AcceptTransactionFail>,
+    admission: Option<&crate::TransactionAdmissionContext>,
+    verdict: iroha_core::tx::Ed25519BatchVerdict,
 ) -> Result<iroha_core::tx::AcceptedTransaction<'static>> {
     reject_emergency_fast_transaction_ingress(state.as_ref())?;
 
@@ -9899,67 +10035,61 @@ pub fn accept_decoded_signed_transaction_for_ingress_with_precheck(
     );
     #[cfg(feature = "telemetry")]
     let verify_started = std::time::Instant::now();
-    let parameters = state.transaction_admission_parameters();
-    let max_clock_drift = parameters.sumeragi().max_clock_drift();
-    let tx_limits = parameters.transaction();
-    let crypto_policy = parameters.require_crypto_policy().map_err(|_| {
+    let admission = admission.ok_or_else(|| {
         Error::TransactionAdmissionDeferred(
             ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
         )
     })?;
-    if let Some(rejection) = reject_direct_multisig_signing(state.as_ref(), tx.signed()) {
-        iroha_logger::warn!(
-            authority = %tx.authority(),
-            "rejecting transaction directly signed by multisig account"
-        );
-        #[cfg(feature = "telemetry")]
-        telemetry.with_metrics(|tel| {
-            tel.inc_torii_multisig_direct_sign_reject();
-            let signature_count = tx.signed().signature_count() as u64;
-            let signature_limit = tx_limits.max_signatures().get();
-            let authority_label = match tx.authority().controller() {
-                iroha_data_model::account::AccountController::Single(_) => "single",
-                iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-            };
-            tel.inc_torii_signature_limit_reject(signature_count, signature_limit, authority_label);
-        });
-        #[cfg(feature = "telemetry")]
-        observe_route_stage_latency(
-            telemetry,
-            "transaction",
-            "verify",
-            "error",
-            verify_started.elapsed(),
-        );
-        return Err(Error::AcceptTransaction(rejection));
-    }
     #[cfg(feature = "telemetry")]
     let (signature_count, signature_limit, authority_label) = {
-        let authority_label = match tx.authority().controller() {
-            iroha_data_model::account::AccountController::Single(_) => "single",
-            iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-        };
+        let authority_label = authority_class_label(tx.authority());
         (
             tx.signed().signature_count() as u64,
-            tx_limits.max_signatures().get(),
+            admission.limits.max_signatures().get(),
             authority_label,
         )
     };
-    let network_id = *state.network_id_ref();
-    let accepted = if let Some(err) = precheck_rejection {
-        Err(err)
-    } else if single_ed25519_prechecked {
-        tx.into_accepted_after_single_ed25519_precheck(
-            &network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_policy,
-        )
-    } else {
-        tx.into_accepted(&network_id, max_clock_drift, tx_limits, crypto_policy)
-    };
+    let accepted = tx.into_accepted_at(
+        &admission.network_id,
+        admission.max_clock_drift,
+        admission.limits,
+        &admission.policy,
+        admission.at,
+        verdict,
+    );
     match accepted {
         Ok(tx) => {
+            // Direct signing by a registered multisig account is refused only once Core has
+            // admitted the transaction, and its State lookup runs only then, so Core's
+            // refusals (the envelope, the limits, witness binding and bundle presence of
+            // `specs/account_id_commitment.md` section 5.3, then the signatures) keep their
+            // order for a registered multisig authority as for any other.
+            if let TransactionEntrypoint::External(signed) = tx.entrypoint()
+                && let Some(rejection) = reject_direct_multisig_signing(state.as_ref(), signed)
+            {
+                iroha_logger::warn!(
+                    authority = %signed.authority(),
+                    "rejecting transaction directly signed by multisig account"
+                );
+                #[cfg(feature = "telemetry")]
+                telemetry.with_metrics(|tel| {
+                    tel.inc_torii_multisig_direct_sign_reject();
+                    tel.inc_torii_signature_limit_reject(
+                        signature_count,
+                        signature_limit,
+                        authority_label,
+                    );
+                });
+                #[cfg(feature = "telemetry")]
+                observe_route_stage_latency(
+                    telemetry,
+                    "transaction",
+                    "verify",
+                    "error",
+                    verify_started.elapsed(),
+                );
+                return Err(Error::AcceptTransaction(rejection));
+            }
             #[cfg(feature = "telemetry")]
             observe_route_stage_latency(
                 telemetry,
@@ -10120,6 +10250,32 @@ fn push_accepted_transaction_for_ingress_with_routing(
             super::require_current_transaction_route(plan)?;
         }
     }
+    note_ingress_queue_pressure(queue, state, &accepted_tx);
+    let result = routing.dispatch(
+        accepted_tx,
+        |tx| queue.push_with_lane_with_state(tx, state.as_ref()),
+        |tx, plan| queue.push_with_lane_with_state_and_routing_plan(tx, state.as_ref(), plan),
+    );
+    ingress_push_outcome(queue, result)
+}
+/// [`push_accepted_transaction_for_ingress_with_routing_plan`] with a supplied plan, pushed
+/// through a shared admission's committed view and lifecycle fence.
+pub(crate) fn push_accepted_transaction_in_admission(
+    queue: &Arc<Queue>,
+    state: &Arc<CoreState>,
+    admission: &mut queue::IngressAdmission<'_, '_>,
+    accepted_tx: iroha_core::tx::AcceptedTransaction<'static>,
+    routing_plan: RoutingPlan,
+) -> Result<RoutingDecision> {
+    super::require_current_transaction_route(&routing_plan)?;
+    note_ingress_queue_pressure(queue, state, &accepted_tx);
+    ingress_push_outcome(queue, admission.push(accepted_tx, routing_plan))
+}
+fn note_ingress_queue_pressure(
+    queue: &Queue,
+    state: &CoreState,
+    accepted_tx: &iroha_core::tx::AcceptedTransaction<'static>,
+) {
     let pressure = {
         let block_time = state.sumeragi_block_cadence();
         queue.refresh_pressure_budget_from_block_time(block_time)
@@ -10134,11 +10290,11 @@ fn push_accepted_transaction_for_ingress_with_routing(
             "local queue is latency-saturated; keeping ingress open until capacity is exhausted"
         );
     }
-    let result = routing.dispatch(
-        accepted_tx,
-        |tx| queue.push_with_lane_with_state(tx, state.as_ref()),
-        |tx, plan| queue.push_with_lane_with_state_and_routing_plan(tx, state.as_ref(), plan),
-    );
+}
+fn ingress_push_outcome(
+    queue: &Queue,
+    result: std::result::Result<RoutingDecision, queue::Failure>,
+) -> Result<RoutingDecision> {
     result
         .map_err(|queue::Failure { tx, err }| {
             if matches!(err, queue::Error::Full) {
@@ -10690,6 +10846,51 @@ fn contract_manifest_response_body(
     };
     norito::json::to_json_pretty(&response)
 }
+/// Read the manifest and its captured profile from a single retained C10 registry cut.
+pub(crate) fn handle_get_c10_contract_code(
+    state: &CoreState,
+    artifact_id: iroha_data_model::smart_contract::ContractArtifactId,
+) -> Result<Response> {
+    use iroha_data_model::ivm_c10::manifest::{
+        REGISTERED_MANIFEST_MEDIA_TYPE, RegisteredManifestC10V1,
+    };
+    let world = state.world_view();
+    let missing = || {
+        Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+            iroha_data_model::query::error::QueryExecutionFail::NotFound,
+        ))
+    };
+    let manifest = world
+        .c10_contract_manifests()
+        .get(&artifact_id)
+        .ok_or_else(missing)?;
+    let host_profile = *world
+        .c10_contract_profiles()
+        .get(&artifact_id)
+        .ok_or_else(missing)?;
+    let body = norito::json::to_json_pretty(&RegisteredManifestC10V1 {
+        network_id: *state.network_id_ref(),
+        artifact_id,
+        host_profile,
+        manifest: manifest.clone(),
+    })
+    .map_err(|e| {
+        Error::Query(iroha_data_model::ValidationFail::InternalError(format!(
+            "failed to serialize the registered C10 manifest: {e}"
+        )))
+    })?;
+    let mut response = application_json_response(body);
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(REGISTERED_MANIFEST_MEDIA_TYPE),
+    );
+    response.headers_mut().insert(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Accept"),
+    );
+    Ok(response)
+}
+
 /// Fetch an on-chain contract manifest by its exact dataspace-scoped identity.
 #[iroha_futures::telemetry_future]
 pub async fn handle_get_contract_code(
@@ -11052,7 +11253,8 @@ fn collect_contract_state_schemas(
         let Some(code_bytes) = world.contract_code().get(&artifact_id) else {
             return Ok(());
         };
-        let Ok(parsed) = ivm::ProgramMetadata::parse(code_bytes.as_slice()) else {
+        let profile = iroha_core::smartcontracts::ivm::artifact_profile(world, code_bytes.as_slice());
+        let Ok(parsed) = ivm::ProgramMetadata::parse_for_profile(code_bytes.as_slice(), profile) else {
             return Ok(());
         };
         let Some(contract_interface) = parsed.contract_interface else {
@@ -13944,6 +14146,36 @@ fn bound_signed_contract_arguments(
         .transpose()
         .map_err(|error| error.to_string())
 }
+/// Whether a multisig contract-call payload is exactly the empty JSON object.
+fn is_empty_multisig_contract_payload(payload: &IrohaJson) -> bool {
+    payload
+        .try_into_any_norito::<Value>()
+        .is_ok_and(|value| value.as_object().is_some_and(norito::json::Map::is_empty))
+}
+/// Check a multisig contract-call payload against the entrypoint's embedded argument
+/// schema and return the record a direct call with it would carry.
+///
+/// The multisig envelope always carries its payload as the firing event's JSON
+/// object and never a fixed record; the callback encodes the event against the
+/// schema when it fires. A zero-parameter entrypoint takes exactly the empty object,
+/// which its callback receives as the event but does not decode.
+fn multisig_contract_call_argument_record(
+    prepared: &ivm::PreparedContract,
+    entrypoint: &str,
+    payload: &IrohaJson,
+) -> core::result::Result<Option<Vec<u8>>, String> {
+    let embedded_entrypoint = prepared.entrypoint_descriptor(entrypoint).ok_or_else(|| {
+        format!("deployed contract is missing embedded entrypoint `{entrypoint}`")
+    })?;
+    if embedded_entrypoint.argument_schema.is_none() {
+        return if is_empty_multisig_contract_payload(payload) {
+            Ok(None)
+        } else {
+            Err("zero-parameter entrypoint takes the empty object payload".to_owned())
+        };
+    }
+    encode_contract_argument_record(prepared, entrypoint, Some(payload))
+}
 const ASSET_TRANSFER_MAX_ACCOUNT_LITERAL_BYTES: usize = 512;
 const ASSET_TRANSFER_MAX_DEFINITION_LITERAL_BYTES: usize = 64;
 const ASSET_TRANSFER_MAX_SCOPE_LITERAL_BYTES: usize = 30;
@@ -14215,15 +14447,15 @@ fn normalize_asset_transfer_request_shape(
     } = request;
     validate_asset_transfer_time_shape(creation_time_ms, transaction_ttl_ms)?;
     let parsed_authority = exact_asset_transfer_account(&authority, "authority")?;
-    let authority_signatory = parsed_authority.try_signatory().ok_or_else(|| {
-        conversion_error(
+    let authority_algorithm = parsed_authority.single_key_algorithm().map_err(|error| match error {
+        iroha_data_model::account::AccountAlgorithmError::NotSingleKey => conversion_error(
             "authority must be a single-key Ed25519 account for detached asset transfer".to_owned(),
-        )
+        ),
+        iroha_data_model::account::AccountAlgorithmError::UnassignedCurve(_) => {
+            conversion_error(format!("authority contains an invalid public key: {error}"))
+        }
     })?;
-    if authority_signatory.try_algorithm().map_err(|error| {
-        conversion_error(format!("authority contains an invalid public key: {error}"))
-    })? != Algorithm::Ed25519
-    {
+    if authority_algorithm != Algorithm::Ed25519 {
         return Err(conversion_error(
             "authority must be a single-key Ed25519 account for detached asset transfer".to_owned(),
         ));
@@ -14450,18 +14682,26 @@ async fn submit_asset_transfer_request(
             // The authority binding was checked during normalization. Retain the
             // key here so a future signing-state extension cannot accidentally
             // erase that security-relevant check as dead code.
-            let expected_authority = AccountId::new(public_key);
+            let expected_authority = AccountId::new(public_key.clone());
             if expected_authority != transfer.authority {
                 return Err(conversion_error(
                     "public_key_hex does not control authority".to_owned(),
                 ));
             }
-            let transaction = builder.build_with_signature(signature);
-            transaction.verify_signature().map_err(|error| {
-                conversion_error(format!(
-                    "asset transfer detached signature verification failed: {error}"
-                ))
-            })?;
+            let transaction = builder
+                .try_build_with_signature(signature, &public_key)
+                .map_err(|_| {
+                    conversion_error("public_key_hex does not control authority".to_owned())
+                })?;
+            let verify_signature = |transaction: &SignedTransaction| {
+                transaction.verify_signature().map_err(|error| {
+                    conversion_error(format!(
+                        "asset transfer detached signature verification failed: {error}"
+                    ))
+                })
+            };
+            // The transaction hash names the payload, not the signature, so nothing is
+            // reported for it until the signature verifies.
             let transaction_hash = transaction.hash();
             let payload_signing_hash_hex = hex::encode(HashOf::new(transaction.payload()).as_ref());
             let transaction_hash_hex = hex::encode(transaction_hash.as_ref());
@@ -14469,18 +14709,35 @@ async fn submit_asset_transfer_request(
             let disposition = if let Some(disposition) =
                 known_asset_transfer_submission(queue.as_ref(), state.as_ref(), transaction_hash)
             {
+                // An exact replay is reconciled without live policy, which may have
+                // expired it; only its signature is checked (artifact inspection).
+                verify_signature(&transaction)?;
                 disposition
-            } else if let Err(error) = validate_asset_transfer_time(
-                transfer.creation_time_ms,
-                transfer.transaction_ttl_ms,
-                now_ms,
-            ) {
-                known_asset_transfer_submission(
+            } else if let Err(error) =
+                // A live submission is admitted first (`specs/account_id_commitment.md`
+                // section 5.3): ordinary admission's checks before step S, then the
+                // signature, and only then the route's own time window on the admitted
+                // transaction, so the route never masks an earlier refusal (review F5).
+                submission_pre_signature_checks(state.as_ref(), &transaction)
+                    .and_then(|()| verify_signature(&transaction))
+                    .and_then(|()| {
+                        validate_asset_transfer_time(
+                            transfer.creation_time_ms,
+                            transfer.transaction_ttl_ms,
+                            now_ms,
+                        )
+                    })
+            {
+                // The payload may have become known meanwhile (a concurrent submission):
+                // reconcile it as an exact replay.
+                let disposition = known_asset_transfer_submission(
                     queue.as_ref(),
                     state.as_ref(),
                     transaction_hash,
                 )
-                .ok_or(error)?
+                .ok_or(error)?;
+                verify_signature(&transaction)?;
+                disposition
             } else {
                 match handle_transaction_with_metrics(
                     Arc::clone(&queue),
@@ -14571,6 +14828,43 @@ mod asset_transfer_request_tests {
             transaction_ttl_ms: 60_000,
             public_key_hex: None,
             signature_base64: None,
+        }
+    }
+    routing_test! { sync detached_transfer_refuses_authorities_other_than_single_key_ed25519
+        let chain_id = ChainId::from("asset-transfer-test");
+        let signer = fixture_keypair(0x33);
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![iroha_data_model::account::MultisigMember::new(
+                    signer.public_key().clone(),
+                    1,
+                )
+                .unwrap()],
+            )
+            .unwrap(),
+        );
+        let secp256k1 = checked_routing_fixture_keypair(
+            0x34,
+            Algorithm::Secp256k1,
+            "derive non-Ed25519 asset-transfer authority fixture key",
+        );
+        for authority in [multisig, AccountId::new(secp256k1.public_key().clone())] {
+            let mut request = fixture_request(&signer);
+            request.authority = authority.to_string();
+            let error = normalize_asset_transfer_request_shape(&chain_id, request)
+                .err()
+                .expect("only a single-key Ed25519 authority signs a detached transfer");
+            assert!(
+                matches!(
+                    &error,
+                    Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                        iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+                    )) if message
+                        == "authority must be a single-key Ed25519 account for detached asset transfer"
+                ),
+                "unexpected refusal: {error:?}"
+            );
         }
     }
     fn submission_components(
@@ -14709,7 +15003,9 @@ mod asset_transfer_request_tests {
             &builder.payload_hash_bytes(),
         )
         .expect("sign asset-transfer fixture payload hash");
-        let transaction = builder.build_with_signature(signature.clone());
+        let transaction = builder
+            .try_build_with_signature(signature.clone(), authority_keypair.public_key())
+            .expect("the fixture key controls the transfer authority");
         transaction
             .verify_signature()
             .expect("signed asset-transfer fixture verifies");
@@ -14865,7 +15161,9 @@ mod asset_transfer_request_tests {
             &builder.payload_hash_bytes(),
         )
         .expect("sign payload hash");
-        let final_transaction = builder.build_with_signature(signature);
+        let final_transaction = builder
+            .try_build_with_signature(signature, authority_keypair.public_key())
+            .expect("the authority key controls the transfer authority");
         final_transaction
             .verify_signature()
             .expect("final signature verifies");
@@ -14900,12 +15198,17 @@ mod asset_transfer_request_tests {
         request.public_key_hex = Some(hex::encode(authority_keypair.public_key().to_bytes().1));
         request.signature_base64 = Some(signature_base64.clone());
         let (submitted, state) = normalize(request).expect("normalize exact submit");
-        let AssetTransferSigningState::Submit { signature, .. } = state else {
+        let AssetTransferSigningState::Submit {
+            public_key,
+            signature,
+        } = state
+        else {
             panic!("exact signing pair must select submit")
         };
         submitted
             .transaction_builder(fixture_network_id())
-            .build_with_signature(signature)
+            .try_build_with_signature(signature, &public_key)
+            .expect("the submitted key controls the transfer authority")
             .verify_signature()
             .expect("exact submit signature verifies");
         let mut request = fixture_request(&authority_keypair);
@@ -14913,13 +15216,18 @@ mod asset_transfer_request_tests {
         request.public_key_hex = Some(hex::encode(authority_keypair.public_key().to_bytes().1));
         request.signature_base64 = Some(signature_base64);
         let (tampered, state) = normalize(request).expect("normalize tampered submit shape");
-        let AssetTransferSigningState::Submit { signature, .. } = state else {
+        let AssetTransferSigningState::Submit {
+            public_key,
+            signature,
+        } = state
+        else {
             panic!("complete signing fields select submit")
         };
         assert!(
             tampered
                 .transaction_builder(fixture_network_id())
-                .build_with_signature(signature)
+                .try_build_with_signature(signature, &public_key)
+                .expect("the submitted key controls the transfer authority")
                 .verify_signature()
                 .is_err(),
             "signature must not verify after an amount change"
@@ -14981,11 +15289,18 @@ mod asset_transfer_request_tests {
                         "canonical non-authority mutation `{field}` should reach signature verification"
                     );
                 }
-                Ok((transfer, AssetTransferSigningState::Submit { signature, .. })) => {
+                Ok((
+                    transfer,
+                    AssetTransferSigningState::Submit {
+                        public_key,
+                        signature,
+                    },
+                )) => {
                     assert!(
                         transfer
                             .transaction_builder(fixture_network_id())
-                            .build_with_signature(signature)
+                            .try_build_with_signature(signature, &public_key)
+                            .expect("the submitted key controls the transfer authority")
                             .verify_signature()
                             .is_err(),
                         "signature must not verify after `{field}` substitution"
@@ -15310,20 +15625,50 @@ mod asset_transfer_request_tests {
             ASSET_TRANSFER_MAX_TTL_MS,
         );
         assert_ne!(unknown_hash, transaction_hash);
+        // Review F5: an unknown transaction is admitted before the route's own time window
+        // is applied, so ordinary admission's expiry refusal (`specs/account_id_commitment.md`
+        // section 5.3, the envelope) is the one reported, not the route's window.
         let expiry_error = submit_asset_transfer_request(
-            chain_id,
+            Arc::clone(&chain_id),
             Arc::clone(&queue),
-            state,
-            telemetry,
+            Arc::clone(&state),
+            telemetry.clone(),
             unknown_request,
             "/v1/assets/transfer",
         )
         .await
         .expect_err("expiry bypass must be restricted to the exact committed transaction hash");
-        let expiry_message = asset_transfer_conversion_message(expiry_error);
         assert!(
-            expiry_message.contains("no more than 5 minutes old"),
-            "unexpected unknown-transaction expiry error: {expiry_message}"
+            matches!(
+                &expiry_error,
+                Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. })
+            ),
+            "unexpected unknown-transaction expiry error: {expiry_error:?}"
+        );
+        assert_eq!(queue.active_len(), 0);
+        // A transaction admission accepts is still held to the route's own window: created
+        // more than five minutes ago, it has not expired, and the route refuses it.
+        let (stale_request, _, _) = signed_fixture_request(
+            &unknown_keypair,
+            &state,
+            &queue,
+            now_ms.saturating_sub(ASSET_TRANSFER_MAX_CREATION_AGE_MS + 1_000),
+            ASSET_TRANSFER_MAX_TTL_MS,
+        );
+        let window_error = submit_asset_transfer_request(
+            chain_id,
+            Arc::clone(&queue),
+            state,
+            telemetry,
+            stale_request,
+            "/v1/assets/transfer",
+        )
+        .await
+        .expect_err("the route's creation-age window applies to an admitted transaction");
+        let window_message = asset_transfer_conversion_message(window_error);
+        assert!(
+            window_message.contains("no more than 5 minutes old"),
+            "unexpected route window error: {window_message}"
         );
         assert_eq!(queue.active_len(), 0);
     }
@@ -15479,13 +15824,18 @@ pub fn prepare_contract_call_request(
     let code_hash_hex = hex::encode(code_hash.as_ref());
     let abi_hash_hex = hex::encode(abi_hash.as_ref());
     let transaction = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &authority,
             "public_key_hex does not match authority",
         )?;
-        let tx = builder.clone().build_with_signature(signature);
+        let tx = builder
+            .clone()
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| conversion_error("public_key_hex does not match authority".to_owned()))?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state, &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "contract call detached signature verification failed: {err}"
@@ -15567,23 +15917,27 @@ fn decode_app_api_transaction_payload_b64(
                 .to_owned(),
         ));
     }
-    let _guard = norito::core::PayloadCtxGuard::enter(&bytes);
-    let mut cursor = std::io::Cursor::new(bytes.as_slice());
-    let payload =
-        <iroha_data_model::transaction::signed::TransactionPayload as Decode>::decode(&mut cursor)
+    let payload = norito::core::with_payload_ctx(&bytes, || -> Result<_> {
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let payload =
+            <iroha_data_model::transaction::signed::TransactionPayload as Decode>::decode(
+                &mut cursor,
+            )
             .map_err(|error| {
                 conversion_error(format!(
                     "transaction_payload_b64 must contain one canonical TransactionPayload: {error}"
                 ))
             })?;
-    if usize::try_from(cursor.position()).ok() != Some(bytes.len())
-        || norito::codec::encode_adaptive(&payload) != bytes
-    {
-        return Err(conversion_error(
-            "transaction_payload_b64 must contain exactly one canonical TransactionPayload"
-                .to_owned(),
-        ));
-    }
+        if usize::try_from(cursor.position()).ok() != Some(bytes.len())
+            || norito::codec::encode_adaptive(&payload) != bytes
+        {
+            return Err(conversion_error(
+                "transaction_payload_b64 must contain exactly one canonical TransactionPayload"
+                    .to_owned(),
+            ));
+        }
+        Ok(payload)
+    })?;
     Ok((payload, bytes))
 }
 #[cfg(test)]
@@ -16081,6 +16435,39 @@ fn normalize_contract_payload_after_authorization<E>(
 ) -> core::result::Result<Option<IrohaJson>, E> {
     authorize()?;
     normalize_contract_payload(descriptor, payload).map_err(map_normalization_error)
+}
+/// Normalize the payload of a multisig contract-call proposal.
+///
+/// The proposal envelope carries a JSON object as the firing event's arguments. A
+/// parameterized entrypoint takes the object its argument schema describes; a
+/// zero-parameter entrypoint takes exactly the empty object.
+fn normalize_multisig_contract_payload(
+    descriptor: &manifest::EntrypointDescriptor,
+    payload: &IrohaJson,
+) -> Result<IrohaJson> {
+    if descriptor.argument_schema.is_none() {
+        // Keeps the refusal of a parameterized manifest that lacks its schema.
+        normalize_contract_payload(descriptor, None)?;
+        if !is_empty_multisig_contract_payload(payload) {
+            return Err(multisig_selector_conflict_error(
+                "multisig_contract_zero_parameter_payload",
+                "zero-parameter contract entrypoints take the empty object payload",
+            ));
+        }
+        return Ok(IrohaJson::new(norito::json!({})));
+    }
+    normalize_contract_payload(descriptor, Some(payload))?
+        .filter(|value| {
+            value
+                .try_into_any_norito::<Value>()
+                .is_ok_and(|value| value.as_object().is_some())
+        })
+        .ok_or_else(|| {
+            multisig_selector_conflict_error(
+                "multisig_contract_object_payload_required",
+                "contract multisig proposals require an exact object payload",
+            )
+        })
 }
 fn resolve_contract_entrypoint_pc(
     prepared: &ivm::PreparedContract,
@@ -17530,7 +17917,7 @@ fn build_multisig_contract_call_instructions(
 multisig_account_id: &iroha_data_model::account::AccountId,
 (contract_address, contract_alias): (&iroha_data_model::smart_contract::ContractAddress, Option<&iroha_data_model::smart_contract::ContractAlias>),
 entrypoint: &str,
-(payload, arguments): (Option<&IrohaJson>, Option<&[u8]>),
+payload: Option<&IrohaJson>,
 manifest: &manifest::ContractManifest,
 code_hash: &Hash,
 attempt_created_at_ms: NonZeroU64,
@@ -17551,15 +17938,14 @@ attempt_created_at_ms: NonZeroU64,
             "contract multisig proposals require an exact object payload",
         )
     })?;
-    let arguments =
-        bound_signed_contract_arguments(arguments.map(<[u8]>::to_vec)).map_err(conversion_error)?;
+    // The callback takes its arguments from the ExecuteTrigger payload when the
+    // approved proposal fires; core refuses a fixed argument record here.
     let call = iroha_data_model::smart_contract::multisig_call::build_multisig_contract_call(
         multisig_account_id,
         contract_address,
         contract_alias,
         entrypoint,
         payload,
-        arguments,
         code_hash,
         attempt_created_at_ms,
     )
@@ -17891,21 +18277,18 @@ fn validate_multisig_spec_account_binding(
     multisig_account_id: &iroha_data_model::account::AccountId,
     spec: &iroha_executor_data_model::isi::multisig::MultisigSpec,
 ) -> Result<()> {
-    let mut members = Vec::with_capacity(spec.signatories.len());
-    for (signatory, weight) in &spec.signatories {
-        let public_key = signatory.controller().single_signatory().ok_or_else(|| {
+    // TODO(account-id cutover): `MultisigSpec::account_id()` becomes infallible
+    // (`specs/account_id_commitment.md` section 7.3) and the error mapping goes.
+    let derived = spec.account_id().map_err(|error| match error {
+        iroha_executor_data_model::isi::multisig::MultisigSpecAccountError::Signatory(signatory) => {
             conversion_error(format!(
                 "native multisig spec signatory `{signatory}` is not a single-key account"
             ))
-        })?;
-        members.push(
-            iroha_data_model::account::MultisigMember::new(public_key.clone(), u16::from(*weight))
-                .map_err(|error| conversion_error(error.to_string()))?,
-        );
-    }
-    let policy = iroha_data_model::account::MultisigPolicy::new(spec.quorum.get(), members)
-        .map_err(|error| conversion_error(error.to_string()))?;
-    let derived = iroha_data_model::account::AccountId::new_multisig(policy);
+        }
+        iroha_executor_data_model::isi::multisig::MultisigSpecAccountError::Policy(error) => {
+            conversion_error(error.to_string())
+        }
+    })?;
     if derived != *multisig_account_id {
         return Err(conversion_error(format!(
             "native multisig spec derives `{derived}`, not `{multisig_account_id}`"
@@ -17968,7 +18351,9 @@ fn resolve_multisig_proposal_read_account(
         let (account, spec) = resolve_multisig_account_and_spec(state, selector, resolve_authority)?;
         return Ok((account, Some(spec)));
     }
-    if selector.multisig_account_id.as_ref() != Some(&account) || account.multisig_policy().is_none() {
+    if selector.multisig_account_id.as_ref() != Some(&account)
+        || account.class() != iroha_data_model::account::AccountClass::Multisig
+    {
         return Err(multisig_not_found_error());
     }
     let storage = world.smart_contract_state();
@@ -18026,11 +18411,19 @@ fn validate_multisig_proposal_approvals(
     }
     Ok(())
 }
+/// Check a terminal proposal's approvals against the policy of the account it
+/// was proposed under, read from that account's controller record, which
+/// survives rekey (`specs/account_id_commitment.md` section 7.3).
 fn validate_historical_multisig_proposal_approvals(
+    world: &impl WorldReadOnly,
     account: &AccountId,
     proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
 ) -> Result<()> {
-    let policy = account.multisig_policy().ok_or_else(multisig_not_found_error)?;
+    let Some(iroha_data_model::account::AccountController::Multisig(policy)) =
+        world.account_controller(account)
+    else {
+        return Err(multisig_not_found_error());
+    };
     if proposal.approvals.iter().any(|approver| !policy.members().iter()
         .any(|member| AccountId::new(member.public_key().clone()) == *approver)) {
         return Err(conversion_error("historical multisig proposal approval differs from its original controller policy".into()));
@@ -18245,7 +18638,7 @@ fn load_historical_multisig_terminal_record(
     let terminal = norito::decode_from_bytes::<iroha_executor_data_model::isi::multisig::MultisigProposalTerminalState>(bytes)
         .map_err(|error| conversion_error(format!("invalid historical multisig terminal state: {error}")))?;
     validate_multisig_terminal_proposal_binding(account, hash, &terminal)?;
-    validate_historical_multisig_proposal_approvals(account, &terminal.proposal)?;
+    validate_historical_multisig_proposal_approvals(&world, account, &terminal.proposal)?;
     let status = match terminal.status {
         iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Finalized => MultisigProposalStatus::Finalized,
         iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Canceled => MultisigProposalStatus::Canceled,
@@ -18631,7 +19024,8 @@ fn exact_multisig_contract_call_target_with_world<W: iroha_core::state::WorldRea
     }
     let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::for_address(&invocation.contract_address, *binding).ok()?;
     let code = world.contract_code().get(&artifact_id)?;
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(code.as_ref())).ok()?;
+    let profile = iroha_core::smartcontracts::ivm::artifact_profile(world, code.as_ref());
+    let prepared = ivm::prepare_contract_for_profile(Arc::<[u8]>::from(code.as_ref()), profile).ok()?;
     let stored_manifest = world.contract_manifests().get(&artifact_id)?;
     if !stored_manifest.same_signed_content(prepared.manifest()) {
         return None;
@@ -18642,13 +19036,16 @@ fn exact_multisig_contract_call_target_with_world<W: iroha_core::state::WorldRea
     {
         return None;
     }
-    let expected_arguments = encode_contract_argument_record(
-        &prepared,
-        &contract_entrypoint,
-        Some(&IrohaJson::new(payload.clone())),
-    )
-    .ok()?;
-    if expected_arguments.as_deref() != invocation.arguments.as_ref().map(iroha_data_model::transaction::executable::ContractArgumentRecord::as_bytes) {
+    // Trigger callbacks take their arguments from the firing event, so the envelope
+    // carries no fixed record; its payload must still match the entrypoint's schema.
+    if invocation.arguments.is_some()
+        || multisig_contract_call_argument_record(
+            &prepared,
+            &contract_entrypoint,
+            &IrohaJson::new(payload.clone()),
+        )
+        .is_err()
+    {
         return None;
     }
     Some(ExactMultisigContractCallTarget {
@@ -18922,7 +19319,8 @@ fn strict_multisig_contract_call_intent_with_world<W: iroha_core::state::WorldRe
     let binding = world.contract_instances().get(&parsed.contract_address)?;
     let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::for_address(&parsed.contract_address, *binding).ok()?;
     let code = world.contract_code().get(&artifact_id)?;
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(code.as_ref())).ok()?;
+    let profile = iroha_core::smartcontracts::ivm::artifact_profile(world, code.as_ref());
+    let prepared = ivm::prepare_contract_for_profile(Arc::<[u8]>::from(code.as_ref()), profile).ok()?;
     let stored_manifest = world.contract_manifests().get(&artifact_id)?;
     if !stored_manifest.same_signed_content(prepared.manifest()) {
         return None;
@@ -19361,7 +19759,11 @@ fn query_multisig_proposals(
         if let Some(spec) = spec {
             validate_multisig_proposal_approvals(spec, &terminal_state.proposal)?;
         } else {
-            validate_historical_multisig_proposal_approvals(multisig_account_id, &terminal_state.proposal)?;
+            validate_historical_multisig_proposal_approvals(
+                &world,
+                multisig_account_id,
+                &terminal_state.proposal,
+            )?;
         }
         if !seen_ids.insert(hash_literal.to_owned()) {
             return Err(conversion_error(format!(
@@ -19410,6 +19812,7 @@ fn query_multisig_proposals(
 }
 #[cfg(all(test, feature = "app_api"))]
 mod multisig_contract_call_tests {
+    use ivm_abi::error::{VmDeferral, VmTrap};
     use super::*;
     #[test]
     fn local_contract_authorization_refusal_is_transport_capacity_not_a_completed_denial() {
@@ -19533,12 +19936,12 @@ mod multisig_contract_call_tests {
         let held = pool.try_reserve_bytes(8).unwrap();
         let refusal = pool.try_reserve_bytes(1).unwrap_err();
         let expected = refusal.clone();
-        let converted = contract_vm_attempt_error(ivm::VMError::AllocationDeferred(refusal), |_| panic!("local refusal cannot be formatted as a completed VM error"));
+        let converted = contract_vm_attempt_error(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(refusal)), |_| panic!("local refusal cannot be formatted as a completed VM error"));
         let ExecutionAttemptError::<()>::Deferred(owner) = converted else { panic!("original refusal remains local") };
         assert_eq!(owner.allocation_refusal(), Some(&expected));
         drop(held);
         assert_eq!(pool.reserved_bytes(), 0);
-        assert!(matches!(contract_vm_attempt_error(ivm::VMError::PermissionDenied, |error| error), ExecutionAttemptError::Rejected(ivm::VMError::PermissionDenied)));
+        assert!(matches!(contract_vm_attempt_error(ivm::VMError::Trap(VmTrap::PermissionDenied), |error| error), ExecutionAttemptError::Rejected(ivm::VMError::Trap(VmTrap::PermissionDenied))));
     }
 
     #[test]
@@ -19552,6 +19955,9 @@ mod multisig_contract_call_tests {
             Parameter,
             system::{SumeragiConsensusMode, SumeragiNposParameters},
         };
+        // Keep the chain constructor's retired generations live while measuring this
+        // pool: concurrent epoch collection must not refund them mid-check.
+        let _retirement_pin = crossbeam_epoch::pin();
         let mut config = TestChainConfig::new(World::new(), 1_000);
         config.consensus_mode = SumeragiConsensusMode::Npos;
         config.genesis_parameters.push(Parameter::Custom(
@@ -19764,7 +20170,7 @@ mod multisig_contract_call_tests {
 &multisig,
 (&contract_address, Some(&contract_alias)),
 "main",
-(Some(&payload), None),
+Some(&payload),
 &manifest,
 &code_hash,
 NonZeroU64::new(1).expect("positive fixture attempt"),
@@ -19865,7 +20271,7 @@ NonZeroU64::new(1).expect("positive fixture attempt"),
 &multisig,
 (&contract_address, Some(alias)),
 entrypoint,
-(Some(payload), None),
+Some(payload),
 &manifest,
 &code_hash,
 NonZeroU64::new(1).expect("positive fixture attempt"),
@@ -20875,7 +21281,7 @@ seiyaku PublicCallPayloadNormalizeTest { permission CanEnactGovernance;
                 .to_string();
         let settlement_asset =
             test_asset_definition_literal_from_hex("550e8400e29b41d4a7164466554400aa");
-        let parsed = ivm::ProgramMetadata::parse(&code).expect("compiled contract metadata");
+        let parsed = ivm::ProgramMetadata::parse_for_profile(&code, ivm::IvmProfileId::declared(&code).unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1))).expect("compiled contract metadata");
         let interface = parsed
             .contract_interface
             .expect("compiled contract interface");
@@ -21026,6 +21432,89 @@ mod multisig_selector_tests {
             multisig_account_id: None,
             multisig_account_alias: Some(alias.to_owned()),
         }
+    }
+    routing_test! { sync multisig_spec_binding_compares_the_spec_derived_account
+        let signer_one = checked_multisig_selector_account_id(0x60, "derive spec binding signer one key");
+        let signer_two = checked_multisig_selector_account_id(0x61, "derive spec binding signer two key");
+        let ttl = NonZeroU64::new(60_000).expect("ttl");
+        let spec = MultisigSpec {
+            signatories: BTreeMap::from([(signer_one.clone(), 1_u8), (signer_two.clone(), 1_u8)]),
+            quorum: NonZeroU16::new(2).expect("quorum"),
+            transaction_ttl_ms: ttl,
+        };
+        let account = spec.account_id().expect("the spec derives its multisig account");
+        validate_multisig_spec_account_binding(&account, &spec).expect("the spec binds its account");
+        let mismatch = validate_multisig_spec_account_binding(&signer_one, &spec)
+            .expect_err("the spec does not bind another account");
+        assert_eq!(
+            expect_conversion(mismatch),
+            format!("native multisig spec derives `{account}`, not `{signer_one}`")
+        );
+        let nested = MultisigSpec {
+            signatories: BTreeMap::from([(account.clone(), 1_u8)]),
+            quorum: NonZeroU16::new(1).expect("quorum"),
+            transaction_ttl_ms: ttl,
+        };
+        let not_single = validate_multisig_spec_account_binding(&account, &nested)
+            .expect_err("a multisig signatory has no single key");
+        assert_eq!(
+            expect_conversion(not_single),
+            format!("native multisig spec signatory `{account}` is not a single-key account")
+        );
+    }
+    routing_test! { sync historical_approvals_are_checked_against_the_recorded_policy
+        let (world, multisig_account_id, signer_one_id, signer_two_id, _, _) = multisig_test_world();
+        let view = world.view();
+        let outsider = checked_multisig_selector_account_id(0x62, "derive historical approval outsider key");
+        let instructions = vec![dm::InstructionBox::from(dm::Log::new(
+            dm::Level::INFO,
+            "historical approvals".to_owned(),
+        ))];
+        let proposal = |approvals: BTreeSet<dm::AccountId>| {
+            occurrence_fixture_value(instructions.clone(), 1_700_000_000_222, 4_000_000_000_000, approvals)
+        };
+        validate_historical_multisig_proposal_approvals(
+            &view,
+            &multisig_account_id,
+            &proposal(BTreeSet::from([signer_one_id.clone(), signer_two_id])),
+        )
+        .expect("member approvals match the recorded policy");
+        let foreign = validate_historical_multisig_proposal_approvals(
+            &view,
+            &multisig_account_id,
+            &proposal(BTreeSet::from([outsider])),
+        )
+        .expect_err("an approval outside the recorded policy is refused");
+        assert_eq!(
+            expect_conversion(foreign),
+            "historical multisig proposal approval differs from its original controller policy"
+        );
+        assert!(
+            validate_historical_multisig_proposal_approvals(
+                &view,
+                &signer_one_id,
+                &proposal(BTreeSet::new()),
+            )
+            .is_err(),
+            "a single-key account records no multisig policy"
+        );
+    }
+    routing_test! { sync scoped_subject_accounts_are_sorted_and_fall_back_to_the_literal
+        let (world, multisig_account_id, signer_one_id, _, _, _) = multisig_test_world();
+        let view = world.view();
+        assert_eq!(
+            scoped_accounts_for_subject_sorted(&view, &signer_one_id),
+            vec![signer_one_id]
+        );
+        assert_eq!(
+            scoped_accounts_for_subject_sorted(&view, &multisig_account_id),
+            vec![multisig_account_id]
+        );
+        let unregistered = checked_multisig_selector_account_id(0x63, "derive unregistered subject key");
+        assert_eq!(
+            scoped_accounts_for_subject_sorted(&view, &unregistered),
+            vec![unregistered]
+        );
     }
     fn concrete_selector(multisig_account_id: dm::AccountId) -> MultisigAccountSelectorDto {
         MultisigAccountSelectorDto {
@@ -21465,7 +21954,7 @@ dataspace_catalog,
         Grant::account_permission(register_permission, authority.clone())
             .execute(authority, &mut stx)
             .expect("grant CanManageSmartContractCode");
-        let verified = ivm::verify_contract_artifact(&code).expect("verify contract artifact");
+        let verified = ivm::verify_contract_artifact_with_declared_profile(&code).expect("verify contract artifact");
         let code_hash = register_code_bytes(
             authority,
             contract_address
@@ -23140,8 +23629,8 @@ None,
         assert_eq!(resolve_response.proposal, canceled_value);
     }
     routing_test! { async multisig_terminal_history_is_read_only_under_retired_controller_identity
-        let (_, old_account, old_signer, other_signer, _, _) = multisig_test_world();
-        assert!(old_account.multisig_policy().is_some());
+        let (_, old_account, old_signer, _, _, _) = multisig_test_world();
+        assert_eq!(old_account.class(), iroha_data_model::account::AccountClass::Multisig);
         let instructions = vec![dm::Log::new(dm::Level::INFO, "retired canceled quote".into()).into()];
         let hash = HashOf::new(&instructions);
         let terminal = occurrence_fixture_terminal(old_account.clone(), hash, occurrence_fixture_value(instructions.clone(), 1_700_000_000_222, 4_000_000_000_000, BTreeSet::from([old_signer])), iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Canceled, 1_700_000_000_333);
@@ -23173,7 +23662,10 @@ None,
             "history must not authorize specification access or mutation");
         let unknown = AccountId::new_multisig(iroha_data_model::account::MultisigPolicy::new(1,
             vec![iroha_data_model::account::MultisigMember::new(
-                other_signer.controller().single_signatory().unwrap().clone(), 1,
+                checked_multisig_selector_keypair(0x61, "derive multisig selector signer two key")
+                    .public_key()
+                    .clone(),
+                1,
             ).unwrap()],
         ).unwrap());
         assert!(resolve_multisig_proposal_read_account(&state, &concrete_selector(unknown), None).is_err(),
@@ -23872,22 +24364,46 @@ seiyaku BytesPayloadNormalizeTest { permission CanEnactGovernance;
         let normalized_payload = normalize_contract_payload(entrypoint, Some(&request_payload))
             .expect("canonical blob payload should validate")
             .expect("validated payload");
-        let arguments = encode_contract_argument_record(
+        encode_contract_argument_record(
             program.prepared_contract(),
             "create",
             Some(&normalized_payload),
         )
-        .expect("argument record");
-        let (_, expected_hash) = build_multisig_contract_call_instructions(
+        .expect("payload matches the parameterized entrypoint schema")
+        .expect("parameterized entrypoint has an argument record");
+        let (expected_instructions, expected_hash) = build_multisig_contract_call_instructions(
 &multisig_account_id,
 (&contract_address, Some(&contract_alias)),
 "create",
-(Some(&normalized_payload), arguments.as_deref()),
+Some(&normalized_payload),
 &manifest,
 &code_hash,
 NonZeroU64::new(1_700_000_000_345).expect("frozen proposer attempt"),
 )
         .expect("normalized instructions");
+        let Some(iroha_data_model::isi::RegisterBox::Trigger(register)) = expected_instructions[0]
+            .as_any()
+            .downcast_ref::<iroha_data_model::isi::RegisterBox>()
+        else {
+            panic!("the proposal registers the contract callback trigger")
+        };
+        let iroha_data_model::transaction::Executable::ContractCall(invocation) =
+            register.object().action().executable()
+        else {
+            panic!("the callback trigger executes one contract invocation")
+        };
+        assert!(
+            invocation.arguments.is_none(),
+            "core refuses contract trigger callbacks with a fixed argument record"
+        );
+        let execute = expected_instructions[1]
+            .as_any()
+            .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
+            .expect("the proposal fires the registered trigger");
+        assert_eq!(
+            execute.args, normalized_payload,
+            "the parameterized callback takes its arguments from the firing event"
+        );
         let expected_hash = expected_hash.to_string();
         assert_eq!(
             proposal_id,
@@ -23901,6 +24417,164 @@ NonZeroU64::new(1_700_000_000_345).expect("frozen proposer attempt"),
         assert_eq!(
             response_payload["instructions_hash"].as_str(),
             Some(expected_hash.as_str())
+        );
+    }
+    routing_test! { async multisig_contract_envelopes_take_arguments_from_the_firing_event
+        let (
+            state,
+            multisig_account_id,
+            authority_account_id,
+            signer_two_id,
+            _alias_literal,
+            authority_keypair,
+        ) = multisig_contract_test_fixture();
+        let code = kotodama_lang::compiler::Compiler::new()
+            .compile_source(
+                r"
+seiyaku MultisigEventArguments { permission CanEnactGovernance;
+
+  kotoage fn create(bytes alias_literal) authorize(CanEnactGovernance) {}
+
+  kotoage fn ping() authorize(CanEnactGovernance) {}
+}
+",
+            )
+            .expect("compile event-argument contract");
+        let contract_alias = "review_event_args::universal"
+            .parse::<iroha_data_model::smart_contract::ContractAlias>()
+            .expect("contract alias");
+        let contract_address = derived_universal_contract_address(&authority_account_id, 1);
+        install_contract_instance_with_code(
+            state.as_ref(),
+            &authority_account_id,
+            &authority_keypair,
+            &contract_address,
+            code,
+            Some(contract_alias.clone()),
+            std::slice::from_ref(&multisig_account_id),
+        );
+        let attempt = NonZeroU64::new(1_700_000_000_345).expect("frozen proposer attempt");
+        let request = |entrypoint: &str, payload: IrohaJson| MultisigContractCallProposeDto {
+            proposal_nonce: MultisigProposalNonce::new([0x42; 32]).unwrap(),
+            selector: concrete_selector(multisig_account_id.clone()),
+            signer_account_id: signer_two_id.clone(),
+            public_key_hex: None,
+            signature_b64: None,
+            creation_time_ms: Some(attempt.get()),
+            contract_alias: contract_alias.clone(),
+            entrypoint: entrypoint.to_owned(),
+            payload,
+            fee_payment: dm::FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(10_000)),
+        };
+        let PreparedContractCall {
+            program,
+            code_hash,
+            manifest,
+            ..
+        } = prepare_contract_call(state.as_ref(), &contract_address, None)
+            .expect("prepared contract call");
+        let envelope = |entrypoint: &str, payload: &IrohaJson| {
+            build_multisig_contract_call_instructions(
+                &multisig_account_id,
+                (&contract_address, Some(&contract_alias)),
+                entrypoint,
+                Some(payload),
+                &manifest,
+                &code_hash,
+                attempt,
+            )
+            .expect("canonical envelope")
+        };
+        // A zero-parameter entrypoint takes exactly the empty object payload.
+        let empty = IrohaJson::new(norito::json!({}));
+        let response = handle_post_contract_call_multisig_propose(
+            build_queue(),
+            Arc::clone(&state),
+            MaybeTelemetry::disabled(),
+            NoritoJson(request("ping", empty.clone())),
+        )
+        .await
+        .expect("zero-parameter multisig proposal");
+        let response_payload = decode_json_response(response).await;
+        assert_eq!(
+            response_payload["instructions_hash"].as_str(),
+            Some(envelope("ping", &empty).1.to_string().as_str())
+        );
+        let error = handle_post_contract_call_multisig_propose(
+            build_queue(),
+            Arc::clone(&state),
+            MaybeTelemetry::disabled(),
+            NoritoJson(request("ping", IrohaJson::new(norito::json!({ "probe": true })))),
+        )
+        .await
+        .expect_err("a zero-parameter entrypoint takes no arguments");
+        expect_app_conflict(error, "multisig_contract_zero_parameter_payload");
+        // The approve route admits exactly the canonical event-argument envelopes.
+        let target = |instructions: Vec<dm::InstructionBox>| {
+            exact_multisig_contract_call_target_with_world(
+                &state.world_view(),
+                &multisig_account_id,
+                &occurrence_fixture_value(instructions, 1, 2, BTreeSet::new()),
+            )
+        };
+        let create_payload = IrohaJson::new(norito::json!({
+            "alias_literal": "0x62616e6b696e674063656e7472616c62616e6b"
+        }));
+        for (entrypoint, payload) in [("create", &create_payload), ("ping", &empty)] {
+            let found = target(envelope(entrypoint, payload).0)
+                .expect("canonical event-argument envelope is an exact target");
+            assert_eq!(found.contract_alias, contract_alias);
+            assert_eq!(found.contract_entrypoint, entrypoint);
+            assert_eq!(&found.payload, payload);
+        }
+        assert!(
+            target(envelope("ping", &IrohaJson::new(norito::json!({ "probe": true }))).0)
+                .is_none(),
+            "a zero-parameter envelope with arguments is not an exact target"
+        );
+        assert!(
+            target(envelope("create", &IrohaJson::new(norito::json!({ "wrong": 1 }))).0)
+                .is_none(),
+            "a payload outside the entrypoint schema is not an exact target"
+        );
+        let mut fixed = envelope("create", &create_payload).0;
+        let Some(iroha_data_model::isi::RegisterBox::Trigger(register)) =
+            fixed[0].as_any().downcast_ref::<iroha_data_model::isi::RegisterBox>()
+        else {
+            panic!("the envelope registers the callback trigger")
+        };
+        let trigger = register.object();
+        let iroha_data_model::transaction::Executable::ContractCall(invocation) =
+            trigger.action().executable()
+        else {
+            panic!("the callback trigger executes one contract invocation")
+        };
+        let mut invocation = invocation.clone();
+        invocation.arguments = bound_signed_contract_arguments(
+            encode_contract_argument_record(
+                program.prepared_contract(),
+                "create",
+                Some(&create_payload),
+            )
+            .expect("payload matches the schema"),
+        )
+        .expect("bounded record");
+        assert!(invocation.arguments.is_some());
+        let action = iroha_data_model::trigger::action::Action::new(
+            iroha_data_model::transaction::Executable::ContractCall(invocation),
+            iroha_data_model::trigger::action::Repeats::Exactly(1),
+            multisig_account_id.clone(),
+            trigger.action().filter().clone(),
+        )
+        .expect("fixed-record action fixture")
+        .with_metadata(trigger.action().metadata().clone());
+        fixed[0] = iroha_data_model::isi::Register::trigger(
+            iroha_data_model::trigger::Trigger::new(trigger.id().clone(), action),
+        )
+        .into();
+        assert!(
+            target(fixed).is_none(),
+            "core refuses contract trigger callbacks with a fixed argument record"
         );
     }
     routing_test! { async multisig_generic_propose_binds_assessment_only_in_signed_proposal_marker
@@ -24158,8 +24832,11 @@ NonZeroU64::new(1_700_000_000_345).expect("frozen proposer attempt"),
         .await
         .expect_err("mismatched public key must be rejected");
         assert!(expect_conversion(err).contains("public_key_hex does not match signer_account_id"));
-        let (_, signer_public_key) = signer_two_id
-            .expect_single_signatory()
+        let signer_two_keypair =
+            checked_multisig_selector_keypair(0x61, "derive multisig selector signer two key");
+        assert_eq!(signer_two_id, dm::AccountId::new(signer_two_keypair.public_key().clone()));
+        let (_, signer_public_key) = signer_two_keypair
+            .public_key()
             .try_to_bytes()
             .expect("fixture signer public key must be well-formed");
         let signer_public_key_hex = hex::encode(signer_public_key);
@@ -24313,8 +24990,8 @@ ENDPOINT_MULTISIG_PROPOSE,
         let signer_keypair =
             checked_multisig_selector_keypair(0x60, "derive quorum-two proposal signer key");
         assert_eq!(
-            signer_one_id.expect_single_signatory(),
-            signer_keypair.public_key(),
+            signer_one_id,
+            dm::AccountId::new(signer_keypair.public_key().clone()),
             "fixture signer identity must match its deterministic key",
         );
         let creation_time_ms = current_time_millis();
@@ -24880,16 +25557,7 @@ pub async fn handle_post_contract_call_multisig_propose(
         contract_alias,
     } = prepared;
     let entrypoint_descriptor = ensure_callable_contract_entrypoint(&manifest, &entrypoint)?;
-    let normalized_payload = normalize_contract_payload(entrypoint_descriptor, Some(&payload))?;
-    if normalized_payload
-        .clone()
-        .and_then(|value| value.try_into_any_norito::<Value>().ok()).is_none_or(|value| value.as_object().is_none())
-    {
-        return Err(multisig_selector_conflict_error(
-            "multisig_contract_object_payload_required",
-            "contract multisig proposals require an exact object payload",
-        ));
-    }
+    let normalized_payload = normalize_multisig_contract_payload(entrypoint_descriptor, &payload)?;
     let mint_request_alias: iroha_data_model::smart_contract::ContractAlias =
         "apps_mint_request::cbsi"
             .parse()
@@ -24906,9 +25574,8 @@ pub async fn handle_post_contract_call_multisig_propose(
             ));
         }
         let payload_value = normalized_payload
-            .clone()
-            .and_then(|value| value.try_into_any_norito::<Value>().ok())
-            .ok_or_else(|| {
+            .try_into_any_norito::<Value>()
+            .map_err(|_| {
                 multisig_selector_conflict_error(
                     "mint_request_payload_invalid",
                     "CBSI mint requests require an exact object payload",
@@ -24968,14 +25635,18 @@ pub async fn handle_post_contract_call_multisig_propose(
             }
         }
     }
-    let arguments = encode_contract_argument_record(
+    // The encoded record checks the payload against the pinned schema and shapes the
+    // direct-call routing estimate. The proposal itself carries only the payload:
+    // the trigger callback encodes it from the firing event when the proposal executes.
+    let arguments = multisig_contract_call_argument_record(
         program.prepared_contract(),
         &entrypoint,
-        normalized_payload.as_ref(),
+        &normalized_payload,
     )
     .map_err(conversion_error)?;
-    let signed_arguments =
-        bound_signed_contract_arguments(arguments.clone()).map_err(conversion_error)?;
+    // A zero-parameter call's outer metadata omits the payload, as a direct call's does.
+    let metadata_payload = arguments.is_some().then_some(&normalized_payload);
+    let signed_arguments = bound_signed_contract_arguments(arguments).map_err(conversion_error)?;
     let creation_time_ms = creation_time_ms.unwrap_or_else(current_time_millis);
     let attempt_created_at_ms = NonZeroU64::new(creation_time_ms).ok_or_else(|| {
         multisig_selector_validation_error("positive Propose creation_time_ms is required")
@@ -24986,7 +25657,7 @@ pub async fn handle_post_contract_call_multisig_propose(
         &code_hash,
         contract_alias.as_ref(),
         Some(&entrypoint),
-        normalized_payload.as_ref(),
+        metadata_payload,
     );
     tx_metadata.insert(
         Name::from_str("contract_attempt_created_at_ms").expect("static metadata key"),
@@ -24996,7 +25667,7 @@ pub async fn handle_post_contract_call_multisig_propose(
         &multisig_account_id,
         (&contract_address, contract_alias.as_ref()),
         &entrypoint,
-        (normalized_payload.as_ref(), arguments.as_deref()),
+        Some(&normalized_payload),
         &manifest,
         &code_hash,
         attempt_created_at_ms,
@@ -25037,13 +25708,19 @@ pub async fn handle_post_contract_call_multisig_propose(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig contract-call propose detached signature verification failed: {err}"
@@ -25213,13 +25890,19 @@ pub async fn handle_post_contract_call_multisig_approve(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig contract-call approve detached signature verification failed: {err}"
@@ -25319,13 +26002,19 @@ pub async fn handle_post_multisig_cancel(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig cancel detached signature verification failed: {err}"
@@ -25497,13 +26186,19 @@ pub async fn handle_post_multisig_propose(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig propose detached signature verification failed: {err}"
@@ -25626,13 +26321,19 @@ pub async fn handle_post_multisig_approve(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig approve detached signature verification failed: {err}"
@@ -25882,17 +26583,17 @@ fn regulated_account_recovery_policy(
     }
     let world = state.world_view();
     for guardian in &policy.guardians {
-        let signatory = guardian
-            .account
-            .controller()
-            .single_signatory()
-            .ok_or_else(|| {
-                conversion_error(format!(
+        let algorithm = match guardian.account.single_key_algorithm() {
+            Ok(algorithm) => Some(algorithm),
+            Err(iroha_data_model::account::AccountAlgorithmError::NotSingleKey) => {
+                return Err(conversion_error(format!(
                     "regulated recovery guardian `{}` must be a single-key account",
                     guardian.account
-                ))
-            })?;
-        if signatory.algorithm() != Algorithm::Ed25519 {
+                )));
+            }
+            Err(iroha_data_model::account::AccountAlgorithmError::UnassignedCurve(_)) => None,
+        };
+        if algorithm != Some(Algorithm::Ed25519) {
             return Err(conversion_error(format!(
                 "regulated recovery guardian `{}` must use Ed25519",
                 guardian.account
@@ -25967,24 +26668,28 @@ fn recovered_company_account_id(
         }
     }
 }
-fn validate_account_recovery_detached_signer(auth: &AccountRecoveryDetachedAuthDto) -> Result<()> {
-    let signer_key = auth
-        .signer_account_id
-        .controller()
-        .single_signatory()
-        .ok_or_else(|| {
-            conversion_error(
+/// Check the detached signer of a regulated recovery request and return the key
+/// a detached submission names (`None` for a request that asks for a draft).
+fn validate_account_recovery_detached_signer(
+    auth: &AccountRecoveryDetachedAuthDto,
+) -> Result<Option<PublicKey>> {
+    let signer_algorithm = match auth.signer_account_id.single_key_algorithm() {
+        Ok(algorithm) => Some(algorithm),
+        Err(iroha_data_model::account::AccountAlgorithmError::NotSingleKey) => {
+            return Err(conversion_error(
                 "regulated recovery participation must use a personal single-key account"
                     .to_owned(),
-            )
-        })?;
-    if signer_key.algorithm() != Algorithm::Ed25519 {
+            ));
+        }
+        Err(iroha_data_model::account::AccountAlgorithmError::UnassignedCurve(_)) => None,
+    };
+    if signer_algorithm != Some(Algorithm::Ed25519) {
         return Err(conversion_error(
             "regulated recovery participation requires Ed25519".to_owned(),
         ));
     }
     match (&auth.public_key_hex, &auth.signature_b64) {
-        (None, None) => Ok(()),
+        (None, None) => Ok(None),
         (Some(public_key_hex), Some(_)) => {
             if auth.creation_time_ms.is_none() {
                 return Err(conversion_error(
@@ -26006,12 +26711,12 @@ fn validate_account_recovery_detached_signer(auth: &AccountRecoveryDetachedAuthD
                 .map_err(|error| conversion_error(format!("invalid public_key_hex: {error}")))?;
             let public_key = PublicKey::from_bytes(Algorithm::Ed25519, &public_key_bytes)
                 .map_err(|error| conversion_error(format!("invalid public_key_hex: {error}")))?;
-            if &public_key != signer_key {
+            if auth.signer_account_id.bind_signer_key(&public_key).is_err() {
                 return Err(conversion_error(
                     "public_key_hex does not match signer_account_id".to_owned(),
                 ));
             }
-            Ok(())
+            Ok(Some(public_key))
         }
         _ => Err(conversion_error(
             "public_key_hex and signature_b64 must either both be present or both be absent"
@@ -26041,7 +26746,7 @@ instruction: iroha_data_model::isi::InstructionBox,
 (action, endpoint): (&'static str, &'static str),
 ) -> Result<JsonBody<AccountRecoveryMutationResponseDto>> {
     validate_app_api_fee_payment(&auth.fee_payment, false)?;
-    validate_account_recovery_detached_signer(&auth)?;
+    let detached_signer = validate_account_recovery_detached_signer(&auth)?;
     let (_, resolved_active_account_id) =
         resolve_account_recovery_alias(state.as_ref(), &selector.account_alias)?;
     let creation_time_ms = auth.creation_time_ms.unwrap_or_else(current_time_millis);
@@ -26058,9 +26763,18 @@ instruction: iroha_data_model::isi::InstructionBox,
         quote_app_api_transaction_builder(builder, queue.as_ref(), state.as_ref(), endpoint)?;
     let fee_payment = builder.payload().fee_payment.clone();
     let (submitted, tx_hash_hex, transaction_payload_b64, signing_message_b64) =
-        if let Some(signature_b64) = auth.signature_b64.as_deref() {
+        // The signer check admits a key and a signature together or neither.
+        if let (Some(signer_key), Some(signature_b64)) =
+            (detached_signer.as_ref(), auth.signature_b64.as_deref())
+        {
             let signature = decode_app_api_detached_signature(signature_b64)?;
-            let transaction = builder.build_with_signature(signature);
+            let transaction = builder
+                .try_build_with_signature(signature, signer_key)
+                .map_err(|_| {
+                    conversion_error("public_key_hex does not match signer_account_id".to_owned())
+                })?;
+            // Ordinary admission's checks before step S come first (review F6).
+            submission_pre_signature_checks(state.as_ref(), &transaction)?;
             transaction.verify_signature().map_err(|error| {
                 conversion_error(format!(
                     "{action} detached signature verification failed: {error}"
@@ -26527,7 +27241,8 @@ mod account_recovery_route_tests {
         )
     }
     fn ed25519_keypair() -> KeyPair {
-        KeyPair::try_random().expect("Ed25519 recovery fixture keypair")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("Ed25519 recovery fixture keypair")
     }
     fn single_account(keypair: &KeyPair) -> AccountId {
         AccountId::new(keypair.public_key().clone())
@@ -26736,12 +27451,77 @@ mod account_recovery_route_tests {
             .is_err()
         );
     }
+    #[test]
+    fn recovery_participants_must_be_single_key_ed25519_accounts() {
+        fn refusal<T>(result: Result<T>) -> String {
+            match result {
+                Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                    iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+                ))) => message,
+                Err(other) => panic!("expected a conversion refusal, got {other:?}"),
+                Ok(_) => panic!("expected a refusal"),
+            }
+        }
+        let multisig = || {
+            AccountId::new_multisig(
+                MultisigPolicy::new(
+                    1,
+                    vec![MultisigMember::new(ed25519_keypair().public_key().clone(), 1).unwrap()],
+                )
+                .unwrap(),
+            )
+        };
+        let secp256k1 = |seed: u8| {
+            single_account(
+                &KeyPair::try_from_seed(vec![seed; 32], Algorithm::Secp256k1)
+                    .expect("secp256k1 recovery fixture keypair"),
+            )
+        };
+        assert_eq!(
+            refusal(validate_account_recovery_detached_signer(&recovery_auth(
+                multisig()
+            ))),
+            "regulated recovery participation must use a personal single-key account"
+        );
+        assert_eq!(
+            refusal(validate_account_recovery_detached_signer(&recovery_auth(
+                secp256k1(0x35)
+            ))),
+            "regulated recovery participation requires Ed25519"
+        );
+        let state = test_state();
+        let policy = |guardians: [AccountId; 3]| {
+            AccountRecoveryPolicy::new(
+                guardians
+                    .into_iter()
+                    .map(|guardian| RecoveryGuardian::new(guardian, 1))
+                    .collect(),
+                2,
+                NonZeroU64::new(REGULATED_RECOVERY_TIMELOCK_MS).unwrap(),
+            )
+            .unwrap()
+        };
+        let not_single = refusal(regulated_account_recovery_policy(
+            &state,
+            &policy([multisig(), multisig(), multisig()]),
+        ));
+        assert!(
+            not_single.ends_with("must be a single-key account"),
+            "{not_single}"
+        );
+        let not_ed25519 = refusal(regulated_account_recovery_policy(
+            &state,
+            &policy([secp256k1(0x36), secp256k1(0x37), secp256k1(0x38)]),
+        ));
+        assert!(not_ed25519.ends_with("must use Ed25519"), "{not_ed25519}");
+    }
     routing_test! { sync detached_recovery_signer_requires_an_exact_complete_ed25519_proof_pair
         let signer = ed25519_keypair();
         let signer_account = single_account(&signer);
-        assert!(
+        assert_eq!(
             validate_account_recovery_detached_signer(&recovery_auth(signer_account.clone()))
-                .is_ok()
+                .expect("a draft request names no detached signer"),
+            None
         );
         let (_, signer_bytes) = signer
             .public_key()
@@ -26751,7 +27531,12 @@ mod account_recovery_route_tests {
         submitted.public_key_hex = Some(hex::encode(signer_bytes));
         submitted.signature_b64 = Some("detached-signature".to_owned());
         submitted.creation_time_ms = Some(1);
-        assert!(validate_account_recovery_detached_signer(&submitted).is_ok());
+        assert_eq!(
+            validate_account_recovery_detached_signer(&submitted)
+                .expect("a complete Ed25519 proof pair"),
+            Some(signer.public_key().clone()),
+            "the checked key is the one the submission builds under"
+        );
         let mut partial = recovery_auth(signer_account.clone());
         partial.public_key_hex = submitted.public_key_hex.clone();
         assert!(validate_account_recovery_detached_signer(&partial).is_err());
@@ -26815,7 +27600,8 @@ mod account_recovery_route_tests {
         let signature = Signature::try_new(signer.private_key(), &decoded.payload_hash_bytes())
             .expect("sign recovery transaction payload");
         decoded
-            .build_with_signature(signature)
+            .try_build_with_signature(signature, signer.public_key())
+            .expect("the signer key controls the recovery authority")
             .verify_signature()
             .expect("matching recovery signer must verify");
         let attacker = KeyPair::try_from_seed(
@@ -26829,7 +27615,8 @@ mod account_recovery_route_tests {
             .expect("sign recovery transaction payload with unrelated key");
         assert!(
             decoded
-                .build_with_signature(signature)
+                .try_build_with_signature(signature, signer.public_key())
+                .expect("the signer key controls the recovery authority")
                 .verify_signature()
                 .is_err(),
             "an unrelated signature must not authorize the recovery transaction"
@@ -28042,7 +28829,7 @@ fn prepare_contract_call(
         )
     })?;
     let program = state
-        .prepare_contract_query_program(binding, code_bytes.as_ref())
+        .prepare_contract_query_program_in_world(&world, binding, code_bytes.as_ref())
         .map_err(|err| {
             Error::Query(iroha_data_model::ValidationFail::QueryFailed(
                 iroha_data_model::query::error::QueryExecutionFail::Conversion(err.to_string()),
@@ -28734,7 +29521,7 @@ pub struct ContractViewVmDiagnosticDto {
     #[norito(default)]
     pub current_function: Option<String>,
     #[norito(default)]
-    pub opcode: Option<u16>,
+    pub opcode: Option<u8>,
     #[norito(default)]
     pub syscall: Option<u32>,
     pub predecoded_loaded: bool,
@@ -29652,6 +30439,9 @@ pub async fn handle_post_sorafs_register_manifest(
     telemetry: MaybeTelemetry,
     transaction: SignedTransaction,
 ) -> Result<impl IntoResponse> {
+    // Live admission first (review F5): ordinary admission's checks before step S, then
+    // the route validator's signature check and its own restrictions, the network included.
+    submission_pre_signature_checks(state.as_ref(), &transaction)?;
     let register = validate_sorafs_pin_register_transaction(state.network_id_ref(), &transaction)?;
     let manifest_constraints =
         manifest_pin_policy_constraints_from_config(&state.gov.sorafs_pin_policy);
@@ -29803,6 +30593,9 @@ pub async fn handle_post_sorafs_register_capacity_declaration(
     sorafs_limits: Arc<SorafsQuotaEnforcer>,
     transaction: SignedTransaction,
 ) -> Result<impl IntoResponse> {
+    // Live admission first (review F5): ordinary admission's checks before step S, then
+    // the route validator's signature check and its own restrictions, the network included.
+    submission_pre_signature_checks(state.as_ref(), &transaction)?;
     let declaration =
         validate_sorafs_capacity_declaration_transaction(state.network_id_ref(), &transaction)?;
     ensure_sorafs_quota_authority_registered(state.as_ref(), &transaction)?;
@@ -29837,6 +30630,9 @@ pub async fn handle_post_sorafs_record_capacity_telemetry(
     sorafs_limits: Arc<SorafsQuotaEnforcer>,
     transaction: SignedTransaction,
 ) -> Result<impl IntoResponse> {
+    // Live admission first (review F5): ordinary admission's checks before step S, then
+    // the route validator's signature check and its own restrictions, the network included.
+    submission_pre_signature_checks(state.as_ref(), &transaction)?;
     let submit =
         validate_sorafs_capacity_telemetry_transaction(state.network_id_ref(), &transaction)?;
     ensure_sorafs_quota_authority_registered(state.as_ref(), &transaction)?;
@@ -30560,7 +31356,7 @@ mod soradns_tests {
         ipfs::IpfsPath,
         soradns::{DIRECTORY_RECORD_VERSION_V1, ResolverDirectoryRecordV1},
     };
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use std::{str::FromStr, sync::Arc};
     fn make_state() -> Arc<State> {
         let kura = Kura::blank_kura_for_testing();
@@ -30928,7 +31724,10 @@ mod sorafs_pin_tests {
             let _guard = norito::core::DecodeFlagsGuard::enter(0);
             norito::to_bytes(&manifest).expect("noncanonical manifest fixture encoding")
         };
-        let (queue, state, telemetry) = handler_context(|_| {});
+        let (queue, state, telemetry) = handler_context(|state| {
+            // Route validation runs after ordinary admission's checks before step S.
+            crate::test_utils::author_ready_fixture_crypto_policy(&mut state.world);
+        });
         let transaction = transaction_from_instructions(
             *state.network_id_ref(),
             [dm::InstructionBox::from(
@@ -30953,7 +31752,10 @@ mod sorafs_pin_tests {
     #[tokio::test]
     #[cfg(feature = "app_api")]
     async fn register_manifest_handler_rejects_empty_manifest_payload_before_decode() {
-        let (queue, state, telemetry) = handler_context(|_| {});
+        let (queue, state, telemetry) = handler_context(|state| {
+            // Route validation runs after ordinary admission's checks before step S.
+            crate::test_utils::author_ready_fixture_crypto_policy(&mut state.world);
+        });
         let transaction = transaction_from_instructions(
             *state.network_id_ref(),
             [dm::InstructionBox::from(
@@ -30980,6 +31782,7 @@ mod sorafs_pin_tests {
         let mut manifest = default_manifest();
         manifest.governance.council_signatures.clear();
         let (queue, state, telemetry) = handler_context(|state| {
+            crate::test_utils::author_ready_fixture_crypto_policy(&mut state.world);
             state.gov.sorafs_pin_policy.require_council_signatures = true;
         });
         let transaction = transaction_from_manifest(*state.network_id_ref(), &manifest);
@@ -31122,15 +31925,17 @@ mod sorafs_pin_tests {
             "sorafs_pin_transaction_network_mismatch"
         );
         let other_key = checked_pin_keypair(0x79, "tampered pin authority");
-        let tampered =
-            transaction.with_authority(dm::AccountId::new(other_key.public_key().clone()));
-        assert_eq!(
-            app_validation_error(
-                validate_sorafs_pin_register_transaction(&network_id, &tampered)
-                    .expect_err("invalid signature must fail")
-            )
-            .0,
-            "sorafs_pin_transaction_signature_invalid"
+        // Another key's witness with that key's valid signature over the final payload:
+        // verification refuses it at the witness binding (W4), whatever the signature.
+        let tampered = crate::forged_witness_transaction_for_test(&transaction, &other_key);
+        let (code, message) = app_validation_error(
+            validate_sorafs_pin_register_transaction(&network_id, &tampered)
+                .expect_err("invalid signature must fail"),
+        );
+        assert_eq!(code, "sorafs_pin_transaction_signature_invalid");
+        assert!(
+            message.contains("transaction authority witness does not match the authority"),
+            "{message}"
         );
     }
     routing_test! { async register_manifest_accepts_alias_binding
@@ -31556,14 +32361,14 @@ mod sorafs_capacity_tests {
             .map(|kp| dm::MultisigMember::new(kp.public_key().clone(), 1).expect("member is valid"))
             .collect::<Vec<_>>();
         let policy = dm::MultisigPolicy::new(1, members).expect("policy");
-        let authority = dm::AccountId::new_multisig(policy);
+        let authority = dm::AccountId::new_multisig(policy.clone());
         let tx = dm::TransactionBuilder::new(
             *state.network_id_ref(),
             authority,
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([dm::Log::new(dm::Level::INFO, "too many signatures".into())])
-        .sign_multisig(signers.iter().map(iroha_crypto::KeyPair::private_key));
+        .sign_multisig_with_policy(&policy, signers.iter().map(iroha_crypto::KeyPair::private_key));
         let result = handle_transaction_with_metrics(
             Arc::clone(&queue),
             Arc::clone(&state),
@@ -31886,6 +32691,70 @@ mod sorafs_capacity_tests {
             .is_err(),
             "the queue must reject replay of the same signed transaction"
         );
+    }
+    routing_test! { async capacity_telemetry_route_admits_before_its_own_checks
+        // Review F5/F6: the route runs ordinary admission's checks before step S ahead of
+        // its validator (network, signature, instruction shape). The forgery input (another
+        // key's witness with that key's valid signature over the final payload) is refused
+        // at W4 with Core's code, not the route's signature code, and a foreign network is
+        // refused by admission's envelope check, not by the route's network code. Nothing is
+        // queued.
+        let key_pair = checked_capacity_keypair(0x98, "derive capacity witness fixture key");
+        let other = checked_capacity_keypair(0x99, "derive capacity substitute authority key");
+        let (mut state, queue, telemetry) = test_state_components([
+            dm::AccountId::new(key_pair.public_key().clone()),
+            dm::AccountId::new(other.public_key().clone()),
+        ]);
+        crate::test_utils::author_ready_fixture_crypto_policy(
+            &mut Arc::get_mut(&mut state)
+                .expect("unshared capacity witness fixture")
+                .world,
+        );
+        let forged = crate::forged_witness_transaction_for_test(
+            &signed_capacity_telemetry_transaction(
+                *state.network_id_ref(),
+                &other,
+                sample_capacity_telemetry_record(),
+            ),
+            &key_pair,
+        );
+        let foreign_network = signed_capacity_telemetry_transaction(
+            test_network_id(0x66),
+            &other,
+            sample_capacity_telemetry_record(),
+        );
+        let cases = [("forged witness", forged), ("foreign network", foreign_network)];
+        for (case, transaction) in cases {
+            let error = handle_post_sorafs_record_capacity_telemetry(
+                Arc::clone(&queue),
+                Arc::clone(&state),
+                telemetry.clone(),
+                Arc::new(SorafsQuotaEnforcer::unlimited()),
+                transaction,
+            )
+            .await
+            .err()
+            .expect("admission refuses the input");
+            match (case, error) {
+                (
+                    "forged witness",
+                    crate::Error::AcceptTransaction(
+                        iroha_core::tx::AcceptTransactionFail::SignatureVerification(failure),
+                    ),
+                ) => assert_eq!(
+                    failure.code(),
+                    iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch
+                ),
+                (
+                    "foreign network",
+                    crate::Error::AcceptTransaction(
+                        iroha_core::tx::AcceptTransactionFail::TransactionDomainMismatch(_),
+                    ),
+                ) => {}
+                (case, other) => panic!("{case}: expected admission's refusal, got {other:?}"),
+            }
+        }
+        assert!(queue.all_transactions(&state.view()).next().is_none());
     }
     routing_test! { sync capacity_telemetry_rejects_invalid_accounting_and_replay_nonce
         let network_id = test_network_id(0x65);
@@ -32377,22 +33246,22 @@ struct AccountHistoryTxBase {
 trait HistoryTransaction {
     fn entrypoint(&self) -> &TransactionEntrypoint;
     fn entrypoint_hash(&self) -> &HashOf<TransactionEntrypoint>;
-    fn result(&self) -> &TransactionResult;
+    fn result(&self) -> iroha_data_model::block::execution_output::TransactionResultRef<'_>;
 }
 impl HistoryTransaction for iroha_data_model::query::CommittedTransaction {
     fn entrypoint(&self) -> &TransactionEntrypoint { &self.entrypoint }
     fn entrypoint_hash(&self) -> &HashOf<TransactionEntrypoint> { &self.entrypoint_hash }
-    fn result(&self) -> &TransactionResult { self.result() }
+    fn result(&self) -> iroha_data_model::block::execution_output::TransactionResultRef<'_> { self.result() }
 }
 struct BorrowedNetworkTransaction<'a> {
     entrypoint: &'a TransactionEntrypoint,
     entrypoint_hash: HashOf<TransactionEntrypoint>,
-    result: &'a TransactionResult,
+    result: iroha_data_model::block::execution_output::TransactionResultRef<'a>,
 }
 impl HistoryTransaction for BorrowedNetworkTransaction<'_> {
     fn entrypoint(&self) -> &TransactionEntrypoint { self.entrypoint }
     fn entrypoint_hash(&self) -> &HashOf<TransactionEntrypoint> { &self.entrypoint_hash }
-    fn result(&self) -> &TransactionResult { self.result }
+    fn result(&self) -> iroha_data_model::block::execution_output::TransactionResultRef<'_> { self.result }
 }
 fn history_cache_anchor(height: usize, hash: Option<&str>) -> Result<Option<HashOf<BlockHeader>>> {
     if height == 0 {
@@ -32468,10 +33337,10 @@ fn project_finalized_network_range<T>(
             let entrypoint = block.network_entrypoint_at(index)
                 .ok_or_else(|| conversion_error("validated Network source disappeared".into()))?;
             let index = u32::try_from(index).map_err(|_| history_capacity_error())?;
-            let (_, output) = block.network_output_at(index)
+            let (_, output) = block.network_execution_output_at(index)
                 .ok_or_else(|| conversion_error("validated Network output disappeared".into()))?;
             let transaction = BorrowedNetworkTransaction {
-                entrypoint, entrypoint_hash: entrypoint.hash(), result: &output.result,
+                entrypoint, entrypoint_hash: entrypoint.hash(), result: output.result(),
             };
             let rows = project(height, &transaction);
             let count = projections.len().checked_add(rows.len()).ok_or_else(history_capacity_error)?;
@@ -33045,15 +33914,7 @@ fn contract_event_projections_for_height_range(
             let count = rows.len().checked_add(emissions.len()).ok_or_else(history_capacity_error)?;
             check_history_retention(count, maximum)?;
             let execution_hash = output.execution_call_hash(block.hash(), &*block).map_err(conversion_error)?;
-            let fee_payment = match output {
-                iroha_data_model::block::execution_output::ExecutionOutputV1::Network(network) => {
-                    let entrypoint = block.network_entrypoint_at(network.input_index as usize)
-                        .ok_or_else(|| conversion_error("emission output lost its Network input".into()))?;
-                    let transaction = BorrowedNetworkTransaction { entrypoint, entrypoint_hash: entrypoint.hash(), result: &network.result };
-                    tx_fee_projection(&transaction)
-                }
-                _ => None,
-            };
+            let fee_payment = output_fee_projection(&block, output)?;
             for (emission_index, emission) in emissions.iter().enumerate() {
                 rows.push(contract_event_projection(
 (height as u64, block.hash(), timestamp_ms),
@@ -33723,15 +34584,15 @@ fn tx_matches_account_history_subject(
     match tx.entrypoint() {
         TransactionEntrypoint::AnonymousBallot(_) => false,
         TransactionEntrypoint::External(signed) => {
-            signed.authority().controller() == account_id.controller()
+            signed.authority() == account_id
                 || executable_contains_account_id(signed.instructions(), account_id)
         }
         TransactionEntrypoint::SealedCommitment(commitment) => {
-            commitment.authority().controller() == account_id.controller()
+            commitment.authority() == account_id
         }
         TransactionEntrypoint::SealedReveal(reveal) => {
             let signed = reveal.signed_transaction();
-            signed.authority().controller() == account_id.controller()
+            signed.authority() == account_id
                 || executable_contains_account_id(signed.instructions(), account_id)
         }
     }
@@ -33769,6 +34630,24 @@ fn contract_activity_projection_from_tx(
         fee_payment: tx_fee_projection(tx),
     })
 }
+/// Resolve the signed source's fee intent for either Network row representation.
+pub(crate) fn output_fee_projection(
+    block: &iroha_data_model::block::SignedBlock,
+    output: &iroha_data_model::block::execution_output::ExecutionOutputV1,
+) -> Result<Option<iroha_data_model::transaction::FeePaymentIntent>, Error> {
+    let Some(input_index) = output.network_index() else {
+        return Ok(None);
+    };
+    let entrypoint = block
+        .network_entrypoint_at(input_index as usize)
+        .ok_or_else(|| conversion_error("emission output lost its Network input".into()))?;
+    Ok(tx_fee_projection(&BorrowedNetworkTransaction {
+        entrypoint,
+        entrypoint_hash: entrypoint.hash(),
+        result: output.result(),
+    }))
+}
+
 fn tx_fee_projection(
     tx: &impl HistoryTransaction,
 ) -> Option<iroha_data_model::transaction::FeePaymentIntent> {
@@ -34037,7 +34916,7 @@ fn scoped_accounts_for_subject_sorted(
     if accounts.is_empty() {
         accounts.push(parsed_account.clone());
     }
-    accounts.sort_by(|left, right| left.controller().cmp(right.controller()));
+    accounts.sort();
     accounts.dedup();
     accounts
 }
@@ -34472,7 +35351,7 @@ mod sse_filter_tests {
     use iroha_crypto::Hash;
     use iroha_data_model::{block::BlockHeader, events::{EventBox, pipeline::{BlockEvent, BlockStatus, TransactionEvent, TransactionStatus}}};
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     routing_test! { sync tx_status_eq_builds_matching_filter
         // Build filter expr: tx_status == Approved
         let expr = crate::filter::FilterExpr::Eq(
@@ -36848,11 +37727,17 @@ mod tx_query_filter_tests {
         };
         assert_eq!(
             invalid.validated_limit(),
-            Err(crate::explorer::ExplorerCursorError::InvalidLimit)
+            Err(crate::explorer::ExplorerCursorError::InvalidLimit {
+                max: crate::explorer::EXPLORER_CURSOR_MAX_LIMIT,
+            })
         );
         assert_eq!(
             EXPLORER_HISTORY_MAX_SCANNED_BLOCKS_V1,
             crate::explorer::EXPLORER_CURSOR_MAX_SCAN
+        );
+        assert_eq!(
+            EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS,
+            crate::explorer::EXPLORER_BLOCK_FEED_MAX_LIMIT as usize
         );
         for error in [
             explorer_world_cursor_error(crate::explorer::ExplorerCursorError::ScanLimitExceeded),
@@ -38041,6 +38926,94 @@ mod explorer_lookup_tests {
         assert!(read(&all).is_err(), "changed source bytes must never reuse the warm row");
     }
 
+    routing_test! { sync explorer_block_feed_reads_while_no_state_or_world_view_can_be_acquired
+        // A Nexus configuration writer excludes every State and World view: `State::view`
+        // needs the configuration's reader and `State::world_view` its Nexus snapshot. The
+        // block feed captures only the committed hash journal, so canonical bodies, cached
+        // summaries and hash-only rows must all be served while that writer is held. A
+        // feed that built a World or runtime projection per row would wait here instead.
+        fn rows(
+            state: &Arc<CoreState>,
+            visibility: &DataspaceReadVisibility,
+            summaries: &crate::explorer_history::ExplorerBlockSummaryCache,
+        ) -> Vec<norito::json::Value> {
+            let response = handle_v1_explorer_blocks_with_summaries(
+                state,
+                visibility,
+                &crate::explorer::ExplorerCursorQuery { cursor: None, limit: 10 },
+                EXPLORER_BLOCK_HEIGHTS_ALL,
+                summaries,
+            )
+            .expect("block page");
+            let bytes = futures::executor::block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .expect("body");
+            let payload: norito::json::Value = norito::json::from_slice(&bytes).expect("json");
+            payload.get("items").and_then(norito::json::Value::as_array).cloned().expect("items")
+        }
+        /// Read a cold page, the same page warm, another reader's cold page, all with
+        /// every State and World view excluded; fail instead of waiting on a regression.
+        fn rows_without_views(state: &Arc<CoreState>) -> [Vec<norito::json::Value>; 3] {
+            let summaries = crate::explorer_history::ExplorerBlockSummaryCache::new(16);
+            let all = DataspaceReadVisibility::all_for_tests();
+            let restricted = DataspaceReadVisibility::default();
+            let mut writer = Some(state.nexus.write());
+            assert!(
+                state.try_view_once().is_err(),
+                "the held Nexus writer excludes a State view, and with it every World view"
+            );
+            let served = std::thread::scope(|scope| {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let (summaries, all, restricted) = (&summaries, &all, &restricted);
+                scope.spawn(move || {
+                    let _ = sender.send([
+                        rows(state, all, summaries),
+                        rows(state, all, summaries),
+                        rows(state, restricted, summaries),
+                    ]);
+                });
+                let served = receiver.recv_timeout(std::time::Duration::from_secs(120));
+                // Release a regressed reader that waits for a view, so the failure is reported.
+                drop(writer.take());
+                served
+            });
+            served.expect("the block feed is served while no State or World view can be acquired")
+        }
+        let heights = |rows: &[norito::json::Value]| -> Vec<u64> {
+            rows.iter()
+                .map(|row| row.get("height").and_then(norito::json::Value::as_u64).expect("height"))
+                .collect()
+        };
+
+        // Canonical bodies: cold decode, warm fixed-size summaries, and another reader's scope.
+        let instruction: dm::InstructionBox = dm::Log::new(dm::Level::INFO, "viewless".to_owned()).into();
+        let (chain, _) = build_chain_with_executables_and_route_plans(
+            vec![dm::Executable::from(vec![instruction])], None, None,
+        );
+        let state = chain.state();
+        let committed = u64::try_from(state.committed_height()).expect("height");
+        let expected: Vec<u64> = (1..=committed).rev().collect();
+        let summaries = crate::explorer_history::ExplorerBlockSummaryCache::new(16);
+        let with_views = rows(state, &DataspaceReadVisibility::all_for_tests(), &summaries);
+        let [cold, warm, restricted] = rows_without_views(state);
+        assert_eq!(heights(&cold), expected);
+        assert_eq!(cold, with_views, "excluding views changes no public row");
+        assert_eq!(warm, cold, "a warm summary page is the cold page");
+        assert_eq!(heights(&restricted), expected);
+        assert!(
+            cold.iter().any(|row| row.get("transactions_total").and_then(norito::json::Value::as_u64) > Some(0)),
+            "the canonical bodies were decoded, not replaced by hash-only rows"
+        );
+        assert!(restricted.iter().all(|row| {
+            row.get("transactions_total").and_then(norito::json::Value::as_u64) == Some(0)
+        }), "another reader's visibility is applied from the block alone");
+
+        // Hash-only journal rows need no body, and no view either.
+        let journal = explorer_blocks_seek_test_state(5);
+        let [cold, warm, _] = rows_without_views(&journal);
+        assert_eq!(heights(&cold), [5, 4, 3, 2, 1]);
+        assert_eq!(warm, cold);
+    }
+
     routing_test! { sync native_history_rejects_mixed_execution_routes
         use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
         use iroha_data_model::block::{BlockExecutionContextBundle, ExternalExecutionContext, ExternalExecutionRouteLeg, ExternalExecutionRouteRole};
@@ -38699,7 +39672,7 @@ mod explorer_lookup_tests {
             .method("GET")
             .uri(format!(
                 "{ENDPOINT_EXPLORER_INSTRUCTIONS}?account={}&limit=10",
-                urlencoding::encode(&alice.to_string())
+                crate::percent_encoding::encode(&alice.to_string())
             ))
             .body(axum::body::Body::empty())
             .unwrap();
@@ -38781,7 +39754,7 @@ mod explorer_lookup_tests {
             .method("GET")
             .uri(format!(
                 "{ENDPOINT_EXPLORER_INSTRUCTIONS}?account={}&limit=10",
-                urlencoding::encode(&multisig.to_string())
+                crate::percent_encoding::encode(&multisig.to_string())
             ))
             .body(axum::body::Body::empty())
             .unwrap();
@@ -39890,19 +40863,28 @@ fn native_contract_emission_source_is_visible(
     emission: &iroha_data_model::smart_contract::event::ContractEmissionV1,
 ) -> bool {
     use iroha_data_model::block::execution_output::{
-        ExecutionOutputV1, NetworkExecutionOutputV2, PipelineEventPositionV1,
-        PipelineExecutionOutputV2,
+        ExecutionOutputV1, ExecutionSourceC10V1, NetworkExecutionOutputV2,
+        PipelineEventPositionV1, PipelineExecutionOutputV2,
     };
-    if !emission.contract.dataspace_id().is_ok_and(|id| visibility.allows_dataspace(id)) { return false; }
-    match output {
-        ExecutionOutputV1::Network(source)
-        | ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 { execution: source, .. }) => visibility.allows_external_entrypoint(block, source.input_index as usize),
-        ExecutionOutputV1::Pipeline(source)
-        | ExecutionOutputV1::PipelineWithLifecycle(PipelineExecutionOutputV2 { execution: source, .. }) => match source.invocation.event {
-            PipelineEventPositionV1::Network(index) => visibility.allows_external_entrypoint(block, index as usize),
-            PipelineEventPositionV1::BlockApproved => true,
+    if !emission.contract.dataspace_id().is_ok_and(|id| visibility.allows_dataspace(id)) {
+        return false;
+    }
+    let position = match output {
+        ExecutionOutputV1::Network(row)
+        | ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 { execution: row, .. }) => PipelineEventPositionV1::Network(row.input_index),
+        ExecutionOutputV1::Pipeline(row)
+        | ExecutionOutputV1::PipelineWithLifecycle(PipelineExecutionOutputV2 { execution: row, .. }) => row.invocation.event,
+        ExecutionOutputV1::C10(row) => match &row.source {
+            ExecutionSourceC10V1::Network(index) => PipelineEventPositionV1::Network(*index),
+            ExecutionSourceC10V1::Pipeline { invocation, .. } => invocation.event,
+            ExecutionSourceC10V1::Time { .. } => return true,
         },
-        ExecutionOutputV1::Time(_) | ExecutionOutputV1::TimeWithLifecycle(_) => true,
+        ExecutionOutputV1::Time(_) | ExecutionOutputV1::TimeWithLifecycle(_)
+        | ExecutionOutputV1::GovernanceBlockStart(_) => return true,
+    };
+    match position {
+        PipelineEventPositionV1::Network(index) => visibility.allows_external_entrypoint(block, index as usize),
+        PipelineEventPositionV1::BlockApproved => true,
     }
 }
 fn native_contract_emission_is_visible_in_block(
@@ -39934,7 +40916,7 @@ mod native_contract_emission_source_visibility_tests {
             BlockExecutionContextBundle, ExternalExecutionContext, ExternalExecutionRouteLeg,
             ExternalExecutionRouteRole, builder::BlockBuilder,
             execution_output::{
-                ExecutionOutputV1, NetworkExecutionOutputV1, NetworkExecutionOutputV2,
+                ExecutionOutputV1, ExecutionOutputC10V1, ExecutionSourceC10V1, NetworkExecutionOutputV1, NetworkExecutionOutputV2,
                 PipelineEventPositionV1, PipelineExecutionOutputV1, PipelineExecutionOutputV2,
                 PipelineInvocationV1, TimeExecutionOutputV1, TimeExecutionOutputV2,
                 TimeInvocationV1, TriggerLifecycleEffectsV1, TriggerUseV1,
@@ -39942,7 +40924,7 @@ mod native_contract_emission_source_visibility_tests {
         },
         events::time::{TimeEvent, TimeInterval},
         smart_contract::{ContractAddress, entrypoint::*, event::*},
-        transaction::{FeePaymentIntent, TransactionBuilder},
+        transaction::{FeePaymentIntent, TransactionBuilder, TransactionResult},
     };
     use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
 
@@ -40014,30 +40996,39 @@ mod native_contract_emission_source_visibility_tests {
         }
     }
 
-    fn network_outputs(index: u32) -> [ExecutionOutputV1; 2] {
+    fn c10_output(source: ExecutionSourceC10V1) -> ExecutionOutputV1 {
+        ExecutionOutputV1::C10(ExecutionOutputC10V1 {
+            source,
+            result: iroha_data_model::ivm_c10::TransactionResultC10V1(Ok(Vec::new()), Vec::new(), None, Default::default()),
+            completions: Vec::new(),
+            trigger_lifecycle: None,
+        })
+    }
+
+    fn network_outputs(index: u32) -> [ExecutionOutputV1; 3] {
         let execution = NetworkExecutionOutputV1 {
             input_index: index, result: TransactionResult::new(Ok(Vec::new())),
             completions: Vec::new(),
         };
-        [ExecutionOutputV1::Network(execution.clone()),
+        [c10_output(ExecutionSourceC10V1::Network(index)), ExecutionOutputV1::Network(execution.clone()),
          ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 {
              execution, trigger_lifecycle: TriggerLifecycleEffectsV1::Complete { effects: Vec::new() },
          })]
     }
 
-    fn pipeline_outputs(event: PipelineEventPositionV1) -> [ExecutionOutputV1; 2] {
+    fn pipeline_outputs(event: PipelineEventPositionV1) -> [ExecutionOutputV1; 3] {
         let execution = PipelineExecutionOutputV1 {
             invocation: PipelineInvocationV1 { event, candidate_index: 0, trigger: trigger() },
             result: TransactionResult::new(Ok(Vec::new())), failure_root: None,
             completions: Vec::new(),
         };
-        [ExecutionOutputV1::Pipeline(execution.clone()),
+        [c10_output(ExecutionSourceC10V1::Pipeline { invocation: execution.invocation.clone(), failure_root: None }), ExecutionOutputV1::Pipeline(execution.clone()),
          ExecutionOutputV1::PipelineWithLifecycle(PipelineExecutionOutputV2 {
              execution, trigger_lifecycle: TriggerLifecycleEffectsV1::Complete { effects: Vec::new() },
          })]
     }
 
-    fn time_outputs() -> [ExecutionOutputV1; 2] {
+    fn time_outputs() -> [ExecutionOutputV1; 3] {
         let execution = TimeExecutionOutputV1 {
             invocation: TimeInvocationV1 {
                 schedule_index: 0, trigger: trigger(),
@@ -40046,7 +41037,7 @@ mod native_contract_emission_source_visibility_tests {
             result: TransactionResult::new(Ok(Vec::new())), failure_root: None,
             completions: Vec::new(),
         };
-        [ExecutionOutputV1::Time(execution.clone()),
+        [c10_output(ExecutionSourceC10V1::Time { invocation: execution.invocation.clone(), failure_root: None }), ExecutionOutputV1::Time(execution.clone()),
          ExecutionOutputV1::TimeWithLifecycle(TimeExecutionOutputV2 {
              execution, trigger_lifecycle: TriggerLifecycleEffectsV1::Complete { effects: Vec::new() },
          })]
@@ -40256,7 +41247,7 @@ where
 
 /// Serve one event subscription; `scope` owns its authorization and
 /// visibility for the whole stream.
-fn handle_v1_events_sse_with_scope<S>(
+pub(crate) fn handle_v1_events_sse_with_scope<S>(
     events: &EventsSender,
     params: &EventsSseParams,
     scope: S,
@@ -43539,7 +44530,7 @@ mod cursor_mode_tests {
         dsl::{CompoundPredicate, SelectorTuple},
         parameters::{FetchSize, QueryParams},
     };
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use std::sync::Arc;
     fn make_minimal_state(authority: &AccountId) -> State {
         let kura = Kura::blank_kura_for_testing();
@@ -43775,8 +44766,10 @@ pub mod validation_fee_torii_ingress_tests {
         ContractAddress::derive(state.network_id_ref(), user, 1, DataSpaceId::UNIVERSAL)
             .expect("derive original network pool address")
     }
+    /// Unit return in the frozen baseline encoding: genesis admits these ABI V1 fixture
+    /// contracts on the baseline engine.
     fn unit_return_code() -> Vec<u8> {
-        use ivm::{
+        use ivm_abi::baseline::{
             encoding::wide,
             instruction::wide::{arithmetic, control, memory},
         };
@@ -43784,6 +44777,7 @@ pub mod validation_fee_torii_ingress_tests {
             wide::encode_store(memory::STORE64, 12, 0, 0),
             wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
             wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+            // The baseline protected return is the register form of `JALR`.
             wide::encode_rr(control::JALR, 0, 1, 0),
         ]
         .into_iter()
@@ -43806,12 +44800,13 @@ pub mod validation_fee_torii_ingress_tests {
         Vec<u8>,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     ) {
+        // Genesis admits ABI V1 contracts on the frozen baseline engine, whose header declares a
+        // positive cycle limit.
         let metadata = ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            vector_length: 0,
-            max_cycles: 4,
+            max_cycles: 10_000,
             abi_version: 1,
         };
         let entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
@@ -43877,23 +44872,24 @@ pub mod validation_fee_torii_ingress_tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = metadata.encode();
+        let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
         artifact.extend_from_slice(&interface.encode_section());
         artifact.extend_from_slice(&unit_return_code());
-        let verified =
-            ivm::verify_contract_artifact(&artifact).expect("valid payout contract artifact");
+        let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
+            .expect("valid payout contract artifact");
         (artifact, verified.manifest)
     }
     fn pool_contract_artifact() -> (
         Vec<u8>,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     ) {
+        // Genesis admits ABI V1 contracts on the frozen baseline engine, whose header declares a
+        // positive cycle limit.
         let metadata = ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            vector_length: 0,
-            max_cycles: 4,
+            max_cycles: 10_000,
             abi_version: 1,
         };
         let entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
@@ -43947,11 +44943,11 @@ pub mod validation_fee_torii_ingress_tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = metadata.encode();
+        let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
         artifact.extend_from_slice(&interface.encode_section());
         artifact.extend_from_slice(&unit_return_code());
-        let verified =
-            ivm::verify_contract_artifact(&artifact).expect("valid pool contract artifact");
+        let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
+            .expect("valid pool contract artifact");
         (artifact, verified.manifest)
     }
     /// Bind the fixture payout contracts and accounts to the original network.
@@ -46800,7 +47796,7 @@ mod contract_feed_binding_tests {
     use iroha_data_model::{
         smart_contract::ContractAddress,
         transaction::{
-            FeePaymentIntent, TransactionBuilder,
+            FeePaymentIntent, TransactionBuilder, TransactionResult,
             error::TransactionRejectionReason,
             executable::{ContractArgumentRecord, ContractInvocation},
         },
@@ -46919,7 +47915,7 @@ mod contract_feed_binding_tests {
         BorrowedNetworkTransaction {
             entrypoint,
             entrypoint_hash: entrypoint.hash(),
-            result,
+            result: result.into(),
         }
     }
     routing_test! { sync non_contract_transactions_never_reach_contract_feeds
@@ -48379,25 +49375,43 @@ impl AccountOnboardingPlanReceiptDto {
             signature,
         })
     }
+    /// The onboarding authority's key this receipt is verified under, or
+    /// `None` when the authority is not a single-key account
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// TODO(account-id cutover): the receipt carries `authority_public_key`
+    /// after `signature`, and this returns that field; the verifier binds it
+    /// to `body.authority` before checking the signature. Until then the
+    /// authority ID embeds its key.
+    fn authority_public_key(&self) -> Option<&PublicKey> {
+        self.body.authority.try_signatory()
+    }
     /// Verify the canonical body hash and onboarding-authority signature.
     #[must_use]
     pub fn verify(&self) -> bool {
         self.plan_hash == self.body.canonical_hash()
-            && account_onboarding_receipt_signature_is_valid(
-                &self.body.authority,
-                &self.signature,
-                &self.plan_hash,
-            )
+            && self.authority_public_key().is_some_and(|authority_key| {
+                account_onboarding_receipt_signature_is_valid(
+                    &self.body.authority,
+                    authority_key,
+                    &self.signature,
+                    &self.plan_hash,
+                )
+            })
     }
 }
+/// Whether `signature` over `plan_hash` is the onboarding authority's: the key
+/// binds `authority` (`AccountId::new(authority_key) == authority`) and the
+/// signature verifies under it.
 fn account_onboarding_receipt_signature_is_valid(
     authority: &AccountId,
+    authority_key: &PublicKey,
     signature: &Signature,
     plan_hash: &Hash,
 ) -> bool {
     authority
-        .try_signatory()
-        .is_some_and(|signatory| signature.verify(signatory, plan_hash.as_ref()).is_ok())
+        .bind_signer_key(authority_key)
+        .is_ok_and(|authority_key| signature.verify(authority_key, plan_hash.as_ref()).is_ok())
 }
 /// Public operation identity bound into every server-prepared transaction.
 #[derive(norito::NoritoSchema)]
@@ -48832,7 +49846,47 @@ mod sponsored_onboarding_dto_tests {
         let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
         let authority = AccountId::new_multisig(policy);
         assert!(!account_onboarding_receipt_signature_is_valid(
-            &authority, &signature, &plan_hash,
+            &authority,
+            signer.public_key(),
+            &signature,
+            &plan_hash,
+        ));
+    }
+    #[test]
+    fn onboarding_receipt_signature_requires_the_authority_key() {
+        let signer = checked_routing_fixture_keypair(
+            0xaa,
+            Algorithm::Ed25519,
+            "derive onboarding receipt authority fixture key",
+        );
+        let foreign = checked_routing_fixture_keypair(
+            0xab,
+            Algorithm::Ed25519,
+            "derive onboarding receipt foreign fixture key",
+        );
+        let plan_hash = Hash::new(b"onboarding receipt authority key binding");
+        let signature = Signature::try_new(signer.private_key(), plan_hash.as_ref())
+            .expect("sign onboarding receipt fixture");
+        let authority = AccountId::new(signer.public_key().clone());
+        assert!(account_onboarding_receipt_signature_is_valid(
+            &authority,
+            signer.public_key(),
+            &signature,
+            &plan_hash,
+        ));
+        assert!(!account_onboarding_receipt_signature_is_valid(
+            &authority,
+            foreign.public_key(),
+            &signature,
+            &plan_hash,
+        ));
+        let foreign_signature = Signature::try_new(foreign.private_key(), plan_hash.as_ref())
+            .expect("sign foreign onboarding receipt fixture");
+        assert!(!account_onboarding_receipt_signature_is_valid(
+            &authority,
+            signer.public_key(),
+            &foreign_signature,
+            &plan_hash,
         ));
     }
 }
@@ -49183,17 +50237,67 @@ fn sign_prepared_transaction_payload(
     })
 }
 
+/// Whether `signature` is the server authority's signature over the prepared
+/// payload: `authority_key`, the key Torii signs with, binds `authority`
+/// (`AccountId::new(authority_key) == authority`) and the signature verifies
+/// under it.
 fn prepared_transaction_payload_signature_is_valid(
     payload: &impl PreparedSignatureTranscriptV1,
     signature: &Signature,
     authority: &AccountId,
+    authority_key: &PublicKey,
 ) -> bool {
     let Ok(hash) = prepared_transaction_payload_hash(payload) else {
         return false;
     };
     authority
-        .try_signatory()
-        .is_some_and(|key| signature.verify(key, hash.as_ref()).is_ok())
+        .bind_signer_key(authority_key)
+        .is_ok_and(|key| signature.verify(key, hash.as_ref()).is_ok())
+}
+#[cfg(test)]
+mod prepared_payload_signature_tests {
+    use super::*;
+    struct FixedTranscript(&'static [u8]);
+    impl PreparedSignatureTranscriptV1 for FixedTranscript {
+        fn signature_transcript(&self) -> Result<Vec<u8>> {
+            Ok(self.0.to_vec())
+        }
+    }
+    #[test]
+    fn prepared_payload_signature_requires_the_bound_server_key() {
+        let server = checked_routing_fixture_keypair(
+            0xac,
+            Algorithm::Ed25519,
+            "derive prepared payload server fixture key",
+        );
+        let foreign = checked_routing_fixture_keypair(
+            0xad,
+            Algorithm::Ed25519,
+            "derive prepared payload foreign fixture key",
+        );
+        let payload = FixedTranscript(b"prepared payload server key binding");
+        let signature = sign_prepared_transaction_payload(&payload, server.private_key())
+            .expect("sign prepared payload fixture");
+        let authority = AccountId::new(server.public_key().clone());
+        assert!(prepared_transaction_payload_signature_is_valid(
+            &payload,
+            &signature,
+            &authority,
+            server.public_key(),
+        ));
+        assert!(!prepared_transaction_payload_signature_is_valid(
+            &payload,
+            &signature,
+            &authority,
+            foreign.public_key(),
+        ));
+        assert!(!prepared_transaction_payload_signature_is_valid(
+            &payload,
+            &signature,
+            &AccountId::new(foreign.public_key().clone()),
+            server.public_key(),
+        ));
+    }
 }
 
 fn prepared_transaction_invalid(message: impl Into<String>) -> Error {
@@ -49316,6 +50420,8 @@ fn canonical_prepared_transaction_wire(
     Ok((transaction_hash_hex, hex::encode(wire), wire_sha256))
 }
 
+/// Decode the exact prepared artifact the envelope's hashes name, checking only its identity;
+/// [`authenticate_prepared_transaction_for_submission`] checks it before a live submission.
 fn decode_canonical_prepared_transaction(
     transaction_hash_hex: &str,
     wire_hex: &str,
@@ -49359,12 +50465,28 @@ fn decode_canonical_prepared_transaction(
             "prepared transaction wire, hash, or canonical re-encoding changed identity",
         ));
     }
+    Ok(transaction)
+}
+
+/// The live admission of a decoded prepared transaction: ordinary admission's checks before
+/// step S of `specs/account_id_commitment.md` section 5.3, then its signature (review F6).
+///
+/// A prepared route runs it once its server-signed envelope is authenticated and a known
+/// exact hash has been reconciled, and before its own restrictions (the binding deadline,
+/// the prepared work and the receipt comparisons), so those never mask an admission refusal
+/// (review F5). Decoding establishes only the exact artifact the envelope binds, so a replay
+/// of a known exact hash returns its recorded outcome without live policy; the transaction
+/// with that hash was authenticated when it was first admitted.
+fn authenticate_prepared_transaction_for_submission(
+    state: &CoreState,
+    transaction: &SignedTransaction,
+) -> Result<()> {
+    submission_pre_signature_checks(state, transaction)?;
     transaction.verify_signature().map_err(|error| {
         prepared_transaction_invalid(format!(
             "prepared transaction signature is invalid: {error}"
         ))
-    })?;
-    Ok(transaction)
+    })
 }
 
 #[cfg(all(test, feature = "app_api"))]
@@ -49407,6 +50529,197 @@ routing_test! { sync prepared_transaction_wire_validation_is_canonical_and_hash_
         &wire_sha256,
     )
     .is_err());
+}
+
+#[cfg(all(test, feature = "app_api"))]
+routing_test! { sync prepared_submission_runs_admission_checks_before_the_signature
+    // Review F6: a prepared transaction's live submission refuses a foreign witness at W4
+    // before its signature is verified, and refuses a signature by another key over the
+    // same payload as the prepared route's signature failure.
+    let signer = checked_routing_fixture_keypair(
+        0xb8,
+        Algorithm::Ed25519,
+        "derive prepared submission signer",
+    );
+    let other = checked_routing_fixture_keypair(
+        0xb9,
+        Algorithm::Ed25519,
+        "derive prepared submission substitute key",
+    );
+    let authority = AccountId::new(signer.public_key().clone());
+    let mut world = iroha_core::state::World::with(
+        [],
+        [iroha_data_model::account::Account::new(authority.clone()).build(&authority)],
+        [],
+    );
+    crate::test_utils::bind_fixture_root(
+        &mut world,
+        iroha_data_model::block::consensus::SumeragiRootScope::Global,
+    );
+    crate::test_utils::author_ready_fixture_crypto_policy(&mut world);
+    let state = iroha_core::state::State::new_for_testing(
+        world,
+        iroha_core::kura::Kura::blank_kura_for_testing(),
+        iroha_core::query::store::LiveQueryStore::start_test(),
+    );
+    let honest = TransactionBuilder::new(
+        *state.network_id_ref(),
+        authority,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "prepared submission".to_owned())])
+    .sign(signer.private_key());
+    authenticate_prepared_transaction_for_submission(&state, &honest)
+        .expect("the honest prepared transaction is admitted");
+    let mut resigned = honest.clone();
+    resigned.set_signature(iroha_data_model::transaction::TransactionSignature(
+        iroha_crypto::SignatureOf::new(other.private_key(), resigned.payload()),
+    ));
+    assert!(matches!(
+        authenticate_prepared_transaction_for_submission(&state, &resigned),
+        Err(Error::AppQueryValidation { code: "prepared_transaction_invalid", .. })
+    ));
+    // The forgery input: `other`'s witness with `other`'s valid signature over the final
+    // payload. It is refused at the binding (W4), not as the route's signature failure.
+    let substituted = crate::forged_witness_transaction_for_test(&honest, &other);
+    match authenticate_prepared_transaction_for_submission(&state, &substituted) {
+        Err(Error::AcceptTransaction(iroha_core::tx::AcceptTransactionFail::SignatureVerification(
+            failure,
+        ))) => assert_eq!(
+            failure.code(),
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch
+        ),
+        other => panic!("expected the witness mismatch, got {other:?}"),
+    }
+}
+
+#[cfg(all(test, feature = "app_api"))]
+routing_test! { async faucet_prepared_submission_is_admitted_before_its_own_checks
+    // Review F5: once the server-signed envelope is authenticated and no outcome is known
+    // for its exact hash, the transaction is admitted before the route's own checks (the
+    // binding deadline, the claim's work and the receipt comparisons). Here the envelope
+    // authenticates the forgery input (another key's witness with that key's valid
+    // signature over the final payload) for a claim whose work the route would refuse:
+    // admission's witness refusal (W4) is the one reported, and nothing is queued.
+    use crate::tests_runtime_handlers::checked_torii_test_ed25519_keypair;
+    let faucet_key = checked_torii_test_ed25519_keypair(0x63, "prepared faucet signer");
+    let attacker = checked_torii_test_ed25519_keypair(0x64, "prepared faucet witness attacker");
+    let faucet_authority = AccountId::new(faucet_key.public_key().clone());
+    let claimant = AccountId::new(
+        checked_torii_test_ed25519_keypair(0x65, "prepared faucet claimant")
+            .public_key()
+            .clone(),
+    );
+    let definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+        DomainId::try_new("wonderland", "universal").expect("domain id"),
+        Name::from_str("xor").expect("asset name"),
+    );
+    let amount = iroha_primitives::numeric::Quantity::from(5_u32);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world(
+        crate::tests_runtime_handlers::world_with_account(&faucet_authority),
+    );
+    Arc::get_mut(&mut app)
+        .expect("unique prepared faucet app")
+        .account_faucet = Some(iroha_config::parameters::actual::ToriiFaucet {
+        authority: faucet_authority.clone(),
+        private_key_file: "/runtime-only/prepared-faucet.key".into(),
+        signer: faucet_key.clone(),
+        asset_definition_id: definition_id.to_string(),
+        amount: amount.clone(),
+        pow_difficulty_bits: std::num::NonZeroU8::new(1).expect("nonzero"),
+        pow_scrypt_log_n: 1,
+        pow_scrypt_r: 1,
+        pow_scrypt_p: 1,
+        pow_max_anchor_age_blocks: std::num::NonZeroU64::new(1).expect("nonzero"),
+        pow_adaptive_lookback_blocks: 1,
+        pow_adaptive_claims_per_extra_bit: 1,
+        pow_adaptive_max_extra_bits: 1,
+        pow_beacon_seed_enabled: false,
+    });
+    let claim = AccountFaucetRequestDto {
+        account_id: claimant.to_string(),
+        pow_anchor_height: 42,
+        pow_nonce_hex: "0001020304050607".to_owned(),
+    };
+    let semantic_hash_hex = hex::encode(faucet_claim_hash(&claim).as_ref());
+    let binding = PreparedOperationBindingV1 {
+        schema: PreparedOperationBindingV1::SCHEMA.to_owned(),
+        semantic_hash_hex: semantic_hash_hex.clone(),
+        kind: AccountFaucetPreparedTransactionDto::OPERATION.to_owned(),
+        request_id: "63".repeat(32),
+        execution_expires_at_unix_ms: 4_102_444_800_000,
+    };
+    let metadata = prepared_transaction_metadata(
+        &binding,
+        AccountFaucetPreparedTransactionDto::OPERATION,
+        &semantic_hash_hex,
+    )
+    .expect("prepared faucet metadata");
+    let honest = TransactionBuilder::new(
+        *app.state.network_id_ref(),
+        faucet_authority,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_metadata(metadata)
+    .with_instructions([iroha_data_model::isi::Log::new(
+        iroha_data_model::Level::INFO,
+        "prepared faucet forgery".to_owned(),
+    )])
+    .sign(faucet_key.private_key());
+    let forged = crate::forged_witness_transaction_for_test(&honest, &attacker);
+    let (transaction_hash_hex, signed_transaction_wire_hex, signed_transaction_wire_sha256) =
+        canonical_prepared_transaction_wire(&forged).expect("canonical faucet wire");
+    let payload = AccountFaucetPreparedSignaturePayloadV1 {
+        schema: AccountFaucetPreparedTransactionDto::SCHEMA.to_owned(),
+        binding,
+        operation: AccountFaucetPreparedTransactionDto::OPERATION.to_owned(),
+        claim,
+        semantic_hash_hex,
+        account_id: claimant.to_string(),
+        asset_definition_id: definition_id.to_string(),
+        asset_id: iroha_data_model::asset::AssetId::new(definition_id, claimant).to_string(),
+        amount,
+        transaction_hash_hex,
+        signed_transaction_wire_hex,
+        signed_transaction_wire_sha256,
+        fee_payment: forged.payload().fee_payment.clone(),
+    };
+    let server_signature = sign_prepared_transaction_payload(&payload, faucet_key.private_key())
+        .expect("sign prepared faucet envelope");
+    let prepared = AccountFaucetPreparedTransactionDto {
+        schema: payload.schema,
+        binding: payload.binding,
+        operation: payload.operation,
+        claim: payload.claim,
+        semantic_hash_hex: payload.semantic_hash_hex,
+        account_id: payload.account_id,
+        asset_definition_id: payload.asset_definition_id,
+        asset_id: payload.asset_id,
+        amount: payload.amount,
+        transaction_hash_hex: payload.transaction_hash_hex,
+        signed_transaction_wire_hex: payload.signed_transaction_wire_hex,
+        signed_transaction_wire_sha256: payload.signed_transaction_wire_sha256,
+        fee_payment: payload.fee_payment,
+        server_signature,
+    };
+    let error = handle_v1_accounts_faucet_submit_prepared(
+        app.clone(),
+        crate::JsonOnly(prepared),
+        app.telemetry.clone(),
+    )
+    .await
+    .err()
+    .expect("the forged witness is refused");
+    match error {
+        Error::AcceptTransaction(AcceptTransactionFail::SignatureVerification(failure)) => {
+            assert_eq!(
+                failure.code(),
+                iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch
+            )
+        }
+        other => panic!("expected admission's witness refusal, got {other:?}"),
+    }
+    assert_eq!(app.queue.active_len(), 0);
 }
 
 #[cfg(all(test, feature = "app_api"))]
@@ -51429,6 +52742,7 @@ pub async fn handle_v1_accounts_onboard_submit_prepared(
             &AccountOnboardingPreparedSignaturePayloadV1::from(&prepared),
             &prepared.server_signature,
             &signer.authority,
+            &signer.public_key,
         )
     {
         return Err(prepared_transaction_invalid(
@@ -51460,6 +52774,10 @@ pub async fn handle_v1_accounts_onboard_submit_prepared(
         ));
     }
 
+    // Live admission of the authenticated exact transaction precedes this route's own
+    // restrictions (its binding deadline, the work it prepared and the receipt comparisons
+    // below; review F5).
+    authenticate_prepared_transaction_for_submission(app.state.as_ref(), &transaction)?;
     validate_prepared_mutation_binding(
         &prepared.binding,
         AccountOnboardingPreparedTransactionDto::OPERATION,
@@ -51857,6 +53175,7 @@ pub async fn handle_v1_accounts_faucet_submit_prepared(
             &AccountFaucetPreparedSignaturePayloadV1::from(&prepared),
             &prepared.server_signature,
             &faucet.authority,
+            faucet.signer.public_key(),
         )
     {
         return Err(prepared_transaction_invalid(
@@ -51881,6 +53200,10 @@ pub async fn handle_v1_accounts_faucet_submit_prepared(
         ));
     }
 
+    // Live admission of the authenticated exact transaction precedes this route's own
+    // restrictions (its binding deadline, the claim's work and the comparisons below;
+    // review F5).
+    authenticate_prepared_transaction_for_submission(app.state.as_ref(), &transaction)?;
     validate_prepared_mutation_binding(
         &prepared.binding,
         AccountFaucetPreparedTransactionDto::OPERATION,
@@ -52814,7 +54137,7 @@ mod space_directory_manifest_helper_tests {
         uaid: UniversalAccountId,
     ) {
         let header = iroha_data_model::block::BlockHeader::new(
-            nonzero_ext::nonzero!(1_u64),
+            iroha_primitives::nonzero!(1_u64),
             None,
             None,
             0,
@@ -54252,7 +55575,7 @@ fn walk_block_feed(
 ) -> Result<Option<crate::explorer::ExplorerHistoryPosition>, Error> {
     let mut next_position = start;
     let mut scanned = 0_usize;
-    while items.len() < limit && scanned < EXPLORER_HISTORY_MAX_SCANNED_BLOCKS_V1 {
+    while items.len() < limit && scanned < EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS {
         let Some(position) = next_position else {
             break;
         };
@@ -54419,6 +55742,63 @@ routing_test! { async explorer_blocks_falls_back_to_hash_only_committed_journal
     );
 }
 #[cfg(all(test, feature = "app_api"))]
+routing_test! { async explorer_blocks_serve_one_thousand_summaries_per_page
+    let state = Arc::new(CoreState::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        iroha_core::query::store::LiveQueryStore::start_test(),
+    ));
+    {
+        let mut block_hashes = state.block_hashes.block();
+        for height in 1_u32..=1_001 {
+            let mut bytes = [0_u8; Hash::LENGTH];
+            bytes[..4].copy_from_slice(&height.to_be_bytes());
+            block_hashes.push_for_tests(HashOf::<BlockHeader>::from_untyped_unchecked(
+                Hash::prehashed(bytes),
+            ));
+        }
+        block_hashes.commit_for_tests();
+    }
+    let page = |cursor: Option<String>, limit: u32| {
+        let state = state.clone();
+        async move {
+            let response = handle_v1_explorer_blocks(
+                state,
+                MaybeTelemetry::disabled(),
+                DataspaceReadVisibility::all_for_tests(),
+                crate::explorer::ExplorerCursorQuery { cursor, limit },
+                EXPLORER_BLOCK_HEIGHTS_ALL,
+            )
+            .await?;
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            Ok::<_, Error>(norito::json::from_slice::<norito::json::Value>(&bytes).expect("json"))
+        }
+    };
+    let heights = |payload: &norito::json::Value| {
+        payload["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["height"].as_u64().expect("height"))
+            .collect::<Vec<u64>>()
+    };
+    // One page carries 1,000 summaries and resumes at the next unread height.
+    let first = page(None, 1_000).await.expect("a 1,000-row block page");
+    assert_eq!(heights(&first), (2..=1_001).rev().collect::<Vec<u64>>());
+    assert_eq!(first["pagination"]["limit"].as_u64(), Some(1_000));
+    let cursor = first["pagination"]["next_cursor"]
+        .as_str()
+        .expect("continuation")
+        .to_owned();
+    let rest = page(Some(cursor), 1_000).await.expect("final page");
+    assert_eq!(heights(&rest), vec![1]);
+    assert!(rest["pagination"]["next_cursor"].is_null());
+    // The block feed's ceiling is 1,000 rows; the shared history ceiling is unchanged.
+    assert!(page(None, 1_001).await.is_err());
+}
+#[cfg(all(test, feature = "app_api"))]
 pub fn explorer_blocks_seek_test_state(blocks: u8) -> Arc<CoreState> {
     let state = Arc::new(CoreState::new_for_testing(
         World::default(),
@@ -54572,6 +55952,21 @@ routing_test! { sync explorer_block_walk_ends_a_page_early_when_the_read_budget_
     let mut items = Vec::new();
     assert_eq!(walk_block_feed(at(2), (30, 0), &mut items, row).expect("genesis page"), None);
     assert_eq!(heights(&items), vec![2, 1]);
+
+    // A maximum page reads 1,000 summaries and names the next unread height.
+    let mut items = Vec::new();
+    assert_eq!(
+        walk_block_feed(at(2_000), (1_000, 1), &mut items, row).expect("maximum page"),
+        at(1_000)
+    );
+    assert_eq!(heights(&items), (1_001..=2_000).rev().collect::<Vec<u64>>());
+    // The walk keeps its own ceiling even for a limit request validation never admits.
+    let mut items = Vec::new();
+    assert_eq!(
+        walk_block_feed(at(2_000), (1_500, 1), &mut items, row).expect("capped walk"),
+        at(1_000)
+    );
+    assert_eq!(items.len(), EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS);
 }
 #[cfg(all(test, feature = "app_api"))]
 routing_test! { sync explorer_blocks_walk_start_caps_at_the_range_top
@@ -54883,6 +56278,10 @@ fn nonzero_height(height: u64) -> Option<NonZeroUsize> {
 app_api_items! {
 /// Maximum historical blocks decoded by one Explorer cursor request.
 const EXPLORER_HISTORY_MAX_SCANNED_BLOCKS_V1: usize = crate::explorer::EXPLORER_CURSOR_MAX_SCAN;
+/// Maximum blocks one block-feed page reads. Every read block is one row, so
+/// the feed's page ceiling also bounds its walk.
+const EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS: usize =
+    crate::explorer::EXPLORER_BLOCK_FEED_MAX_LIMIT as usize;
 /// Maximum transaction or instruction candidates inspected by one cursor request.
 const EXPLORER_HISTORY_MAX_SCANNED_CANDIDATES_V1: usize = crate::explorer::EXPLORER_CURSOR_MAX_SCAN;
 /// Maximum raw external entrypoints inspected while resolving caller visibility.
@@ -54935,7 +56334,7 @@ fn resolve_explorer_history_request(
     filter_digest: [u8; 32],
 ) -> Result<ExplorerHistoryRequestScope, Error> {
     let limit = query
-        .validated_limit()
+        .validated_limit_up_to(collection.max_limit())
         .map_err(explorer_history_cursor_error)?;
     let visibility_digest = visibility.visible_route_set_digest();
     let current_height = u64::try_from(state.committed_height()).unwrap_or(u64::MAX);
@@ -55421,7 +56820,7 @@ fn external_signed_transaction_results(
         usize,
         HashOf<TransactionEntrypoint>,
         &SignedTransaction,
-        &TransactionResult,
+        iroha_data_model::block::execution_output::TransactionResultRef<'_>,
     ),
 > + '_ {
     (0..block.network_entrypoint_count()).filter_map(move |index| {
@@ -55435,7 +56834,7 @@ fn external_signed_transaction_result_at(
 ) -> Option<(
     HashOf<TransactionEntrypoint>,
     &SignedTransaction,
-    &TransactionResult,
+    iroha_data_model::block::execution_output::TransactionResultRef<'_>,
 )> {
     // The caller owns a complete carrier validated by the finalized reader.
     // Do not repeat whole-tree validation for every projected row.
@@ -55446,9 +56845,8 @@ fn external_signed_transaction_result_at(
         TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => return None,
     };
     let entrypoint_hash = source.hash();
-    let (_, output) = block.network_output_at(u32::try_from(index).ok()?)?;
-    let result = &output.result;
-    Some((entrypoint_hash, signed, result))
+    let (_, output) = block.network_execution_output_at(u32::try_from(index).ok()?)?;
+    Some((entrypoint_hash, signed, output.result()))
 }
 fn resolve_explorer_history_entrypoint(
     block: &SignedBlock,
@@ -58128,20 +59526,20 @@ routing_test! { async public_lane_handlers_hide_future_created_autoscale_stale_r
             "7".to_owned(),
         );
         let lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
-            nonzero_ext::nonzero!(2_u32),
+            iroha_primitives::nonzero!(2_u32),
             vec![LaneConfig::default(), autoscale_lane],
         )
         .expect("future-created autoscale lane catalog");
         let mut nexus = state.nexus.write();
         nexus.autoscale.enabled = true;
-        nexus.autoscale.min_lane_id = nonzero_ext::nonzero!(1_u32);
-        nexus.autoscale.max_lane_id_exclusive = nonzero_ext::nonzero!(2_u32);
+        nexus.autoscale.min_lane_id = iroha_primitives::nonzero!(1_u32);
+        nexus.autoscale.max_lane_id_exclusive = iroha_primitives::nonzero!(2_u32);
         nexus.lane_catalog = lane_catalog;
         nexus.lane_config =
             iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
     }
     {
-        let header = BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, 0, 0);
+        let header = BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut stx = block.transaction();
         stx.world.public_lane_validators_mut_for_testing().insert(
@@ -58672,20 +60070,18 @@ instructions: Vec<InstructionBox>,
         tx_instructions,
     }))
 }
+/// One `SCALL` and `HALT` for a trigger registered through the interface: the frozen baseline
+/// header and encoding, declaring the root's admission cycle limit (the anchor's program).
 fn ivm_syscall_program(syscall: u32, max_cycles: NonZeroU64) -> IvmBytecode {
+    use ivm_abi::baseline::{encoding::wide, instruction::wide::system};
     let opcode = u8::try_from(syscall).expect("syscall opcode fits in u8");
-    let mut code = Vec::new();
-    code.extend_from_slice(
-        &ivm::encoding::wide::encode_sys(ivm::instruction::wide::system::SCALL, opcode)
-            .to_le_bytes(),
-    );
-    code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
     let mut blob = ivm::ProgramMetadata {
         max_cycles: max_cycles.get(),
         ..ivm::ProgramMetadata::default()
     }
-    .encode();
-    blob.extend_from_slice(&code);
+    .encode_for_profile(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1), 0);
+    blob.extend_from_slice(&wide::encode_sys(system::SCALL, opcode).to_le_bytes());
+    blob.extend_from_slice(&wide::encode_halt().to_le_bytes());
     IvmBytecode::from_compiled(blob)
 }
 fn build_billing_trigger(
@@ -59409,33 +60805,6 @@ mod subscription_api_tests {
 }
 }
 app_api_items! {
-#[derive(Clone)]
-struct AssetHolderListItem {
-    /// Canonical balance-partition literal: the holder row identity.
-    partition_id: String,
-    canonical_id: String,
-    asset: String,
-    asset_alias: Option<String>,
-    scope: String,
-    quantity: iroha_primitives::numeric::Quantity,
-}
-fn live_asset_holder_item(
-    asset_id: &AssetId,
-    quantity: &iroha_primitives::numeric::Quantity,
-    asset: &str,
-    asset_alias: Option<&String>,
-) -> AssetHolderListItem {
-    // `AssetId` uniquely keys `(account, definition, scope)`, so one indexed asset entry is
-    // already one holder partition; retaining a second aggregation map cannot combine rows.
-    AssetHolderListItem {
-        partition_id: asset_id.canonical_literal(),
-        canonical_id: asset_id.account().to_string(),
-        asset: asset.to_owned(),
-        asset_alias: asset_alias.cloned(),
-        scope: asset_balance_scope_literal(asset_id.scope()),
-        quantity: quantity.clone(),
-    }
-}
 #[cfg(test)]
 fn accumulate_asset_holder_quantity(
     map: &mut BTreeMap<
@@ -60019,13 +61388,16 @@ pub mod block {
     use super::*;
     use crate::{block, stream::WebSocketNorito};
     /// Type for any error during blocks streaming
-    #[derive(Debug, displaydoc::Display, thiserror::Error)]
+    #[derive(Debug, thiserror::Error)]
     enum Error {
         /// Block consumption resulted in an error: {_0}
+        #[error("Block consumption resulted in an error: {0}")]
         Consumer(#[source] block::Error),
         /// Block stream authorization was revoked
+        #[error("Block stream authorization was revoked")]
         AuthorizationRevoked,
         /// Connection is closed
+        #[error("Connection is closed")]
         Close,
     }
     impl From<block::Error> for Error {
@@ -60207,6 +61579,37 @@ pub mod block {
         use super::*;
 
         #[test]
+        fn block_error_display_preserves_variants_sources_and_close_conversion() {
+            use crate::error_display_tests::{assert_display, assert_source};
+            let cases = [
+                (
+                    Error::Consumer(block::Error::InvalidHeight("height μ\n".into())),
+                    "Block consumption resulted in an error: Invalid block subscription height: height μ\n",
+                ),
+                (
+                    Error::AuthorizationRevoked,
+                    "Block stream authorization was revoked",
+                ),
+                (Error::Close, "Connection is closed"),
+            ];
+            for (error, expected) in cases {
+                assert_display(&error, expected);
+                let source: Option<&(dyn std::error::Error + 'static)> = match &error {
+                    Error::Consumer(source) => Some(source),
+                    Error::AuthorizationRevoked | Error::Close => None,
+                };
+                assert_source(&error, source);
+            }
+            let closed: Error = block::Error::Stream(crate::stream::Error::Closed).into();
+            assert!(matches!(closed, Error::Close));
+            let timeout: Error = block::Error::Stream(crate::stream::Error::ReadTimeout).into();
+            assert!(matches!(
+                timeout,
+                Error::Consumer(block::Error::Stream(crate::stream::Error::ReadTimeout))
+            ));
+        }
+
+        #[test]
         fn original_block_history_refusal_closes_retryably_without_erasing_owner() {
             let pool = iroha_core::state::AllocationBudget::new(8);
             let _held = pool.try_reserve_bytes(8).unwrap();
@@ -60289,20 +61692,26 @@ pub mod event {
     //! Events stream handler
     use super::*;
     use crate::{event, stream::WebSocketNorito};
+    include!("routing/c10_event_stream.rs");
     /// Type for any error during events streaming
-    #[derive(Debug, displaydoc::Display, thiserror::Error)]
+    #[derive(Debug, thiserror::Error)]
     enum Error {
         /// Event consumption resulted in an error: {_0}
+        #[error("Event consumption resulted in an error: {0}")]
         Consumer(#[source] event::Error),
         /// Event reception error
+        #[error("Event reception error")]
         Event(#[from] tokio::sync::broadcast::error::RecvError),
         /// Canonical event history could not be read; capacity refusal remains retryable.
+        #[error("Canonical event history could not be read; capacity refusal remains retryable.")]
         History(
             #[source] iroha_core::execution_attempt::ExecutionAttemptError<iroha_core::kura::Error>,
         ),
         /// Event stream authorization was revoked
+        #[error("Event stream authorization was revoked")]
         AuthorizationRevoked,
         /// Connection is closed
+        #[error("Connection is closed")]
         Close,
     }
     impl From<event::Error> for Error {
@@ -60379,7 +61788,7 @@ pub mod event {
     }
     /// Subscribe a pre-registered receiver to the event stream, ensuring buffered events
     /// emitted during the WebSocket upgrade are not dropped.
-    #[cfg(any(test, feature = "test-fixtures"))]
+    #[cfg(any(test, feature = "test-fixtures", feature = "bench"))]
     #[iroha_futures::telemetry_future]
     pub async fn handle_events_stream_with_receiver(
         mut events_rx: tokio::sync::broadcast::Receiver<iroha_data_model::events::EventBox>,
@@ -60519,6 +61928,56 @@ pub mod event {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn event_error_display_preserves_variants_sources_and_conversions() {
+            use crate::error_display_tests::{assert_display, assert_source};
+            use tokio::sync::broadcast::error::RecvError;
+            let cases = [
+                (
+                    Error::Consumer(event::Error::InvalidSubscription("filter μ\n".into())),
+                    "Event consumption resulted in an error: Invalid event subscription: filter μ\n",
+                ),
+                (
+                    Error::Event(RecvError::Lagged(u64::MAX)),
+                    "Event reception error",
+                ),
+                (
+                    Error::History(
+                        iroha_core::execution_attempt::ExecutionAttemptError::Deferred(
+                            ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+                        ),
+                    ),
+                    "Canonical event history could not be read; capacity refusal remains retryable.",
+                ),
+                (
+                    Error::AuthorizationRevoked,
+                    "Event stream authorization was revoked",
+                ),
+                (Error::Close, "Connection is closed"),
+            ];
+            for (error, expected) in cases {
+                assert_display(&error, expected);
+                let source: Option<&(dyn std::error::Error + 'static)> = match &error {
+                    Error::Consumer(source) => Some(source),
+                    Error::Event(source) => Some(source),
+                    Error::History(source) => Some(source),
+                    Error::AuthorizationRevoked | Error::Close => None,
+                };
+                assert_source(&error, source);
+            }
+            let closed: Error = event::Error::Stream(crate::stream::Error::Closed).into();
+            assert!(matches!(closed, Error::Close));
+            let timeout: Error = event::Error::Stream(crate::stream::Error::ReadTimeout).into();
+            assert!(matches!(
+                timeout,
+                Error::Consumer(event::Error::Stream(crate::stream::Error::ReadTimeout))
+            ));
+            for source in [RecvError::Closed, RecvError::Lagged(u64::MAX)] {
+                let error: Error = source.clone().into();
+                assert!(matches!(error, Error::Event(actual) if actual == source));
+            }
+        }
 
         #[test]
         fn event_frames_skip_hidden_items_and_preserve_history_refusals() {

@@ -15,8 +15,14 @@ use iroha_model_base::chain::ChainId;
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::topology::DataSpaceId;
-use ivm::{ProgramMetadata, encoding};
-use nonzero_ext::nonzero;
+use iroha_primitives::nonzero;
+use ivm::ProgramMetadata;
+// Contract registration and raw IVM dispatch are live ABI V1 paths, which admit only baseline
+// artifacts: the 49-byte baseline header with a positive cycle bound and the baseline encodings.
+use ivm_abi::baseline::{
+    encoding::wide,
+    instruction::wide::{arithmetic, control, memory, system},
+};
 use std::{borrow::Cow, num::NonZeroU64, sync::Arc};
 const TEST_GAS_LIMIT: u64 = 1_000_000;
 fn checked_random_ivm_manifest_keypair() -> KeyPair {
@@ -24,8 +30,10 @@ fn checked_random_ivm_manifest_keypair() -> KeyPair {
 }
 #[test]
 fn ivm_manifest_fixture_uses_checked_randomness() {
+    // The signer's transactions are executed unchecked on a testing State, where no rule
+    // restricts the algorithm, so it keeps the default.
     let key_pair = checked_random_ivm_manifest_keypair();
-    assert_eq!(key_pair.public_key().algorithm(), Algorithm::Ed25519);
+    assert_eq!(key_pair.public_key().algorithm(), Algorithm::default());
 }
 fn minimal_contract_interface() -> ivm::EmbeddedContractInterfaceV1 {
     ivm::EmbeddedContractInterfaceV1 {
@@ -66,61 +74,60 @@ fn minimal_contract_interface() -> ivm::EmbeddedContractInterfaceV1 {
         states: Vec::new(),
     }
 }
-fn minimal_contract_artifact(abi_version: u8) -> (Vec<u8>, manifest::ContractManifest) {
-    let meta = ProgramMetadata {
+/// The baseline fixed header of the fixture contracts, with a positive cycle bound.
+fn baseline_header(abi_version: u8) -> Vec<u8> {
+    ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 4,
+        max_cycles: 1_000,
         abi_version,
-    };
-    let mut artifact = meta.encode();
+    }
+    .encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0)
+}
+/// A complete baseline Unit return through the caller-owned result table and the protected
+/// return address (the register form of `JALR`).
+fn baseline_unit_return() -> [u32; 4] {
+    [
+        wide::encode_store(memory::STORE64, 12, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+        wide::encode_rr(control::JALR, 0, 1, 0),
+    ]
+}
+fn minimal_contract_artifact(abi_version: u8) -> (Vec<u8>, manifest::ContractManifest) {
+    let mut artifact = baseline_header(abi_version);
     artifact.extend_from_slice(&minimal_contract_interface().encode_section());
-    for instruction in [
-        ivm::encoding::wide::encode_store(ivm::instruction::wide::memory::STORE64, 12, 0, 0),
-        ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 10, 12, 0),
-        ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 11, 0, 1),
-        ivm::encoding::wide::encode_rr(ivm::instruction::wide::control::JALR, 0, 1, 0),
-    ] {
+    for instruction in baseline_unit_return() {
         artifact.extend_from_slice(&instruction.to_le_bytes());
     }
-    let verified =
-        ivm::verify_contract_artifact(&artifact).expect("canonical manifest test contract");
+    let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
+        .expect("canonical manifest test contract");
     (artifact, verified.manifest)
 }
-fn minimal_contract_artifact_with_syscall(abi_version: u8, syscall: u8) -> Vec<u8> {
+/// [`minimal_contract_artifact`] whose body first invokes `syscall` through the baseline 8-bit
+/// `SCALL`.
+fn minimal_contract_artifact_with_syscall(abi_version: u8, syscall: u32) -> Vec<u8> {
     let mut code = Vec::new();
     code.extend_from_slice(
-        &encoding::wide::encode_sys(ivm::instruction::wide::system::SCALL, syscall).to_le_bytes(),
+        &wide::encode_sys(
+            system::SCALL,
+            u8::try_from(syscall).expect("the 8-bit SCALL carries numbers up to 0xFF"),
+        )
+        .to_le_bytes(),
     );
-    for instruction in [
-        ivm::encoding::wide::encode_store(ivm::instruction::wide::memory::STORE64, 12, 0, 0),
-        ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 10, 12, 0),
-        ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 11, 0, 1),
-        ivm::encoding::wide::encode_rr(ivm::instruction::wide::control::JALR, 0, 1, 0),
-    ] {
+    for instruction in baseline_unit_return() {
         code.extend_from_slice(&instruction.to_le_bytes());
     }
-    let meta = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        vector_length: 0,
-        max_cycles: 5,
-        abi_version,
-    };
-    let mut out = meta.encode();
+    let mut out = baseline_header(abi_version);
     out.extend_from_slice(&minimal_contract_interface().encode_section());
     out.extend_from_slice(&code);
     out
 }
-fn unlisted_syscall_number() -> u8 {
-    (0u8..=u8::MAX)
-        .find(|number| {
-            !ivm::syscalls::is_syscall_allowed(ivm::SyscallPolicy::AbiV1, u32::from(*number))
-        })
-        .expect("ABI v1 should leave at least one u8 syscall number unmapped")
+fn unlisted_syscall_number() -> u32 {
+    (0u32..=0xff)
+        .find(|number| !ivm::syscalls::is_syscall_allowed(ivm::SyscallPolicy::AbiV1, *number))
+        .expect("ABI v1 should leave at least one low syscall number unmapped")
 }
 fn fee_payment_with_gas_limit(limit: u64) -> FeePaymentIntent {
     FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(limit))
@@ -278,15 +285,12 @@ fn ivm_manifest_mismatched_abi_hash_rejected_at_admission() {
 }
 #[test]
 fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
     use iroha_data_model::{
         permission,
         transaction::{Executable, TransactionBuilder},
     };
     let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
     // Build world with a domain and an authority account
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
     let kp = checked_random_ivm_manifest_keypair();
     let (pubkey, _) = kp.clone().into_parts();
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
@@ -294,9 +298,8 @@ fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
     let domain = Domain::new(domain_id.clone()).build(&account_id);
     let account = Account::new(account_id.clone()).build(&account_id);
     let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let chain: ChainId = "chain".parse().unwrap();
-    let state = State::new_with_chain_for_testing(world, kura, query_handle, chain.clone());
-    install_current_lane_manifest_registry(&state);
+    // The authenticated signed genesis commits the Global root scope and crypto policy.
+    let state = crate::native_genesis::certified_state(world);
     let network_id = *state.network_id_ref();
     // Prepare a minimal IVM program and its hashes
     let (prog, manifest) = minimal_contract_artifact(1);
@@ -309,12 +312,15 @@ fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
     let policy = ivm::SyscallPolicy::AbiV1;
     let correct_abi = ivm::syscalls::compute_abi_hash(policy);
     // Block 1: grant permission and register a manifest with correct abi_hash under the code_hash
-    let header1 = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
+    let header1 = iroha_data_model::block::BlockHeader::new(
+        nonzero!(2_u64),
+        state.view().latest_block_hash(),
+        None,
+        0,
+        0,
+    );
     let mut block1 = state.block(header1);
     let mut stx1 = block1.transaction();
-    stx1.world
-        .set_parameter_for_testing(manifest_admission_root_parameter())
-        .expect("valid fixture parameters");
     // Grant permission
     let token = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode;
     let perm: permission::Permission = token.into();
@@ -373,7 +379,14 @@ fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
     stx1.apply();
     let _ = block1.commit_world_overlay_for_testing();
     // Block 2: submit the IVM program; admission should accept due to matching abi_hash
-    let header2 = iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
+    // The overlay above published no block: the schedule admits height two next.
+    let header2 = iroha_data_model::block::BlockHeader::new(
+        nonzero!(2_u64),
+        state.view().latest_block_hash(),
+        None,
+        0,
+        0,
+    );
     let mut block2 = state.block(header2);
     assert_eq!(
         iroha_core::sumeragi::lanes::routing::committed_root_scope(block2.world()),
@@ -490,14 +503,11 @@ fn ivm_manifest_without_abi_hash_is_rejected_at_admission() {
 }
 #[test]
 fn ivm_manifest_matching_abi_hash_v1_accepted_at_admission() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
     use iroha_data_model::{
         permission,
         transaction::{Executable, TransactionBuilder},
     };
     let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
     let kp = checked_random_ivm_manifest_keypair();
     let (pubkey, _) = kp.clone().into_parts();
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
@@ -505,9 +515,8 @@ fn ivm_manifest_matching_abi_hash_v1_accepted_at_admission() {
     let domain = Domain::new(domain_id.clone()).build(&account_id);
     let account = Account::new(account_id.clone()).build(&account_id);
     let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let chain: ChainId = "chain".parse().unwrap();
-    let state = State::new_with_chain_for_testing(world, kura, query_handle, chain.clone());
-    install_current_lane_manifest_registry(&state);
+    // The authenticated signed genesis commits the Global root scope and crypto policy.
+    let state = crate::native_genesis::certified_state(world);
     let network_id = *state.network_id_ref();
     let (prog, manifest) = minimal_contract_artifact(1);
     let code_hash = manifest
@@ -518,12 +527,15 @@ fn ivm_manifest_matching_abi_hash_v1_accepted_at_admission() {
             .expect("derive manifest admission contract address");
     let abi_current = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
     // Block 1: grant permission and register manifest with v1 abi_hash
-    let header1 = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
+    let header1 = iroha_data_model::block::BlockHeader::new(
+        nonzero!(2_u64),
+        state.view().latest_block_hash(),
+        None,
+        0,
+        0,
+    );
     let mut block1 = state.block(header1);
     let mut stx1 = block1.transaction();
-    stx1.world
-        .set_parameter_for_testing(manifest_admission_root_parameter())
-        .expect("valid fixture parameters");
     let token = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode;
     let perm: permission::Permission = token.into();
     Grant::account_permission(perm, account_id.clone())
@@ -579,7 +591,14 @@ fn ivm_manifest_matching_abi_hash_v1_accepted_at_admission() {
     stx1.apply();
     let _ = block1.commit_world_overlay_for_testing();
     // Block 2: submit program; admission should accept
-    let header2 = iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
+    // The overlay above published no block: the schedule admits height two next.
+    let header2 = iroha_data_model::block::BlockHeader::new(
+        nonzero!(2_u64),
+        state.view().latest_block_hash(),
+        None,
+        0,
+        0,
+    );
     let mut block2 = state.block(header2);
     assert_eq!(
         iroha_core::sumeragi::lanes::routing::committed_root_scope(block2.world()),

@@ -101,12 +101,25 @@ impl SlotEncoding {
             return Err(BgvError::EncodingUnavailable);
         }
         let inverse_root = arithmetic.power(root, order - 1);
-        let phi = plaintext_modulus - plaintext_modulus / base_prime;
-        let inverse_slots = arithmetic.power(order / 2, phi - 1);
-        if arithmetic.multiply(order / 2, inverse_slots) != 1 {
-            return Err(BgvError::EncodingUnavailable);
-        }
-        let mut encoding = Self {
+        // S divides p-1, hence also t-1. Multiplying -(t-1)/S by S gives 1 mod t.
+        let inverse_slots = plaintext_modulus - ((plaintext_modulus - 1) >> slots.ilog2());
+        // e_0[k] = S^-1 zeta^(-k). The first S powers represent the
+        // order-2S subgroup modulo sign, since zeta^S = -1. When t=2S+1
+        // these are all nonzero field elements modulo sign, even after
+        // scaling by S^-1: the centered magnitudes are exactly 1 through S.
+        let mask_l1 = if plaintext_modulus == order + 1 {
+            let s = order / 2;
+            s * (s + 1) / 2
+        } else {
+            let mut coefficient = inverse_slots;
+            let mut sum = 0;
+            for _ in 0..slots {
+                sum += coefficient.min(plaintext_modulus - coefficient);
+                coefficient = arithmetic.multiply(inverse_root, coefficient);
+            }
+            sum
+        };
+        Ok(Self {
             precision,
             degree,
             slots,
@@ -114,23 +127,8 @@ impl SlotEncoding {
             root,
             inverse_root,
             inverse_slots,
-            mask_l1: 0,
-        };
-        let mut one_hot = Zeroizing::new(vec![0_u64; slots]);
-        one_hot[0] = 1;
-        encoding.slots_to_coefficients(&mut one_hot)?;
-        let half = (plaintext_modulus - 1) / 2;
-        encoding.mask_l1 = one_hot
-            .iter()
-            .map(|&coefficient| {
-                if coefficient > half {
-                    plaintext_modulus - coefficient
-                } else {
-                    coefficient
-                }
-            })
-            .sum();
-        Ok(encoding)
+            mask_l1,
+        })
     }
 
     // One allocation-free geometry rule shared with composed public planners.
@@ -196,7 +194,14 @@ impl SlotEncoding {
         self.precision.check_profile(profile)
     }
 
-    fn slots_to_coefficients(&self, values: &mut [u64]) -> Result<(), BgvError> {
+    /// Interpolate a complete vector of canonical slot values in place.
+    pub(super) fn slots_to_coefficients(&self, values: &mut [u64]) -> Result<(), BgvError> {
+        if values.len() != self.slots {
+            return Err(BgvError::LengthMismatch {
+                expected: self.slots,
+                found: values.len(),
+            });
+        }
         inverse_negacyclic_ntt_with(
             values,
             &self.plaintext,
@@ -298,13 +303,30 @@ impl SlotEncoding {
                 slots: self.slots,
             });
         }
-        // The slot index may be hidden: build the one-hot vector without branching on it.
-        let mut slots = Zeroizing::new(vec![0_u64; self.slots]);
-        for (index, value) in slots.iter_mut().enumerate() {
-            *value = crate::constant_time::equal_bit_u64(index as u64, slot as u64);
+        // e_j[k] = S^-1 (zeta^-(2j+1))^k. The slot may be private: select
+        // the factors with a fixed public bit count and no indexed table.
+        let mut ratio = self.inverse_root;
+        let mut power = self
+            .plaintext
+            .multiply(self.inverse_root, self.inverse_root);
+        for bit in 0..self.slots.ilog2() {
+            ratio = self
+                .plaintext
+                .multiply(select_u64(1, power, ((slot >> bit) & 1) as u64), ratio);
+            power = self.plaintext.multiply(power, power);
         }
-        self.slots_to_coefficients(&mut slots)?;
-        self.spread(profile, &slots, self.mask_bound())
+        let mut coefficients = Zeroizing::new(vec![0_u64; self.degree]);
+        let mut coefficient = self.inverse_slots;
+        for to in coefficients.iter_mut().step_by(self.stride()) {
+            *to = coefficient;
+            coefficient = self.plaintext.multiply(ratio, coefficient);
+        }
+        Plaintext::with_public_bound(
+            profile,
+            self.precision,
+            std::mem::take(&mut *coefficients),
+            self.mask_bound(),
+        )
     }
 
     /// The mask that keeps slots `0..count` and zeroes the rest, with [`Self::vector_bound`].
@@ -398,12 +420,24 @@ impl SlotEncoding {
                 slots: self.slots,
             });
         }
+        self.slot_sources(element)?
+            .nth(slot)
+            .ok_or(BgvError::Kernel)
+    }
+
+    /// Source indices under one odd Galois element, in destination-slot order.
+    pub(super) fn slot_sources(
+        &self,
+        element: u32,
+    ) -> Result<impl ExactSizeIterator<Item = usize> + use<>, BgvError> {
         if element.is_multiple_of(2) {
             return Err(BgvError::InvalidGaloisElement);
         }
-        let order = 2 * self.slots as u64;
-        let exponent = (u64::from(element) % order) * (2 * slot as u64 + 1) % order;
-        usize::try_from((exponent - 1) / 2).map_err(|_| BgvError::Kernel)
+        // (a*(2j+1)-1)/2 = a*j + (a-1)/2 modulo the power of two S.
+        let step = element as usize;
+        let start = step >> 1;
+        let mask = self.slots - 1;
+        Ok((0..self.slots).map(move |j| step.wrapping_mul(j).wrapping_add(start) & mask))
     }
 
     /// The Galois elements of the doubling broadcast, in application order.
@@ -595,6 +629,50 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_refuses_a_different_slot_count_before_writing() {
+        let profile = split_profile();
+        let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).unwrap();
+        let mut short = [3; 8];
+        assert_eq!(
+            encoding.slots_to_coefficients(&mut short),
+            Err(BgvError::LengthMismatch {
+                expected: 16,
+                found: 8
+            })
+        );
+        assert_eq!(short, [3; 8]);
+    }
+
+    #[test]
+    fn every_direct_idempotent_matches_interpolation_at_each_precision() {
+        for (log_degree, prime, exponent) in [(4, 5, 3), (4, 97, 2), (8, 257, 3)] {
+            let profile = BgvProfile::new(
+                BgvParameters::derive(log_degree, prime, exponent, (50, 4), (60, 2), 2).unwrap(),
+            )
+            .unwrap();
+            for k in 1..=exponent {
+                let precision = profile.plaintext_precision(k).unwrap();
+                let encoding = SlotEncoding::new(&profile, precision).unwrap();
+                let mut one_hot = vec![0; encoding.slots()];
+                for slot in 0..encoding.slots() {
+                    one_hot[slot] = 1;
+                    let oracle = encoding.encode(&profile, &one_hot).unwrap();
+                    one_hot[slot] = 0;
+                    let mask = encoding.slot_mask(&profile, slot).unwrap();
+                    assert_eq!(mask.coefficients(), oracle.coefficients());
+                    let modulus = precision.modulus();
+                    let l1: u64 = oracle
+                        .coefficients()
+                        .iter()
+                        .map(|&c| c.min(modulus - c))
+                        .sum();
+                    assert_eq!(mask.bound().l1, l1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn encoding_rejects_invalid_input() {
         let profile = sparse_profile();
         let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).expect("encoding");
@@ -671,6 +749,29 @@ mod tests {
         let all = encoding.prefix_mask(&profile, 128).expect("mask");
         assert_eq!(all.coefficients()[0], 1);
         assert!(all.coefficients()[1..].iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn affine_slot_walk_matches_every_odd_exponent() {
+        let profile = sparse_profile();
+        let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).unwrap();
+        let slots = encoding.slots() as u64;
+        for element in (1..2 * slots as u32)
+            .step_by(2)
+            .chain([u32::MAX, u32::MAX - 2])
+        {
+            let indices = encoding.slot_sources(element).unwrap();
+            assert_eq!(indices.len(), encoding.slots());
+            for (j, i) in indices.enumerate() {
+                let exponent = u64::from(element) * (2 * j as u64 + 1) % (2 * slots);
+                assert_eq!(i as u64, (exponent - 1) / 2);
+                assert_eq!(encoding.slot_source(element, j), Ok(i));
+            }
+        }
+        assert_eq!(
+            encoding.slot_sources(4).err(),
+            Some(BgvError::InvalidGaloisElement)
+        );
     }
 
     #[test]

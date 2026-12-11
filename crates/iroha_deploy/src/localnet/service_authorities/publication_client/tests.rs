@@ -23,6 +23,7 @@ fn retained_publication_preserves_the_signed_custom_chain_prefix() {
     let profile = LocalnetServiceProfile::StreamTokenAuthorities;
     let options = LocalnetOptions {
         perf_profile: None,
+        npos_epoch_blocks: None,
         peers: NonZeroU16::new(4).unwrap(),
         seed: None,
         bind_host: "127.0.0.1".into(),

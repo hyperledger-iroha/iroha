@@ -56,6 +56,7 @@ mod bgv_input;
 mod bgv_nonlinear;
 mod bgv_nonlinear_compiler;
 mod bgv_nonlinear_refresh;
+mod bgv_output;
 mod canonical;
 mod class;
 mod clearing;
@@ -66,7 +67,10 @@ mod reference;
 #[cfg(test)]
 mod specification_tests;
 mod trace;
-pub use bgv_affine::{RamLfeBgvAffineErrorV1, RamLfeBgvAffinePlanV1, RamLfeBgvAffineProgramV1};
+pub use bgv_affine::{
+    RamLfeBgvAffineErrorV1, RamLfeBgvAffineFunctionErrorV1, RamLfeBgvAffineFunctionV1,
+    RamLfeBgvAffinePlanV1, RamLfeBgvAffineProgramV1,
+};
 pub use bgv_input::{RamLfeBgvInputErrorV1, RamLfeBgvPackedInputV1};
 pub use bgv_nonlinear::{
     RamLfeBgvNonlinearBudgetV1, RamLfeBgvNonlinearErrorV1, RamLfeBgvNonlinearLayerChoiceV1,
@@ -2341,8 +2345,7 @@ mod tests {
         .expect("RNS-backed programmed evaluation");
         let archived = norito::from_bytes::<BfvIdentifierCiphertext>(&response.output)
             .expect("decode encrypted output");
-        let output: BfvIdentifierCiphertext =
-            norito::core::DeserializePayload::deserialize(archived);
+        let output: BfvIdentifierCiphertext = archived.deserialize();
         let scalars = output
             .slots
             .iter()
@@ -3142,8 +3145,7 @@ mod tests {
             .expect("evaluate select program");
             let archived = norito::from_bytes::<BfvIdentifierCiphertext>(&response.output)
                 .expect("decode output envelope");
-            let output: BfvIdentifierCiphertext =
-                norito::core::DeserializePayload::deserialize(archived);
+            let output: BfvIdentifierCiphertext = archived.deserialize();
             assert_eq!(output.slots.len(), 1);
             let plaintext =
                 decrypt(&params, &secret_key, &output.slots[0]).expect("decrypt output");

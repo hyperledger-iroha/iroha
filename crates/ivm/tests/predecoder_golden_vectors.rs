@@ -1,6 +1,7 @@
 //! Predecoder golden vectors for the wide 32-bit encoding. These assertions ensure the cached
 //! decode stream preserves instruction words and lengths across metadata variations.
 use ivm::{ProgramMetadata, VMError, encoding, instruction, ivm_cache::IvmCache, ivm_mode};
+use ivm_abi::error::VmTrap;
 fn push_word(buf: &mut Vec<u8>, word: u32) {
     buf.extend_from_slice(&word.to_le_bytes());
 }
@@ -78,7 +79,6 @@ fn decode_artifact_invariant_across_metadata_fields() {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     };
@@ -89,53 +89,23 @@ fn decode_artifact_invariant_across_metadata_fields() {
         d
     };
     let golden = decode(&base);
-    for mode in [
-        0,
-        ivm_mode::ZK,
-        ivm_mode::VECTOR,
-        ivm_mode::ZK | ivm_mode::VECTOR,
-    ] {
+    for cyc in [1u64, 10, 1_000, u32::MAX as u64, u64::from(u32::MAX) + 1] {
         let mut m = base.clone();
-        m.mode = mode;
-        assert_eq!(&*golden, &*decode(&m), "mode 0x{mode:02x}");
-    }
-    for vlen in [0u8, 1, 4, 8, 16, 32, 64] {
-        let mut m = base.clone();
-        m.vector_length = vlen;
-        assert_eq!(&*golden, &*decode(&m), "vlen {vlen}");
-    }
-    for cyc in [0u64, 1, 10, 1_000, u32::MAX as u64, u64::from(u32::MAX) + 1] {
-        let mut m = base.clone();
+        m.mode = ivm_mode::ZK;
         m.max_cycles = cyc;
-        assert_eq!(&*golden, &*decode(&m), "cycles {cyc}");
+        assert_eq!(&*golden, &*decode(&m), "ZK cycles {cyc}");
     }
     let mut m = base.clone();
     m.abi_version = 1;
     assert_eq!(&*golden, &*decode(&m), "abi 1");
     let mut m = base.clone();
-    m.vector_length = 65;
+    m.max_cycles = 65;
     let mut artifact = m.encode();
     artifact.extend_from_slice(&code);
-    let err = IvmCache::decode_artifact(&artifact).expect_err("oversize vector length rejects");
-    assert!(match (
-        &(err),
-        &(VMError::ProgramVectorLengthTooLarge {
-            vector_length: 65,
-            max_allowed: ivm::VECTOR_LENGTH_MAX,
-        })
-    ) {
-        (
-            VMError::ProgramVectorLengthTooLarge {
-                vector_length: actual_field_0,
-                max_allowed: actual_field_1,
-            },
-            VMError::ProgramVectorLengthTooLarge {
-                vector_length: expected_field_0,
-                max_allowed: expected_field_1,
-            },
-        ) => actual_field_0 == expected_field_0 && actual_field_1 == expected_field_1,
-        _ => false,
-    });
+    assert!(matches!(
+        IvmCache::decode_artifact(&artifact),
+        Err(VMError::Trap(VmTrap::MaxCyclesWithoutZk { max_cycles: 65 }))
+    ));
 }
 #[test]
 fn decode_artifact_rejects_retired_or_unknown_minor_version() {
@@ -145,7 +115,6 @@ fn decode_artifact_rejects_retired_or_unknown_minor_version() {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     };
@@ -156,17 +125,17 @@ fn decode_artifact_rejects_retired_or_unknown_minor_version() {
     assert!(match (
         &(IvmCache::decode_artifact(&retired_artifact)
             .expect_err("the sole header policy rejects retired 1.0 artifacts")),
-        &(VMError::UnsupportedProgramVersion { major: 1, minor: 0 })
+        &(VMError::Trap(VmTrap::UnsupportedProgramVersion { major: 1, minor: 0 }))
     ) {
         (
-            VMError::UnsupportedProgramVersion {
+            VMError::Trap(VmTrap::UnsupportedProgramVersion {
                 major: actual_field_0,
                 minor: actual_field_1,
-            },
-            VMError::UnsupportedProgramVersion {
+            }),
+            VMError::Trap(VmTrap::UnsupportedProgramVersion {
                 major: expected_field_0,
                 minor: expected_field_1,
-            },
+            }),
         ) => actual_field_0 == expected_field_0 && actual_field_1 == expected_field_1,
         _ => false,
     });
@@ -179,20 +148,20 @@ fn decode_artifact_rejects_retired_or_unknown_minor_version() {
         assert!(
             match (
                 &(err),
-                &(VMError::UnsupportedProgramVersion {
+                &(VMError::Trap(VmTrap::UnsupportedProgramVersion {
                     major: 1,
                     minor: vmin,
-                })
+                }))
             ) {
                 (
-                    VMError::UnsupportedProgramVersion {
+                    VMError::Trap(VmTrap::UnsupportedProgramVersion {
                         major: actual_field_0,
                         minor: actual_field_1,
-                    },
-                    VMError::UnsupportedProgramVersion {
+                    }),
+                    VMError::Trap(VmTrap::UnsupportedProgramVersion {
                         major: expected_field_0,
                         minor: expected_field_1,
-                    },
+                    }),
                 ) => actual_field_0 == expected_field_0 && actual_field_1 == expected_field_1,
                 _ => false,
             },

@@ -4,9 +4,9 @@
   "chain_discriminant": 369,
   "state": "unsigned_operator_review_required",
   "public_inputs_sha256": "eacdf8d3cd1e914502ddd7942aaec888d466f38dc97cf514a00bbd0fab458d63",
-  "base_genesis_sha256": "fb440dbe163227256e23a8f9e0178bc933b7626543021c84ddba0d7003a912ab",
-  "base_config_sha256": "78a7d7d02d8ec5bd53fb10d70dbac2483b25f5667d78f654301d61615758f10a",
-  "unsigned_genesis_sha256": "a0917c60640d6e9af555c8a4fd0587a2fdb58b463f44ab978f18542f788c0544",
+  "base_genesis_sha256": "fedf79dd212bb7265e264c6177dc287626e6a37f19240acb70dc742e9e92f300",
+  "base_config_sha256": "b639846bfdf6d04647a119dc7e0c9a4e60195ac9c9dbea00a0b8cc6e72c95d35",
+  "unsigned_genesis_sha256": "159aac23146f9f201c2c688b5d7e1e41a3099a79d474014f37850034aa43add7",
   "public_identities": {
     "onboarding_authority_account_id": "testuﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP",
     "api_signer_account_id": "testuﾛ1NﾑﾅpﾐTm5Yfﾕ3ｦSヰﾏBｶA5ｻﾔｽｱｼDkDｸkVZBｳﾈyｽﾜヰ9NA1NP",

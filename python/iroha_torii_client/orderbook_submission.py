@@ -13,6 +13,8 @@ import requests
 from requests.cookies import RequestsCookieJar
 from requests.structures import CaseInsensitiveDict
 
+from .canonical_request_v1 import CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1
+
 ORDERBOOK_TRANSACTION_MAX_BYTES_V1 = 2 * 1024 * 1024
 ORDERBOOK_RECEIPT_MAX_BYTES_V1 = 1024 * 1024
 ORDERBOOK_SUBMISSION_TIMEOUT_SECONDS_V1 = 30.0
@@ -34,7 +36,7 @@ _FIXED_HEADERS = frozenset({
     "te", "trailer", "transfer-encoding", "upgrade", "x-http-method-override",
     "x-method-override",
 })
-_MAX_SIGNATURE_HEX_LENGTH = 2 * 3_309
+_MAX_SIGNATURE_HEX_LENGTH = 2 * CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1
 _HTTP_ADAPTER = requests.adapters.HTTPAdapter
 _HTTP_ADAPTER_SEND = _HTTP_ADAPTER.send
 _HTTP_ADAPTER_CLOSE = _HTTP_ADAPTER.close

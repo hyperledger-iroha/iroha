@@ -19,7 +19,7 @@
    "generated_consumers": "Schemas, fixtures and inventories with a generator or reader as evidence.",
    "file_groups": "Every file the scan finds, classified by component and role."
   },
-  "scan_scope": "Every tracked or unignored file is scanned except the paths under scan.excluded_paths (this file, its checker and the plan ledger). A Markdown file is listed only when it names the RAM-LFE HKDF backend. Outside the arithmetic scopes, arithmetic that matches no detection pattern is not inventoried: other proof-field arithmetic (Pasta, BN254, the remaining Goldilocks owners that specs/fastpq/shared_backend_inventory.json lists), signature and curve arithmetic, and erasure coding.",
+  "scan_scope": "Every tracked or unignored file is scanned except the paths under scan.excluded_paths (this file, its checker and the plan ledger) and under scan.excluded_prefixes (recorded validation evidence in docs/validation/: captured sources, lockfiles, receipts and logs of completed runs, which quote paths, hashes and dependency names, own and consume nothing and stay frozen when the code changes). A Markdown file is listed only when it names the RAM-LFE HKDF backend. Outside the arithmetic scopes, arithmetic that matches no detection pattern is not inventoried: other proof-field arithmetic (Pasta, BN254, the remaining Goldilocks owners that specs/fastpq/shared_backend_inventory.json lists), signature and curve arithmetic, and erasure coding.",
   "C.4": "Adds offline trusted-dealer sharing, canonical in-place subset weighting and local consumed-subset opening under one trusted co-located owner. Opening uses existing NTT/RNS arithmetic without reconstructing a full key or exporting partial decryptions, bounds retained shares and scratch, and returns original unchanged owners on refusal. No distributed opening, reusable online custody, DKG, malicious-party proof, retry-security or qualified parameter claim."
  },
  "observed": {
@@ -44,6 +44,7 @@
    "specs/zk_delivery_reconciliation.json",
    "todo_list.txt"
   ],
+  "excluded_prefixes": ["docs/validation/"],
   "markdown_patterns": ["hkdf", "hkdf_ram_lfe"],
   "generated_registry": "generated-files.toml"
  },
@@ -62,11 +63,17 @@
  "crates": [
   {"name": "fastpq_isi", "path": "crates/fastpq_isi", "depends_on": []},
   {"name": "soranet_pq", "path": "crates/soranet_pq", "depends_on": []},
+  {"name": "iroha_aigis", "path": "crates/iroha_aigis", "depends_on": []},
   {"name": "iroha_fhe", "path": "crates/iroha_fhe", "depends_on": []},
-  {"name": "iroha_crypto", "path": "crates/iroha_crypto", "depends_on": ["fastpq_isi", "soranet_pq", "iroha_fhe"]},
+  {"name": "iroha_execution_stark", "path": "crates/iroha_execution_stark", "depends_on": []},
+  {"name": "iroha_crypto", "path": "crates/iroha_crypto", "depends_on": ["fastpq_isi", "soranet_pq", "iroha_aigis", "iroha_fhe"]},
   {"name": "iroha_zkp_halo2", "path": "crates/iroha_zkp_halo2", "depends_on": ["fastpq_isi", "iroha_fhe", "iroha_crypto"]},
   {"name": "iroha_data_model", "path": "crates/iroha_data_model", "depends_on": ["fastpq_isi", "iroha_crypto"]},
-  {"name": "fastpq_prover", "path": "crates/fastpq_prover", "depends_on": ["fastpq_isi", "iroha_fhe", "iroha_crypto", "iroha_zkp_halo2", "iroha_data_model"]},
+  {
+   "name": "fastpq_prover",
+   "path": "crates/fastpq_prover",
+   "depends_on": ["fastpq_isi", "iroha_fhe", "iroha_crypto", "iroha_zkp_halo2", "iroha_data_model"]
+  },
   {
    "name": "iroha_core_zk",
    "path": "crates/iroha_core_zk",
@@ -75,7 +82,7 @@
   {
    "name": "iroha_core_privacy",
    "path": "crates/iroha_core_privacy",
-   "depends_on": ["fastpq_isi", "soranet_pq", "iroha_fhe", "iroha_crypto", "iroha_zkp_halo2", "iroha_data_model", "fastpq_prover"]
+   "depends_on": ["fastpq_isi", "soranet_pq", "iroha_fhe", "iroha_execution_stark", "iroha_crypto", "iroha_zkp_halo2", "iroha_data_model", "fastpq_prover"]
   },
   {
    "name": "iroha_core",
@@ -353,9 +360,10 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_u128"],
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_lazy"],
       "crates/iroha_fhe/src/modular.rs": ["add_mod_u64", "mul_mod_u64"],
       "crates/iroha_fhe/src/natural.rs": ["Natural::div_rem_u64", "Natural::from_u128", "Natural::mul", "Natural::mul_u64"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["root_from_quotient", "shoup_product_lazy"],
       "crates/iroha_fhe/src/rns.rs": ["modulus_product_bit_len"]
      }
     },
@@ -412,16 +420,9 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": [
-       "Builder::reconstruct",
-       "compile"
-      ],
-      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": [
-       "compile_extension"
-      ],
-      "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs": [
-       "check_prime_difference_classes_v1"
-      ],
+      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": ["Builder::reconstruct", "compile"],
+      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": ["compile_extension"],
+      "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs": ["check_prime_difference_classes_v1"],
       "crates/iroha_crypto/src/fhe_bfv.rs": [
        "add_plain_scalar_bounded_noise",
        "decrypt_bfv_full_bootstrap_raw_extracted_sample_scaled_v1",
@@ -433,29 +434,12 @@
        "validate_bounded_noise_key_switch_entry_residuals",
        "validate_key_switch_entry_residuals"
       ],
-      "crates/iroha_fhe/src/accel.rs": [
-       "mul_mod_assign_scalar",
-       "mul_scalar_mod_scalar"
-      ],
-      "crates/iroha_fhe/src/bgv/profile.rs": [
-       "BgvProfile::new"
-      ],
-      "crates/iroha_fhe/src/modular.rs": [
-       "WordModulus::mul",
-       "is_prime_u64",
-       "reduce_be_bytes_mod_u64"
-      ],
-      "crates/iroha_fhe/src/ntt.rs": [
-       "cyclic_ntt_in_place_scalar",
-       "negacyclic_multiply_ntt_in_place"
-      ],
-      "crates/iroha_fhe/src/rns.rs": [
-       "basis_extend_target_limbs",
-       "reconstruct_coefficient"
-      ],
-      "crates/iroha_fhe/src/rns_chain.rs": [
-       "RnsBasis::conversion_target"
-      ]
+      "crates/iroha_fhe/src/accel.rs": ["mul_mod_assign_scalar", "mul_scalar_mod_scalar"],
+      "crates/iroha_fhe/src/bgv/profile.rs": ["BgvProfile::new"],
+      "crates/iroha_fhe/src/modular.rs": ["WordModulus::mul", "is_prime_u64", "reduce_be_bytes_mod_u64"],
+      "crates/iroha_fhe/src/ntt.rs": ["cyclic_ntt_in_place_scalar", "negacyclic_multiply_ntt_in_place"],
+      "crates/iroha_fhe/src/rns.rs": ["basis_extend_target_limbs", "reconstruct_coefficient"],
+      "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::conversion_target"]
      }
     },
     {
@@ -492,8 +476,6 @@
       "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs": ["check_prime_difference_classes_v1"],
       "crates/iroha_crypto/src/fhe_bfv.rs": ["packed_plaintext_evaluation_points"],
       "crates/iroha_fhe/src/accel/avx2.rs": ["cyclic_ntt"],
-      "crates/iroha_fhe/src/bgv/routing.rs": ["SlotLinearMap::fold_giants"],
-      "crates/iroha_fhe/src/bgv/routing/layout.rs": ["SlotLinearLayout::new"],
       "crates/iroha_fhe/src/modular.rs": ["is_prime_u64", "is_primitive_root_of_order", "mod_inv_prime_u64", "primitive_root_of_order_with_candidate_limit"],
       "crates/iroha_fhe/src/ntt.rs": ["root_for_length"],
       "crates/iroha_fhe/src/rns.rs": ["reconstruct_coefficient"],
@@ -507,26 +489,12 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": [
-       "RnsScaleDownPlan::new"
-      ],
-      "crates/iroha_crypto/src/fhe_bfv.rs": [
-       "encode_packed_plaintext_slots"
-      ],
-      "crates/iroha_fhe/src/ntt.rs": [
-       "negacyclic_multiply_ntt_in_place",
-       "transform_parameters"
-      ],
-      "crates/iroha_fhe/src/ntt_plan.rs": [
-       "NegacyclicPlan::new"
-      ],
-      "crates/iroha_fhe/src/rns.rs": [
-       "basis_extend_target_limbs"
-      ],
-      "crates/iroha_fhe/src/rns_chain.rs": [
-       "CongruentScaleDown::new",
-       "RnsBasis::new"
-      ]
+      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": ["RnsScaleDownPlan::new"],
+      "crates/iroha_crypto/src/fhe_bfv.rs": ["encode_packed_plaintext_slots"],
+      "crates/iroha_fhe/src/ntt.rs": ["negacyclic_multiply_ntt_in_place", "transform_parameters"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new"],
+      "crates/iroha_fhe/src/rns.rs": ["basis_extend_target_limbs"],
+      "crates/iroha_fhe/src/rns_chain.rs": ["CongruentScaleDown::new", "RnsBasis::new"]
      }
     },
     {
@@ -1493,6 +1461,7 @@
      "FixedModulus::derive",
      "FixedModulus::is_consistent",
      "FixedModulus::modulus",
+     "FixedModulus::montgomery_reduce_lazy",
      "FixedModulus::montgomery_reduce_u128",
      "FixedModulus::mul",
      "FixedModulus::multiply",
@@ -1505,25 +1474,35 @@
      "add_mod_canonical_u64",
      "equal_bit_u64",
      "greater_than_bit_u64",
+     "inverse_odd_u64",
      "reduce_once_u64",
      "select_i64",
      "select_u64",
-     "sub_mod_canonical_u64"
+     "sub_mod_canonical_u64",
+     "value_barrier"
     ]
    },
    "notes": [
     "Moved from Bootle-Lantern with its Montgomery representation (R = 2^64, residues kept in the ordinary domain) and mask-based selects; Bootle-Lantern pins the constants and its `*_reference_u64` oracles check them.",
-    "The canonical add and subtract also serve the reduced-operand path of iroha_fhe::modular."
+    "The canonical add and subtract also serve the reduced-operand path of iroha_fhe::modular.",
+    "Every mask derived from operand values passes through `value_barrier`: an empty inline-assembly statement on x86_64, so LLVM cannot rebuild the select and lower it to a conditional jump inside a loop; the identity on aarch64, where the select becomes `csel`."
    ],
    "implementations": [
+    {
+     "path": "crates/iroha_fhe/src/constant_time.rs",
+     "symbol": "value_barrier",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::canonicalize_i64", "select_u64", "sub_mod_canonical_u64"]}
+    },
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
      "symbol": "select_u64",
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/iroha_fhe/src/bgv/cipher.rs": ["Plaintext::centered_residues", "centered_magnitude"],
-      "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::centered_magnitude"],
+      "crates/iroha_fhe/src/bgv/cipher.rs": ["centered_magnitude", "lift_centered_into"],
+      "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::centered_magnitude", "SlotEncoding::slot_mask"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::canonicalize_i64", "add_mod_canonical_u64", "reduce_once_u64", "select_i64"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::digits_to_target"]
      }
@@ -1544,7 +1523,6 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_fhe/src/bgv/cipher.rs": ["Plaintext::eq"],
-      "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::slot_mask"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::exceeds_half_bit"]
      }
@@ -1556,7 +1534,7 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": ["ApplicationPolynomialV1::centered_coefficient", "ProofPolynomialV1::centered_coefficient"],
-      "crates/iroha_fhe/src/bgv/cipher.rs": ["Plaintext::centered_residues", "centered_magnitude"],
+      "crates/iroha_fhe/src/bgv/cipher.rs": ["centered_magnitude", "lift_centered_into"],
       "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::centered_magnitude", "SlotEncoding::prefix_mask"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::exceeds_half_bit"]
@@ -1567,7 +1545,10 @@
      "symbol": "reduce_once_u64",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::reduce_once"]}
+     "callers": {
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::reduce_once"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies", "NegacyclicPlan::inverse"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
@@ -1599,33 +1580,28 @@
     {"path": "crates/iroha_fhe/src/constant_time.rs", "symbol": "FixedModulus", "role": "canonical"},
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
+     "symbol": "inverse_odd_u64",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {
+      "crates/iroha_fhe/src/bgv/routing.rs": ["SlotLinearMap::fold_giants"],
+      "crates/iroha_fhe/src/bgv/routing/layout.rs": ["SlotLinearLayout::new"],
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::derive"]
+     }
+    },
+    {
+     "path": "crates/iroha_fhe/src/constant_time.rs",
      "symbol": "FixedModulus::derive",
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": [
-       "RnsScaleDownPlan::build_witness"
-      ],
-      "crates/iroha_fhe/src/bgv/profile.rs": [
-       "BgvProfile::new"
-      ],
-      "crates/iroha_fhe/src/bgv/upper_digits/compiler.rs": [
-       "Compiler::constant"
-      ],
-      "crates/iroha_fhe/src/constant_time.rs": [
-       "FixedModulus::is_consistent"
-      ],
-      "crates/iroha_fhe/src/ntt_plan.rs": [
-       "NegacyclicPlan::new"
-      ],
-      "crates/iroha_fhe/src/prime_power.rs": [
-       "PrimePowerContext::at_precision",
-       "PrimePowerContext::new"
-      ],
-      "crates/iroha_fhe/src/rns_chain.rs": [
-       "RnsBasis::conversion_target",
-       "basis_prime"
-      ]
+      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": ["RnsScaleDownPlan::build_witness"],
+      "crates/iroha_fhe/src/bgv/profile.rs": ["BgvProfile::new"],
+      "crates/iroha_fhe/src/bgv/upper_digits/compiler.rs": ["Compiler::constant"],
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::is_consistent"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new"],
+      "crates/iroha_fhe/src/prime_power.rs": ["PrimePowerContext::at_precision", "PrimePowerContext::new"],
+      "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::conversion_target", "basis_prime"]
      }
     },
     {
@@ -1642,7 +1618,8 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": ["multiply_negacyclic_crt_ntt_v1"],
-      "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::montgomery_reduce_u128", "FixedModulus::reduce_u64"]
+      "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::montgomery_reduce_u128", "FixedModulus::reduce_u64"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies"]
      }
     },
     {
@@ -1671,7 +1648,7 @@
      "path": "crates/iroha_fhe/src/constant_time.rs",
      "symbol": "FixedModulus::add_canonical",
      "role": "canonical",
-     "callers_exhaustive": false,
+     "callers_exhaustive": true,
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": ["ApplicationPolynomialV1::add", "ProofPolynomialV1::add"],
       "crates/iroha_fhe/src/bgv/cipher.rs": ["PublicKey::encrypt_from_coins"],
@@ -1679,7 +1656,8 @@
       "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::add_assign"],
       "crates/iroha_fhe/src/bgv/threshold.rs": ["DealerKeyShares::take_share"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::add"],
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse", "NegacyclicPlan::pointwise_mul_add_assign"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::pointwise_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_add_assign"],
+      "crates/iroha_fhe/src/prime_power.rs": ["PreparationArithmetic::add"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::digits_to_target"]
      }
     },
@@ -1687,16 +1665,23 @@
      "path": "crates/iroha_fhe/src/constant_time.rs",
      "symbol": "FixedModulus::sub_canonical",
      "role": "canonical",
-     "callers_exhaustive": false,
+     "callers_exhaustive": true,
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": ["ApplicationPolynomialV1::sub", "ProofPolynomialV1::multiply_by_monomial", "ProofPolynomialV1::sub"],
       "crates/iroha_fhe/src/bgv/keys.rs": ["masked_error"],
       "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::negate", "RnsPoly::sub_assign"],
       "crates/iroha_fhe/src/bgv/threshold.rs": ["ThresholdSelection::coefficient"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::canonicalize_i64", "FixedModulus::sub"],
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse"],
+      "crates/iroha_fhe/src/prime_power.rs": ["PreparationArithmetic::sub"],
       "crates/iroha_fhe/src/rns_chain.rs": ["CongruentScaleDown::apply", "RnsBasis::digits_to_target"]
      }
+    },
+    {
+     "path": "crates/iroha_fhe/src/constant_time.rs",
+     "symbol": "FixedModulus::montgomery_reduce_lazy",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_u128"]}
     },
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
@@ -1713,41 +1698,18 @@
      "path": "crates/iroha_fhe/src/constant_time.rs",
      "symbol": "FixedModulus::multiply",
      "role": "canonical",
-     "callers_exhaustive": false,
+     "callers_exhaustive": true,
      "callers": {
-      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": [
-       "RnsScaleDownPlan::build_witness"
-      ],
-      "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": [
-       "ApplicationPolynomialV1::scale_centered",
-       "ProofPolynomialV1::scale_canonical_unchecked",
-       "multiply_negacyclic_crt_ntt_v1"
-      ],
-      "crates/iroha_fhe/src/accel.rs": [
-       "mul_scalar_mod_with"
-      ],
-      "crates/iroha_fhe/src/bgv/cipher.rs": [
-       "PublicKey::encrypt_from_coins"
-      ],
-      "crates/iroha_fhe/src/bgv/keys.rs": [
-       "SwitchingKey::from_coins",
-       "masked_error"
-      ],
-      "crates/iroha_fhe/src/bgv/threshold.rs": [
-       "DealerKeyShares::take_share",
-       "SecretKeyShare::try_into_subset_additive",
-       "ThresholdSelection::coefficient"
-      ],
-      "crates/iroha_fhe/src/constant_time.rs": [
-       "CenteredCrt3::reconstruct_mod_target",
-       "FixedModulus::mul",
-       "FixedModulus::power"
-      ],
-      "crates/iroha_fhe/src/ntt_plan.rs": [
-       "NegacyclicPlan::new",
-       "NegacyclicPlan::pointwise_mul_add_assign",
-       "NegacyclicPlan::pointwise_mul_assign"
-      ]
+      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": ["RnsScaleDownPlan::build_witness"],
+      "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": ["ApplicationPolynomialV1::scale_centered", "ProofPolynomialV1::scale_canonical_unchecked", "multiply_negacyclic_crt_ntt_v1"],
+      "crates/iroha_fhe/src/accel.rs": ["mul_scalar_mod_with"],
+      "crates/iroha_fhe/src/bgv/cipher.rs": ["PublicKey::encrypt_from_coins"],
+      "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::slot_mask"],
+      "crates/iroha_fhe/src/bgv/keys.rs": ["SwitchingKey::from_coins", "masked_error"],
+      "crates/iroha_fhe/src/bgv/threshold.rs": ["DealerKeyShares::take_share", "SecretKeyShare::try_into_subset_additive", "ThresholdSelection::coefficient"],
+      "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::mul", "FixedModulus::power"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new", "NegacyclicPlan::pointwise_mul_add_assign", "NegacyclicPlan::pointwise_mul_assign"],
+      "crates/iroha_fhe/src/prime_power.rs": ["PreparationArithmetic::mul"]
      }
     },
     {
@@ -1755,7 +1717,11 @@
      "symbol": "FixedModulus::power",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/threshold.rs": ["ThresholdSelection::coefficient"], "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::pow"]}
+     "callers": {
+      "crates/iroha_fhe/src/bgv/threshold.rs": ["ThresholdSelection::coefficient"],
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::pow"],
+      "crates/iroha_fhe/src/prime_power.rs": ["PreparationArithmetic::power"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
@@ -2264,7 +2230,13 @@
       "crates/iroha_fhe/src/natural.rs": ["Natural::div_ceil_u64"]
      }
     },
-    {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::bit_len", "role": "canonical", "callers_exhaustive": false, "callers": {}},
+    {
+     "path": "crates/iroha_fhe/src/natural.rs",
+     "symbol": "Natural::bit_len",
+     "role": "canonical",
+     "callers_exhaustive": false,
+     "callers": {"crates/iroha_fhe/src/bgv/plan.rs": ["CiphertextShape::bound_bits"]}
+    },
     {
      "path": "crates/iroha_fhe/src/natural.rs",
      "symbol": "Natural::checked_sub",
@@ -2401,7 +2373,7 @@
   {
    "id": "ntt.negacyclic_plan",
    "family": "ntt",
-   "summary": "Precomputed merged negacyclic transform (Longa-Naehrig) for one odd prime below 2^62 on the branch-free Montgomery kernels: natural-order coefficients to bit-reversed evaluations and back, with point-wise product and multiply-accumulate.",
+   "summary": "Precomputed merged negacyclic transform (Longa-Naehrig) for one odd prime below 2^62 using one-word Shoup twiddles: natural-order coefficients to bit-reversed evaluations and back, with point-wise product and multiply-accumulate.",
    "owner": {"crate": "iroha_fhe", "module": "iroha_fhe::ntt_plan"},
    "canonical_source": {
     "path": "crates/iroha_fhe/src/ntt_plan.rs",
@@ -2410,19 +2382,28 @@
      "NegacyclicPlan::degree",
      "NegacyclicPlan::fixed",
      "NegacyclicPlan::forward",
+     "NegacyclicPlan::forward_butterflies",
+     "NegacyclicPlan::forward_subring",
      "NegacyclicPlan::inverse",
      "NegacyclicPlan::new",
      "NegacyclicPlan::pointwise_mul_add_assign",
      "NegacyclicPlan::pointwise_mul_assign",
+     "NegacyclicPlan::pointwise_subring_mul_add_assign",
+     "NegacyclicPlan::pointwise_subring_mul_assign",
      "NegacyclicPlan::prime",
      "NegacyclicPlan::psi",
+     "NegacyclicPlan::subring_stride",
      "mul_by_montgomery_constant",
+     "root_from_quotient",
+     "shoup_product_lazy",
+     "shoup_quotient",
      "to_montgomery"
     ]
    },
    "notes": [
     "Constant-time in coefficient values; the scalar path is the only path for 50 to 60-bit moduli (TODO in the file for accelerated kernels).",
-    "Tested against the generic transform of iroha_fhe::ntt in bit-reversed order and against the schoolbook product."
+    "Tested against the generic transform of iroha_fhe::ntt in bit-reversed order and against the schoolbook product.",
+    "The slot subring uses the full plan’s twiddle prefix. Each compact evaluation repeats over a contiguous block in bit-reversed order. Dense transforms and pointwise products check this embedding for subring degrees from one through the full degree."
    ],
    "implementations": [
     {
@@ -2431,7 +2412,14 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse", "NegacyclicPlan::pointwise_mul_add_assign", "NegacyclicPlan::pointwise_mul_assign"]
+      "crates/iroha_fhe/src/ntt_plan.rs": [
+       "NegacyclicPlan::forward",
+       "NegacyclicPlan::inverse",
+       "NegacyclicPlan::pointwise_mul_add_assign",
+       "NegacyclicPlan::pointwise_mul_assign",
+       "NegacyclicPlan::pointwise_subring_mul_add_assign",
+       "NegacyclicPlan::pointwise_subring_mul_assign"
+      ]
      }
     },
     {"path": "crates/iroha_fhe/src/ntt_plan.rs", "symbol": "NegacyclicPlan::degree", "role": "canonical", "callers_exhaustive": false, "callers": {}},
@@ -2453,6 +2441,20 @@
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::forward_butterflies",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::forward_subring"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::forward_subring",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "NegacyclicPlan::inverse",
      "role": "canonical",
      "callers_exhaustive": false,
@@ -2470,36 +2472,94 @@
      "symbol": "NegacyclicPlan::pointwise_mul_add_assign",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"]}
+     "callers": {
+      "crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"],
+      "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::add_evaluation_product"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::pointwise_subring_mul_add_assign"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "NegacyclicPlan::pointwise_mul_assign",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::pointwise_mul_assign"]}
+     "callers": {
+      "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::pointwise_mul_assign"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::pointwise_subring_mul_assign"]
+     }
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::pointwise_subring_mul_add_assign",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::pointwise_subring_mul_assign",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "NegacyclicPlan::prime",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/keys.rs": ["decode_polys"]}
+     "callers": {
+      "crates/iroha_fhe/src/bgv/keys.rs": ["SwitchingKey::append_frame", "SwitchingKey::from_bytes", "decode_polys"],
+      "crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]
+     }
     },
     {"path": "crates/iroha_fhe/src/ntt_plan.rs", "symbol": "NegacyclicPlan::psi", "role": "canonical", "callers_exhaustive": false, "callers": {}},
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "NegacyclicPlan::subring_stride",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_subring", "NegacyclicPlan::pointwise_subring_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_assign"]
+     }
+    },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "mul_by_montgomery_constant",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse"]}
+     "callers": {
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::inverse", "NegacyclicPlan::pointwise_subring_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_assign"]
+     }
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "root_from_quotient",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies", "NegacyclicPlan::inverse"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "shoup_product_lazy",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward_butterflies", "NegacyclicPlan::inverse"]}
+    },
+    {
+     "path": "crates/iroha_fhe/src/ntt_plan.rs",
+     "symbol": "shoup_quotient",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new"]}
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
      "symbol": "to_montgomery",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new"]}
+     "callers": {
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::new", "NegacyclicPlan::pointwise_subring_mul_add_assign", "NegacyclicPlan::pointwise_subring_mul_assign", "shoup_quotient"]
+     }
     }
    ]
   },
@@ -2552,14 +2612,17 @@
      "symbol": "CongruentScaleDown::apply",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch", "BgvProfile::switch_down"]}
+     "callers": {
+      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": ["RnsScaleDownPlan::build_witness"],
+      "crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch", "BgvProfile::switch_down"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/rns_chain.rs",
      "symbol": "CongruentScaleDown::dropped",
      "role": "canonical",
-     "callers_exhaustive": false,
-     "callers": {}
+     "callers_exhaustive": true,
+     "callers": {"crates/fastpq_prover/src/gadgets/rns_chain_air.rs": ["RnsScaleDownPlan::build_witness"]}
     },
     {
      "path": "crates/iroha_fhe/src/rns_chain.rs",
@@ -2580,14 +2643,7 @@
      "symbol": "CongruentScaleDown::new",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {
-      "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": [
-       "RnsScaleDownPlan::new"
-      ],
-      "crates/iroha_fhe/src/bgv/profile.rs": [
-       "BgvProfile::new"
-      ]
-     }
+     "callers": {"crates/fastpq_prover/src/gadgets/rns_chain_air.rs": ["RnsScaleDownPlan::new"], "crates/iroha_fhe/src/bgv/profile.rs": ["BgvProfile::new"]}
     },
     {
      "path": "crates/iroha_fhe/src/rns_chain.rs",
@@ -2609,15 +2665,9 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": [
-       "RnsCenteredExtensionPlan::new"
-      ],
-      "crates/iroha_fhe/src/bgv/profile.rs": [
-       "BgvProfile::new"
-      ],
-      "crates/iroha_fhe/src/rns_chain.rs": [
-       "CongruentScaleDown::new"
-      ]
+      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": ["RnsCenteredExtensionPlan::new"],
+      "crates/iroha_fhe/src/bgv/profile.rs": ["BgvProfile::new"],
+      "crates/iroha_fhe/src/rns_chain.rs": ["CongruentScaleDown::new"]
      }
     },
     {
@@ -2639,7 +2689,11 @@
      "symbol": "RnsBasis::convert_centered",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/cipher.rs": ["decode_inner_product"], "crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"]}
+     "callers": {
+      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": ["RnsCenteredExtensionPlan::build_witness"],
+      "crates/iroha_fhe/src/bgv/cipher.rs": ["decode_inner_product"],
+      "crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/rns_chain.rs",
@@ -2654,10 +2708,8 @@
      "role": "canonical",
      "callers_exhaustive": false,
      "callers": {
-      "crates/iroha_fhe/src/rns_chain.rs": [
-       "CongruentScaleDown::apply",
-       "RnsBasis::convert"
-      ]
+      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": ["RnsCenteredExtensionPlan::build_witness"],
+      "crates/iroha_fhe/src/rns_chain.rs": ["CongruentScaleDown::apply", "RnsBasis::convert"]
      }
     },
     {
@@ -2673,13 +2725,8 @@
      "role": "canonical",
      "callers_exhaustive": false,
      "callers": {
-      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": [
-       "RnsCenteredExtensionPlan::new"
-      ],
-      "crates/iroha_fhe/src/rns_chain.rs": [
-       "RnsBasis::is_empty",
-       "RnsBasis::new"
-      ]
+      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": ["RnsCenteredExtensionPlan::new"],
+      "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::is_empty", "RnsBasis::new"]
      }
     },
     {
@@ -2688,17 +2735,12 @@
      "role": "canonical",
      "callers_exhaustive": false,
      "callers": {
-      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": [
-       "RnsCenteredExtensionPlan::new"
-      ],
-      "crates/iroha_fhe/src/bgv/eval.rs": [
-       "BgvProfile::key_switch"
-      ],
-      "crates/iroha_fhe/src/bgv/profile.rs": [
-       "BgvProfile::new"
-      ],
+      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": ["RnsCenteredExtensionPlan::new"],
+      "crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"],
+      "crates/iroha_fhe/src/bgv/profile.rs": ["BgvProfile::new"],
       "crates/iroha_fhe/src/rns_chain.rs": [
        "CongruentScaleDown::apply",
+       "CongruentScaleDown::dropped_len",
        "CongruentScaleDown::new",
        "RnsBasis::conversion_target",
        "RnsBasis::convert",
@@ -2714,11 +2756,8 @@
      "role": "canonical",
      "callers_exhaustive": false,
      "callers": {
-      "crates/iroha_fhe/src/rns_chain.rs": [
-       "CongruentScaleDown::apply",
-       "RnsBasis::convert",
-       "RnsBasis::reconstruct_canonical"
-      ]
+      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": ["RnsCenteredExtensionPlan::build_witness"],
+      "crates/iroha_fhe/src/rns_chain.rs": ["CongruentScaleDown::apply", "RnsBasis::convert", "RnsBasis::reconstruct_canonical"]
      }
     },
     {
@@ -2727,15 +2766,9 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": [
-       "RnsCenteredExtensionPlan::new"
-      ],
-      "crates/iroha_fhe/src/bgv/profile.rs": [
-       "BgvProfile::new"
-      ],
-      "crates/iroha_fhe/src/rns_chain.rs": [
-       "CongruentScaleDown::new"
-      ]
+      "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": ["RnsCenteredExtensionPlan::new"],
+      "crates/iroha_fhe/src/bgv/profile.rs": ["BgvProfile::new"],
+      "crates/iroha_fhe/src/rns_chain.rs": ["CongruentScaleDown::new"]
      }
     },
     {
@@ -2855,8 +2888,16 @@
    "reason": "FIPS 204 ML-DSA polynomial arithmetic modulo 8380417 with the standard's zeta table, Montgomery form and rounding decomposition. The signature algorithm specifies it; it keeps its algorithm-specific owner.",
    "symbols": [
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "montgomery_reduce"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "ntt"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "invntt_tomont"},
+    {
+     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
+     "symbol": "scalar_ntt",
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
+    },
+    {
+     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
+     "symbol": "scalar_invntt_tomont",
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
+    },
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_pointwise_montgomery"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_add"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_sub"},
@@ -2866,7 +2907,20 @@
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_decompose"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_ntt"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "reduce32"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_reduce"}
+    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_reduce"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "invntt_tomont"}
+   ]
+  },
+  {
+   "id": "aigis.sig2_arithmetic",
+   "owner": {"crate": "iroha_aigis", "path": "crates/iroha_aigis/src/math.rs"},
+   "tasks": [],
+   "reason": "Aigis-Sig2 polynomial arithmetic in Z_q[X]/(X^256 + 1) with q = 3870721: the negacyclic transform and its inverse over the scheme's twiddle table and the rounding decomposition. The signature algorithm specifies it and the upstream parameter-two vectors test it; like ML-DSA it keeps its algorithm-specific owner and is not an RLWE ring kernel of iroha_fhe.",
+   "symbols": [
+    {"path": "crates/iroha_aigis/src/math.rs", "symbol": "ntt"},
+    {"path": "crates/iroha_aigis/src/math.rs", "symbol": "inverse_ntt"},
+    {"path": "crates/iroha_aigis/src/math.rs", "symbol": "decompose"}
    ]
   },
   {
@@ -2931,19 +2985,16 @@
    "id": "fastpq.goldilocks_cpu_transforms",
    "owner": {"crate": "fastpq_prover", "path": "crates/fastpq_prover/src/goldilocks_transform.rs"},
    "tasks": ["B.1", "B.2", "B.3"],
-   "reason": "CPU Goldilocks proof-field transforms of FASTPQ: the radix-2 transform with its scalar helpers (cyclotomic.rs), the trace and LDE planner (fft.rs) and the exact-root column transform with its CPU fallback (goldilocks_transform.rs). They transform STARK trace columns over the proof field, not an RLWE ring, and stay with the shared proof backend. specs/fastpq/shared_backend_inventory.json (task B.1) is the census of every Goldilocks owner.",
+   "reason": "CPU Goldilocks proof-field transforms of FASTPQ: the radix-2 transform with its stage and root-table helpers (cyclotomic.rs, which takes its scalar Goldilocks arithmetic from field.rs), the trace and LDE planner (fft.rs) and the exact-root column transform with its CPU fallback (goldilocks_transform.rs). They transform STARK trace columns over the proof field, not an RLWE ring, and stay with the shared proof backend. specs/fastpq/shared_backend_inventory.json (task B.1) is the census of every Goldilocks owner.",
    "symbols": [
-    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "add_mod"},
-    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "apply_stage"},
     {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "bit_reverse"},
     {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "fft"},
     {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "ifft"},
-    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "mul_mod"},
-    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "multiplicative_inverse"},
-    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "pow_mod"},
-    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "power_mod"},
-    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "reduce_wide"},
-    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "sub_mod"},
+    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "normalizing_stage"},
+    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "power"},
+    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "root_powers"},
+    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "stage"},
+    {"path": "crates/fastpq_prover/src/cyclotomic.rs", "symbol": "transform"},
     {"path": "crates/fastpq_prover/src/fft.rs", "symbol": "Planner::fft_columns"},
     {"path": "crates/fastpq_prover/src/fft.rs", "symbol": "Planner::fft_columns_cpu"},
     {"path": "crates/fastpq_prover/src/fft.rs", "symbol": "Planner::fft_gpu", "cfg": ["any(test, feature = \"bench\")"]},
@@ -2986,6 +3037,21 @@
     {"path": "crates/iroha_crypto/src/fhe_bfv.rs", "symbol": "BFV_FULL_BOOTSTRAP_NATIVE_STARK_GOLDILOCKS_MODULUS_V1"},
     {"path": "crates/iroha_core_zk/src/stark.rs", "symbol": "Fq::reduce"}
    ]
+  },
+  {
+   "id": "execution_stark.goldilocks_transforms",
+   "owner": {"crate": "iroha_execution_stark", "path": "crates/iroha_execution_stark/src/ntt.rs"},
+   "tasks": ["B.1", "B.2", "B.3"],
+   "reason": "Radix-2 Goldilocks transforms of the bounded-integer execution STARK that RaceV1 proves on: the bit-reversal permutation, the stage tables and decimation-in-time butterflies, and the subgroup and coset transforms of its trace and low-degree extension. They transform STARK columns over the proof field, not an RLWE ring, so they do not move to iroha_fhe. specs/fastpq/shared_backend_inventory.json records the crate as a FASTPQ-style duplicate owner whose consolidation onto the shared proof backend B.3 decides.",
+   "symbols": [
+    {"path": "crates/iroha_execution_stark/src/ntt.rs", "symbol": "bit_reverse_permute"},
+    {"path": "crates/iroha_execution_stark/src/ntt.rs", "symbol": "stage_tables"},
+    {"path": "crates/iroha_execution_stark/src/ntt.rs", "symbol": "dit"},
+    {"path": "crates/iroha_execution_stark/src/ntt.rs", "symbol": "Domain::forward"},
+    {"path": "crates/iroha_execution_stark/src/ntt.rs", "symbol": "Domain::inverse"},
+    {"path": "crates/iroha_execution_stark/src/ntt.rs", "symbol": "Domain::forward_on_coset"},
+    {"path": "crates/iroha_execution_stark/src/ntt.rs", "symbol": "Domain::inverse_on_coset"}
+   ]
   }
  ],
  "unrelated_kernel_named": [
@@ -3003,6 +3069,11 @@
    "path": "crates/iroha_core_privacy/src/privacy_engines/jindo/protocol.rs",
    "symbol": "coefficients_have_unique_inner_balanced_lift",
    "reason": "Bound predicate on balanced coefficients of the Jindo response; it lifts nothing."
+  },
+  {
+   "path": "crates/iroha_pasta/src/field/mod.rs",
+   "symbol": "impl_pasta_field::montgomery_low_word",
+   "reason": "The Pasta prime-field hash projection takes the low 32 bits of the stored Montgomery representation. It performs no ring multiplication or transform."
   }
  ],
  "protocol_logic": [
@@ -3714,7 +3785,7 @@
    "component": "Scalar slot encodings, slot masks/movement/broadcast, and public-layout BSGS/Horner slot maps",
    "tasks": ["C.3", "C.4", "C.8", "C.9", "R.11", "R.8", "R.7"],
    "executes": ["evaluation"],
-   "note": "Subalgebra membership of a hidden plaintext needs a proof from whoever encrypted it; that proof is task R.11. `bgv::routing` plans and evaluates the matrix diagonals admitted by immutable public layout support under explicit coefficient, output and scratch budgets; its public split chooses Galois work within public noise capacity. Authentication, scalar-subalgebra membership, circuit privacy and whole-application budgeting remain external. Baby residue owners are transformed once per request; identical centered diagonal multipliers and leaf sums use the shared canonical NTT in place, with only completed leaves inverted. Arithmetic units use the existing CostModel and remain distinct from full application work accounting. Explicit public-prefix masks derive their exact centered coefficient norms for fixed public counts; the potentially hidden-count prefix API retains its count-independent vector bound. Routing plans/maps share one immutable public row-support layout; every supported zero remains stored and unsupported nonzeros are refused during clearing row preparation. The same canonical evaluator omits only publicly absent diagonals and empty Horner branches; supported private zero coefficients retain identical operations/read order. Each output has its exact canonical shape transfer, with no common-bound widening or noise decrease. The complete public baby cache and required-key preflight remain. Public odd-unit activity masks are shared with the immutable layout and charged as metadata. Metadata and preparation row payload have separate explicit ceilings; these storage and arithmetic optimizations add no runtime activation. Effective precision is bound by each encoding and prepared map before private reads; slot count depends on base p-1, with a compatible prime-power root tower and canonical unit inverses. u32 coefficients retain the p^E<2^31 bound. Neither encoding nor ordinary routing lowers precision.",
+   "note": "Subalgebra membership of a hidden plaintext needs a proof from whoever encrypted it; that proof is task R.11. `bgv::routing` plans and evaluates the matrix diagonals admitted by immutable public layout support under explicit coefficient, output and scratch budgets; its public split chooses Galois work within public noise capacity. Authentication, scalar-subalgebra membership, circuit privacy and whole-application budgeting remain external. Baby residue owners receive one full transform per request. Each diagonal uses a slot-length transform on one centered RNS limb at a time. The shared grouped pointwise kernels accumulate products into each leaf before its inverse transform. Arithmetic units use the existing CostModel and remain distinct from full application work accounting. Explicit public-prefix masks derive their exact centered coefficient norms for fixed public counts; the potentially hidden-count prefix API retains its count-independent vector bound. Routing plans/maps share one immutable public row-support layout; every supported zero remains stored and unsupported nonzeros are refused during clearing row preparation. The same canonical evaluator omits only publicly absent diagonals and empty Horner branches; supported private zero coefficients retain identical operations/read order. Each output has its exact canonical shape transfer, with no common-bound widening or noise decrease. The complete public baby cache and required-key preflight remain. Public odd-unit activity masks are shared with the immutable layout and charged as metadata. Metadata and preparation row payload have separate explicit ceilings; these storage and arithmetic optimizations add no runtime activation. Effective precision is bound by each encoding and prepared map before private reads; slot count depends on base p-1, with a compatible prime-power root tower and canonical unit inverses. u32 coefficients retain the p^E<2^31 bound. Neither encoding nor ordinary routing lowers precision.",
    "path": "crates/iroha_fhe/src/bgv/encoding.rs",
    "symbols": []
   },
@@ -3817,7 +3888,7 @@
    "component": "Encrypted evaluation of affine normal forms through one padded shared packed-routing schedule",
    "tasks": ["R.3", "R.7", "C.3"],
    "executes": ["evaluation"],
-   "note": "Owner-side preparation copies canonical affine forms into the shared clearing SlotLinearMap<1,1>. Each request masks original input slots, inserts its current initialized lanes and constant one, runs the publicly planned BSGS/Horner routing and applies the fixed output mask. Tested profiles use 22 Galois applications and 130 plaintext products. The prepared map supports different associated data without stale lane values; private coefficients do not select the request schedule. This unqualified arithmetic has no normalization proof, malicious-input proof, circuit-privacy sanitizer, complete resource qualification or refresh evaluator. Existing runtime backend refusals remain. Affine/bounded plans take explicit same-master effective F257 precision and require128 slots; fresh inputs, masks, initialized lanes and trivial zeros use that context while all physical errors retain master p^E. This foundation adds no bounded refresh loop or packed-input authority.",
+   "note": "The affine evaluator routes the 64 encrypted inputs into 64 padded outputs through one shared BSGS/Horner map. Per-request constant and lane contributions use all 32 initialized lanes in one packed plaintext addition. The public profile fixes the level and routing support. The implementation covers arithmetic and exact noise admission. Committed normalization, key and input proofs, circuit privacy and production qualification remain open.",
    "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
    "symbols": []
   },
@@ -3902,6 +3973,16 @@
    "symbols": []
   },
   {
+   "id": "ram_lfe.bgv_output_decoding",
+   "scheme": "ram_lfe",
+   "component": "Canonical decoding of the 64 padded F257 output slots",
+   "tasks": ["R.8"],
+   "executes": [],
+   "note": "Checks a locally decrypted plaintext against the effective profile, scalar subalgebra and upper padding. Authenticated opening still requires the decryption and PRF relation.",
+   "path": "crates/iroha_crypto/src/ram_lfe/bgv_output.rs",
+   "symbols": []
+  },
+  {
    "id": "ram_lfe.bgv_input_construction",
    "scheme": "ram_lfe",
    "component": "Canonical admitted encoding, checked scalar encryption and actual source-level switching into one closed packed owner",
@@ -3925,10 +4006,7 @@
    "id": "shared.rns_chain_air",
    "scheme": "shared_arithmetic",
    "component": "FastPQ canonical RNS conversion/division relations with one shared private kernel and separate public diagnostic bindings",
-   "tasks": [
-    "C.8",
-    "B.2"
-   ],
+   "tasks": ["C.8", "B.2"],
    "executes": [],
    "path": "crates/fastpq_prover/src/gadgets/rns_chain_air.rs",
    "symbols": [],
@@ -3938,10 +4016,7 @@
    "id": "shared.rns_chain_air_integer",
    "scheme": "shared_arithmetic",
    "component": "Private bounded integer polynomial gates shared by both FastPQ RNS conversion/division relations",
-   "tasks": [
-    "C.8",
-    "B.2"
-   ],
+   "tasks": ["C.8", "B.2"],
    "executes": [],
    "path": "crates/fastpq_prover/src/gadgets/rns_chain_air/integer.rs",
    "symbols": [],
@@ -3951,10 +4026,7 @@
    "id": "shared.rns_chain_air_centered_extension",
    "scheme": "shared_arithmetic",
    "component": "Canonical centered RNS basis-extension relation using the shared word/gate/comparator owner",
-   "tasks": [
-    "C.8",
-    "B.2"
-   ],
+   "tasks": ["C.8", "B.2"],
    "executes": [],
    "path": "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs",
    "symbols": [],
@@ -4552,6 +4624,107 @@
   }
  ],
  "function_assignment": [
+  {
+   "path": "crates/fastpq_prover/src/gadgets/rns_chain_air.rs",
+   "production": {
+    "shared.rns_chain_air": [
+     "Builder::constant",
+     "Builder::equal",
+     "Builder::gate",
+     "Builder::reconstruct",
+     "Builder::word",
+     "Geometry::admit",
+     "Geometry::new",
+     "RnsChainWitness::drop",
+     "RnsChainWitness::fmt",
+     "RnsChainWitness::row",
+     "RnsChainWitness::row_mut",
+     "RnsChainWitness::rows",
+     "RnsChainWitness::width",
+     "RnsChainWitness::zeroize",
+     "RnsKernel::evaluate_row",
+     "RnsKernel::fill_row",
+     "RnsScaleDownAir::evaluate",
+     "RnsScaleDownAir::plan",
+     "RnsScaleDownAir::public_columns",
+     "RnsScaleDownAir::public_value",
+     "RnsScaleDownAir::schema",
+     "RnsScaleDownAir::statement_bytes",
+     "RnsScaleDownPlan::bind",
+     "RnsScaleDownPlan::build_witness",
+     "RnsScaleDownPlan::check_input",
+     "RnsScaleDownPlan::evaluate_row",
+     "RnsScaleDownPlan::kernel",
+     "RnsScaleDownPlan::new",
+     "RnsScaleDownPlan::requirements",
+     "RnsScaleDownPlan::schema",
+     "add",
+     "check_input",
+     "compile",
+     "evaluate_reference",
+     "limit",
+     "multiply",
+     "native_heap_bytes",
+     "put_word",
+     "semantic_error",
+     "word_view"
+    ]
+   },
+   "test_gated": {"shared.rns_chain_air_unit_tests": ["mod retirement_tests"]}
+  },
+  {
+   "path": "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs",
+   "production": {
+    "shared.rns_chain_air_centered_extension": [
+     "RnsCenteredExtensionAir::evaluate",
+     "RnsCenteredExtensionAir::plan",
+     "RnsCenteredExtensionAir::public_columns",
+     "RnsCenteredExtensionAir::public_value",
+     "RnsCenteredExtensionAir::schema",
+     "RnsCenteredExtensionAir::statement_bytes",
+     "RnsCenteredExtensionPlan::bind",
+     "RnsCenteredExtensionPlan::build_witness",
+     "RnsCenteredExtensionPlan::evaluate_row",
+     "RnsCenteredExtensionPlan::kernel",
+     "RnsCenteredExtensionPlan::new",
+     "RnsCenteredExtensionPlan::requirements",
+     "RnsCenteredExtensionPlan::schema",
+     "compile_extension",
+     "extension_counts",
+     "extension_native_heap_bytes"
+    ]
+   },
+   "test_gated": {}
+  },
+  {
+   "path": "crates/fastpq_prover/src/gadgets/rns_chain_air/integer.rs",
+   "production": {
+    "shared.rns_chain_air_integer": [
+     "ClearingAdd::drop",
+     "GateKind::binary",
+     "GateKind::layout",
+     "IntegerError::fmt",
+     "Residues::bits",
+     "Residues::push",
+     "check_geometry",
+     "emit_add",
+     "emit_canonical",
+     "emit_product",
+     "emit_sum",
+     "evaluate",
+     "fill",
+     "fill_add_carries",
+     "fill_canonical",
+     "fill_product",
+     "fill_sum_carries",
+     "pack",
+     "public_word",
+     "word",
+     "write_bits"
+    ]
+   },
+   "test_gated": {"shared.rns_chain_air_integer_unit_tests": ["mod tests"]}
+  },
   {
    "path": "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs",
    "production": {
@@ -6008,17 +6181,35 @@
    "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
    "production": {
     "ram_lfe.bgv_affine_evaluation": [
+     "RamLfeBgvAffineFunctionV1::evaluate",
+     "RamLfeBgvAffineFunctionV1::prepare",
+     "RamLfeBgvAffinePlanV1::at_level",
      "RamLfeBgvAffinePlanV1::check_inputs",
      "RamLfeBgvAffinePlanV1::galois_applications",
      "RamLfeBgvAffinePlanV1::galois_elements",
      "RamLfeBgvAffinePlanV1::new",
      "RamLfeBgvAffinePlanV1::output_shape",
      "RamLfeBgvAffineProgramV1::evaluate",
+     "RamLfeBgvAffineProgramV1::evaluate_preflighted",
      "RamLfeBgvAffineProgramV1::fmt",
      "RamLfeBgvAffineProgramV1::from_normal_form"
     ]
    },
    "test_gated": {}
+  },
+  {
+   "path": "crates/iroha_crypto/src/ram_lfe/bgv_input.rs",
+   "production": {
+    "ram_lfe.bgv_input_construction": [
+     "RamLfeBgvPackedInputV1::add_plain_retaining_input",
+     "RamLfeBgvPackedInputV1::ciphertext",
+     "RamLfeBgvPackedInputV1::encrypt",
+     "RamLfeBgvPackedInputV1::fmt",
+     "RamLfeBgvPackedInputV1::preflight",
+     "RamLfeBgvPackedInputV1::shape"
+    ]
+   },
+   "test_gated": {"ram_lfe.inline_unit_tests": ["mod tests"]}
   },
   {
    "path": "crates/iroha_crypto/src/ram_lfe/bgv_nonlinear.rs",
@@ -6151,17 +6342,8 @@
    "test_gated": {}
   },
   {
-   "path": "crates/iroha_crypto/src/ram_lfe/bgv_input.rs",
-   "production": {
-    "ram_lfe.bgv_input_construction": [
-     "RamLfeBgvPackedInputV1::add_plain_retaining_input",
-     "RamLfeBgvPackedInputV1::ciphertext",
-     "RamLfeBgvPackedInputV1::encrypt",
-     "RamLfeBgvPackedInputV1::fmt",
-     "RamLfeBgvPackedInputV1::preflight",
-     "RamLfeBgvPackedInputV1::shape"
-    ]
-   },
+   "path": "crates/iroha_crypto/src/ram_lfe/bgv_output.rs",
+   "production": {"ram_lfe.bgv_output_decoding": ["RamLfeOrderedOutputV1::from_bgv_plaintext"]},
    "test_gated": {"ram_lfe.inline_unit_tests": ["mod tests"]}
   },
   {
@@ -6319,6 +6501,8 @@
      "Scalars::zeroed",
      "allocation_error",
      "dot",
+     "gate_operand_offset",
+     "gate_operand_range",
      "ram_lfe_reference_normalize_v1",
      "ram_lfe_v1_centered_scalar",
      "reserve"
@@ -6399,6 +6583,7 @@
      "HiddenRamFheProgramBuilder::fmt",
      "HiddenRamFheProgramBuilder::push",
      "Tape::drop",
+     "Tape::eq",
      "Tape::initialized",
      "Tape::new",
      "codec_error",
@@ -6582,6 +6767,7 @@
      "Ciphertext::profile_identity",
      "Ciphertext::to_bytes",
      "Ciphertext::trivial",
+     "Ciphertext::trivial_subring",
      "Plaintext::bound",
      "Plaintext::centered_residues",
      "Plaintext::check_profile",
@@ -6602,8 +6788,10 @@
      "SecretKey::decrypt",
      "SecretKey::inner_product",
      "centered_magnitude",
+     "centered_subring_residues",
      "decode_inner_product",
      "frame_reserve",
+     "lift_centered_into",
      "pack_limb",
      "packed_limb_bytes",
      "residue_width",
@@ -6699,6 +6887,7 @@
      "CostModel::encryption_units",
      "CostModel::evaluation_key_bytes",
      "CostModel::forward_transform_units",
+     "CostModel::forward_units_for_degree",
      "CostModel::inverse_transform_units",
      "CostModel::key_switch_scratch_words",
      "CostModel::key_switch_units",
@@ -6741,6 +6930,7 @@
      "SlotEncoding::slot_count",
      "SlotEncoding::slot_mask",
      "SlotEncoding::slot_source",
+     "SlotEncoding::slot_sources",
      "SlotEncoding::slots",
      "SlotEncoding::slots_to_coefficients",
      "SlotEncoding::spread",
@@ -6840,6 +7030,7 @@
      "SwitchingKeyKind::from_frame_tag",
      "check_coin_shape",
      "decode_polys",
+     "evaluation_key_frame_bytes",
      "frame_body",
      "galois_power",
      "masked_error",
@@ -6857,7 +7048,6 @@
      "PlanMetadataRequirement::repeated",
      "PlanMetadataRequirement::retained_bytes",
      "add",
-     "encoding_scratch",
      "geometry",
      "mul",
      "shape_heap",
@@ -6934,6 +7124,7 @@
    "production": {
     "rns_bgv.polynomial_owner": [
      "RnsPoly::add_assign",
+     "RnsPoly::add_evaluation_product",
      "RnsPoly::automorphism",
      "RnsPoly::check_same_shape",
      "RnsPoly::drop",
@@ -7081,13 +7272,16 @@
    "path": "crates/iroha_fhe/src/bgv/routing.rs",
    "production": {
     "rns_bgv.slot_encoding": [
-     "NttCiphertext::add_assign",
+     "NttCiphertext::accumulate_slot_product",
      "NttCiphertext::from_ciphertext",
      "NttCiphertext::into_ciphertext",
-     "NttCiphertext::multiply_plain",
+     "PackedCoefficients::drop",
+     "PackedCoefficients::drop::clear",
+     "PackedCoefficients::get",
+     "PackedCoefficients::new",
+     "PackedCoefficients::new::zeros",
      "PreparationRow::drop",
      "SlotLinearMap::coefficient",
-     "SlotLinearMap::drop",
      "SlotLinearMap::evaluate",
      "SlotLinearMap::fmt",
      "SlotLinearMap::fold_giants",
@@ -7114,7 +7308,9 @@
      "SlotLinearPlan::scratch_residue_bytes",
      "SlotLinearPlan::slots",
      "SlotLinearPlan::with_layout",
+     "coefficient_width",
      "group_element",
+     "pack_row",
      "plan_fold",
      "plan_split"
     ]
@@ -11943,115 +12139,6 @@
      "zk_ams_mkhe_cks_statement_digest_v1"
     ]
    }
-  },
-  {
-   "path": "crates/fastpq_prover/src/gadgets/rns_chain_air.rs",
-   "production": {
-    "shared.rns_chain_air": [
-     "Builder::constant",
-     "Builder::equal",
-     "Builder::gate",
-     "Builder::reconstruct",
-     "Builder::word",
-     "Geometry::admit",
-     "Geometry::new",
-     "RnsChainWitness::drop",
-     "RnsChainWitness::fmt",
-     "RnsChainWitness::row",
-     "RnsChainWitness::row_mut",
-     "RnsChainWitness::rows",
-     "RnsChainWitness::width",
-     "RnsChainWitness::zeroize",
-     "RnsKernel::evaluate_row",
-     "RnsKernel::fill_row",
-     "RnsScaleDownAir::evaluate",
-     "RnsScaleDownAir::plan",
-     "RnsScaleDownAir::public_columns",
-     "RnsScaleDownAir::public_value",
-     "RnsScaleDownAir::schema",
-     "RnsScaleDownAir::statement_bytes",
-     "RnsScaleDownPlan::bind",
-     "RnsScaleDownPlan::build_witness",
-     "RnsScaleDownPlan::check_input",
-     "RnsScaleDownPlan::evaluate_row",
-     "RnsScaleDownPlan::kernel",
-     "RnsScaleDownPlan::new",
-     "RnsScaleDownPlan::requirements",
-     "RnsScaleDownPlan::schema",
-     "add",
-     "check_input",
-     "compile",
-     "evaluate_reference",
-     "limit",
-     "multiply",
-     "native_heap_bytes",
-     "put_word",
-     "semantic_error",
-     "word_view"
-    ]
-   },
-   "test_gated": {
-    "shared.rns_chain_air_unit_tests": [
-     "mod retirement_tests"
-    ]
-   }
-  },
-  {
-   "path": "crates/fastpq_prover/src/gadgets/rns_chain_air/integer.rs",
-   "production": {
-    "shared.rns_chain_air_integer": [
-     "ClearingAdd::drop",
-     "GateKind::binary",
-     "GateKind::layout",
-     "IntegerError::fmt",
-     "Residues::bits",
-     "Residues::push",
-     "check_geometry",
-     "emit_add",
-     "emit_canonical",
-     "emit_product",
-     "emit_sum",
-     "evaluate",
-     "fill",
-     "fill_add_carries",
-     "fill_canonical",
-     "fill_product",
-     "fill_sum_carries",
-     "pack",
-     "public_word",
-     "word",
-     "write_bits"
-    ]
-   },
-   "test_gated": {
-    "shared.rns_chain_air_integer_unit_tests": [
-     "mod tests"
-    ]
-   }
-  },
-  {
-   "path": "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs",
-   "production": {
-    "shared.rns_chain_air_centered_extension": [
-     "RnsCenteredExtensionAir::evaluate",
-     "RnsCenteredExtensionAir::plan",
-     "RnsCenteredExtensionAir::public_columns",
-     "RnsCenteredExtensionAir::public_value",
-     "RnsCenteredExtensionAir::schema",
-     "RnsCenteredExtensionAir::statement_bytes",
-     "RnsCenteredExtensionPlan::bind",
-     "RnsCenteredExtensionPlan::build_witness",
-     "RnsCenteredExtensionPlan::evaluate_row",
-     "RnsCenteredExtensionPlan::kernel",
-     "RnsCenteredExtensionPlan::new",
-     "RnsCenteredExtensionPlan::requirements",
-     "RnsCenteredExtensionPlan::schema",
-     "compile_extension",
-     "extension_counts",
-     "extension_native_heap_bytes"
-    ]
-   },
-   "test_gated": {}
   }
  ],
  "hkdf": {
@@ -12365,184 +12452,30 @@
      "test_only": true
     },
     {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/artifacts/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/torii.json kept by the parliament_ballot_beacon_borrow_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
+     "path": "formal/lean/Iroha/Isi/Identity/Claim.lean",
+     "kind": "source_anchor",
+     "literals": ["x.backend == .hkdf"],
+     "note": "Lean model of identifier claims; R.6 retires the hkdf constructor with the backend."
     },
     {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/versions/current/torii.json kept by the parliament_ballot_beacon_borrow_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
+     "path": "formal/lean/Iroha/Isi/Identity/Policy.lean",
+     "kind": "source_anchor",
+     "literals": ["g.backend == .hkdf"],
+     "note": "Lean model of program-policy registration and activation over the hkdf backend."
     },
     {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "kind": "documentation",
-     "literals": ["HkdfSha3_512PrfV1"],
-     "note": "Frozen capture of crates/iroha_core/src/state/tests.rs kept by the parliament_ballot_beacon_borrow_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
+     "path": "formal/lean/Iroha/Isi/Identity/State.lean",
+     "kind": "source_anchor",
+     "literals": ["inductive Backend where | hkdf"],
+     "note": "The Lean backend type; its hkdf constructor models HkdfSha3_512PrfV1."
     },
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "kind": "test", "literals": ["An active production HKDF program"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "kind": "test", "literals": ["A production HKDF program owned by alice"]},
     {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of crates/iroha_torii/assets/openapi/torii.json kept by the parliament_ballot_beacon_borrow_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of javascript/iroha_js/index.d.ts kept by the parliament_ballot_beacon_borrow_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/artifacts/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/torii.json kept by the parliament_ballot_daemon_startup_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/versions/current/torii.json kept by the parliament_ballot_daemon_startup_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "kind": "documentation",
-     "literals": ["HkdfSha3_512PrfV1"],
-     "note": "Frozen capture of crates/iroha_core/src/state/tests.rs kept by the parliament_ballot_daemon_startup_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of crates/iroha_torii/assets/openapi/torii.json kept by the parliament_ballot_daemon_startup_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of javascript/iroha_js/index.d.ts kept by the parliament_ballot_daemon_startup_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/artifacts/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/torii.json kept by the parliament_ballot_execution_result_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/versions/current/torii.json kept by the parliament_ballot_execution_result_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "kind": "documentation",
-     "literals": ["HkdfSha3_512PrfV1"],
-     "note": "Frozen capture of crates/iroha_core/src/state/tests.rs kept by the parliament_ballot_execution_result_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of crates/iroha_torii/assets/openapi/torii.json kept by the parliament_ballot_execution_result_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of javascript/iroha_js/index.d.ts kept by the parliament_ballot_execution_result_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/artifacts/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/torii.json kept by the parliament_ballot_post_merge_source_check validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/versions/current/torii.json kept by the parliament_ballot_post_merge_source_check validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "kind": "documentation",
-     "literals": ["HkdfSha3_512PrfV1"],
-     "note": "Frozen capture of crates/iroha_core/src/state/tests.rs kept by the parliament_ballot_post_merge_source_check validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of crates/iroha_torii/assets/openapi/torii.json kept by the parliament_ballot_post_merge_source_check validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of javascript/iroha_js/index.d.ts kept by the parliament_ballot_post_merge_source_check validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/artifacts/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/torii.json kept by the parliament_ballot_source_guard_regressions validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/artifacts/openapi/versions/current/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/versions/current/torii.json kept by the parliament_ballot_source_guard_regressions validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_core/src/state/tests.rs.template",
-     "kind": "documentation",
-     "literals": ["HkdfSha3_512PrfV1"],
-     "note": "Frozen capture of crates/iroha_core/src/state/tests.rs kept by the parliament_ballot_source_guard_regressions validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_torii/assets/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of crates/iroha_torii/assets/openapi/torii.json kept by the parliament_ballot_source_guard_regressions validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/javascript/iroha_js/index.d.ts.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of javascript/iroha_js/index.d.ts kept by the parliament_ballot_source_guard_regressions validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/artifacts/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/torii.json kept by the parliament_ballot_torii_release_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of artifacts/openapi/versions/current/torii.json kept by the parliament_ballot_torii_release_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "kind": "documentation",
-     "literals": ["HkdfSha3_512PrfV1"],
-     "note": "Frozen capture of crates/iroha_core/src/state/tests.rs kept by the parliament_ballot_torii_release_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of crates/iroha_torii/assets/openapi/torii.json kept by the parliament_ballot_torii_release_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "kind": "documentation",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "note": "Frozen capture of javascript/iroha_js/index.d.ts kept by the parliament_ballot_torii_release_guard validation bundle, which records its digest. It records that revision and imports nothing; R.6 leaves it unchanged and does not count it as a current user."
+     "path": "formal/lean/report.json",
+     "kind": "source_anchor",
+     "literals": ["Iroha.Isi.Identity.Backend.hkdf"],
+     "note": "Generated statement report of the identity models above."
     }
    ],
    "consumer_evidence": [
@@ -12620,12 +12553,13 @@
   },
   "unrelated_preserve": {
    "disposition": "preserve",
-   "summary": "HKDF key derivation unrelated to RAM-LFE, the dependency entries that carry it, and frozen validation records that name the hkdf crate or capture such a derivation. R.6 must not remove any of it.",
+   "summary": "HKDF key derivation unrelated to RAM-LFE, the dependency entries that carry it, and the frozen lockfile of the rejected FAEST cross-verification build that names the hkdf crate. R.6 must not remove any of it.",
    "entries": [
     {"path": "contracts/evm/sccp/test/sccp_v1_model.js", "purpose": "Independent SCCP BLS KeyGen reference using HKDF-SHA-256."},
     {"path": "crates/iroha_sccp/tests/reference_support/bls_support.rs", "purpose": "Independent SCCP BLS KeyGen reference using HKDF-SHA-256."},
     {"path": "scripts/sccp_reference/bls_sig.py", "purpose": "Independent SCCP BLS KeyGen reference using HKDF-SHA-256."},
     {"path": "Cargo.lock", "purpose": "Lock entry of the hkdf crate."},
+    {"path": "experiments/kagemusha-spartan/Cargo.lock", "purpose": "Lock entry of the hkdf crate in the standalone Spartan experiment's lockfile."},
     {"path": "IrohaSwift/Sources/IrohaSwift/Confidential.swift", "purpose": "Confidential key hierarchy and note or memo key derivation."},
     {"path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift", "purpose": "Confidential key hierarchy and note or memo key derivation."},
     {"path": "IrohaSwift/Sources/IrohaSwift/IrohaPeerNearbyV1.swift", "purpose": "Peer-nearby session transcript keys."},
@@ -12634,7 +12568,8 @@
     {"path": "crates/iroha_core_privacy/src/privacy_engines/pq_masp/wire.rs", "purpose": "PQ-MASP labeled key derivation."},
     {
      "path": "crates/iroha_crypto/Cargo.toml",
-     "purpose": "Declaration of the hkdf dependency, shared by the RAM-LFE backend and the preserved users."
+     "purpose": "Declaration of the hkdf dependency, shared by the RAM-LFE backend and the preserved users.",
+     "evidence": "hkdf = { version"
     },
     {"path": "crates/iroha_crypto/src/confidential.rs", "purpose": "Confidential key hierarchy and note or memo key derivation."},
     {"path": "crates/iroha_crypto/src/confidential_memo.rs", "purpose": "Confidential key hierarchy and note or memo key derivation."},
@@ -12644,7 +12579,7 @@
     {
      "path": "crates/iroha_crypto/src/lib.rs",
      "purpose": "Documentation of ML-DSA seed expansion on KeyPair.",
-     "evidence": "domain-separated HKDF-SHA-512 expansion"
+     "evidence": "suite-specific HKDF-SHA-512 labels"
     },
     {"path": "crates/iroha_crypto/src/mldsa_seed.rs", "purpose": "ML-DSA key-generation seed expansion."},
     {"path": "crates/iroha_crypto/src/signature/bls/implementation.rs", "purpose": "BLS key-generation seed extraction."},
@@ -12673,10 +12608,6 @@
     {
      "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/IrohaKeyManager.java",
      "purpose": "Deterministic software key export wrapping."
-    },
-    {
-     "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/connect/ConnectCrypto.java",
-     "purpose": "Connect session direction keys and their dependency."
     },
     {
      "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/crypto/export/DeterministicKeyExporter.java",
@@ -12712,398 +12643,6 @@
     {
      "path": "crates/iroha_zkp_vole/tests/fixtures/faest_v3_0_2/cross_verification_evidence/rejected_publication/build-root-Cargo.lock.template",
      "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_adapter_bound/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_adapter_source_recovery/receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_adapter_source_recovery/source/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_adapter_source_recovery/validated/receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_adapter_source_recovery/validated/source/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/Cargo.lock.build.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/build-receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/build-source-after.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/build-source.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/campaign-1/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/dependency-metadata.json",
-     "purpose": "Frozen Cargo metadata of a recorded validation build; it lists the hkdf package."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/Cargo.lock.build.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/build-receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/build-source.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/dependency-metadata.json",
-     "purpose": "Frozen Cargo metadata of a recorded validation build; it lists the hkdf package."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/generated-source/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/generated-source/root-Cargo.lock.template.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/generated-source/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/generated-source/root-Cargo.lock.template.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/initial-preparation/dependency-metadata.json",
-     "purpose": "Frozen Cargo metadata of a recorded validation build; it lists the hkdf package."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_arena_sufficiency/oracle-Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_arena_sufficiency/oracle-clippy.txt",
-     "purpose": "Frozen compiler log of a recorded validation build; it shows the hkdf crate being built."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_arena_sufficiency/oracle-test.txt",
-     "purpose": "Frozen compiler log of a recorded validation build; it shows the hkdf crate being built."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_arena_sufficiency/post-build-Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_b6/android-build-accel.txt",
-     "purpose": "Frozen compiler log of a recorded validation build; it shows the hkdf crate being built."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_b6/current-resource-Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_b6/current-resource-coherence.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_b6/ios-bridge-host-tests-accel.txt",
-     "purpose": "Frozen compiler log of a recorded validation build; it shows the hkdf crate being built."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_b6/ios_host_template/bridge/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_b6/measured-root-Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_b6/qualification-root-Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_b6/source-framing-coherence.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "purpose": "Frozen capture of crates/iroha_crypto/src/threshold_bls.rs: the threshold BLS beacon seed and checkpoint key HKDF-SHA256 derivation that the live file keeps. Not the RAM-LFE backend."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/build-v2/Cargo.lock.build.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/build-v2/build-receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/build-v2/build-source.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/build-v2/dependency-metadata.json",
-     "purpose": "Frozen Cargo metadata of a recorded validation build; it lists the hkdf package."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/build-v2/generated-source/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/build-v2/generated-source/root-Cargo.lock.template.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/campaign/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/fatal-output/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/preparation-v1/dependency-metadata.json",
-     "purpose": "Frozen Cargo metadata of a recorded validation build; it lists the hkdf package."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/stack/receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_current_correspondence/analysis/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "purpose": "Frozen capture of crates/iroha_crypto/src/threshold_bls.rs: the threshold BLS beacon seed and checkpoint key HKDF-SHA256 derivation that the live file keeps. Not the RAM-LFE backend."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "purpose": "Frozen capture of crates/iroha_crypto/src/threshold_bls.rs: the threshold BLS beacon seed and checkpoint key HKDF-SHA256 derivation that the live file keeps. Not the RAM-LFE backend."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_control/backpressure-fixed-v2/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_control/backpressure-fixed/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_control/build/Cargo.lock.build.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_control/build/build-receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_control/build/build-source.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_control/build/dependency-metadata.json",
-     "purpose": "Frozen Cargo metadata of a recorded validation build; it lists the hkdf package."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_control/build/generated-source/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_control/build/generated-source/root-Cargo.lock.template.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_control/campaign/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_stack/receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_fatal_stack_eon/receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_frontend_bound/analysis/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_memory_entry/Cargo.lock.build.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_memory_entry/build-receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_memory_entry/build-source.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_memory_entry/campaign/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_memory_entry/dependency-metadata.json",
-     "purpose": "Frozen Cargo metadata of a recorded validation build; it lists the hkdf package."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_memory_entry/generated-source/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_memory_entry/generated-source/root-Cargo.lock.template.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/Cargo.lock.build.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/attempts/initial-lint/build-receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/attempts/initial-lint/build-source.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/attempts/initial-lint/dependency-metadata.json",
-     "purpose": "Frozen Cargo metadata of a recorded validation build; it lists the hkdf package."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/attempts/initial-lint/portable-clippy.txt",
-     "purpose": "Frozen compiler log of a recorded validation build; it shows the hkdf crate being built."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/build-receipt.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/build-source.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/campaign/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/dependency-metadata.json",
-     "purpose": "Frozen Cargo metadata of a recorded validation build; it lists the hkdf package."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/generated/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_native_probe/generated/root-Cargo.lock.template.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_opaque_field_bound/capture/analysis.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_opaque_field_bound/capture/pytest-tmp/test_cli_qualification_refusal0/qualified.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_opaque_field_bound/capture/refusal.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "purpose": "Frozen capture of crates/iroha_crypto/src/threshold_bls.rs: the threshold BLS beacon seed and checkpoint key HKDF-SHA256 derivation that the live file keeps. Not the RAM-LFE backend."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_profile_bound/analysis/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_prover_lifecycle/attempts/initial-clippy.txt",
-     "purpose": "Frozen compiler log of a recorded validation build; it shows the hkdf crate being built."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_prover_lifecycle/attempts/initial-portable-test.txt",
-     "purpose": "Frozen compiler log of a recorded validation build; it shows the hkdf crate being built."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_prover_lifecycle/attempts/source-drift-during-accel/build-Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_prover_lifecycle/supplemental/build-Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_prover_lifecycle/test-campaign/build-Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_qualification_dispatch/sources/validated/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_qualification_dispatch/sources/validated/docs/validation/parliament_ballot_b6/ios_host_template/bridge/Cargo.lock.template.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_qualification_dispatch/sources/validated/external-bridge/Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_resource_contract/build-Cargo.lock.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_resource_contract/dependency-change/root-Cargo.lock.after.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_resource_contract/dependency-change/root-Cargo.lock.before.template",
-     "purpose": "Frozen lockfile of a recorded validation build; the hkdf crate is a dependency entry."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "purpose": "Frozen capture of crates/iroha_crypto/src/threshold_bls.rs: the threshold BLS beacon seed and checkpoint key HKDF-SHA256 derivation that the live file keeps. Not the RAM-LFE backend."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "purpose": "Frozen capture of crates/iroha_crypto/src/threshold_bls.rs: the threshold BLS beacon seed and checkpoint key HKDF-SHA256 derivation that the live file keeps. Not the RAM-LFE backend."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_typed_decoder_bound/analysis/report.json",
-     "purpose": "Recorded validation receipt or report; it hashes the hkdf crate's registry sources among the build inputs."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_node_representation/resume-20261020/core-merge-diagnostic.log.txt",
-     "purpose": "Historical Cargo compile/check transcript naming the hkdf dependency; it contains no executable HKDF call and is not a RAM-LFE backend."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_node_representation/resume-20261020/model-initial.log.txt",
-     "purpose": "Historical Cargo compile/check transcript naming the hkdf dependency; it contains no executable HKDF call and is not a RAM-LFE backend."
-    },
-    {
-     "path": "docs/validation/parliament_ballot_node_representation/resume-20261020/node-check-initial.log.txt",
-     "purpose": "Historical Cargo compile/check transcript naming the hkdf dependency; it contains no executable HKDF call and is not a RAM-LFE backend."
     },
     {
      "path": "vendor/boringssl-swiftpm/UPSTREAM.json",
@@ -13309,17 +12848,46 @@
      "path": "vendor/nearby/third_party/ukey2/ukey2/src/securemessage/src/securemessage/crypto_ops.cc",
      "purpose": "Vendored Nearby advertisement or UKEY2/securemessage HKDF key derivation and API; unrelated to RAM-LFE. SwiftPM dependency edge: vendor/nearby/Package.swift.",
      "evidence": "unique_ptr<ByteBuffer> CryptoOps::HkdfSha256Extract("
-    }
+    },
+    {
+     "path": "experiments/kagemusha-spartan/device/runtime/Cargo.lock",
+     "purpose": "Dependency resolution for the Spartan device fixture records the hkdf crate."
+    },
+    {
+     "path": "crates/iroha_crypto/src/signature/aigis.rs",
+     "purpose": "Aigis-Sig2-SM3 key-generation seed expansion with HKDF-SHA-512 under its own salt."
+    },
+    {"path": "javascript/iroha_js/src/crypto.browser.js", "purpose": "JavaScript SDK ML-DSA key-generation seed expansion with HKDF-SHA-512."},
+    {"path": "specs/makoto_crate_coverage.json", "purpose": "Makoto coverage evidence that names its HKDF-SHA-256 library port."},
+    {"path": "specs/makoto_crate_inventory.tsv", "purpose": "Makoto crate inventory rows of the hkdf crate."}
    ]
   },
   "other_derivations": []
  },
  "generated_consumers": [
   {
+   "path": "crates/ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json",
+   "registered": false,
+   "purpose": "Frozen copy of the adoption anchor's runtime baseline catalog, pinned by the IVM baseline_v1 fixture manifest and read only by IVM's baseline fixture tests. It owns no arithmetic; this entry neither regenerates nor re-pins it.",
+   "evidence": {"path": "crates/ivm/tests/baseline_v1_fixtures.rs", "literal": "json(\"descriptors/runtime_baseline_catalog.json\")"}
+  },
+  {
    "path": "specs/runtime_baseline_catalog.json",
    "registered": false,
    "purpose": "Frozen generated runtime interface baseline, including FHE and RAM-LFE identities. Its canonical generator and source-pinned comparison live in Core's catalog tests; this entry does not regenerate the installed baseline.",
    "evidence": {"path": "crates/iroha_core/src/runtime/catalog/tests.rs", "literal": "fn regenerate_runtime_baseline_catalog()"}
+  },
+  {
+   "path": "specs/runtime_baseline_instruction_layouts.tsv",
+   "registered": false,
+   "purpose": "Pinned payload layout of every baseline instruction wire ID, the RAM-LFE program-policy and SoraCloud FHE policy instructions among them. iroha_data_model's print_baseline_instruction_layouts test prints it and baseline_instruction_layouts_stay_frozen refuses a changed layout under an unchanged wire ID; this entry does not re-pin it.",
+   "evidence": {"path": "crates/iroha_data_model/src/isi/registry.rs", "literal": "fn baseline_instruction_layouts_stay_frozen()"}
+  },
+  {
+   "path": "specs/runtime_baseline_storage_layouts.tsv",
+   "registered": false,
+   "purpose": "Core's baseline storage test compares the installed key and value schemas and their structural digests with this fixture, including both positions of the RAM-LFE program policy table.",
+   "evidence": {"path": "crates/iroha_core/src/state/authority_registry/storage_layout.rs", "literal": "fn baseline_storage_layouts_stay_frozen()"}
   },
   {
    "path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift",
@@ -13661,6 +13229,27 @@
    "registered": false,
    "purpose": "Vendored upstream source metadata or generated table; preserved transport dependency, not a RAM-LFE artifact.",
    "evidence": {"path": "vendor/nearby/verify_source.py", "literal": "UPSTREAM.json"}
+  },
+  {
+   "path": "specs/makoto_crate_inventory.tsv",
+   "kind": "generated_inventory",
+   "registered": true,
+   "purpose": "Makoto crate inventory of every workspace and experiment package, the iroha_fhe package and the hkdf crate among them; it owns no arithmetic.",
+   "evidence": {"path": "scripts/makoto_crate_inventory.py", "literal": "INVENTORY = Path(\"specs/makoto_crate_inventory.tsv\")"}
+  },
+  {
+   "path": "formal/lean/anchors.json",
+   "kind": "generated_inventory",
+   "registered": false,
+   "purpose": "Source hashes of the Rust handlers that the Lean instruction catalog models, the RAM-LFE, SoraCloud FHE and MKHE registry handlers among them.",
+   "evidence": {"path": "scripts/formal/isi_catalog.py", "literal": "ANCHORS = LEAN / \"anchors.json\""}
+  },
+  {
+   "path": "formal/lean/report.json",
+   "kind": "generated_inventory",
+   "registered": false,
+   "purpose": "Statement report of the Lean instruction catalog, including the identity-program statements over the hkdf backend and the SoraCloud FHE statements.",
+   "evidence": {"path": "scripts/formal/isi_catalog.py", "literal": "REPORT = LEAN / \"report.json\""}
   }
  ],
  "generated_sdk_code": {
@@ -13683,15 +13272,20 @@
    "component": "specs",
    "role": "generated_artifact",
    "tasks": ["F.4", "V.1"],
-   "summary": "Generated installed-interface baseline definitions name FHE and RAM-LFE policies and operations. This file owns no arithmetic; inventory registration neither regenerates nor qualifies the frozen runtime baseline.",
-   "files": [{"path": "specs/runtime_baseline_catalog.json", "patterns": ["fhe", "ram_lfe"]}]
+   "summary": "Generated installed-interface baseline definitions and the pinned payload layout of every baseline instruction name FHE and RAM-LFE policies and operations. The storage layout fixture records the RAM-LFE program policy table's key and value schemas for the Core baseline test. These files own no arithmetic; inventory registration neither regenerates nor qualifies the frozen runtime baseline.",
+   "files": [
+    {"path": "crates/ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json", "patterns": ["fhe", "ram_lfe"], "test_only": true},
+    {"path": "specs/runtime_baseline_catalog.json", "patterns": ["fhe", "ram_lfe"]},
+    {"path": "specs/runtime_baseline_instruction_layouts.tsv", "patterns": ["fhe", "ram_lfe"]},
+    {"path": "specs/runtime_baseline_storage_layouts.tsv", "patterns": ["ram_lfe"]}
+   ]
   },
   {
    "id": "hkdf.unrelated",
    "component": "workspace",
    "role": "unrelated_hkdf",
    "tasks": [],
-   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, threshold BLS, timelock encryption, ML-DSA and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export and peer-nearby transcripts. Preserve.",
+   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, threshold BLS, timelock encryption, ML-DSA, Aigis-Sig2 and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export, peer-nearby transcripts and Makoto library coverage evidence. Preserve.",
    "files": [
     {"path": "IrohaSwift/Sources/IrohaSwift/Confidential.swift", "patterns": ["hkdf"]},
     {"path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift", "patterns": ["hkdf"]},
@@ -13739,7 +13333,6 @@
     {"path": "examples/ios/NoritoDemoXcode/NoritoDemoXcode/ContentView.swift", "patterns": ["hkdf"]},
     {"path": "fixtures/confidential/keyset_derivation_v1.json", "patterns": ["hkdf"], "test_only": true},
     {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/IrohaKeyManager.java", "patterns": ["hkdf"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/connect/ConnectCrypto.java", "patterns": ["hkdf"]},
     {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/crypto/export/DeterministicKeyExporter.java", "patterns": ["hkdf"]},
     {"path": "javascript/iroha_js/src/connect.browser.js", "patterns": ["hkdf"]},
     {"path": "javascript/iroha_js/test/connect.browser.test.js", "patterns": ["hkdf"], "test_only": true},
@@ -13753,7 +13346,9 @@
      "patterns": ["hkdf"],
      "test_only": true
     },
-    {"path": "xtask/src/taikai.rs", "patterns": ["hkdf"]}
+    {"path": "xtask/src/taikai.rs", "patterns": ["hkdf"]},
+    {"path": "crates/iroha_crypto/src/signature/aigis.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
+    {"path": "specs/makoto_crate_coverage.json", "patterns": ["hkdf"]}
    ]
   },
   {
@@ -13981,6 +13576,7 @@
    "tasks": ["R.0", "R.6", "R.8", "C.3", "R.3", "R.7"],
    "summary": "RAM-LFE policy, backend, program, trace and canonical V1 owners, including the HKDF backend and the phone nullifier derivation recorded in the hkdf section. Includes the unqualified affine and complete generic bounded BGV evaluators of canonical normal forms under a fixed padded public schedule; runtime activation, normalization proof and circuit privacy remain incomplete.",
    "files": [
+    {"path": "crates/iroha_crypto/benches/ram_lfe_preparation.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "test_only": true},
     {"path": "crates/iroha_crypto/src/ram_lfe.rs", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe", "rns"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/affine_secret.rs", "patterns": ["bfv", "ram_lfe"]},
     {
@@ -14021,6 +13617,7 @@
      "test_only": true
     },
     {"path": "crates/iroha_crypto/src/ram_lfe/bgv_nonlinear_tests.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_crypto/src/ram_lfe/bgv_output.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/canonical.rs", "patterns": ["fhe", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/canonical_tests.rs", "patterns": ["bfv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {
@@ -14078,7 +13675,7 @@
    "tasks": ["C.2", "R.6"],
    "summary": "Crate facade, manifest and captured identity fixtures that name the BFV and RAM-LFE types.",
    "files": [
-    {"path": "crates/iroha_crypto/Cargo.toml", "patterns": ["bfv", "bgv", "fhe", "hkdf", "ntt"]},
+    {"path": "crates/iroha_crypto/Cargo.toml", "patterns": ["bfv", "bgv", "fhe", "hkdf", "ntt", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/lib.rs", "patterns": ["bfv", "fhe", "hkdf", "ram_lfe"]},
     {"path": "crates/iroha_crypto/tests/manual_scalar_identity.rs", "patterns": ["bfv"], "test_only": true}
    ]
@@ -15727,10 +15324,28 @@
    "component": "soranet_pq",
    "role": "distinct_arithmetic",
    "tasks": [],
-   "summary": "FIPS 204 ML-DSA polynomial arithmetic. Algorithm-specific; not consolidated.",
+   "summary": "FIPS 204 ML-DSA polynomial arithmetic and the verifier and prepared public-key paths that call its transforms. With the simd feature on aarch64 NEON the NEON source supplies the forward and inverse transforms; elsewhere the scalar transforms of mldsa_primitives.rs do.",
    "files": [
     {"path": "crates/soranet_pq/src/mldsa_backend.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]}
+    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {
+     "path": "crates/soranet_pq/src/mldsa_ntt_neon.rs",
+     "patterns": ["ntt"],
+     "cfg": ["all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")", "feature = \"pqc\""]
+    },
+    {"path": "crates/soranet_pq/src/mldsa/prepared.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {"path": "crates/soranet_pq/src/mldsa_verify.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]}
+   ]
+  },
+  {
+   "id": "pq.aigis",
+   "component": "iroha_aigis",
+   "role": "distinct_arithmetic",
+   "tasks": [],
+   "summary": "Aigis-Sig2 ring arithmetic (src/math.rs) and the signature module that calls its transforms. Signature-scheme arithmetic, not FHE ring arithmetic; distinct_arithmetic aigis.sig2_arithmetic records the owner.",
+   "files": [
+    {"path": "crates/iroha_aigis/src/math.rs", "patterns": ["negacyclic", "ntt"], "cfg": ["feature = \"crypto\""]},
+    {"path": "crates/iroha_aigis/src/signature.rs", "patterns": ["ntt"], "cfg": ["feature = \"crypto\""]}
    ]
   },
   {
@@ -15785,12 +15400,60 @@
    ]
   },
   {
+   "id": "execution_stark.goldilocks_ntt",
+   "component": "iroha_execution_stark",
+   "role": "distinct_arithmetic",
+   "tasks": ["B.1", "B.2", "B.3"],
+   "summary": "Goldilocks proof-field transforms of the bounded-integer execution STARK (src/ntt.rs), the crate root, FRI, prover and verifier that declare or call them, and the Metal commitment backend (src/metal.rs) that imports the coset transforms. STARK trace and low-degree-extension transforms, not FHE ring arithmetic; distinct_arithmetic execution_stark.goldilocks_transforms records the owner.",
+   "files": [
+    {"path": "crates/iroha_execution_stark/src/fri.rs", "patterns": ["ntt"]},
+    {"path": "crates/iroha_execution_stark/src/lib.rs", "patterns": ["ntt"]},
+    {"path": "crates/iroha_execution_stark/src/ntt.rs", "patterns": ["ntt"]},
+    {"path": "crates/iroha_execution_stark/src/prover.rs", "patterns": ["ntt"]},
+    {"path": "crates/iroha_execution_stark/src/verifier.rs", "patterns": ["ntt"]},
+    {
+     "path": "crates/iroha_execution_stark/src/metal.rs",
+     "patterns": ["ntt"],
+     "cfg": ["all(feature = \"metal\", target_os = \"macos\", target_arch = \"aarch64\")"]
+    }
+   ]
+  },
+  {
    "id": "pasta.field_comment",
    "component": "iroha_pasta",
    "role": "incidental",
    "tasks": [],
    "summary": "The Pasta prime-field macro, listed only because a comment on its always-inlined CIOS multiply names the NTT loops that call it. The file owns Pasta proof-field arithmetic, which this inventory does not track (see guide.scan_scope); it holds no transform or FHE ring kernel.",
    "files": [{"path": "crates/iroha_pasta/src/field/mod.rs", "patterns": ["ntt"], "evidence": "out-of-line call in the NTT"}]
+  },
+  {
+   "id": "execution_proofs.race_profile_sources",
+   "component": "iroha_core_privacy",
+   "role": "incidental",
+   "tasks": [],
+   "summary": "The RaceV1 execution-proof profile, listed only because its committed source inventory (RACE_PROFILE_SOURCES_V1) embeds the bytes of crates/iroha_execution_stark/src/ntt.rs under that path. It runs no transform and holds no FHE code.",
+   "files": [
+    {
+     "path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs",
+     "patterns": ["ntt"],
+     "evidence": "\"crates/iroha_execution_stark/src/ntt.rs\""
+    }
+   ]
+  },
+  {
+   "id": "ivm.gas_bench_policy_comment",
+   "component": "ivm",
+   "role": "incidental",
+   "tasks": [],
+   "summary": "Benchmark-only selection of the IVM acceleration policy, listed only because its module comment says it does not control the independent dispatch of the FHE libraries. It holds no FHE code.",
+   "files": [
+    {
+     "path": "crates/ivm/benches/support/gas_policy.rs",
+     "patterns": ["fhe"],
+     "test_only": true,
+     "evidence": "control Ed25519, FHE or other libraries' independent dispatch"
+    }
+   ]
   },
   {
    "id": "core_zk.ram_lfe_and_bfv_relations",
@@ -15808,14 +15471,9 @@
     {"path": "crates/iroha_core_zk/src/ram_lfe_word.rs", "patterns": ["bfv", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_word_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/rns_native_source_v1.rs", "patterns": ["mkhe", "rns"]},
-    {"path": "crates/iroha_core_zk/src/stark.rs", "patterns": ["bfv", "fhe"], "cfg": ["feature = \"zk-stark\""]},
-    {
-     "path": "crates/iroha_core_zk/src/stark/bfv_full_bootstrap_tests.rs",
-     "patterns": ["bfv"],
-     "cfg": ["feature = \"zk-stark\"", "test"],
-     "test_only": true
-    },
-    {"path": "crates/iroha_core_zk/src/stark/tests.rs", "patterns": ["bfv", "fhe"], "cfg": ["feature = \"zk-stark\"", "test"], "test_only": true},
+    {"path": "crates/iroha_core_zk/src/stark.rs", "patterns": ["bfv", "fhe"]},
+    {"path": "crates/iroha_core_zk/src/stark/bfv_full_bootstrap_tests.rs", "patterns": ["bfv"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core_zk/src/stark/tests.rs", "patterns": ["bfv", "fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/verification.rs", "patterns": ["bfv", "fhe"]},
     {"path": "crates/iroha_core_zk/src/verification/tests.rs", "patterns": ["bfv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true}
    ]
@@ -15965,8 +15623,14 @@
    "component": "iroha_core",
    "role": "consumer",
    "tasks": ["P.12"],
-   "summary": "Release-evidence descriptor of the Jindo polynomial commitment that names its compiled RNS factors.",
+   "summary": "Release-evidence descriptor of the Jindo polynomial commitment that names its compiled RNS factors; its tests also check that ZK-AMS compiles no profile before MKHE release readiness.",
    "files": [
+    {
+     "path": "crates/iroha_core/src/privacy_release_evidence/tests.rs",
+     "patterns": ["mkhe"],
+     "cfg": ["feature = \"privacy-release-evidence\"", "test"],
+     "test_only": true
+    },
     {
      "path": "crates/iroha_core/src/privacy_release_evidence/verange_and_rng.rs",
      "patterns": ["rns"],
@@ -15986,7 +15650,7 @@
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_full_bootstrap_preflight_tests.rs",
      "patterns": ["bfv", "fhe", "ram_lfe"],
-     "cfg": ["feature = \"zk-stark\"", "test"],
+     "cfg": ["test"],
      "test_only": true
     },
     {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud_initial_executor_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
@@ -15999,7 +15663,7 @@
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_required_refresh_mode_tests.rs",
      "patterns": ["bfv", "fhe", "ram_lfe"],
-     "cfg": ["feature = \"zk-stark\"", "test"],
+     "cfg": ["test"],
      "test_only": true
     },
     {
@@ -16133,6 +15797,14 @@
    "files": [{"path": "integration_tests/tests/sumeragi_localnet_smoke.rs", "patterns": ["bfv", "ram_lfe"], "test_only": true}]
   },
   {
+   "id": "integration.soracloud_cli",
+   "component": "integration_tests",
+   "role": "consumer",
+   "tasks": ["C.6", "C.7", "C.9"],
+   "summary": "CLI SoraCloud lifecycle test. It drops the FHE-ciphertext state binding from the shared service manifest fixture, because native execution refuses the unavailable FHE profile (tested in Core), and checks that client-encrypted state stays without activating FHE.",
+   "files": [{"path": "integration_tests/tests/iroha_cli.rs", "patterns": ["fhe"], "test_only": true}]
+  },
+  {
    "id": "generator.kotlin_fixture_gen",
    "component": "tools/kotlin-fixture-gen",
    "role": "generator",
@@ -16182,7 +15854,7 @@
    "component": "specs",
    "role": "generated_artifact",
    "tasks": ["V.1"],
-   "summary": "Generated inventories that list RAM-LFE and FHE routes and runtime definitions, environment toggles and panic boundaries.",
+   "summary": "Generated inventories that list RAM-LFE and FHE routes and runtime definitions, environment toggles, panic boundaries and the Makoto crate packages, among them iroha_fhe and the hkdf crate.",
    "files": [
     {"path": "fixtures/sorafs/source_contracts/open_work.tsv", "patterns": ["mkhe"], "test_only": true},
     {"path": "scripts/panic_recovery_boundaries.inventory", "patterns": ["bfv", "ram_lfe", "rns"]},
@@ -16192,7 +15864,8 @@
      "patterns": [],
      "pinned": "Markdown twin of env_var_inventory.json, written by the same generator run."
     },
-    {"path": "specs/sdk_operation_inventory.tsv", "patterns": ["fhe", "ram_lfe"]}
+    {"path": "specs/sdk_operation_inventory.tsv", "patterns": ["fhe", "ram_lfe"]},
+    {"path": "specs/makoto_crate_inventory.tsv", "patterns": ["fhe", "hkdf"]}
    ]
   },
   {
@@ -16424,6 +16097,14 @@
    ]
   },
   {
+   "id": "sdk.javascript.mldsa_keys",
+   "component": "javascript",
+   "role": "sdk",
+   "tasks": [],
+   "summary": "JavaScript SDK ML-DSA key generation and expanded-key check: HKDF-SHA-512 seed expansion, recorded under hkdf.unrelated_preserve, and calls into the FIPS 204 ring transforms of @noble/post-quantum. No FHE, RAM-LFE or ring implementation of its own.",
+   "files": [{"path": "javascript/iroha_js/src/crypto.browser.js", "patterns": ["hkdf", "ntt"]}]
+  },
+  {
    "id": "sdk.python",
    "component": "python",
    "role": "sdk",
@@ -16466,7 +16147,7 @@
    "component": "scripts",
    "role": "tooling",
    "tasks": ["V.1"],
-   "summary": "Source guards, estimators and feature-hygiene checks that name BFV, FHE, RAM-LFE or MKHE identifiers, the scanner image's FHE fixture build guidance, the workflow and Makefile entries that run this inventory's checker, and the registry of generated files, which names the two generated RNS-BGV vector files.",
+   "summary": "Source guards, estimators and feature-hygiene checks that name BFV, FHE, RAM-LFE or MKHE identifiers, the scanner image's FHE fixture build guidance, the workflow and Makefile entries that run this inventory's checker, the CI lane selection test that expects iroha_fhe in the foundation lane, and the registry of generated files, which names the two generated RNS-BGV vector files.",
    "files": [
     {"path": ".github/workflows/platform_native.yml", "patterns": ["fhe", "rns"]},
     {"path": "scripts/tests/zk_resource_harness_public_delivery_test.py", "patterns": ["bgv", "fhe"], "test_only": true},
@@ -16500,7 +16181,8 @@
     {"path": "scripts/tests/soracloud_fhe_proof_validation_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/tests/soracloud_full_bootstrap_proof_case_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/zk_ams_prefix_nonzero_vectors_v1.py", "patterns": ["mkhe", "rns"]},
-    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]}
+    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]},
+    {"path": "pytests/scripts/rust_ci_test.py", "patterns": ["fhe"], "test_only": true}
    ]
   },
   {
@@ -16512,10 +16194,12 @@
    "files": [
     {"path": "Cargo.lock", "patterns": ["fhe", "hkdf"]},
     {"path": "Cargo.toml", "patterns": ["bfv", "bgv", "fhe"]},
+    {"path": "experiments/kagemusha-spartan/Cargo.lock", "patterns": ["fhe", "hkdf"]},
     {"path": "ci/rust_lanes.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_core_privacy/Cargo.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_fhe/Cargo.toml", "patterns": ["bfv", "bgv", "fhe", "ntt", "rns"]},
-    {"path": "crates/iroha_zkp_halo2/Cargo.toml", "patterns": ["fhe"]}
+    {"path": "crates/iroha_zkp_halo2/Cargo.toml", "patterns": ["fhe"]},
+    {"path": "experiments/kagemusha-spartan/device/runtime/Cargo.lock", "patterns": ["fhe", "hkdf"]}
    ]
   },
   {
@@ -16578,7 +16262,7 @@
     {"path": "crates/iroha_fhe/src/bgv/poly.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/profile.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "ram_lfe", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/relative_trace.rs", "patterns": ["bgv", "fhe", "ntt", "rns"]},
-    {"path": "crates/iroha_fhe/src/bgv/routing.rs", "patterns": ["bgv", "fhe", "ntt", "rns"]},
+    {"path": "crates/iroha_fhe/src/bgv/routing.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/routing/layout.rs", "patterns": ["bgv", "fhe"]},
     {"path": "crates/iroha_fhe/src/bgv/threshold.rs", "patterns": ["bgv", "fhe", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/threshold/opening.rs", "patterns": ["bgv", "fhe", "ntt", "rns"]},
@@ -16670,699 +16354,16 @@
    ]
   },
   {
-   "id": "validation.captured_sources",
-   "component": "docs/validation",
+   "id": "vole.faest_rejected_publication",
+   "component": "iroha_zkp_vole",
    "role": "documentation",
    "tasks": [],
-   "summary": "`.template` captures, kept by the parliament ballot validation bundles under docs/validation, of earlier revisions of Core, Torii, configuration, data-model, crypto, OpenAPI, JavaScript typing, CI workflow and status files. Their bundles record each listed capture's digest, so they are frozen records of the validated revision: no Cargo package compiles them, no Rust item embeds them, they own and consume nothing, and they are not edited to follow the live sources.",
-   "files": [
-    {
-     "path": "docs/validation/parliament_ballot_b6/pre-source-framing-documents/status.md.template",
-     "patterns": ["bgv", "fhe", "ntt", "ram_lfe", "rns"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/artifacts/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_config/src/parameters/actual.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_config/src/parameters/defaults.rs.template",
-     "patterns": ["bfv"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_config/src/parameters/user.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_core/src/smartcontracts/isi/world.rs.template",
-     "patterns": ["fhe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_core/src/state.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_core/src/state/deserialize_world.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "patterns": ["fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "patterns": ["hkdf"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_data_model/src/isi/registry.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_data_model/src/isi/registry/wire_ids.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_torii/src/lib.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_torii/src/routing.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_torii_shared/src/route_catalog.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_construction_guard/sources/crates/iroha_core/src/smartcontracts/isi/world.rs.template",
-     "patterns": ["fhe"]
-    },
-    {"path": "docs/validation/parliament_ballot_construction_guard/sources/crates/iroha_core/src/state.rs.template", "patterns": ["ram_lfe"]},
-    {
-     "path": "docs/validation/parliament_ballot_construction_guard/sources/crates/iroha_core/src/state/deserialize_world.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_construction_guard/sources/crates/iroha_torii/src/lib.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/artifacts/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_config/src/parameters/actual.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_config/src/parameters/defaults.rs.template",
-     "patterns": ["bfv"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_config/src/parameters/user.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_core/src/smartcontracts/isi/world.rs.template",
-     "patterns": ["fhe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_core/src/state.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_core/src/state/deserialize_world.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "patterns": ["fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "patterns": ["hkdf"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_data_model/src/isi/registry.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_data_model/src/isi/registry/wire_ids.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_torii/src/lib.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_torii/src/routing.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_torii_shared/src/route_catalog.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/.github/workflows/pr.yml.template",
-     "patterns": ["bgv", "fhe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/artifacts/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_config/src/parameters/actual.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_config/src/parameters/defaults.rs.template",
-     "patterns": ["bfv"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_config/src/parameters/user.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_core/src/smartcontracts/isi/world.rs.template",
-     "patterns": ["fhe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_core/src/state.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_core/src/state/deserialize_world.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "patterns": ["fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "patterns": ["hkdf"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_data_model/src/isi/registry.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_data_model/src/isi/registry/wire_ids.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_torii/src/lib.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_torii/src/routing.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_torii_shared/src/route_catalog.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/.github/workflows/pr.yml.template",
-     "patterns": ["bgv", "fhe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/artifacts/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_config/src/parameters/actual.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_config/src/parameters/defaults.rs.template",
-     "patterns": ["bfv"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_config/src/parameters/user.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_core/src/smartcontracts/isi/world.rs.template",
-     "patterns": ["fhe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_core/src/state.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_core/src/state/deserialize_world.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "patterns": ["fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "patterns": ["hkdf"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_data_model/src/isi/registry.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_data_model/src/isi/registry/wire_ids.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_torii/src/lib.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_torii/src/routing.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_torii_shared/src/route_catalog.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/prior-sources/crates/iroha_core/src/state/deserialize_world.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_post_merge_source_check/prior-sources/crates/iroha_torii/src/routing.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {"path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/.github/workflows/pr.yml.template", "patterns": ["bgv", "fhe"]},
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/artifacts/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/artifacts/openapi/versions/current/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_config/src/parameters/actual.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_config/src/parameters/defaults.rs.template",
-     "patterns": ["bfv"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_config/src/parameters/user.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_core/src/smartcontracts/isi/world.rs.template",
-     "patterns": ["fhe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_core/src/state.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_core/src/state/deserialize_world.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_core/src/state/tests.rs.template",
-     "patterns": ["fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "patterns": ["hkdf"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_data_model/src/isi/registry.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_data_model/src/isi/registry/wire_ids.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_torii/assets/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_torii/src/lib.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_torii/src/routing.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/crates/iroha_torii_shared/src/route_catalog.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_source_guard_regressions/sources/full/javascript/iroha_js/index.d.ts.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/artifacts/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/artifacts/openapi/versions/current/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_config/src/parameters/actual.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_config/src/parameters/defaults.rs.template",
-     "patterns": ["bfv"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_config/src/parameters/user.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_core/src/smartcontracts/isi/world.rs.template",
-     "patterns": ["fhe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_core/src/state.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_core/src/state/deserialize_world.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_core/src/state/tests.rs.template",
-     "patterns": ["fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_crypto/src/threshold_bls.rs.template",
-     "patterns": ["hkdf"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_data_model/src/isi/registry.rs.template",
-     "patterns": ["ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_data_model/src/isi/registry/wire_ids.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_torii/assets/openapi/torii.json.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_torii/src/lib.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_torii/src/routing.rs.template",
-     "patterns": ["bfv", "fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_torii_shared/src/route_catalog.rs.template",
-     "patterns": ["fhe", "ram_lfe"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/javascript/iroha_js/index.d.ts.template",
-     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    }
-   ]
-  },
-  {
-   "id": "validation.dependency_records",
-   "component": "docs/validation",
-   "role": "documentation",
-   "tasks": [],
-   "summary": "Dependency manifests and lockfiles, Cargo metadata, build and source receipts, reports and compiler logs of recorded validation runs (the parliament ballot bundles and the rejected FAEST cross-verification publication of crates/iroha_zkp_vole). They name the hkdf crate, the iroha_fhe package and the bfv-accel and bfv-test-fixtures features only as dependency facts of the recorded build; they record completed runs and implement or invoke nothing.",
+   "summary": "Root build lockfile captured in the rejected FAEST v3.0.2 cross-verification publication, a test fixture of crates/iroha_zkp_vole. It names the hkdf crate and the iroha_fhe package only as dependency facts of the recorded build; it implements or invokes nothing.",
    "files": [
     {
      "path": "crates/iroha_zkp_vole/tests/fixtures/faest_v3_0_2/cross_verification_evidence/rejected_publication/build-root-Cargo.lock.template",
      "patterns": ["fhe", "hkdf"],
      "test_only": true
-    },
-    {"path": "docs/validation/parliament_ballot_adapter_bound/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_adapter_source_recovery/receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_adapter_source_recovery/source/Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_adapter_source_recovery/validated/receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_adapter_source_recovery/validated/source/Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/Cargo.lock.build.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/Cargo.toml.build.template", "patterns": ["bfv", "bgv", "fhe"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/build-receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/build-source-after.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/build-source.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/campaign-1/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/dependency-metadata.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/Cargo.lock.build.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/Cargo.toml.build.template", "patterns": ["bfv", "bgv", "fhe"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/build-receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/build-source.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/dependency-metadata.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/generated-source/Cargo.lock.template", "patterns": ["hkdf"]},
-    {
-     "path": "docs/validation/parliament_ballot_allocation_trace/failed-build-1/generated-source/root-Cargo.lock.template.template",
-     "patterns": ["fhe", "hkdf"]
-    },
-    {"path": "docs/validation/parliament_ballot_allocation_trace/generated-source/Cargo.lock.template", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/generated-source/root-Cargo.lock.template.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_allocation_trace/initial-preparation/dependency-metadata.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_arena_sufficiency/oracle-Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_arena_sufficiency/oracle-clippy.txt", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_arena_sufficiency/oracle-test.txt", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_arena_sufficiency/post-build-Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_b6/android-build-accel.txt", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_b6/current-resource-Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_b6/current-resource-coherence.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_b6/ios-bridge-host-tests-accel.txt", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_b6/ios_host_template/bridge/Cargo.lock.template", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_b6/measured-root-Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_b6/qualification-root-Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_b6/source-framing-coherence.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_beacon_borrow_guard/captured-sources/crates/iroha_core/Cargo.toml.template", "patterns": ["bfv"]},
-    {"path": "docs/validation/parliament_ballot_current_candidate/build-v2/Cargo.lock.build.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_current_candidate/build-v2/Cargo.toml.build.template", "patterns": ["bfv", "bgv", "fhe"]},
-    {"path": "docs/validation/parliament_ballot_current_candidate/build-v2/build-receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_current_candidate/build-v2/build-source.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_current_candidate/build-v2/dependency-metadata.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_current_candidate/build-v2/generated-source/Cargo.lock.template", "patterns": ["hkdf"]},
-    {
-     "path": "docs/validation/parliament_ballot_current_candidate/build-v2/generated-source/root-Cargo.lock.template.template",
-     "patterns": ["fhe", "hkdf"]
-    },
-    {"path": "docs/validation/parliament_ballot_current_candidate/campaign/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_current_candidate/fatal-output/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_current_candidate/preparation-v1/dependency-metadata.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_current_candidate/stack/receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_current_correspondence/analysis/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_daemon_startup_guard/captured-sources/crates/iroha_core/Cargo.toml.template", "patterns": ["bfv"]},
-    {"path": "docs/validation/parliament_ballot_execution_result_guard/captured-sources/crates/iroha_core/Cargo.toml.template", "patterns": ["bfv"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/backpressure-fixed-v2/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/backpressure-fixed/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/build/Cargo.lock.build.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/build/Cargo.toml.build.template", "patterns": ["bfv", "bgv", "fhe"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/build/build-receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/build/build-source.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/build/dependency-metadata.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/build/generated-source/Cargo.lock.template", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/build/generated-source/root-Cargo.lock.template.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_control/campaign/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_stack/receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_fatal_stack_eon/receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_frontend_bound/analysis/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_memory_entry/Cargo.lock.build.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_memory_entry/Cargo.toml.build.template", "patterns": ["bfv", "bgv", "fhe"]},
-    {"path": "docs/validation/parliament_ballot_memory_entry/build-receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_memory_entry/build-source.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_memory_entry/campaign/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_memory_entry/dependency-metadata.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_memory_entry/generated-source/Cargo.lock.template", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_memory_entry/generated-source/root-Cargo.lock.template.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/Cargo.lock.build.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/Cargo.toml.build.template", "patterns": ["bfv", "bgv", "fhe"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/attempts/initial-lint/build-receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/attempts/initial-lint/build-source.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/attempts/initial-lint/dependency-metadata.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/attempts/initial-lint/portable-clippy.txt", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/build-receipt.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/build-source.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/campaign/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/dependency-metadata.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/generated/Cargo.lock.template", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_native_probe/generated/root-Cargo.lock.template.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_node_representation/resume-20261020/core-merge-diagnostic.log.txt", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_node_representation/resume-20261020/model-initial.log.txt", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_node_representation/resume-20261020/node-check-initial.log.txt", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_opaque_field_bound/capture/analysis.json", "patterns": ["hkdf"]},
-    {
-     "path": "docs/validation/parliament_ballot_opaque_field_bound/capture/pytest-tmp/test_cli_qualification_refusal0/qualified.json",
-     "patterns": ["hkdf"]
-    },
-    {"path": "docs/validation/parliament_ballot_opaque_field_bound/capture/refusal.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_post_merge_source_check/captured-sources/crates/iroha_core/Cargo.toml.template", "patterns": ["bfv"]},
-    {"path": "docs/validation/parliament_ballot_profile_bound/analysis/report.json", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_prover_lifecycle/attempts/initial-clippy.txt", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_prover_lifecycle/attempts/initial-portable-test.txt", "patterns": ["hkdf"]},
-    {
-     "path": "docs/validation/parliament_ballot_prover_lifecycle/attempts/source-drift-during-accel/build-Cargo.lock.template",
-     "patterns": ["fhe", "hkdf"]
-    },
-    {"path": "docs/validation/parliament_ballot_prover_lifecycle/supplemental/build-Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_prover_lifecycle/test-campaign/build-Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_qualification_dispatch/sources/validated/Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {
-     "path": "docs/validation/parliament_ballot_qualification_dispatch/sources/validated/docs/validation/parliament_ballot_b6/ios_host_template/bridge/Cargo.lock.template.template",
-     "patterns": ["hkdf"]
-    },
-    {"path": "docs/validation/parliament_ballot_qualification_dispatch/sources/validated/external-bridge/Cargo.lock.template", "patterns": ["hkdf"]},
-    {"path": "docs/validation/parliament_ballot_resource_contract/build-Cargo.lock.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_resource_contract/dependency-change/root-Cargo.lock.after.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_resource_contract/dependency-change/root-Cargo.lock.before.template", "patterns": ["fhe", "hkdf"]},
-    {"path": "docs/validation/parliament_ballot_torii_release_guard/captured-sources/crates/iroha_core/Cargo.toml.template", "patterns": ["bfv"]},
-    {"path": "docs/validation/parliament_ballot_typed_decoder_bound/analysis/report.json", "patterns": ["hkdf"]}
-   ]
-  },
-  {
-   "id": "validation.ideal_machine_models",
-   "component": "docs/validation",
-   "role": "documentation",
-   "tasks": [],
-   "summary": "Captured Python models, tests and review scripts of the parliament ballot ideal machine. `CrtReconstruction` XORs public GF(2) CRT, tree and gate matrices into the ballot circuit's VOLE reconstruction; it is not RNS basis conversion of an FHE ring, has no counterpart outside these frozen captures and is no production arithmetic.",
-   "files": [
-    {
-     "path": "docs/validation/parliament_ballot_component_families/record/capture/source/target/parliament-ideal-machine-stage/crt_machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_component_families/record/capture/source/target/parliament-ideal-machine-stage/machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_component_families/record/capture/source/target/parliament-ideal-machine-stage/request_generator.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_component_families/record/capture/source/target/parliament-ideal-machine-stage/test_crt_machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_component_families/record/capture/source/target/parliament-ideal-machine-stage/test_opening_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_component_families/record/capture/source/target/parliament-ideal-machine-stage/test_vole_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_component_families/record/capture/source/target/parliament-ideal-machine-stage/vole_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_family_domains/source/target/parliament-ideal-machine-stage/request_generator.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_lifetime_ledger/capture/source-snapshots/target/parliament-ideal-machine-stage/crt_machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_lifetime_ledger/capture/source-snapshots/target/parliament-ideal-machine-stage/request_generator.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_lifetime_ledger/capture/source-snapshots/target/parliament-ideal-machine-stage/vole_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_request_machine/capture/source/target/parliament-ideal-machine-stage/crt_machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_request_machine/capture/source/target/parliament-ideal-machine-stage/machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_request_machine/capture/source/target/parliament-ideal-machine-stage/request_generator.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_request_machine/capture/source/target/parliament-ideal-machine-stage/test_crt_machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_request_machine/capture/source/target/parliament-ideal-machine-stage/test_opening_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_request_machine/capture/source/target/parliament-ideal-machine-stage/test_vole_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_request_machine/capture/source/target/parliament-ideal-machine-stage/vole_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_request_machine/reviews/domains/attempt-1-review_domains.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {"path": "docs/validation/parliament_ballot_request_machine/reviews/domains/review_domains.py.template", "patterns": ["basis_conversion"]},
-    {
-     "path": "docs/validation/parliament_ballot_sequence_composition/capture/source/target/parliament-ideal-machine-stage/crt_machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_sequence_composition/capture/source/target/parliament-ideal-machine-stage/machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_sequence_composition/capture/source/target/parliament-ideal-machine-stage/request_generator.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_sequence_composition/capture/source/target/parliament-ideal-machine-stage/test_crt_machine.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_sequence_composition/capture/source/target/parliament-ideal-machine-stage/test_opening_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_sequence_composition/capture/source/target/parliament-ideal-machine-stage/test_vole_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
-    },
-    {
-     "path": "docs/validation/parliament_ballot_sequence_composition/capture/source/target/parliament-ideal-machine-stage/vole_reconstruction.py.template",
-     "patterns": ["basis_conversion"]
     }
    ]
   },
@@ -17456,96 +16457,95 @@
    "id": "fastpq.rns_chain_air",
    "component": "fastpq_prover",
    "role": "distinct_arithmetic",
-   "tasks": [
-    "C.8",
-    "B.2"
-   ],
+   "tasks": ["C.8", "B.2"],
    "summary": "Canonical FastPQ RNS congruent-scale-down and centered-extension relations with one private integer/kernel/comparator/clearing owner. Native arithmetic remains with iroha_fhe; diagnostic wrappers are uncommitted and intentionally publish endpoints.",
    "files": [
-    {
-     "path": "crates/fastpq_prover/src/gadgets/rns_chain_air.rs",
-     "patterns": [
-      "bgv",
-      "fhe",
-      "ntt",
-      "rns"
-     ]
-    },
-    {
-     "path": "crates/fastpq_prover/src/gadgets/rns_chain_air/integer.rs",
-     "patterns": [
-      "fhe",
-      "rns"
-     ]
-    },
-    {
-     "path": "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs",
-     "patterns": [
-      "fhe",
-      "rns"
-     ]
-    },
-    {
-     "path": "crates/fastpq_prover/src/gadgets/mod.rs",
-     "patterns": [
-      "rns"
-     ]
-    }
+    {"path": "crates/fastpq_prover/src/gadgets/rns_chain_air.rs", "patterns": ["bgv", "fhe", "ntt", "rns"]},
+    {"path": "crates/fastpq_prover/src/gadgets/rns_chain_air/integer.rs", "patterns": ["fhe", "rns"]},
+    {"path": "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs", "patterns": ["fhe", "rns"]},
+    {"path": "crates/fastpq_prover/src/gadgets/mod.rs", "patterns": ["rns"]}
    ]
   },
   {
    "id": "fastpq.rns_chain_air_tests",
    "component": "fastpq_prover",
    "role": "fhe_test_reference",
-   "tasks": [
-    "C.8",
-    "B.2"
-   ],
+   "tasks": ["C.8", "B.2"],
    "summary": "Preserved scale-down integration tests plus independent centered conversion oracles and actual BGV digit-layout correspondence; component source classification only, no committed proof or qualification.",
    "files": [
-    {
-     "path": "crates/fastpq_prover/tests/rns_chain_air.rs",
-     "patterns": [
-      "bgv",
-      "rns"
-     ],
-     "test_only": true
-    },
-    {
-     "path": "crates/fastpq_prover/tests/rns_chain_air/extension_cases.rs",
-     "patterns": [
-      "rns"
-     ],
-     "test_only": true
-    },
-    {
-     "path": "crates/fastpq_prover/tests/rns_chain_air/bgv_digit_cases.rs",
-     "patterns": [
-      "bgv",
-      "fhe",
-      "rns"
-     ],
-     "test_only": true
-    }
+    {"path": "crates/fastpq_prover/tests/rns_chain_air.rs", "patterns": ["bgv", "rns"], "test_only": true},
+    {"path": "crates/fastpq_prover/tests/rns_chain_air/extension_cases.rs", "patterns": ["rns"], "test_only": true},
+    {"path": "crates/fastpq_prover/tests/rns_chain_air/bgv_digit_cases.rs", "patterns": ["bgv", "fhe", "rns"], "test_only": true}
    ]
   },
   {
    "id": "fastpq.rns_chain_air_manifest",
    "component": "fastpq_prover",
    "role": "build_manifest",
-   "tasks": [
-    "C.8",
-    "B.2"
-   ],
+   "tasks": ["C.8", "B.2"],
    "summary": "Ordinary acyclic FastPQ to iroha_fhe dependency and explicit integration-test registration for the canonical RNS relation.",
+   "files": [{"path": "crates/fastpq_prover/Cargo.toml", "patterns": ["fhe", "rns"]}]
+  },
+  {
+   "id": "makoto.example_corpora",
+   "component": "iroha_core and iroha_data_model examples",
+   "role": "consumer",
+   "tasks": [],
+   "summary": "Makoto rewrite example corpora: the role-amendment world support probes the CanGovernSoracloudFhe permission, and the typed payload corpus lists the SoraCloud FHE policy and job instructions and the RAM-LFE program-policy instructions by wire name. Examples only; they execute no FHE or RAM-LFE code.",
    "files": [
-    {
-     "path": "crates/fastpq_prover/Cargo.toml",
-     "patterns": [
-      "fhe",
-      "rns"
-     ]
-    }
+    {"path": "crates/iroha_core/examples/makoto_world_support/role_amendment.rs", "patterns": ["fhe"], "test_only": true},
+    {"path": "crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs", "patterns": ["fhe", "ram_lfe"], "test_only": true}
+   ]
+  },
+  {
+   "id": "formal.isi_models",
+   "component": "formal/lean",
+   "role": "consumer",
+   "tasks": [],
+   "summary": "Lean models of the instruction handlers (formal/lean/Iroha): the SoraCloud FHE service, permission and witness models, the privacy world-key, BFV parameter and MKHE registry models, the Bootle-Lantern witness that names its negacyclic matrix, and the RAM-LFE identity program models whose hkdf backend constructor stands for HkdfSha3_512PrfV1. They state and prove handler effects on State and execute no FHE, ring or HKDF arithmetic.",
+   "files": [
+    {"path": "formal/lean/Iroha.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Catalog.lean", "patterns": ["ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Claim.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Policy.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/State.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/Registry.lean", "patterns": ["mkhe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/WorldKeyValidation.lean", "patterns": ["bfv", "fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/WorldKeys.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionBuiltins.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionGrants.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionPolicy.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionRoles.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Admit.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Base.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Decryption.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Deploy.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Family.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/FamilyReach.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Fhe.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/HostingTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/LeaseRules.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Materials.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Reach.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/ServiceTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/StateMutation.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Upgrade.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Witness.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "patterns": ["hkdf"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/PrivacyBootle.lean", "patterns": ["negacyclic"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/SoracloudService.lean", "patterns": ["fhe"]}
+   ]
+  },
+  {
+   "id": "formal.isi_catalog_outputs",
+   "component": "formal/lean",
+   "role": "generated_artifact",
+   "tasks": [],
+   "summary": "Handler anchors and the statement report that scripts/formal/isi_catalog.py keeps for the Lean instruction catalog. They quote handler paths and theorem statements that name SoraCloud FHE, MKHE, RAM-LFE and the HKDF identity backend.",
+   "files": [
+    {"path": "formal/lean/anchors.json", "patterns": ["fhe", "mkhe", "ram_lfe"]},
+    {"path": "formal/lean/report.json", "patterns": ["fhe", "hkdf", "mkhe", "ram_lfe"]}
    ]
   }
  ]

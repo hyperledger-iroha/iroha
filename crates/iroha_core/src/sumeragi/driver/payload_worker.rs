@@ -9,7 +9,7 @@ use super::{
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 use crate::sumeragi::durable_artifact::BodyReadError;
 use iroha_allocation::AllocationBudget;
-use iroha_primitives::erasure::rs16::compact::{CodecAllocationError, Encoded};
+use iroha_primitives::erasure::rs16::compact::CodecAllocationError;
 use iroha_sumeragi::{
     api::{Action, Event},
     availability::{AuthoringError, AvailabilitySource, AvailableBody, PayloadBytes},
@@ -149,11 +149,6 @@ struct Author {
     signer: Arc<dyn Signer>,
     job: AuthorJob,
 }
-struct Authored {
-    source: AvailabilitySource,
-    body: AvailableBody,
-    codeword: Encoded,
-}
 struct Incoming {
     source: AvailabilitySource,
     job: NetworkAcquisition,
@@ -173,11 +168,15 @@ struct Read {
     delivery: Option<super::serve::DeliveryBatch>,
     refusal: Option<crate::execution_attempt::ExecutionDeferred>,
 }
+// Bound network posts and distinct frame encodes before returning to receipt and input work.
+const MAX_RECIPIENTS_PER_TURN: usize = 4;
+
 struct RecipientStream {
     peer: PublicKey,
     next: usize,
     delivery: Option<super::serve::DeliveryBatch>,
     complete: bool,
+    blocked: bool,
 }
 impl RecipientStream {
     fn new(peer: PublicKey) -> Self {
@@ -186,7 +185,15 @@ impl RecipientStream {
             next: 0,
             delivery: None,
             complete: false,
+            blocked: false,
         }
+    }
+
+    fn eligible(&self, pending_row: Option<usize>) -> bool {
+        !self.complete
+            && (self.delivery.is_some()
+                || self.next == 0
+                || pending_row.is_none_or(|index| self.next - 1 == index))
     }
 }
 struct Outgoing {
@@ -208,7 +215,7 @@ pub struct PayloadWorker {
     signers: Vec<Arc<dyn Signer>>,
     max_jobs: usize,
     author: Option<Author>,
-    authored: Option<Authored>,
+    authored: Option<PayloadDissemination>,
     incoming: BTreeMap<Key, Incoming>,
     incoming_cursor: Option<Key>,
     reads: VecDeque<Read>,
@@ -463,29 +470,22 @@ impl PayloadWorker {
                         for peer in &mut job.peers {
                             peer.next = 0;
                             peer.complete = false;
+                            peer.blocked = false;
                         }
                         job.active = true;
                     }
                     return Ok(());
                 }
                 self.make_outgoing_room(false);
-                let authored = self.authored.take();
-                let (source, codeword) = match authored {
-                    Some(authored)
-                        if source_key(&authored.source) == key
-                            && authored.body.availability() == body.availability() =>
-                    {
-                        (authored.source, Some(authored.codeword))
-                    }
-                    other => {
-                        self.authored = other;
-                        (body.source().clone(), None)
-                    }
-                };
+                let source = body.source().clone();
+                let job = self
+                    .authored
+                    .take_if(|job| job.owns_body(&body))
+                    .unwrap_or_else(|| PayloadDissemination::new(source.clone(), body, None));
                 self.outgoing.push_back(Outgoing {
-                    source: source.clone(),
+                    source,
                     peers: peers.into_iter().map(RecipientStream::new).collect(),
-                    job: PayloadDissemination::new(source, body, codeword),
+                    job,
                     manifest_frame: None,
                     row_frame: None,
                     active: true,
@@ -625,7 +625,8 @@ impl PayloadWorker {
                         || keep.contains(&job.source.block_hash())
                 });
                 if self.authored.as_ref().is_some_and(|job| {
-                    job.source.height() == height && !keep.contains(&job.source.block_hash())
+                    let source = job.body().source();
+                    source.height() == height && !keep.contains(&source.block_hash())
                 }) {
                     self.authored = None;
                 }
@@ -646,7 +647,7 @@ impl PayloadWorker {
                 if self
                     .authored
                     .as_ref()
-                    .is_some_and(|j| j.source.height() <= self.applied)
+                    .is_some_and(|j| j.body().source().height() <= self.applied)
                 {
                     self.authored = None;
                 }
@@ -681,24 +682,20 @@ impl PayloadWorker {
         };
         match author
             .job
-            .poll(&self.budget, &*self.crypto, &*author.signer)
+            .poll_stream(&self.budget, &*self.crypto, &*author.signer)
         {
             Ok(authored) => {
                 // Authoring fills the availability digest; bind the final signed identity.
-                let source = authored.body.source().clone();
+                let source = authored.body().source();
                 if source.config() != author.source.config() || source.instance() != self.instance {
                     return Err(fault("author changed original authority"));
                 }
-                available_audit(&authored.body, "author", (0, 0));
+                available_audit(authored.body(), "author", (0, 0));
                 progress.events.push(Event::PayloadAuthored {
                     req: author.job.req,
-                    body: authored.body.clone(),
+                    body: authored.body().clone(),
                 });
-                self.authored = Some(Authored {
-                    source,
-                    body: authored.body,
-                    codeword: authored.codeword,
-                });
+                self.authored = Some(authored);
             }
             Err(AuthoringError::SigningFailed {
                 kind,
@@ -942,6 +939,18 @@ impl PayloadWorker {
         }
     }
 
+    /// At least one original recipient can still advance without retrying a refusal.
+    pub(super) fn has_ready_outgoing(&self) -> bool {
+        self.outgoing.iter().any(|job| {
+            job.active && {
+                let pending_row = job.job.pending_index();
+                job.peers
+                    .iter()
+                    .any(|peer| !peer.blocked && peer.eligible(pending_row))
+            }
+        })
+    }
+
     fn send(&mut self, net: &dyn Net, progress: &mut PayloadProgress) -> io::Result<()> {
         let Some(index) = self.outgoing.iter().position(|job| job.active) else {
             return Ok(());
@@ -950,18 +959,21 @@ impl PayloadWorker {
             .outgoing
             .remove(index)
             .expect("active original outgoing owner");
-        let pending_index = outgoing.job.pending_index();
-        let selected = outgoing.peers.iter().position(|peer| {
-            !peer.complete
-                && (peer.delivery.is_some()
-                    || peer.next == 0
-                    || pending_index.is_none_or(|index| peer.next - 1 == index))
-        });
-        if let Some(index) = selected {
+        // Rotate each original recipient at most once, including receivers with live
+        // FIFO tickets. Other streams, inbound rows and metadata get another turn
+        // after this finite batch even for a large committee.
+        let mut attempts = 0;
+        for _ in 0..outgoing.peers.len() {
             let mut peer = outgoing
                 .peers
-                .remove(index)
+                .pop_front()
                 .expect("bounded recipient cursor");
+            if !peer.eligible(outgoing.job.pending_index()) {
+                outgoing.peers.push_back(peer);
+                continue;
+            }
+            attempts += 1;
+            peer.blocked = false;
             if peer.delivery.is_none() {
                 let frame = if peer.next == 0 {
                     if outgoing.manifest_frame.is_none() {
@@ -999,7 +1011,7 @@ impl PayloadWorker {
                             None
                         }
                         Err(error) if error.is_local_refusal() => {
-                            progress.refused = true;
+                            peer.blocked = true;
                             None
                         }
                         Err(error) => return Err(fault(error)),
@@ -1020,13 +1032,23 @@ impl PayloadWorker {
             if let Some(mut delivery) = peer.delivery.take() {
                 progress.charges.extend(delivery.poll(net)?);
                 if delivery.complete() {
-                    peer.next += 1;
+                    // Zero is the manifest. Every other cursor is a canonical
+                    // row index plus one, including a refused/retried delivery.
+                    peer.next = if peer.next == 0 {
+                        1
+                    } else {
+                        outgoing.job.next_row_index(peer.next - 1) + 1
+                    };
                 } else {
                     peer.delivery = Some(delivery);
-                    progress.refused = true;
+                    peer.blocked = true;
                 }
             }
+            progress.refused |= peer.blocked;
             outgoing.peers.push_back(peer);
+            if attempts == MAX_RECIPIENTS_PER_TURN {
+                break;
+            }
         }
         outgoing.active = outgoing.peers.iter().any(|peer| !peer.complete);
         if outgoing.active || outgoing.source.height() > self.applied {

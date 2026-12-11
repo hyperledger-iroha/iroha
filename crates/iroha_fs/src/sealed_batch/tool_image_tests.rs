@@ -45,6 +45,25 @@ fn sealed_tool_binding_refuses_invalid_names_indices_and_read_only_entries() {
 
 #[test]
 fn sealed_tool_binding_holds_exact_duplicate_cloexec_until_command_release() {
+    // Other tests share the process descriptor table and can reuse this number as soon
+    // as the command drops it. Observe the close in a process running only this test.
+    const CHILD: &str = "IROHA_FS_SEALED_TOOL_FD_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!(
+            "{module}::sealed_tool_binding_holds_exact_duplicate_cloexec_until_command_release"
+        );
+        let mut command = crate::ProcessCommand::new(std::env::current_exe().unwrap()).unwrap();
+        command.args(["--exact", &test]).env(CHILD, "1");
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let temporary = tempfile::tempdir().unwrap();
     let source = native_batch(temporary.path());
     let image = source.sealed_tool_image(0).unwrap();
@@ -80,7 +99,10 @@ fn sealed_tool_binding_holds_exact_duplicate_cloexec_until_command_release() {
     drop(command);
     assert!(weak_source.upgrade().is_none());
     assert!(weak_image.upgrade().is_none());
-    assert!(!Path::new(&path).exists());
+    assert_eq!(
+        fs::metadata(&path).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
 }
 
 #[test]

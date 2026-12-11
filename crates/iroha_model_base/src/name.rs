@@ -10,11 +10,9 @@ use norito::core::{DecodeFromSlice, Error as NoritoError};
 use sha2::{Digest as _, Sha256};
 use std::{
     borrow::{Borrow, Cow},
-    format,
     str::FromStr,
     string::String,
     sync::OnceLock,
-    vec::Vec,
 };
 const ERR_DOMAIN_NORMALISATION: &str = "domain name failed UTS-46 STD3 normalization requirements";
 const ERR_NFC_PROFILE: &str =
@@ -108,14 +106,18 @@ fn nfc_normalizer() -> Result<&'static ComposingNormalizerBorrowed<'static>, Par
 #[model]
 mod model {
     use super::*;
-    use derive_more::{Debug, Display};
     use iroha_schema::IntoSchema;
     /// Canonical business name used by domain-owned entities and named protocol fields.
-    #[derive(Debug, Display, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, IntoSchema)]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, IntoSchema)]
     #[repr(transparent)]
     #[derive(norito::NoritoSchema)]
     #[norito_schema(name = "iroha_data_model::name::model::Name")]
     pub struct Name(pub(super) ConstString);
+}
+impl core::fmt::Display for Name {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.0, formatter)
+    }
 }
 impl Name {
     /// Exact optional persistent backing requested by the canonical JSON reader.
@@ -291,8 +293,9 @@ impl Name {
     fn decode_wire(bytes: &[u8]) -> Result<(Self, usize), NoritoError> {
         let (value, end) = norito::core::borrow_text_payload(bytes, |len| {
             if len > MAX_NAME_BYTES {
-                return Err(NoritoError::Message(
-                    "`Name` exceeds the 255-byte UTF-8 limit".into(),
+                return Err(norito::core::prepaid_validation_error(
+                    "Name exceeds its UTF-8 limit",
+                    || NoritoError::Message("`Name` exceeds the 255-byte UTF-8 limit".into()),
                 ));
             }
             Ok(())
@@ -300,8 +303,11 @@ impl Name {
         let len = value.len();
         norito::core::reserve_decode_allocation(len)?;
         norito::core::reserve_decode_allocation(Self::canonical_validation_scratch_bytes(value))?;
-        let name =
-            Self::parse(value).map_err(|error| NoritoError::Message(error.reason().into()))?;
+        let name = Self::parse(value).map_err(|error| {
+            norito::core::prepaid_validation_error("invalid Name", || {
+                NoritoError::Message(error.reason().into())
+            })
+        })?;
         norito::core::note_payload_access(bytes, end);
         Ok((name, end))
     }
@@ -338,8 +344,7 @@ impl<'a> norito::core::DeserializePayload<'a> for Name {
     fn try_deserialize(
         archived: &'a norito::core::Archived<Self>,
     ) -> Result<Self, norito::core::Error> {
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
-        let payload = norito::core::payload_slice_from_ptr(ptr)?;
+        let payload = norito::core::payload_slice(archived)?;
         #[cfg(debug_assertions)]
         if norito::debug_trace_enabled() {
             let preview_len = core::cmp::min(payload.len(), 32);
@@ -472,6 +477,12 @@ impl norito::json::JsonObjectKeyOwned for Name {
 impl norito::json::JsonKeyCodec for Name {
     fn encode_json_key(&self, out: &mut String) {
         norito::json::write_json_string(self.as_ref(), out);
+    }
+    fn encode_json_key_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::write_json_string_to(self.as_ref(), out)
     }
     fn decode_json_key(encoded: &str) -> Result<Self, norito::json::Error> {
         Self::parse_for_json_decode(encoded)
@@ -710,7 +721,7 @@ mod tests {
             // Use stable header-framed Norito over String, then parse back to Name
             let bytes = norito::to_bytes(&s.to_string()).expect("encode str");
             let archived = norito::from_bytes::<String>(&bytes).expect("archived str");
-            let decoded_s = norito::core::DeserializePayload::deserialize(archived);
+            let decoded_s = archived.deserialize();
             assert_eq!(decoded_s, s);
             let reparsed = Name::from_str(&decoded_s).expect("parse back");
             assert_eq!(reparsed, name);

@@ -349,7 +349,7 @@ fn prepare_targets(
         return Err(Error::Authority.into());
     }
     let tip = u64::try_from(view.block_hashes().len()).map_err(|_| Error::Finality)?;
-    let now_ms = crate::sumeragi::certified_chain::committed_block(view, tip)
+    let now_ms = crate::sumeragi::certified_chain::committed_identity(view, tip)
         .map_err(|error| error.map_rejection(|_| Error::Finality))?
         .block_time_ms();
     let mut targets = Targets::new();
@@ -549,7 +549,17 @@ fn exact_source(
         {
             return Err(Error::Execution.into());
         }
-        signed.verify_signature().map_err(|_| Error::Execution)?;
+        // This node's own refusal (an absent implementation, or a signed message it could not
+        // encode) defers; only a completed refusal is the source's
+        // (`specs/account_id_commitment.md` section 9.4, B5).
+        signed
+            .verify_signature()
+            .map_err(|error| match crate::tx::signature_deferral(&error) {
+                Some(deferral) => {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(deferral.into())
+                }
+                None => Error::Execution.into(),
+            })?;
         let Executable::Instructions(items) = signed.instructions() else {
             return Err(Error::Execution.into());
         };
@@ -718,14 +728,16 @@ fn authenticate_target(
         )
         .ok_or(Error::Execution)?;
     let (_, output) = body
-        .network_output_at(execution.entry_index)
+        .network_execution_output_at(execution.entry_index)
         .ok_or(Error::Execution)?;
-    if !output.result.is_ok() {
+    if !output.result().is_ok() {
         return Err(Error::Execution.into());
     }
     exact_source(target, policies, entry, prepared, block.block_time_ms())
 }
 
+// The enclosing observation operation retains original-pool refund notifications from
+// before view acquisition until this borrowed cut, the view and any publication lease drop.
 pub(super) fn authenticate<'view, 'state, 'bound>(
     view: &'view StateView<'state>,
     prepared: &PreparedStreamTokenGatewayCheckV1,

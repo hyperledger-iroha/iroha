@@ -397,16 +397,28 @@ def test_node_local_validity_bounds_are_defects_owned_by_a_task() -> None:
         for item in CONTRACT["bounds"]
         if item["class"] == "consensus" and item["source"] == "node_local"
     }
-    assert defects, "today's node-local validity bounds are recorded"
-    assert set(defects.values()) == {"F.4"}
-    assert "storage.config_da_ingest_quota_max_bytes_per_account" in defects
-    assert "proof.private_settlement_admission_max_proof_bytes" not in defects
-    # F.4 moved the ZK consensus-policy hash inventory (45 bounds) and the
-    # execution limits of the pipeline (15 bounds) into committed State: they are
-    # no longer node-local defects and name the committed policy. Four
-    # unrelated [nexus] validity bounds remain; private settlement admission now
-    # comes from World privacy policy, and sidecar capacity is local refusal only.
-    assert len(defects) == 4
+    # F.4 moved the ZK consensus-policy hash inventory (45 bounds), the execution
+    # limits of the pipeline (15 bounds) and the four [nexus] uploaded-model and DA
+    # ingest quotas into committed State: none is a node-local defect any more and
+    # each names its committed policy. Private settlement admission comes from World
+    # privacy policy, and sidecar capacity is local refusal only.
+    assert defects == {}, "no validity bound is read from node configuration"
+    quotas = [
+        item
+        for item in CONTRACT["bounds"]
+        if str(item.get("committed_as", "")).startswith("nexus_quota_policy_v1 ")
+    ]
+    assert {item["id"] for item in quotas} == {
+        "storage.config_uploaded_model_max_plaintext_bytes",
+        "storage.config_uploaded_model_max_chunk_count",
+        "storage.config_da_ingest_quota_max_count_per_account",
+        "storage.config_da_ingest_quota_max_bytes_per_account",
+    }
+    for item in quotas:
+        assert item["source"] == "committed" and item["class"] == "consensus", item["id"]
+        assert "defect" not in item and "catalog" not in item, item["id"]
+        assert item["owner"]["path"] == "crates/iroha_data_model/src/nexus_quota_policy.rs"
+        assert item["owner"]["anchor"][-1] == "pub const fn protocol_default() -> Self {"
     pipeline_policy = [
         item
         for item in CONTRACT["bounds"]
@@ -426,15 +438,18 @@ def test_node_local_validity_bounds_are_defects_owned_by_a_task() -> None:
         assert item["source"] == "committed" and "defect" not in item, item["id"]
         assert item["committed_as"].startswith("zk_validity_policy_v1 "), item["id"]
 
+    # A validity bound read from node configuration again must be a defect of a task.
     def undeclared(contract: dict) -> None:
-        del bound(contract, "storage.config_da_ingest_quota_max_bytes_per_account")["defect"]
+        bound(contract, "storage.config_da_ingest_quota_max_bytes_per_account")["source"] = (
+            "node_local"
+        )
 
     assert_fails(edited(undeclared), "must be recorded as a defect with an owner task")
 
     def ownerless(contract: dict) -> None:
-        bound(contract, "storage.config_da_ingest_quota_max_bytes_per_account")["defect"][
-            "owner"
-        ] = "Z.9"
+        item = bound(contract, "storage.config_da_ingest_quota_max_bytes_per_account")
+        item["source"] = "node_local"
+        item["defect"] = {"owner": "Z.9", "summary": "read from node configuration"}
 
     assert_fails(edited(ownerless), "owner `Z.9` is not a task of the delivery graph")
 
@@ -552,21 +567,57 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
         "proof.product_proof_ceilings": "V.3",
         "proof.anonymous_ballot_verifier_budget": "P.8",
     }
-    # The canonical carrier exists, but the node cannot execute the ballot's verifier
-    # budget without its authenticated State/context adapter and typed protocol owner.
+    # Core executes the ballot's per-block verifier budget from committed State. The item
+    # stays declared: no value is a listed bound with its node site and at-bound tests yet.
     ballot = next(item for item in CONTRACT["declared"] if item["id"] == "proof.anonymous_ballot_verifier_budget")
-    assert "no node executes its verifier budget" in ballot["today"]
+    assert "check_block_ballot_budget" in ballot["today"]
+    assert "no value is yet a listed bound" in ballot["today"]
     entrypoints = (ROOT / "crates/iroha_data_model/src/transaction/signed.rs").read_text(encoding="utf-8")
     entrypoint_variants = entrypoints.split("pub enum TransactionEntrypoint {", 1)[1].split("\n    }", 1)[0]
     assert "AnonymousBallot(CanonicalAnonymousBallotEnvelopeV1)" in entrypoint_variants
     core_manifest = (ROOT / "crates/iroha_core/Cargo.toml").read_text(encoding="utf-8")
-    assert "iroha_parliament_ballot" not in core_manifest
-    core_transactions = (ROOT / "crates/iroha_core/src/tx.rs").read_text(encoding="utf-8")
+    assert "\niroha_parliament_ballot = { workspace = true }\n" in core_manifest
+    budget = (ROOT / "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs").read_text(
+        encoding="utf-8")
+    # The budget is the parent-committed value: one whole reservation and the copied
+    # verifier-input bytes per ballot, and a ballot that does not fit charges nothing.
+    assert "let ballot = committed_ballot_parameters(parameters).map_err(|_| {" in budget
+    assert ("            reservations: ballot.max_verification_reservations_per_block,\n"
+            "            bytes: ballot.max_verifier_input_bytes_per_block,\n") in budget
     assert re.search(
-        r"fn anonymous_ballot_unavailable\(\) -> ExecutionDeferred \{\s*"
-        r"ivm::error::ExecutionDeferral::VerifierInitializationUnavailable\.into\(\)\s*}",
-        core_transactions,
+        r"self\s*\.reservations\s*\.checked_sub\(1\)\s*\.ok_or\(BallotBudgetErrorV1::Reservations \{",
+        budget,
     )
+    assert re.search(
+        r"\.bytes\s*\.checked_sub\(verifier_input_bytes\)\s*\.ok_or\(BallotBudgetErrorV1::Bytes \{",
+        budget,
+    )
+    block = (ROOT / "crates/iroha_core/src/block.rs").read_text(encoding="utf-8")
+    assert "check_block_ballot_budget(" in block
+    # The partition's and the ingress route's node-local bounds are iroha_config values: the
+    # scanned byte limits are excluded with a reason, and the ingress ceiling is the data
+    # model's envelope cap itself, never a second literal.
+    defaults = "crates/iroha_config/src/parameters/defaults.rs"
+    records = {tuple(record["module"]): record for record in CONTRACT["completeness"]["excluded"]
+               if record.get("path") == defaults
+               and any("ANONYMOUS_BALLOT" in symbol for symbol in record.get("symbols", ()))}
+    assert set(records) == {("pub mod queue {",), ("pub mod torii {",)}
+    assert records[("pub mod queue {",)]["exprs"] == {
+        "ANONYMOUS_BALLOT_PENDING_LIMIT": "nonzero!(1_024_usize)",
+        "ANONYMOUS_BALLOT_MAX_RETAINED_BYTES": "nonzero!(320_u64 * 1024 * 1024)"}
+    # The ordinary queue bounds are enforced on the ordinary counters, which exclude the
+    # partition's residents.
+    sites = {bound["id"]: bound["enforcement"][0]["contains"] for bound in CONTRACT["bounds"]
+             if bound["id"] in ("queue.capacity", "queue.max_retained_bytes")}
+    assert "self.ordinary_active_len()" in sites["queue.capacity"]
+    assert ".ordinary_retained_bytes()" in sites["queue.max_retained_bytes"]
+    assert (records[("pub mod torii {",)]["exprs"]["ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES_V1"]
+            == "iroha_data_model::governance::anonymous_ballot::ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1")
+    assert not any(record.get("path") == "crates/iroha_core/src/queue/anonymous_ballots.rs"
+                   for record in CONTRACT["completeness"]["excluded"])
+    queue_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots.rs").read_text(encoding="utf-8")
+    assert "const ANONYMOUS_BALLOT" not in queue_source
+    assert "self.ballot_bounds.verifier_concurrency.get()" in queue_source
     relation_ids = {item["id"] for item in CONTRACT["relations"]}
     for item in CONTRACT["declared"]:
         assert item["status"] == "not_implemented"
@@ -683,7 +734,7 @@ def test_rust_expression_reader_and_evaluator(tmp_path: Path) -> None:
         pub const LIMIT: NonZeroU64 = nonzero!(8_u64 * 2_u64.pow(10));
         pub const fn cap() -> NonZeroU32 {
             // a comment inside the body
-            nonzero_ext::nonzero!(0x0010_0000_u32)
+            iroha_primitives::nonzero!(0x0010_0000_u32)
         }
         pub fn same() -> NonZeroU32 { cap() }
     }
@@ -714,7 +765,7 @@ def test_rust_expression_reader_and_evaluator(tmp_path: Path) -> None:
     # An anchor selects the second of two equal names.
     assert evaluate(read("LIMIT"), {}, {}, "t") == 1
     assert evaluate(read("LIMIT", anchor="pub mod second {"), {}, {}, "t") == 8_192
-    assert read("cap", "fn") == "nonzero_ext::nonzero!(0x0010_0000_u32)"
+    assert read("cap", "fn") == "iroha_primitives::nonzero!(0x0010_0000_u32)"
     assert evaluate(read("cap", "fn"), {}, {}, "t") == 1_048_576
     assert evaluate(read("same", "fn"), {"cap": "a.cap"}, {"a.cap": 7}, "t") == 7
     assert evaluate(read("small", "field", "impl Default for Limits"), {}, {}, "t") == 16
@@ -1146,8 +1197,6 @@ def test_every_consensus_bound_names_a_test_or_the_owner_of_the_gap() -> None:
     }
     # The bounds the verifier found backed by a pin alone now name a boundary test or a gap.
     for identifier, name in (
-        ("work_budget.fuel", "validate_ivm_max_cycles_exceeds_fuel_rejected"),
-        ("work_budget.fuel", "validate_ivm_max_cycles_equal_to_fuel_is_admitted"),
         ("guest_memory.committed_heap_limit_bytes", "per_instance_heap_ceiling_cannot_be_bypassed_by_growth"),
         ("proof.config_pipa_r_max_proof_bytes", "guardrails_enforce_pipa_r_max_proof_bytes_for_open_verify_envelopes"),
         ("proof.config_ballot_history_cap", "direct_zk_ballot_rejects_a_full_corpus_without_pruning"),
@@ -1240,15 +1289,19 @@ def test_every_consensus_bound_names_a_test_or_the_owner_of_the_gap() -> None:
     assert_fails(edited(unused_pin), "no bound names this test")
 
     def gap_beside_a_boundary_test(contract: dict) -> None:
-        bound(contract, "work_budget.fuel")["test_gap"] = {"owner": "I.4", "summary": "x"}
+        bound(contract, "work_budget.config_ivm_max_cycles_upper_bound")["test_gap"] = {
+            "owner": "I.4",
+            "summary": "x",
+        }
 
     assert_fails(
         edited(gap_beside_a_boundary_test),
-        "work_budget.fuel: a bound with a test of its boundary records no `test_gap`",
+        "work_budget.config_ivm_max_cycles_upper_bound: a bound with a test of its boundary "
+        "records no `test_gap`",
     )
 
     def pin_reason_beside_a_boundary_test(contract: dict) -> None:
-        bound(contract, "work_budget.fuel")["value_pin"] = "x"
+        bound(contract, "work_budget.config_ivm_max_cycles_upper_bound")["value_pin"] = "x"
 
     assert_fails(edited(pin_reason_beside_a_boundary_test), "`value_pin` is for a bound whose every test is a pin")
 
@@ -1312,10 +1365,15 @@ def test_a_value_bound_into_state_but_compared_nowhere_is_recorded_unenforced() 
         "proof.config_confidential_max_public_inputs",
         "proof.config_confidential_registry_max_vk_entries",
         "proof.config_confidential_registry_max_params_entries",
+        # C10 made gas the only execution budget: the governance fuel is compared nowhere
+        # until the unified charge decides its role.
+        "work_budget.fuel",
     }
+    owners = {"work_budget.fuel": "I.4"}
     for identifier in unenforced:
         item = bound(CONTRACT, identifier)
-        assert "enforcement" not in item and item["unenforced"]["owner"] == "F.4"
+        assert "enforcement" not in item
+        assert item["unenforced"]["owner"] == owners.get(identifier, "F.4")
     # Native private admission is selected from authenticated committed policy.
     proof = bound(CONTRACT, "proof.private_settlement_admission_max_proof_bytes")
     assert proof["value"] == 8 * MIB and len(proof["enforcement"]) == 2
@@ -1949,16 +2007,16 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
         if item["class"] == "consensus" and item["source"] == "node_local"
     }
     assert listed == node_local, "every node-local validity bound is a catalog field"
-    assert len(node_local) == 4
-    for identifier in node_local:
-        assert bound(CONTRACT, identifier)["defect"]["owner"] == "F.4"
+    # The four quota slots of the Nexus catalog are frozen V1 values since F.4 moved the
+    # quotas into nexus_quota_policy_v1; no node-local validity bound remains.
+    assert node_local == set()
     pipeline = catalogs["execution_policy_digest_v1"]["fields"]
     for field in (
         "pipeline.ivm_max_decoded_instructions",
         "pipeline.ivm_max_decoded_bytes",
         "pipeline.overlay_max_instructions",
         "pipeline.overlay_max_bytes",
-        "pipeline.quarantine_tx_max_cycles",
+        "pipeline.quarantine_tx_max_gas",
         "pipeline.quarantine_max_txs_per_block",
     ):
         assert field in pipeline
@@ -1985,7 +2043,7 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
         assert all(group["reason"] for group in catalog["excluded"])
     assert len(catalogs["execution_policy_digest_v1"]["fields"]) == 15
     assert len(catalogs["zk_consensus_policy_hash"]["fields"]) == 45
-    assert len(catalogs["nexus_consensus_policy_v1"]["fields"]) == 4
+    assert catalogs["nexus_consensus_policy_v1"]["fields"] == {}
     # The execution-policy digest binds 157 fields: fraud is one exact typed policy,
     # and ten committee sizes come from a loop. Ordinary signing admission now has
     # the separate committed CryptoAdmissionPolicyV1 owner, so the four retired
@@ -2016,11 +2074,19 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
     nexus = catalogs["nexus_consensus_policy_v1"]
     assert nexus["struct"] == "NexusConsensusPolicyPreimageV1"
     assert nexus["function"] == "nexus_consensus_policy_preimage_with_runtime_policies"
-    for field, identifier in (
-        ("uploaded_models.max_plaintext_bytes_per_model", "storage.config_uploaded_model_max_plaintext_bytes"),
-        ("da.ingest_quota_max_bytes_per_account", "storage.config_da_ingest_quota_max_bytes_per_account"),
+    # The quota slots stay in the preimage as frozen V1 values; the bounds are committed.
+    quota_slots = next(
+        group for group in nexus["excluded"]
+        if "uploaded_models.max_plaintext_bytes_per_model" in group["fields"]
+    )
+    assert "da.ingest_quota_max_bytes_per_account" in quota_slots["fields"]
+    assert "NexusConsensusQuotaSlotsV1::FROZEN" in quota_slots["reason"]
+    for identifier in (
+        "storage.config_uploaded_model_max_plaintext_bytes",
+        "storage.config_da_ingest_quota_max_bytes_per_account",
     ):
-        assert nexus["fields"][field] == identifier
+        item = bound(CONTRACT, identifier)
+        assert item["source"] == "committed" and "catalog" not in item, identifier
     private = catalogs["private_settlement_validity_v1"]
     assert private["source"] == "committed"
     assert private["fields"] == {
@@ -2105,13 +2171,24 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
     assert_fails(edited(committed), "a field of zk_consensus_policy_hash has source `committed`")
 
     def local_class(contract: dict) -> None:
-        item = bound(contract, "storage.config_da_ingest_quota_max_bytes_per_account")
-        item["class"] = "local_defer"
+        # A local capacity bound recoupled as a field of the node-local Nexus catalog.
+        catalog = next(
+            item for item in contract["catalogs"] if item["id"] == "nexus_consensus_policy_v1"
+        )
+        field = "atomic_private_settlement.sidecar_max_records"
+        for group in catalog["excluded"]:
+            if field in group["fields"]:
+                group["fields"].remove(field)
+        identifier = "storage.config_private_settlement_sidecar_max_records"
+        catalog["fields"][field] = identifier
+        bound(contract, identifier)["catalog"] = {"id": catalog["id"], "field": field}
 
     assert_fails(edited(local_class), "the bound is classed consensus with its defect")
 
     def nexus_without_defect(contract: dict) -> None:
-        del bound(contract, "storage.config_da_ingest_quota_max_count_per_account")["defect"]
+        bound(contract, "storage.config_da_ingest_quota_max_count_per_account")["source"] = (
+            "node_local"
+        )
 
     assert_fails(
         edited(nexus_without_defect),
@@ -2261,6 +2338,43 @@ def test_catalog_field_reader(tmp_path: Path) -> None:
             fields(unreadable, push, "t")
     with pytest.raises(error, match="`zk_policy_put_u32\\(` call binds a field whose name"):
         fields(source.replace('"max_verify_batch"', "MAX_BATCH_FIELD"), put, "t")
+    # Literal slots and a live field forwarded under its signed slot name.
+    frozen = """
+    impl Fields {
+        fn push_frozen_runtime_provenance_v1(&mut self) {
+            self.push("governance.runtime_upgrade_provenance.mode", &1_u8);
+        }
+        fn push_frozen_quarantine_tx_budget_v1(&mut self, budget: u64) {
+            self.push("pipeline.quarantine_tx_max_cycles", &budget);
+        }
+    }
+    """ + source.replace(
+        "        // policy.push(",
+        "        policy.push_frozen_runtime_provenance_v1();\n"
+        "        policy.push_frozen_quarantine_tx_budget_v1(pipeline.quarantine_tx_max_gas);\n"
+        "        // policy.push(",
+    )
+    frozen_catalog = {**push, "policy_helpers": {
+        "push_frozen_runtime_provenance_v1": "Fields",
+        "push_frozen_quarantine_tx_budget_v1": "Fields",
+    }}
+    assert fields(frozen, frozen_catalog, "t")[:4] == [
+        "pipeline.dynamic_prepass",
+        "pipeline.overlay_max_bytes",
+        "governance.runtime_upgrade_provenance.mode",
+        "pipeline.quarantine_tx_max_gas",
+    ]
+    with pytest.raises(error, match="requires one named policy field"):
+        fields(
+            frozen.replace(
+                "push_frozen_quarantine_tx_budget_v1(pipeline.quarantine_tx_max_gas)",
+                "push_frozen_quarantine_tx_budget_v1(budget)",
+            ),
+            frozen_catalog,
+            "t",
+        )
+    with pytest.raises(error, match="must forward its field to one slot"):
+        fields(frozen.replace("&budget);", "&0);"), frozen_catalog, "t")
 
     # A typed preimage struct: nested structs contribute their fields below the field's name.
     structs = """
@@ -2480,14 +2594,41 @@ def _assert_nexus_resource_catalog_retains_frozen_slots(contract: dict, source: 
     """Separate immutable signed slots from dynamic bounds and local custody limits."""
     catalog = next(c for c in contract["catalogs"] if c["id"] == "nexus_consensus_policy_v1")
     observed = CHECKER["catalog_fields"](source, catalog, "t")
-    expected = {
+    # The uploaded-model and DA ingest quota slots are frozen V1 values; the quotas
+    # themselves are committed (nexus_quota_policy_v1), so no field is a bound.
+    quota_slots = [
         "uploaded_models.max_plaintext_bytes_per_model",
         "uploaded_models.max_chunk_count_per_model",
         "da.ingest_quota_max_count_per_account",
         "da.ingest_quota_max_bytes_per_account",
-    }
-    assert set(catalog["fields"]) == expected
-    assert expected.issubset(observed)
+    ]
+    assert catalog["fields"] == {}
+    assert set(quota_slots).issubset(observed)
+    quota_exclusions = [
+        item for item in catalog["excluded"] if set(item["fields"]) & set(quota_slots)
+    ]
+    assert len(quota_exclusions) == 1
+    assert quota_exclusions[0]["fields"] == quota_slots
+    quota_reason = quota_exclusions[0]["reason"]
+    assert "NexusConsensusQuotaSlotsV1::FROZEN" in quota_reason
+    assert "frozen_quota_slots_v1_match_original_commitment_bytes_and_position" in quota_reason
+    quota_body = CHECKER["_function_body"](source, catalog["function"], "t", catalog["path"])
+    assert re.search(r"let\s+quotas\s*=\s*NexusConsensusQuotaSlotsV1::FROZEN\s*;", quota_body)
+    for field in (
+        "max_plaintext_bytes_per_model",
+        "max_chunk_count_per_model",
+        "ingest_quota_max_count_per_account",
+        "ingest_quota_max_bytes_per_account",
+    ):
+        assert re.search(rf"\b{field}\s*:\s*quotas\.{field}\s*,", quota_body), field
+    for identifier in (
+        "storage.config_uploaded_model_max_plaintext_bytes",
+        "storage.config_uploaded_model_max_chunk_count",
+        "storage.config_da_ingest_quota_max_count_per_account",
+        "storage.config_da_ingest_quota_max_bytes_per_account",
+    ):
+        item = bound(contract, identifier)
+        assert item["source"] == "committed" and "catalog" not in item, identifier
     # These original signed V1 slots remain in source order. The independent Rust
     # literal golden pins their types, values, bytes and position in the preimage.
     frozen = [
@@ -2539,6 +2680,7 @@ def test_catalog_lifetime_preimage_retains_all_actual_nexus_resource_fields() ->
     "missing_slot", "extra_slot", "reordered_slots", "missing_exclusion",
     "extra_exclusion", "reclassified_slot", "unreasoned_exclusion",
     "reclassified_capacity", "catalogued_capacity", "dynamic_capacity_leak",
+    "reclassified_quota_slot", "dynamic_quota_leak",
 ])
 def test_nexus_frozen_catalog_refuses_slot_and_capacity_drift(mutation: str) -> None:
     """Small source/catalog mutations cannot erase slots or recouple local capacity."""
@@ -2581,6 +2723,18 @@ def test_nexus_frozen_catalog_refuses_slot_and_capacity_drift(mutation: str) -> 
         bound(contract, "storage.config_private_settlement_sidecar_max_total_bytes")["catalog"] = {
             "id": catalog["id"], "field": "atomic_private_settlement.sidecar_max_total_bytes"
         }
+    elif mutation == "reclassified_quota_slot":
+        catalog["fields"]["da.ingest_quota_max_count_per_account"] = (
+            "storage.config_da_ingest_quota_max_count_per_account"
+        )
+    elif mutation == "dynamic_quota_leak":
+        original = "ingest_quota_max_bytes_per_account: quotas.ingest_quota_max_bytes_per_account,"
+        assert source.count(original) == 1
+        source = source.replace(
+            original,
+            "ingest_quota_max_bytes_per_account: nexus.da.ingest_quota_window_blocks.get(),",
+            1,
+        )
     else:
         original = "atomic_private_settlement: NexusConsensusAtomicPrivateSettlementV1::frozen_v1(),"
         assert original in source
@@ -2999,7 +3153,9 @@ def test_text_that_cites_a_bound_cites_one_that_exists() -> None:
     ), found
 
     def miscited(contract: dict) -> None:
-        bound(contract, "work_budget.fuel")["test_note"] += " See work_budget.gas_limit_total."
+        bound(contract, "proof.config_pipa_r_max_proof_bytes")["test_note"] += (
+            " See work_budget.gas_limit_total."
+        )
 
     assert_fails(edited(miscited), "bounds/test_note: the text cites `work_budget.gas_limit_total`")
 
@@ -3530,9 +3686,13 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
             "features", []
         )
 
-    assert recorded("proof.stark_fri_max_envelope_bytes", "stark_verifier_limits_cannot_relax_canonical_structure_caps") == [
-        "zk-stark"
-    ]
+    # Native STARK/FRI verification is compiled into every build: its tests name no feature.
+    for name in (
+        "stark_verifier_limits_cannot_relax_canonical_structure_caps",
+        "stark_envelope_length_predicate_admits_exactly_the_bound_and_refuses_one_byte_more",
+        "stark_verifier_accepts_an_envelope_of_exactly_its_bound_and_refuses_one_byte_more",
+    ):
+        assert recorded("proof.stark_fri_max_envelope_bytes", name) == [], name
     gated = {
         (test["path"], test["name"]): test["features"]
         for item in CONTRACT["bounds"]
@@ -3580,19 +3740,31 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
     plain = {"path": "crates/iroha_data_model/src/sccp/inbound.rs", "name": "source_proof_bounds_hold_at_every_boundary"}
     assert CHECKER["test_features"](ROOT, plain, "test") == []
 
+    retained = bound(CONTRACT, "proof.config_proof_history_cap")["tests"][0]
+    assert (retained["name"], retained["features"]) == ("manual_prune_instruction_applies_new_cap", ["zk-tests"])
+
     def forgotten(contract: dict) -> None:
-        test = bound(contract, "proof.stark_fri_max_envelope_bytes")["tests"][0]
+        test = bound(contract, "proof.config_proof_history_cap")["tests"][0]
         del test["features"]
 
     assert_fails(
         edited(forgotten),
-        "is compiled with features ['zk-stark']; the contract records none in `features`",
+        "is compiled with features ['zk-tests']; the contract records none in `features`",
     )
 
     def wrong(contract: dict) -> None:
-        bound(contract, "proof.stark_fri_max_envelope_bytes")["tests"][0]["features"] = ["zk-tests"]
+        bound(contract, "proof.config_proof_history_cap")["tests"][0]["features"] = ["zk-preverify"]
 
-    assert_fails(edited(wrong), "the contract records ['zk-tests'] in `features`")
+    assert_fails(
+        edited(wrong),
+        "is compiled with features ['zk-tests']; the contract records ['zk-preverify'] in `features`",
+    )
+
+    def retired(contract: dict) -> None:
+        # A feature that no longer exists cannot be recorded for a STARK test.
+        bound(contract, "proof.stark_fri_max_envelope_bytes")["tests"][0]["features"] = ["zk-stark"]
+
+    assert_fails(edited(retired), "is compiled with features []; the contract records ['zk-stark']")
 
     def invented(contract: dict) -> None:
         bound(contract, "proof.sccp_source_proof_max_bytes")["tests"][0]["features"] = ["zk-tests"]
@@ -3602,12 +3774,11 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
     # The commands that run every named test are derived from the same records.
     commands = CHECKER["test_commands"](ROOT, CONTRACT)
     assert any(
-        command.startswith(
-            "cargo test --locked -p iroha_core_zk --features zk-stark --lib -- "
-        )
+        command.startswith("cargo test --locked -p iroha_core_zk --lib -- ")
         and "stark_verifier_limits_cannot_relax_canonical_structure_caps" in command
         for command in commands
     ), commands
+    assert not any("zk-stark" in command or "proofs-stark" in command for command in commands)
     assert any(
         command.startswith(
             "cargo test --locked -p iroha_core --features zk-tests --test iroha_core_group_05 -- "
@@ -3854,8 +4025,8 @@ def test_a_module_gate_on_a_tracked_boundary_test_is_reported() -> None:
     }
     assert CHECKER["test_features"](ROOT, test, "test") == []
     for gate, expected in (
-        ('#[cfg(all(test, feature = "zk-tests", feature = "zk-stark"))]', ["zk-stark", "zk-tests"]),
-        ('#[cfg(all(test, feature = "zk-stark"))]', ["zk-stark"]),
+        ('#[cfg(all(test, feature = "zk-tests", feature = "zk-preverify"))]', ["zk-preverify", "zk-tests"]),
+        ('#[cfg(all(test, feature = "zk-preverify"))]', ["zk-preverify"]),
     ):
         CHECKER["_OVERRIDES"][path] = source.replace(plain, gate + "\nmod guardrails_tests {")
         try:
@@ -4837,7 +5008,6 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         "crates/iroha_torii/src/sorafs/pop_api.rs: POP_PROOF_REQUEST_MAX_BYTES_V1",
     ]
     # A constant the compared code names directly is imported and listed, not a term.
-    assert "MAX_JSON_BYTES" in imported["crates/iroha_primitives/src/json.rs"]
     json_path = "crates/iroha_primitives/src/json.rs"
     assert "MAX_JSON_BYTES" in imported[json_path]
     assert "MAX_JSON_BYTES" not in terms.get(json_path, {})
@@ -4857,7 +5027,6 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         "crates/iroha_core/src/compliance/mod.rs: LANE_COMPLIANCE_POLICY_MAX_FIELD_BYTES",
         "crates/iroha_data_model/src/nexus/runtime_catalog.rs: MAX_NEXUS_RUNTIME_CATALOG_BYTES",
     ]
-    assert bound(CONTRACT, "transaction.json_document_max_bytes")["owner"]["symbol"] == "MAX_JSON_BYTES"
     # This imported term has a dedicated fixed-geometry classification. Pin its
     # exact owner, expressions, consumer and reason instead of relabelling it.
     geometry_term = ("crates/iroha_model_base/src/topology.rs", "MAX_FAULTS_PER_HEIGHT")
@@ -4893,9 +5062,13 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         "Closed native BLS authority allocation geometry, not a new request or protocol ceiling."
     )
     assert "The 48-byte constant is the fixed canonical BLS-normal compressed public-key width" in bls_reason
+    swap_path = "crates/iroha_data_model/src/nexus/private_swap.rs"
+    swap_depth = (swap_path, "PRIVATE_SWAP_DEPTH_V1")
+    assert excluded_terms[swap_depth] == [f"{swap_path}: PRIVATE_SWAP_BIN_COUNT_V1"]
+    assert holders[swap_depth][1].startswith("Shape and range constants of the private-swap family")
     # Every other term retains the general term classification.
     for key in excluded_terms:
-        if key not in (geometry_term, bls_term):
+        if key not in (geometry_term, bls_term, swap_depth):
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.
@@ -6056,7 +6229,6 @@ _RECEIVER_CONSTANTS = (
     ("crates/iroha_torii/src/sorafs/gateway/feed_transport.rs", "READ_BUFFER_BYTES"),
     ("crates/iroha_torii/src/torii_fanout_decode_helpers.rs", "QUERY_INGRESS_PHASE_UNITS"),
     ("crates/iroha_torii/src/limits.rs", "MIN_BUCKETS_PER_SHARD"),
-    ("crates/iroha_torii/src/lib_pipeline_handlers.rs", "TRIGGER_COMPLETION_DEFAULT_SCAN_BLOCKS"),
     ("crates/iroha_torii/src/routing.rs", "DEFAULT_TRADER_CANDLE_BUCKET_MS"),
     ("crates/iroha_torii/src/da/ingest.rs", "BYTES_PER_GIB"),
     ("crates/iroha_torii/src/da/ingest.rs", "SECS_PER_MONTH"),
@@ -6993,7 +7165,7 @@ def test_policy_helper_fields_are_explicit_ordered_and_source_scanned() -> None:
         ("fn frozen(&mut self)", "fn changed(&mut self)", "one definition"),
         ("fn frozen(&mut self)", "fn frozen(&mut self) {} fn frozen(&mut self)", "one definition"),
         ("fn frozen(&mut self)", "#[cfg(any())] fn frozen(&mut self)", "unsupported attributes"),
-        ("fn frozen(&mut self)", "fn frozen(&mut self, value: u8)", "take only `&mut self`"),
+        ("fn frozen(&mut self)", "fn frozen(&mut self, value: u8)", "requires one named policy field"),
         ("fn frozen(&mut self)", "#[cfg(any())] pub(crate) fn frozen(&mut self)", "unsupported declaration modifiers"),
         ("fn frozen(&mut self)", "async fn frozen(&mut self)", "unsupported declaration modifiers"),
         ('self.push("frozen.mode", &1_u8);', '', "cannot be empty"),
@@ -7039,8 +7211,6 @@ def test_resource_contract_render_preserves_canonical_escaped_text() -> None:
     assert "§6" not in rendered and "\\u00a7" in rendered
 
 
-
-
 def test_an_imported_term_becomes_a_direct_limit_without_losing_coverage(tmp_path: Path) -> None:
     """Direct comparison changes term attribution while preserving imported coverage."""
     contract = _imports_demo(tmp_path)
@@ -7066,12 +7236,9 @@ def test_an_imported_term_becomes_a_direct_limit_without_losing_coverage(tmp_pat
     assert CHECKER["limit_terms"](tmp_path, scopes) == original_terms
 
 
-
 def test_integrated_game_and_time_limits_keep_consensus_owners_and_enforcement() -> None:
     """Inventory drift controls retain values, source sites and open native gaps."""
     expected = {
-        "work.game_unit_step_gas": ("GAS_LIMIT", "128", 128),
-        "work.game_unit_step_cycles": ("CYCLE_LIMIT", "16", 16),
         "storage.game_partition_worlds": ("GAME_PARTITION_MAX_WORLDS", "16", 16),
         "storage.game_partition_peers": ("GAME_PARTITION_MAX_PEERS", "2", 2),
         "storage.game_partition_units": ("GAME_PARTITION_MAX_UNITS", "64", 64),
@@ -7079,14 +7246,17 @@ def test_integrated_game_and_time_limits_keep_consensus_owners_and_enforcement()
         "work.game_partition_unit_advances": ("GAME_PARTITION_MAX_WORK", "4096", 4096),
         "proof.game_partition_import_bytes": ("GAME_PARTITION_MAX_PROOF_BYTES", "1024 * 1024", 1048576),
         "work.time_trigger_progress_attempts": ("MAX_ATTEMPTS", "1_024", 1024),
-        "storage.time_triggers_total": ("MAX_TIME_TRIGGERS_TOTAL", "4_096", 4096),
+        "block.max_time_trigger_registrations": ("MAX_TIME_TRIGGERS_TOTAL", "4_096", 4096),
     }
     for identifier, (symbol, expression, value) in expected.items():
         item = bound(CONTRACT, identifier)
         assert item["class"] == "consensus" and item["source"] == "constant"
         assert (item["owner"]["symbol"], item["owner"]["expr"], item["value"]) == (symbol, expression, value)
-        assert item["test_gap"]["owner"] == "F.2"
-        assert not item.get("tests"), "inventory controls are not native boundary tests"
+        if identifier == "block.max_time_trigger_registrations":
+            assert any(test["name"] == "time_registration_cap_rejects_overflow_without_silencing_admitted_work"
+                       for test in item["tests"])
+        else:
+            assert item["test_gap"]["owner"] == "F.2"
         found = []
         CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
         assert found == [], (identifier, found)

@@ -3,17 +3,22 @@ use super::engineering_fixture::*;
 use super::test_support::{DeviceV1, FakePlatformV1, public_key, signing_key, test_options};
 use super::*;
 use crate::kagemusha_wallet_enrollment_v1::*;
+use crate::kagemusha_wallet_state_v1::{NativeCapsuleV1, NativeProviderV1};
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{account::AccountId, kagemusha::*};
 use sha2::Sha256;
 
 type Owner = EnrollmentOwnerV1<KagemushaWalletSimFsV1, FakePlatformV1>;
+#[path = "tests/generation_coexistence.rs"]
+mod generation_coexistence;
 #[path = "tests/multischeme_custody.rs"]
 mod multischeme_custody;
 #[path = "tests/native_exchange.rs"]
 mod native_exchange;
+#[path = "tests/spartan_e6.rs"]
+mod spartan_e6;
 fn owner(f: &Fixture, d: &DeviceV1) -> Owner {
-    let provider = KagemushaWalletProviderV1::open(
+    let provider = NativeProviderV1::open(
         d.fs.clone(),
         d.platform.clone(),
         f.config.scheme.scheme_id(),
@@ -235,7 +240,7 @@ fn enrollment_approved_native_configuration_cannot_select_an_android_root_origin
     for substitute in [Some(b"component root original".to_vec()), Some(Vec::new())] {
         let mut f = fixture();
         let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 83);
-        let provider = KagemushaWalletProviderV1::open(
+        let provider = NativeProviderV1::open(
             d.fs.clone(),
             d.platform.clone(),
             f.config.scheme.scheme_id(),
@@ -264,7 +269,7 @@ fn enrollment_apple_configuration_requires_its_exact_pinned_root_original() {
         (Some(vec![1; 16_385]), false),
     ] {
         let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 84);
-        let provider = KagemushaWalletProviderV1::open(
+        let provider = NativeProviderV1::open(
             d.fs.clone(),
             d.platform.clone(),
             f.config.scheme.scheme_id(),
@@ -295,7 +300,7 @@ fn enrollment_owner_refuses_unknown_or_unqualified_vendor_adapter_before_any_cha
         });
         f.config.policy.validate_for_app(&f.config.app).unwrap();
         let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 85);
-        let provider = KagemushaWalletProviderV1::open(
+        let provider = NativeProviderV1::open(
             d.fs.clone(),
             d.platform.clone(),
             f.config.scheme.scheme_id(),
@@ -604,6 +609,114 @@ fn prekey_stable_selection_preserves_originals_and_excludes_only_dispatch_fields
         invalid.validate().is_err(),
         "Resume cannot replace first Fresh permit"
     );
+}
+#[test]
+fn boi_previous_enrollment_release_only_resumes_the_retained_client_and_attempt() {
+    let mut f = fixture();
+    f.config.release = vec![0x12; 32];
+    let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 101);
+    let mut current = owner(&f, &d);
+    let first = dispatch(&f, &mut current);
+    let original = current
+        .test_provider()
+        .prekey_read(&first.request_id, PreKeyRecordV1::Client)
+        .unwrap()
+        .unwrap();
+    drop(current);
+    f.config.release = vec![0x34; 32];
+    f.config.previous_enrollment_releases = vec![[0x11; 32], [0x12; 32]];
+    let mut current = owner(&f, &d);
+    let retried = dispatch(&f, &mut current);
+    assert_eq!(retried.purpose, KagemushaEnrollmentPermitPurposeV1::Fresh);
+    assert_eq!(
+        retried.stable_selection().unwrap(),
+        first.stable_selection().unwrap()
+    );
+    assert_ne!(retried.native_dispatch_nonce, first.native_dispatch_nonce);
+    let permit_bytes = permit(&f, &retried).encode_canonical().unwrap();
+    current.accept_permit(&permit_bytes).unwrap();
+    drop(current);
+    let mut current = owner(&f, &d);
+    let resume = dispatch(&f, &mut current);
+    assert_eq!(
+        resume.stable_selection().unwrap(),
+        first.stable_selection().unwrap()
+    );
+    assert_eq!(
+        resume.previous_permit.as_deref(),
+        Some(permit_bytes.as_slice())
+    );
+    assert_eq!(resume.purpose, KagemushaEnrollmentPermitPurposeV1::Resume);
+    let message = current
+        .accept_permit(&permit(&f, &resume).encode_canonical().unwrap())
+        .unwrap();
+    current.authorize(&sign(&f, &message)).unwrap();
+    assert_eq!(
+        current
+            .test_provider()
+            .prekey_read(&first.request_id, PreKeyRecordV1::Client)
+            .unwrap(),
+        Some(original)
+    );
+    d.platform.with(|state| assert_eq!(state.generate_calls, 1));
+
+    let fresh = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 103);
+    let fresh = dispatch(&f, &mut owner(&f, &fresh));
+    assert_eq!(
+        fresh.release_digest,
+        kagemusha_enrollment_permit_scope_digest_v1(
+            KagemushaEnrollmentPermitScopeRoleV1::Release,
+            &f.config.release
+        )
+        .unwrap()
+    );
+    assert_ne!(fresh.release_digest, first.release_digest);
+}
+
+#[test]
+fn boi_previous_enrollment_release_rejects_other_scopes_and_changed_originals() {
+    let mut f = fixture();
+    f.config.release = vec![0x12; 32];
+    let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 105);
+    let mut current = owner(&f, &d);
+    let first = dispatch(&f, &mut current);
+    let original = current
+        .test_provider()
+        .prekey_read(&first.request_id, PreKeyRecordV1::Client)
+        .unwrap();
+    drop(current);
+    f.config.release = vec![0x34; 32];
+    f.config.previous_enrollment_releases = vec![[0x12; 32]];
+    let app = f.config.clone();
+    let changes: &[fn(&mut EnrollmentConfigV1)] = &[
+        |config| config.previous_enrollment_releases.clear(),
+        |config| config.previous_enrollment_releases = vec![[0x13; 32]],
+        |config| config.actor.push(1),
+        |config| config.fi.push(1),
+        |config| config.service_origin.push(1),
+        |config| config.installation.manifest_digest[0] ^= 1,
+    ];
+    for change in changes {
+        f.config = app.clone();
+        change(&mut f.config);
+        let mut current = owner(&f, &d);
+        assert!(matches!(
+            current.begin(
+                &first.request_id,
+                &norito::encode_canonical(&f.account).unwrap(),
+                &norito::encode_canonical(&f.asset).unwrap()
+            ),
+            Err(Error::Original("pre-key request changed originals"))
+        ));
+        assert_eq!(
+            current
+                .test_provider()
+                .prekey_read(&first.request_id, PreKeyRecordV1::Client)
+                .unwrap(),
+            original
+        );
+    }
+    d.platform.with(|state| assert_eq!(state.generate_calls, 0));
 }
 #[test]
 fn prekey_permit_rejects_wrong_scope_nonce_attempt_and_consumes_failed_dispatch() {
@@ -1411,8 +1524,8 @@ fn an_abandoned_slot_record_beside_a_marker_is_conflicting_custody() {
         .unwrap();
     drop(provider);
     d.fs.restart();
-    let mut provider: KagemushaWalletProviderV1<KagemushaWalletSimFsV1, FakePlatformV1> =
-        KagemushaWalletProviderV1::open(
+    let mut provider: NativeProviderV1<KagemushaWalletSimFsV1, FakePlatformV1> =
+        NativeProviderV1::open(
             d.fs.clone(),
             d.platform.clone(),
             f.config.scheme.scheme_id(),
@@ -1478,7 +1591,7 @@ fn an_uncertain_local_abandonment_record_is_terminal_only_once_it_is_durable() {
 
 /// Durable phase of the fixture attempt (request identity `[11; 32]`) as custody shows it now.
 fn fixture_phase(
-    provider: &KagemushaWalletProviderV1<KagemushaWalletSimFsV1, FakePlatformV1>,
+    provider: &NativeProviderV1<KagemushaWalletSimFsV1, FakePlatformV1>,
 ) -> Option<KagemushaWalletEnrollmentPhaseStateV1> {
     provider.enrollment_phase(&[11; 32]).unwrap()
 }
@@ -1486,7 +1599,7 @@ fn fixture_phase(
 /// Every visible slot original is named by the durable phase: an intent by its exact selected
 /// digest, a marker by a selected marker phase.
 fn assert_phase_covers_custody(
-    provider: &mut KagemushaWalletProviderV1<KagemushaWalletSimFsV1, FakePlatformV1>,
+    provider: &mut NativeProviderV1<KagemushaWalletSimFsV1, FakePlatformV1>,
     label: &str,
 ) {
     let phase = fixture_phase(provider);
@@ -2372,7 +2485,7 @@ fn persisted_complete_sources_open_real_bootstrap_and_reopen_exact_output() {
     std::fs::write(output.join("bootstrap-original.norito"), bytes).unwrap();
     drop(wallet);
 
-    let provider = KagemushaWalletProviderV1::open(
+    let provider = NativeProviderV1::open(
         device.fs.clone(),
         device.platform.clone(),
         scheme_id,
@@ -3078,6 +3191,7 @@ fn session_renewal_rejects_every_changed_immutable_selection_without_consuming_c
         |c| c.fi.push(1),
         |c| c.actor.push(1),
         |c| c.release.push(1),
+        |c| c.previous_enrollment_releases.push([0x12; 32]),
         |c| c.session_valid_from_ms = c.session_expires_at_ms,
     ];
     for change in changes {

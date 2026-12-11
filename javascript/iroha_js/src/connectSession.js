@@ -1,12 +1,13 @@
+import { APP_KEY_BYTES, PRIVATE_KEY_BYTES, connectKeyPair, validateAppPublicKey } from "./connectKem.js";
 import { Buffer } from "node:buffer";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { blake2b } from "@noble/hashes/blake2.js";
 import { networkIdBytes } from "./networkId.js";
 
-const SID_PREFIX = Buffer.from("iroha-connect|sid|");
+const SID_PREFIX = Buffer.from("iroha-connect|sid|ml-kem-768|");
 const SID_LENGTH = 32;
 const NONCE_LENGTH = 16;
-const X25519_KEY_LENGTH = 32;
+
 const CONNECT_URI_VERSION = "1";
 const CONNECT_URI_SCHEME = "iroha://connect";
 const CONNECT_RESPONSE_FIELDS = new Set([
@@ -45,11 +46,13 @@ export function generateConnectSid(options = {}) {
   }
   const networkId = options.networkId;
   const exactNetworkId = networkIdBytes(networkId, "networkId");
-  const publicKey = normalizeBinary(options.appPublicKey, "appPublicKey", X25519_KEY_LENGTH);
+  const publicKey = normalizeBinary(options.appPublicKey, "appPublicKey", APP_KEY_BYTES);
+  validateAppPublicKey(publicKey);
   const nonce =
     options.nonce === undefined || options.nonce === null
       ? randomBytes(NONCE_LENGTH)
       : normalizeBinary(options.nonce, "nonce", NONCE_LENGTH);
+  if (!nonce.some(Boolean)) throw new RangeError("nonce must not be all zero");
   const digest = blake2b(
     Buffer.concat([SID_PREFIX, Buffer.from(exactNetworkId), publicKey, nonce]),
     { dkLen: SID_LENGTH },
@@ -63,7 +66,7 @@ export function generateConnectSid(options = {}) {
 }
 
 /**
- * Create a Connect session preview by minting an X25519 keypair, nonce, and session URIs.
+ * Create a Connect session preview by minting an ML-KEM-768 keypair, nonce, and session URIs.
  * @param {{ networkId: import("./networkId.js").NetworkId; node?: string | null; nonce?: BinaryLike | null; appKeyPair?: { publicKey: BinaryLike; privateKey: BinaryLike } }} options
  * @returns {{
  *   networkId: import("./networkId.js").NetworkId;
@@ -228,33 +231,12 @@ function requireConnectToken(value, name) {
 }
 
 function normalizeKeyPair(pair) {
-  if (!pair) {
-    const generated = generateX25519KeyPair();
-    return {
-      publicKey: generated.publicKey,
-      privateKey: generated.privateKey,
-    };
-  }
-  if (typeof pair !== "object") {
-    throw new TypeError("appKeyPair must be an object");
-  }
-  return {
-    publicKey: normalizeBinary(pair.publicKey, "appKeyPair.publicKey", X25519_KEY_LENGTH),
-    privateKey: normalizeBinary(pair.privateKey, "appKeyPair.privateKey", X25519_KEY_LENGTH),
+  const normalized = pair == null ? null : {
+    publicKey: normalizeBinary(pair.publicKey, "appKeyPair.publicKey", APP_KEY_BYTES),
+    privateKey: normalizeBinary(pair.privateKey, "appKeyPair.privateKey", PRIVATE_KEY_BYTES),
   };
-}
-
-function generateX25519KeyPair() {
-  const { publicKey, privateKey } = generateKeyPairSync("x25519");
-  const jwkPublic = publicKey.export({ format: "jwk" });
-  const jwkPrivate = privateKey.export({ format: "jwk" });
-  if (!jwkPublic?.x || !jwkPrivate?.d) {
-    throw new Error("Failed to export x25519 key material");
-  }
-  return {
-    publicKey: Buffer.from(jwkPublic.x, "base64url"),
-    privateKey: Buffer.from(jwkPrivate.d, "base64url"),
-  };
+  const { publicKey, privateKey } = connectKeyPair(normalized);
+  return { publicKey: Buffer.from(publicKey), privateKey: Buffer.from(privateKey) };
 }
 
 function normalizeConnectRole(role, name = "role") {

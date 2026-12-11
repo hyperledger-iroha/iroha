@@ -59,6 +59,34 @@ decoders reject unread bytes inside a declared child field with a typed length
 error in every build profile; bytes after the complete outer value remain
 available to a prefix-decoding caller.
 
+The executed block wire hash streams the version prefix and the canonical frame.
+The framing checksum pass supplies the payload length for archive admission before
+the writer receives the first byte. Bounded codec work still charges the separate
+size pass. The output pass checks the measured length, checksum and layout.
+
+The opt-in `core::with_prepaid_validation` scope joins the cumulative decoder
+controls to an original reservation from the same allocation pool before typed
+transient validation. The reservation covers the entire allocation allowance
+and stays alive until decoded values, serializer scratch and owned errors retire;
+nested or foreign-pool scopes are refused. `with_enclosing_depth` carries a
+borrowed parser's enclosing depth into the same original counters. `try_box_for_decode`
+admits a typed box before fallible allocation. `with_bounded_encode_work` shares
+one cumulative serializer allowance with exact-payload comparison or streaming
+semantic hashes. `EncodeWorkBudget` and `with_cumulative_encode_work` retain and
+debit a root-wide allowance across successive bounded calls, including unwind;
+per-frame and recursion ceilings remain enforced. A fixed native recipe may use `write_canonical_payload_with_identity`
+with a separately audited literal equal to the original type's frame identity;
+this retains the original alignment and checked two-pass writer without permitting
+dynamic identity construction in ordinary bounded writers.
+The lifecycle Action scanner uses these scopes for individual dynamic
+instructions and complex filters. Its crate-private validator scope selects
+static built-in decoding without exposing that semantic switch through the public
+prepaid allocation capability. Encoding, including bounded lifecycle semantic
+hashes, always honors the installed instruction registry; only a cold uninstalled
+registry uses the identical built-in encoding inventory. This does not alter ordinary codec behavior,
+any frame or payload layout, or any schema identity. The scopes establish
+resource custody, not activation, authorization or authenticated coverage.
+
 `Decode`/`NoritoDeserialize` and `DeserializePayload` derives accept
 `#[norito(validate = "path")]` for fallible owner validation. The function
 consumes the reconstructed value and returns `Result<Self, norito::Error>`;
@@ -109,7 +137,7 @@ and supplies the schema hash and checksum needed for deterministic decoding.
 | --- | --- | --- |
 | Magic | 4 | ASCII `NRT0` |
 | Major | 1 | `VERSION_MAJOR = 0` |
-| Minor | 1 | `VERSION_MINOR = 0x00` |
+| Minor | 1 | `VERSION_MINOR = 0x00` (current layout) or `VERSION_MINOR_DENSE = 0x01` ([dense layout](#dense-layout-header-minor-1)) |
 | Schema hash | 16 | First 16 bytes of a domain-separated SHA-256 schema digest |
 | Compression | 1 | `0 = None`, `1 = Zstd` |
 | Payload length | 8 | Uncompressed payload length (u64, little-endian) |
@@ -136,17 +164,72 @@ In-memory archived handles:
   the v1 wire layout.
 - Retagging an archived marker changes only the decoder type at the same byte
   address. Every decoder must obtain bytes through an active payload context
-  and validate the requested range; a marker alone never authorizes a pointer
-  read. An outer/root decode span never widens a nested field's active context,
-  so a field pointer cannot consume sibling bytes. Missing context, truncated
-  scalar ranges, invalid Boolean tags, and invalid Unicode scalar values are
-  decode errors.
+  and validate the requested range; a marker alone never authorizes a read
+  (see "Payload context and borrowed bytes" below). An enclosing payload never
+  widens a nested field's active context, so a field cannot consume sibling
+  bytes. Missing context, truncated scalar ranges, invalid Boolean tags, and
+  invalid Unicode scalar values are decode errors.
 - Because markers are byte-aligned and every read is a bounds-checked byte
   copy, decoders borrow frames, fields, tuple/result/array/heap children and
   prepared slices in place at any address. No alignment copy or zero padding
   beyond the logical payload is made or charged, and acceptance of a frame never
   depends on the input buffer's address. The wire padding rules above are
   unchanged.
+
+### Payload context and borrowed bytes
+
+Decoders reach their bytes through the payload context: a per-thread record of
+the byte slice the running decoder may read, with the frame schema and layout
+flags. The Rust API keeps three rules, so that safe code can never obtain
+payload bytes that outlive their buffer:
+
+1. **Contexts are closure-scoped.** `core::with_payload_ctx(bytes, || ..)`,
+   `with_payload_ctx_flags` and `with_payload_ctx_schema_and_flags` install
+   `bytes` for exactly the duration of the closure and restore the previous
+   context when it returns or unwinds. The frame handles decode the same way:
+   `from_bytes` returns an `ArchivedFrame` (and `from_compressed_bytes` an
+   `ArchivedBox`) whose `try_deserialize()`/`deserialize()` install the frame's
+   payload, schema and flags only while the decoder runs, and
+   `ArchivedRef::try_deserialize()` installs its slice. Validating a frame
+   installs nothing, and the handles do not dereference to `Archived<T>`.
+   There is no public guard type: a guard value could be leaked with
+   `mem::forget` or dropped out of order, and either would leave a context
+   installed over freed bytes. The codec's own guard is crate-private, borrows
+   its slice for its lifetime and is always dropped in LIFO order.
+2. **Markers come only from borrowed bytes.** An `Archived<T>` exists only by
+   reference; it has no public constructor and is neither `Clone` nor `Copy`.
+   `Archived::start_of(bytes)`, `archived_from_slice` and the frame handles
+   place the marker at the first byte of a non-empty slice, borrowing it. Every
+   empty slice maps to one shared dangling marker that locates no bytes. Its own
+   address could be one past the end of a buffer, which may be the first byte
+   of an unrelated adjacent payload.
+3. **Bytes live as long as the marker.** `core::payload_slice(&'a Archived<T>)`
+   returns the active payload from the marker to its end, and
+   `core::payload_range(&'a Archived<T>, len)` exactly `len` bytes there
+   (recorded as read), both as `&'a [u8]`. Without a context they return
+   `Error::MissingPayloadContext`; for a marker outside the context,
+   `Error::LengthMismatch`. A marker at the context's end and the empty marker
+   yield only empty slices. A marker strictly inside the context lies strictly
+   inside its own source slice too. Two live allocations never overlap, so both
+   slices belong to one allocation, and the marker's borrow keeps that
+   allocation's owner frozen for `'a`: safe code can neither free nor mutate any
+   of its bytes, including the ones past the marker's own source slice that the
+   accessor returns.
+
+`core::payload_ctx()` reports the context's base address and length as plain
+integers for diagnostics and state checks; it carries no borrow, and code must
+not turn it back into a slice. Derive-generated and hand-written field decoders
+pass the marker itself to `decode_context_field_canonical`,
+`decode_context_byte_array`, `decode_context_framed_byte_array`,
+`finish_context_fields`, `with_context_fields` and `trace_struct_decode`; no
+generated decoder handles a raw pointer. The former raw-pointer accessors
+(`payload_slice_from_ptr`, `payload_range_from_ptr`, the unsafe `read_len_dyn`
+and `read_seq_len_ptr`), the unguarded setters (`set_payload_ctx`,
+`clear_payload_ctx`, `set_decode_root`) and the unused root-span record are
+removed. `crates/norito_derive/tests/ui/fail/payload_ctx_guard_dangling_slice.rs`
+and `payload_slice_outlives_buffer.rs` pin that the old dangling-slice program
+and its closure-based equivalent no longer compile. None of this changes wire
+bytes.
 
 Schema and resource enforcement:
 - Typed decoders must reject payloads whose header schema hash does not match
@@ -194,7 +277,8 @@ reserved; decoders reject them in headers, encoders never emit them, and
 ambient layout guards mask them.
 
 `COMPACT_LEN` affects per-value length prefixes only. Sequence and map entry
-counts remain fixed 8-byte little-endian `u64` headers in both layouts.
+counts remain fixed 8-byte little-endian `u64` headers in both minor-0 layouts. A dense
+frame (minor `1`) has no flags; see [Dense layout](#dense-layout-header-minor-1).
 
 Default v1 payloads use `COMPACT_LEN` (`flags = 0x02`) while keeping the minor
 version byte fixed at `0x00`. The header flag byte is therefore the source of
@@ -217,6 +301,67 @@ producer and the runtime loader. Ambient layout guards and the default compact
 layout do not change this checksum; the loader accepts only this V1 domain.
 This checksum checks the table body, not its optional manifest signature.
 
+## Dense layout (header minor 1)
+
+The dense layout is the second V1 payload layout. A frame declares it with header
+`Minor = 1` and flags `0x00`. The current layout (minor `0` with flags `0x00` or
+`0x02`) is unchanged and stays in use. A protocol owner selects one layout explicitly:
+- an Interface or Storage definition names `<major>.<minor>.<flags>` in its codec;
+- a headerless wire names it through its version byte.
+
+Nothing infers a layout from payload bytes. Encoders produce the current compact
+layout unless a caller passes `WireLayout::Dense`.
+
+Shared vectors: `fixtures/norito_dense/vectors.json` pins each rule's bare and
+framed bytes next to the current compact bytes, and
+`fixtures/norito_rpc/transaction_fixtures.dense.json` carries the Norito RPC
+fixture transactions in the dense layout, each signed over its dense payload hash
+with the same fixture key.
+
+TODO(dense-activation): no ledger definition selects dense yet. Activation needs
+the kernel and interface definitions and the specification amendment described in
+`specs/live_runtime_upgrades.md`.
+
+Header:
+- The 40-byte header keeps every field and offset. `Minor` is `1`.
+- The flags byte must be `0x00`, because dense has no layout flags. Any other value
+  with minor `1` is rejected.
+- There is no alignment padding. The payload starts at byte 40 for every type,
+  compressed or not. Decoders reject leading padding in a dense frame.
+
+Payload rules (anything not listed follows the current layout):
+1. Every per-value length prefix is an unsigned LEB128 varint in shortest form. This
+   covers fields, sequence elements, strings, blobs and map keys and values.
+2. Every sequence, map and set count is a varint in the same form. The current layout
+   writes a fixed little-endian `u64`.
+3. Byte sequences are `[count][raw bytes]`: `Vec<u8>`, `&[u8]`, `ConstVec<u8>` and
+   every other element sequence of `u8`. `SmallVec`, which no transaction or block
+   type uses, keeps per-element framing with varint count and prefixes.
+4. A fixed `[u8; N]` is exactly `N` raw bytes wherever it appears: an `Option`
+   payload, a sequence element, a tuple member or a map key. A record field keeps its
+   own field prefix. Dense has no per-byte `[len = 1][byte]` framing for arrays or
+   sequences of `u8`.
+5. An enum discriminant is its `u32` tag as a varint, which is one byte below 128.
+   `Option`, `Result` and `bool` keep their one-byte tags. Fixed-width scalars are
+   unchanged.
+6. A frame embedded in a dense payload is itself dense. The instruction envelope's
+   owner (`iroha_data_model::isi`) specifies its dense form: the wire ID and a
+   length-prefixed bare dense payload, with no nested header.
+
+Dense leaves these unchanged:
+- field order;
+- the positions of per-value prefixes (every derived field and generic sequence element
+  stays length-prefixed);
+- the `Option`, `Result` and `bool` encodings;
+- fixed-width scalars;
+- the formats this document fixes explicitly: the `BigInt` `u32` length, Kotodama
+  numeric frames and the rANS checksum domain;
+- schema hashes and CRC64.
+
+Each value has exactly one dense encoding: shortest varints, flags `0x00`, no
+padding and no trailing bytes. A minor-0 frame never decodes as dense, and a minor-1
+frame never decodes as the current layout.
+
 ## Length Prefixes
 
 Norito uses length prefixes in multiple places, with explicit flags deciding the
@@ -225,7 +370,8 @@ encoding:
 - Per-value prefixes (fields, elements, strings, blobs) use `COMPACT_LEN`.
   - If set: unsigned varint (7-bit continuation).
   - If not set: fixed 8-byte little-endian u64.
-- Sequence length headers are fixed 8-byte little-endian u64 in v1.
+- Sequence length headers are fixed 8-byte little-endian u64 in minor-0 layouts and
+  shortest-form varints in the dense layout.
 - The first-release standalone election finalization instruction, retained
   `ElectionState`, Torii tally response, and IVM `VoteGetTallyResponse` encode
   each option weight as canonical `u128`. Proof public-input limbs are 32-byte
@@ -238,12 +384,57 @@ encoding:
 - Every other sequence element is `[len][payload]`, with `len` encoded per
   `COMPACT_LEN`.
 
-Encoders compute length-delimited fields with a real counting pass, then stream
-payloads directly into the destination. They do not retain a second copy of the
-encoded payload. The write pass verifies every counted length and fails with a
-length mismatch if a stateful serializer changes between passes.
-Allocation failures in temporary codec buffers are returned as errors rather
-than using infallible `Vec` growth. These rules do not change the v1 bytes.
+Encoders never trust a declared length and never retain a second copy of the
+encoded payload. How a length-delimited field obtains its length depends on the
+destination:
+
+- A byte buffer (`to_bytes`, `encode_canonical`, bare payload buffers) reserves
+  the prefix, serializes the child once and writes the length of the bytes that
+  child produced. A compact prefix reserves one byte; a child of 128 bytes or
+  more moves up once to admit its wider varint. The length cannot disagree with
+  the payload, and nesting depth does not multiply the work.
+  For a fixed outer prefix, `encode_canonical_with_prefix` reserves room for
+  that prefix and the Norito header before serializing. Kura's signed block
+  version byte uses this path. Only the payload contributes to the frame CRC.
+- A length-only destination adds the child's bytes to its own total and then
+  the prefix they require, again in one pass.
+- An exact comparison (`decode_canonical`, `verify_exact_frame`,
+  `verify_exact_canonical_frame`, `codec::verify_exact_payload`, prepared and
+  nominal-text frame checks, and the canonical field fallback) reads each
+  child's length from the expected bytes instead of measuring the child. The
+  child is then compared within exactly that length. The bytes match exactly
+  when the declared prefix decodes canonically to `L`, the child writes exactly
+  `L` bytes, and those bytes match; canonical varint decoding admits only the
+  shortest encoding, so this is the measured path's verdict without its
+  measuring pass. A top-level frame compares its payload first, then the header
+  those payload bytes determine. Comparison allocates nothing. The signed block
+  wire decoder checks its version prefix and canonical size, then uses this
+  same verifier on the complete Norito frame. Versioned signed transaction and
+  entrypoint decoders compare their measured V1 wire against the input in
+  place, charging the full measured wire extent to the admission budget.
+- Both the certificate-free and complete stored block hashes can retain up
+  to 128 nested lengths on the stack during a counting pass. Counting reserves
+  each position before visiting its children and fills it with the actual byte
+  count on return.
+  When a subtree exceeds the table, its recorded ancestors still include
+  every descendant. A measured field of up to 2 KiB fills one shared stack
+  slice and reaches the digest writer in one write. Its nested prefixes are
+  filled from the bytes each child emits into that slice. Every retained
+  child length and the complete field length must match. Larger fields stream
+  through their measured bounds and resume measuring when their recorded
+  lengths run out. Each checksum and hash pass owns its
+  measurements and scratch. Enclosing decode, count and work limits retain
+  the ordinary traversals.
+- Other streaming destinations (a writer or a checksum) must emit the length
+  first. It measures the child with a counting pass, then constrains the write
+  to that length and fails with a length mismatch if a stateful serializer
+  changes between the two passes.
+- A bounded work or count scope (`with_bounded_encode_work`,
+  `encoded_payload_len_bounded`) fixes the charge of every measurement and
+  write, so every destination measures first while one is active.
+
+All of these produce identical bytes and verdicts. Allocation failures in temporary codec
+buffers are returned as errors rather than using infallible `Vec` growth.
 The field writer takes only its destination and value. Generated serializers
 and manual callers do not construct per-field scratch buffers.
 
@@ -268,9 +459,17 @@ writers retain their checked count/write behavior and all v1 bytes are unchanged
 Embedded instruction frames retain the counting destination through a
 codec-owned prefix writer. A size-only pass measures the concrete payload and
 adds the fixed header/alignment overhead; it does not construct a checksum writer.
-Actual frame output still computes and checks length, checksum, and finalized
-flags across its two passes. The tuple prefix runs in the enclosing layout
-context. `ConstVec` retains individually framed byte elements; `SmallVec`
+A byte buffer appends the payload once, reads its length, checksum and layout
+flags from those bytes, appends the prefix, header and padding, and rotates them
+in front of the payload without scratch storage. An exact comparison counts the
+payload once, compares the prefix and header (a matching payload's checksum is
+the checksum of the expected bytes it must match), then compares the payload
+within its counted length. Other streaming output still computes and checks
+length, checksum, and finalized flags across two passes. The prefix runs in the
+enclosing layout context and receives the frame's destination; it is
+higher-ranked over that destination's lifetime, so it can swap in only a
+`'static` destination, and a swapped destination fails the frame with
+`NonCanonicalEncoding`. `ConstVec` retains individually framed byte elements; `SmallVec`
 retains fixed-width element length prefixes.
 
 Buffered frame encoders compute the payload CRC64 once over the finished bytes;
@@ -311,8 +510,10 @@ layout:
 
 ### Counted length framing and encode depth
 
-Every length-delimited field is sized by running its serializer against a
-counting sink. Norito then emits that measured length and constrains the output
+A streaming destination sizes every length-delimited field by running its
+serializer against a counting sink (buffers and length-only destinations frame
+each child from its actual output instead; see [Length Prefixes](#length-prefixes)).
+Norito then emits that measured length and constrains the output
 pass to the same byte count. Nested counted children share the original encoder
 and an active exact-length scope: successful writes advance one offset, and
 scopes enforce the smaller child/enclosing end before forwarding bytes. This
@@ -320,7 +521,7 @@ avoids routing each emitted byte through a separate writer for every ancestor.
 Overruns remain sticky even when a serializer suppresses an I/O error; short
 successful writes fail the final exact-length check. The arbitrary-writer
 `serialize_to_writer_exact` seam still verifies actual output separately.
-`codec::verify_exact_payload` streams the fixed V1 bare encoding over retained
+`codec::verify_exact_payload` compares the fixed V1 bare encoding with retained
 source bytes and rejects byte drift, overrun and trailing suffixes. It creates no
 second output buffer and restores the ambient encode context. Custom serializers
 still own their scratch allocations. Native lane batch decoding borrows its
@@ -343,12 +544,26 @@ Both ignore ambient layout guards and restore the caller's guard on return.
 The lower-level `core::encoded_frame_len` follows the active layout, matching
 the corresponding layout-aware encoder.
 
+Fixed-width scalar fields (`u8`..`u128`, `i8`..`i128`, `usize`, `isize`,
+`bool`, `char`, `f32`, `f64`, and the `NonZero` integers) are decoded in place
+from their declared span. The decoder applies the same per-field ceiling,
+nesting-level check, exact-width requirement and access record as the general
+field decoder, in the same order, without installing a nested payload context.
+A differential test holds the two decoders to identical results and errors.
+
 Derive-generated serializers and length diagnostics also enforce
 `MAX_VALUE_NESTING_DEPTH`. Recursive in-memory values therefore return a
 typed `NestingDepthExceeded` error through fallible encoding APIs before native
 stack exhaustion. The guard changes no accepted wire bytes or field ordering.
 
 ### Decode-scoped resource limits
+
+The Torii resource-names reader applies its protocol's 128 MiB wire ceiling to the
+outer archive with `canonical_frame_payload_with_archive_limit`. It bounds the
+decoded graph with `native_resource_names_state_decode_limits`, preserves stricter
+enclosing budgets, and requires the decoded value to re-encode to the exact frame.
+The default archive ceiling for other readers remains 64 MiB.
+
 
 Archive byte limits do not bound collection reservations: an eight-byte
 sequence header can advertise an element count far larger than the containing
@@ -361,10 +576,18 @@ decompressing it, so a tiny frame cannot request an allocation up to the global
 archive ceiling.
 
 The exact-slice helpers isolate their fixed-layout decoder state and restore
-the caller's flags, payload context, schema and root span on both success and
+the caller's flags, payload context and schema on both success and
 failure. This isolation does not reset enclosing resource counters: nested or
 repeated decodes continue charging the original caller's budget, and a refusal
 retains its original scope identity.
+
+`core::with_decode_depth_scope` lets a schema-directed dynamic container enter
+the same existing nested-value guard as a typed field decoder. It preserves
+the original budget's refusal and restores depth on success or failure; it
+neither resets cumulative counters nor grants schema or allocation authority.
+The new, unselected [generic carrier codec](specs/runtime/generic_carriers_v1.md)
+uses it for its explicitly defined container grammar. No native Norito layout
+changes through this scope helper.
 
 `ArchiveView::decode_exact_with<T, R, F>` keeps `T` as the original wire
 schema and padding owner while permitting a callback to return a different
@@ -509,8 +732,8 @@ An enum with no hook may retain its returned actual value privately through
 complete frame verification. Complete graph funding and prepared enum workspace
 integration remain explicit caller obligations.
 The shared positional and Option prefix kernels bound and borrow each declared
-payload without charging its byte length as an allocation. Element-framed
-`[u8; N]` decoding likewise checks borrowed element prefixes while filling fixed
+payload without charging its byte length as an allocation. For Compact and Fixed
+`[u8; N]` payloads, one pass checks canonical prefixes and copies bytes into fixed
 stack storage without a heap charge. Generic fixed arrays always use their
 encoder's element-framed layout; explicit raw fields and nominal raw-byte types
 retain their fixed-width decoders. Input length never selects an array layout.
@@ -866,7 +1089,13 @@ batch-item variants. Nodes reject an empty `Batch`; SDKs should reject one
 before signing. Instruction-only transactions use `Executable` tag `0`.
 
 Dynamic `InstructionBox` and erased `QueryBox` payloads carry a registry wire
-identifier plus the concrete Norito payload. First-release built-ins use
+identifier plus the concrete Norito payload. In the current layout an instruction
+envelope is the tuple `(wire_id, frame)`, where `frame` is a complete Norito frame of
+the concrete instruction. In the dense layout it is the tuple `(wire_id, payload)`
+encoded with dense rules, where `payload` is the instruction's bare dense payload:
+there is no nested header, checksum or padding, and the wire ID alone selects the
+decoder. An opaque envelope keeps its bytes and re-encodes only in the layout it was
+decoded from. First-release built-ins use
 explicit, frozen identifiers: instruction IDs are inventoried in
 `crates/iroha_data_model/src/isi/registry/wire_ids.rs`, and query IDs are pinned
 by `crates/iroha_data_model/tests/fixtures/query_wire_ids_v1.txt`. Iterable
@@ -1272,8 +1501,10 @@ produce the same semantic result as the scalar path or fall back:
   portable CRC64-XZ fallback; any mismatch marks the helper unavailable and the
   call is recomputed on CPU.
 - CPU SIMD CRC64 candidates are selected only after startup parity checks against
-  the portable fallback. Targets with a broken local SIMD routine use
-  `crc64fast`'s runtime-selected implementation instead.
+  the portable fallback. Targets whose SIMD kernel fails the check use the
+  portable slicing-by-16 tables instead. PMULL and PCLMULQDQ fold complete
+  16-byte blocks at any input alignment, with eight independent accumulators
+  per 128-byte group. The portable tail processes eight bytes together when available.
 - GPU zstd compression is validated by requiring sampled GPU output to be a
   single zstd frame, decoding it on CPU, and comparing the uncompressed bytes to
   the original payload. GPU helpers may emit different valid single-frame zstd
@@ -1305,6 +1536,16 @@ body/UTF-8 validation and the `InvalidUtf8` cause. A short destination is a loca
 storage error. These payload operations do not admit physical storage or verify a
 complete frame: the enclosing field retains its flags/depth checks, and its owner
 still requires exact consumption and canonical full-frame comparison.
+
+### Checksummed text literals
+
+`norito::literal` formats UTF-8 text as `tag:body#HHHH`. The checksum is
+CRC-16/IBM-3740 of the UTF-8 bytes of `tag:body` (polynomial `0x1021`,
+initial value `0xFFFF`, most significant bit first, final XOR zero).
+Both Rust parse entry points require a nonempty body and exactly four ASCII
+checksum digits from `0–9` and `A–F`. The final `#` delimits the checksum,
+so the body may contain `#`. For example, the canonical literal for tag `x`
+and body `6` is `x:6#01FE`. A sign in place of the leading zero is invalid.
 
 ## Numeric and BigInt
 
@@ -1471,7 +1712,8 @@ Norito record.
 
 Maps encode deterministically with the same active layout flags:
 
-- Entry count uses a fixed 8-byte little-endian u64 header.
+- Entry count uses a fixed 8-byte little-endian u64 header (a varint in the dense
+  layout).
 - Each entry is `[key_len][key_payload][value_len][value_payload]`, with
   key/value lengths encoded via `COMPACT_LEN`.
 - `HashMap` encodes entries in sorted key order for deterministic output;
@@ -1577,11 +1819,73 @@ NCB payloads are exact and canonical:
 - Bitset padding bits (flags and presence) must be zero.
 - Trailing bytes after the NCB payload are rejected.
 
+For Rust NCB rows `(u64, &str, u32, bool)` and `(u64, Name | Code, bool)`,
+automatic name encoding compares the existing offsets and dictionary layouts.
+Let `n` be the number of names (only `Name` variants for enum rows), `d` the
+distinct name count, `B` the total UTF-8 byte length and `U` the UTF-8 byte
+length of the distinct names. Including padding before the following u32
+column, offsets cost `n + 1 + ceil(B/4)` four-byte words.
+A dictionary costs `n + d + 2 + ceil(U/4)` words, including its entry count,
+offsets and row codes. Ties use offsets. The encoder assigns codes in order
+of first occurrence. The four-column shape has a 1,024-entry dictionary cap
+for automatic and explicit selection. Enum rows allow any representable
+dictionary size and also support explicitly forcing either layout. Their
+adaptive encoder can use a dictionary when the repeated names exceed the
+32-bit offset range, or AoS when neither column representation fits.
+The descriptor records the chosen column layout.
+
+For Rust three-column `(u64, &str, bool)` rows, the dictionary descriptor requires
+fixed-width IDs. Let `S` be the bytes saved by eligible delta IDs, including
+the alignment before the name offsets. The plain blob has no trailing padding
+before the flag bitset. A dictionary wins exactly when
+`4 * (d + 1) + 4 * ceil(U/4) < B - S`. Ties use offsets. A repeated name
+blob that exceeds the u32 offset range can still use a representable dictionary.
+Tagged adaptive encoding falls back to AoS if neither representation fits.
+
+For three-column `(u64, &[u8], bool)` rows, the Rust NCB encoder sizes the
+body and writes offsets and borrowed fields directly into its output. The
+adaptive encoder uses AoS if the NCB row count or byte offsets exceed `u32`.
+
+For enum `Code(u32)` values, the Rust adaptive encoder counts the ZigZag
+varint bytes between consecutive codes, including codes separated by `Name`
+rows. The first code occupies four bytes in either layout. For `c >= 2`
+codes, delta coding wins only when the remaining varints total less than
+`4 * (c - 1)` bytes. Each delta occupies one to five bytes. With `s` bytes
+saved so far and `r` deltas left, the final savings lie in `[s - r, s + 3r]`.
+The encoder can stop counting once that interval decides the layout. Ties,
+empty columns and single codes use raw u32s.
+
+For four-column string rows, an overflowing plain name blob can still use
+a dictionary if its offsets fit. The tagged adaptive helper can use AoS
+when neither NCB representation fits. Lookups scan up to four distinct
+labels of at most eight UTF-8 bytes before building a hash table.
+
+For Rust four-column `(u64, &[u8], u32, bool)` rows, the adaptive encoder
+compares the existing AoS and NCB bodies at every row count. Up to 64 rows
+the size probe chooses AoS on ties. Above 64 rows the encoder calculates
+the sizes before writing and keeps NCB on ties. If the count or concatenated
+byte blob exceeds the NCB `u32` limit, the adaptive encoder uses AoS.
+For a byte field of length `L`, the AoS body pays its active length prefix
+in addition to the payload. When AoS wins above 64 rows, its tag and body share
+one allocation. The encoder reuses the size comparison's upper bound, counting
+exact field-prefix widths only when that bound reaches the NCB size.
+The NCB body aligns the ID column to eight bytes and the offsets
+and values to four bytes. It packs the flags into bits and writes offsets and
+borrowed payloads directly into the sized output buffer.
+
 ## AoS Ad-hoc (Adaptive Columnar)
 
 The `norito::aos` helpers used by adaptive columnar encoders follow the same
 length prefix rules and honor the active `COMPACT_LEN` flag, so embedded AoS
 payloads stay consistent with their parent Norito headers.
+For three- and four-column string or byte rows, the Rust writer sums the active
+length-prefix widths and field sizes before allocating the body. The string
+decoder checks the complete byte-row structure, then validates UTF-8 while
+reusing each name's allocation.
+Compact field lengths below 128 occupy one byte, which the row writer appends
+directly. The count prefix already records the body's compact-length use.
+The four-column byte decoder can step through consecutive equal short fields
+using their common row width. It checks and accounts for each row's own prefix.
 
 ## Derived Record Layout
 
@@ -1599,7 +1903,8 @@ order. The record adds no header, field count, offset table or presence bitset:
 - `#[norito(skip)]` fields are omitted from the payload.
 - Unit and field-less records have an empty payload.
 - An enum variant is its `u32` tag followed by the variant's fields, each
-  length-prefixed as above; a unit variant is the tag alone.
+  length-prefixed as above; a unit variant is the tag alone. The tag is a
+  little-endian `u32` in minor-0 layouts and a varint in the dense layout.
 
 Field payloads use the frame's layout flags when encoding nested collections or
 string/blob values. Every derive-generated field is decoded canonically and
@@ -1614,7 +1919,8 @@ attributes supply values only for absent JSON fields. A missing or malformed
 binary field is rejected; binary decoding never synthesizes an omitted
 positional value.
 
-Every derive-generated enum tag is a canonical little-endian `u32`. An explicit
+Every derive-generated enum tag is a canonical little-endian `u32` in minor-0
+layouts and a shortest-form varint of the same value in the dense layout. An explicit
 Rust discriminant selects the wire tag, and subsequent implicit variants follow
 Rust's incrementing discriminant sequence. `#[codec(index = N)]` may pin an
 otherwise implicit variant; when used alongside an explicit Rust discriminant,
@@ -1631,6 +1937,34 @@ compile-time errors. Representation keywords that Norito does not implement,
 including `transparent` and `untagged`, are rejected rather than ignored.
 Tuple newtypes therefore keep the ordinary tuple layout; changing that layout
 requires a deliberately specified and tested wire-format change.
+
+For named structs without flattened fields, `JsonDeserialize` checks the
+object's resource limits before visiting its keys in input order. With at least
+two decoded fields, the derive stores distinct names in declaration order in
+one UTF-8 string. Each table entry holds a 16-bit end offset and a 16-bit index
+into declaration order for lexical lookup. The reader first compares the decoded
+key to the next declared name, then uses binary search on a miss. This accepts
+arbitrary input order, including escaped names. Smaller records and records
+exceeding 65,535 fields or total name bytes use direct string comparisons.
+Indexed records use one bit per distinct wire name to reject a second
+occurrence before reading its value.
+
+Lexical preflight and unescaped key reads scan ordinary string content eight
+bytes at a time. Preflight limits each scan to the first byte that could exceed
+the decoded string budget, preserving the exact refusal offset and byte count.
+The ordinary string writer and both passes of the bounded writer process UTF-8
+runs up to the next ASCII escape, including in object keys. The portable scanner
+checks eight bytes at a time. NEON and AVX2 builds can skip larger blocks.
+Controls without a short escape use a fixed six-byte lowercase Unicode escape.
+On a byte-limit refusal, the bounded writer preserves the same partial escape
+or UTF-8 prefix as scalar writes. `bounded_json_value_len_at_depth` uses this
+counter to size a native value inside an envelope, including the envelope's
+already occupied nesting levels.
+The exact boxed sink appends whole UTF-8 slices or encoded characters, so the
+release writer can return the completed buffer without a UTF-8 validation pass.
+Integer writers share a decimal formatter that emits two digits per division
+by 100. Checked writers send a leading minus sign separately, write zero as
+a single character, and send each nonzero magnitude as a single string.
 
 Named enum fields honor `#[norito(json = "module")]` and
 `#[norito(with = "module")]` in both `JsonDeserialize` and explicit `FastJson`
@@ -1654,8 +1988,234 @@ values or unsupported algorithms; builds without the `compression` feature
 accept only `None`.
 
 Encoders choose compression explicitly (`to_compressed_bytes`) or via the
-adaptive helper (`to_bytes_auto`) that applies deterministic heuristics. The
-chosen algorithm is recorded in the header; there is no on-wire negotiation.
+adaptive helper (`to_bytes_auto`). The helper uses size thresholds to decide when
+to try zstd, then compares the two frame lengths. The common header cancels out.
+Zstd wins when its body is shorter than the plain payload plus required alignment
+padding. Equal lengths select plain bytes. The header records the result.
+
+The adaptive CPU encoder uses a known-size zstd input for bodies up to one
+zstd block (128 KiB). For bodies through 1 KiB it uses the double-fast match
+finder with a six-byte minimum search length. Medium bodies below 32 KiB use a
+4,096-slot hash table, and bodies from 32 KiB through 128 KiB use a four-byte
+minimum search length. Larger inputs use streaming compression to limit the
+encoder's output-buffer reservation. Every compressed body is an independent
+standard zstd frame. The Norito header supplies its uncompressed length.
+
+For separately addressable storage records, `norito::to_storage_bytes` selects
+the dense layout (header minor 1). With compression enabled it tries CPU zstd
+level 6 on payloads of at least 32 bytes and keeps the smaller representation,
+with plain bytes winning ties. Inputs through 128 KiB use a known-size
+compressor. Larger inputs stream. Each record carries its own complete Norito
+header and can be decoded with `norito::decode_from_bytes` from that record's
+bytes alone. The normal schema, checksum and decode limits apply.
+`decode_storage_bytes_bounded` reads one dense storage record with an explicit
+ceiling on the stored and expanded frame sizes and a separate zstd window
+ceiling. The stored size still bounds the cumulative allocation allowance.
+Trusted high-expansion records can use `decode_from_bytes_with_limits` with a
+finite budget supplied by their owner. To reproduce
+the signed wire, encode the restored value with its canonical model encoder.
+Kura uses the canonical `SignedBlockWire` for block persistence and distribution.
+
+### Indexed wire archives
+
+The optional Rust `norito::wire_archive` storage container accepts complete wire
+records in ordinal order. For a byte-exact block export, supply each block's
+`encode_wire()` bytes. A lookup returns the original version byte, header,
+payload and signatures. The container uses the `compression` feature.
+
+The file contains the stored extents, a canonical uncompressed dense Norito
+frame of type `norito.wire_archive.RecordDirectoryV1`, and the frame's
+length as a little-endian `u64`. Its `table: Vec<u8>` field begins with three
+widths for the stored extent length, frame content length and expanded wire
+length. Each uses the smallest whole-byte width for the largest value in
+that column. All-zero stored and frame columns use one byte. An all-zero
+expanded column uses zero bytes. Each fixed-stride row contains the three
+unsigned little-endian lengths, CRC64-XZ of the original bytes and one encoding
+tag. Adding stored lengths in row order gives the exclusive end offsets.
+
+A zero expanded length selects the exact frame content. A nonzero value
+selects a reversible packed record and declares the original signed wire
+length. It must exceed the frame content length and be at most twice that
+length. Dictionary rows always have zero expanded length. The frame content
+of a packed record begins with the byte length of its descriptor stream,
+then the descriptors, then the literals and packed values in wire order.
+Each descriptor contains two canonical unsigned LEB128 integers. The first
+is the number of literals to copy. The second is twice the number of packed
+bytes plus a one-bit kind. Kind zero restores each byte `b` as `[0x01, b]`.
+Kind one restores the two lowercase ASCII hexadecimal digits of each byte,
+high nibble first. Each run contains at least eight packed bytes. After
+consuming every descriptor, copy the remaining literals. Restoration must
+produce exactly the declared expanded length and match the original CRC.
+The Rust reader checks the caller's original-length ceiling before fetching
+the dictionary or allocating the record.
+
+The following tags define the extent encodings. Tag 0 stores plain bytes.
+Tag 1 stores one independent zstd frame. Tag 2 stores a zstd frame using
+the record's group prefix as raw history. Tag 3 stores a zstd frame using
+the first group's dictionary in the record's window. Tag 4 declares that
+dictionary to be a formatted zstd dictionary with shared entropy tables.
+Tags 5 and 6 store a raw or formatted dictionary, respectively, compressed
+against the file's first dictionary. The first dictionary is independent.
+Tags 7, 8 and 9 store the block stream of a zstd record using the same
+history as tags 1, 2 and 3, respectively. The writer omits a header only
+when its actual bytes exactly equal the checksum-free single-segment zstd
+header for the declared frame content length and dictionary ID. The reader rebuilds
+that header in the input buffer. The frame content size uses its shortest
+field and the 2-byte size encodes the length minus 256. Raw history and
+independent records use ID zero. A trained dictionary supplies its verified
+ID. Other valid compressed records retain their complete zstd frame.
+The first extent starts at zero and the last ends at the directory.
+
+A group starts with one prefix extent followed by 1–16 user records. A window
+contains four consecutive groups, starting at group ordinals 0, 4, 8, and so
+on. Only the final group or window can be short. Tags 0 and 1 on a prefix
+extent declare raw dictionary content, including when its bytes begin with
+zstd dictionary magic. Tag 4 is valid only on the first prefix extent of a
+window, with a decoded length greater than 8 KiB and at most 88 KiB.
+Equal stored and decoded lengths declare a verbatim dictionary. A smaller
+positive stored length declares an independent zstd frame containing the
+dictionary. A group dictionary for tag 2 is at most 8 KiB uncompressed. The first
+prefix in a window can hold up to 88 KiB for tag 3. If it exceeds 8 KiB, the
+other prefix extents in its window must be empty. Tags 5 and 6 are valid
+only in dictionary slots after the first window, with a nonempty first
+dictionary and a stored length strictly below the decoded length. Tag 6
+has the same position and size constraints within its window as tag 4.
+An empty archive has an empty directory.
+
+The writer scans records up to 1 MiB for eligible runs and uses the packed
+representation when it is smaller. It trains and compresses using those
+representations. For each group of at least two records, it measures two dictionary
+candidates. One contains the first half of the second record, capped at 8 KiB.
+For the other, it ranks records by independent stored size, breaking ties by
+ordinal, and samples the record at zero-based rank `floor(3(n−1)/4)`.
+It scans up to 64 KiB of that record, skipping spans of at least 48 bytes that
+match bytes already in the dictionary, until it fills 8 KiB or exhausts the
+sample.
+
+For windows longer than 16 records, the writer tries three shared dictionaries.
+The first uses five records ranked by independent stored size, at
+`floor(q(n−1)/4)` for `q = 3, 1, 2, 4, 0`. It scans at most 64 KiB per
+exemplar, skips verified matches of at least 48 bytes, and retains up to
+32 KiB. The other two take at most 16 KiB from each sampled record. They
+visit the midpoint, then the two quarter points, the four eighth points and
+the eight sixteenth points. The first retains up to 56 KiB and skips
+verified repeats of at least 80 bytes.
+
+The second skips repeats of at least 128 bytes. Its byte limit is
+`clamp(floor(2 MiB / W), 56 KiB, 88 KiB)`, where `W` is the number of
+64-record windows in the complete file. When the window has at least 32
+records and the limit exceeds 56 KiB, it also samples the sixteen odd
+thirty-second points. Each fractional point `q/d` selects the zero-based
+ordinal `floor((n−1)q/d)` in a window of `n` records. The midpoint contributes its
+first 16 KiB. For each later exemplar of the 128-byte-repeat candidate,
+skip `min(floor(length/32), 512)` leading bytes and
+`min(floor(length/16), 1536)` trailing bytes, then take up to 16 KiB from
+the remaining interval. The 80-byte-repeat candidate uses the leading
+16 KiB of every exemplar.
+
+The writer uses zstd level 6 for independent records and dictionaries up to
+8 KiB, and level 9 for records encoded against larger shared dictionaries.
+It reuses zstd’s prepared match tables across independent frames using the
+same dictionary.
+
+Each candidate's net saving is the sum of its positive savings over the
+independent records, less its own stored size. The first candidate wins
+ties between dictionaries of the same scope. Before comparing the best
+shared plan with the group plans, the writer also tries level 18 on the
+winning shared dictionary itself if it exceeds 8 KiB. It credits any
+additional saving once and emits the smaller dictionary frame. A shared
+dictionary replaces the group dictionaries only if its net savings are greater. Each
+record uses the prefix only if its frame gets smaller. These comparisons use
+complete frames. The writer omits eligible record headers during emission. All encoding tags
+occupy the same directory space.
+
+If the selected shared dictionary exceeds 8 KiB, the writer can also train
+zstd entropy tables on the first 16 KiB of each record, up to 1 MiB of
+sample data per window. The formatted dictionary fits within the selected
+raw dictionary's length. Its ID is 32768 plus the low 15 bits of the
+original dictionary's CRC64-XZ. Tag 3 frames using it carry the same ID.
+The writer prices level-15 frames against the independent records and
+charges the complete stored dictionary. Tag 4 wins only on a strict net
+saving over the selected raw plan. The writer can reuse up to 512 KiB of
+measured trained frames and their slot index during final emission.
+Training is skipped when the archive's
+windows, each charged its prefix limit plus 32 KiB for prepared tables,
+would exceed the 2 MiB cache.
+
+When all windows fit the trained-dictionary cache budget and the first
+dictionary is nonempty, the writer can compress a later window’s dictionaries
+against it at zstd level 19. A window with a majority of packed records uses
+independent dictionaries so its first lookup requires at most one donor.
+A first window with such a majority also skips preparing a cross-window donor. It selects tag 5 or 6
+only when the stored dictionary shrinks. A file using either tag reserves
+the first window's slot in the same cache. There is at most one dependency
+between dictionaries.
+
+Opening reads the footer and directory. A lookup on a cache hit reads only
+the requested extent. A miss reads its dictionary and, if that dictionary
+uses tag 5 or 6 and the first dictionary is absent from cache, the file's
+first dictionary. Each is at most 88 KiB. The Rust reader bounds decoded
+prefix storage at 2 MiB. It sizes its directly mapped cache
+from the largest prefix declared in the directory, budgeting at least 32 KiB
+per window for four local dictionaries. For a trained dictionary it also
+allows 32 KiB for decoder tables. The first lookup uses the decoded
+dictionary bytes directly. After a successful read it keeps those bytes.
+On a second lookup it prepares the dictionary once, charges the allocation
+and checks the prepared size against the dictionary length plus the table
+allowance. Each selected frame must identify its declared trained dictionary. The cache holds every window of a
+writer-produced archive with up to 36 windows. Longer archives use at most
+56 KiB per window. A cache hit reads only the selected extent.
+
+Opening validates the directory schema, layout, CRC, canonical vector
+lengths, row widths and tags. The row count follows from the byte-vector
+length and fixed stride. A partial row, a nonminimal width or an overflowing
+sum of stored lengths is invalid. The final end offset must be the start of
+the directory. The Rust reader expands the rows to offsets once on open.
+Under a decode or encode-work budget it also uses the canonical typed
+decoder to account for the byte vector. Large indexes share one allocation
+budget across the vector and the expanded rows. The reader lazily allocates
+a zstd decoder and reuses it across point reads. Each frame uses only its
+declared prefix. The reader checks the length and checksum of each extent
+it restores. The caller supplies
+a maximum wire length per lookup.
+
+### Streaming media compression
+
+Kaigi’s video encoder losslessly compresses the plane records of each frame
+when Zstandard reduces the transmitted byte count. Bit 7 of the frame flags
+advertises this encoding. [Video chunk payload](specs/norito_streaming.md#video-chunk-payload)
+
+At nonzero quantizers, the video encoder can refresh all planes within a
+segment when prediction from the previous decoded frame increases texture energy.
+Video quantization favors zero at equal error, and luma RDO ranks
+coefficients by reconstruction gain per block record. A centered-energy bound
+lets the encoder emit the DC delta and end marker directly when every AC
+level must quantize to zero. It computes the residual sums and squared sums
+for one row of blocks at a time. The forward transform folds the block into four
+reflection groups. Within each group it evaluates frequencies in order of quantization weight
+and stops when the remaining levels are provably zero. Integer dot products
+produce the retained coefficients directly from the source and predictor rows,
+with reference-order evaluation at ambiguous binary64 rounding boundaries. On
+AArch64, bounded eight-bit dot products can certify four low-magnitude levels
+at a time. At Q16, a block whose energy permits only zero or unit AC levels
+can use signed-byte projections directly on its source rows. The encoder stops
+when the remaining energy cannot support the next frequency. The transform carries the positions of surviving AC levels directly
+into the run/level writer. Prediction
+reuses the reference pixels when all residual levels quantize to zero.
+The bundled entropy recorder counts repeated low-frequency patterns and neutral
+zero suffixes by multiplicity. A suffix starts once the occupied coefficients
+can no longer affect a neighbor or preceding-level context. The recorder
+tabulates singleton context IDs and accounts for a suffix once per tile and
+frame class. Unmapped sparse prefixes with the same occupied
+AC positions share their context sequence across signs. On a fresh report the
+recorder fills singleton zero symbols together and expands runs of DC blocks
+with equal significance from contiguous periods of eight tiles. Matching aligned spans in successive reports
+reuse both the records and their projected symbols. The encoder writes luma
+and chroma run/level records directly into the frame buffer.
+Reconstruction sums the contributions of the nonzero coefficients in raster
+order. The native audio encoder scores step
+sizes against the receiver's reconstructed samples.
+[Streaming quantization and rate model](specs/norito_streaming_math_notes.md#encoder-decisions)
 
 ## Schema Hash Details
 

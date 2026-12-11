@@ -135,10 +135,21 @@ fn proposal_status_matches_latest_attempt_v1(
 fn validate_no_standalone_governance_state_for_typed_proposals_v1(
     world: &World,
 ) -> Result<(), json::Error> {
+    let hosted_selected = crate::runtime::sorafs_authority_enabled(
+        world.runtime_selection.view().get(),
+    )
+    .map_err(|error| json::Error::InvalidField {
+        field: "runtime_selection".into(),
+        message: error.to_string(),
+    })?;
     let proposals = world.governance_proposals.view();
+    let hosted = world.sorafs_authority_proposals.view();
     let aliases_typed_proposal = |selector: &str| {
         iroha_data_model::governance::decode_governance_proposal_selector_alias_v1(selector)
-            .is_some_and(|proposal_id| proposals.get(&proposal_id).is_some())
+            .is_some_and(|proposal_id| {
+                proposals.get(&proposal_id).is_some()
+                    || (hosted_selected && hosted.get(&proposal_id).is_some())
+            })
     };
     macro_rules! reject_typed_alias {
         ($field:literal, $storage:expr) => {{
@@ -6188,6 +6199,7 @@ fn timed_ovn_phase_matches_ballot_status_v1(
 fn validate_tle_ovn_persistence(world: &World) -> Result<(), json::Error> {
     let mut validated_key_sessions = BTreeMap::new();
     let parliament_attempts = world.parliament_attempts.view();
+    let hosted = world.sorafs_authority_proposals.view();
     let timed_ovn_evidence = world.timed_ovn_evidence.view();
     let tle_key_session_rosters = world.tle_key_session_rosters.view();
     let tle_key_session_lifecycles = world.tle_key_session_lifecycles.view();
@@ -6489,8 +6501,11 @@ fn validate_tle_ovn_persistence(world: &World) -> Result<(), json::Error> {
             let Some(attempt) = parliament_attempts.get(&governance_attempt_id) else {
                 return false;
             };
-            if attempt.attempt().status
-                != iroha_data_model::governance::types::GovernanceAttemptStatusV1::Active
+            if hosted
+                .get(attempt.proposal_content_id().as_bytes())
+                .is_some_and(|record| record.deadline_closure.is_some())
+                || attempt.attempt().status
+                    != iroha_data_model::governance::types::GovernanceAttemptStatusV1::Active
             {
                 return false;
             }
@@ -6642,6 +6657,20 @@ fn validate_tle_ovn_snapshot_network_v1(
         }
     }
     Ok(())
+}
+
+/// Render a restore refusal with its complete source chain. An instruction error's own
+/// display names only its category ("Invalid instruction parameter"); the persistence
+/// defect is in its source.
+fn restore_error_with_sources(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 fn validate_parliament_attempt_encoded_size_bounds_v1(world: &World) -> Result<(), json::Error> {
@@ -7646,9 +7675,29 @@ mod validation_fee_registry_restore_tests {
                 &error,
                 StateRestoreError::Serialization(json::Error::InvalidField { field, message })
                     if field == "parliament_attempts"
-                        && message.contains("missing exact governance proposal")
+                        && message.contains("Parliament proposal is missing")
             ),
             "the complete restore boundary rejects the same missing proposal before publication: {error}"
+        );
+    }
+
+    #[test]
+    fn parliament_proposal_refusal_keeps_the_resolver_reason() {
+        use iroha_data_model::isi::error::{InstructionExecutionError, InvalidParameterError};
+        let missing = || {
+            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
+                "Parliament proposal is missing".to_owned(),
+            ))
+        };
+        assert_eq!(
+            missing().to_string(),
+            "Invalid instruction parameter",
+            "the display alone drops the reason"
+        );
+        let message = restore_error_with_sources(&missing());
+        assert!(
+            message.contains("Parliament proposal is missing"),
+            "restore keeps the resolver's reason: {message}"
         );
     }
 
@@ -7784,11 +7833,12 @@ mod validation_fee_registry_restore_tests {
             &lineage,
         ));
         let kura = Arc::clone(history.kura());
+        // The decoded World's storage already belongs to its original pool; a fresh
+        // pool would be refused as a foreign scope before the fee-network check.
+        let execution_budget = world.sccp_committee_generations.allocation_budget().clone();
         let error = build_state(
             BuildStateInputs {
-                execution_budget: iroha_allocation::AllocationBudget::new(
-                    iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
-                ),
+                execution_budget,
                 lane_manifests: Arc::new(LaneManifestRegistry::empty()),
                 canonical_runtime,
                 native_execution_tip: None,
@@ -7962,7 +8012,9 @@ fn validate_game_partition_persistence_cut(
             return Err(invalid("game partition world retention bound"));
         }
         if *world_id != partition.world_id {
-            return Err(invalid("key differs from the authenticated world identifier"));
+            return Err(invalid(
+                "key differs from the authenticated world identifier",
+            ));
         }
         partition.validate().map_err(|reason| invalid(&reason))?;
     }
@@ -7979,6 +8031,103 @@ fn validate_game_partition_persistence(world: &World) -> Result<(), json::Error>
 #[cfg(test)]
 #[path = "deserialize_world_game_partition_tests.rs"]
 mod game_partition_persistence_tests;
+
+/// Validate that the off-chain signing keys and their reservations agree at one cut: every
+/// active key is reserved for its account at its generation, and every active reservation is
+/// that account's active key.
+fn validate_account_signing_key_persistence_cut(
+    keys: &impl mv::storage::StorageReadOnly<
+        AccountId,
+        iroha_data_model::account::signing_key::AccountSigningKeyRecordV1,
+    >,
+    reservations: &impl mv::storage::StorageReadOnly<
+        AccountId,
+        iroha_data_model::account::signing_key::AccountSigningKeyReservationV1,
+    >,
+    cut: &'static str,
+) -> Result<(), json::Error> {
+    let invalid = |field: &str, reason: &str| json::Error::InvalidField {
+        field: field.to_owned(),
+        message: format!("invalid {cut} account signing key projection: {reason}"),
+    };
+    for (account, record) in keys.iter() {
+        let Some(public_key) = record.public_key.as_ref() else {
+            continue;
+        };
+        let reserved = reservations
+            .get(&AccountId::new(public_key.clone()))
+            .ok_or_else(|| {
+                invalid(
+                    "world.account_signing_keys",
+                    "an active key is not reserved",
+                )
+            })?;
+        if reserved.account != *account
+            || reserved.generation != record.generation
+            || !reserved.active
+        {
+            return Err(invalid(
+                "world.account_signing_keys",
+                "an active key's reservation names another account, generation or state",
+            ));
+        }
+    }
+    for (reserved_key, reservation) in reservations.iter() {
+        if !reservation.active {
+            continue;
+        }
+        let active = keys
+            .get(&reservation.account)
+            .and_then(|record| record.public_key.as_ref())
+            .map(|public_key| AccountId::new(public_key.clone()));
+        if active.as_ref() != Some(reserved_key) {
+            return Err(invalid(
+                "world.account_signing_key_reservations",
+                "an active reservation is not its account's signing key",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the private-swap tables together with the note tables they share with ordinary
+/// private settlement, at the current cut and at the predecessor of the last block.
+///
+/// A cut without any private-swap row is left to the ordinary validator. The decoded World
+/// does not know its network yet: the derived pool identifiers and the bundles' network are
+/// compared with the node's network when the State is assembled
+/// (`State::validate_private_swap_network_binding`).
+fn validate_private_swap_persistence(world: &World) -> Result<(), json::Error> {
+    let invalid = |cut: &str, error: crate::private_swap::recovery::PrivateSwapRecoveryErrorV1| {
+        json::Error::InvalidField {
+            field: "world.private_swap_state".to_owned(),
+            message: format!("invalid {cut} private-swap projection: {error}"),
+        }
+    };
+    crate::state::private_swap_execution::validate_private_settlement_and_swap_world_v1(
+        world, None,
+    )
+    .map_err(|error| invalid("current", error))?;
+    // Observing the real MV predecessor never commits or consumes its undo map.
+    crate::state::private_swap_execution::validate_private_settlement_and_swap_predecessor_v1(world)
+        .map_err(|error| invalid("predecessor", error))
+}
+
+#[cfg(test)]
+#[path = "private_swap_snapshot_tests.rs"]
+mod private_swap_persistence_tests;
+
+fn validate_account_signing_key_persistence(world: &World) -> Result<(), json::Error> {
+    validate_account_signing_key_persistence_cut(
+        &world.account_signing_keys.view(),
+        &world.account_signing_key_reservations.view(),
+        "current",
+    )?;
+    // Observing the real MV predecessor never commits or consumes its undo map.
+    let keys = world.account_signing_keys.block_and_revert();
+    let reservations = world.account_signing_key_reservations.block_and_revert();
+    validate_account_signing_key_persistence_cut(&keys, &reservations, "predecessor")
+}
 
 fn validate_domain_endorsement_index_cut(
     endorsements: &impl StorageReadOnly<HashOf<DomainEndorsement>, DomainEndorsementRecord>,
@@ -8633,7 +8782,7 @@ fn decode_world_fields(
         .ok_or_else(|| json::Error::missing_field("triggers"))?;
     let triggers = ivm_seed
         .cast::<TriggerSet>()
-        .parse_trigger_set(triggers_value)?;
+        .parse_trigger_set(triggers_value, map.uninstalled_children("triggers"))?;
     let executor: Cell<Executor> = take_required(&mut map, "executor")?;
     let executor_data_model: Cell<ExecutorDataModel> =
         take_required(&mut map, "executor_data_model")?;
@@ -8671,6 +8820,7 @@ fn decode_world_fields(
     let runtime_definitions = take_required(&mut map, "runtime_definitions")?;
     let runtime_selection: Cell<iroha_data_model::runtime::definition::RootSelectionV1> =
         take_required(&mut map, "runtime_selection")?;
+    let runtime_child_admin_state = take_required(&mut map, "runtime_child_admin_state")?;
     let privacy_consensus_policy: Cell<iroha_data_model::privacy::PrivacyConsensusPolicyV1> =
         take_required(&mut map, "privacy_consensus_policy")?;
     let privacy_protocol_policies: Storage<
@@ -8745,6 +8895,8 @@ fn decode_world_fields(
         PrivateSettlementStagedLockKeyV1,
         PrivateSettlementStagedLockRecordV1,
     > = take_required(&mut map, "private_settlement_staged_locks")?;
+    let (private_settlement_lock_counts, private_settlement_lock_expiries) =
+        private_settlement_lock_index_storage(&private_settlement_staged_locks);
     let private_settlement_receipts: Storage<
         Hash,
         iroha_data_model::nexus::PrivateSettlementReceiptV1,
@@ -8753,21 +8905,48 @@ fn decode_world_fields(
         Hash,
         iroha_data_model::nexus::PrivateSettlementAbortReceiptV1,
     > = take_required(&mut map, "private_settlement_aborts")?;
-    crate::private_settlement::global_state::validate_private_settlement_persisted_state_v1(
-        &private_settlement_governance.view(),
-        &private_settlement_pools.view(),
-        &private_settlement_roots.view(),
-        &private_settlement_nullifiers.view(),
-        &private_settlement_outputs.view(),
-        &private_settlement_recipient_index.view(),
-        &private_settlement_staged_locks.view(),
-        &private_settlement_receipts.view(),
-        &private_settlement_aborts.view(),
-    )
-    .map_err(|error| json::Error::InvalidField {
-        field: "world.private_settlement_state".to_owned(),
-        message: error.to_string(),
-    })?;
+    let private_swap_pools: Storage<
+        iroha_data_model::nexus::SwapPoolIdV1,
+        iroha_data_model::nexus::SwapPoolRecordV1,
+    > = take_required(&mut map, "private_swap_pools")?;
+    let priced_settlement_bundles: Storage<
+        iroha_data_model::nexus::PricedBundleIdV1,
+        iroha_data_model::nexus::PricedBundleStateV1,
+    > = take_required(&mut map, "priced_settlement_bundles")?;
+    let private_swap_head_locks: Storage<
+        iroha_data_model::nexus::SwapPoolIdV1,
+        iroha_data_model::nexus::SwapHeadLockV1,
+    > = take_required(&mut map, "private_swap_head_locks")?;
+    let private_swap_transitions: Storage<
+        iroha_data_model::nexus::SwapTransitionKeyV1,
+        iroha_data_model::nexus::SwapTransitionRecordV1,
+    > = take_required(&mut map, "private_swap_transitions")?;
+    // Priced settlements share note pools, roots, replay keys and resource locks with the
+    // ordinary family, so the ordinary validator alone would refuse their rows. A World
+    // with any private-swap row is validated as one state, at both cuts, by
+    // `validate_private_swap_persistence` once the World is assembled.
+    if crate::private_swap::recovery::private_swap_tables_are_empty_v1(
+        &private_swap_pools.view(),
+        &priced_settlement_bundles.view(),
+        &private_swap_head_locks.view(),
+        &private_swap_transitions.view(),
+    ) {
+        crate::private_settlement::global_state::validate_private_settlement_persisted_state_v1(
+            &private_settlement_governance.view(),
+            &private_settlement_pools.view(),
+            &private_settlement_roots.view(),
+            &private_settlement_nullifiers.view(),
+            &private_settlement_outputs.view(),
+            &private_settlement_recipient_index.view(),
+            &private_settlement_staged_locks.view(),
+            &private_settlement_receipts.view(),
+            &private_settlement_aborts.view(),
+        )
+        .map_err(|error| json::Error::InvalidField {
+            field: "world.private_settlement_state".to_owned(),
+            message: error.to_string(),
+        })?;
+    }
     let privacy_pgc_accounts: Storage<
         crate::privacy_state::PrivacyPgcAccountKeyV1,
         crate::privacy_state::PrivacyPgcAccountStateV1,
@@ -8998,6 +9177,107 @@ fn decode_world_fields(
     let game_sessions = take_optional(&mut map, "game_sessions")?.unwrap_or_default();
     let game_partitions: Storage<Hash, iroha_data_model::game_partition::GamePartitionStateV1> =
         take_required(&mut map, "game_partitions")?;
+    let account_signing_keys: Storage<
+        AccountId,
+        iroha_data_model::account::signing_key::AccountSigningKeyRecordV1,
+    > = take_required(&mut map, "account_signing_keys")?;
+    let account_signing_key_reservations: Storage<
+        AccountId,
+        iroha_data_model::account::signing_key::AccountSigningKeyReservationV1,
+    > = take_required(&mut map, "account_signing_key_reservations")?;
+    let runtime_obligations: Storage<
+        iroha_data_model::runtime::obligation::ObligationId,
+        iroha_data_model::runtime::obligation::ObligationRecordV1,
+    > = take_required(&mut map, "runtime_obligations")?;
+    let runtime_deferred_consents: Storage<
+        iroha_data_model::runtime::deferred::DeferredConsentKeyV1,
+        iroha_data_model::runtime::deferred::DeferredConsentRecordV1,
+    > = take_required(&mut map, "runtime_deferred_consents")?;
+    let runtime_amx_captures: Storage<
+        iroha_data_model::runtime::obligation::ObligationId,
+        iroha_data_model::runtime::native_amx::NativeAmxCaptureV1,
+    > = take_required(&mut map, "runtime_amx_captures")?;
+    let runtime_game_transfers: Storage<
+        iroha_crypto::Hash,
+        iroha_data_model::runtime::native_game::NativeGameTransferV1,
+    > = take_required(&mut map, "runtime_game_transfers")?;
+    let c10_contract_manifests: Storage<
+        iroha_data_model::smart_contract::ContractArtifactId,
+        iroha_data_model::ivm_c10::ContractManifestC10V1,
+    > = take_required(&mut map, "c10_contract_manifests")?;
+    let c10_contract_profiles: Storage<
+        iroha_data_model::smart_contract::ContractArtifactId,
+        iroha_data_model::runtime::definition::DefinitionId,
+    > = take_required(&mut map, "c10_contract_profiles")?;
+    let c10_triggers: Storage<
+        iroha_data_model::trigger::TriggerId,
+        iroha_data_model::ivm_c10::StoredC10TriggerV1,
+    > = take_required(&mut map, "c10_triggers")?;
+    let c10_trigger_candidates = rebuild_derived_storage_with_previous(
+        c10_trigger_candidates(&c10_triggers.view(), &triggers.view())?,
+        c10_trigger_candidates(
+            &c10_triggers.block_and_revert(),
+            &triggers.block_and_revert(),
+        )?,
+    );
+    let kagemusha_spartan_programs: Storage<
+        [u8; 32],
+        iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1,
+    > = take_required(&mut map, "kagemusha_spartan_programs")?;
+    let runtime_retirements: Storage<
+        iroha_data_model::runtime::definition::DefinitionId,
+        iroha_data_model::runtime::retirement::RuntimeRetirementStateV1,
+    > = take_required(&mut map, "runtime_retirements")?;
+    let runtime_generic_values = map
+        .remove("runtime_generic_values")
+        .ok_or_else(|| json::Error::missing_field("runtime_generic_values"))?
+        .decode_carrier_store(
+            execution_budget,
+            snapshot_storage::carrier::restore_carriers,
+        )?;
+    let runtime_generic_artifacts = map
+        .remove("runtime_generic_artifacts")
+        .ok_or_else(|| json::Error::missing_field("runtime_generic_artifacts"))?
+        .decode_carrier_store(
+            execution_budget,
+            snapshot_storage::carrier::restore_artifacts,
+        )?;
+    let runtime_escrow_captures: Storage<
+        iroha_data_model::escrow::EscrowId,
+        iroha_data_model::runtime::native_escrow::NativeEscrowCaptureV1,
+    > = take_required(&mut map, "runtime_escrow_captures")?;
+    let runtime_migrations: Storage<
+        iroha_data_model::runtime::definition::DefinitionId,
+        iroha_data_model::runtime::obligation::MigrationRecordV1,
+    > = take_required(&mut map, "runtime_migrations")?;
+    let runtime_boundaries: Storage<u64, iroha_data_model::runtime::checkpoint::RuntimeBoundaryV1> =
+        take_required(&mut map, "runtime_boundaries")?;
+    let sorafs_authority_proposals: Storage<[u8; 32], SorafsAuthorityProposalRecordV1> =
+        take_required(&mut map, "sorafs_authority_proposals")?;
+    let sorafs_authority_heads: Storage<[u8; 32], SorafsAuthorityHeadV1> =
+        take_required(&mut map, "sorafs_authority_heads")?;
+    let sorafs_authority_leases: Storage<[u8; 32], SorafsAuthorityLeaseV1> =
+        take_required(&mut map, "sorafs_authority_leases")?;
+    let parliament_anonymous_attempts: Storage<
+        iroha_data_model::governance::types::GovernanceAttemptId,
+        crate::governance::parliament_anonymous::AnonymousParliamentAttemptStateV1,
+    > = take_required(&mut map, "parliament_anonymous_attempts")?;
+    let parliament_anonymous_registrations: Storage<
+        iroha_data_model::governance::types::AssignmentId,
+        iroha_data_model::governance::anonymous_ballot::ParliamentCredentialRecordV1,
+    > = take_required(&mut map, "parliament_anonymous_registrations")?;
+    let parliament_anonymous_boards: Storage<
+        iroha_data_model::governance::anonymous_ballot::BallotScopeV1,
+        iroha_data_model::governance::anonymous_ballot::ParliamentBallotBoardRecordV1,
+    > = take_required(&mut map, "parliament_anonymous_boards")?;
+    let parliament_anonymous_due: Storage<
+        iroha_data_model::governance::types::GovernanceAttemptId,
+        Vec<iroha_data_model::governance::anonymous_ballot::BallotScopeV1>,
+    > = take_required(&mut map, "parliament_anonymous_due")?;
+    let parliament_anonymous_runtime_enactments: Storage<
+        iroha_data_model::governance::types::GovernanceAttemptId,
+        iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1,
+    > = take_required(&mut map, "parliament_anonymous_runtime_enactments")?;
     let nft_sale_offers = take_optional(&mut map, "nft_sale_offers")?.unwrap_or_default();
     let nft_custody_records = take_optional(&mut map, "nft_custody_records")?.unwrap_or_default();
 
@@ -9091,6 +9371,35 @@ fn decode_world_fields(
         execution_proof_verifications,
         game_sessions,
         game_partitions,
+        account_signing_keys,
+        account_signing_key_reservations,
+        private_swap_pools,
+        priced_settlement_bundles,
+        private_swap_head_locks,
+        private_swap_transitions,
+        runtime_obligations,
+        runtime_deferred_consents,
+        runtime_amx_captures,
+        runtime_game_transfers,
+        c10_contract_manifests,
+        c10_contract_profiles,
+        c10_triggers,
+        c10_trigger_candidates,
+        kagemusha_spartan_programs,
+        runtime_retirements,
+        runtime_generic_values,
+        runtime_generic_artifacts,
+        runtime_escrow_captures,
+        runtime_migrations,
+        runtime_boundaries,
+        sorafs_authority_proposals,
+        sorafs_authority_heads,
+        sorafs_authority_leases,
+        parliament_anonymous_attempts,
+        parliament_anonymous_registrations,
+        parliament_anonymous_boards,
+        parliament_anonymous_due,
+        parliament_anonymous_runtime_enactments,
         nft_sale_offers,
         nft_custody_records,
         nft_custody_by_nft: Storage::default(),
@@ -9132,6 +9441,7 @@ fn decode_world_fields(
         runtime_containments,
         runtime_definitions,
         runtime_selection,
+        runtime_child_admin_state,
         privacy_consensus_policy,
         privacy_protocol_policies,
         kagemusha_wallet_ledger,
@@ -9142,6 +9452,8 @@ fn decode_world_fields(
         private_settlement_outputs,
         private_settlement_recipient_index,
         private_settlement_staged_locks,
+        private_settlement_lock_counts,
+        private_settlement_lock_expiries,
         private_settlement_receipts,
         private_settlement_aborts,
         privacy_pgc_accounts,
@@ -9353,12 +9665,158 @@ fn decode_world_fields(
     Ok(world)
 }
 
+// Shape checks cover both exact snapshot cuts. Service admission separately binds the
+// selected history owner and the certified root; an included receipt is only data here.
+fn validate_runtime_manifest_and_retirement_shapes(
+    world: &World,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<(), StateRestoreError> {
+    fn validate(cut: &impl WorldReadOnly, field: &str) -> Result<(), json::Error> {
+        use iroha_data_model::runtime::retirement::MAX_RETIREMENT_DEFINITIONS;
+        for (index, (definition, record)) in cut.runtime_retirements().iter().enumerate() {
+            if index >= MAX_RETIREMENT_DEFINITIONS {
+                return Err(json::Error::InvalidField {
+                    field: field.to_owned(),
+                    message: "permanent runtime history exceeds its definition capacity".into(),
+                });
+            }
+            record
+                .validate(*definition)
+                .map_err(|error| json::Error::InvalidField {
+                    field: field.to_owned(),
+                    message: error.to_string(),
+                })?;
+        }
+        Ok(())
+    }
+    let current = world.view();
+    validate(&current, "world.runtime_retirements")?;
+    crate::kagemusha_wallet_v1::spartan::validate_snapshot(&current).map_err(|error| {
+        json::Error::InvalidField {
+            field: "world.kagemusha_spartan_programs".into(),
+            message: error.to_string(),
+        }
+    })?;
+    crate::smartcontracts::code::registered_manifest::validate_cut(&current, budget)?;
+    drop(current);
+    let previous = world.try_block_and_revert(budget)?;
+    validate(&previous, "world.runtime_retirements.revert")?;
+    crate::kagemusha_wallet_v1::spartan::validate_snapshot(&previous).map_err(|error| {
+        json::Error::InvalidField {
+            field: "world.kagemusha_spartan_programs.revert".into(),
+            message: error.to_string(),
+        }
+    })?;
+    crate::smartcontracts::code::registered_manifest::validate_cut(&previous, budget)?;
+    Ok(())
+}
+
+// Bind the persisted history to signed genesis and the exact restored current/undo
+// heights. The snapshot's receipt cannot choose its own network, root or instance.
+fn validate_runtime_retirement_roots(state: &State) -> Result<(), MergeLedgerCommitError> {
+    use iroha_data_model::runtime::retirement::RuntimeRetirementRootV1;
+    let budget = state.ivm_execution_budget();
+    budget.with_deferred_refund_notifications(|_| {
+        let invalid = |reason| {
+            MergeLedgerCommitError::ExecutionStatePublication(format!(
+                "restored runtime retirement history: {reason}"
+            ))
+        };
+        // Empty fresh State does not yet have a signed genesis. Check both cuts
+        // before taking that fast path; undo-only history still needs authority.
+        let current_has_history = {
+            let world = state.world.view();
+            crate::runtime::retirement::validate_persistence(&world).map_err(&invalid)?;
+            crate::runtime::retirement::service_enabled(world.runtime_selection())
+                .map_err(&invalid)?
+                || world.runtime_retirements().iter().next().is_some()
+        };
+        let previous_has_history = {
+            let previous = state
+                .world
+                .try_block_and_revert(&budget)
+                .map_err(StateStorageAdmissionError::World)?;
+            crate::runtime::retirement::validate_persistence(&previous).map_err(&invalid)?;
+            crate::runtime::retirement::service_enabled(previous.runtime_selection())
+                .map_err(&invalid)?
+                || previous.runtime_retirements().iter().next().is_some()
+        };
+        if !current_has_history && !previous_has_history {
+            return Ok(());
+        }
+        let (root, height) = {
+            let view = state.view();
+            let chain =
+                crate::sumeragi::certified_chain::CertifiedChain::new(&view).map_err(|error| {
+                    match error {
+                        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                            invalid(error.to_string())
+                        }
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                            MergeLedgerCommitError::ExecutionDeferred(original)
+                        }
+                    }
+                })?;
+            let root = RuntimeRetirementRootV1 {
+                network: *view.network_id(),
+                scope: chain.root_scope(),
+                instance: chain.instance().0,
+            };
+            let height =
+                u64::try_from(view.height()).map_err(|error| invalid(error.to_string()))?;
+            crate::runtime::retirement::validate_root(view.world(), root, height)
+                .map_err(&invalid)?;
+            (root, height)
+        };
+        let previous = state
+            .world
+            .try_block_and_revert(&budget)
+            .map_err(StateStorageAdmissionError::World)?;
+        crate::runtime::retirement::validate_root(&previous, root, height.saturating_sub(1))
+            .map_err(invalid)
+    })
+}
+
+#[cfg(test)]
+#[path = "runtime_retirement_restore_tests.rs"]
+mod runtime_retirement_restore_tests;
+
+#[path = "child_runtime_snapshot.rs"]
+mod child_runtime_snapshot;
+
+#[path = "generic_carrier_snapshot.rs"]
+mod generic_carrier_snapshot;
+#[path = "runtime_support_restore.rs"]
+mod runtime_support_restore;
+
 fn parse_world(
     execution_budget: &iroha_allocation::AllocationBudget,
     map: SnapshotJsonMap<'_>,
     ivm_seed: &IvmSeed<'_, World>,
 ) -> Result<World, StateRestoreError> {
     let mut world = decode_world_fields(execution_budget, map, ivm_seed)?;
+    validate_private_swap_persistence(&world)?;
+    child_runtime_snapshot::validate_world(&world, execution_budget)?;
+    generic_carrier_snapshot::validate_world(&world, execution_budget)?;
+    runtime_support_restore::validate(&world.view())?;
+    validate_runtime_manifest_and_retirement_shapes(&world, execution_budget)?;
+    crate::runtime::ironwood::admission::world(&mut world).map_err(|error| match error {
+        crate::execution_attempt::ExecutionAttemptError::Rejected(message) => {
+            StateRestoreError::Serialization(json::Error::InvalidField {
+                field: "world.instruction_payloads".into(),
+                message,
+            })
+        }
+        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+            StateRestoreError::ExecutionDeferred(original)
+        }
+    })?;
+    crate::runtime::validate_privacy_world_storage_v1(&mut world).map_err(|message| {
+        json::Error::InvalidField {
+            field: "world.privacy_state".to_owned(),
+            message,
+        }
+    })?;
     crate::smartcontracts::isi::multisig::validate_persisted_proposals(&world.view(), None)
         .map_err(|error| match error {
             crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
@@ -9374,6 +9832,7 @@ fn parse_world(
     validate_domain_endorsement_index(&world)?;
     validate_da_pin_persistence(&world)?;
     validate_game_partition_persistence(&world)?;
+    validate_account_signing_key_persistence(&world)?;
     validator_committee::validate_persisted_progress(&world.view()).map_err(|message| {
         json::Error::InvalidField {
             field: "world.validator_committee".to_owned(),
@@ -9383,6 +9842,12 @@ fn parse_world(
     proof_tag_index::rebuild(&mut world)?;
     verifying_key_index::validate_verifying_key_index(&world)?;
     validate_asset_transfer_control_persistence_v1(&world)?;
+    crate::runtime::native_amx_capture::validate_persistence(&world.view())
+        .map_err(|error| norito::json::Error::Message(error.to_string()))?;
+    crate::runtime::native_game_capture::validate_persistence(&world.view())
+        .map_err(|error| norito::json::Error::Message(error.to_string()))?;
+    crate::runtime::native_escrow_capture::validate_persistence(&world.view())
+        .map_err(|error| norito::json::Error::Message(error.to_string()))?;
     crate::smartcontracts::isi::escrow::controlled::validate_persistence(&world.view()).map_err(
         |error| json::Error::InvalidField {
             field: "world.smart_contract_state.asset_lock_control_v1".to_owned(),
@@ -9448,21 +9913,21 @@ fn parse_world(
                     message: format!("invalid persisted Parliament attempt: {error}"),
                 })?;
             let proposal_id = *attempt.proposal_content_id().as_bytes();
-            let proposal = governance_proposals_view.get(&proposal_id).ok_or_else(|| {
-                json::Error::InvalidField {
+            let proposal =
+                crate::smartcontracts::isi::world::isi::ParliamentProposalHost::resolve_retained(
+                    &world.view(),
+                    proposal_id,
+                )
+                .map_err(|error| json::Error::InvalidField {
                     field: "parliament_attempts".into(),
-                    message: "Parliament attempt references a missing exact governance proposal"
-                        .to_owned(),
-                }
-            })?;
-            attempt
-            .validate_proposal_bindings_v1(&proposal.kind)
-            .map_err(|error| json::Error::InvalidField {
-                field: "parliament_attempts".into(),
-                message: format!(
-                    "Parliament attempt differs from its exact governance proposal policy: {error}"
-                ),
-            })?;
+                    message: restore_error_with_sources(&error),
+                })?;
+            proposal
+                .validate_bindings(attempt)
+                .map_err(|error| json::Error::InvalidField {
+                    field: "parliament_attempts".into(),
+                    message: restore_error_with_sources(&error),
+                })?;
             parliament_attempts_by_proposal
                 .entry(attempt.proposal_content_id())
                 .or_default()
@@ -9607,6 +10072,12 @@ fn parse_world(
             }.into());
             }
         }
+        validate_sorafs_authority_attempt_history(&world.view()).map_err(|message| {
+            json::Error::InvalidField {
+                field: "sorafs_authority_proposals".into(),
+                message,
+            }
+        })?;
         crate::validation_fee::validate_persisted_policy_registry_governance_v1(&world.view())
             .map_err(|error| match error {
                 crate::execution_attempt::ExecutionAttemptError::Rejected(message) => {
@@ -9939,6 +10410,829 @@ fn validate_restored_crypto_policy(
     Ok(())
 }
 
+// Each proposal has at most the fixed V1 retry ceiling. Look up those exact keys
+// instead of copying the global attempt table or allocating a per-proposal history.
+fn validate_sorafs_authority_attempt_history(cut: &impl WorldReadOnly) -> Result<(), String> {
+    use iroha_data_model::governance::types::{
+        GovernanceAttemptId, GovernanceAttemptStatusV1,
+        MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1, ProposalContentId,
+    };
+    const ATTEMPTS: usize = MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1 as usize + 1;
+
+    for (id, attempt) in cut.parliament_attempts().iter() {
+        if cut
+            .sorafs_authority_proposals()
+            .get(attempt.proposal_content_id().as_bytes())
+            .is_none()
+        {
+            continue;
+        }
+        if id != &attempt.attempt().id {
+            return Err("SoraFS Parliament attempt key differs from its canonical id".into());
+        }
+        attempt.validate().map_err(|error| error.to_string())?;
+        let host =
+            crate::smartcontracts::isi::world::isi::ParliamentProposalHost::resolve_retained(
+                cut,
+                *attempt.proposal_content_id().as_bytes(),
+            )
+            .map_err(|error| restore_error_with_sources(&error))?;
+        host.validate_bindings(attempt)
+            .map_err(|error| error.to_string())?;
+    }
+    for (id, record) in cut.sorafs_authority_proposals().iter() {
+        crate::smartcontracts::isi::sorafs_authority::family_randomness_units(
+            cut,
+            &record.proposal,
+            None,
+        )
+        .map_err(|error| error.to_string())?;
+        if record.proposal.invariant_error().is_some()
+            || record.proposal.fingerprint() != *id
+            || record.created_height == 0
+            || cut.governance_proposals().get(id).is_some()
+        {
+            return Err("invalid or ambiguous hosted SoraFS authority proposal".into());
+        }
+        let content = ProposalContentId::new(*id);
+        let mut history: [Option<&ParliamentAttemptStateV1>; ATTEMPTS] = [None; ATTEMPTS];
+        let mut count = 0_usize;
+        let mut missing = false;
+        for sequence in 0..=MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1 {
+            let id = GovernanceAttemptId::derive_v1(content, sequence);
+            let Some(attempt) = cut.parliament_attempts().get(&id) else {
+                missing = true;
+                continue;
+            };
+            if missing
+                || attempt.proposal_content_id() != content
+                || attempt.attempt().sequence != sequence
+            {
+                return Err("SoraFS Parliament attempt history is not contiguous".into());
+            }
+            if let Some(previous) = count.checked_sub(1).and_then(|index| history[index])
+                && !matches!(
+                    previous.attempt().status,
+                    GovernanceAttemptStatusV1::Rejected
+                        | GovernanceAttemptStatusV1::Superseded
+                        | GovernanceAttemptStatusV1::ExecutionFailed
+                )
+            {
+                return Err(
+                    "SoraFS non-latest Parliament attempt is not a retryable terminal predecessor"
+                        .into(),
+                );
+            }
+            history[count] = Some(attempt);
+            count += 1;
+        }
+        crate::governance::parliament::validate_ordered_parliament_randomness_redraw_lineage_v1(
+            history[..count].iter().filter_map(|attempt| *attempt),
+        )
+        .map_err(|error| error.to_string())?;
+        let latest = count.checked_sub(1).and_then(|index| history[index]);
+        if !proposal_status_matches_latest_attempt_v1(
+            record.status,
+            latest.map(|attempt| attempt.attempt().status),
+        ) || latest.is_some_and(|attempt| {
+            record.status == GovernanceProposalStatus::Enacted
+                && !attempt.certificate().is_some_and(|certificate| {
+                    attempt.terminal_height() == Some(certificate.enact_at_height)
+                })
+        }) {
+            return Err("SoraFS proposal status differs from its latest Parliament attempt".into());
+        }
+    }
+    Ok(())
+}
+
+// Both original cuts must hold anonymous Parliament tables the reducer produces: a coherent
+// current cut cannot authorize a corrupted predecessor after rollback. A seal or board the
+// node cannot rebuild defers the restore; it is never a verdict on the tables.
+pub(crate) fn validate_parliament_anonymous_tables(
+    world: &World,
+    chain: &iroha_model_base::chain::ChainId,
+    network: &iroha_data_model::NetworkId,
+    height: u64,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<(), MergeLedgerCommitError> {
+    use super::parliament_anonymous_tables::{AnonymousTablesRestoreError, validate_cut};
+    let refused = |cut: &'static str| {
+        move |error| match error {
+            AnonymousTablesRestoreError::Invalid(reason) => {
+                MergeLedgerCommitError::ExecutionStatePublication(format!(
+                    "restored {cut} anonymous Parliament tables: {reason}"
+                ))
+            }
+            AnonymousTablesRestoreError::Authority(reason) => {
+                MergeLedgerCommitError::ExecutionDeferred(reason)
+            }
+            AnonymousTablesRestoreError::Local(error) => {
+                iroha_logger::warn!(
+                    %error,
+                    cut,
+                    "restore defers: the node cannot rebuild an anonymous Parliament seal or board"
+                );
+                MergeLedgerCommitError::ExecutionDeferred(
+                    ivm::error::ExecutionDeferral::VerifierArtifactsUnavailable.into(),
+                )
+            }
+        }
+    };
+    validate_cut(&world.view(), chain, network, height).map_err(refused("current"))?;
+    let previous = world
+        .try_block_and_revert(budget)
+        .map_err(StateStorageAdmissionError::World)?;
+    validate_cut(&previous, chain, network, height.saturating_sub(1))
+        .map_err(refused("predecessor"))
+}
+
+// Both original cuts must retain voted receipts and revision tombstones. A coherent
+// current projection cannot authorize a corrupted predecessor after rollback.
+fn validate_sorafs_authority_versions(
+    world: &World,
+    network: &iroha_data_model::NetworkId,
+    height: u64,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<(), MergeLedgerCommitError> {
+    fn validate(
+        cut: &impl WorldReadOnly,
+        network: &iroha_data_model::NetworkId,
+        height: u64,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<(), MergeLedgerCommitError> {
+        validate_sorafs_authority_attempt_history(cut)
+            .map_err(MergeLedgerCommitError::ExecutionStatePublication)?;
+        crate::smartcontracts::isi::sorafs_authority::validate_projection(cut, network, budget)
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {
+                    MergeLedgerCommitError::ExecutionStatePublication(reason)
+                }
+                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                    MergeLedgerCommitError::ExecutionDeferred(reason)
+                }
+            })?;
+        let cadence = if cut.sorafs_authority_proposals().iter().next().is_some()
+            || cut.sorafs_authority_leases().iter().next().is_some()
+        {
+            Some(
+                cut.sumeragi_npos_parameters()
+                    .map_err(|error| match error {
+                        crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {
+                            MergeLedgerCommitError::ExecutionStatePublication(reason)
+                        }
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                            MergeLedgerCommitError::ExecutionDeferred(original)
+                        }
+                    })?
+                    .ok_or_else(|| {
+                        MergeLedgerCommitError::ExecutionStatePublication(
+                            "retained authority history has no committed immutable cadence".into(),
+                        )
+                    })?
+                    .epoch_length_blocks
+                    .get(),
+            )
+        } else {
+            None
+        };
+        for (id, record) in cut.sorafs_authority_proposals().iter() {
+            let deadline =
+                crate::smartcontracts::isi::sorafs_authority::proposal_deadline(&record.proposal);
+            let invalid_admission = record
+                .proposal
+                .grid
+                .window(record.proposal.term)
+                .is_none_or(|window| {
+                    let (start, end) = if record.proposal.action
+                        == iroha_data_model::isi::sorafs_authority::SorafsAuthorityActionV1::Revoke
+                    {
+                        (window.start_height, window.end_height)
+                    } else {
+                        (window.admission_height, window.cutoff_height)
+                    };
+                    !(start..end).contains(&record.created_height)
+                });
+            let invalid_closure = match record.deadline_closure {
+                Some(closure) => {
+                    record.status != GovernanceProposalStatus::Proposed
+                        || deadline != Some(closure.closed_at_height)
+                        || closure.closed_at_height > height
+                        || record.created_height >= closure.closed_at_height
+                }
+                None => {
+                    record.status == GovernanceProposalStatus::Proposed
+                        && deadline.is_some_and(|deadline| height >= deadline)
+                }
+            };
+            if Some(record.proposal.grid.epoch_length_blocks) != cadence
+                || invalid_admission
+                || invalid_closure
+                || record.proposal.network != *network
+                || record.created_height == 0
+                || record.created_height > height
+                || record.proposal.fingerprint() != *id
+                || record.proposal.invariant_error().is_some()
+            {
+                return Err(MergeLedgerCommitError::ExecutionStatePublication(
+                    "SoraFS authority content differs from the restored network, immutable cadence, admission window or committed height".into()));
+            }
+        }
+        if cut
+            .sorafs_authority_heads()
+            .iter()
+            .any(|(_, head)| head.enacted_at_height > height)
+        {
+            return Err(MergeLedgerCommitError::ExecutionStatePublication(
+                "SoraFS authority receipt is beyond the restored committed height".into(),
+            ));
+        }
+        for (_, lease) in cut.sorafs_authority_leases().iter() {
+            let window = lease.plan.grid.window(lease.plan.term).ok_or_else(|| {
+                MergeLedgerCommitError::ExecutionStatePublication("invalid authority term".into())
+            })?;
+            if lease.plan.network != *network
+                || Some(lease.plan.grid.epoch_length_blocks) != cadence
+                || lease
+                    .activation
+                    .as_ref()
+                    .is_some_and(|e| e.at_height > height)
+                || lease
+                    .completion
+                    .as_ref()
+                    .is_some_and(|e| e.at_height > height)
+                || (lease.start_processed && height < window.start_height)
+                || (!lease.start_processed && height >= window.start_height)
+                || (lease.activation.is_some()
+                    && lease.completion.is_none()
+                    && height >= window.end_height)
+            {
+                return Err(MergeLedgerCommitError::ExecutionStatePublication(
+                    "authority lease missed its committed-height boundary".into(),
+                ));
+            }
+        }
+        for (_, attempt) in cut.parliament_attempts().iter() {
+            if cut
+                .sorafs_authority_proposals()
+                .get(attempt.proposal_content_id().as_bytes())
+                .is_some()
+            {
+                // The block-start closure precedes every ordinary transition at its height.
+                let transcript_height = crate::smartcontracts::isi::sorafs_authority::retained_attempt_validation_height(cut, attempt.proposal_content_id(), height);
+                attempt
+                    .validate_restored_height_v1(transcript_height)
+                    .map_err(|error| {
+                        MergeLedgerCommitError::ExecutionStatePublication(error.to_string())
+                    })?;
+            }
+        }
+        Ok(())
+    }
+    validate(&world.view(), network, height, budget)?;
+    let previous = world
+        .try_block_and_revert(budget)
+        .map_err(StateStorageAdmissionError::World)?;
+    validate(&previous, network, height.saturating_sub(1), budget)
+}
+
+#[cfg(test)]
+mod sorafs_authority_restore_tests {
+    use super::*;
+    use iroha_data_model::isi::sorafs_authority::{
+        SorafsAuthorityActionV1, SorafsAuthorityProposalV1, SorafsOperatingAuthorityV1,
+    };
+
+    fn world_with_authority_cadence() -> World {
+        let mut world = World::default();
+        let policy = iroha_data_model::parameter::system::SumeragiNposParameters {
+            epoch_length_blocks: core::num::NonZeroU64::new(100).unwrap(),
+            epoch_seed: [0x31; 32],
+            evidence_horizon_blocks: 1,
+            slashing_delay_blocks: 1,
+            ..iroha_data_model::parameter::system::SumeragiNposParameters::default()
+        };
+        world
+            .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+                policy.into_custom_parameter(),
+            ))
+            .unwrap();
+        world
+    }
+
+    fn proposal() -> SorafsAuthorityProposalV1 {
+        SorafsAuthorityProposalV1 {
+            grid: iroha_data_model::isi::sorafs_authority::SorafsAuthorityTermGridV1 {
+                epoch_length_blocks: 100,
+            },
+            term: 1,
+            network: iroha_data_model::NetworkId::from_genesis_hash(
+                iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+                    [0x72; 32],
+                )),
+            ),
+            root: iroha_data_model::runtime::lifecycle::RootScopeV1::Universal,
+            account: iroha_test_samples::ALICE_ID.clone(),
+            authority: SorafsOperatingAuthorityV1::SetReservePolicy,
+            action: SorafsAuthorityActionV1::Grant,
+            expected_revision: 0,
+            completion_policy: None,
+        }
+    }
+
+    fn attempt(proposal: &SorafsAuthorityProposalV1, sequence: u32) -> ParliamentAttemptStateV1 {
+        use iroha_data_model::governance::types::{
+            GovernanceAttemptId, GovernanceAttemptStatusV1, GovernanceAttemptV1, GovernanceStageV1,
+        };
+        let (risk_tier, bodies) =
+            crate::governance::parliament::sorafs_authority_attempt_policy_v1();
+        ParliamentAttemptStateV1::try_new(
+            GovernanceAttemptV1 {
+                id: GovernanceAttemptId::derive_v1(proposal.proposal_content_id(), sequence),
+                proposal_content_id: proposal.proposal_content_id(),
+                sequence,
+                risk_tier,
+                stage: GovernanceStageV1::Qualification,
+                status: GovernanceAttemptStatusV1::Active,
+            },
+            crate::governance::parliament::PARLIAMENT_GOVERNANCE_POLICY_VERSION_V1,
+            1,
+            100,
+            proposal.effect_preimage_hash_v1(),
+            crate::smartcontracts::isi::sorafs_authority::admitted_expected_head(proposal),
+            bodies,
+        )
+        .unwrap()
+    }
+
+    fn record(
+        proposal: SorafsAuthorityProposalV1,
+        status: GovernanceProposalStatus,
+    ) -> SorafsAuthorityProposalRecordV1 {
+        SorafsAuthorityProposalRecordV1 {
+            deadline_closure: None,
+            proposer: iroha_test_samples::ALICE_ID.clone(),
+            proposal,
+            created_height: 1,
+            status,
+        }
+    }
+
+    #[test]
+    fn sorafs_authority_restore_rejects_an_uncommitted_term_grid() {
+        use crate::smartcontracts::isi::sorafs_authority::SorafsAuthorityDeadlineClosureV1;
+        let world = world_with_authority_cadence();
+        let mut proposal = proposal();
+        proposal.grid.epoch_length_blocks = 200;
+        let network = proposal.network;
+        let id = proposal.fingerprint();
+        let cutoff = proposal.grid.window(proposal.term).unwrap().cutoff_height;
+        let budget = world.sccp_committee_generations.allocation_budget().clone();
+        let mut closed = record(proposal, GovernanceProposalStatus::Proposed);
+        closed.deadline_closure = Some(SorafsAuthorityDeadlineClosureV1 {
+            closed_at_height: cutoff,
+        });
+        let mut records = world.sorafs_authority_proposals.block();
+        records.insert(id, closed);
+        records.commit();
+        let error =
+            validate_sorafs_authority_versions(&world, &network, cutoff, &budget).unwrap_err();
+        assert!(error.to_string().contains("immutable cadence"), "{error}");
+    }
+
+    #[test]
+    fn sorafs_authority_restore_checks_exact_deadline_receipts_and_undo() {
+        use crate::smartcontracts::isi::sorafs_authority::SorafsAuthorityDeadlineClosureV1;
+        let world = world_with_authority_cadence();
+        let proposal = proposal();
+        let network = proposal.network;
+        let id = proposal.fingerprint();
+        let cutoff = proposal.grid.window(proposal.term).unwrap().cutoff_height;
+        let budget = world.sccp_committee_generations.allocation_budget().clone();
+        let mut closed = record(proposal, GovernanceProposalStatus::Proposed);
+        closed.deadline_closure = Some(SorafsAuthorityDeadlineClosureV1 {
+            closed_at_height: cutoff,
+        });
+        {
+            let mut records = world.sorafs_authority_proposals.block();
+            records.insert(id, closed.clone());
+            records.commit();
+        }
+        validate_sorafs_authority_versions(&world, &network, cutoff, &budget).unwrap();
+        let error =
+            validate_sorafs_authority_versions(&world, &network, cutoff - 1, &budget).unwrap_err();
+        assert!(error.to_string().contains("committed height"), "{error}");
+        {
+            let mut records = world.sorafs_authority_proposals.block();
+            closed.deadline_closure.as_mut().unwrap().closed_at_height -= 1;
+            records.insert(id, closed);
+            records.commit();
+        }
+        assert!(validate_sorafs_authority_versions(&world, &network, cutoff + 1, &budget).is_err());
+        {
+            let mut records = world.sorafs_authority_proposals.block();
+            records.remove(id);
+            records.commit();
+        }
+        assert!(
+            validate_sorafs_authority_versions(&world, &network, cutoff + 2, &budget).is_err(),
+            "a clean current table cannot authorize a forged undo closure"
+        );
+    }
+
+    #[test]
+    fn sorafs_authority_history_rejects_missing_and_nonterminal_predecessors() {
+        let world = world_with_authority_cadence();
+        let proposal = proposal();
+        let proposal_id = proposal.fingerprint();
+        let first = attempt(&proposal, 0);
+        let retry = attempt(&proposal, 1);
+        let first_id = first.attempt().id;
+        let retry_id = retry.attempt().id;
+        let mut block = world.block();
+        block.sorafs_authority_proposals.insert(
+            proposal.fingerprint(),
+            record(proposal, GovernanceProposalStatus::Proposed),
+        );
+        block.parliament_attempts.insert(first_id, first.clone());
+        validate_sorafs_authority_attempt_history(&block).unwrap();
+        block
+            .sorafs_authority_proposals
+            .get_mut(&proposal_id)
+            .unwrap()
+            .status = GovernanceProposalStatus::Rejected;
+        let error = validate_sorafs_authority_attempt_history(&block).unwrap_err();
+        assert!(error.contains("latest Parliament attempt"), "{error}");
+        block
+            .sorafs_authority_proposals
+            .get_mut(&proposal_id)
+            .unwrap()
+            .status = GovernanceProposalStatus::Proposed;
+        block.parliament_attempts.insert(retry_id, retry);
+        let error = validate_sorafs_authority_attempt_history(&block).unwrap_err();
+        assert!(error.contains("retryable terminal predecessor"), "{error}");
+        block.parliament_attempts.remove(first_id);
+        let error = validate_sorafs_authority_attempt_history(&block).unwrap_err();
+        assert!(error.contains("not contiguous"), "{error}");
+        block.parliament_attempts.remove(retry_id);
+        block.parliament_attempts.insert(retry_id, first);
+        let error = validate_sorafs_authority_attempt_history(&block).unwrap_err();
+        assert!(error.contains("canonical id"), "{error}");
+    }
+
+    #[test]
+    fn sorafs_authority_restore_rejects_terminal_status_without_history_in_undo() {
+        let world = world_with_authority_cadence();
+        let proposal = proposal();
+        let network = proposal.network;
+        let id = proposal.fingerprint();
+        let budget = world.sccp_committee_generations.allocation_budget().clone();
+        {
+            let mut records = world.sorafs_authority_proposals.block();
+            records.insert(id, record(proposal, GovernanceProposalStatus::Rejected));
+            records.commit();
+        }
+        let error = validate_sorafs_authority_versions(&world, &network, 1, &budget).unwrap_err();
+        assert!(
+            error.to_string().contains("latest Parliament attempt"),
+            "{error}"
+        );
+        {
+            let mut records = world.sorafs_authority_proposals.block();
+            records.remove(id);
+            records.commit();
+        }
+        validate_sorafs_authority_attempt_history(&world.view()).unwrap();
+        let error = validate_sorafs_authority_versions(&world, &network, 2, &budget).unwrap_err();
+        assert!(
+            error.to_string().contains("latest Parliament attempt"),
+            "{error}"
+        );
+        assert!(
+            world
+                .sorafs_authority_proposals
+                .view()
+                .iter()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sorafs_authority_restore_checks_the_original_undo_cut() {
+        let world = world_with_authority_cadence();
+        let budget = world.sccp_committee_generations.allocation_budget().clone();
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x72; 32])),
+        );
+        validate_sorafs_authority_versions(&world, &network, 2, &budget).unwrap();
+        let proposal = SorafsAuthorityProposalV1 {
+            grid: iroha_data_model::isi::sorafs_authority::SorafsAuthorityTermGridV1 {
+                epoch_length_blocks: 100,
+            },
+            term: 1,
+            network,
+            root: iroha_data_model::runtime::lifecycle::RootScopeV1::Universal,
+            account: iroha_test_samples::ALICE_ID.clone(),
+            authority: SorafsOperatingAuthorityV1::SetReservePolicy,
+            action: SorafsAuthorityActionV1::Grant,
+            expected_revision: 0,
+            completion_policy: None,
+        };
+        let id = proposal.fingerprint();
+        {
+            let mut entries = world.sorafs_authority_proposals.block();
+            entries.insert(
+                id,
+                SorafsAuthorityProposalRecordV1 {
+                    deadline_closure: None,
+                    proposer: iroha_test_samples::ALICE_ID.clone(),
+                    proposal,
+                    created_height: 1,
+                    status: GovernanceProposalStatus::Proposed,
+                },
+            );
+            entries.commit();
+        }
+        {
+            let mut entries = world.sorafs_authority_proposals.block();
+            entries.remove(id);
+            entries.commit();
+        }
+        assert!(
+            world
+                .sorafs_authority_proposals
+                .view()
+                .iter()
+                .next()
+                .is_none()
+        );
+        let error = validate_sorafs_authority_versions(&world, &network, 2, &budget).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("inactive SoraFS authority host retains a live obligation"),
+            "{error}"
+        );
+        assert!(
+            world
+                .sorafs_authority_proposals
+                .view()
+                .iter()
+                .next()
+                .is_none(),
+            "validating original undo must not publish it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod parliament_anonymous_restore_tests {
+    use super::*;
+    use iroha_data_model::governance::{
+        anonymous_ballot::{
+            CredentialCommitmentV1, ParliamentCredentialRecordV1, ParliamentCredentialSourceV1,
+            RegistrationAuthorizationV1,
+        },
+        types::AssignmentId,
+    };
+
+    fn chain() -> iroha_model_base::chain::ChainId {
+        iroha_model_base::chain::ChainId::from("parliament-restore")
+    }
+
+    #[test]
+    fn a_corrupted_predecessor_cut_refuses_the_restore() {
+        let world = World::default();
+        crate::runtime::activate_additions_for_testing(
+            &world,
+            crate::runtime::catalog::additions::PARLIAMENT_ANONYMOUS.module,
+        )
+        .unwrap();
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x41; 32])),
+        );
+        let budget = world.sccp_committee_generations.allocation_budget().clone();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 1, &budget).unwrap();
+        // A credential no attempt accepted, committed in one block and removed in the next.
+        let assignment = AssignmentId::new([0x42; 32]);
+        let mut registrations = world.parliament_anonymous_registrations.block();
+        registrations.insert(
+            assignment,
+            ParliamentCredentialRecordV1 {
+                commitment: CredentialCommitmentV1::new([0x43; 128]),
+                authorization: RegistrationAuthorizationV1::new([0x44; 64]),
+                source: ParliamentCredentialSourceV1 {
+                    height: 1,
+                    input_index: 0,
+                    instruction_index: 0,
+                    entrypoint_hash: iroha_crypto::HashOf::from_untyped_unchecked(
+                        iroha_crypto::Hash::prehashed([0x45; 32]),
+                    ),
+                },
+            },
+        );
+        registrations.commit();
+        let error = validate_parliament_anonymous_tables(&world, &chain(), &network, 2, &budget)
+            .unwrap_err();
+        assert!(error.to_string().contains("current"), "{error}");
+        let mut registrations = world.parliament_anonymous_registrations.block();
+        registrations.remove(assignment);
+        registrations.commit();
+        let error = validate_parliament_anonymous_tables(&world, &chain(), &network, 3, &budget)
+            .unwrap_err();
+        assert!(error.to_string().contains("predecessor"), "{error}");
+        // A later block leaves both cuts clean.
+        world.parliament_anonymous_registrations.block().commit();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 4, &budget).unwrap();
+    }
+
+    // ---- N14: committed G3 runtime enactment receipts -------------------------------------
+    //
+    // Fixture roots only: `activate_additions_for_testing` installs the family here, as no
+    // production World is founded on it. With no qualification record (P1) no attempt can
+    // record an execution, so these controls cover the receipt rules that need none.
+
+    fn family_world() -> World {
+        let world = World::default();
+        crate::runtime::activate_additions_for_testing(
+            &world,
+            crate::runtime::catalog::additions::PARLIAMENT_ANONYMOUS.module,
+        )
+        .unwrap();
+        world
+    }
+
+    fn runtime_receipt(
+        tag: u8,
+        height: u64,
+    ) -> iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1 {
+        iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1 {
+            anchor: iroha_data_model::governance::GovernanceAnchorV1 {
+                height,
+                position: 0,
+                timestamp_ms: 300_000,
+            },
+            governance_attempt_id: iroha_data_model::governance::types::GovernanceAttemptId::new(
+                [tag; 32],
+            ),
+            status: iroha_data_model::governance::types::GovernanceAttemptStatusV1::Enacted,
+            stage: iroha_data_model::governance::types::GovernanceStageV1::default(),
+            attempt_state_digest: [tag; 64].into(),
+        }
+    }
+
+    #[test]
+    fn the_certified_world_state_root_binds_each_committed_runtime_receipt() {
+        use crate::state::world_projection::WorldStateAccumulator;
+        use iroha_data_model::governance::types::{GovernanceAttemptStatusV1, GovernanceStageV1};
+
+        let world = family_world();
+        let empty = WorldStateAccumulator::capture(&world.block()).unwrap();
+        let original = runtime_receipt(4, 5);
+        let mut enactments = world.parliament_anonymous_runtime_enactments.block();
+        enactments.insert(original.governance_attempt_id, original);
+        enactments.commit();
+        let present = WorldStateAccumulator::capture(&world.block()).unwrap();
+        assert_ne!(
+            empty.baseline_root().unwrap(),
+            present.baseline_root().unwrap()
+        );
+        assert_eq!(present.entries(), empty.entries() + 1);
+        let mut later = original;
+        later.anchor.position = 1;
+        for changed in [
+            iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1 {
+                status: GovernanceAttemptStatusV1::Superseded,
+                ..original
+            },
+            iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1 {
+                stage: GovernanceStageV1::Rules,
+                ..original
+            },
+            iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1 {
+                attempt_state_digest: [5; 64].into(),
+                ..original
+            },
+            later,
+        ] {
+            let mut block = world.block();
+            block
+                .parliament_anonymous_runtime_enactments
+                .insert(changed.governance_attempt_id, changed);
+            let projected = WorldStateAccumulator::capture(&block).unwrap();
+            assert_ne!(
+                projected.baseline_root().unwrap(),
+                present.baseline_root().unwrap(),
+                "every receipt field is bound by the certified World state root"
+            );
+            assert_eq!(projected.entries(), present.entries());
+        }
+        assert_eq!(
+            WorldStateAccumulator::capture(&world.block())
+                .unwrap()
+                .baseline_root()
+                .unwrap(),
+            present.baseline_root().unwrap()
+        );
+        // A root that does not install the family keeps the table outside its commitment.
+        let bare = World::default();
+        let uninstalled = crate::runtime::uninstalled_world_members(
+            crate::state::WorldReadOnly::runtime_selection(&bare.view()),
+        )
+        .unwrap()
+        .members;
+        assert!(
+            uninstalled
+                .contains(&super::super::parliament_anonymous_tables::RUNTIME_ENACTMENTS_MEMBER)
+        );
+    }
+
+    #[test]
+    fn a_runtime_receipt_without_its_executed_attempt_refuses_the_restore() {
+        let world = family_world();
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x41; 32])),
+        );
+        let budget = world.sccp_committee_generations.allocation_budget().clone();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 1, &budget).unwrap();
+        let orphan = runtime_receipt(0x46, 1);
+        let mut enactments = world.parliament_anonymous_runtime_enactments.block();
+        enactments.insert(orphan.governance_attempt_id, orphan);
+        enactments.commit();
+        let error = validate_parliament_anonymous_tables(&world, &chain(), &network, 2, &budget)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("names no stored anonymous Parliament attempt"),
+            "{error}"
+        );
+        let mut enactments = world.parliament_anonymous_runtime_enactments.block();
+        enactments.remove(orphan.governance_attempt_id);
+        enactments.commit();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 3, &budget).unwrap_err();
+        world
+            .parliament_anonymous_runtime_enactments
+            .block()
+            .commit();
+        validate_parliament_anonymous_tables(&world, &chain(), &network, 4, &budget).unwrap();
+    }
+
+    #[test]
+    fn restore_refuses_malformed_or_uninstalled_runtime_receipts() {
+        use super::super::parliament_anonymous_tables::{
+            AnonymousTablesRestoreError, validate_cut,
+        };
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x41; 32])),
+        );
+        let refused = |world: &World, height: u64, expected: &str| match validate_cut(
+            &world.view(),
+            &chain(),
+            &network,
+            height,
+        ) {
+            Err(AnonymousTablesRestoreError::Invalid(message)) => {
+                assert!(message.contains(expected), "{message}");
+            }
+            other => panic!("expected refusal containing {expected:?}, got {other:?}"),
+        };
+        let write = |world: &World,
+                     key: u8,
+                     receipt: iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1| {
+            let mut enactments = world.parliament_anonymous_runtime_enactments.block();
+            enactments.insert(
+                iroha_data_model::governance::types::GovernanceAttemptId::new([key; 32]),
+                receipt,
+            );
+            enactments.commit();
+        };
+
+        let misfiled = family_world();
+        write(&misfiled, 0x47, runtime_receipt(0x48, 1));
+        refused(&misfiled, 5, "stored under another attempt");
+
+        let future = family_world();
+        write(&future, 0x49, runtime_receipt(0x49, 9));
+        refused(&future, 5, "above restored height");
+
+        let nonterminal = family_world();
+        let mut certified = runtime_receipt(0x4a, 1);
+        certified.status =
+            iroha_data_model::governance::types::GovernanceAttemptStatusV1::Certified;
+        write(&nonterminal, 0x4a, certified);
+        refused(&nonterminal, 5, "terminal execution outcome");
+
+        // A root whose selection does not install the family holds none of its rows.
+        let bare = World::default();
+        write(&bare, 0x4b, runtime_receipt(0x4b, 1));
+        refused(&bare, 5, "does not install");
+
+        assert!(validate_cut(&family_world().view(), &chain(), &network, 5).is_ok());
+    }
+}
+
 fn build_state(
     inputs: BuildStateInputs,
     allow_durable_recovery: bool,
@@ -10024,6 +11318,14 @@ fn build_state(
             ))
         })?;
     }
+    validate_sorafs_authority_versions(&world, &network_id, restored_height, &execution_budget)?;
+    validate_parliament_anonymous_tables(
+        &world,
+        &chain_id,
+        &network_id,
+        restored_height,
+        &execution_budget,
+    )?;
     if !emergency_fast {
         validate_tle_ovn_snapshot_network_v1(&world, &network_id)
             .map_err(MergeLedgerCommitError::ExecutionStatePublication)?;
@@ -10042,9 +11344,16 @@ fn build_state(
                 )));
             }
         }
+        let world_view = world.view();
         for (governance_attempt_id, attempt) in world.parliament_attempts.view().iter() {
+            let transcript_height =
+                crate::smartcontracts::isi::sorafs_authority::retained_attempt_validation_height(
+                    &world_view,
+                    attempt.proposal_content_id(),
+                    restored_height,
+                );
             attempt
-                .validate_restored_height_v1(restored_height)
+                .validate_restored_height_v1(transcript_height)
                 .map_err(|error| {
                     MergeLedgerCommitError::ExecutionStatePublication(format!(
                         "restored Parliament attempt {governance_attempt_id:?} has impossible lifecycle state at committed height {restored_height}: {error}"
@@ -10105,6 +11414,30 @@ fn build_state(
     // the next block's time triggers start from this header's creation time.
     let latest_block_header = if emergency_fast {
         None
+    } else if kura.checkpoint_prefix_height() == Some(restored_height) {
+        let hashes = block_hashes.view();
+        let portable = kura
+            .walk_checkpoint_prefix_lookup(
+                &chain_id,
+                network_id,
+                hashes.len(),
+                &|index| hashes.get(index).copied(),
+                &mut |_| Ok(()),
+            )
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                    MergeLedgerCommitError::ExecutionDeferred(original)
+                }
+                crate::execution_attempt::ExecutionAttemptError::Rejected(original) => {
+                    MergeLedgerCommitError::ExecutionStatePublication(original.to_string())
+                }
+            })?
+            .ok_or_else(|| {
+                MergeLedgerCommitError::ExecutionStatePublication(
+                    "original portable checkpoint header disappeared".into(),
+                )
+            })?;
+        Some(*portable.checkpoint().header())
     } else {
         NonZeroUsize::new(restored_tip)
             .map(|height| kura.get_block(height, &execution_budget))
@@ -10174,6 +11507,7 @@ fn build_state(
         stateless_validation_cache: parking_lot::Mutex::new(StatelessValidationCache::new(
             stateless_cache_cap,
         )),
+        c10_event_blocks: Default::default(),
         trigger_ivm_cache: parking_lot::Mutex::new(IvmCache::with_prepared_contract_cache(
             pipeline_cache_size,
             PreparedContractCache::with_execution_budget(
@@ -10207,6 +11541,8 @@ fn build_state(
         native_execution_tip,
         // Decoded claims cannot recreate original pre-tail journal custody.
         native_world_cut: parking_lot::Mutex::new(None),
+        keyed_versions: parking_lot::Mutex::default(),
+        runtime_checkpoint_capture: Default::default(),
         nexus_runtime_restored_from_snapshot,
         nexus_storage_budget_last_check_height: AtomicU64::new(0),
         native_evidence_admission: parking_lot::Mutex::new(
@@ -10261,6 +11597,8 @@ fn build_state(
         *state.lane_manifests.get_mut() = projection.manifests;
         *state.lane_privacy_registry.get_mut() = privacy;
     }
+    validate_runtime_retirement_roots(&state)?;
+    child_runtime_snapshot::validate_identity(&state)?;
     crate::sumeragi::evidence::validate_persisted_records(&state)
         .map_err(crate::sumeragi::evidence::restoration_failure)?;
     crate::validation_fee::validate_persisted_policy_registry_runtime_v1(
@@ -10359,8 +11697,7 @@ fn default_pipeline() -> iroha_config::parameters::actual::Pipeline {
         overlay_chunk_instructions:
             iroha_config::parameters::defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
         gas: iroha_config::parameters::actual::Gas {
-            tech_account_id: iroha_config::parameters::defaults::pipeline::GAS_TECH_ACCOUNT_ID
-                .to_string(),
+            tech_account_id: iroha_config::parameters::defaults::pipeline::gas_tech_account(),
             accepted_assets: Vec::new(),
             units_per_gas: Vec::new(),
         },
@@ -10371,8 +11708,7 @@ fn default_pipeline() -> iroha_config::parameters::actual::Pipeline {
         ivm_max_decoded_bytes: iroha_config::parameters::defaults::pipeline::IVM_MAX_DECODED_BYTES,
         quarantine_max_txs_per_block:
             iroha_config::parameters::defaults::pipeline::QUARANTINE_MAX_TXS_PER_BLOCK,
-        quarantine_tx_max_cycles:
-            iroha_config::parameters::defaults::pipeline::QUARANTINE_TX_MAX_CYCLES,
+        quarantine_tx_max_gas: iroha_config::parameters::defaults::pipeline::QUARANTINE_TX_MAX_GAS,
         query_default_cursor_mode: iroha_config::parameters::actual::QueryCursorMode::Ephemeral,
         query_max_fetch_size: iroha_config::parameters::defaults::pipeline::QUERY_MAX_FETCH_SIZE,
         query_stored_min_gas_units:
@@ -11963,6 +13299,10 @@ mod decode_tests {
         );
     }
     include!("private_settlement_snapshot_predecessor_tests.rs");
+    mod private_settlement_base_replay_tests {
+        use super::*;
+        include!("private_settlement_snapshot_base_replay_tests.rs");
+    }
 
     #[test]
     fn private_settlement_snapshot_roundtrip_validates_governed_pool_projection() {
@@ -13456,6 +14796,41 @@ mod privacy_root_refusal_tests {
     use crate::privacy_state::{PrivacyPgcAccountStateRootErrorV1, PrivacyStateValidationErrorV1};
 
     #[test]
+    fn ironwood_optional_policy_cannot_restore_under_the_baseline_selection() {
+        use super::*;
+        use iroha_data_model::privacy::{PrivacyProtocolPolicyV1, PrivacyRuntimeProtocolIdV1};
+        let mut world = World::default();
+        let protocol = PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1;
+        world.privacy_protocol_policies.insert(
+            iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(protocol),
+            PrivacyProtocolPolicyV1::canonical_default_v1(protocol),
+        );
+        let encoded = json::to_json(&world).expect("encode candidate World");
+        let pool = iroha_allocation::AllocationBudget::new(
+            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+        );
+        let ivm = IVM::new(0);
+        let seed = IvmSeed {
+            ivm: &ivm,
+            _marker: PhantomData,
+        };
+        let error = match parse_world(
+            &pool,
+            SnapshotJsonMap::parse(&encoded, "world").unwrap(),
+            &seed,
+        ) {
+            Ok(_) => panic!("Ironwood policy must not enter the baseline World"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("Ironwood before its governed storage-schema transition"),
+            "unexpected restore error: {error}"
+        );
+    }
+
+    #[test]
     fn privacy_restore_json_preserves_original_scope_and_invalid_field() {
         let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
         let mut expected = None;
@@ -13493,5 +14868,150 @@ mod privacy_root_refusal_tests {
                 if field == "world.privacy_state")
             );
         }
+    }
+}
+
+/// Verify authoritative identities in one snapshot cut and derive its bounded scan index.
+fn c10_trigger_candidates(
+    rows: &impl mv::storage::StorageReadOnly<
+        iroha_data_model::trigger::TriggerId,
+        iroha_data_model::ivm_c10::StoredC10TriggerV1,
+    >,
+    baseline: &impl crate::smartcontracts::isi::triggers::set::SetReadOnly,
+) -> Result<
+    BTreeMap<iroha_data_model::trigger::TriggerId, iroha_data_model::events::TriggeringEventType>,
+    json::Error,
+> {
+    use crate::smartcontracts::isi::triggers::{
+        data_trigger_scope_authorization_is_well_formed, set::validate_data_trigger_authorities,
+    };
+    use iroha_data_model::ivm_c10::EventFilterBoxC10V1;
+    let invalid = |message: String| json::Error::InvalidField {
+        field: "world.c10_triggers".into(),
+        message,
+    };
+    let mut index = BTreeMap::new();
+    for (id, stored) in rows.iter() {
+        let action = &stored.trigger().action;
+        if id != &stored.trigger().id || baseline.ids().get(id).is_some() {
+            return Err(invalid(
+                "trigger identifier disagrees with its key or is owned by both execution families"
+                    .into(),
+            ));
+        }
+        if matches!(action.filter(), EventFilterBoxC10V1::Data(_))
+            && !data_trigger_scope_authorization_is_well_formed(action.metadata())
+        {
+            return Err(invalid(
+                "persisted C10 data trigger has no canonical scope authorization".into(),
+            ));
+        }
+        if let Some(kind) = stored.trigger().event_scan_kind() {
+            index.insert(id.clone(), kind);
+        }
+    }
+    if !index.is_empty() {
+        let baseline_authorities = baseline.data_triggers().iter().map(|(_, a)| &a.authority);
+        let c10_authorities = rows
+            .iter()
+            .map(|(_, row)| &row.trigger().action)
+            .filter(|action| matches!(action.filter(), EventFilterBoxC10V1::Data(_)))
+            .map(|action| action.authority());
+        validate_data_trigger_authorities(baseline_authorities.chain(c10_authorities))
+            .map_err(invalid)?;
+    }
+    Ok(index)
+}
+
+#[cfg(test)]
+mod c10_trigger_restore_tests {
+    use super::*;
+    use iroha_data_model::{
+        events::{
+            TriggeringEventType, data::prelude::AccountEventFilter,
+            execute_trigger::ExecuteTriggerEventFilter,
+        },
+        isi::{InstructionBox, Log},
+        ivm_c10::{ActionC10V1, EventFilterBoxC10V1, StoredC10TriggerV1, TriggerC10V1},
+        level::Level,
+        trigger::{TriggerId, action::Repeats},
+    };
+
+    fn row(id: &TriggerId, filter: EventFilterBoxC10V1) -> StoredC10TriggerV1 {
+        let action = ActionC10V1::new(
+            vec![InstructionBox::from(Log::new(
+                Level::INFO,
+                "fixture".into(),
+            ))],
+            Repeats::Exactly(2),
+            iroha_test_samples::ALICE_ID.clone(),
+            filter,
+        )
+        .unwrap()
+        .with_metadata(
+            crate::smartcontracts::isi::triggers::owned_data_trigger_scope_metadata_for_testing(),
+        );
+        StoredC10TriggerV1::new(TriggerC10V1 {
+            id: id.clone(),
+            action,
+        })
+    }
+
+    #[test]
+    fn c10_scan_index_is_rebuilt_independently_for_current_and_revert_and_refuses_key_substitution()
+    {
+        use mv::storage::StorageReadOnly as _;
+        let world = World::default();
+        let id: TriggerId = "same_trigger".parse().unwrap();
+        let data = row(
+            &id,
+            EventFilterBoxC10V1::Data(
+                AccountEventFilter::new()
+                    .for_account(iroha_test_samples::ALICE_ID.clone())
+                    .into(),
+            ),
+        );
+        let by_call = row(
+            &id,
+            EventFilterBoxC10V1::ExecuteTrigger(
+                ExecuteTriggerEventFilter::new().for_trigger(id.clone()),
+            ),
+        );
+        for stored in [data.clone(), by_call] {
+            let mut block = world.block();
+            block.c10_triggers.insert(id.clone(), stored);
+            block.commit();
+        }
+        let current =
+            c10_trigger_candidates(&world.c10_triggers.view(), &world.triggers.view()).unwrap();
+        let previous = c10_trigger_candidates(
+            &world.c10_triggers.block_and_revert(),
+            &world.triggers.block_and_revert(),
+        )
+        .unwrap();
+        let rebuilt = rebuild_derived_storage_with_previous(current, previous);
+        assert!(rebuilt.view().get(&id).is_none());
+        assert_eq!(
+            rebuilt.block_and_revert().get(&id),
+            Some(&TriggeringEventType::Data)
+        );
+        let wrong_id: TriggerId = "other_trigger".parse().unwrap();
+        let mut block = world.block();
+        block.c10_triggers.insert(wrong_id.clone(), data);
+        block.commit();
+        assert!(
+            c10_trigger_candidates(&world.c10_triggers.view(), &world.triggers.view()).is_err()
+        );
+        let mut block = world.block();
+        block.c10_triggers.remove(wrong_id);
+        block.commit();
+        assert!(c10_trigger_candidates(&world.c10_triggers.view(), &world.triggers.view()).is_ok());
+        assert!(
+            c10_trigger_candidates(
+                &world.c10_triggers.block_and_revert(),
+                &world.triggers.block_and_revert()
+            )
+            .is_err()
+        );
     }
 }

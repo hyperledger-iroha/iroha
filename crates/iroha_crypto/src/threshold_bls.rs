@@ -6,7 +6,8 @@
 //! timelock release protocol, while keeping their keys distinct at the Rust
 //! type level.
 //!
-//! [`AdaptiveThresholdBlsPublicTranscript`] implements Iroha's fixed profile of
+//! [`AdaptiveThresholdBlsPublicTranscript`](crate::threshold_bls::AdaptiveThresholdBlsPublicTranscript)
+//! implements Iroha's fixed profile of
 //! the three-polynomial Das--Ren construction: coefficient commitments are
 //! `g^s h^r v^u` with unblinded constants, partial signatures are
 //! `H0(m)^s H1(m)^r`, and each partial carries the paper's two-equation
@@ -36,11 +37,15 @@
 //! erasure guarantee. The surrounding protocol remains responsible for
 //! authenticated private-share transport, recipient acceptance deadlines, qualified-set
 //! agreement, retirement of dealer contributions and proof nonces, and key
-//! rotation. [`AdaptiveThresholdBlsPublicTranscript::ensure_adaptive_protocol_ready`]
+//! rotation.
+//! [`AdaptiveThresholdBlsPublicTranscript::ensure_adaptive_protocol_ready`](crate::threshold_bls::AdaptiveThresholdBlsPublicTranscript::ensure_adaptive_protocol_ready)
 //! attests only that these public cryptographic checks ran; it is not a theorem
 //! certificate or an operational release approval.
+//!
+//! [`AdaptiveThresholdBlsPublicTranscript`]: crate::threshold_bls::AdaptiveThresholdBlsPublicTranscript
+//! [`AdaptiveThresholdBlsPublicTranscript::ensure_adaptive_protocol_ready`]: crate::threshold_bls::AdaptiveThresholdBlsPublicTranscript::ensure_adaptive_protocol_ready
 
-use core::{fmt, marker::PhantomData};
+use core::{cell::LazyCell, fmt, marker::PhantomData};
 use std::vec::Vec;
 
 #[cfg(feature = "pqc")]
@@ -50,7 +55,11 @@ use crate::{
 };
 use arrayvec::ArrayVec;
 use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
-use group::{Curve as _, Group as _, ff::Field as _, prime::PrimeCurveAffine as _};
+use group::{
+    Curve as _, Group as _,
+    ff::{BatchInverter, Field as _},
+    prime::PrimeCurveAffine as _,
+};
 use hkdf::Hkdf;
 use rand::rngs::SysRng;
 use rand_core::TryCryptoRng;
@@ -65,6 +74,8 @@ pub mod aggregate_checkpoint;
 #[cfg(feature = "pqc")]
 /// Opaque authenticated local DKG secret checkpoints; no public plaintext codec.
 pub mod checkpoint;
+
+mod proof_msm;
 
 /// Version of the fixed threshold-BLS transcript profile.
 pub const THRESHOLD_BLS_PROTOCOL_VERSION_V1: u16 = 1;
@@ -1555,50 +1566,69 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
         payload: &[u8],
         partial: &DasRenPartialSignature<P>,
     ) -> Result<(), ThresholdBlsError> {
-        if partial.session_id != *self.session().session_id() {
-            return Err(ThresholdBlsError::SessionMismatch);
+        self.partial_verifier(payload)(partial).map(|_| ())
+    }
+
+    /// Bind a verifier to one immutable transcript and payload. Initialize shared
+    /// points at their original place in the checks so a malformed earlier
+    /// share still returns its own error before a later share is inspected.
+    fn partial_verifier<'a>(
+        &'a self,
+        payload: &'a [u8],
+    ) -> impl Fn(&DasRenPartialSignature<P>) -> Result<G1Affine, ThresholdBlsError> + 'a {
+        let message_points = LazyCell::new(move || -> Result<_, ThresholdBlsError> {
+            let message = self.session().borrowed_signing_message(payload)?;
+            Ok((message.h0(), message.h1()))
+        });
+        let generators = LazyCell::new(move || -> Result<_, ThresholdBlsError> {
+            Ok((self.parameters.h_point()?, self.parameters.v_point()?))
+        });
+        move |partial| {
+            if partial.session_id != *self.session().session_id() {
+                return Err(ThresholdBlsError::SessionMismatch);
+            }
+            let share = self
+                .public_shares
+                .get(usize::from(partial.index.saturating_sub(1)))
+                .filter(|share| share.index == partial.index)
+                .ok_or(ThresholdBlsError::UnknownParticipant)?;
+            if share.parameters_digest != self.parameters.digest() {
+                return Err(ThresholdBlsError::SessionMismatch);
+            }
+            let (message_h0, message_h1) = (*message_points)?;
+            let sigma = decode_g1(&partial.sigma)?;
+            let proof_x = decode_g2(&partial.proof_x)
+                .map_err(|_| ThresholdBlsError::InvalidPartialSignatureProof)?;
+            let proof_y = decode_g1(&partial.proof_y)
+                .map_err(|_| ThresholdBlsError::InvalidPartialSignatureProof)?;
+            let z_s = decode_scalar(&partial.z_s)?;
+            let z_r = decode_scalar(&partial.z_r)?;
+            let z_u = decode_scalar(&partial.z_u)?;
+            let challenge =
+                partial_proof_challenge(self, &message_h0, &message_h1, share, partial)?;
+            let (h, v) = (*generators)?;
+            // Move each public challenge term to the left so that all scalar
+            // multiples in the same group share their doublings.
+            let neg_challenge = -challenge;
+            let expected_x = proof_msm::g2(
+                [G2Affine::generator(), h, v, share.point()?],
+                [z_s, z_r, z_u, neg_challenge],
+            );
+            let expected_y =
+                proof_msm::g1([message_h0, message_h1, sigma], [z_s, z_r, neg_challenge]);
+            if expected_x != proof_x || expected_y != proof_y {
+                return Err(ThresholdBlsError::InvalidPartialSignatureProof);
+            }
+            Ok(sigma)
         }
-        let share = self
-            .public_shares
-            .get(usize::from(partial.index.saturating_sub(1)))
-            .filter(|share| share.index == partial.index)
-            .ok_or(ThresholdBlsError::UnknownParticipant)?;
-        if share.parameters_digest != self.parameters.digest() {
-            return Err(ThresholdBlsError::SessionMismatch);
-        }
-        let message = self.session().borrowed_signing_message(payload)?;
-        let message_h0 = message.h0();
-        let message_h1 = message.h1();
-        let sigma = decode_g1(&partial.sigma)?;
-        let proof_x = decode_g2(&partial.proof_x)
-            .map_err(|_| ThresholdBlsError::InvalidPartialSignatureProof)?;
-        let proof_y = decode_g1(&partial.proof_y)
-            .map_err(|_| ThresholdBlsError::InvalidPartialSignatureProof)?;
-        let z_s = decode_scalar(&partial.z_s)?;
-        let z_r = decode_scalar(&partial.z_r)?;
-        let z_u = decode_scalar(&partial.z_u)?;
-        let challenge = partial_proof_challenge(self, &message_h0, &message_h1, share, partial)?;
-        let lhs_g2 = (G2Projective::generator() * z_s
-            + G2Projective::from(self.parameters.h_point()?) * z_r
-            + G2Projective::from(self.parameters.v_point()?) * z_u)
-            .to_affine();
-        let rhs_g2 = (G2Projective::from(proof_x) + G2Projective::from(share.point()?) * challenge)
-            .to_affine();
-        let lhs_g1 = (G1Projective::from(message_h0) * z_s + G1Projective::from(message_h1) * z_r)
-            .to_affine();
-        let rhs_g1 =
-            (G1Projective::from(proof_y) + G1Projective::from(sigma) * challenge).to_affine();
-        if lhs_g2 != rhs_g2 || lhs_g1 != rhs_g1 {
-            return Err(ThresholdBlsError::InvalidPartialSignatureProof);
-        }
-        Ok(())
     }
 
     /// Verify, interpolate, and final-verify a canonical threshold subset.
     ///
     /// The returned standard BLS signature carries no reconstruction bitmap;
     /// all valid threshold subsets interpolate to the same group signature.
-    /// Interpolation borrows those checked partials without allocating an index buffer.
+    /// Each share verifies against the same message points and generators. Interpolation
+    /// uses at most one scalar-field inversion and bounded stack scratch.
     ///
     /// # Errors
     ///
@@ -1614,18 +1644,27 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
         {
             return Err(ThresholdBlsError::NonCanonicalPartialSignatureSet);
         }
+        let verify_partial = self.partial_verifier(payload);
         let mut previous = 0_u16;
-        for partial in partials {
+        let mut verify_next = |partial: &DasRenPartialSignature<P>| {
             if partial.index <= previous
                 || partial.index > self.session().committee_size()
                 || partial.session_id != *self.session().session_id()
             {
                 return Err(ThresholdBlsError::NonCanonicalPartialSignatureSet);
             }
-            self.verify_partial_signature(payload, partial)?;
+            let point = verify_partial(partial)?;
             previous = partial.index;
-        }
-        let combined = interpolate_partial_signatures(partials)?;
+            Ok((partial.index, point))
+        };
+        let combined = if let [first, second] = partials {
+            interpolate_two_points(verify_next(first)?, verify_next(second)?)?
+        } else {
+            for partial in partials {
+                verify_next(partial)?;
+            }
+            interpolate_partial_signatures(partials)?
+        };
         if bool::from(combined.is_identity()) {
             return Err(ThresholdBlsError::InvalidSignature);
         }
@@ -2053,41 +2092,78 @@ fn partial_proof_challenge<P: ThresholdBlsPurpose>(
     scalar_from_transcript(&hasher)
 }
 
+/// Reconstruct a linear sharing from the two canonically ordered, proof-verified points.
+fn interpolate_two_points(
+    (first_index, first): (u16, G1Affine),
+    (second_index, second): (u16, G1Affine),
+) -> Result<G1Projective, ThresholdBlsError> {
+    // Linear interpolation gives P(0) = A + (a / (b - a)) · (A - B).
+    // In a four-seat committee the six possible ratios are 1, 1/2,
+    // 1/3, 2, 1 and 3. Integer ratios need only group additions.
+    let a = G1Projective::from(first);
+    let difference = a - second;
+    let gap = second_index - first_index;
+    let offset = match (first_index, gap) {
+        (index, gap) if index == gap => difference,
+        (2, 1) => difference.double(),
+        (3, 1) => difference.double() + difference,
+        (1, 2) => difference * <Scalar as group::ff::PrimeField>::TWO_INV,
+        (index, gap) => {
+            let inverse = Scalar::from(u64::from(gap))
+                .invert()
+                .into_option()
+                .ok_or(ThresholdBlsError::NonCanonicalPartialSignatureSet)?;
+            difference * (Scalar::from(u64::from(index)) * inverse)
+        }
+    };
+    Ok(a + offset)
+}
+
 /// Interpolate the same complete partial slice whose order, session and proofs
 /// the caller has already verified. Borrow each index directly instead of
 /// materializing a second owner; all canonical subset sizes remain accepted.
 fn interpolate_partial_signatures<P: ThresholdBlsPurpose>(
     partials: &[DasRenPartialSignature<P>],
 ) -> Result<G1Projective, ThresholdBlsError> {
+    let weights = lagrange_weights_at_zero(partials.iter().map(|partial| partial.index));
     let mut combined = G1Projective::identity();
-    for partial in partials {
-        let coefficient =
-            lagrange_at_zero(partial.index, partials.iter().map(|entry| entry.index))?;
-        combined += G1Projective::from(decode_g1(&partial.sigma)?) * coefficient;
+    for (partial, weight) in partials.iter().zip(weights.iter()) {
+        combined += G1Projective::from(decode_g1(&partial.sigma)?) * weight;
     }
     Ok(combined)
 }
 
-fn lagrange_at_zero(
-    index: u16,
-    indices: impl Iterator<Item = u16>,
-) -> Result<Scalar, ThresholdBlsError> {
-    let x_i = Scalar::from(u64::from(index));
-    let mut numerator = Scalar::from(1_u64);
-    let mut denominator = Scalar::from(1_u64);
-    for other in indices {
-        if other == index {
-            continue;
+/// Lagrange weights for the caller's checked, strictly increasing, nonzero seats.
+fn lagrange_weights_at_zero(
+    indices: impl Iterator<Item = u16> + Clone,
+) -> ArrayVec<Scalar, { THRESHOLD_BLS_MAX_COMMITTEE_SIZE_V1 as usize }> {
+    // λ_i(0) = (∏ x_j) / (x_i · ∏_{j ≠ i}(x_j − x_i)). For each pair of
+    // seats, update both denominators with the same difference. Earlier seats
+    // supply exactly `position` negative factors to the new denominator.
+    let mut denominators = ArrayVec::new();
+    let mut numerator = Scalar::ONE;
+    for (position, index) in indices.clone().enumerate() {
+        let mut denominator = Scalar::from(u64::from(index));
+        numerator *= denominator;
+        for (previous, previous_denominator) in indices.clone().zip(&mut denominators) {
+            let difference = Scalar::from(u64::from(index - previous));
+            *previous_denominator *= difference;
+            denominator *= difference;
         }
-        let x_j = Scalar::from(u64::from(other));
-        numerator *= -x_j;
-        denominator *= x_i - x_j;
+        denominators.push(if position % 2 == 0 {
+            denominator
+        } else {
+            -denominator
+        });
     }
-    let inverse = denominator
-        .invert()
-        .into_option()
-        .ok_or(ThresholdBlsError::NonCanonicalPartialSignatureSet)?;
-    Ok(numerator * inverse)
+
+    let mut scratch = [Scalar::ZERO; THRESHOLD_BLS_MAX_COMMITTEE_SIZE_V1 as usize];
+    let len = denominators.len();
+    BatchInverter::invert_with_external_scratch(&mut denominators, &mut scratch[..len]);
+    for weight in &mut denominators {
+        *weight *= numerator;
+    }
+    denominators
 }
 
 fn derive_beacon_seed(

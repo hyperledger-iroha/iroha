@@ -1,16 +1,13 @@
-//! Vector and cryptographic helper functions used by the VM.
+//! Host-side vector and SHA-256 helper functions.
 //!
-//! This module implements the primitives required by the specification,
-//! including lane-wise arithmetic, bitwise operations and the SHA‑256
-//! compression round used by the `SHA256BLOCK` instruction.
+//! Lane-wise arithmetic, bitwise operations and the SHA-256 compression round
+//! used by Merkle hashing and other host work. No opcode reaches these helpers:
+//! the instruction set has no vector or cryptographic instructions.
 //!
-//! The updated spec defines a **scalable vector extension** which adapts to the
-//! host CPU's SIMD width.  These helpers now detect the available SIMD features
-//! (SSE, AVX2, AVX‑512 or NEON) at runtime and operate on a lane count derived
-//! from that width.  When no SIMD support is available, a 32-bit scalar fallback
-//! is used.  Additional cryptographic primitives such as AESENC or BLAKE2s
-//! should also be implemented here with optional hardware acceleration.
-#[cfg(any(test, all(target_os = "macos", feature = "metal")))]
+//! The helpers detect the available SIMD features (SSE, AVX2, AVX-512 or NEON)
+//! at runtime and operate on a lane count derived from that width. When no SIMD
+//! support is available a scalar fallback produces byte-identical results.
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use crate::sha256_ref::sha256_compress_scalar_ref;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal_buffers;
@@ -1466,7 +1463,7 @@ fn metal_vadd64(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
         })?
     })
 }
-#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[cfg(all(target_os = "macos", not(feature = "metal")))]
 fn metal_vadd64(_a: [u32; 4], _b: [u32; 4]) -> Option<[u32; 4]> {
     None
 }
@@ -1498,7 +1495,7 @@ fn metal_vadd32(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
         })?
     })
 }
-#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[cfg(all(target_os = "macos", not(feature = "metal")))]
 fn metal_vadd32(_a: [u32; 4], _b: [u32; 4]) -> Option<[u32; 4]> {
     None
 }
@@ -1620,10 +1617,6 @@ pub(crate) fn metal_sha256_leaves(
     any(target_os = "macos", test)
 ))]
 pub(crate) fn metal_sha256_pairs_reduce(_digests: &[[u8; 32]]) -> Option<[u8; 32]> {
-    None
-}
-#[cfg(all(test, not(all(target_os = "macos", feature = "metal"))))]
-pub(crate) fn metal_merkle_root(_digests: &[[u8; 32]]) -> Option<[u8; 32]> {
     None
 }
 #[cfg(all(target_os = "macos", feature = "metal"))]

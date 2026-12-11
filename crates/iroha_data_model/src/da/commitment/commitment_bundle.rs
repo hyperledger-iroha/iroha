@@ -127,28 +127,11 @@ impl DaCommitmentBundle {
     /// unchanged to the next layer instead of being duplicated.
     #[must_use]
     pub fn merkle_root(&self) -> Option<Hash> {
-        if self.commitments().is_empty() {
-            return None;
-        }
-        let mut layer: Vec<Hash> = self
-            .commitments()
-            .iter()
-            .map(super::commitment_leaf_hash)
-            .collect();
-        while layer.len() > 1 {
-            let mut next = Vec::with_capacity(layer.len().div_ceil(2));
-            let mut iter = layer.chunks(2);
-            for pair in iter.by_ref() {
-                let combined = if pair.len() == 1 {
-                    pair[0]
-                } else {
-                    super::commitment_internal_hash(&pair[0], &pair[1])
-                };
-                next.push(combined);
-            }
-            layer = next;
-        }
-        layer.pop()
+        crate::da::merkle::root(
+            self.commitments(),
+            super::commitment_leaf_hash,
+            super::commitment_internal_hash,
+        )
     }
     /// Header commitment to the V1 tree shape, leaf count, and Merkle root.
     ///
@@ -318,16 +301,17 @@ impl<'a> ncore::DecodeFromSlice<'a> for DaCommitmentBundle {
             ncore::archived_payload_align::<CanonicalParts>(),
         )?;
         let logical_len = prepared.logical_len();
-        let _context = ncore::PayloadCtxGuard::enter_with_len(prepared.bytes(), logical_len);
-        let parts = <CanonicalParts as ncore::DeserializePayload>::try_deserialize(
-            prepared.archived::<CanonicalParts>(),
-        )?;
-        Ok((
-            Self {
-                storage: Storage::Untrusted(parts),
-            },
-            logical_len,
-        ))
+        ncore::with_payload_ctx(prepared.bytes(), || {
+            let parts = <CanonicalParts as ncore::DeserializePayload>::try_deserialize(
+                prepared.archived::<CanonicalParts>(),
+            )?;
+            Ok((
+                Self {
+                    storage: Storage::Untrusted(parts),
+                },
+                logical_len,
+            ))
+        })
     }
 }
 impl Default for DaCommitmentBundle {

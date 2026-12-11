@@ -12,7 +12,7 @@ pub enum ExecutionFeeExemption {
     /// The ordinary fee applies whether the body succeeds or fails.
     Charged,
     /// No fee applies, whether the body succeeds or fails: the initial genesis bootstrap and
-    /// the protocol and successful-claim exemptions.
+    /// the successful-claim exemption.
     Exempt,
     /// No fee applies when the body succeeds. When it fails, the ordinary Nexus fee is charged
     /// within the signed fee intent, when that intent covers it and the payer can pay it;
@@ -83,7 +83,7 @@ impl StateTransaction<'_, '_> {
         }
         self.execution_fee_meter = Some(ExecutionFeeMeter {
             source: transaction.hash(),
-            proposal: self._curr_block.hash(),
+            proposal: self.curr_block_hash(),
             network: self.network_id,
             lane: self.current_lane_id,
             dataspace: self.current_dataspace_id,
@@ -181,7 +181,7 @@ impl ExecutionFeeSettlement {
     ) -> Result<bool, ExecutionFeeSettlementError> {
         let meter = self.meter;
         if meter.source != transaction.hash()
-            || meter.proposal != state._curr_block.hash()
+            || meter.proposal != state.curr_block_hash()
             || meter.network != state.network_id
             || meter.lane != state.current_lane_id
             || meter.dataspace != state.current_dataspace_id

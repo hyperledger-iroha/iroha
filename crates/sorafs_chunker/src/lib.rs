@@ -21,6 +21,8 @@
 //!         .all(|c| c.length >= ChunkProfile::DEFAULT.min_size)
 //! );
 //! ```
+pub mod por;
+
 use sha3::{Digest, Sha3_256};
 use std::{error::Error, fmt, sync::OnceLock};
 /// Rolling hash mask controlling the probability of a boundary for the default profile.
@@ -316,7 +318,6 @@ fn gear_table() -> &'static [u64; 256] {
 pub struct Chunker {
     profile: ChunkProfile,
     table: &'static [u64; 256],
-    offset: usize,
     current_len: usize,
     current_hash: u64,
     chunk_start: usize,
@@ -344,51 +345,79 @@ impl Chunker {
         Ok(Self {
             profile,
             table: gear_table(),
-            offset: 0,
             current_len: 0,
             current_hash: 0,
             chunk_start: 0,
         })
     }
     /// Feeds data into the chunker, invoking `emit` for each completed chunk.
+    #[inline]
     pub fn feed(&mut self, data: &[u8], mut emit: impl FnMut(Chunk)) {
-        for &byte in data {
-            self.offset += 1;
-            self.current_len += 1;
-            self.current_hash = roll(self.current_hash, byte, self.table);
-            // Batch mode starts mask checks after consuming the mandatory prefix.
-            let past_minimum = self.current_len > self.profile.min_size;
-            let max_reached = self.current_len >= self.profile.max_size;
-            let matches_mask = (self.current_hash & self.profile.break_mask) == 0;
-            if max_reached || (past_minimum && matches_mask) {
-                let chunk = Chunk {
-                    offset: self.chunk_start,
-                    length: self.current_len,
-                };
-                emit(chunk);
-                self.chunk_start = self.offset;
-                self.current_len = 0;
-                self.current_hash = 0;
+        // With short reads a scalar scan costs less than setting up prefix and mask windows.
+        if data.len() <= 32 && self.profile.min_size != self.profile.max_size {
+            for &byte in data {
+                self.current_len += 1;
+                self.current_hash = roll(self.current_hash, byte, self.table);
+                if self.current_len == self.profile.max_size
+                    || (self.current_len > self.profile.min_size
+                        && self.current_hash & self.profile.break_mask == 0)
+                {
+                    emit(self.take_chunk());
+                }
+            }
+            return;
+        }
+        self.feed_windows(data, emit);
+    }
+
+    fn feed_windows(&mut self, mut data: &[u8], mut emit: impl FnMut(Chunk)) {
+        while !data.is_empty() {
+            let window = &data[..data.len().min(self.profile.max_size - self.current_len)];
+            let mut hash = self.current_hash;
+            let mask_cut = if self.profile.min_size == self.profile.max_size {
+                // Every boundary is fixed by length. The rolling hash cannot affect a cut.
+                None
+            } else {
+                let remaining_prefix = self.profile.min_size.saturating_sub(self.current_len);
+                let (prefix, candidates) = window.split_at(remaining_prefix.min(window.len()));
+                for &byte in prefix {
+                    hash = roll(hash, byte, self.table);
+                }
+                // The first eligible byte is the one immediately after the minimum.
+                candidates
+                    .iter()
+                    .position(|&byte| {
+                        hash = roll(hash, byte, self.table);
+                        hash & self.profile.break_mask == 0
+                    })
+                    .map(|index| prefix.len() + index + 1)
+            };
+            let consumed = mask_cut.unwrap_or(window.len());
+            self.current_len += consumed;
+            data = &data[consumed..];
+            if mask_cut.is_some() || self.current_len == self.profile.max_size {
+                emit(self.take_chunk());
+            } else {
+                self.current_hash = hash;
             }
         }
     }
     /// Flushes any remaining buffered data as the final chunk.
     pub fn finish(&mut self, mut emit: impl FnMut(Chunk)) {
-        if self.current_len > 0 {
-            let chunk = Chunk {
-                offset: self.chunk_start,
-                length: self.current_len,
-            };
-            emit(chunk);
-            self.chunk_start = self.offset;
-            self.current_len = 0;
-            self.current_hash = 0;
-        } else if self.offset == 0 {
-            emit(Chunk {
-                offset: 0,
-                length: 0,
-            });
+        if self.current_len > 0 || self.chunk_start == 0 {
+            emit(self.take_chunk());
         }
+    }
+
+    fn take_chunk(&mut self) -> Chunk {
+        let chunk = Chunk {
+            offset: self.chunk_start,
+            length: self.current_len,
+        };
+        self.chunk_start += self.current_len;
+        self.current_len = 0;
+        self.current_hash = 0;
+        chunk
     }
 }
 /// Canonical fixtures for the SoraFS chunker.
@@ -487,7 +516,7 @@ pub mod fixtures {
         pub chunk_offsets: Vec<usize>,
         /// BLAKE3 digest per chunk.
         pub chunk_digests_blake3: Vec<[u8; 32]>,
-        /// SHA3-256 digest of the `(offset, length)` pairs.
+        /// SHA3-256 chunk-plan digest over each `(offset, length, BLAKE3 digest)` triple.
         pub chunk_digest_sha3_256: [u8; 32],
     }
     impl FixtureVectors {
@@ -762,6 +791,87 @@ mod tests {
             assert_eq!(plain.length, digest.length);
             let expected = blake3::hash(&buf[plain.offset..plain.end()]);
             assert_eq!(expected.as_bytes(), &digest.digest);
+        }
+    }
+
+    #[test]
+    fn streaming_cuts_match_batch_at_every_pair_of_feed_splits() {
+        let input: Vec<u8> = (7..88).collect();
+        let masked = ChunkProfile {
+            min_size: 3,
+            target_size: 5,
+            max_size: 7,
+            break_mask: 3,
+        };
+        let fixed = ChunkProfile {
+            min_size: 4,
+            target_size: 4,
+            max_size: 4,
+            ..masked
+        };
+        for (profile, initial_lengths) in [(masked, [7, 4, 5]), (fixed, [4, 4, 4])] {
+            let expected = chunk_bytes_with_profile(profile, &input);
+            // A forced cut, then a first-eligible mask cut, then a later mask cut.
+            assert_eq!(
+                initial_lengths,
+                [0, 1, 2].map(|index| expected[index].length)
+            );
+            assert_eq!(expected.last().unwrap().length, 1);
+            // The last byte is a partial chunk emitted only by finish.
+            let complete = &expected[..expected.len() - 1];
+            for first in 0..=input.len() {
+                for second in first..=input.len() {
+                    let mut chunker = Chunker::with_profile(profile);
+                    let mut chunks = Vec::new();
+                    for (start, end) in [(0, first), (first, second), (second, input.len())] {
+                        chunker.feed(&input[start..end], |chunk| chunks.push(chunk));
+                        let count = complete.partition_point(|chunk| chunk.end() <= end);
+                        assert_eq!(chunks, complete[..count], "feed splits {first}, {second}");
+                    }
+                    chunker.finish(|chunk| chunks.push(chunk));
+                    assert_eq!(chunks, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn feed_after_repeated_finish_preserves_offsets_and_restarts_hash() {
+        let profile = ChunkProfile {
+            min_size: 3,
+            target_size: 5,
+            max_size: 7,
+            break_mask: 3,
+        };
+        let mut chunker = Chunker::with_profile(profile);
+        let mut chunks = Vec::new();
+        for _ in 0..2 {
+            chunker.feed(&[], |chunk| chunks.push(chunk));
+            chunker.finish(|chunk| chunks.push(chunk));
+        }
+        assert_eq!(
+            chunks,
+            [Chunk {
+                offset: 0,
+                length: 0
+            }; 2]
+        );
+        let input: Vec<u8> = (7..28).collect();
+        let mut offset = 0;
+        for record in [&input[..3], &input[..7], &input[7..], &input[..]] {
+            chunks.clear();
+            for piece in record.chunks(2) {
+                chunker.feed(piece, |chunk| chunks.push(chunk));
+            }
+            chunker.finish(|chunk| chunks.push(chunk));
+            chunker.feed(&[], |chunk| chunks.push(chunk));
+            chunker.finish(|chunk| chunks.push(chunk));
+            let mut expected = chunk_bytes_with_profile(profile, record);
+            for chunk in &mut expected {
+                chunk.offset += offset;
+            }
+            assert_eq!(chunks, expected);
+            offset += record.len();
         }
     }
 }

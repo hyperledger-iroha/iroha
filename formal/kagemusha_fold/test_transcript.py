@@ -266,6 +266,13 @@ class FoldTranscript(unittest.TestCase):
                         'SigmaBatch' if tag == 0 else 'AInitial'):
                 with self.assertRaises(ValueError):
                     subject.context_words(tag, bytes(32), bad, 4)
+        for tag, purpose, literal in ((0, 'FoldWrapPallas', b'fwpfold1'),
+                                      (1, 'FoldWrapVesta', b'fwvfold1')):
+            for count in (1, 2, 4):
+                context = subject.context_words(tag, bytes(32), purpose, count)
+                self.assertEqual(context[2:], (int.from_bytes(literal, 'little'), count))
+                with self.assertRaisesRegex(ValueError, 'purpose shape'):
+                    subject.context_words(1 - tag, bytes(32), purpose, count)
         for purpose in ('AInitial', 'AContinuation', 'ATerminal'):
             words = subject.context_words(0, bytes(32), purpose, 4)
             self.assertEqual(words[2], int.from_bytes(subject.PURPOSES[purpose][1], 'little'))
@@ -377,7 +384,10 @@ class FoldTranscript(unittest.TestCase):
 
     def test_delegated_generator_prefix_sources_are_not_replaceable(self):
         read_bytes = Path.read_bytes
-        for name in ('crates/iroha_plonk/src/pcs/ipa/mod.rs',
+        for name in ('crates/iroha_plonk/src/contract.rs',
+                     'crates/iroha_pasta/src/poseidon/partial.rs',
+                     'crates/iroha_pasta/src/field/sqrt.rs',
+                     'crates/iroha_plonk/src/pcs/ipa/mod.rs',
                      'crates/iroha_plonk/src/pcs/ipa/generator_prefix.rs',
                      'fixtures/native_prover/reference_verifier/parameters.py',
                      'crates/iroha_pasta/src/params.rs',

@@ -146,7 +146,11 @@ fn custody_namespace_vm(paths: &[StatePath]) -> IVM {
         .compile_source_with_manifest(&source)
         .expect("compile every declarable native-key shadow and user control");
     let mut vm = IVM::new(u64::MAX);
-    vm.load_program(&program).expect("declared-state contract");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("declared-state contract");
     vm
 }
 
@@ -165,7 +169,7 @@ fn custody_namespace_bytes_record() -> Vec<u8> {
             }"#,
         )
         .expect("compile user-key positive control");
-    let metadata = ivm::ProgramMetadata::parse(&program).expect("compiled metadata");
+    let metadata = crate::ivm_test_support::parse_declared(&program).expect("compiled metadata");
     let entry = metadata.prefix_len() as u64
         + metadata
             .contract_interface
@@ -178,7 +182,11 @@ fn custody_namespace_bytes_record() -> Vec<u8> {
             .entry_pc;
     let mut host = custody_namespace_scoped_host();
     let mut vm = IVM::new(u64::MAX);
-    vm.load_program(&program).expect("load user-key control");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load user-key control");
     vm.set_register(1, vm.memory.code_len());
     vm.set_program_counter(entry).expect("select main");
     vm.run_with_host(&mut host).expect("execute user-key SET");
@@ -267,7 +275,7 @@ fn stream_token_custody_generic_classes_reject_state_before_namespace_dispatch()
             ] {
                 vm.set_register(10, path_ptr);
                 assert!(
-                    matches!((&(host.syscall(syscall, &mut vm)), &(ivm::VMError::GenericSyscallNotAllowed { syscall })), (Err(ivm::VMError::GenericSyscallNotAllowed{syscall:__actual_0}), ivm::VMError::GenericSyscallNotAllowed{syscall:__expected_0}) if __actual_0 == __expected_0)
+                    matches!((&(host.syscall(syscall, &mut vm)), &(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall }))), (Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__actual_0})), ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed{syscall:__expected_0})) if __actual_0 == __expected_0)
                 );
             }
         }
@@ -303,11 +311,11 @@ fn stream_token_custody_debug_syscalls_cannot_mutate_delete_or_disclose_native_s
                 matches!(
                     (
                         &(host.syscall(syscall, &mut vm)),
-                        &(ivm::VMError::PermissionDenied)
+                        &(ivm::VMError::Trap(VmTrap::PermissionDenied))
                     ),
                     (
-                        Err(ivm::VMError::PermissionDenied),
-                        ivm::VMError::PermissionDenied
+                        Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                        ivm::VMError::Trap(VmTrap::PermissionDenied)
                     )
                 ),
                 "{path}: {syscall}"
@@ -388,7 +396,6 @@ fn stream_token_custody_contract_syscalls_reject_logical_shadows_with_valid_type
         assert!(path.as_ref().contains('/'));
         let invalid = build_authenticated_test_contract_program_with_states(
             &[],
-            0,
             false,
             vec![ivm::EmbeddedStateDescriptor {
                 name: path.to_string(),
@@ -398,12 +405,15 @@ fn stream_token_custody_contract_syscalls_reject_logical_shadows_with_valid_type
         assert!(
             matches!(
                 (
-                    &(IVM::new(u64::MAX).load_program(&invalid)),
-                    &(ivm::VMError::InvalidMetadata)
+                    &(IVM::new(u64::MAX).load_program_for_profile(
+                        &invalid,
+                        crate::ivm_test_support::declared_profile(&invalid)
+                    )),
+                    &(ivm::VMError::Trap(VmTrap::InvalidMetadata))
                 ),
                 (
-                    Err(ivm::VMError::InvalidMetadata),
-                    ivm::VMError::InvalidMetadata
+                    Err(ivm::VMError::Trap(VmTrap::InvalidMetadata)),
+                    ivm::VMError::Trap(VmTrap::InvalidMetadata)
                 )
             ),
             "native path cannot acquire scalar declaration authority: {path}"
@@ -424,10 +434,10 @@ fn stream_token_custody_contract_syscalls_reject_logical_shadows_with_valid_type
         if namespace_only.contains(path) {
             assert!(
                 matches!(
-                    (&(typed_value), &(ivm::VMError::NoritoInvalid)),
+                    (&(typed_value), &(ivm::VMError::Trap(VmTrap::NoritoInvalid))),
                     (
-                        Err(ivm::VMError::NoritoInvalid),
-                        ivm::VMError::NoritoInvalid
+                        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid)),
+                        ivm::VMError::Trap(VmTrap::NoritoInvalid)
                     )
                 ),
                 "namespace-only descendant is not a declared Bytes state"
@@ -461,20 +471,20 @@ fn stream_token_custody_contract_syscalls_reject_logical_shadows_with_valid_type
                         | ivm_sys::SYSCALL_STATE_HAS
                         | ivm_sys::SYSCALL_STATE_LEN
                 ) {
-                ivm::VMError::NoritoInvalid
+                ivm::VMError::Trap(VmTrap::NoritoInvalid)
             } else {
-                ivm::VMError::PermissionDenied
+                ivm::VMError::Trap(VmTrap::PermissionDenied)
             };
             let actual = host.syscall(syscall, &mut vm);
             assert!(
                 matches!(
                     (&actual, &expected),
                     (
-                        Err(ivm::VMError::NoritoInvalid),
-                        ivm::VMError::NoritoInvalid
+                        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid)),
+                        ivm::VMError::Trap(VmTrap::NoritoInvalid)
                     ) | (
-                        Err(ivm::VMError::PermissionDenied),
-                        ivm::VMError::PermissionDenied
+                        Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                        ivm::VMError::Trap(VmTrap::PermissionDenied)
                     )
                 ),
                 "{path}: {syscall}: {actual:?} != {expected:?}"
@@ -484,10 +494,10 @@ fn stream_token_custody_contract_syscalls_reject_logical_shadows_with_valid_type
         let count = host.syscall(ivm_sys::SYSCALL_STATE_COUNT, &mut vm);
         if namespace_only.contains(path) {
             assert!(matches!(
-                (&(count), &(ivm::VMError::NoritoInvalid)),
+                (&(count), &(ivm::VMError::Trap(VmTrap::NoritoInvalid))),
                 (
-                    Err(ivm::VMError::NoritoInvalid),
-                    ivm::VMError::NoritoInvalid
+                    Err(ivm::VMError::Trap(VmTrap::NoritoInvalid)),
+                    ivm::VMError::Trap(VmTrap::NoritoInvalid)
                 )
             ));
         } else {
@@ -524,7 +534,6 @@ fn stream_token_custody_namespace_scan_rejects_a_declared_opaque_map() {
     let user: StatePath = "sorafs_stream_token_custody_v1x".parse().unwrap();
     let program = build_authenticated_test_contract_program_with_states(
         &[],
-        0,
         false,
         [root.clone(), user.clone()]
             .into_iter()
@@ -537,7 +546,11 @@ fn stream_token_custody_namespace_scan_rejects_a_declared_opaque_map() {
             })
             .collect(),
     );
-    vm.load_program(&program).expect("declared scan maps");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("declared scan maps");
     let mut host = custody_namespace_scoped_host();
     for (path, opaque) in [(root, true), (user, false)] {
         let ptr = store_state_path_tlv(&mut vm, &path);
@@ -550,10 +563,10 @@ fn stream_token_custody_namespace_scan_rejects_a_declared_opaque_map() {
         let result = host.syscall(ivm_sys::SYSCALL_STATE_SCAN, &mut vm);
         if opaque {
             assert!(matches!(
-                (&(result), &(ivm::VMError::PermissionDenied)),
+                (&(result), &(ivm::VMError::Trap(VmTrap::PermissionDenied))),
                 (
-                    Err(ivm::VMError::PermissionDenied),
-                    ivm::VMError::PermissionDenied
+                    Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                    ivm::VMError::Trap(VmTrap::PermissionDenied)
                 )
             ));
         } else {
@@ -596,11 +609,11 @@ fn stream_token_custody_native_state_survives_debug_apply_and_export_refusal() {
             assert!(matches!(
                 (
                     &(host.syscall(syscall, &mut vm)),
-                    &(ivm::VMError::PermissionDenied)
+                    &(ivm::VMError::Trap(VmTrap::PermissionDenied))
                 ),
                 (
-                    Err(ivm::VMError::PermissionDenied),
-                    ivm::VMError::PermissionDenied
+                    Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
+                    ivm::VMError::Trap(VmTrap::PermissionDenied)
                 )
             ));
         }

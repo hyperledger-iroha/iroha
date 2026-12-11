@@ -177,7 +177,7 @@ impl<'a> KagemushaWalletFreshGenerationV1<'a> {
 )]
 #[norito_schema(name = "iroha_core::zk::kagemusha_wallet_advance_v1::IntentV1")]
 pub struct KagemushaWalletIntentV1 {
-    /// Version; exactly [`KAGEMUSHA_WALLET_INTENT_FILE_VERSION_V1`].
+    /// File format version, always `1`.
     pub version: u16,
     /// Slot.
     pub slot: [u8; 32],
@@ -262,7 +262,7 @@ pub struct KagemushaWalletAbandonedSlotV1 {
 #[derive(Debug, Clone, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::zk::kagemusha_wallet_advance_v1::EnrollmentRecordV1")]
 pub struct KagemushaWalletEnrollmentRecordV1 {
-    /// Version; exactly [`KAGEMUSHA_WALLET_ENROLLMENT_FILE_VERSION_V1`].
+    /// File format version, always `1`.
     pub version: u16,
     /// Slot.
     pub slot: [u8; 32],
@@ -440,9 +440,14 @@ where
         }
     }
 
-    /// Locate a unique durable original intent; never create a slot or generation grant.
+    /// Locate a unique durable original intent before any slot is selected for `challenge`;
+    /// never create a slot or generation grant. Of the slots without an intent, a positive
+    /// key-only orphan (no directory, no Phase or Slot binding) whose own generation binding
+    /// names another issuer challenge is outside the search. A key bound to this challenge
+    /// and a key with no known binding stay lost custody.
     /// # Errors
-    /// Unknown storage, changed original dates/profile, or an ambiguous intent.
+    /// Unknown storage or key-store answers, changed original dates/profile, an ambiguous
+    /// intent, or lost custody of a slot inside the search.
     pub(crate) fn enrollment_slot(
         &mut self,
         challenge: &KagemushaWalletEnrollmentChallengeV1,
@@ -452,8 +457,9 @@ where
         self.enrollment_slot_for_new_incarnation(challenge, profile, dates, None)
     }
 
-    // Only a checked generation owner supplies a selected new slot. Strict recovery callers
-    // cannot exclude an orphan from lookup, and the selected slot itself is never excluded.
+    // Only a checked generation owner supplies a selected new slot, which is never excluded.
+    // Without one, only the key's own generation binding tells the key of an earlier
+    // installation from this attempt's key whose selection was lost.
     fn enrollment_slot_for_new_incarnation(
         &mut self,
         challenge: &KagemushaWalletEnrollmentChallengeV1,
@@ -472,6 +478,11 @@ where
         let mut found = None;
         for slot in self.slots()? {
             let Some(intent) = self.read_intent_for_enrollment_search(&slot)? else {
+                // Retained custody of another scheme that never reached its intent is
+                // classified read-only from its exact phase originals, never reconciled.
+                if self.foreign_enrollment_without_intent(&slot)? {
+                    continue;
+                }
                 // A missing intent is not permission to replace a surviving key or wallet.
                 // Reconcile first, preserving unknown key/storage answers on older Android.
                 match self.status(&slot) {
@@ -483,11 +494,19 @@ where
                         error @ KagemushaWalletProviderErrorV1::LostCustody(
                             super::KagemushaWalletLostCustodyV1::KeyWithoutMarker,
                         ),
-                    ) if selected.is_some_and(|selected| *selected != slot) => {
+                    ) if selected.is_none_or(|selected| *selected != slot) => {
                         // R10 remains lost custody. Only a platform-only alias with no
                         // directory and no Phase/Slot binding (checked by status) is outside
                         // this new incarnation's intent search. Never initialize its key.
-                        if self.key_only_orphan(&slot)?.is_some() {
+                        let outside = if selected.is_some() {
+                            self.key_only_orphan(&slot)?.is_some()
+                        } else {
+                            self.is_key_only_orphan_of_another_challenge(
+                                &slot,
+                                &challenge.challenge_digest(),
+                            )?
+                        };
+                        if outside {
                             continue;
                         }
                         return Err(error);
@@ -1537,7 +1556,7 @@ where
     ) -> Result<Option<KagemushaWalletIntentV1>, KagemushaWalletProviderErrorV1> {
         let intent = self.read_intent_structure(slot)?;
         if let Some(intent) = &intent {
-            self.require_enrollment_search_intent(slot, intent)?;
+            self.require_enrollment_intent_originals(slot, intent, None)?;
             if self.read_intent_structure(slot)?.as_ref() != Some(intent) {
                 return Err(KagemushaWalletProviderErrorV1::Unavailable(
                     KagemushaWalletUnavailableV1::Busy,

@@ -11,8 +11,9 @@
 //! execution result this build produces with the stored certificate. It stops at the first block
 //! whose result differs and names the first differing commitment component
 //! ([`ResultComponent`]). A body the store no longer holds is missing history
-//! ([`ReplayCheckOutcome::MissingHistory`]), never a divergence. Blocks at or below a configured
-//! upgrade checkpoint are never re-executed. Nothing is written outside the temporary copy.
+//! ([`ReplayCheckOutcome::MissingHistory`]), never a divergence. Blocks at or below Kura's durable
+//! runtime boundary or the configured adoption checkpoint are never re-executed. The copy keeps
+//! that boundary even without adoption configuration. Nothing is written outside the copy.
 
 use std::{
     io,
@@ -257,6 +258,9 @@ pub struct ReplayCheckReport {
 /// [`ReplayCheckOutcome::Diverged`] report.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayCheckError {
+    /// A capability was requested, but the actual replay did not complete successfully.
+    #[error("replay did not produce a matched nonempty execution: {0:?}")]
+    NotMatched(Box<ReplayCheckReport>),
     /// The replay State does not own a temporary copy.
     #[error("replay copy: {0}")]
     Destination(&'static str),
@@ -272,15 +276,14 @@ pub enum ReplayCheckError {
     /// The copy does not open as a Strict store under the configured lane catalog.
     #[error("cannot open the replay copy: {0}")]
     Open(#[source] Box<crate::kura::Error>),
-    /// The State starts below the upgrade checkpoint, whose history this release never
-    /// re-executes.
+    /// The State starts below the highest runtime history boundary this store learned.
     #[error(
-        "replay would start at height {start}, below the upgrade checkpoint at height {checkpoint}: blocks up to the checkpoint are the previous release's history and are never re-executed"
+        "replay would start at height {start}, below runtime history boundary {checkpoint}: blocks at or below the boundary are never re-executed"
     )]
     BelowCheckpoint {
         /// Height of the State.
         start: u64,
-        /// Height of the upgrade checkpoint.
+        /// Height of the runtime history boundary, including configured adoption.
         checkpoint: u64,
     },
     /// Signed genesis or the restored State could not be prepared for replay.
@@ -320,8 +323,10 @@ pub enum ReplayCheckError {
 /// Copy the store `source` holds into a fresh directory in the system temporary directory and
 /// open the copy as temporary staging: a Strict Kura under `configured_lane_catalog` that removes
 /// the copy when dropped. Every regular file and directory is copied except the store-root lock,
-/// so blocks, native execution context records, lane stores and lane geometry journals come
-/// along. Keep `source` open in emergency-Fast mode while copying: its store-root lock keeps a
+/// so blocks, native execution context records, lane stores, lane geometry journals, and
+/// portable checkpoint proofs and original bootstrap images come along. Sparse index slots
+/// remain unavailable bodies; Strict opening re-verifies their copied proofs. Keep `source`
+/// open in emergency-Fast mode while copying: its store-root lock keeps a
 /// node from starting on the original, and nothing in the original is written. The copy keeps
 /// `config` except that it opens in Strict mode, without a disk budget or debug block output.
 /// `progress` receives the bytes copied so far.
@@ -437,6 +442,39 @@ pub fn check_replay(
     inputs: ReplayCheckInputs,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<ReplayCheckReport, ReplayCheckError> {
+    check_replay_inner(inputs, progress, &mut |_| {})
+}
+
+/// The State owned by a completed ordinary replay, never reconstructed from report data.
+pub(crate) struct MatchedReplay {
+    state: Arc<State>,
+}
+
+impl MatchedReplay {
+    pub(crate) fn state(&self) -> &State {
+        &self.state
+    }
+}
+
+/// Retain the actual successful execution continuation for exact-checkpoint attestation.
+pub(crate) fn check_replay_retained(
+    inputs: ReplayCheckInputs,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<MatchedReplay, ReplayCheckError> {
+    let mut matched = None;
+    let report = check_replay_inner(inputs, progress, &mut |state| {
+        matched = Some(MatchedReplay {
+            state: Arc::clone(state),
+        });
+    })?;
+    matched.ok_or_else(|| ReplayCheckError::NotMatched(Box::new(report)))
+}
+
+fn check_replay_inner(
+    inputs: ReplayCheckInputs,
+    progress: &mut dyn FnMut(u64, u64),
+    on_matched: &mut dyn FnMut(&Arc<State>),
+) -> Result<ReplayCheckReport, ReplayCheckError> {
     let ReplayCheckInputs {
         state,
         source_lanes,
@@ -450,7 +488,7 @@ pub fn check_replay(
         ));
     }
     let restored = startup::applied_height(&state);
-    if let Some(checkpoint) = kura.upgrade_checkpoint()
+    if let Some(checkpoint) = kura.history_boundary()
         && restored < checkpoint.height
     {
         return Err(ReplayCheckError::BelowCheckpoint {
@@ -572,7 +610,7 @@ pub fn check_replay(
         progress(height, stored);
     }
     drop(executor);
-    let outcome = match state.verify_world_state_accumulator() {
+    let outcome = match state.verify_replayed_state_commitment() {
         Ok(_) => ReplayCheckOutcome::Matched,
         Err(WorldStateVerificationError::Mismatch {
             stored_root,
@@ -587,8 +625,22 @@ pub fn check_replay(
             },
             components: vec![ResultComponent::WorldStateAccumulator],
         })),
+        Err(WorldStateVerificationError::KeyedMismatch { retained, captured }) => {
+            ReplayCheckOutcome::Diverged(Box::new(ReplayDivergence {
+                height: replayed_to,
+                first: ComponentDifference {
+                    component: ResultComponent::WorldStateRoot,
+                    expected: retained.to_string(),
+                    actual: captured.to_string(),
+                },
+                components: vec![ResultComponent::WorldStateRoot],
+            }))
+        }
         Err(error) => return Err(ReplayCheckError::StateRoot(Box::new(error))),
     };
+    if matches!(outcome, ReplayCheckOutcome::Matched) {
+        on_matched(&state);
+    }
     Ok(ReplayCheckReport {
         start,
         replayed_to,
@@ -618,7 +670,7 @@ pub fn result_differences(
         ResultComponent::ParentWorldStateRoot,
         &before.parent_world_state_root,
         &after.parent_world_state_root,
-        root,
+        ToString::to_string,
     );
     compare(
         &mut differences,
@@ -680,7 +732,7 @@ pub fn result_differences(
         ResultComponent::WorldStateRoot,
         &before.world_state_root,
         &after.world_state_root,
-        root,
+        ToString::to_string,
     );
     compare(
         &mut differences,

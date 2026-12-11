@@ -3,11 +3,78 @@
 const SUMERAGI_FINALITY_RESPONSE_MAX_BYTES: usize =
     2 * iroha_data_model::sumeragi_finality::MAX_FINALITY_BLOCK_BYTES + 4 * 1024 * 1024;
 
+/// Torii returned its explicit 503 for a provider discovery proof at the requested height.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("current certified provider discovery is unavailable")]
+pub struct ProviderDiscoveryUnavailable;
+
+fn current_proof_unavailable(response: &Response<Vec<u8>>, code: &str) -> Option<crate::ApiError> {
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE
+        || !response.headers().contains_key(http::header::CONTENT_TYPE)
+    {
+        return None;
+    }
+    crate::ApiError::from_response(response).filter(|error| error.code() == code)
+}
+
+impl ProviderDiscoveryUnavailable {
+    fn matches(response: &Response<Vec<u8>>) -> bool {
+        current_proof_unavailable(response, "provider_discovery_unavailable").is_some()
+    }
+}
+
+fn unavailable_custody_response(response: &Response<Vec<u8>>) -> Option<crate::Error> {
+    current_proof_unavailable(response, "stream_token_custody_unavailable").map(|error| {
+        crate::Error::Api {
+            operation: "sorafs.stream_token_custody.read",
+            error: Box::new(error),
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn provider_discovery_unavailability_requires_the_exact_http_status_and_error_envelope() {
+    let unavailable = ErrorEnvelope::new("provider_discovery_unavailable", "unavailable");
+    let other = ErrorEnvelope::new("stream_token_custody_unavailable", "unavailable");
+    for (media, body) in [
+        (APPLICATION_NORITO, norito::to_bytes(&unavailable).unwrap()),
+        (
+            APPLICATION_JSON,
+            norito::json::to_vec(&unavailable).unwrap(),
+        ),
+    ] {
+        let mut response = Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(http::header::CONTENT_TYPE, media)
+            .body(body)
+            .unwrap();
+        assert!(ProviderDiscoveryUnavailable::matches(&response));
+        assert!(!unavailable_custody_response(&response).is_some());
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        assert!(!ProviderDiscoveryUnavailable::matches(&response));
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        *response.body_mut() = if media == APPLICATION_JSON {
+            norito::json::to_vec(&other).unwrap()
+        } else {
+            norito::to_bytes(&other).unwrap()
+        };
+        assert!(!ProviderDiscoveryUnavailable::matches(&response));
+        assert!(unavailable_custody_response(&response).is_some());
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        assert!(!unavailable_custody_response(&response).is_some());
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        *response.body_mut() = b"provider_discovery_unavailable".to_vec();
+        assert!(!unavailable_custody_response(&response).is_some());
+        assert!(!ProviderDiscoveryUnavailable::matches(&response));
+    }
+}
+
 /// One bounded finality response retaining its exact requested height, scope and deadline.
 ///
 /// This is untrusted transport ownership, not authenticated finality. It has no public
 /// constructor, byte accessor or codec implementation. Move it into an admitted native
-/// worker with the original operation custody before calling [`Self::decode_checked`].
+/// worker with the original operation custody before decoding or verifying the proof.
 pub struct SumeragiFinalityProofResponse {
     client: Client,
     response: Response<Vec<u8>>,
@@ -24,6 +91,32 @@ impl std::fmt::Debug for SumeragiFinalityProofResponse {
     }
 }
 
+/// A structurally checked HTTP candidate retaining the original request deadline.
+/// It becomes authenticated only when the selected verifier admits its exact successor.
+pub struct PreparedFinalityResponse {
+    client: Client,
+    candidate: iroha_data_model::sumeragi_finality::PreparedSumeragiProof,
+}
+
+impl PreparedFinalityResponse {
+    /// Authenticate in prefix order, checking the original deadline before publishing.
+    ///
+    /// # Errors
+    /// Refuses expiration or any chain, schedule, scope or availability mismatch.
+    pub fn verify_next(
+        self,
+        verifier: &mut iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier,
+    ) -> Result<(
+        iroha_data_model::sumeragi_finality::SumeragiFinalityProof,
+        iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
+    )> {
+        self.client.ensure_activation_evidence_deadline()?;
+        self.candidate.verify_before_publish(verifier, || {
+            self.client.ensure_activation_evidence_deadline()
+        })
+    }
+}
+
 impl SumeragiFinalityProofResponse {
     /// Consume the original bounded response through the canonical structural decoder.
     /// Committee, chain and execution authentication still require independent genesis.
@@ -32,9 +125,64 @@ impl SumeragiFinalityProofResponse {
     pub fn decode_checked(
         self,
     ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
+        let proof = self.decode_envelope()?;
+        proof.decode_checked(self.scope.into())?;
         self.client.ensure_activation_evidence_deadline()?;
-        self.client
-            .decode_sumeragi_finality_proof_response(&self.response, self.height, self.scope)
+        Ok(proof)
+    }
+
+    /// Check the bounded envelope and candidate proof independently of its predecessor.
+    /// A caller with several ready heights can do this concurrently and admit them in order.
+    ///
+    /// # Errors
+    /// Returns the original transport, deadline, height, codec or structural proof error.
+    pub fn prepare_next(self) -> Result<PreparedFinalityResponse> {
+        let candidate = self.decode_envelope()?.prepare(self.scope)?;
+        self.client.ensure_activation_evidence_deadline()?;
+        Ok(PreparedFinalityResponse {
+            client: self.client,
+            candidate,
+        })
+    }
+
+    /// Authenticate the exact requested successor and return both its original proof and block.
+    /// The contiguous verifier checks the embedded block, roots, committee and certificate in
+    /// one pass. Its prefix advances only after the original request deadline check succeeds.
+    ///
+    /// # Errors
+    /// Refuses a different scope, malformed response, wrong height, invalid proof or expired read.
+    pub fn verify_next(
+        self,
+        verifier: &mut iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier,
+    ) -> Result<(
+        iroha_data_model::sumeragi_finality::SumeragiFinalityProof,
+        iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
+    )> {
+        if self.scope != verifier.root_scope() {
+            return Err(eyre!("finality response scope differs from the verifier"));
+        }
+        let proof = self.decode_envelope()?;
+        let block = verifier
+            .verify_before_publish(&proof, || self.client.ensure_activation_evidence_deadline())?;
+        Ok((proof, block))
+    }
+
+    fn decode_envelope(
+        &self,
+    ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
+        self.client.ensure_activation_evidence_deadline()?;
+        let proof: iroha_data_model::sumeragi_finality::SumeragiFinalityProof =
+            Client::decode_canonical_norito_response(
+                &self.response,
+                SUMERAGI_FINALITY_RESPONSE_MAX_BYTES,
+                "sumeragi.finality_proof.read",
+            )?;
+        if proof.height() != self.height.get() {
+            return Err(eyre!(
+                "current finality proof differs from requested height"
+            ));
+        }
+        Ok(proof)
     }
 }
 
@@ -93,7 +241,7 @@ impl Client {
     pub fn get_provider_discovery(
         &self,
         provider: iroha_data_model::sorafs::capacity::ProviderId,
-        native_schema: iroha_crypto::Hash,
+        native_schema: impl iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1,
         block: &iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
         now_unix_seconds: u64,
     ) -> Result<iroha_data_model::sorafs::provider_admission::discovery::VerifiedProviderDiscoveryV1>
@@ -102,7 +250,7 @@ impl Client {
         let verified = proof.verify(
             self.network_id,
             provider,
-            native_schema,
+            native_schema.select_schema(proof.world.schema_hash)?,
             block,
             now_unix_seconds,
         )?;
@@ -116,21 +264,55 @@ impl Client {
     /// Refuses missing policy, expired/revoked custody, wrong exact scope, or bounded transport failure.
     pub fn get_account_read_provider_discovery(
         &self, provider: iroha_data_model::sorafs::capacity::ProviderId,
-        native_schema: iroha_crypto::Hash,
+        native_schema: impl iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1,
         block: &iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
         now_unix_ms: u64,
     ) -> Result<iroha_data_model::sorafs::provider_admission::discovery::account_read::VerifiedAccountReadProviderV1>{
+        self.get_account_read_provider_discovery_with_custody_originals(
+            provider,
+            native_schema,
+            block,
+            now_unix_ms,
+        )
+        .map(|(discovery, _)| discovery)
+    }
+
+    /// Authenticate the bounded account-read discovery and retain its original custody projection.
+    /// The returned World, owner and native record are moved from the same physical response.
+    /// An independent custody consumer must verify this projection against its own selected
+    /// owner, full signer binding, qualified schema and certified decision.
+    /// # Errors
+    /// A transport, response bound, admission, custody, scope or deadline check refused.
+    pub fn get_account_read_provider_discovery_with_custody_originals(
+        &self,
+        provider: iroha_data_model::sorafs::capacity::ProviderId,
+        native_schema: impl iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1,
+        block: &iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
+        now_unix_ms: u64,
+    ) -> Result<(
+        iroha_data_model::sorafs::provider_admission::discovery::account_read::VerifiedAccountReadProviderV1,
+        iroha_data_model::sorafs::stream_token_custody::proof::StreamTokenCustodyProofV1,
+    )>{
+        use iroha_data_model::sorafs::stream_token_custody::proof::StreamTokenCustodyProofV1;
+
         let proof = self.read_provider_discovery_frame(provider, block)?;
         let verified = proof.verify_account_read(
             self.chain.as_ref(),
             self.network_id,
             provider,
-            native_schema,
+            native_schema.select_schema(proof.world.schema_hash)?,
             block,
             now_unix_ms,
         )?;
         self.ensure_activation_evidence_deadline()?;
-        Ok(verified)
+        Ok((
+            verified,
+            StreamTokenCustodyProofV1 {
+                world: proof.world,
+                owner: proof.owner,
+                current: proof.stream_token,
+            },
+        ))
     }
 
     /// Read current native `StreamToken` control for an independently selected signer binding.
@@ -149,7 +331,7 @@ impl Client {
         &self,
         provider: iroha_data_model::sorafs::capacity::ProviderId,
         expected_binding: &sorafs_manifest::signer::custody::SignerCustodyBindingV1,
-        native_schema: iroha_crypto::Hash,
+        native_schema: impl iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1,
         block: &iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
         now_unix_ms: u64,
     ) -> Result<iroha_data_model::sorafs::provider_admission::discovery::stream_token_control::VerifiedStreamTokenCustodyControlV1>{
@@ -171,7 +353,7 @@ impl Client {
         let verified = proof.verify_stream_token_custody_control(
             self.network_id,
             provider,
-            native_schema,
+            native_schema.select_schema(proof.world.schema_hash)?,
             expected_binding,
             block,
             now_unix_ms,
@@ -194,11 +376,39 @@ impl Client {
         provider: iroha_data_model::sorafs::capacity::ProviderId,
         expected_owner: &iroha_data_model::account::AccountId,
         expected_binding: &sorafs_manifest::signer::custody::SignerCustodyBindingV1,
-        native_schema: iroha_crypto::Hash,
+        native_schema: impl iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1,
         block: &iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
     ) -> Result<
         iroha_data_model::sorafs::stream_token_custody::proof::VerifiedStreamTokenCustodyStateV1,
     > {
+        self.get_stream_token_custody_state_with_proof(
+            provider,
+            expected_owner,
+            expected_binding,
+            native_schema,
+            block,
+        )
+        .map(|(current, _)| current)
+    }
+
+    /// Read and verify current custody, returning the exact canonical response frame as well.
+    /// A consumer retaining an original execution cut can reverify this frame against its
+    /// independently authenticated checkpoint after the network advances.
+    ///
+    /// # Errors
+    /// Returns the same scope, deadline, response and proof errors as
+    /// [`Self::get_stream_token_custody_state`].
+    pub fn get_stream_token_custody_state_with_proof(
+        &self,
+        provider: iroha_data_model::sorafs::capacity::ProviderId,
+        expected_owner: &iroha_data_model::account::AccountId,
+        expected_binding: &sorafs_manifest::signer::custody::SignerCustodyBindingV1,
+        native_schema: impl iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1,
+        block: &iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
+    ) -> Result<(
+        iroha_data_model::sorafs::stream_token_custody::proof::VerifiedStreamTokenCustodyStateV1,
+        Vec<u8>,
+    )> {
         use iroha_data_model::sorafs::stream_token_custody::proof::{
             MAX_STREAM_TOKEN_CUSTODY_PROOF_BYTES_V1, StreamTokenCustodyProofV1,
         };
@@ -236,7 +446,17 @@ impl Client {
             StatusCode::OK,
             MAX_STREAM_TOKEN_CUSTODY_PROOF_BYTES_V1,
             "Failed to get native custody state",
-        )?;
+        )
+        .map_err(|error| {
+            if !norito::core::decode_limits_active()
+                && response.body().len() <= MAX_STREAM_TOKEN_CUSTODY_PROOF_BYTES_V1
+                && let Some(unavailable) = unavailable_custody_response(&response)
+            {
+                error.wrap_err(unavailable)
+            } else {
+                error
+            }
+        })?;
         let proof = StreamTokenCustodyProofV1::decode_frame(body)?;
         let verified = proof.verify(
             self.network_id,
@@ -247,7 +467,7 @@ impl Client {
             block,
         )?;
         self.ensure_activation_evidence_deadline()?;
-        Ok(verified)
+        Ok((verified, response.into_body()))
     }
 
     fn read_provider_discovery_frame(
@@ -283,7 +503,17 @@ impl Client {
             StatusCode::OK,
             MAX_PROVIDER_DISCOVERY_BYTES_V1,
             "Failed to get provider discovery",
-        )?;
+        )
+        .map_err(|error| {
+            if !norito::core::decode_limits_active()
+                && response.body().len() <= MAX_PROVIDER_DISCOVERY_BYTES_V1
+                && ProviderDiscoveryUnavailable::matches(&response)
+            {
+                error.wrap_err(ProviderDiscoveryUnavailable)
+            } else {
+                error
+            }
+        })?;
         ProviderDiscoveryProofV1::decode_frame(body).map_err(Into::into)
     }
 
@@ -327,7 +557,7 @@ impl Client {
         if response.status() != StatusCode::OK {
             let failure = Self::decode_finality_attestation_failure(
                 &response,
-                1,
+                Some(1),
                 challenge,
                 expected_node,
                 self.network_id,
@@ -373,13 +603,48 @@ impl Client {
         expected_node: &iroha_model_base::peer::PeerId,
         expected_scope: iroha_data_model::block::consensus::SumeragiRootScope,
     ) -> Result<AuthenticatedFinalityAttestation> {
+        self.read_sumeragi_finality_attestation(
+            Some(height),
+            challenge,
+            expected_node,
+            expected_scope,
+        )
+    }
+
+    /// Authenticate the selected validator's signed durable tip at capture time.
+    /// The caller independently verifies its chain and quorum against its original genesis.
+    ///
+    /// # Errors
+    /// Rejects transport, deadlines, malformed proofs and incorrect scope, peer, network or challenge.
+    pub fn get_latest_sumeragi_finality_attestation(
+        &self,
+        challenge: [u8; 32],
+        expected_node: &iroha_model_base::peer::PeerId,
+        expected_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    ) -> Result<AuthenticatedFinalityAttestation> {
+        self.read_sumeragi_finality_attestation(None, challenge, expected_node, expected_scope)
+    }
+
+    fn read_sumeragi_finality_attestation(
+        &self,
+        height: Option<NonZeroU64>,
+        challenge: [u8; 32],
+        expected_node: &iroha_model_base::peer::PeerId,
+        expected_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    ) -> Result<AuthenticatedFinalityAttestation> {
         if challenge == [0; 32] {
             return Err(eyre!("finality challenge must be nonzero"));
         }
         self.ensure_data_model_compatibility()?;
-        let path = iroha_torii_shared::route_catalog::sumeragi::BRIDGE_FINALITY_ATTESTATION
-            .path()
-            .replace("{height}", &height.get().to_string());
+        use iroha_torii_shared::route_catalog::sumeragi;
+        let path = match height {
+            Some(height) => sumeragi::BRIDGE_FINALITY_ATTESTATION
+                .path()
+                .replace("{height}", &height.to_string()),
+            None => sumeragi::BRIDGE_FINALITY_ATTESTATION_LATEST
+                .path()
+                .to_owned(),
+        };
         let response = self.send_activation_evidence_read(
             &path,
             SUMERAGI_FINALITY_RESPONSE_MAX_BYTES,
@@ -387,9 +652,15 @@ impl Client {
             ActivationEvidenceReadAuth::Public,
         )?;
         if response.status() != StatusCode::OK {
+            if height.is_none() && norito::core::decode_limits_active() {
+                return Err(eyre!(
+                    "durable-tip attestation unavailable (HTTP {})",
+                    response.status()
+                ));
+            }
             let failure = Self::decode_finality_attestation_failure(
                 &response,
-                height.get(),
+                height.map(NonZeroU64::get),
                 challenge,
                 expected_node,
                 self.network_id,
@@ -397,7 +668,7 @@ impl Client {
             if let Some(progress) = failure.tip_mismatch {
                 return Err(BridgeFinalityAttestationTipMismatch::from_response(
                     progress,
-                    height,
+                    NonZeroU64::new(failure.height).ok_or_else(|| eyre!("zero failure height"))?,
                     challenge,
                     expected_node,
                     self.network_id,
@@ -419,7 +690,7 @@ impl Client {
         if attestation.body.challenge != challenge
             || attestation.body.node_id != *expected_node
             || attestation.body.network_id != self.network_id
-            || attestation.body.status.committed_height != height.get()
+            || height.is_some_and(|height| attestation.body.status.committed_height != height.get())
         {
             return Err(eyre!(
                 "current finality attestation differs from exact request bindings"
@@ -443,6 +714,20 @@ impl Client {
         height: NonZeroU64,
         expected_scope: iroha_data_model::block::consensus::SumeragiRootScope,
     ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
+        self.read_sumeragi_finality_proof_response(height, expected_scope)?
+            .decode_checked()
+    }
+
+    /// Fetch bounded finality evidence for the selected height and root scope. The response
+    /// retains the request deadline for structural decoding or contiguous verification.
+    ///
+    /// # Errors
+    /// Original compatibility, deadline or bounded transport failure.
+    pub fn read_sumeragi_finality_proof_response(
+        &self,
+        height: NonZeroU64,
+        expected_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    ) -> Result<SumeragiFinalityProofResponse> {
         self.ensure_data_model_compatibility()?;
         let path = iroha_torii_shared::route_catalog::sumeragi::BRIDGE_FINALITY
             .path()
@@ -453,7 +738,12 @@ impl Client {
             None,
             ActivationEvidenceReadAuth::Public,
         )?;
-        self.decode_sumeragi_finality_proof_response(&response, height, expected_scope)
+        Ok(SumeragiFinalityProofResponse {
+            client: self.clone(),
+            response,
+            height,
+            scope: expected_scope,
+        })
     }
 
     /// Fetch the same structurally checked proof using this context's async transport.
@@ -502,29 +792,6 @@ impl Client {
             height,
             scope: expected_scope,
         })
-    }
-
-    /// One height, scope and bounded canonical-codec gate for either transport capability.
-    fn decode_sumeragi_finality_proof_response(
-        &self,
-        response: &Response<Vec<u8>>,
-        height: NonZeroU64,
-        expected_scope: iroha_data_model::block::consensus::SumeragiRootScope,
-    ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
-        let proof: iroha_data_model::sumeragi_finality::SumeragiFinalityProof =
-            Self::decode_canonical_norito_response(
-                response,
-                SUMERAGI_FINALITY_RESPONSE_MAX_BYTES,
-                "sumeragi.finality_proof.read",
-            )?;
-        if proof.height() != height.get() {
-            return Err(eyre!(
-                "current finality proof differs from requested height"
-            ));
-        }
-        proof.decode_checked(expected_scope.into())?;
-        self.ensure_activation_evidence_deadline()?;
-        Ok(proof)
     }
 
     /// Fetch 1 to 64 consecutive canonical full proofs under this client's original deadline.
@@ -759,11 +1026,8 @@ impl Client {
         height: NonZeroU64,
         verifier: &mut iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier,
     ) -> Result<iroha_data_model::sumeragi_finality::SumeragiFinalityProof> {
-        let proof = self.get_sumeragi_finality_proof(height, verifier.root_scope())?;
-        let mut candidate = verifier.clone();
-        candidate.verify(&proof)?;
-        self.ensure_activation_evidence_deadline()?;
-        *verifier = candidate;
-        Ok(proof)
+        self.read_sumeragi_finality_proof_response(height, verifier.root_scope())?
+            .verify_next(verifier)
+            .map(|(proof, _)| proof)
     }
 }

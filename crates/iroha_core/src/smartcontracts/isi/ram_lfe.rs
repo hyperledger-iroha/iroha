@@ -344,8 +344,11 @@ mod tests {
         zk::{BackendTag, OpenVerifyEnvelope},
     };
     use std::str::FromStr as _;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("RAM-LFE fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("RAM-LFE fixture key generation should succeed")
     }
     fn checked_account_id() -> AccountId {
         AccountId::new(checked_keypair().public_key().clone())
@@ -362,8 +365,11 @@ mod tests {
         }
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
     }
     #[test]
     fn unavailable_proof_policy_and_receipt_reject_before_parameter_or_proof_work() {
@@ -556,7 +562,6 @@ mod tests {
             verifying_key_bytes: b"ram-lfe-proof-vk".to_vec(),
         }
     }
-    #[cfg(feature = "zk-stark")]
     #[test]
     fn unavailable_execution_relation_rejects_a_valid_unrelated_native_proof() {
         let fixture = crate::zk::test_utils::stark_public_binding_fixture_envelope();

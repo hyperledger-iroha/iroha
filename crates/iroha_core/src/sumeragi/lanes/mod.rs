@@ -11,11 +11,8 @@ pub(crate) mod custody;
 
 /// Authentication of original lane certificates and reproduced admission evidence.
 pub mod evidence;
-/// The executor of a lane instance.
 pub mod executor;
-/// The global chain as lane instances use it: applied tip, anchors, checks and the queue.
 pub mod global;
-/// The global chain's merge of certified lane blocks.
 pub mod merge;
 mod proposal_reads;
 pub use proposal_reads::ProposalReadScope;
@@ -28,7 +25,6 @@ pub mod registry;
 pub mod routing;
 /// The node's lane instances.
 pub mod runner;
-/// The lane step of a global block: frontiers, samples, lifecycle and autoscale.
 pub mod step;
 /// The durable block store of a lane instance.
 pub mod store;
@@ -885,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_ballot_lane_admission_retains_unavailable_without_a_verdict() {
+    fn a_lane_batch_that_carries_an_anonymous_ballot_is_refused() {
         let record = record(Some(9));
         let config = lane_height_config(&record).expect("configuration");
         let chain = LaneChainView::default();
@@ -898,11 +894,13 @@ mod tests {
         let checks = global::StatelessChecks::new(crate::unit_test_support::synthetic_network_id(
             "anonymous representation",
         ));
-        assert!(
-            matches!(admit(&record, &anchors(), &chain, &checks, &config, &bytes),
-            Err(AdmissionAttemptError::ResourceDeferred(reason))
-                if reason.reason() == ivm::error::ExecutionDeferral::VerifierInitializationUnavailable)
-        );
+        // Ballots execute only on the global chain: the lane's admission is a verdict.
+        assert!(matches!(
+            admit(&record, &anchors(), &chain, &checks, &config, &bytes),
+            Err(AdmissionAttemptError::Rejected(
+                AdmissionError::Transaction { index: 0, .. }
+            ))
+        ));
         assert!(chain.recent.is_empty());
     }
 

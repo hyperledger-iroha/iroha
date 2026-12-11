@@ -1,4 +1,5 @@
 use ivm::{IvmCache, ProgramMetadata, encoding};
+use ivm_abi::error::VmTrap;
 #[test]
 fn artifact_predecode_uses_header_version() {
     let mut cache = IvmCache::new(2);
@@ -6,7 +7,6 @@ fn artifact_predecode_uses_header_version() {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     };
@@ -32,7 +32,6 @@ fn artifact_predecode_rejects_retired_header() {
         version_major: 1,
         version_minor: 0,
         mode: 0,
-        vector_length: 0,
         max_cycles: 0,
         abi_version: 1,
     }
@@ -43,17 +42,17 @@ fn artifact_predecode_rejects_retired_header() {
         .expect_err("retired header must reject");
     assert!(match (
         &(err),
-        &(ivm::VMError::UnsupportedProgramVersion { major: 1, minor: 0 })
+        &(ivm::VMError::Trap(VmTrap::UnsupportedProgramVersion { major: 1, minor: 0 }))
     ) {
         (
-            ivm::VMError::UnsupportedProgramVersion {
+            ivm::VMError::Trap(VmTrap::UnsupportedProgramVersion {
                 major: actual_field_0,
                 minor: actual_field_1,
-            },
-            ivm::VMError::UnsupportedProgramVersion {
+            }),
+            ivm::VMError::Trap(VmTrap::UnsupportedProgramVersion {
                 major: expected_field_0,
                 minor: expected_field_1,
-            },
+            }),
         ) => actual_field_0 == expected_field_0 && actual_field_1 == expected_field_1,
         _ => false,
     });

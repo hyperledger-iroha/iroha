@@ -160,6 +160,10 @@ impl MusubiProviderAttestationSignerQualificationV1 {
 pub fn musubi_provider_attestation_controller_policy_digest_v1(
     authority: &AccountId,
 ) -> Result<[u8; 32], MusubiProviderAttestationSignerBindingErrorV1> {
+    // TODO(account-id cutover): delete this digest and its domain; the
+    // qualification names the completion signer's `AccountId`, compared byte
+    // for byte with the completion evidence's signer, because the ID already
+    // commits to the controller (`specs/account_id_commitment.md` section 6.2).
     let digest = domain_hash_norito(CONTROLLER_POLICY_DIGEST_DOMAIN_V1, authority.controller())
         .ok_or(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification)?;
     if digest == [0; 32] {
@@ -891,6 +895,22 @@ pub trait MusubiProviderAttestationInventoryReaderV1: Send + Sync + 'static {
             MusubiProviderAttestationInventoryErrorV1,
         >,
     >;
+    /// Read one exact entry from an already-admitted blocking worker.
+    ///
+    /// The worker retains its query permit and decoder across this call. Native file readers
+    /// can perform the bounded read on that worker. Asynchronous adapters use their normal
+    /// authenticated request and the supplied runtime.
+    fn get_on_blocking_worker(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        scope: &MusubiProviderAttestationInventoryScopeV1,
+        key: MusubiProviderBundleAttestationKeyV1,
+    ) -> Result<
+        Option<MusubiProviderAttestationInventoryReadbackV1>,
+        MusubiProviderAttestationInventoryErrorV1,
+    > {
+        runtime.block_on(self.get(scope, key))
+    }
     /// Read the complete bounded provider-sorted inventory for one scope.
     fn inventory<'a>(
         &'a self,

@@ -394,7 +394,7 @@ struct Session {
     // Canonical approval-preimage relay binding derived from the raw relay token.
     relay_auth_hash: Mutex<Option<[u8; 32]>>,
     // Application public key committed by the canonical registration SID.
-    expected_app_pk: Mutex<Option<[u8; 32]>>,
+    expected_app_pk: Mutex<Option<proto::AppPublicKey>>,
     // Whether this session was created locally or learned from P2P.
     origin: SessionOrigin,
     // Absolute validity ceiling advertised by the peer session claim. Local
@@ -443,7 +443,7 @@ enum SessionOrigin {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenBinding {
-    app_pk: [u8; 32],
+    app_pk: proto::AppPublicKey,
     constraints: proto::Constraints,
 }
 impl SessionOrigin {
@@ -871,7 +871,7 @@ impl Bus {
     pub async fn register_tokens(
         &self,
         sid: Sid,
-        app_pk: [u8; 32],
+        app_pk: proto::AppPublicKey,
         nonce: [u8; 16],
         SessionTokens {
             app: token_app,
@@ -880,7 +880,9 @@ impl Bus {
             relay: token_relay,
         }: SessionTokens,
     ) -> Result<(), RegisterSessionError> {
-        if connect_sdk::derive_session_id(&self.network_id, &app_pk, &nonce) != sid {
+        if connect_sdk::validate_app_public_key(&app_pk).is_err()
+            || connect_sdk::derive_session_id(&self.network_id, &app_pk, &nonce) != sid
+        {
             return Err(RegisterSessionError::InvalidIdentity);
         }
         let app_hash = connect_sdk::token_auth_hash(connect_sdk::TokenKind::App, &sid, &token_app);
@@ -1560,7 +1562,7 @@ impl Bus {
                     }
                 }
                 proto::ConnectControlV1::Approve {
-                    wallet_pk,
+                    wallet_ct,
                     account_id,
                     permissions,
                     proof,
@@ -1630,6 +1632,11 @@ impl Bus {
                             return;
                         }
                     };
+                    // TODO(account-id cutover): the signed `Approve` frame carries
+                    // `account_public_key` after `account_id`
+                    // (`specs/account_id_commitment.md` section 6.4), bound with
+                    // `AccountId::bind_signer_key` before the wallet signature is
+                    // verified. Until then the ID embeds its key.
                     let Some(signatory) = account.try_signatory() else {
                         drop(approved);
                         warn!(sid = ?hex::encode(frame.sid), "connect: rejecting approval for a multisig account without a typed intent");
@@ -1647,7 +1654,7 @@ impl Bus {
                         &open_binding.constraints,
                         &frame.sid,
                         &open_binding.app_pk,
-                        wallet_pk,
+                        wallet_ct,
                         account_id,
                         permissions.as_ref(),
                         proof.as_ref(),
@@ -1918,8 +1925,9 @@ impl Bus {
             );
             return;
         }
-        if connect_sdk::derive_session_id(&claim.network_id, &claim.app_pk, &claim.nonce)
-            != claim.sid
+        if connect_sdk::validate_app_public_key(&claim.app_pk).is_err()
+            || connect_sdk::derive_session_id(&claim.network_id, &claim.app_pk, &claim.nonce)
+                != claim.sid
         {
             self.shared
                 .p2p_session_claim_conflicts_total
@@ -2446,6 +2454,12 @@ async fn handle_ws_inner(
                                 .relay_from_role_for_session(&bound_session, role, frame)
                                 .await
                             {
+                                // A refusal that terminated the session queued its terminal
+                                // Close for this endpoint; the writer half sends it and stops,
+                                // which ends both halves. Breaking here at once would drop the
+                                // writer first. A refusal that queued nothing ends after the
+                                // same bound.
+                                tokio::time::sleep(send_timeout).await;
                                 break;
                             }
                         }

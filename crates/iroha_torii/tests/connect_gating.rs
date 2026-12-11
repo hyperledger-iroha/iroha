@@ -1,13 +1,13 @@
 //! Verify that Connect routes are stable while runtime configuration controls availability.
+use crate::fixtures;
 use axum::http::{Request, StatusCode, Uri};
 use iroha_config::{base::WithOrigin, parameters::actual as A};
 use iroha_core::{kiso::KisoHandle, prelude::World, query::store::LiveQueryStore, queue::Queue};
 use iroha_data_model::NetworkId;
 use iroha_primitives::addr::socket_addr;
-use nonzero_ext::nonzero;
+use iroha_primitives::nonzero;
 use std::sync::Arc;
 use tower::ServiceExt;
-use crate::fixtures;
 /// The network of the signed genesis `build_torii` applied and bound into `cfg`.
 fn connect_network_id(cfg: &iroha_config::parameters::actual::Root) -> NetworkId {
     NetworkId::from_genesis_hash(cfg.genesis.expected_hash)
@@ -170,7 +170,8 @@ fn connect_session_request_body(
 ) -> (String, String) {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     let network_id = connect_network_id(cfg);
-    let app_pk = [seed; 32];
+    let mut app_pk = [1; 1184];
+    app_pk[1183] = seed;
     let nonce = [seed.wrapping_add(1); 16];
     let sid = iroha_torii_shared::connect_sdk::derive_session_id(&network_id, &app_pk, &nonce);
     let sid_b64 = B64.encode(sid);
@@ -373,8 +374,11 @@ async fn wait_for_connect_relay_p2p_attachment(
     }
     false
 }
+/// Ed25519, because this key is also the streaming identity, which signs `KeyUpdate` frames
+/// and must be Ed25519 whatever the default signing algorithm is.
 fn checked_connect_key_fixture() -> iroha_crypto::KeyPair {
-    iroha_crypto::KeyPair::try_random().expect("generate checked connect fixture keypair")
+    iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("generate checked connect fixture keypair")
 }
 fn checked_connect_transport_key_fixture() -> iroha_crypto::KeyPair {
     iroha_crypto::KeyPair::try_from_seed(

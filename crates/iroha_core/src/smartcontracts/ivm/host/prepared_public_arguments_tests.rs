@@ -17,7 +17,8 @@ seiyaku PreparedArguments { permission Invoke;
 ",
         )
         .expect("compile parameterized contract");
-    let metadata = ivm::ProgramMetadata::parse(&program).expect("parse contract metadata");
+    let metadata =
+        crate::ivm_test_support::parse_declared(&program).expect("parse contract metadata");
     let schema = metadata
         .contract_interface
         .as_ref()
@@ -43,7 +44,11 @@ seiyaku PreparedArguments { permission Invoke;
         Some(prepared.clone()),
     );
     let mut vm = IVM::new(100_000);
-    vm.load_program(&program).expect("load table ABI contract");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load table ABI contract");
     let descriptor = metadata
         .contract_interface
         .as_ref()
@@ -69,11 +74,22 @@ seiyaku PreparedArguments { permission Invoke;
     assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
 
     let mut unpaid = IVM::new(100_000);
-    unpaid.load_program(&program).unwrap();
+    unpaid
+        .load_program_for_profile(
+            &program,
+            crate::ivm_test_support::declared_profile(&program),
+        )
+        .unwrap();
     unpaid.set_program_counter(entry_pc).unwrap();
     assert!(matches!(
-        (&(unpaid.run_with_host(&mut host)), &(VMError::DecodeError)),
-        (Err(VMError::DecodeError), VMError::DecodeError)
+        (
+            &(unpaid.run_with_host(&mut host)),
+            &(VMError::Trap(ivm_abi::error::VmTrap::DecodeError))
+        ),
+        (
+            Err(VMError::Trap(ivm_abi::error::VmTrap::DecodeError)),
+            VMError::Trap(ivm_abi::error::VmTrap::DecodeError)
+        )
     ));
     assert!(unpaid.call_result_word_count().is_err());
     assert_eq!(ivm::argument_record_decode_count(), 1);
@@ -94,7 +110,7 @@ seiyaku PreparedArgumentEventProbe {
 ",
         )
         .expect("compile parameter-consuming root probe");
-    let metadata = ivm::ProgramMetadata::parse(&program).expect("parse root probe");
+    let metadata = crate::ivm_test_support::parse_declared(&program).expect("parse root probe");
     let descriptor = metadata
         .contract_interface
         .as_ref()
@@ -129,8 +145,11 @@ seiyaku PreparedArgumentEventProbe {
         "the event context must not replace the original prepared argument owner"
     );
     let mut vm = IVM::new(100_000);
-    vm.load_program(&program)
-        .expect("load parameter-consuming root");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load parameter-consuming root");
     vm.set_program_counter(metadata.prefix_len() as u64 + descriptor.entry_pc)
         .expect("seek actual root entrypoint");
     prepared
@@ -147,7 +166,7 @@ seiyaku PreparedArgumentEventProbe {
     let name_ptr = store_tlv(&mut event_vm, PointerType::Name, &norito_blob(&name));
     event_vm.set_register(10, name_ptr);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &event_vm)
+        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, event_vm.syscall_quote())
         .expect("quote actual firing event");
     let gas = host
         .syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &mut event_vm)
@@ -190,14 +209,17 @@ seiyaku PreparedArgumentEventProbe {
     let name_ptr = store_tlv(&mut absent_vm, PointerType::Name, &norito_blob(&name));
     absent_vm.set_register(10, name_ptr);
     record_only_host
-        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &absent_vm)
+        .prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, absent_vm.syscall_quote())
         .expect("quote missing event");
     assert!(matches!(
         (
             &(record_only_host.syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &mut absent_vm)),
-            &(VMError::PermissionDenied)
+            &(VMError::Trap(ivm_abi::error::VmTrap::PermissionDenied))
         ),
-        (Err(VMError::PermissionDenied), VMError::PermissionDenied)
+        (
+            Err(VMError::Trap(ivm_abi::error::VmTrap::PermissionDenied)),
+            VMError::Trap(ivm_abi::error::VmTrap::PermissionDenied)
+        )
     ));
     assert_eq!(ivm::argument_record_decode_count(), 1);
 }

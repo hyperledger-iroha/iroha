@@ -105,8 +105,10 @@ use iroha_model_base::chain::ChainId;
 const MAX_PROPOSAL_BYTES: usize = 64 * 1024 * 1024;
 
 mod amx_initialization;
+mod archive_prefix;
 pub(in crate::sumeragi) mod artifacts;
 mod native_acquisition;
+pub(crate) use archive_prefix::{ArchiveCapturePrefix, ArchivePrefixPoint};
 mod successor_context;
 pub(crate) use successor_context::SuccessorContextPreparation;
 mod prefix_checkpoints;
@@ -121,11 +123,19 @@ mod query_reader;
 pub(crate) use query_reader::{
     QueryCertifiedChain, native_finality_authority_bytes, native_finality_source_control_bytes,
 };
+mod current_cut;
+mod portable_resume;
 mod query_projection;
 pub(crate) use amx_initialization::AmxChainInitialization;
+pub use current_cut::{CurrentCertifiedCut, CurrentCutSourceLimits, read_current_certified_cut};
 pub(crate) use native_acquisition::NativeCarrierAcquisition;
+pub(crate) use portable_resume::{portable_checkpoint_for_state, portable_proof_source};
+mod identity;
+pub(crate) use identity::committed_identity;
 pub(crate) use prefix_checkpoints::{FinalityPrefixCheckpoints, PrefixCheckpoint};
-use query_projection::{CertificateSource, CheckedFrameRef, ParentProjection, PrefixRef};
+use query_projection::{
+    CertificateSource, CheckedFrameRef, ParentProjection, PrefixRef, ProjectedCertificateSource,
+};
 mod terminal_selection;
 pub(crate) use artifacts::PrefixArtifacts;
 pub(super) use artifacts::{PrefixArtifactsError, PrefixArtifactsRead};
@@ -1414,6 +1424,85 @@ struct VerifiedPrefix {
     proof_source: Option<Hash>,
 }
 
+/// A retained [`VerifiedPrefix`], reusable by a later fresh reader of the same chain.
+///
+/// The cursor is process-local and in-memory only; it is never serialized, accepted from a peer
+/// or treated as finality authority. A reader accepts it only for its own chain instance and root
+/// scope, and only while its own view still holds the cursor's tip block at that height. The
+/// bounded per-operation epoch validation scope is never carried over.
+struct CertifiedPrefixCursor {
+    instance: Hash32,
+    root_scope: SumeragiRootScope,
+    prefix: VerifiedPrefix,
+}
+
+impl CertifiedPrefixCursor {
+    /// Height of the last certificate this cursor verified.
+    fn tip_height(&self) -> u64 {
+        self.prefix.tip.height()
+    }
+
+    /// Block hash of the last certificate this cursor verified.
+    fn tip_block_hash(&self) -> HashOf<IrohaHeader> {
+        self.prefix.tip.block_hash()
+    }
+
+    /// An independent copy that a caller can keep while a reader advances the original.
+    ///
+    /// Only an ordinary transient prefix is copied; the copy's epoch validation scope is empty.
+    fn duplicate(&self) -> Option<Self> {
+        let PrefixAuthority::Transient(authority) = &self.prefix.authority else {
+            return None;
+        };
+        if self.prefix.proof_source.is_some() {
+            return None;
+        }
+        Some(Self {
+            instance: self.instance,
+            root_scope: self.root_scope,
+            prefix: VerifiedPrefix {
+                tip: self.prefix.tip.clone(),
+                schedule: self.prefix.schedule.clone(),
+                authority: PrefixAuthority::Transient(Arc::clone(authority)),
+                validation: EpochValidationScope::new(),
+                proof_source: None,
+            },
+        })
+    }
+}
+
+impl core::fmt::Debug for CertifiedPrefixCursor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CertifiedPrefixCursor")
+            .field("tip_height", &self.tip_height())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Recently verified prefixes shared by fresh readers of immutable State views.
+///
+/// A reader that must (re)start its cursor otherwise verifies every certificate from signed
+/// genesis, so callers that open one reader per request (signer finality, provider admission,
+/// publisher source authorization, finalized archive capture) pay a cost that grows with the
+/// chain. Such a reader instead resumes from the highest retained prefix strictly below its target
+/// whose tip is still its own view's block at that height; every later height is verified under
+/// the exact BLS quorum of its committee as before. Entries are process-local and in-memory only,
+/// never serialized or accepted from a peer, and never carry an epoch validation scope.
+static SHARED_PREFIXES: std::sync::Mutex<Vec<CertifiedPrefixCursor>> =
+    std::sync::Mutex::new(Vec::new());
+/// Retained shared prefixes per chain instance and root scope.
+const SHARED_PREFIXES_PER_CHAIN: usize = 4;
+/// Retained shared prefixes across every chain instance in this process.
+const SHARED_PREFIXES_TOTAL: usize = 16;
+// Test chains repeat their genesis, so sharing is opt-in per test thread: every other test keeps
+// counting its reads from signed genesis. Dependent crates' test builds reach these chains through
+// `iroha-core-tests` rather than `cfg(test)`, so the opt-in covers them too; otherwise one test's
+// fixture-selected runtime would leak into a later chain that repeats its genesis.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+std::thread_local! {
+    static SHARE_PREFIXES_IN_TEST: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 // This constant-size, ordered, certificate-inclusive local source fence is never
 // serialized, persisted or accepted as finality authority. The sole native verifier
 // authenticates each appended receipt; fresh source bytes only govern cursor reuse.
@@ -1472,9 +1561,17 @@ fn check_projected_result_scope(
     frame: &CheckedFrameRef<'_>,
     root_scope: SumeragiRootScope,
 ) -> Result<(), ChainReadError> {
-    if root_scope != SumeragiRootScope::Global && frame.active_result {
+    check_result_scope_identity(frame.parent.height, frame.active_result, root_scope)
+}
+
+fn check_result_scope_identity(
+    height: u64,
+    active_result: bool,
+    root_scope: SumeragiRootScope,
+) -> Result<(), ChainReadError> {
+    if root_scope != SumeragiRootScope::Global && active_result {
         return Err(ChainReadError::Malformed {
-            height: frame.parent.height,
+            height,
             reason: CertifiedResultError::ActiveOutsideGlobal.to_string(),
         });
     }
@@ -1734,23 +1831,6 @@ impl PrefixVerifierContext {
         })
     }
 
-    /// Authenticate an offered original against this independently executed block.
-    /// All local-certificate and consensus-carried parent participation paths use
-    /// this same complete relation; availability remains independently verified
-    /// by the full certificate readers and the original Native execution tip.
-    fn verify_commit_qc_original(
-        &self,
-        committed: &CommittedBlock,
-        authority: AuthorityRef<'_>,
-        commit_qc: &Qc,
-    ) -> Result<(), ChainReadError> {
-        self.verify_commit_qc_source(
-            &CheckedFrameRef::from_original(committed),
-            authority,
-            commit_qc,
-        )
-    }
-
     fn verify_commit_qc_source(
         &self,
         frame: &CheckedFrameRef<'_>,
@@ -1763,17 +1843,38 @@ impl PrefixVerifierContext {
             height,
             reason: "genesis alone has no parent service CommitQC".into(),
         })?;
+        self.verify_commit_qc_identity(
+            height,
+            header,
+            frame.parent.core_hash,
+            frame.parent.result,
+            authority,
+            commit_qc,
+        )
+    }
+
+    // Shared original QC predicate. Callers first authenticate their sealed source and scope;
+    // this lends no body/result projection constructor and never supplies its own authority.
+    fn verify_commit_qc_identity(
+        &self,
+        height: u64,
+        header: &BlockHeader,
+        core_hash: Hash32,
+        result: Hash32,
+        authority: AuthorityRef<'_>,
+        commit_qc: &Qc,
+    ) -> Result<(), ChainReadError> {
         if header.epoch != authority.epoch
             || commit_qc.epoch != authority.epoch
             || height < authority.material.authorization.first_height
             || height > authority.material.authorization.last_height
             || commit_qc.kind != VoteKind::Commit
             || commit_qc.height != height
-            || commit_qc.block_hash != frame.parent.core_hash
+            || commit_qc.block_hash != core_hash
         {
             return Err(ChainReadError::HeaderMismatch { height });
         }
-        if commit_qc.result != frame.parent.result {
+        if commit_qc.result != result {
             return Err(ChainReadError::ResultMismatch { height });
         }
         if header.instance != self.instance || commit_qc.instance != self.instance {
@@ -1928,9 +2029,22 @@ fn verify_projected_boundary_source(
     parent: &ParentProjection,
     authority: AuthorityRef<'_>,
 ) -> Result<(), ChainReadError> {
-    let height = certified.parent.height;
+    verify_boundary_context(
+        certified.parent.height,
+        certified.schedule,
+        parent,
+        authority,
+    )
+}
+
+fn verify_boundary_context(
+    height: u64,
+    schedule: &schedule::ScheduleOutcome,
+    parent: &ParentProjection,
+    authority: AuthorityRef<'_>,
+) -> Result<(), ChainReadError> {
     let malformed = |reason: String| ChainReadError::Committee { height, reason };
-    if let Some(boundary) = &certified.schedule.boundary {
+    if let Some(boundary) = &schedule.boundary {
         if boundary.selection_anchor != parent.iroha_hash {
             return Err(malformed(
                 "boundary selection anchor differs from certified parent".into(),
@@ -2040,9 +2154,16 @@ fn verify_availability_source(
         norito::decode_canonical(certificate.availability())
     })
     .map_err(|error| verification_codec_error(height, error))?;
-    if let CertificateSource::Projected { payload, .. } = source {
-        let payload = payload
+    if let CertificateSource::Projected(source) = source {
+        let payload = source
+            .payload
             .ok_or_else(|| malformed("projected source omits its original payload".into()))?;
+        if source.admit_payload {
+            // The current-cut projection retains the original State reader's
+            // logical payload admission at the same verifier position. Exact
+            // physical bytes were already captured before the body retired.
+            admit_scratch(header.payload_len as usize).map_err(VerificationReadError::Deferred)?;
+        }
         return iroha_data_model::sumeragi_finality::verify_payload_availability_with_admission(
             header.instance,
             config,
@@ -3041,6 +3162,7 @@ pub struct CertifiedChain<'v, V: StateReadOnly + ?Sized> {
     terminal_probe: parking_lot::Mutex<Option<TerminalProbe<'v>>>,
     // Only the scoped portable producer enables original canonical-byte capture.
     proof_source_genesis: Option<(u64, Hash)>,
+    publish_signer_prefixes: bool,
     // Only AMX transfers its actual constructor acquisition into this same reader. The
     // genesis body/control lives above; raw bytes and original source retire here after
     // the prefix/terminal graphs at the caller's existing scoped chain drop.
@@ -3107,6 +3229,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             #[cfg(test)]
             terminal_probe: parking_lot::Mutex::new(None),
             proof_source_genesis: None,
+            publish_signer_prefixes: false,
             amx_genesis_authentication: None,
             amx_genesis_source: None,
         }
@@ -3236,6 +3359,51 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         self.proof_source_genesis = self.genesis.canonical_wire_identity().ok();
     }
 
+    /// Verify the source from genesis while publishing the ordinary walk's completed cursors.
+    pub(crate) fn enable_signer_source_cut(&mut self) {
+        self.publish_signer_prefixes = self.shares_prefixes();
+        self.enable_proof_source_cut();
+    }
+
+    /// Whether an already authenticated walk on this view would leave the shared cursor order
+    /// unchanged. The cursors affect the decoder work of later ordinary readers. This is a
+    /// scheduling check and supplies no evidence of finality or source integrity.
+    #[must_use]
+    pub fn shared_history_is_current(&self, first: u64, through: u64) -> bool {
+        if !self.shares_prefixes() {
+            return true;
+        }
+        let ChainSource::State(view) = &self.source else {
+            return false;
+        };
+        let start = first
+            .max(2)
+            .max(through.saturating_sub(SHARED_PREFIXES_PER_CHAIN as u64 - 1));
+        let shared = SHARED_PREFIXES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut newest = shared.iter().rev();
+        let hashes = view.block_hashes();
+        (start..=through).rev().all(|height| {
+            newest.next().is_some_and(|cursor| {
+                cursor.instance == self.instance
+                    && cursor.root_scope == self.root_scope
+                    && cursor.tip_height() == height
+                    && usize::try_from(height - 1)
+                        .ok()
+                        .and_then(|index| hashes.get(index))
+                        == Some(&cursor.tip_block_hash())
+            })
+        })
+    }
+
+    pub(super) fn proof_source_view(&self) -> Option<&V> {
+        match self.source {
+            ChainSource::State(view) => Some(view),
+            _ => None,
+        }
+    }
+
     /// Borrow the constant-size source fence from the genuine native prefix.
     /// This alone conveys no portable admission or continued source availability.
     pub(crate) fn proof_source_cut(&self) -> Option<(u64, Hash)> {
@@ -3289,11 +3457,16 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         let mut cursor = self.prefix.lock();
         self.prepare_certificate_prefix(&mut cursor, height)?;
         let prefix = cursor.as_mut().ok_or(ChainReadError::ForeignGenesis)?;
-        self.check_certificate_at_prefix(prefix, block, height)
+        let certified = self.check_certificate_at_prefix(prefix, block, height)?;
+        self.share_prefix(prefix);
+        Ok(certified)
     }
 
     // Initialize the same signed-genesis cursor before target/gap receipt slots are live.
     // The caller retains the lock across this stage and all subsequent verification.
+    // The sources are tried in the same order, each in its own frame: a complete prefix is
+    // over 23 KiB, and the signed-genesis decoder must not run above the return slots of the
+    // sources that were tried before it. A refusal leaves the caller's cursor unchanged.
     fn prepare_certificate_prefix(
         &self,
         cursor: &mut Option<VerifiedPrefix>,
@@ -3302,10 +3475,152 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         if cursor
             .as_ref()
             .is_none_or(|prefix| prefix.tip.height >= height)
+            && !self.install_shared_prefix_below(cursor, height)
+            && !self.install_portable_native_prefix(cursor, height)?
         {
-            *cursor = Some(self.genesis_prefix()?);
+            self.install_genesis_prefix(cursor)?;
         }
         Ok(())
+    }
+
+    // Whether a shared prefix below `height` replaced the cursor.
+    #[inline(never)]
+    fn install_shared_prefix_below(
+        &self,
+        cursor: &mut Option<VerifiedPrefix>,
+        height: u64,
+    ) -> bool {
+        let shared = self.shared_prefix_below(height);
+        let installed = shared.is_some();
+        if installed {
+            *cursor = shared;
+        }
+        installed
+    }
+
+    // Whether the portable checkpoint's native prefix replaced the cursor.
+    #[inline(never)]
+    fn install_portable_native_prefix(
+        &self,
+        cursor: &mut Option<VerifiedPrefix>,
+        height: u64,
+    ) -> Result<bool, ExecutionAttemptError<ChainReadError>> {
+        let portable = self.portable_native_prefix(height)?;
+        let installed = portable.is_some();
+        if installed {
+            *cursor = portable;
+        }
+        Ok(installed)
+    }
+
+    // The walk's last resort: authority derived from signed genesis alone.
+    #[inline(never)]
+    fn install_genesis_prefix(
+        &self,
+        cursor: &mut Option<VerifiedPrefix>,
+    ) -> Result<(), ExecutionAttemptError<ChainReadError>> {
+        *cursor = Some(self.genesis_prefix()?);
+        Ok(())
+    }
+
+    // Shared prefixes apply only to ordinary readers of one immutable State view.
+    fn shares_prefixes(&self) -> bool {
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        if !SHARE_PREFIXES_IN_TEST.get() {
+            return false;
+        }
+        matches!(self.source, ChainSource::State(_))
+            && self.terminal.is_none()
+            && self.proof_source_genesis.is_none()
+            && self.amx_genesis_source.is_none()
+    }
+
+    // The highest shared prefix strictly below `height` whose tip is this view's block there.
+    fn shared_prefix_below(&self, height: u64) -> Option<VerifiedPrefix> {
+        if !self.shares_prefixes() {
+            return None;
+        }
+        let ChainSource::State(view) = &self.source else {
+            return None;
+        };
+        let portable_floor = view
+            .kura()
+            .checkpoint_prefix_height()
+            .unwrap_or(GENESIS_HEIGHT);
+        let shared = SHARED_PREFIXES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        shared
+            .iter()
+            .filter(|cursor| {
+                cursor.instance == self.instance
+                    && cursor.root_scope == self.root_scope
+                    && cursor.tip_height() > portable_floor
+                    && cursor.tip_height() < height
+                    && usize::try_from(cursor.tip_height())
+                        .ok()
+                        .and_then(|tip| tip.checked_sub(1))
+                        .and_then(|index| view.block_hashes().get(index))
+                        .is_some_and(|hash| *hash == cursor.tip_block_hash())
+            })
+            .max_by_key(|cursor| cursor.tip_height())
+            .and_then(CertifiedPrefixCursor::duplicate)
+            .map(|cursor| cursor.prefix)
+    }
+
+    // Retain a copy of this ordinary reader's verified prefix for later fresh readers.
+    fn share_prefix(&self, prefix: &VerifiedPrefix) {
+        if !(self.publish_signer_prefixes
+            || (self.shares_prefixes() && prefix.proof_source.is_none()))
+            || prefix.tip.height() <= GENESIS_HEIGHT
+        {
+            return;
+        }
+        let PrefixAuthority::Transient(authority) = &prefix.authority else {
+            return;
+        };
+        let height = prefix.tip.height();
+        let mut shared = SHARED_PREFIXES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let same_chain = |cursor: &CertifiedPrefixCursor| {
+            cursor.instance == self.instance && cursor.root_scope == self.root_scope
+        };
+        // Order the bounded slots by last verified use. A recurring historical target must
+        // be able to retain its verified predecessor even while the live tip is advancing.
+        if let Some(index) = shared
+            .iter()
+            .position(|cursor| same_chain(cursor) && cursor.tip_height() == height)
+        {
+            if shared[index].tip_block_hash() == prefix.tip.block_hash() {
+                shared[index..].rotate_left(1);
+                return;
+            }
+            shared.remove(index);
+        } else if let Some(oldest) = shared
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, cursor)| same_chain(cursor))
+            .nth(SHARED_PREFIXES_PER_CHAIN - 1)
+            .map(|(index, _)| index)
+        {
+            shared.remove(oldest);
+        }
+        if shared.len() == SHARED_PREFIXES_TOTAL {
+            shared.remove(0);
+        }
+        shared.push(CertifiedPrefixCursor {
+            instance: self.instance,
+            root_scope: self.root_scope,
+            prefix: VerifiedPrefix {
+                tip: prefix.tip.clone(),
+                schedule: prefix.schedule.clone(),
+                authority: PrefixAuthority::Transient(Arc::clone(authority)),
+                validation: EpochValidationScope::new(),
+                proof_source: None,
+            },
+        });
     }
 
     // Genesis decoding has returned before these complete target and gap receipts exist.
@@ -3371,6 +3686,15 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             progress()?;
             return Ok(verified);
         }
+        // A portable checkpoint first joins its genuine full H+1 carrier. Re-reading that
+        // exact decision still checks the offered original certificate and availability.
+        if prefix.tip.height == height {
+            let certificate = self
+                .verification_context()
+                .prepare_retained_native_certificate(prefix, &committed)?;
+            progress()?;
+            return Ok(certificate.into_certified(committed));
+        }
         progress()?;
         let verified = self
             .verification_context()
@@ -3413,6 +3737,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                 .advance_prefix(prefix, next, None)?;
             progress()?;
         }
+        self.share_prefix(prefix);
         Ok(())
     }
 }

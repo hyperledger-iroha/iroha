@@ -7,7 +7,7 @@ fn compile(source: &str, scalar: bool) -> CompileOutput {
 fn compile_with_original_zeros(source: &str, scalar: bool, original_zeros: bool) -> CompileOutput {
     crate::session::run_with_compiler_stack(|| {
         let build = || {
-            CompilerSession::default()
+            CompilerSession::c10()
                 .build(CompileRequest {
                     source,
                     source_name: None,
@@ -72,7 +72,7 @@ fn pair(source: &str) -> (CompileOutput, CompileOutput) {
 }
 fn implementation_ir(source: &str, declaration: &str) -> ir::Function {
     crate::session::run_with_compiler_stack(|| {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         let parsed = session
             .parse_compilation_unit(CompileRequest {
                 source,
@@ -93,7 +93,7 @@ fn implementation_ir(source: &str, declaration: &str) -> ir::Function {
                 (function.name == declaration).then(|| entrypoint_ir_symbol_name(function))
             })
             .expect("original declaration");
-        let compiler = Compiler::new();
+        let compiler = Compiler::new_c10();
         let lowered = compiler.lower_typed_program(typed.clone(), None).unwrap();
         let ssa = compiler.construct_ssa_program(lowered).unwrap();
         let optimized = compiler.optimize_ssa_program(ssa).unwrap();
@@ -173,12 +173,7 @@ fn syscalls(words: &[u32]) -> Vec<u32> {
     words
         .iter()
         .copied()
-        .filter(|word| {
-            matches!(
-                instruction::wide::opcode(*word),
-                instruction::wide::system::SCALL | instruction::wide::system::SYSTEM
-            )
-        })
+        .filter(|word| instruction::wide::opcode(*word) == instruction::wide::system::SCALL)
         .collect()
 }
 fn no_spill_or_callee_save(function: &ir::Function) {
@@ -436,7 +431,7 @@ pub(super) fn split_spill(source: &str) {
         syscalls(&production),
         "every original typed, metered state and numeric consumer stays in exact order"
     );
-    let add = encoding::wide::encode_syscallx(syscalls::SYSCALL_INT_ADD);
+    let add = encoding::wide::encode_scall(syscalls::SYSCALL_INT_ADD);
     let saved_registers = plan
         .used_registers()
         .into_iter()
@@ -481,10 +476,10 @@ pub(super) fn split_spill(source: &str) {
             .iter()
             .enumerate()
             .filter_map(|(index, word)| {
-                let (opcode, destination, base, immediate) = encoding::wide::decode_mem(*word);
+                let (opcode, destination, base, displacement) = encoding::wide::decode_load(*word);
                 (opcode == instruction::wide::memory::LOAD64
                     && base == regalloc::SP_REG as u8
-                    && i16::from(immediate) == offset)
+                    && displacement == offset)
                     .then_some((index, destination))
             })
             .collect::<Vec<_>>();

@@ -9,8 +9,8 @@ use iroha_data_model::{
 };
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::topology::LaneId;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
-use norito::{core as norito_core, json};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
+use norito::json;
 use std::{collections::BTreeMap, fs, num::NonZeroU32, path::Path, time::Duration};
 use tempfile::tempdir;
 #[test]
@@ -84,7 +84,7 @@ fn lane_privacy_proof_attachment_roundtrips() -> Result<()> {
         .expect("one attachment is a valid bounded proof list");
     let norito_bytes = norito::to_bytes(&list)?;
     let archived = norito::from_bytes::<ProofAttachmentList>(&norito_bytes)?;
-    let decoded: ProofAttachmentList = norito_core::DeserializePayload::deserialize(archived);
+    let decoded: ProofAttachmentList = archived.deserialize();
     assert_eq!(decoded, list);
     let decoded_privacy = decoded
         .as_slice()
@@ -132,8 +132,8 @@ fn build_registry(
 }
 fn write_manifest(dir: &Path, alias: &str, include_privacy: bool) -> Result<()> {
     fs::create_dir_all(dir)?;
-    let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone()).to_string();
-    let bob_peer = PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+    let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone()).to_string();
+    let bob_peer = PeerId::from(BOB_KEYPAIR.public_key().clone()).to_string();
     let mut alice_binding = norito::json::native::Map::new();
     alice_binding.insert("validator".into(), ALICE_ID.to_string().into());
     alice_binding.insert("peer_id".into(), alice_peer.into());

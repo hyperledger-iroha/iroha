@@ -378,8 +378,14 @@ impl Function {
     fn coalesce_trivial_values(&mut self) -> Result<bool, String> {
         let mut aliases = projection_and_copy_aliases(self)?;
         let mut equivalence = ValueEquivalence::default();
-        for (destination, source) in &aliases {
-            equivalence.union(*destination, *source);
+        // Copy and projection aliases already point directly to their canonical
+        // source. Only Phi operands participate in the equivalence worklist.
+        for phi in self.blocks.iter().flat_map(|block| &block.phis) {
+            for input in &phi.inputs {
+                if let Some(&source) = aliases.get(&input.value) {
+                    equivalence.union(input.value, source);
+                }
+            }
         }
 
         let phi_locations = self
@@ -482,7 +488,9 @@ impl Function {
         if aliases.is_empty() {
             return Ok(false);
         }
-        compress_aliases(&mut aliases)?;
+        if removed_phis.contains(&true) {
+            compress_aliases(&mut aliases)?;
+        }
         let canonical = |value: Value| aliases.get(&value).copied().unwrap_or(value);
         let mut phi_id = 0usize;
         for block in &mut self.blocks {
@@ -1212,25 +1220,15 @@ fn evaluate_ssa_instruction(
             left,
             right,
         } => binary(*dest, *left, *right, checked_binary_constant, *op),
-        ir::Instr::WrappingBinary {
-            dest,
-            op,
-            left,
-            right,
-        } => binary(*dest, *left, *right, wrapping_binary_constant, *op),
+        // Wrapping operations work on `int` values behind a reference, never on machine words.
+        ir::Instr::WrappingBinary { dest, .. } | ir::Instr::WrappingNeg { dest, .. } => {
+            (Value::decode(*dest), SccpValue::Overdefined)
+        }
         ir::Instr::Unary { dest, op, operand } => {
             let state = match analysis.value(Value::decode(*operand)) {
                 SccpValue::Integer(value) => {
                     unary_constant(*op, value).map_or(SccpValue::Overdefined, SccpValue::Integer)
                 }
-                SccpValue::Unknown => SccpValue::Unknown,
-                SccpValue::Overdefined => SccpValue::Overdefined,
-            };
-            (Value::decode(*dest), state)
-        }
-        ir::Instr::WrappingNeg { dest, operand } => {
-            let state = match analysis.value(Value::decode(*operand)) {
-                SccpValue::Integer(value) => SccpValue::Integer(value.wrapping_neg()),
                 SccpValue::Unknown => SccpValue::Unknown,
                 SccpValue::Overdefined => SccpValue::Overdefined,
             };
@@ -1255,24 +1253,6 @@ fn checked_binary_constant(op: crate::ast::BinaryOp, left: i64, right: i64) -> O
         BinaryOp::Le => Some(i64::from(left <= right)),
         BinaryOp::Gt => Some(i64::from(left > right)),
         BinaryOp::Ge => Some(i64::from(left >= right)),
-    }
-}
-fn wrapping_binary_constant(op: crate::ast::BinaryOp, left: i64, right: i64) -> Option<i64> {
-    use crate::ast::BinaryOp;
-    match op {
-        BinaryOp::Add => Some(left.wrapping_add(right)),
-        BinaryOp::Sub => Some(left.wrapping_sub(right)),
-        BinaryOp::Mul => Some(left.wrapping_mul(right)),
-        BinaryOp::Div
-        | BinaryOp::Mod
-        | BinaryOp::And
-        | BinaryOp::Or
-        | BinaryOp::Eq
-        | BinaryOp::Ne
-        | BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge => None,
     }
 }
 fn unary_constant(op: crate::ast::UnaryOp, operand: i64) -> Option<i64> {
@@ -1389,71 +1369,9 @@ fn simplify_ssa_instruction(instruction: &ir::Instr, analysis: &SccpAnalysis) ->
                 | BinaryOp::Ge => None,
             }
         }
-        ir::Instr::WrappingBinary {
-            dest,
-            op,
-            left,
-            right,
-        } => {
-            let left_constant = integer_value(analysis, *left);
-            let right_constant = integer_value(analysis, *right);
-            if let (Some(left), Some(right)) = (left_constant, right_constant) {
-                return wrapping_binary_constant(*op, left, right)
-                    .map(|value| ir::Instr::Const { dest: *dest, value });
-            }
-            match op {
-                BinaryOp::Add if left_constant == Some(0) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *right,
-                }),
-                BinaryOp::Add if right_constant == Some(0) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *left,
-                }),
-                BinaryOp::Sub if right_constant == Some(0) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *left,
-                }),
-                BinaryOp::Sub if left == right => Some(ir::Instr::Const {
-                    dest: *dest,
-                    value: 0,
-                }),
-                BinaryOp::Mul if left_constant == Some(0) || right_constant == Some(0) => {
-                    Some(ir::Instr::Const {
-                        dest: *dest,
-                        value: 0,
-                    })
-                }
-                BinaryOp::Mul if left_constant == Some(1) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *right,
-                }),
-                BinaryOp::Mul if right_constant == Some(1) => Some(ir::Instr::Copy {
-                    dest: *dest,
-                    src: *left,
-                }),
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => None,
-                BinaryOp::Div
-                | BinaryOp::Mod
-                | BinaryOp::And
-                | BinaryOp::Or
-                | BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge => None,
-            }
-        }
         ir::Instr::Unary { dest, op, operand } => integer_value(analysis, *operand)
             .and_then(|operand| unary_constant(*op, operand))
             .map(|value| ir::Instr::Const { dest: *dest, value }),
-        ir::Instr::WrappingNeg { dest, operand } => {
-            integer_value(analysis, *operand).map(|value| ir::Instr::Const {
-                dest: *dest,
-                value: value.wrapping_neg(),
-            })
-        }
         _ => None,
     }
 }
@@ -1482,12 +1400,8 @@ impl ValueEquivalence {
     fn find(&mut self, value: Value) -> Value {
         let mut root = value;
         while let Some(parent) = self.parents.get(&root).copied() {
-            if parent == root {
-                break;
-            }
             root = parent;
         }
-        self.parents.entry(root).or_insert(root);
         let mut current = value;
         while let Some(parent) = self.parents.get(&current).copied() {
             if parent == root {
@@ -1496,7 +1410,6 @@ impl ValueEquivalence {
             self.parents.insert(current, root);
             current = parent;
         }
-        self.parents.entry(value).or_insert(root);
         root
     }
     fn union(&mut self, left: Value, right: Value) -> Option<EquivalenceMerge> {
@@ -1560,8 +1473,9 @@ fn projection_and_copy_aliases(function: &Function) -> Result<BTreeMap<Value, Va
     }
     let mut resolved = BTreeMap::new();
     let mut active = BTreeSet::new();
+    let mut pending = Vec::new();
     for &value in definitions.keys() {
-        let mut pending = vec![Pending::Visit(value)];
+        pending.push(Pending::Visit(value));
         while let Some(operation) = pending.pop() {
             match operation {
                 Pending::Visit(value) => {
@@ -2598,15 +2512,6 @@ fn rewrite_instr_uses<F: FnMut(&mut Temp)>(instr: &mut ir::Instr, mut f: F) {
         ResolveAccountAlias { alias, .. } => f(alias),
         Abs { src, .. } => f(src),
         Isqrt { src, .. } => f(src),
-        Poseidon2 { a, b, .. } => {
-            f(a);
-            f(b);
-        }
-        Poseidon6 { args, .. } => {
-            for temp in args {
-                f(temp);
-            }
-        }
         Pubkgen { src, .. } => f(src),
         Valcom { value, blind, .. } => {
             f(value);
@@ -2748,7 +2653,6 @@ fn rewrite_instr_uses<F: FnMut(&mut Temp)>(instr: &mut ir::Instr, mut f: F) {
         TupleGet { tuple, .. } => f(tuple),
         Copy { src, .. } => f(src),
         SetExecutionDepth { value } => f(value),
-        SetVl { value } => f(value),
         Call { args, .. } | CallMulti { args, .. } => {
             for arg in args {
                 f(arg);
@@ -3120,8 +3024,6 @@ fn dest_temp_mut(instr: &mut ir::Instr) -> Option<&mut Temp> {
         | ir::Instr::Mean { dest, .. }
         | ir::Instr::Isqrt { dest, .. }
         | ir::Instr::LoadVar { dest, .. }
-        | ir::Instr::Poseidon2 { dest, .. }
-        | ir::Instr::Poseidon6 { dest, .. }
         | ir::Instr::Pubkgen { dest, .. }
         | ir::Instr::Valcom { dest, .. }
         | ir::Instr::PrivateNumericValcom { dest, .. }
@@ -3242,7 +3144,6 @@ fn dest_temp_mut(instr: &mut ir::Instr) -> Option<&mut Temp> {
         | ir::Instr::TransferNft { .. }
         | ir::Instr::CreateNftsForAllUsers
         | ir::Instr::SetExecutionDepth { .. }
-        | ir::Instr::SetVl { .. }
         | ir::Instr::SetAccountDetail { .. }
         | ir::Instr::RegisterDomain { .. }
         | ir::Instr::RegisterAccount { .. }
@@ -4737,6 +4638,81 @@ mod tests {
             block.terminator.as_ir(),
             Terminator::Return(Some(_))
         ));
+    }
+    #[test]
+    fn coalescing_phi_inputs_uses_the_terminal_copy_and_projection_sources() {
+        let copy = |dest, src| Instr::Copy {
+            dest: Temp(dest),
+            src: Temp(src),
+        };
+        let mut function = SsaFunction::from_ir(function(vec![
+            BasicBlock {
+                label: Label(0),
+                instrs: vec![
+                    Instr::LoadVar {
+                        dest: Temp(0),
+                        name: "seed".into(),
+                    },
+                    Instr::LoadVar {
+                        dest: Temp(1),
+                        name: "other".into(),
+                    },
+                    Instr::TuplePack {
+                        dest: Temp(2),
+                        items: vec![Temp(0)],
+                    },
+                ],
+                terminator: Terminator::Branch {
+                    cond: Temp(0),
+                    then_bb: Label(1),
+                    else_bb: Label(2),
+                },
+            },
+            BasicBlock {
+                label: Label(1),
+                instrs: vec![copy(3, 0), copy(4, 3), copy(5, 4)],
+                terminator: Terminator::Jump(Label(3)),
+            },
+            BasicBlock {
+                label: Label(2),
+                instrs: vec![
+                    Instr::TupleGet {
+                        dest: Temp(4),
+                        tuple: Temp(2),
+                        index: 0,
+                    },
+                    copy(5, 1),
+                ],
+                terminator: Terminator::Jump(Label(3)),
+            },
+            BasicBlock {
+                label: Label(3),
+                instrs: vec![],
+                terminator: Terminator::Return2(Temp(4), Temp(5)),
+            },
+        ]))
+        .expect("construct copy and projection joins");
+        assert_eq!(function.blocks[3].phis.len(), 2);
+        assert!(
+            function
+                .coalesce_trivial_values()
+                .expect("coalesce identical inputs")
+        );
+        function
+            .verify()
+            .expect("both return values must dominate their uses");
+        let Instr::LoadVar { dest: seed, .. } = function.blocks[0].instructions[0].as_ir() else {
+            panic!("expected the original seed");
+        };
+        let join = &function.blocks[3];
+        let [remaining] = join.phis.as_slice() else {
+            panic!("only the distinct-input Phi survives");
+        };
+        assert_eq!(remaining.variable, Temp(5));
+        assert_eq!(
+            join.terminator.as_ir(),
+            &Terminator::Return2(*seed, remaining.destination.encoded())
+        );
     }
     #[test]
     fn coalescing_rewrites_a_long_copy_chain_in_one_batch() {

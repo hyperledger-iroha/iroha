@@ -6,7 +6,7 @@ use iroha_schema::{Ident, IntoSchema, MetaMap, TypeId};
 
 use norito::json::{self, JsonDeserialize, JsonSerialize};
 use pipeline::{BlockEvent, TransactionEvent};
-use std::{format, ops::Deref, string::String, sync::Arc, vec::Vec};
+use std::{ops::Deref, string::String, sync::Arc, vec::Vec};
 macro_rules! impl_json_via_norito_bytes {
     ($($ty:path),+ $(,)?) => {
         $(

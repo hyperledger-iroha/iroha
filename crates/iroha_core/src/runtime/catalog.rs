@@ -20,12 +20,27 @@
 //! storage or host-profile definition. Every identity depends only on declared schemas and fixed
 //! labels, never on the build, so every build of the same source produces the same catalog.
 //!
-//! Its second part is what the release adds after the baseline ([`additions`]): instructions and
+//! Its second part is what the release adds after the baseline (`additions`): instructions and
 //! World fields compiled into this release but not into the baseline, each addition published as
 //! its own native implementation, interfaces and storage. They are neither installed nor active
 //! until a governed change set ([`ReleaseCatalog::activation`]) moves the root to them.
 
 pub(crate) mod additions;
+mod child_admin;
+mod contract_lifecycle;
+mod deferred_consent;
+pub(crate) mod generic_carriers;
+pub(crate) mod ivm_c10;
+mod kagemusha_spartan;
+mod kernel_lifecycle;
+pub mod migrations;
+mod native_amx_capture;
+mod native_escrow_capture;
+mod native_game_capture;
+pub(crate) mod parameters;
+pub(crate) mod parliament_runtime_enactment;
+mod retirement;
+mod service_addition;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,16 +54,19 @@ use iroha_data_model::{
             BindingV1, CommitmentProfileDescriptorV1, DefinitionDescriptorV1, DefinitionError,
             DefinitionId, DefinitionLookup, EntrypointV1, EventDescriptorV1,
             HostProfileDescriptorV1, ImplementationCodeV1, ImplementationDescriptorV1,
-            InterfaceDescriptorV1, KernelDescriptorV1, ParameterDescriptorV1,
-            PermissionDescriptorV1, ProjectionV1, ResourceLimitsV1, RootSelectionV1, SchemaV1,
-            SelectionError, SelectionId, ServiceEntryV1, ServicesProfileDescriptorV1,
-            StorageDescriptorV1, StorageShapeV1,
+            InterfaceDescriptorV1, KernelDescriptorV1, MigrationDescriptorV1,
+            ParameterDescriptorV1, PermissionDescriptorV1, ProjectionV1, ResourceLimitsV1,
+            RestrictionEntryV1, RootSelectionV1, SchemaV1, SelectionError, SelectionId,
+            ServiceEntryV1, ServicesProfileDescriptorV1, StorageDescriptorV1, StorageShapeV1,
         },
-        lifecycle::{ChangeSetV1, RootScopeV1, SelectionTransitionV1},
+        lifecycle::{ChangeSetV1, RestrictionKindV1, RootScopeV1, SelectionTransitionV1},
     },
 };
 
-use self::additions::{Addition, CellInstaller, StorageAddition};
+use self::{
+    additions::{Addition, CellInstaller, StorageAddition},
+    migrations::MigrationAddition,
+};
 use crate::state::authority_registry::{
     Canonical, CanonicalLayout, Field, Role, Schema, WORLD_FIELDS,
 };
@@ -64,10 +82,35 @@ const BASELINE_LABEL: &[u8] = b"iroha:runtime:baseline:v1\0";
 const ADDITION_LABEL: &[u8] = b"iroha:runtime:addition:v1\0";
 /// Native module of the baseline bundle.
 pub(crate) const BASELINE_MODULE: &str = "iroha.baseline";
+/// Successor native bundle: complete trigger lifecycle capture and V2 output.
+pub(crate) const LIFECYCLE_MODULE: &str = iroha_data_model::runtime::TRIGGER_LIFECYCLE_MODULE;
+/// The one native code identity used by standalone and composed lifecycle bundles.
+/// The enclosing descriptor commits its exact services and dependencies, so an Ironwood
+/// composition has a distinct implementation identity without inventing a second module.
+pub(crate) fn lifecycle_implementation_code() -> ImplementationCodeV1 {
+    ImplementationCodeV1::Native {
+        module: LIFECYCLE_MODULE.into(),
+        reference_closure: iroha_crypto::Hash::new(LIFECYCLE_MODULE.as_bytes()).into(),
+    }
+}
+
 /// Commitment scheme of the baseline commitment profile.
 pub(crate) const BASELINE_COMMITMENT_SCHEME: &str = "iroha.world.lthash16.v1";
 /// Metering class of every baseline interface: the engine's native gas schedule.
 const BASELINE_METERING: &str = "native.baseline";
+/// ABI descriptor hash of the installed baseline host profile `abi.v1`: the frozen baseline
+/// engine's descriptor (`ivm::syscalls::compute_baseline_abi_hash`), captured at the anchor
+/// `77600a4840` (`specs/runtime/ivm_baseline_and_c10_profiles.md`).
+pub(crate) const BASELINE_HOST_PROFILE_ABI_HASH: [u8; 32] = [
+    0x75, 0x31, 0xb4, 0x5d, 0xd9, 0xd7, 0x9a, 0xab, 0xc3, 0xa0, 0xf6, 0x4a, 0xb3, 0x0a, 0x05, 0x3a,
+    0xf8, 0x47, 0xdf, 0xe2, 0x48, 0x07, 0x8c, 0xff, 0x83, 0x9a, 0xb2, 0xe1, 0x4e, 0x32, 0x61, 0xa7,
+];
+/// Gas-schedule hash of the installed baseline host profile `abi.v1`: the frozen baseline
+/// engine's schedule (`ivm::gas::baseline::schedule_hash`), captured at the anchor.
+pub(crate) const BASELINE_HOST_PROFILE_METERING: [u8; 32] = [
+    0xaf, 0x5a, 0x27, 0xf5, 0xfc, 0x57, 0xeb, 0xfb, 0x9e, 0xae, 0x3c, 0x4f, 0x8a, 0x25, 0x09, 0x1c,
+    0xe7, 0x8d, 0x97, 0xff, 0x77, 0x97, 0xdb, 0xc3, 0xb3, 0x04, 0xa0, 0x09, 0x10, 0x69, 0x73, 0x1f,
+];
 /// Root-wide services of the baseline engine, sorted.
 const BASELINE_SERVICES: &[&str] = &[
     "authorization",
@@ -90,16 +133,58 @@ pub struct ReleaseCatalog {
     pub baseline: RootSelectionV1,
     /// Identity of [`Self::baseline`].
     pub baseline_id: SelectionId,
+    /// Successor selection with complete native lifecycle output; never founded implicitly.
+    pub lifecycle: RootSelectionV1,
+    /// Identity of the successor selection, installed only by governed change sets.
+    pub lifecycle_id: SelectionId,
     /// The storage definition each compiled canonical World field implements, by registry
     /// identity.
     pub world_storage: BTreeMap<&'static str, DefinitionId>,
+    /// Existing State-level authority owners available to the keyed commitment profile.
+    pub(crate) keyed_storage: Vec<DefinitionId>,
     /// What the release adds after the baseline, in activation order.
     pub additions: Vec<AdditionDefinitions>,
     /// How each cell an addition adds is installed, by storage definition.
     cell_installers: BTreeMap<DefinitionId, CellInstaller>,
+    /// The native code of every migration definition this release compiles: one definition per
+    /// migration and execution services profile.
+    migrations: BTreeMap<DefinitionId, MigrationAddition>,
+    /// Exact compiled predecessor implementations and their restricted-read successors.
+    pub(super) restricted_read_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Native bundles that answer `iroha.custom` and their multisig registration successors.
+    pub(super) multisig_registration_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
+    pub(crate) spartan_predecessors: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// The kernel lifecycle addition composed over each compiled predecessor family, by the
+    /// family's services profile (`kernel_lifecycle`).
+    pub(super) runtime_lifecycle_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Deferred-consent services and native implementations compiled for each predecessor profile.
+    deferred_consent_compositions: BTreeMap<DefinitionId, deferred_consent::Composition>,
+    contract_lifecycle_compositions: BTreeMap<DefinitionId, contract_lifecycle::Composition>,
+    native_escrow_capture_compositions: BTreeMap<DefinitionId, native_escrow_capture::Composition>,
+    native_amx_capture_compositions: BTreeMap<DefinitionId, native_amx_capture::Composition>,
+    native_game_capture_compositions: BTreeMap<DefinitionId, native_game_capture::Composition>,
+    retirement_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    c10_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    child_admin_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    /// The anonymous Parliament family with its G3 result service, by predecessor services
+    /// profile (`parliament_runtime_enactment`).
+    parliament_anonymous_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    /// Fixed signed-genesis child recipe, compiled once with the immutable catalog.
+    child_foundation: Option<(
+        RootSelectionV1,
+        BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    )>,
+    /// Dormant descriptor contracts; not advertised executable before the host/storage vertical.
+    pub(crate) generic_carriers: Option<generic_carriers::ProfileDefinitions>,
+    /// The typed committed parameters this release adds after the baseline, by Parameter
+    /// definition ([`parameters`]); a root recognizes one only while its selection activates it.
+    parameter_additions: parameters::ParameterAdditions,
+    /// Additive Ironwood definitions and the governed successor.
+    pub ironwood: Option<super::ironwood::IronwoodCatalog>,
 }
 
-/// The definitions one addition after the baseline publishes ([`additions`]).
+/// The definitions one addition after the baseline publishes (`additions`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdditionDefinitions {
     /// Native module of its implementation.
@@ -112,6 +197,9 @@ pub struct AdditionDefinitions {
     pub rebinds: BTreeMap<&'static str, DefinitionId>,
     /// The storage it adds, by World field.
     pub storage: BTreeMap<&'static str, DefinitionId>,
+    /// A separately identified kernel published by a narrowly scoped recovery addition.
+    /// Publishing it does not select it; the exact repair change set does.
+    pub kernel: Option<DefinitionId>,
 }
 
 impl AdditionDefinitions {
@@ -124,9 +212,46 @@ impl AdditionDefinitions {
                 .chain(self.interfaces.values())
                 .copied()
                 .chain([self.implementation])
+                .chain(self.kernel)
                 .collect(),
         )
     }
+}
+
+/// Whether a wire ID belongs to the immutable foundation roster.
+pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
+    use iroha_data_model::isi::{
+        privacy::{
+            BootstrapPrivacyIronwoodPoolV1, SchedulePrivacyIronwoodLimitsUpdateV1,
+            SubmitPrivacyIronwoodProofV1,
+        },
+        taira_activation::ScheduleTairaTimeIronwoodV1,
+        taira_keyed_state::ScheduleTairaKeyedStateV1,
+        taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
+        taira_read_scope::ScheduleTairaReadScopeV1,
+    };
+    !matches!(
+        wire_id,
+        BootstrapPrivacyIronwoodPoolV1::WIRE_ID
+            | SubmitPrivacyIronwoodProofV1::WIRE_ID
+            | SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID
+            | ScheduleTairaTimeIronwoodV1::WIRE_ID
+            | ScheduleTairaKeyedStateV1::WIRE_ID
+            | ScheduleTairaReadScopeV1::WIRE_ID
+            | ScheduleTairaParliamentBootstrapV1::WIRE_ID
+    )
+}
+
+/// One governed step of a migration (§5.4), each its own change set
+/// ([`ReleaseCatalog::migration_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationStep {
+    /// Install the successor storage and activate the migration.
+    Start,
+    /// Make the successor authoritative and start draining the old storage.
+    CutOver,
+    /// Retire the drained old storage and deactivate the migration.
+    Retire,
 }
 
 /// A catalog that cannot be built: a build defect the catalog tests catch.
@@ -140,6 +265,9 @@ pub enum CatalogError {
         /// What is wrong.
         reason: String,
     },
+    /// The selected services have no matching executable semantics in this release.
+    #[error("runtime services profile {0} is unsupported")]
+    UnsupportedServices(DefinitionId),
     /// A canonical World field still has an unresolved schema.
     #[error("canonical World field {0} has no resolved schema")]
     UnresolvedSchema(&'static str),
@@ -189,6 +317,16 @@ pub(crate) mod test_catalog {
     /// Run `body` with the catalog of a release whose additions are `additions` as this thread's
     /// release catalog. Code that runs on other threads still sees the real catalog.
     pub fn with_additions<T>(additions: &[Addition], body: impl FnOnce() -> T) -> T {
+        with_release(additions, &[], body)
+    }
+
+    /// Run `body` with the catalog of a release that adds `additions` and compiles `migrations`
+    /// as this thread's release catalog.
+    pub fn with_release<T>(
+        additions: &[Addition],
+        migrations: &[super::MigrationAddition],
+        body: impl FnOnce() -> T,
+    ) -> T {
         struct Restore(Option<&'static ReleaseCatalog>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -196,7 +334,7 @@ pub(crate) mod test_catalog {
             }
         }
         let catalog: &'static ReleaseCatalog = Box::leak(Box::new(
-            ReleaseCatalog::build_from(additions).expect("test catalog"),
+            ReleaseCatalog::build_with(additions, migrations).expect("test catalog"),
         ));
         let _restore = Restore(CURRENT.with(|current| current.replace(Some(catalog))));
         body()
@@ -222,6 +360,61 @@ fn addition_digest(module: &str, subject: &[&[u8]]) -> [u8; 32] {
     iroha_crypto::Hash::new_from_chunks(&chunks).into()
 }
 
+/// The original native export implementation requires the complete captured-transfer service
+/// before new activation. This is local release qualification, never a changed consensus rule
+/// under an already selected immutable definition.
+pub(crate) fn unqualified_native_activation(
+    previous: &RootSelectionV1,
+    selection: &RootSelectionV1,
+    definitions: &impl DefinitionLookup,
+) -> Option<DefinitionId> {
+    if native_game_capture::selected_capture(selection, definitions) {
+        return None;
+    }
+    let unfinished = ImplementationCodeV1::Native {
+        module: additions::GAME_PARTITIONS.module.into(),
+        reference_closure: addition_digest(additions::GAME_PARTITIONS.module, &[b"implementation"]),
+    };
+    selection
+        .active
+        .iter()
+        .filter(|id| previous.active.binary_search(id).is_err())
+        .chain(
+            selection
+                .installed_storage
+                .iter()
+                .filter(|id| previous.installed_storage.binary_search(id).is_err()),
+        )
+        .copied()
+        .find(|id| match definitions.definition(id) {
+            Some(DefinitionDescriptorV1::Implementation(implementation)) => {
+                implementation.code == unfinished
+            }
+            Some(DefinitionDescriptorV1::Interface(interface)) => {
+                additions::GAME_PARTITIONS
+                    .instructions
+                    .contains(&interface.wire_id.as_str())
+                    && interface.contract_statement
+                        == addition_digest(
+                            additions::GAME_PARTITIONS.module,
+                            &[b"interface", interface.wire_id.as_bytes()],
+                        )
+            }
+            Some(DefinitionDescriptorV1::Storage(storage)) => {
+                storage.namespace == "world.game_partitions"
+                    && storage.invariants
+                        == addition_digest(
+                            additions::GAME_PARTITIONS.module,
+                            &[b"storage", b"world.game_partitions"],
+                        )
+            }
+            _ => false,
+        })
+}
+
+/// Local release-qualification refusal for the unfinished game-export code identity.
+pub(crate) const UNQUALIFIED_NATIVE_REASON: &str = "game-partition activation requires the complete captured-transfer service and its exact native bindings";
+
 fn layout_suffix(layout: CanonicalLayout) -> String {
     format!("{}.{}.{}", layout.major, layout.minor, layout.flags)
 }
@@ -232,6 +425,7 @@ fn codec(schema: Schema, field: &'static str) -> Result<SchemaV1, CatalogError> 
         Schema::Norito {
             nominal_name,
             layout,
+            ..
         } => Ok(SchemaV1::Codec(format!(
             "norito:{}@{}",
             nominal_name(),
@@ -322,7 +516,9 @@ impl Claimed {
         let mut modules = BTreeSet::new();
         let mut claimed = Self {
             instructions: BTreeSet::new(),
-            fields: BTreeSet::new(),
+            // A profile-owned backing table is not a native instruction addition. It must
+            // nevertheless stay outside the immutable baseline on every catalog build.
+            fields: BTreeSet::from([generic_carriers::STORAGE_OWNER]),
         };
         for addition in additions {
             let fail = |reason: String| CatalogError::Addition {
@@ -351,7 +547,7 @@ impl Claimed {
 }
 
 impl ReleaseCatalog {
-    fn publish(
+    pub(super) fn publish(
         &mut self,
         descriptor: DefinitionDescriptorV1,
     ) -> Result<DefinitionId, CatalogError> {
@@ -361,17 +557,30 @@ impl ReleaseCatalog {
     }
 
     fn build() -> Result<Self, CatalogError> {
-        Self::build_from(additions::ADDITIONS)
+        Self::build_with(additions::ADDITIONS, migrations::MIGRATIONS)
     }
 
-    /// The catalog of a release that adds `additions` after the baseline: everything compiled
-    /// that no addition claims is the baseline.
+    /// The catalog of a release that adds `additions` after the baseline and compiles no
+    /// migration ([`Self::build_with`]).
     ///
     /// # Errors
-    /// A definition is invalid, the baseline is not closed, or an addition claims something that
-    /// is not compiled, claims it twice, rebinds a wire ID nothing before it answers or reuses a
-    /// module.
+    /// See [`Self::build_with`].
+    #[cfg(test)]
     pub(crate) fn build_from(additions: &[Addition]) -> Result<Self, CatalogError> {
+        Self::build_with(additions, &[])
+    }
+
+    /// The catalog of a release that adds `additions` after the baseline and compiles
+    /// `migrations`: everything compiled that no addition claims is the baseline.
+    ///
+    /// # Errors
+    /// A definition is invalid, the baseline is not closed, an addition claims something that
+    /// is not compiled, claims it twice, rebinds a wire ID nothing before it answers or reuses a
+    /// module, or a migration is malformed.
+    pub(crate) fn build_with(
+        additions: &[Addition],
+        migrations: &[MigrationAddition],
+    ) -> Result<Self, CatalogError> {
         let claimed = Claimed::of(additions)?;
         let mut catalog = Self {
             definitions: BTreeMap::new(),
@@ -387,9 +596,39 @@ impl ReleaseCatalog {
                 completion_closures: Vec::new(),
             },
             baseline_id: SelectionId([0; 32]),
+            lifecycle: RootSelectionV1 {
+                kernel: DefinitionId([0; 32]),
+                commitment_profile: DefinitionId([0; 32]),
+                services_profile: DefinitionId([0; 32]),
+                installed_storage: Vec::new(),
+                active: Vec::new(),
+                bindings: Vec::new(),
+                restrictions: Vec::new(),
+                completion_closures: Vec::new(),
+            },
+            lifecycle_id: SelectionId([0; 32]),
             world_storage: BTreeMap::new(),
+            keyed_storage: Vec::new(),
             additions: Vec::new(),
             cell_installers: BTreeMap::new(),
+            migrations: BTreeMap::new(),
+            restricted_read_compositions: BTreeMap::new(),
+            multisig_registration_compositions: BTreeMap::new(),
+            spartan_predecessors: BTreeMap::new(),
+            runtime_lifecycle_compositions: BTreeMap::new(),
+            deferred_consent_compositions: BTreeMap::new(),
+            contract_lifecycle_compositions: BTreeMap::new(),
+            native_escrow_capture_compositions: BTreeMap::new(),
+            native_amx_capture_compositions: BTreeMap::new(),
+            native_game_capture_compositions: BTreeMap::new(),
+            retirement_compositions: BTreeMap::new(),
+            c10_compositions: BTreeMap::new(),
+            child_admin_compositions: BTreeMap::new(),
+            parliament_anonymous_compositions: BTreeMap::new(),
+            child_foundation: None,
+            generic_carriers: None,
+            parameter_additions: BTreeMap::new(),
+            ironwood: None,
         };
 
         let kernel = catalog.publish(DefinitionDescriptorV1::Kernel(KernelDescriptorV1 {
@@ -413,11 +652,13 @@ impl ReleaseCatalog {
                     .collect(),
             },
         ))?;
+        // Frozen constants, never the hashes of whatever engine this build compiles: an installed
+        // definition never changes meaning (`specs/live_runtime_upgrades.md` §3.1).
         let host_profile = catalog.publish(DefinitionDescriptorV1::HostProfile(
             HostProfileDescriptorV1 {
                 abi_version: 1,
-                abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-                metering: ivm::gas::schedule_hash().into(),
+                abi_hash: BASELINE_HOST_PROFILE_ABI_HASH,
+                metering: BASELINE_HOST_PROFILE_METERING,
             },
         ))?;
 
@@ -480,7 +721,9 @@ impl ReleaseCatalog {
         let mut payloads = BTreeMap::new();
         for instruction in iroha_data_model::isi::registry::built_in_instruction_schemas() {
             payloads.insert(instruction.wire_id, (instruction.payload)());
-            if claimed.instructions.contains(instruction.wire_id) {
+            if claimed.instructions.contains(instruction.wire_id)
+                || !is_baseline_instruction(instruction.wire_id)
+            {
                 continue;
             }
             let interface =
@@ -561,23 +804,392 @@ impl ReleaseCatalog {
             services_profile,
             layout,
         };
-        let mut storage_so_far = catalog.baseline.installed_storage.clone();
+        let baseline_storage = catalog.baseline.installed_storage.clone();
+        let mut storage_so_far = baseline_storage.clone();
         let mut interfaces_so_far = interfaces;
         for addition in additions {
+            let independent_interfaces;
+            let game_storage;
+            let game_interfaces;
+            let independent = addition.module == additions::SORAFS_REPAIR.module
+                || addition.module == additions::SORAFS_AUTHORITY.module
+                || addition.module == additions::RESTRICTED_DATASPACE_READ.module
+                || addition.module == additions::PARLIAMENT_ANONYMOUS.module
+                || addition.module == additions::RUNTIME_LIFECYCLE.module
+                || addition.module == additions::DEFERRED_CONSENT.module
+                || addition.module == additions::NATIVE_ESCROW_CAPTURE.module
+                || addition.module == additions::NATIVE_AMX_CAPTURE.module
+                || addition.module == additions::NATIVE_GAME_CAPTURE.module
+                || addition.module == additions::RUNTIME_RETIREMENT.module
+                || addition.module == additions::IVM_C10.module
+                || addition.module == additions::KAGEMUSHA_SPARTAN.module
+                || addition.module == additions::CHILD_ADMIN.module
+                || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
+                || addition.module == additions::MULTISIG_REGISTRATION.module
+                || addition.module == additions::PRIVATE_SWAP.module
+                || addition.module == additions::CONTRACT_LIFECYCLE.module;
+            let (storage_dependencies, interface_dependencies) = if addition.module
+                == additions::NATIVE_GAME_CAPTURE.module
+            {
+                // The capture service is independent of later additions but explicitly owns
+                // completion through the already published game table and interfaces.
+                let game = catalog.additions.iter()
+                    .find(|prior| prior.module == additions::GAME_PARTITIONS.module)
+                    .ok_or_else(|| CatalogError::Addition { module: addition.module.into(), reason: "game partition definitions must be published before their capture service".into() })?;
+                game_storage = sorted(
+                    baseline_storage
+                        .iter()
+                        .copied()
+                        .chain(game.storage.values().copied())
+                        .collect(),
+                );
+                game_interfaces = catalog
+                    .baseline
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        let wire = payloads
+                            .keys()
+                            .copied()
+                            .find(|wire| *wire == binding.wire_id)
+                            .expect("baseline binding has a registered wire ID");
+                        (wire, binding.interface)
+                    })
+                    .chain(game.interfaces.iter().map(|(wire, id)| (*wire, *id)))
+                    .collect();
+                (&game_storage, &game_interfaces)
+            } else if independent {
+                independent_interfaces = catalog
+                    .baseline
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        let wire = payloads
+                            .keys()
+                            .copied()
+                            .find(|wire| *wire == binding.wire_id)
+                            .expect("baseline binding has a registered wire ID");
+                        (wire, binding.interface)
+                    })
+                    .collect();
+                (&baseline_storage, &independent_interfaces)
+            } else {
+                (&storage_so_far, &interfaces_so_far)
+            };
             let published = catalog.publish_addition(
                 addition,
                 &shared,
                 &canonical_fields,
                 &payloads,
-                &storage_so_far,
-                &interfaces_so_far,
+                storage_dependencies,
+                interface_dependencies,
             )?;
-            storage_so_far.extend(published.storage.values().copied());
-            storage_so_far.sort_unstable();
-            interfaces_so_far.extend(published.interfaces.iter().map(|(id, def)| (*id, *def)));
+            if !independent {
+                storage_so_far.extend(published.storage.values().copied());
+                storage_so_far.sort_unstable();
+                interfaces_so_far.extend(published.interfaces.iter().map(|(id, def)| (*id, *def)));
+            }
             catalog.additions.push(published);
         }
+        catalog.publish_parameter_additions(parameters::PARAMETERS)?;
+        catalog.ironwood = Some(super::ironwood::build_catalog(&mut catalog)?);
+        let baseline = catalog.baseline.clone();
+        catalog.lifecycle = catalog.lifecycle_successor(&baseline)?;
+        catalog.lifecycle_id = catalog.lifecycle.id()?;
+        catalog.compile_lifecycle_compositions()?;
+        super::sorafs_authority::compile(&mut catalog)?;
+        super::restricted_dataspace_read::compile(&mut catalog)?;
+        // Before the services additions, which compose every native implementation of a family.
+        super::multisig_registration::compile(&mut catalog)?;
+        catalog.compile_runtime_lifecycle_compositions()?;
+        let mut state_fields = Vec::new();
+        flatten(
+            crate::state::authority_registry::STATE_FIELDS,
+            &mut state_fields,
+        );
+        for field in state_fields {
+            if (field.id.starts_with("state.") || field.id.starts_with("runtime."))
+                && let Some(storage) = world_storage(field)?
+            {
+                let id = catalog.publish(DefinitionDescriptorV1::Storage(storage))?;
+                catalog.keyed_storage.push(id);
+            }
+        }
+        catalog.keyed_storage.sort_unstable();
+        catalog.publish(iroha_data_model::runtime::keyed_state::adoption_kernel(
+            &catalog.keyed_storage,
+        ))?;
+        catalog.publish(super::keyed_state::descriptor())?;
+        catalog.publish(super::state_row_permission::descriptor())?;
+        catalog.publish(super::state_scope_permission::descriptor())?;
+        catalog.publish(super::content_publish_permission::descriptor())?;
+        catalog.compile_deferred_consent()?;
+        catalog.compile_runtime_lifecycle_after_deferred()?;
+        catalog.compile_native_escrow_capture()?;
+        // Both service orders publish the same immutable combined family.
+        catalog.compile_deferred_consent()?;
+        catalog.compile_runtime_lifecycle_after_native_escrow()?;
+        catalog.compile_native_amx_capture()?;
+        catalog.compile_runtime_lifecycle_after_native_amx()?;
+        catalog.compile_native_game_capture()?;
+        catalog.compile_runtime_lifecycle_after_native_game()?;
+        catalog.compile_contract_lifecycle()?;
+        catalog.compile_retirement()?;
+        catalog.compile_ivm_c10()?;
+        // Before Spartan, which composes every native ledger owner: a root that activated the
+        // anonymous Parliament family can still draft the Spartan addition.
+        catalog.compile_parliament_anonymous()?;
+        catalog.compile_kagemusha_spartan()?;
+        catalog.compile_child_admin()?;
+        // A signed child foundation must be able to add retirement after its
+        // administrator service. Both orders retain the same immutable service family.
+        catalog.compile_retirement()?;
+        catalog.compile_generic_carriers()?;
+        // Every native bundle of the release now exists.
+        super::multisig_registration::compile(&mut catalog)?;
+        catalog.publish_migrations(migrations)?;
+
         Ok(catalog)
+    }
+
+    /// Publish one migration definition per migration of `migrations` and execution services
+    /// profile this catalog compiles: a migration relies on the services profile of the root
+    /// that runs it (§3.3), so a root running any compiled profile can activate it.
+    fn publish_migrations(&mut self, migrations: &[MigrationAddition]) -> Result<(), CatalogError> {
+        let services: Vec<DefinitionId> = self
+            .definitions
+            .iter()
+            .filter(|(_, descriptor)| {
+                matches!(descriptor, DefinitionDescriptorV1::ServicesProfile(_))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut modules = BTreeSet::new();
+        for migration in migrations {
+            let module = migration.module;
+            let fail = |reason: String| CatalogError::Addition {
+                module: module.to_owned(),
+                reason,
+            };
+            if module == BASELINE_MODULE
+                || !modules.insert(module)
+                || self
+                    .additions
+                    .iter()
+                    .any(|addition| addition.module == module)
+            {
+                return Err(fail("its module is the baseline's or repeated".to_owned()));
+            }
+            let storage = |fields: &[&'static str]| {
+                fields
+                    .iter()
+                    .map(|field| {
+                        self.world_storage.get(field).copied().ok_or_else(|| {
+                            fail(format!("{field} is not a canonical World table or cell"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(sorted)
+            };
+            let (from, to) = (storage(migration.from)?, storage(migration.to)?);
+            if from.len() != migration.from.len()
+                || to.len() != migration.to.len()
+                || from.is_empty()
+                || to.is_empty()
+                || from.iter().any(|storage| to.binary_search(storage).is_ok())
+            {
+                return Err(fail(
+                    "its old and successor storage must be distinct, non-empty and disjoint"
+                        .to_owned(),
+                ));
+            }
+            if migration.rows_per_stage == 0 {
+                return Err(fail("a stage must move at least one row".to_owned()));
+            }
+            if !migration.code.matches_storage(migration.from, migration.to) {
+                return Err(fail(
+                    "the declared storage differs from the registered typed migration adapter"
+                        .to_owned(),
+                ));
+            }
+            for services_profile in &services {
+                let id =
+                    self.publish(DefinitionDescriptorV1::Migration(MigrationDescriptorV1 {
+                        code: ImplementationCodeV1::Native {
+                            module: module.into(),
+                            // This first access contract belongs to new native migration
+                            // definitions only; no production migration is installed or compiled.
+                            reference_closure: addition_digest(
+                                module,
+                                &[b"migration", migration.code.access_contract()],
+                            ),
+                        },
+                        from: from.clone(),
+                        to: to.clone(),
+                        cursor: SchemaV1::Codec(migration.cursor.to_owned()),
+                        host_profile: None,
+                        services_profile: *services_profile,
+                        limits: ResourceLimitsV1 {
+                            max_gas: u64::MAX,
+                            max_effects: migration.rows_per_stage,
+                            max_call_depth: 1,
+                        },
+                    }))?;
+                self.migrations.insert(id, *migration);
+            }
+        }
+        Ok(())
+    }
+
+    /// The native code of the migration definition `id`, if this release compiles it.
+    #[must_use]
+    pub(crate) fn migration(&self, id: &DefinitionId) -> Option<&MigrationAddition> {
+        self.migrations.get(id)
+    }
+
+    /// The definition of the migration `module` a root running `selection` activates: the one
+    /// that relies on the root's execution services profile.
+    ///
+    /// # Errors
+    /// `module` is not a migration of this release, or this release does not compile it for
+    /// the root's services profile.
+    pub fn migration_definition(
+        &self,
+        module: &str,
+        selection: &RootSelectionV1,
+    ) -> Result<(DefinitionId, &MigrationDescriptorV1), CatalogError> {
+        self.migrations
+            .iter()
+            .filter(|(_, migration)| migration.module == module)
+            .find_map(|(id, _)| match self.definitions.get(id) {
+                Some(DefinitionDescriptorV1::Migration(descriptor))
+                    if descriptor.services_profile == selection.services_profile =>
+                {
+                    Some((*id, descriptor))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| CatalogError::Addition {
+                module: module.to_owned(),
+                reason: "not a migration this release compiles for the root's services profile"
+                    .to_owned(),
+            })
+    }
+
+    /// Draft the change set of one step of the migration `module` on a root running `current`,
+    /// effective at `effective_height` (§5.4):
+    ///
+    /// - [`MigrationStep::Start`] publishes what the root lacks, installs the successor storage
+    ///   and activates the migration, whose stages then copy the old storage;
+    /// - [`MigrationStep::CutOver`] restricts the migration to completion only: from that
+    ///   height the successor is authoritative and stages drain the old storage. A release adds
+    ///   to this change set the transitions that move its readers and writers to the successor;
+    /// - [`MigrationStep::Retire`] retires the drained old storage and deactivates the
+    ///   migration.
+    ///
+    /// # Errors
+    /// `module` is not a migration of this release, or the step does not apply to `current`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one independent input of the drafted change set"
+    )]
+    pub fn migration_step(
+        &self,
+        module: &str,
+        step: MigrationStep,
+        current: &RootSelectionV1,
+        published: &impl DefinitionLookup,
+        network: NetworkId,
+        effective_height: u64,
+        qualification: [u8; 32],
+    ) -> Result<ChangeSetV1, CatalogError> {
+        let fail = |reason: String| CatalogError::Addition {
+            module: module.to_owned(),
+            reason,
+        };
+        let (migration, descriptor) = self.migration_definition(module, current)?;
+        let mut successor = current.clone();
+        let mut publish = Vec::new();
+        let mut transitions = Vec::new();
+        match step {
+            MigrationStep::Start => {
+                let install: Vec<DefinitionId> = descriptor
+                    .to
+                    .iter()
+                    .copied()
+                    .filter(|storage| current.installed_storage.binary_search(storage).is_err())
+                    .collect();
+                publish = sorted(
+                    install
+                        .iter()
+                        .copied()
+                        .chain([migration])
+                        .filter(|id| published.definition(id).is_none())
+                        .collect(),
+                )
+                .into_iter()
+                .map(|id| self.definitions[&id].clone())
+                .collect();
+                transitions.extend(
+                    install
+                        .iter()
+                        .map(|storage| SelectionTransitionV1::InstallStorage(*storage)),
+                );
+                transitions.push(SelectionTransitionV1::Activate(migration));
+                successor.installed_storage.extend(install);
+                successor.installed_storage = sorted(successor.installed_storage);
+                successor.active.push(migration);
+                successor.active = sorted(successor.active);
+            }
+            MigrationStep::CutOver => {
+                transitions.push(SelectionTransitionV1::Restrict {
+                    definition: migration,
+                    restriction: RestrictionKindV1::CompletionOnly,
+                });
+                successor
+                    .restrictions
+                    .retain(|entry| entry.definition != migration);
+                successor.restrictions.push(RestrictionEntryV1 {
+                    definition: migration,
+                    restriction: RestrictionKindV1::CompletionOnly.at(effective_height),
+                });
+                successor.restrictions.sort_by_key(|entry| entry.definition);
+            }
+            MigrationStep::Retire => {
+                transitions.extend(
+                    descriptor
+                        .from
+                        .iter()
+                        .map(|storage| SelectionTransitionV1::RetireStorage(*storage)),
+                );
+                transitions.push(SelectionTransitionV1::Restrict {
+                    definition: migration,
+                    restriction: RestrictionKindV1::Disabled,
+                });
+                transitions.push(SelectionTransitionV1::Deactivate(migration));
+                successor
+                    .installed_storage
+                    .retain(|storage| descriptor.from.binary_search(storage).is_err());
+                successor.active.retain(|id| *id != migration);
+                successor
+                    .restrictions
+                    .retain(|entry| entry.definition != migration);
+            }
+        }
+        let change_set = ChangeSetV1 {
+            network,
+            root: RootScopeV1::Universal,
+            predecessor: current.id()?,
+            successor: successor.id()?,
+            effective_height,
+            publish,
+            transitions,
+            qualification,
+        };
+        change_set
+            .apply(current, published)
+            .map_err(|error| fail(error.to_string()))?;
+        Ok(change_set)
     }
 
     /// Publish `addition`'s storage, interfaces and implementation after the baseline and every
@@ -605,6 +1217,13 @@ impl ReleaseCatalog {
                     "{field} is not a canonical World table or cell"
                 )));
             };
+            // Snapshots leave an uninstalled field out as a top-level World member, or as a
+            // member of the nested owner that holds it (§5.5).
+            if crate::runtime::world_snapshot_member(field).is_none() {
+                return Err(fail(format!(
+                    "{field} has no snapshot member a selection can leave out"
+                )));
+            }
             let mut descriptor = descriptor.clone();
             descriptor.invariants = addition_digest(module, &[b"storage", field.as_bytes()]);
             match (entry, &descriptor.shape) {
@@ -696,12 +1315,18 @@ impl ReleaseCatalog {
                 },
             },
         ))?;
+        let kernel = if module == additions::SORAFS_REPAIR.module {
+            Some(self.publish(Self::sorafs_repair_kernel_descriptor())?)
+        } else {
+            None
+        };
         Ok(AdditionDefinitions {
             module,
             implementation,
             interfaces,
             rebinds,
             storage,
+            kernel,
         })
     }
 
@@ -740,15 +1365,130 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module == additions::PARLIAMENT_ANONYMOUS.module {
+            return self.draft_parliament_anonymous(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == additions::CHILD_ADMIN.module {
+            return self.draft_child_admin(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == additions::IVM_C10.module {
+            let composition = self
+                .c10_compositions
+                .get(&current.services_profile)
+                .ok_or_else(|| CatalogError::Addition {
+                    module: module.into(),
+                    reason: "no compiled C10 successor for the selected services".into(),
+                })?;
+            return self.draft_service_addition(
+                composition,
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+                &[],
+            );
+        }
+        if module == additions::NATIVE_GAME_CAPTURE.module {
+            return self.draft_native_game_capture(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == additions::RUNTIME_RETIREMENT.module {
+            return self.draft_retirement(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == additions::NATIVE_AMX_CAPTURE.module {
+            return self.draft_native_amx_capture(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == additions::CONTRACT_LIFECYCLE.module {
+            return self.draft_contract_lifecycle(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == additions::NATIVE_ESCROW_CAPTURE.module {
+            return self.draft_native_escrow_capture(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == additions::DEFERRED_CONSENT.module {
+            return self.draft_deferred_consent(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == additions::SORAFS_AUTHORITY.module {
+            return super::sorafs_authority::draft(
+                self,
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         let fail = |reason: String| CatalogError::Addition {
             module: module.to_owned(),
             reason,
         };
+        let selected_addition;
         let addition = self
             .additions
             .iter()
             .find(|addition| addition.module == module)
             .ok_or_else(|| fail("not an addition of this release".to_owned()))?;
+        let addition = if module == additions::KAGEMUSHA_SPARTAN.module {
+            self.spartan_for_selection(current)?
+        } else if module == additions::RESTRICTED_DATASPACE_READ.module {
+            selected_addition = super::restricted_dataspace_read::for_selection(self, current)?;
+            &selected_addition
+        } else if module == additions::MULTISIG_REGISTRATION.module {
+            selected_addition = super::multisig_registration::for_selection(self, current)?;
+            &selected_addition
+        } else if module == additions::RUNTIME_LIFECYCLE.module {
+            selected_addition = self.runtime_lifecycle_for(current)?;
+            &selected_addition
+        } else {
+            addition
+        };
         let publish = addition
             .definitions()
             .into_iter()
@@ -804,6 +1544,36 @@ impl ReleaseCatalog {
             .bindings
             .sort_by(|left, right| left.wire_id.cmp(&right.wire_id));
 
+        let predecessor_wire = if module == additions::RESTRICTED_DATASPACE_READ.module {
+            Some("iroha.grant")
+        } else if module == additions::KAGEMUSHA_SPARTAN.module {
+            Some(iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID)
+        } else if module == additions::MULTISIG_REGISTRATION.module {
+            Some(iroha_data_model::isi::CustomInstruction::WIRE_ID)
+        } else {
+            None
+        };
+        if let Some(wire) = predecessor_wire
+            && let Some(restriction) = super::restricted_dataspace_read::inherited_restriction(
+                current,
+                effective_height,
+                wire,
+                module,
+            )?
+        {
+            transitions.push(SelectionTransitionV1::Restrict {
+                definition: addition.implementation,
+                restriction,
+            });
+            successor.restrictions.push(
+                iroha_data_model::runtime::definition::RestrictionEntryV1 {
+                    definition: addition.implementation,
+                    restriction: restriction.at(effective_height),
+                },
+            );
+            successor.restrictions.sort_by_key(|entry| entry.definition);
+        }
+
         let change_set = ChangeSetV1 {
             network,
             root: RootScopeV1::Universal,
@@ -820,10 +1590,203 @@ impl ReleaseCatalog {
         Ok(change_set)
     }
 
+    fn sorafs_repair_kernel_descriptor() -> DefinitionDescriptorV1 {
+        DefinitionDescriptorV1::Kernel(KernelDescriptorV1 {
+            name: "iroha.kernel.taira_sorafs_repair.v1".into(),
+            reference_closure: addition_digest(additions::SORAFS_REPAIR.module, &[b"kernel"]),
+        })
+    }
+
+    /// Draft the sole transition authorized by Taira's all-four repair certificate.
+    /// No earlier addition is installed and no existing binding or profile is changed.
+    /// The new kernel retains ordinary execution and refuses any second repair.
+    ///
+    /// # Errors
+    /// The predecessor is not the frozen kernel, the repair is already selected, or the
+    /// precisely scoped successor is not closed over the published definitions.
+    pub fn sorafs_repair_activation(
+        &self,
+        current: &RootSelectionV1,
+        published: &impl DefinitionLookup,
+        network: NetworkId,
+        effective_height: u64,
+        qualification: [u8; 32],
+    ) -> Result<ChangeSetV1, CatalogError> {
+        let fail = |reason: String| CatalogError::Addition {
+            module: additions::SORAFS_REPAIR.module.into(),
+            reason,
+        };
+        if current.kernel != self.baseline.kernel {
+            return Err(fail("repair requires the exact predecessor kernel".into()));
+        }
+        let mut change = self.activation(
+            additions::SORAFS_REPAIR.module,
+            current,
+            published,
+            network,
+            effective_height,
+            qualification,
+        )?;
+        let mut successor = change
+            .apply(current, published)
+            .map_err(|error| fail(error.to_string()))?
+            .selection;
+        let kernel = Self::sorafs_repair_kernel_descriptor();
+        let kernel_id = kernel.id()?;
+        if published.definition(&kernel_id).is_some() {
+            return Err(fail("repair kernel has already been published".into()));
+        }
+        debug_assert!(
+            change
+                .publish
+                .iter()
+                .any(|descriptor| descriptor == &kernel)
+        );
+        change
+            .transitions
+            .push(SelectionTransitionV1::SetKernel(kernel_id));
+        successor.kernel = kernel_id;
+        change.successor = successor.id()?;
+        change
+            .apply(current, published)
+            .map_err(|error| fail(error.to_string()))?;
+        Ok(change)
+    }
+
+    /// Compile only the explicitly supported Ironwood plus lifecycle composition.
+    /// Baseline lifecycle is built separately. Published native descriptors never
+    /// advertise additional executable combinations merely by appearing in a catalog.
+    pub(crate) fn compile_lifecycle_compositions(&mut self) -> Result<(), CatalogError> {
+        if let Some(ironwood) = &self.ironwood {
+            let current = ironwood.selection.clone();
+            self.lifecycle_successor(&current)?;
+        }
+        Ok(())
+    }
+
+    /// Derive lifecycle capture from the currently committed selection.
+    ///
+    /// Installed storage, interfaces, events, host profiles, restrictions and all
+    /// existing service entries are retained. Other native owner cutovers (such
+    /// as Ironwood) must already be supported by this release catalog. This
+    /// publishes descriptors in this in-memory builder only, never in State.
+    /// # Errors
+    /// An unsupported predecessor, invalid service profile or closure.
+    pub fn lifecycle_successor(
+        &mut self,
+        current: &RootSelectionV1,
+    ) -> Result<RootSelectionV1, CatalogError> {
+        current.check_closure(&self.definitions)?;
+        if let Some(id) = self.unsupported(current) {
+            return Err(CatalogError::UnsupportedServices(id));
+        }
+        let Some(DefinitionDescriptorV1::ServicesProfile(mut services)) =
+            self.definitions.get(&current.services_profile).cloned()
+        else {
+            return Err(CatalogError::UnsupportedServices(current.services_profile));
+        };
+        if services
+            .services
+            .iter()
+            .any(|service| service.name == "trigger_lifecycle")
+        {
+            return Err(CatalogError::UnsupportedServices(current.services_profile));
+        }
+        services.services.push(ServiceEntryV1 {
+            name: "trigger_lifecycle".into(),
+            reference_closure: iroha_crypto::Hash::new(
+                iroha_data_model::runtime::TRIGGER_LIFECYCLE_SERVICE_CLOSURE,
+            )
+            .into(),
+        });
+        services.services.sort_by(|a, b| a.name.cmp(&b.name));
+        let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
+        let mut successor = current.clone();
+        successor.services_profile = services;
+        let mut replacements = BTreeMap::new();
+        for binding in &current.bindings {
+            if replacements.contains_key(&binding.implementation) {
+                continue;
+            }
+            let Some(DefinitionDescriptorV1::Implementation(mut implementation)) =
+                self.definitions.get(&binding.implementation).cloned()
+            else {
+                return Err(CatalogError::UnsupportedServices(binding.implementation));
+            };
+            if !matches!(implementation.code, ImplementationCodeV1::Native { .. }) {
+                return Err(CatalogError::UnsupportedServices(binding.implementation));
+            }
+            // Additions keep their dispatch module, including any rebound handlers.
+            // Lifecycle changes their services dependency, not their instruction code.
+            let module = match &implementation.code {
+                ImplementationCodeV1::Native { module, .. } => module.as_str(),
+                _ => unreachable!("native code checked above"),
+            };
+            if module == BASELINE_MODULE || module == "iroha.ironwood.v1" {
+                implementation.code = lifecycle_implementation_code();
+            }
+            implementation.services_profile = services;
+            let id = self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
+            replacements.insert(binding.implementation, id);
+        }
+        for active in &mut successor.active {
+            if let Some(replacement) = replacements.get(active) {
+                *active = *replacement;
+            }
+        }
+        successor.active = sorted(successor.active);
+        // ChangeSet::Deactivate consumes restrictions on the retired bundle;
+        // restrictions on retained interfaces/owners remain unchanged.
+        successor
+            .restrictions
+            .retain(|entry| !replacements.contains_key(&entry.definition));
+        for binding in &mut successor.bindings {
+            binding.implementation = replacements[&binding.implementation];
+        }
+        successor.check_closure(&self.definitions)?;
+        Ok(successor)
+    }
+
+    /// Select one service's semantics from an exact compiled services profile.
+    ///
+    /// Dispatch and node-side support checks must share this predicate when a service is
+    /// composed with independently governed extensions. A supported profile without the
+    /// service returns false; a matching name with a different closure is never treated as
+    /// absence. This consults only the immutable compiled catalog, not untrusted published
+    /// descriptors. Ordinary selection closure/support validation remains required separately.
+    /// The lookup costs O(log definitions + log services), without scanning storage owners.
+    ///
+    /// # Errors
+    /// The complete profile is not compiled, is not a services descriptor, or selects a
+    /// different reference closure for the requested service.
+    pub fn service_enabled(
+        &self,
+        profile: DefinitionId,
+        service: &str,
+        reference_closure: [u8; 32],
+    ) -> Result<bool, CatalogError> {
+        let Some(DefinitionDescriptorV1::ServicesProfile(descriptor)) =
+            self.definitions.get(&profile)
+        else {
+            return Err(CatalogError::UnsupportedServices(profile));
+        };
+        match descriptor
+            .services
+            .binary_search_by(|entry| entry.name.as_str().cmp(service))
+        {
+            Err(_) => Ok(false),
+            Ok(index) if descriptor.services[index].reference_closure == reference_closure => {
+                Ok(true)
+            }
+            Ok(_) => Err(CatalogError::UnsupportedServices(profile)),
+        }
+    }
+
     /// The first definition `selection` relies on that this release cannot execute, if any.
     ///
-    /// Definitions are content-addressed, so a release executes a definition exactly when its
-    /// catalog holds that identity. A node whose release does not support the selection at a
+    /// Definitions are content-addressed. Compiled execution support additionally excludes
+    /// explicitly dormant profile contracts whose execution owners are incomplete. A node whose
+    /// release does not support the selection at a
     /// height stops before that height instead of executing it (§6, "Stop the unsupported").
     #[must_use]
     pub fn unsupported(&self, selection: &RootSelectionV1) -> Option<DefinitionId> {
@@ -835,9 +1798,9 @@ impl ReleaseCatalog {
         .into_iter()
         .chain(selection.installed_storage.iter().copied())
         .chain(selection.active.iter().copied())
-        .find(|id| !self.definitions.contains_key(id))
+        .find(|id| !self.executes_definition(id))
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

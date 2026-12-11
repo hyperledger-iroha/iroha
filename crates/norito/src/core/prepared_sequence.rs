@@ -154,7 +154,7 @@ impl<'input> ChargedElementSequence<'input> {
 fn admit_charged_sequence_spans(bytes: &[u8]) -> Result<(usize, u8), Error> {
     let (count, _) = read_seq_len_slice(bytes)?;
     let flags = effective_decode_flags().unwrap_or_else(default_encode_flags);
-    validate_header_flags(flags)?;
+    validate_layout_code(flags)?;
     validate_binary_sequence_reservation(bytes, flags, count)?;
     reserve_decode_sequence_storage::<SequenceSpan>(count)?;
     Ok((count, flags))
@@ -227,6 +227,7 @@ pub struct RetainedElementSequence {
     budget: iroha_allocation::AllocationBudget,
     source: Option<SequenceSource>,
     spans: Option<iroha_allocation::ChargedBuffer<SequenceSpan>>,
+    span_charge: iroha_allocation::PendingBufferCharge,
     used: Option<usize>,
 }
 
@@ -238,6 +239,7 @@ impl RetainedElementSequence {
             budget: budget.clone(),
             source: None,
             spans: None,
+            span_charge: Default::default(),
             used: None,
         }
     }
@@ -267,11 +269,19 @@ impl RetainedElementSequence {
         let (count, flags) =
             admit_charged_sequence_spans(bytes).map_err(SequenceAdmissionError::Codec)?;
         if self.spans.is_none() {
-            self.spans = Some(
-                iroha_allocation::ChargedBuffer::new(count, &self.budget)
-                    .map_err(SequenceAdmissionError::Allocation)?,
-            );
-            self.source = Some(SequenceSource::new(bytes, flags));
+            let backing = self.span_charge.allocate(count, &self.budget);
+            // Bind at the first physical admission, even when the allocator refused its backing.
+            if self.source.is_none() && (backing.is_ok() || self.span_charge.layout().is_some()) {
+                self.source = Some(SequenceSource::new(bytes, flags));
+            }
+            self.spans = Some(backing.map_err(|error| match error {
+                iroha_allocation::RetainedBufferError::Allocation(error) => {
+                    RetainedSequenceError::Admission(SequenceAdmissionError::Allocation(error))
+                }
+                iroha_allocation::RetainedBufferError::Destination => {
+                    RetainedSequenceError::SourceMismatch
+                }
+            })?);
         }
         let spans = self.spans.as_mut().expect("span storage admitted above");
         let used = fill_charged_sequence_spans(bytes, flags, count, spans)
@@ -315,6 +325,7 @@ impl RetainedElementSequence {
     #[must_use]
     pub fn belongs_to(&self, budget: &iroha_allocation::AllocationBudget) -> bool {
         self.budget.same_pool(budget)
+            && self.span_charge.belongs_to(budget)
             && self
                 .spans
                 .as_ref()
@@ -325,11 +336,14 @@ impl RetainedElementSequence {
     /// `None` represents unrepresentable layout geometry; no storage means zero.
     #[must_use]
     pub fn allocation_bytes(&self) -> Option<usize> {
-        self.spans.as_ref().map_or(Some(0), |spans| {
-            std::alloc::Layout::array::<SequenceSpan>(spans.capacity())
-                .ok()
-                .map(|layout| layout.size())
-        })
+        self.spans.as_ref().map_or_else(
+            || Some(self.span_charge.layout().map_or(0, |layout| layout.size())),
+            |spans| {
+                std::alloc::Layout::array::<SequenceSpan>(spans.capacity())
+                    .ok()
+                    .map(|layout| layout.size())
+            },
+        )
     }
 }
 
@@ -347,7 +361,7 @@ impl RetainedElementSequence {
 pub fn inspect_element_sequence(bytes: &[u8]) -> Result<(usize, usize), Error> {
     let (count, _) = inspect_seq_len_slice(bytes)?;
     let flags = effective_decode_flags().unwrap_or_else(default_encode_flags);
-    validate_header_flags(flags)?;
+    validate_layout_code(flags)?;
     let used = byte_sequence::visit_binary_sequence_with_count(bytes, flags, count, |_| Ok(()))?;
     note_payload_access(bytes, used);
     Ok((count, used))
@@ -371,7 +385,7 @@ pub fn prepare_element_sequence<'input, 'scratch>(
 ) -> Result<PreparedElementSequence<'input, 'scratch>, SequenceDestinationError> {
     let (count, _) = read_seq_len_slice(bytes)?;
     let flags = effective_decode_flags().unwrap_or_else(default_encode_flags);
-    validate_header_flags(flags)?;
+    validate_layout_code(flags)?;
     validate_binary_sequence_reservation(bytes, flags, count)?;
     if count > scratch.len() {
         return Err(SequenceDestinationError::Storage {

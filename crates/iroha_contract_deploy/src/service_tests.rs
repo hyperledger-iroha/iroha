@@ -69,7 +69,8 @@ fn fixture_with_source(source: &str) -> Result<(Config, PlanRecord)> {
     let artifact = kotodama_lang::compiler::Compiler::new()
         .compile_source(source)
         .map_err(|error| eyre!(error))?;
-    let verified = ivm_artifact_admission::verify_contract_artifact(&artifact)?;
+    let verified =
+        ivm_artifact_admission::verify_contract_artifact_with_declared_profile(&artifact)?;
     let fee = FeePaymentIntent::authority(Vec::new(), Some(NonZeroU64::new(1_000_000).unwrap()));
     let address = ContractAddress::derive(
         &config.network_id,
@@ -555,7 +556,8 @@ fn native_sequence_signing_matches_the_retained_plan_layout() -> Result<()> {
     let context = &record.preflight;
     let service = DeploymentService::new(config.clone())?;
     let artifact = hex::decode(&record.artifact_hex)?;
-    let verified = ivm_artifact_admission::verify_contract_artifact(&artifact)?;
+    let verified =
+        ivm_artifact_admission::verify_contract_artifact_with_declared_profile(&artifact)?;
     let request = DeploymentRequest {
         artifact,
         alias: context.contract_alias.clone(),
@@ -699,6 +701,31 @@ fn completed_receipt_fixture(
         readback_block_hash: Hash::new(b"readback-block").to_string(),
         stored_artifact_matches: true,
     }
+}
+
+#[test]
+fn retained_deployment_authority_must_be_the_single_key_of_the_configured_signer() -> Result<()> {
+    use iroha::data_model::account::{MultisigMember, MultisigPolicy};
+    let (config, record) = fixture()?;
+    validate_plan(&record, &config)?;
+    let mut other_key = config.clone();
+    other_key.key_pair = KeyPair::try_from_seed(vec![0x78; 32], iroha_crypto::Algorithm::Ed25519)?;
+    assert_eq!(
+        validate_plan(&record, &other_key).unwrap_err().to_string(),
+        "invalid deployment request: writing or resuming a deployment requires its exact retained authority and signing key"
+    );
+    // A multisig authority is refused even when the configured key is its only member.
+    let member = MultisigMember::new(config.key_pair.public_key().clone(), 1).unwrap();
+    let mut multisig = record.clone();
+    multisig.preflight.authority =
+        AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+    assert_eq!(
+        validate_read_plan(&multisig, &DeploymentReadContext::from(&config))
+            .unwrap_err()
+            .to_string(),
+        "invalid deployment request: retained native deployment authority must be a single-signatory account"
+    );
+    Ok(())
 }
 
 #[test]
@@ -1307,5 +1334,103 @@ fn cancellation_refuses_a_valid_replacement_before_publishing_another_plans_hash
     );
     assert_eq!(service.cancel(&other, &alternate.preflight)?, cancelled);
     assert!(!other.join("attempt-0000.json").exists());
+    Ok(())
+}
+
+#[test]
+fn named_profile_artifact_verification_and_lifecycle_guidance_preserve_exact_identity() -> Result<()>
+{
+    let artifact = kotodama_lang::compiler::Compiler::new_with_options(kotodama_lang::compiler::CompilerOptions {
+        host_policy: ivm_abi::SyscallPolicy::AbiV1RuntimeLifecycle,
+        ..kotodama_lang::compiler::CompilerOptions::c10()
+    }).compile_source("seiyaku Named { hajimari(int initial) { let value = initial; } view fn read() authorize(anyone) -> int { 1 } }").map_err(|error| eyre!(error))?;
+    let mut request = DeploymentRequest {
+        artifact,
+        alias: "named::universal".parse()?,
+        fee_payment: FeePaymentIntent::authority(
+            Vec::new(),
+            Some(NonZeroU64::new(1_000_000).unwrap()),
+        ),
+        governance_approvers: Vec::new(),
+    };
+    let verified = verify_request(&request)?;
+    assert_eq!(
+        verified.syscall_policy,
+        ivm_abi::SyscallPolicy::AbiV1RuntimeLifecycle
+    );
+    let hook = lifecycle::LifecycleHook::from_artifact(&request.artifact)
+        .expect("named lifecycle guidance");
+    assert_eq!(hook.params[0].name, "initial");
+    call::check_contract_arguments(&request.artifact, "read", &norito::json!({}), true)?;
+    request.artifact[ivm_abi::metadata::HEADER_ABI_HASH_OFFSET] ^= 1;
+    assert!(verify_request(&request).is_err());
+    assert!(lifecycle::LifecycleHook::from_artifact(&request.artifact).is_none());
+    Ok(())
+}
+
+#[test]
+fn transaction_intent_readback_matches_each_original_and_refuses_a_substituted_review() -> Result<()>
+{
+    let (config, record) = fixture()?;
+    let service = DeploymentService::new(config)?;
+    let prepared = PreparedDeployment {
+        record: record.clone(),
+    };
+    let expected = prepared.preflight().clone();
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("journal");
+    service.persist(&prepared, &path)?;
+    let original = std::fs::read(path.join("plan.json"))?;
+    let collect = |intent: DeploymentTransactionIntent<'_>| {
+        (
+            intent.name.to_owned(),
+            intent.transaction_hash.to_owned(),
+            intent.payload.clone(),
+        )
+    };
+    let originals = record
+        .transactions
+        .iter()
+        .map(|step| {
+            let signed = decode_transaction(step)?;
+            Ok((
+                step.name.clone(),
+                signed.hash().to_string(),
+                signed.payload().clone(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(!originals.is_empty());
+    let mut fresh = Vec::new();
+    prepared.visit_transaction_intents(|intent| fresh.push(collect(intent)))?;
+    assert_eq!(fresh, originals);
+    let mut retained = Vec::new();
+    service.visit_retained_transaction_intents(&path, &expected, |intent| {
+        retained.push(collect(intent))
+    })?;
+    assert_eq!(retained, originals);
+    assert_eq!(std::fs::read(path.join("plan.json"))?, original);
+
+    let mut wrong_review = expected.clone();
+    wrong_review.transaction_hashes.reverse();
+    assert_ne!(wrong_review.transaction_hashes, expected.transaction_hashes);
+    assert!(
+        service
+            .visit_retained_transaction_intents(&path, &wrong_review, |_| panic!(
+                "an unreviewed plan exposed a transaction"
+            ))
+            .is_err()
+    );
+
+    let mut damaged = record;
+    damaged.transactions.last_mut().unwrap().norito_hex.clear();
+    std::fs::write(path.join("plan.json"), norito::json::to_vec(&damaged)?)?;
+    assert!(
+        service
+            .visit_retained_transaction_intents(&path, &expected, |_| panic!(
+                "invalid later step exposed an earlier intent"
+            ))
+            .is_err()
+    );
     Ok(())
 }

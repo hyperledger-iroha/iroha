@@ -25,7 +25,7 @@ use iroha_data_model::{
     parameter::{
         Parameter, Parameters,
         custom::{CustomParameter, CustomParameterId},
-        system::SumeragiNposParameters,
+        system::{BlockParameters, SumeragiNposParameters},
     },
 };
 use iroha_executor_data_model::permission::{
@@ -106,6 +106,7 @@ fn build(inputs: &Inputs<'_>) -> Result<RawGenesisTransaction> {
             iroha_crypto::Algorithm::Ed25519,
             iroha_crypto::Algorithm::Secp256k1,
             iroha_crypto::Algorithm::BlsNormal,
+            iroha_crypto::Algorithm::MlDsa,
         ])
         .expect("explicit canonical genesis producer policy"),
     )
@@ -141,6 +142,8 @@ fn build(inputs: &Inputs<'_>) -> Result<RawGenesisTransaction> {
         opts.peers,
         Some(request.block_cadence_ms),
         opts.consensus_mode,
+        opts.npos_epoch_blocks,
+        opts.perf_profile,
     )?;
     genesis = genesis
         .into_builder()
@@ -599,6 +602,8 @@ fn apply_parameter_overrides(
     peers: NonZeroU16,
     block_cadence_ms: Option<u64>,
     consensus_mode: SumeragiConsensusMode,
+    epoch_blocks: Option<NonZeroU64>,
+    perf_profile: Option<LocalnetPerfProfile>,
 ) -> Result<RawGenesisTransaction> {
     let npos = consensus_mode == SumeragiConsensusMode::Npos;
     let mut parameters = genesis
@@ -607,8 +612,13 @@ fn apply_parameter_overrides(
     // into_builder retains the original parameter snapshot: append only changed parameters,
     // since replaying unchanged authority would duplicate staking.
     let original = parameters.parameters().collect::<Vec<_>>();
-    parameters.block.max_transactions =
-        NonZeroU64::new(BLOCK_MAX_TRANSACTIONS).expect("block max transactions is nonzero");
+    if let Some(profile) = perf_profile {
+        parameters.block = BlockParameters::throughput_benchmark(profile.inputs())
+            .map_err(|reason| eyre!(reason))?;
+    } else {
+        parameters.block.max_transactions =
+            NonZeroU64::new(BLOCK_MAX_TRANSACTIONS).expect("block max transactions is nonzero");
+    }
     if let Some(cadence) = block_cadence_ms {
         parameters.sumeragi.block_cadence_ms =
             NonZeroU64::new(cadence).expect("validated non-zero block cadence");
@@ -621,6 +631,17 @@ fn apply_parameter_overrides(
             .transpose()?
             .flatten()
             .unwrap_or_default();
+        if let Some(length) = epoch_blocks {
+            parameters.sumeragi.epoch_length_blocks = length;
+            npos_parameters.epoch_length_blocks = length;
+            // Keep evidence and delayed slashing within the three retained committee rosters.
+            npos_parameters.evidence_horizon_blocks = npos_parameters
+                .evidence_horizon_blocks
+                .min(length.get().saturating_mul(2));
+            npos_parameters.slashing_delay_blocks =
+                npos_parameters.slashing_delay_blocks.min(length.get());
+            npos_parameters.validate().map_err(|reason| eyre!(reason))?;
+        }
         // The signed election ceiling matches the generated roster.
         npos_parameters.max_validators = u32::from(peers.get());
         npos_parameters.min_self_bond = 1_u64.into();

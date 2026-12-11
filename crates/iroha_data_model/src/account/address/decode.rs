@@ -144,7 +144,7 @@ impl Destination for Ordinary {
         }
     }
     fn key(&self, algorithm: Algorithm, payload: &[u8]) -> Result<Self::Key, Self::Error> {
-        decode_public_key(algorithm, payload)
+        admit_algorithm_public_key(algorithm, payload)
     }
     fn members(&self, count: usize) -> Result<Self::Members, Self::Error> {
         allocate_multisig_members(count)

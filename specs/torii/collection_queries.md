@@ -2,8 +2,8 @@
 
 Every Torii collection (domains, accounts, asset definitions, NFTs, RWA lots,
 account assets, asset holders, transactions, account transactions, repo
-agreements, effective account permissions, subscription plans, subscriptions,
-and UAID manifests) is read with one query language and returns one page envelope. The same language is
+agreements, stored roles, account role assignments, effective account permissions, subscription plans, subscriptions,
+UAID manifests and trigger completions) is read with one query language and returns one page envelope. The same language is
 used by the SDKs, the `iroha` CLI and the event-stream `filter` parameter.
 The Rust reference implementation is
 [`iroha_torii_shared::list_query`](../../crates/iroha_torii_shared/src/list_query/mod.rs);
@@ -37,6 +37,8 @@ Design rules:
 | transactions | — | `POST /v1/transactions/query` |
 | account transactions | `GET /v1/accounts/{account_id}/transactions` | `POST /v1/accounts/{account_id}/transactions/query` |
 | repo agreements | `GET /v1/repo/agreements` | `POST /v1/repo/agreements/query` |
+| roles | `GET /v1/roles` | `POST /v1/roles/query` |
+| account roles | `GET /v1/accounts/{account_id}/roles` | `POST /v1/accounts/{account_id}/roles/query` |
 | account permissions | `GET /v1/accounts/{account_id}/permissions` | `POST /v1/accounts/{account_id}/permissions/query` |
 | subscription plans | `GET /v1/subscriptions/plans` | `POST /v1/subscriptions/plans/query` |
 | subscriptions | `GET /v1/subscriptions` | `POST /v1/subscriptions/query` |
@@ -46,10 +48,11 @@ Design rules:
 | contract events | `GET /v1/contracts/events` | `POST /v1/contracts/events/query` |
 | bonds | `GET /v1/bonds` | — |
 | bond entitlements | `GET /v1/bonds/{bond_id}/entitlements` | — |
+| trigger completions | `GET /v1/triggers/completed` (operator signature) | — |
 
 `GET` and `POST …/query` are equivalent; `POST` additionally supports
-`aggregate` and avoids URL length limits. Responses are JSON. Transactions, account movements, asset movements, contract activity and events
-are [history collections](#history-collections) with a few
+`aggregate` and avoids URL length limits. Responses are JSON. Transactions, account movements, asset movements, contract activity, events
+and trigger completions are [history collections](#history-collections) with a few
 restrictions.
 
 Collection planning, source scans, filtering, projection and final JSON encoding
@@ -62,6 +65,13 @@ Domain, account and NFT sources evaluate available scalar fields before
 serializing metadata. Unknown metadata predicates remain undecided through
 `and`, `or` and `not`; every surviving complete row still passes the ordinary
 filter. Rejected source entries continue to count toward the scan limit.
+Effective account permissions hold each payload as its canonical text through
+the filter, `include_total`, the order and the cursor seek. A list of object
+payloads of any length therefore spends the read's decode budget only on the
+rows of the returned page. Scalar payloads are decoded for their order and array
+payloads for a `payload` predicate, because those comparisons need their values,
+and an aggregate decodes every row. A refused decode follows the owner ladder
+below.
 
 ## Request controls
 
@@ -292,6 +302,8 @@ absent.
 | asset holders | `id` (the partition's canonical asset literal `<definition>#<account>[#dataspace:<id>]`), `account_id`, `asset`, `asset_alias`, `scope` (strings, *sort*), `quantity` (decimal, *sort*) | `id` (holder account, then scope) |
 | transactions, account transactions | `entrypoint_hash`, `block_hash`, `authority` (string or null), `entrypoint_kind` (strings), `block_height`, `block_index`, `timestamp_ms` (number or null) (numbers), `result_ok` (bool), `asset_ids`, `asset_definition_ids` (lists of strings), `metadata.*` | newest first |
 | repo agreements | `id`, `initiator`, `counterparty`, `custodian`, `status`, `cash_source`, `cash_leg.asset_definition_id`, `collateral_leg.asset_definition_id`, `collateral_custody_asset` (strings, *sort*), `cash_leg.quantity`, `collateral_leg.quantity` (decimals, *sort*), `rate_bps`, `maturity_timestamp_ms`, `initiated_timestamp_ms`, `last_margin_check_timestamp_ms`, `settlement_timestamp_ms`, `governance.haircut_bps`, `governance.margin_frequency_secs` (numbers, *sort*), `governance.allow_early_repayment` (bool) | `id` |
+| roles | `id` (string, *sort*), `permissions` (JSON); exact stored permission set | `id` |
+| account roles | `id` (string, *sort*); exact assigned role identity | `id` |
 | account permissions | `name` (string, *sort*), `payload` (JSON); effective grants include direct and role permissions, deduplicated by name and payload | `name`, `payload` |
 | subscription plans | `id`, `provider` (strings, *sort*), `billing`, `pricing` (JSON) | `id` |
 | subscriptions | `id`, `owned_by`, `plan_id`, `provider`, `subscriber`, `status`, `billing_trigger_id` (strings, *sort*), `current_period_start_ms`, `current_period_end_ms`, `next_charge_ms`, `cancel_at_ms`, `failure_count` (numbers, *sort*), `cancel_at_period_end` (bool), `usage_accumulated`, `invoice`, `plan` (JSON) | `id` |
@@ -301,7 +313,17 @@ absent.
 | bonds | `id`, `vault`, `terms.issuer`, `terms.paying_agent`, `terms.payment_asset`, `terms.identifiers.isin`, `state.lifecycle` (strings, *sort*), `terms.coupon_rate_bps`, `terms.coupon_frequency`, `terms.issue_date_ms`, `terms.maturity_date_ms` (numbers, *sort*), `state.outstanding_units`, `state.redeemed_units`, `state.retired_units` (decimals, *sort*), `state.transfers_frozen` (bool), `terms`, `state` (JSON); each item is the complete `BondRecord` | `id` |
 | bond entitlements | `id` (`<index>:<holder>`), `bond`, `holder` (strings, *sort*), `index`, `claimed_at_ms` (number or null) (numbers, *sort*), `units`, `amount` (decimals, *sort*), `claimed` (bool) | `id` (cash flow, then holder) |
 | asset movements | `id` (`<tx_hash>:<movement_index>`), `kind` (`TRANSFER`, `MINT`, `BURN`, `OFFLINE_LOAD`, `OFFLINE_UNLOAD`, `OFFLINE_FEE`, `OFFLINE_CHARGE`), `asset_definition_id`, `tx_hash`, `authority`, `from_account_id` (string or null for `MINT`), `to_account_id` (string or null for `BURN`) (strings), `timestamp_ms`, `block_height`, `block_index`, `movement_index` (numbers), `amount` (decimal), `result_ok` (bool) | newest chain position first, then descending movement index |
+| trigger completions | `trigger_id`, `trigger_execution_hash`, `outcome` (`Success`, `Failure`), `message` (string or null) (strings), `block_height`, `output_index`, `completion_index`, `entrypoint_index` (number or null), `step_index` (numbers) | descending `block_height`, `output_index`, `completion_index` |
 | contract events | `event_id`, `provenance` (always `emitted`), `authority`, `execution_hash_hex`, `block_hash_hex`, `contract_address`, `event_kind` (strings), `schema_version`, `timestamp_ms`, `block_height`, `output_index`, `emission_index` (numbers), `result_ok` (always true), `participants`, `asset_ids` (lists of strings), `numeric_fields`, `payload`, `emission`, `fee_payment` (JSON) | descending `block_height`, `output_index`, `emission_index` |
+
+Stored role reads require canonical account authentication and `CanReadAllLedgerData`.
+Account-role reads require the target account itself, an exact `CanReadAccountData`
+grant, or `CanReadAllLedgerData`; public data space visibility alone does not disclose
+assignments. The authoritative peer rechecks the current grant and exact target.
+Both sources seek their ordered State indexes and share collection scan, row-byte,
+response and cursor limits. Account-role cursors bind the canonical account as well
+as the filter and ordering. Role rows preserve stored permissions; the separate
+account-permissions collection returns their effective union with direct grants.
 
 Subscription status is a lower-case string (`active`, `paused`, `past_due`,
 `canceled`, `suspended`). Manifest status is `Pending`, `Active`, `Expired` or
@@ -364,6 +386,8 @@ descending. Account transactions are the committed transactions the account
 signed or that reference it. Contract activity projects committed top-level
 contract calls. Native event pages walk committed execution outputs and their
 emissions in descending `(block_height, output_index, emission_index)` order.
+Trigger completion pages walk the same outputs and their completion records in
+descending `(block_height, output_index, completion_index)` order.
 Account movement pages add a descending
 `movement_index` within each transaction, so page boundaries never skip other
 movements from that transaction. A cursor within a carrier contains only a
@@ -450,6 +474,32 @@ a rejected output retaining emissions is invalid.
   visibility of that committed input's route legs. Block-approved and Time
   callbacks use their public source event and the emitting contract's scope.
 
+### Trigger completions
+
+`GET /v1/triggers/completed` lists the trigger completions persisted in committed execution
+outputs, one row per completion record of a Network, Pipeline or Time output, newest first by
+`(block_height, output_index, completion_index)`. It is an operator route: the request carries
+the operator signature, and the read is this node's own, without fan-out.
+
+- `output_index` is the output's position in its block and `completion_index` the completion's
+  position in that output. `entrypoint_index` is the Network input's position in the block and
+  `null` for Pipeline and Time outputs. `trigger_execution_hash` is the output's execution call
+  hash: the entrypoint hash of a Network input, otherwise the invocation hash. `step_index` is
+  the callback's invocation ordinal within that root call. `message` is the failure reason and
+  `null` for `Success`.
+- Completions belong to no data space of their own, so they are served only to a reader of all
+  ledger data, which the operator signature is. Any narrower visibility reads an empty page.
+- A page that fills up inside a block continues after its last examined completion. A page
+  whose history budget ends between blocks continues strictly below the last block it examined
+  completely, so a sparse stretch returns short or empty pages with advancing cursors. A budget
+  that cannot read even the page's first block returns `query_scan_limit_exceeded`.
+- A query owner's capacity refusal after at least one complete block also ends the page at that
+  block boundary; the refusal of a page's first block is the request's own error.
+- A trigger, an outcome or a height range is selected with the filter, for example
+  `filter=trigger_id = "…" and outcome = "Failure" and block_height >= 1200`. Like every
+  collection, the route rejects any other parameter with `invalid_query` and answers with the
+  page envelope alone.
+
 ### Asset movements
 
 `/v1/assets/{definition_id}/movements` lists every committed movement of one asset
@@ -468,8 +518,11 @@ committed block once into a local index, so a page costs the same at any chain l
   transactions add an `OFFLINE_LOAD` row (payer to reserve) when the immutable issuance record
   names the transaction, and an `OFFLINE_UNLOAD` row (reserve to the unloading account) or an
   `OFFLINE_FEE` row (reserve to the fee beneficiary) when the immutable payout record names it.
-  A quoted online charge is its own `OFFLINE_CHARGE` row after the leg it belongs to: payer to the
-  charge beneficiary for a Load, reserve to the charge beneficiary for an Unload. An Unload whose
+  A top-level Spartan Unload (`iroha.kagemusha.spartan.unload.v1`) settles through the same
+  payout record and adds the same rows as an original-family Unload; Spartan program installation
+  and Activate move no value. A quoted online charge is its own `OFFLINE_CHARGE` row after the
+  leg it belongs to: payer to the charge beneficiary for a Load, reserve to the charge beneficiary
+  for an Unload. An Unload whose
   whole value is its charge has only its `OFFLINE_CHARGE` row, and a retry that finds an earlier
   payout moved nothing and has no row. Amounts are the registered atomic units at the registered
   scale.
@@ -564,7 +617,11 @@ accept shared `filter`, `select`, `limit` and `cursor`. Collections are
 `accounts`, `domains`, `asset-definitions`, `assets`, `nfts`, `rwas`, `blocks`,
 `transactions`, `transactions/latest`, `instructions` and `instructions/latest`.
 All return `Page` with `items` and `next_cursor`; there is no nested pagination
-object or sampling timestamp. The default limit is 25 and maximum 100.
+object or sampling timestamp. The default limit is 25 and the maximum is 100,
+except `blocks`: its rows are fixed-size block summaries, so one blocks page may
+hold up to 1,000 rows. A full 1,000-row blocks page outgrows the smallest
+routed-read owner; adaptive admission serves it with the next owner in the
+configured ladder, which the default query working set includes.
 `sort`, `aggregate` and `include_total` are rejected because these feeds retain
 bounded scans in their existing canonical index or newest-history order.
 

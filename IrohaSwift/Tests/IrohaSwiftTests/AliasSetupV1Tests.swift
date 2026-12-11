@@ -26,7 +26,7 @@ final class AliasSetupV1Tests: XCTestCase {
 
     func testAliasPlanBodiesRejectRetiredChainAliasesAndNonCanonicalNetworkIds() throws {
         let authority = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0x18))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0x18), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let anchor = try AliasPlanAnchorV1(
             blockHeight: 1,
@@ -123,7 +123,7 @@ final class AliasSetupV1Tests: XCTestCase {
 
     func testAccountAliasIntentPreservesTairaTargetAccount() throws {
         let target = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0x17))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0x17), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let intent = try AliasAccountIntentV1(
             alias: ResolvedAccountAliasV1(
@@ -224,7 +224,7 @@ final class AliasSetupV1Tests: XCTestCase {
 
         let alias = try ResolvedAccountAliasV1(canonicalName: "merchant@banka.paynet", dataspaceId: 7)
         let fixtureKeypair = try Keypair(privateKeyBytes: Data(repeating: 0xC1, count: 32))
-        let authority = try AccountId.makeI105(publicKey: fixtureKeypair.publicKey)
+        let authority = try AccountId.makeI105(publicKey: fixtureKeypair.publicKey, algorithm: "ed25519")
         let intent = AliasIntentV1.accountAlias(
             try AliasAccountIntentV1(
                 alias: alias,
@@ -591,8 +591,8 @@ final class AliasSetupV1Tests: XCTestCase {
 
     func testLifecycleBuildersNeverCarryLeaseExpiryInBindingChanges() throws {
         let alias = try ResolvedAccountAliasV1(canonicalName: "merchant@paynet", dataspaceId: 7)
-        let oldAccount = try AccountId.makeI105(publicKey: validEd25519PublicKey(seed: 0x21))
-        let newAccount = try AccountId.makeI105(publicKey: validEd25519PublicKey(seed: 0x22))
+        let oldAccount = try AccountId.makeI105(publicKey: validEd25519PublicKey(seed: 0x21), algorithm: "ed25519")
+        let newAccount = try AccountId.makeI105(publicKey: validEd25519PublicKey(seed: 0x22), algorithm: "ed25519")
         let rebind = try RebindAccountAlias(
             alias: alias,
             expectedTargetAccount: oldAccount,
@@ -615,7 +615,7 @@ final class AliasSetupV1Tests: XCTestCase {
     }
 
     func testLifecyclePlanVerifiesRenewalAndExactAutoRenewNoOp() throws {
-        let authority = try AccountId.makeI105(publicKey: validEd25519PublicKey(seed: 0x31))
+        let authority = try AccountId.makeI105(publicKey: validEd25519PublicKey(seed: 0x31), algorithm: "ed25519")
         let alias = try ResolvedAccountAliasV1(canonicalName: "merchant@paynet", dataspaceId: 7)
         let guardValue = try AliasQuoteGuardV1(
             expectedPolicyVersion: 2,

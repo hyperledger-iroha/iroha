@@ -4,19 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import List, Mapping, Optional, Sequence, Tuple, Union
 
 from blake3 import blake3
 from iroha_native import require_account_codec_v1
 
 HEADER_VERSION_V1 = 0
 HEADER_NORM_VERSION_V1 = 1
-I105_SENTINEL_SORA = "sora"
-I105_SENTINEL_TEST = "test"
-I105_SENTINEL_DEV = "dev"
-I105_NUMERIC_SENTINEL_PREFIX = "n"
-I105_CHECKSUM_LEN = 6
-BECH32M_CONST = 0x2BC830A3
 DEFAULT_CHAIN_DISCRIMINANT = 0x02F1
 I105_DISCRIMINANT_MAX = 0xFFFF
 ACCOUNT_ADDRESS_MAX_BYTES = 64 * 1024 * 1024
@@ -32,58 +26,30 @@ I105_WARNING = (
 BASE58_ALPHABET: Tuple[str, ...] = tuple(
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 )
-IROHA_POEM_KANA_HALFWIDTH: Tuple[str, ...] = (
-    "ｲ",
-    "ﾛ",
-    "ﾊ",
-    "ﾆ",
-    "ﾎ",
-    "ﾍ",
-    "ﾄ",
-    "ﾁ",
-    "ﾘ",
-    "ﾇ",
-    "ﾙ",
-    "ｦ",
-    "ﾜ",
-    "ｶ",
-    "ﾖ",
-    "ﾀ",
-    "ﾚ",
-    "ｿ",
-    "ﾂ",
-    "ﾈ",
-    "ﾅ",
-    "ﾗ",
-    "ﾑ",
-    "ｳ",
-    "ヰ",
-    "ﾉ",
-    "ｵ",
-    "ｸ",
-    "ﾔ",
-    "ﾏ",
-    "ｹ",
-    "ﾌ",
-    "ｺ",
-    "ｴ",
-    "ﾃ",
-    "ｱ",
-    "ｻ",
-    "ｷ",
-    "ﾕ",
-    "ﾒ",
-    "ﾐ",
-    "ｼ",
-    "ヱ",
-    "ﾋ",
-    "ﾓ",
-    "ｾ",
-    "ｽ",
+
+
+def _owner():
+    """The account-ID owner module (``iroha_torii_client._account_id``).
+
+    Imported on first use: importing this SDK must not load the Torii client package.
+    """
+
+    from iroha_torii_client import _account_id
+
+    return _account_id
+
+
+# The I105 alphabet and text rules belong to the account-ID owner module.
+_OWNER_CONSTANTS = frozenset(
+    ("IROHA_POEM_KANA_HALFWIDTH", "I105_ALPHABET", "I105_BASE", "I105_INDEX")
 )
-I105_ALPHABET: Tuple[str, ...] = BASE58_ALPHABET + IROHA_POEM_KANA_HALFWIDTH
-I105_BASE = len(I105_ALPHABET)
-I105_INDEX = {symbol: idx for idx, symbol in enumerate(I105_ALPHABET)}
+
+
+def __getattr__(name: str):
+    if name in _OWNER_CONSTANTS:
+        return getattr(_owner(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 
 def require_canonical_asset_definition_id(value: object, context: str) -> str:
@@ -186,22 +152,25 @@ class AddressHeader:
         class_bits = (byte >> 3) & 0b11
         norm_version = (byte >> 1) & 0b11
         ext_flag = bool(byte & 0b1)
+        # Rust's AddressHeader::decode order: extension flag, class, version, normalization.
         if ext_flag:
             raise AccountAddressError("address header reserves extension flag but it was set")
-        if version != HEADER_VERSION_V1:
-            raise AccountAddressError(f"unsupported address header version: {version}")
-        if norm_version != HEADER_NORM_VERSION_V1:
-            raise AccountAddressError(f"unsupported normalization version: {norm_version}")
         try:
             class_ = AddressClass(class_bits)
         except ValueError as exc:
             raise AccountAddressError(f"unknown address class: {class_bits}") from exc
+        if version != HEADER_VERSION_V1:
+            raise AccountAddressError(f"unsupported address header version: {version}")
+        if norm_version != HEADER_NORM_VERSION_V1:
+            raise AccountAddressError(f"unsupported normalization version: {norm_version}")
         return cls.new(version, class_, norm_version)
 
 
 class CurveId(IntEnum):
     ED25519 = 1
     MLDSA = 2
+    MLDSA87 = 16
+    AIGIS_SIG2_SM3 = 17
     BLS_NORMAL = 3
     SECP256K1 = 4
     BLS_SMALL = 5
@@ -231,6 +200,8 @@ class CurveId(IntEnum):
             "ed": cls.ED25519,
             "mldsa": cls.MLDSA,
             "ml-dsa": cls.MLDSA,
+            "ml-dsa-87": cls.MLDSA87,
+            "aigis-sig2-sm3": cls.AIGIS_SIG2_SM3,
             "ml_dsa": cls.MLDSA,
             "mldsa65": cls.MLDSA,
             "ml-dsa-65": cls.MLDSA,
@@ -278,6 +249,7 @@ class ControllerPayload:
     CONTROLLER_SINGLE_KEY_TAG = 0x00
     CONTROLLER_SINGLE_KEY_EXTENDED_TAG = 0x02
     ML_DSA_65_PUBLIC_KEY_LENGTH = 1_952
+    ML_DSA_87_PUBLIC_KEY_LENGTH = 2_592
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "curve", CurveId.from_byte(self.curve))
@@ -292,13 +264,17 @@ class ControllerPayload:
 
     @classmethod
     def _validate_public_key(cls, curve: CurveId, public_key: bytes) -> None:
-        if curve == CurveId.MLDSA and (
-            len(public_key) != cls.ML_DSA_65_PUBLIC_KEY_LENGTH
-            or not any(public_key)
-        ):
-            raise AccountAddressError(
-                "invalid ML-DSA public key: expected a nonzero 1952-byte ML-DSA-65 key"
-            )
+        if curve == CurveId.AIGIS_SIG2_SM3:
+            coefficients = public_key[32:]
+            if len(public_key) != 1312 or not any(coefficients) or max(coefficients) > 236:
+                raise AccountAddressError("invalid Aigis-Sig2-SM3 public key")
+        if curve in (CurveId.MLDSA, CurveId.MLDSA87):
+            length, suite = ((cls.ML_DSA_65_PUBLIC_KEY_LENGTH, 65) if curve == CurveId.MLDSA
+                             else (cls.ML_DSA_87_PUBLIC_KEY_LENGTH, 87))
+            if len(public_key) != length or not any(public_key):
+                raise AccountAddressError(
+                    f"invalid ML-DSA public key: expected a nonzero {length}-byte ML-DSA-{suite} key"
+                )
 
     @classmethod
     def single_key(cls, public_key: bytes, algorithm: str) -> "ControllerPayload":
@@ -334,44 +310,6 @@ class ControllerPayload:
             out.extend(len(self.public_key).to_bytes(2, byteorder="big"))
         out.extend(self.public_key)
 
-    @classmethod
-    def decode(cls, data: bytes, cursor: int) -> Tuple[Union["ControllerPayload", "MultisigControllerPayload"], int]:
-        if cursor >= len(data):
-            raise AccountAddressError("invalid length for address payload")
-        tag = data[cursor]
-        cursor += 1
-        if tag == 1:
-            return MultisigControllerPayload.decode(data, cursor)
-        if tag not in (
-            cls.CONTROLLER_SINGLE_KEY_TAG,
-            cls.CONTROLLER_SINGLE_KEY_EXTENDED_TAG,
-        ):
-            raise AccountAddressError(f"unknown controller payload tag: {tag}")
-        if cursor >= len(data):
-            raise AccountAddressError("invalid length for address payload")
-        curve = CurveId.from_byte(data[cursor])
-        cursor += 1
-        if tag == cls.CONTROLLER_SINGLE_KEY_TAG:
-            if cursor >= len(data):
-                raise AccountAddressError("invalid length for address payload")
-            length = data[cursor]
-            cursor += 1
-        else:
-            if cursor + 1 >= len(data):
-                raise AccountAddressError("invalid length for address payload")
-            length = int.from_bytes(data[cursor : cursor + 2], byteorder="big")
-            cursor += 2
-            if length <= 0xFF:
-                raise AccountAddressError(
-                    "short public keys must use the compact controller tag"
-                )
-        end = cursor + length
-        if end > len(data):
-            raise AccountAddressError("invalid length for address payload")
-        public_key = data[cursor:end]
-        cls._validate_public_key(curve, public_key)
-        return cls(tag=tag, curve=curve, public_key=public_key), end
-
 
 @dataclass(frozen=True)
 class MultisigMember:
@@ -388,9 +326,10 @@ class MultisigMember:
         if not 1 <= memoryview(self.public_key).nbytes <= 65535:
             raise AccountAddressError("public key length must fit a positive u16")
         object.__setattr__(self, "public_key", bytes(self.public_key))
+        # Rust checks a member's key before its weight.
+        ControllerPayload(0 if len(self.public_key) <= 255 else 2, self.curve, self.public_key)
         if isinstance(self.weight, bool) or not isinstance(self.weight, int) or not 1 <= self.weight <= 65535:
             raise AccountAddressError("multisig member weight must be a positive u16")
-        ControllerPayload(0 if len(self.public_key) <= 255 else 2, self.curve, self.public_key)
 
 
 @dataclass(frozen=True)
@@ -431,30 +370,6 @@ class MultisigControllerPayload:
             out.extend(len(member.public_key).to_bytes(2, "big"))
             out.extend(member.public_key)
 
-    @classmethod
-    def decode(cls, data: bytes, cursor: int) -> Tuple["MultisigControllerPayload", int]:
-        if cursor + 5 > len(data):
-            raise AccountAddressError("truncated multisig policy header")
-        version = data[cursor]
-        threshold = int.from_bytes(data[cursor + 1:cursor + 3], "big")
-        count = int.from_bytes(data[cursor + 3:cursor + 5], "big")
-        cursor += 5
-        if count == 0 or count > (len(data) - cursor) // 6:
-            raise AccountAddressError("truncated multisig members")
-        members = []
-        for _ in range(count):
-            if cursor + 5 > len(data):
-                raise AccountAddressError("truncated multisig member")
-            curve = CurveId.from_byte(data[cursor])
-            weight = int.from_bytes(data[cursor + 1:cursor + 3], "big")
-            length = int.from_bytes(data[cursor + 3:cursor + 5], "big")
-            cursor += 5
-            if length == 0 or cursor + length > len(data):
-                raise AccountAddressError("truncated multisig public key")
-            members.append(MultisigMember(curve, data[cursor:cursor + length], weight))
-            cursor += length
-        return cls(version, threshold, tuple(members)), cursor
-
 
 @dataclass(frozen=True)
 class AccountAddress:
@@ -475,7 +390,7 @@ class AccountAddress:
 
     @classmethod
     def from_account(
-        cls, *, public_key: bytes, algorithm: str = "ed25519"
+        cls, *, public_key: bytes, algorithm: str = "ml-dsa"
     ) -> "AccountAddress":
         header = AddressHeader.new(
             version=HEADER_VERSION_V1, class_=AddressClass.SINGLE_KEY, norm_version=HEADER_NORM_VERSION_V1
@@ -488,6 +403,8 @@ class AccountAddress:
         """Construct one canonical ordered policy; reject duplicate or invalid keys."""
         names = {
             CurveId.ED25519: "ed25519", CurveId.MLDSA: "ml-dsa",
+            CurveId.MLDSA87: "ml-dsa-87",
+            CurveId.AIGIS_SIG2_SM3: "aigis-sig2-sm3",
             CurveId.BLS_NORMAL: "bls_normal", CurveId.BLS_SMALL: "bls_small",
             CurveId.SECP256K1: "secp256k1", CurveId.SM2: "sm2",
             CurveId.GOST_256_A: "gost3410-2012-256-paramset-a",
@@ -507,9 +424,30 @@ class AccountAddress:
         if not payload or len(payload) > ACCOUNT_ADDRESS_MAX_BYTES:
             raise AccountAddressError("invalid length for address payload")
         header = AddressHeader.decode(payload[0])
-        cursor = 1
-        controller, cursor = ControllerPayload.decode(payload, cursor)
-        if cursor != len(payload):
+        # The account-ID owner walks the controller in the order Rust's
+        # decode::controller does, checking each curve as it reads it; this model
+        # then checks keys, the multisig policy and trailing bytes in Rust's order.
+        owner = _owner()
+        try:
+            read, end = owner.read_account_controller_prefix(payload, check_curve=CurveId.from_byte)
+        except owner.AccountIdLayoutError as error:
+            if error.reason == "unknown-tag":
+                raise AccountAddressError(f"unknown controller payload tag: {payload[1]}") from error
+            raise AccountAddressError(str(error)) from error
+        if isinstance(read, owner.AccountKey):
+            tag = (
+                ControllerPayload.CONTROLLER_SINGLE_KEY_TAG
+                if len(read.public_key) <= 0xFF
+                else ControllerPayload.CONTROLLER_SINGLE_KEY_EXTENDED_TAG
+            )
+            controller = ControllerPayload(tag, read.curve, read.public_key)
+        else:
+            controller = MultisigControllerPayload(
+                read.version,
+                read.threshold,
+                tuple(MultisigMember(member.curve, member.public_key, member.weight) for member in read.members),
+            )
+        if end != len(payload):
             raise AccountAddressError("unexpected trailing bytes in canonical payload")
         return cls(header=header, controller=controller)
 
@@ -522,8 +460,8 @@ class AccountAddress:
             raise AccountAddressError("account address literals must not contain surrounding whitespace")
         payload = decode_i105_string(literal, expected_discriminant=expected_discriminant)
         address = cls.from_canonical_bytes(payload)
-        discriminant = i105_discriminant_from_sentinel(literal)
-        if discriminant is not None and address.to_i105(discriminant) != literal:
+        _, discriminant = split_i105_sentinel(literal, payload)
+        if address.to_i105(discriminant) != literal:
             raise AccountAddressError("account address literals must use canonical I105 form")
         return address
 
@@ -586,66 +524,23 @@ def normalize_i105_discriminant(
 
 
 def i105_sentinel_for_discriminant(discriminant: int) -> str:
-    discriminant = normalize_i105_discriminant(discriminant)
-    if discriminant == CHAIN_DISCRIMINANT_SORA:
-        return I105_SENTINEL_SORA
-    if discriminant == CHAIN_DISCRIMINANT_TEST:
-        return I105_SENTINEL_TEST
-    if discriminant == CHAIN_DISCRIMINANT_DEV:
-        return I105_SENTINEL_DEV
-    return f"{I105_NUMERIC_SENTINEL_PREFIX}{discriminant}"
+    return _owner().i105_sentinel(normalize_i105_discriminant(discriminant))
 
 
-def parse_i105_sentinel_and_payload(encoded: str) -> Optional[Tuple[int, str]]:
-    sentinels = (
-        (CHAIN_DISCRIMINANT_SORA, I105_SENTINEL_SORA),
-        (CHAIN_DISCRIMINANT_TEST, I105_SENTINEL_TEST),
-        (CHAIN_DISCRIMINANT_DEV, I105_SENTINEL_DEV),
-    )
-    for discriminant, sentinel in sentinels:
-        if encoded.startswith(sentinel):
-            return discriminant, encoded[len(sentinel) :]
-    if not encoded.startswith(I105_NUMERIC_SENTINEL_PREFIX):
-        return None
-    index = len(I105_NUMERIC_SENTINEL_PREFIX)
-    while index < len(encoded) and "0" <= encoded[index] <= "9":
-        index += 1
-    if index == len(I105_NUMERIC_SENTINEL_PREFIX):
-        return None
+def i105_payload(canonical: bytes) -> str:
+    """The text after an I105 literal's sentinel (``_account_id.i105_payload``)."""
+
+    return _owner().i105_payload(canonical)
+
+
+def split_i105_sentinel(encoded: str, canonical: bytes) -> Tuple[str, int]:
+    """Return the sentinel and chain discriminant of ``encoded``, the I105 literal of
+    ``canonical`` as the Rust owner decoded it (``_account_id.split_i105_sentinel``)."""
+
     try:
-        discriminant = int(encoded[1:index])
-    except ValueError:
-        return None
-    normalized = normalize_i105_discriminant(
-        discriminant, "i105 chain discriminant sentinel"
-    )
-    return normalized, encoded[index:]
-
-
-def i105_discriminant_from_sentinel(encoded: str) -> Optional[int]:
-    parsed = parse_i105_sentinel_and_payload(encoded)
-    return parsed[0] if parsed is not None else None
-
-
-def strip_i105_sentinel(encoded: str, expected_discriminant: Optional[int] = None) -> str:
-    expected = (
-        None
-        if expected_discriminant is None
-        else normalize_i105_discriminant(
-            expected_discriminant, "expected i105 chain discriminant"
-        )
-    )
-    parsed = parse_i105_sentinel_and_payload(encoded)
-    if parsed is None:
-        raise AccountAddressError(
-            "i105 address is missing the expected chain-discriminant sentinel"
-        )
-    found, payload = parsed
-    if expected is not None and found != expected:
-        raise AccountAddressError(
-            f"unexpected i105 chain discriminant: expected {expected}, found {found}"
-        )
-    return payload
+        return _owner().split_i105_sentinel(encoded, canonical)
+    except ValueError as error:
+        raise AccountAddressError(str(error)) from error
 
 
 def encode_i105_string(canonical: bytes, *, discriminant: int = DEFAULT_CHAIN_DISCRIMINANT) -> str:
@@ -657,20 +552,22 @@ def encode_i105_string(canonical: bytes, *, discriminant: int = DEFAULT_CHAIN_DI
 
 
 def decode_i105_string(encoded: str, *, expected_discriminant: Optional[int] = None) -> bytes:
-    strip_i105_sentinel(encoded, expected_discriminant=expected_discriminant)
+    """Decode with the Rust owner, which reads the sentinel, checks the expected chain
+    and refuses every non-canonical spelling."""
+
+    expected = (
+        None
+        if expected_discriminant is None
+        else normalize_i105_discriminant(
+            expected_discriminant, "expected i105 chain discriminant"
+        )
+    )
     try:
-        return bytes(require_account_codec_v1()._parse_account_address_v1(encoded, expected_discriminant))
+        return bytes(require_account_codec_v1()._parse_account_address_v1(encoded, expected))
     except ValueError as error:
         raise AccountAddressError(str(error)) from error
 
 
-def decode_i105_digits(payload: str) -> List[int]:
-    try:
-        return [I105_INDEX[symbol] for symbol in payload]
-    except KeyError as exc:
-        raise AccountAddressError(
-            f"invalid i105 alphabet symbol: {exc.args[0]}"
-        ) from exc
 
 
 def encode_base_n(data: bytes, base: int) -> List[int]:
@@ -727,57 +624,14 @@ def decode_base_n(digits: Sequence[int], base: int) -> bytes:
     return bytes(bytes_out)
 
 
-def convert_to_base32(data: bytes) -> List[int]:
-    acc = 0
-    bits = 0
-    out: List[int] = []
-    for byte in data:
-        acc = (acc << 8) | byte
-        bits += 8
-        while bits >= 5:
-            bits -= 5
-            out.append((acc >> bits) & 0x1F)
-    if bits:
-        out.append((acc << (5 - bits)) & 0x1F)
-    return out
 
 
-def bech32_polymod(values: Iterable[int]) -> int:
-    generators = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
-    chk = 1
-    for value in values:
-        top = chk >> 25
-        chk = ((chk & 0x1FF_FFFF) << 5) ^ value
-        for idx, generator in enumerate(generators):
-            if (top >> idx) & 1:
-                chk ^= generator
-    return chk
 
 
-def expand_hrp(hrp: str) -> List[int]:
-    out: List[int] = []
-    for ch in hrp:
-        value = ord(ch)
-        out.append(value >> 5)
-    out.append(0)
-    out.extend(ord(ch) & 0x1F for ch in hrp)
-    return out
 
 
-def bech32m_checksum(data: Sequence[int]) -> List[int]:
-    values = expand_hrp("snx")
-    values.extend(data)
-    values.extend([0] * I105_CHECKSUM_LEN)
-    polymod = bech32_polymod(values) ^ BECH32M_CONST
-    return [
-        (polymod >> (5 * (I105_CHECKSUM_LEN - 1 - i))) & 0x1F
-        for i in range(I105_CHECKSUM_LEN)
-    ]
 
 
-def i105_checksum_digits(canonical: bytes) -> List[int]:
-    base32_digits = convert_to_base32(canonical)
-    return bech32m_checksum(base32_digits)
 
 
 __all__ = [

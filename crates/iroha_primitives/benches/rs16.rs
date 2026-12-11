@@ -2,7 +2,7 @@
 //!
 //! Measures the recommended consensus layout (4 data rows, 2 parity rows, 256 KiB rows) for
 //! 1 MiB and 16 MiB payloads on the host SIMD backend and on the scalar fallback. Reconstruction
-//! erases the first two data rows of every stripe, so each stripe inverts a decoding matrix and
+//! erases the first two data rows of every stripe, so each stripe interpolates from the surviving points and
 //! decodes two rows, and uses an accept-all row predicate so only codec work is measured. The
 //! owned-row `encode_parity` API used by Torii data-availability ingest is measured on one full
 //! stripe of the same layout.

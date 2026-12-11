@@ -94,7 +94,7 @@ pub(super) async fn exercise_public_finding_no_result_retries_and_restore(
         ),
     )
     .await?;
-    assert_eq!(current_height(client).await?, request_height);
+    observe_exact_height(client, request_height, "request height").await?;
     // Governance-local wait for the consensus-native pre-boundary pulse at the slot;
     // the draw is consumed after the epoch boundary that the same pulse scheduled.
     let pulse = await_native_sortition_pulse(
@@ -196,7 +196,7 @@ pub(super) async fn exercise_public_finding_no_result_retries_and_restore(
         }),
     )
     .await?;
-    assert_eq!(current_height(client).await?, roster_seal_height);
+    observe_exact_height(client, roster_seal_height, "roster seal height").await?;
 
     let rules_body_id = read_attempt(client, attempt_id)
         .await?
@@ -360,7 +360,7 @@ pub(super) async fn exercise_public_finding_no_result_retries_and_restore(
         ),
     )
     .await?;
-    assert_eq!(current_height(client).await?, retry_request_height);
+    observe_exact_height(client, retry_request_height, "retry request height").await?;
     let retry_pulse = await_native_sortition_pulse(
         network,
         client,
@@ -464,7 +464,7 @@ pub(super) async fn exercise_public_finding_no_result_retries_and_restore(
         }),
     )
     .await?;
-    assert_eq!(current_height(client).await?, retry_roster_seal_height);
+    observe_exact_height(client, retry_roster_seal_height, "retry roster seal height").await?;
 
     let retry_rules_body_id = read_attempt(client, retry_id)
         .await?
@@ -700,17 +700,34 @@ pub(super) async fn exercise_public_finding_no_result_retries_and_restore(
         .last()
         .expect("four-validator network has a restore peer")
         .clone();
+    let snapshot_dir = restart_peer.kura_store_dir().join("snapshot");
+    let snapshot_deadline = Instant::now() + network.sync_timeout();
+    loop {
+        if integration_tests::sync::published_snapshot_height(&snapshot_dir)?
+            .is_some_and(|height| height >= second_retry_height)
+        {
+            break;
+        }
+        eyre::ensure!(
+            Instant::now() < snapshot_deadline,
+            "restore peer did not publish a complete snapshot at height {second_retry_height}",
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     let config_layers = network.config_layers().collect::<Vec<_>>();
     assert!(
         restart_peer.shutdown_if_started().await,
         "deadline-retry restore peer must be running",
     );
+    let startup_timeout = network.peer_startup_timeout();
     tokio::time::timeout(
-        network.peer_startup_timeout(),
+        startup_timeout,
         restart_peer.start_checked(config_layers.iter(), None),
     )
     .await
-    .map_err(|_| eyre!("public-finding restore exceeded {OPERATION_TIMEOUT:?}"))??;
+    .map_err(|_| {
+        eyre!("public-finding restore at height {second_retry_height} exceeded {startup_timeout:?}")
+    })??;
     tokio::time::timeout(
         network.sync_timeout(),
         restart_peer.once_block(second_retry_height),

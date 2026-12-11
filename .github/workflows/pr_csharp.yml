@@ -22,6 +22,8 @@ on:
       - "crates/kotodama_lang/src/samples/native_escrow.to"
       - "crates/sorafs_manifest/**"
       - "fixtures/account/address_vectors.json"
+      - "fixtures/norito_dense/**"
+      - "fixtures/norito_rpc/**"
       - "fixtures/sorafs_manifest/appeal_finance/**"
       - "fixtures/sorafs_manifest/governance/**"
       - "fixtures/sorafs_manifest/reference_sdk/**"
@@ -64,7 +66,7 @@ jobs:
             target: x86_64-apple-darwin
             rid: osx-x64
             library_name: libconnect_norito_bridge.dylib
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             rid: osx-arm64
             library_name: libconnect_norito_bridge.dylib
@@ -602,6 +604,8 @@ jobs:
 
   native-package-smoke:
     needs: build-test-pack
+    # Run all five consumer checks when a verified package exists, even if an ARM retry was skipped.
+    if: ${{ !cancelled() && needs.build-test-pack.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -618,7 +622,7 @@ jobs:
             target: x86_64-apple-darwin
             rid: osx-x64
             library_name: libconnect_norito_bridge.dylib
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             rid: osx-arm64
             library_name: libconnect_norito_bridge.dylib

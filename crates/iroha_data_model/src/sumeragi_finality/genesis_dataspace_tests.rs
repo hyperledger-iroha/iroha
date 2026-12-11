@@ -474,7 +474,54 @@ fn taira_genesis_declares_public_bpng_lane_five() {
 }
 
 #[test]
-fn signed_genesis_without_policy_cannot_select_a_retired_context_layout() {
+fn pre_policy_genesis_declares_its_dataspace_through_the_retired_context_tail() {
+    let context = NexusAmxContextFixture::taira();
+    let preimage = context.pre_policy_preimage();
+    let declare_pre_policy = |extra: Vec<InstructionBox>| {
+        let fixture = NativeFinalityFixture::start_with_genesis_extension(
+            CHAIN,
+            context.pre_policy_context_hash(),
+            extra,
+        );
+        let (wire, pins) = pins(&fixture);
+        authenticate_signed_genesis_v1(&wire, &pins).unwrap()
+    };
+    let genesis = declare_pre_policy(vec![policy_instruction()]);
+    let authority = verify_genesis_dataspace_v1(&genesis, &preimage, &bpng()).unwrap();
+    assert_eq!(
+        authority.dataspace_id(),
+        DataSpaceId::new(8_648_377_547_929_788_715)
+    );
+    assert_eq!(authority.lane_id(), LaneId::new(5));
+    assert_eq!(
+        authority.nexus_amx_context_sha256(),
+        <[u8; 32]>::from(Sha256::digest(&preimage))
+    );
+    // A genesis that signs either policy committed the current tail.
+    for id in [
+        CryptoAdmissionPolicyV1::parameter_id(),
+        PublicLaneStakingPolicy::parameter_id(),
+    ] {
+        let policy = SetParameter::new(Parameter::Custom(CustomParameter::new(
+            id,
+            iroha_primitives::json::Json::new(norito::json::Value::Null),
+        )))
+        .into();
+        let genesis = declare_pre_policy(vec![policy_instruction(), policy]);
+        assert!(matches!(
+            verify_genesis_dataspace_v1(&genesis, &preimage, &bpng()),
+            Err(GenesisDataspaceError::Context(
+                NexusAmxContextError::UnexpectedTag {
+                    expected: crate::nexus::tag::STAKING_MAX_VALIDATORS,
+                    ..
+                }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn signed_genesis_without_policy_refuses_an_incomplete_retired_context_tail() {
     let context = NexusAmxContextFixture::taira();
     let mut preimage = context.preimage();
     let current = crate::nexus::tag::STAKING_MAX_VALIDATORS;
@@ -500,12 +547,12 @@ fn signed_genesis_without_policy_cannot_select_a_retired_context_layout() {
     );
     let (wire, pins) = pins(&fixture);
     let genesis = authenticate_signed_genesis_v1(&wire, &pins).unwrap();
+    // A genesis that signs neither policy may commit the retired tail, but only complete.
     assert!(matches!(
         verify_genesis_dataspace_v1(&genesis, &preimage, &bpng()),
-        Err(GenesisDataspaceError::Context(NexusAmxContextError::UnexpectedTag {
-            expected: crate::nexus::tag::STAKING_MAX_VALIDATORS,
-            found: Some(found),
-        })) if found == retired
+        Err(GenesisDataspaceError::Context(
+            NexusAmxContextError::UnexpectedTag { .. }
+        ))
     ));
 }
 
@@ -662,9 +709,12 @@ fn declaration_rejects_missing_duplicate_or_mismatched_lane_policy_and_catalog_m
         Err(GenesisDataspaceError::LanePolicy(_))
     ));
     let mut foreign = taira_fixture_lane_policy(&committee_keys());
-    foreign.fixed[2].committee =
-        taira_fixture_lane_policy(&[KeyPair::from_seed(vec![9; 32], Algorithm::BlsNormal)]).fixed
-            [2]
+    foreign.fixed[2].committee = taira_fixture_lane_policy(
+        &(9..=12)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal))
+            .collect::<Vec<_>>(),
+    )
+    .fixed[2]
         .committee
         .clone();
     assert!(matches!(
@@ -770,11 +820,14 @@ fn certified_cut_rechecks_the_governed_lane_policy() {
         |policy| policy.fixed[2].dataspace = fixture_dataspace_id("dpn"),
         |policy| policy.fixed[3].dataspace = fixture_dataspace_id("bpng"),
         |policy| {
-            policy.fixed[2].committee =
-                taira_fixture_lane_policy(&[KeyPair::from_seed(vec![9; 32], Algorithm::BlsNormal)])
-                    .fixed[2]
-                    .committee
-                    .clone();
+            policy.fixed[2].committee = taira_fixture_lane_policy(
+                &(9..=12)
+                    .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal))
+                    .collect::<Vec<_>>(),
+            )
+            .fixed[2]
+                .committee
+                .clone();
         },
     ];
     for mutate in mutations {

@@ -476,7 +476,7 @@ pub fn appeal_finance_settlement_receipt_source_entry(
 ///
 /// # Errors
 ///
-/// Returns [`TransparencySourceEntryAdapterError`] when report validation,
+/// Returns an error when report validation,
 /// canonical encoding, or source-entry derivation fails.
 pub fn moderation_evidence_viewer_audit_report_source_entry(
     report: &ModerationEvidenceViewerAuditReport,
@@ -610,7 +610,7 @@ pub fn moderation_evidence_viewer_audit_report_source_entry(
 ///
 /// # Errors
 ///
-/// Returns [`TransparencySourceEntryAdapterError`] when the event/cursor invariants emitted by the
+/// Returns an error when the event/cursor invariants emitted by the
 /// native reserve ledger are malformed or the derived public entry is invalid.
 pub fn reserve_finalized_event_source_entry(
     record: &ReserveFinalizedEventV1,

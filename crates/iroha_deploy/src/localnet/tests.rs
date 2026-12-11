@@ -1,9 +1,13 @@
 //! Developer localnet generation tests.
 
 use super::*;
+use iroha_config::parameters::{
+    actual::{self, NodeSecretFile},
+    defaults::data_dir as layout,
+};
 use iroha_data_model::isi::staking::RegisterPublicLaneValidator;
 use iroha_genesis::{RawGenesisTransaction, read_signed_genesis};
-use std::fs;
+use std::{fs, str::FromStr as _};
 
 pub(super) fn private_parent() -> (tempfile::TempDir, PathBuf) {
     let temporary = tempfile::tempdir().expect("create temporary directory");
@@ -16,6 +20,7 @@ pub(super) fn private_parent() -> (tempfile::TempDir, PathBuf) {
 pub(super) fn options(out_dir: PathBuf, consensus_mode: SumeragiConsensusMode) -> LocalnetOptions {
     LocalnetOptions {
         perf_profile: None,
+        npos_epoch_blocks: None,
         peers: NonZeroU16::new(4).expect("non-zero peer count"),
         seed: Some("developer-localnet-tests".to_owned()),
         bind_host: "127.0.0.1".to_owned(),
@@ -41,6 +46,179 @@ fn peer_table(out_dir: &Path, index: usize) -> toml::Table {
         .expect("read generated peer config")
         .parse()
         .expect("parse generated peer config")
+}
+
+/// The key pair of one fixed secret file, after checking its record and native custody: one
+/// canonical private multihash and a newline in an owner-only file of an owner-only directory.
+fn node_key(out_dir: &Path, index: usize, file: NodeSecretFile) -> KeyPair {
+    let data_dir = config::peer_data_dir(out_dir, index);
+    let path = data_dir.secret(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode =
+            |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o7777;
+        assert_eq!(mode(&path), 0o600, "{} is owner-only", path.display());
+        for directory in [data_dir.root().to_path_buf(), data_dir.secrets_dir()] {
+            assert_eq!(
+                mode(&directory),
+                0o700,
+                "{} is private",
+                directory.display()
+            );
+        }
+    }
+    // The same private-file custody the node configuration parser and `iroha3d` apply.
+    let bytes = iroha_fs::read_private(&path, 4 * 1024).expect("private key file custody");
+    let text = std::str::from_utf8(&bytes).expect("UTF-8 key record");
+    let literal = text.strip_suffix('\n').expect("newline-terminated record");
+    let exposed = ExposedPrivateKey::from_str(literal).expect("private key literal");
+    assert_eq!(
+        exposed
+            .try_to_multihash_string()
+            .expect("canonical literal"),
+        literal,
+        "{} holds one canonical private multihash",
+        path.display()
+    );
+    KeyPair::from_private_key(exposed.0).expect("key pair")
+}
+
+/// A peer file names its node data directory and neither a private key nor a state path.
+fn assert_data_dir_form(out_dir: &Path, render_root: &Path, index: usize) -> toml::Table {
+    let rendered =
+        fs::read_to_string(out_dir.join(format!("peer{index}.toml"))).expect("read peer config");
+    let table: toml::Table = rendered.parse().expect("parse peer config");
+    let data_dir = config::peer_data_dir(render_root, index);
+    assert_eq!(table["data_dir"].as_str(), data_dir.root().to_str());
+    for inline in [
+        "private_key",
+        "private_key_file",
+        "soranet_transport_private_key",
+        "soranet_transport_private_key_file",
+        "soranet_transport_public_key",
+    ] {
+        assert!(
+            !table.contains_key(inline),
+            "peer{index}.toml sets {inline}"
+        );
+    }
+    assert_eq!(
+        table["streaming"]
+            .as_table()
+            .expect("streaming section")
+            .keys()
+            .collect::<Vec<_>>(),
+        ["codec"],
+        "the streaming identity and session store derive from data_dir"
+    );
+    // Every state path the layout derives, and the safety records beside the Kura store.
+    for (key, _) in layout::STATE_PATHS
+        .iter()
+        .chain(layout::ENABLED_SERVICE_STATE_PATHS)
+        .copied()
+        .chain([
+            (&["sumeragi", "records_dir"][..], ""),
+            (&["sumeragi", "installation_log"][..], ""),
+        ])
+    {
+        let root = toml::Value::Table(table.clone());
+        let explicit = key
+            .iter()
+            .try_fold(&root, |value, segment| value.get(*segment))
+            .is_some();
+        assert!(!explicit, "peer{index}.toml sets {}", key.join("."));
+    }
+    let keys = [
+        NodeSecretFile::Validator,
+        NodeSecretFile::Transport,
+        NodeSecretFile::Streaming,
+    ]
+    .map(|file| node_key(out_dir, index, file));
+    assert_eq!(
+        table["public_key"].as_str(),
+        Some(keys[0].public_key().to_string().as_str()),
+        "secrets/validator.key is the key of public_key"
+    );
+    for key in &keys {
+        let literal = ExposedPrivateKey(key.private_key().clone())
+            .try_to_multihash_string()
+            .expect("canonical literal");
+        assert!(
+            !rendered.contains(&literal),
+            "peer{index}.toml contains private key material"
+        );
+    }
+    assert_eq!(
+        keys[1].public_key().algorithm(),
+        iroha_crypto::Algorithm::Ed25519
+    );
+    assert_eq!(
+        keys[2].public_key().algorithm(),
+        iroha_crypto::Algorithm::Ed25519
+    );
+    assert_ne!(keys[1].public_key(), keys[2].public_key());
+    let mut entries = fs::read_dir(data_dir.secrets_dir())
+        .expect("read secrets")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect::<Vec<_>>();
+    entries.sort();
+    assert_eq!(
+        entries,
+        [
+            layout::STREAMING_KEY,
+            layout::TRANSPORT_KEY,
+            layout::VALIDATOR_KEY
+        ]
+    );
+    table
+}
+
+/// The loaded configuration takes its identities from `secrets/` and its state from `state/`.
+fn assert_loads_from_data_dir(out_dir: &Path, index: usize, parsed: &actual::Root) {
+    let data_dir = config::peer_data_dir(out_dir, index);
+    assert_eq!(parsed.data_dir.as_ref(), Some(&data_dir));
+    let key = |file| node_key(out_dir, index, file);
+    assert_eq!(
+        parsed.common.key_pair.public_key(),
+        key(NodeSecretFile::Validator).public_key()
+    );
+    assert_eq!(
+        parsed.common.soranet_transport_key_pair.public_key(),
+        key(NodeSecretFile::Transport).public_key()
+    );
+    assert_eq!(
+        parsed.streaming.key_material.identity().public_key(),
+        key(NodeSecretFile::Streaming).public_key()
+    );
+    let state = data_dir.state_dir();
+    assert_eq!(
+        parsed.kura.store_dir.resolve_relative_path(),
+        state.join("kura")
+    );
+    assert_eq!(
+        parsed.snapshot.store_dir.resolve_relative_path(),
+        state.join("snapshot")
+    );
+    assert_eq!(parsed.torii.data_dir, state.join("torii"));
+    assert_eq!(
+        parsed.torii.sorafs_storage.data_dir,
+        config::sorafs_storage_dir(out_dir, index)
+    );
+    assert_eq!(parsed.streaming.session_store_dir, state.join("streaming"));
+    assert_eq!(
+        parsed.soracloud_runtime.state_dir,
+        state.join("soracloud_runtime")
+    );
+    assert_eq!(
+        parsed.sumeragi.records_dir,
+        data_dir.root().join(config::records_dir_in_data_dir()),
+        "start.sh asserts fresh keys while exactly this directory is absent"
+    );
+    assert!(
+        parsed.sumeragi.installation_log.starts_with(&state),
+        "the installation log stays in the node state directory"
+    );
 }
 
 pub(super) fn assert_genesis_applies(out_dir: &Path) {
@@ -126,6 +304,13 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
     .expect("UTF-8 summary");
     assert!(summary.contains("consensus_mode: permissioned"));
     assert!(summary.contains("next_start: cd "));
+    assert!(
+        summary.contains(&format!(
+            "node_data_dirs: {}\n",
+            out_dir.join("nodes").display()
+        )),
+        "the summary names where validator keys and state live: {summary}"
+    );
     for present in [
         ".gitignore",
         "README.md",
@@ -151,11 +336,16 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
         "runtime/onboarding.token",
         "runtime/onboarding-signer.key",
         "runtime/ledger-signer.key",
-        "nodes",
     ] {
         assert!(
             !out_dir.join(production_only).exists(),
             "{production_only} belongs to Sora network bundles"
+        );
+    }
+    for retired in ["state", "storage"] {
+        assert!(
+            !out_dir.join(retired).exists(),
+            "validator state lives under nodes/peerN/state, not {retired}/"
         );
     }
     assert_genesis_applies(&out_dir);
@@ -167,7 +357,8 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
         let rendered = fs::read_to_string(&path).expect("read peer config");
         let parsed = config::parse_peer_config(&rendered, &path).expect("node accepts peer config");
         assert_eq!(parsed.genesis.expected_hash, signed_hash);
-        let table = peer_table(&out_dir, index);
+        assert_loads_from_data_dir(&out_dir, index, &parsed);
+        let table = assert_data_dir_form(&out_dir, &out_dir, index);
         let torii = table["torii"].as_table().expect("torii section");
         for absent in ["faucet", "account_onboarding", "peer_telemetry_urls", "mcp"] {
             assert!(
@@ -180,10 +371,6 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
                 .as_table()
                 .expect("network section")
                 .contains_key("soranet_vpn")
-        );
-        assert!(
-            !table.contains_key("data_dir"),
-            "bundles use explicit paths"
         );
         assert!(!table.contains_key("confidential"));
         assert_eq!(
@@ -198,10 +385,17 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
         "the launcher needs only a POSIX shell"
     );
     assert!(start.contains("--sumeragi-assert-fresh-key"));
+    assert!(start.contains(r#"NODE_DIR="$DIR/nodes/peer${i}""#));
     assert!(
-        start.contains(r#"(cd "$DIR/state/peer${i}" && exec nohup "$@""#),
-        "each validator runs from its own state directory"
+        start.contains(r#"if [ ! -d "$NODE_DIR/state/kura-sumeragi-records" ]; then"#),
+        "a fresh key is asserted only before the node's safety records exist: {start}"
     );
+    assert!(
+        start.contains(r#"(cd "$NODE_DIR" && exec nohup "$@""#),
+        "each validator runs from its own data directory"
+    );
+    let guide = fs::read_to_string(out_dir.join("README.md")).expect("read guide");
+    assert!(guide.contains("`nodes/peerN/secrets/`") && guide.contains("`nodes/peerN/state/`"));
     let client = fs::read_to_string(out_dir.join("client.toml"))
         .expect("read client config")
         .parse::<toml::Table>()
@@ -216,11 +410,24 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
 fn npos_localnet_registers_one_staked_validator_per_peer() {
     let (_temporary, parent) = private_parent();
     let out_dir = parent.join("npos");
-    generate_into(&options(out_dir.clone(), SumeragiConsensusMode::Npos));
+    let mut opts = options(out_dir.clone(), SumeragiConsensusMode::Permissioned);
+    opts.npos_epoch_blocks = std::num::NonZeroU64::new(8);
+    assert!(generate_localnet(&opts, &mut BufWriter::new(Vec::new())).is_err());
+    opts.consensus_mode = SumeragiConsensusMode::Npos;
+    generate_into(&opts);
     assert_genesis_applies(&out_dir);
     let manifest = RawGenesisTransaction::from_path(out_dir.join("genesis.json"))
         .expect("parse generated genesis");
     assert_eq!(manifest.consensus_mode(), SumeragiConsensusMode::Npos);
+    assert_eq!(
+        manifest
+            .effective_parameters()
+            .unwrap()
+            .sumeragi()
+            .epoch_length_blocks
+            .get(),
+        8
+    );
     let registrations = manifest
         .instructions()
         .filter(|instruction| {
@@ -231,6 +438,23 @@ fn npos_localnet_registers_one_staked_validator_per_peer() {
         })
         .count();
     assert_eq!(registrations, 4);
+}
+
+#[test]
+fn localnet_genesis_admits_ml_dsa_account_keys() {
+    let (_temporary, parent) = private_parent();
+    let out_dir = parent.join("ml-dsa");
+    generate_into(&options(
+        out_dir.clone(),
+        SumeragiConsensusMode::Permissioned,
+    ));
+    let manifest = RawGenesisTransaction::from_path(out_dir.join("genesis.json"))
+        .expect("parse generated genesis");
+    assert!(
+        manifest
+            .crypto_admission_policy()
+            .allows(iroha_crypto::Algorithm::MlDsa)
+    );
 }
 
 #[test]
@@ -295,10 +519,165 @@ fn requested_assets_and_extra_accounts_belong_to_the_generated_client() {
 fn perf_profile_requires_its_consensus_mode_before_creating_output() {
     let (_temporary, parent) = private_parent();
     let out_dir = parent.join("perf");
+    for (profile, mode, wrong_mode, inputs) in [
+        (
+            LocalnetPerfProfile::Transfer20k,
+            SumeragiConsensusMode::Permissioned,
+            SumeragiConsensusMode::Npos,
+            2_048,
+        ),
+        (
+            LocalnetPerfProfile::Throughput10kPermissioned,
+            SumeragiConsensusMode::Permissioned,
+            SumeragiConsensusMode::Npos,
+            1_024,
+        ),
+        (
+            LocalnetPerfProfile::Throughput10kNpos,
+            SumeragiConsensusMode::Npos,
+            SumeragiConsensusMode::Permissioned,
+            1_024,
+        ),
+    ] {
+        let mut opts = options(out_dir.clone(), mode);
+        assert_eq!(
+            Request::new(&opts, None, None, Mode::Bundle)
+                .unwrap()
+                .block_cadence_ms,
+            DEFAULT_BLOCK_CADENCE_MS
+        );
+        opts.perf_profile = Some(profile);
+        assert_eq!(profile.inputs().get(), inputs);
+        assert_eq!(
+            Request::new(&opts, None, None, Mode::Bundle)
+                .unwrap()
+                .block_cadence_ms,
+            100
+        );
+        opts.block_cadence_ms = Some(250);
+        assert_eq!(
+            Request::new(&opts, None, None, Mode::Bundle)
+                .unwrap()
+                .block_cadence_ms,
+            250
+        );
+        opts.consensus_mode = wrong_mode;
+        assert!(generate_localnet(&opts, &mut BufWriter::new(Vec::new())).is_err());
+        assert!(!out_dir.exists());
+    }
+}
+
+#[test]
+fn transfer_benchmark_applies_its_capacity_in_signed_genesis() {
+    use crate::genesis::staging::{
+        configured_initial_genesis_state, staged_genesis_chain_discriminant,
+    };
+    use iroha_core::{
+        state::WorldReadOnly as _,
+        sumeragi::{schedule::genesis_validators, startup::apply_genesis},
+    };
+    use iroha_data_model::parameter::system::BlockParameters;
+    use iroha_genesis::GenesisBlock;
+
+    let (_temporary, parent) = private_parent();
+    let out_dir = parent.join("transfer");
     let mut opts = options(out_dir.clone(), SumeragiConsensusMode::Permissioned);
-    opts.perf_profile = Some(LocalnetPerfProfile::Throughput10kNpos);
-    assert!(generate_localnet(&opts, &mut BufWriter::new(Vec::new())).is_err());
-    assert!(!out_dir.exists());
+    opts.perf_profile = Some(LocalnetPerfProfile::Transfer20k);
+    generate_into(&opts);
+    assert_genesis_applies(&out_dir);
+    let manifest = RawGenesisTransaction::from_path(out_dir.join("genesis.json")).unwrap();
+    let parameters = manifest.effective_parameters().unwrap();
+    assert_eq!(
+        parameters.block,
+        BlockParameters::throughput_benchmark(BlockParameters::TRANSFER_BENCHMARK_INPUTS).unwrap()
+    );
+    assert_eq!(
+        parameters.sumeragi.block_cadence_ms.get(),
+        BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
+    );
+    for index in 0..opts.peers.get() {
+        let peer = out_dir.join(format!("peer{index}.toml"));
+        let parsed = config::parse_peer_config(&fs::read_to_string(&peer).unwrap(), &peer).unwrap();
+        assert_eq!(parsed.queue.capacity.get(), 32_768);
+        assert_eq!(parsed.queue.capacity_per_user.get(), 32_768);
+        assert_eq!(parsed.queue.max_retained_bytes.get(), 256 * 1024 * 1024);
+        let gossip = parsed.transaction_gossiper;
+        assert_eq!(gossip.gossip_period, std::time::Duration::from_millis(10));
+        assert_eq!(gossip.gossip_resend_ticks.get(), 10);
+        assert_eq!(
+            gossip.dataspace.public_target_reshuffle,
+            std::time::Duration::from_millis(100),
+        );
+        assert_eq!(
+            gossip.dataspace.restricted_target_reshuffle,
+            gossip.dataspace.public_target_reshuffle
+        );
+    }
+    let peer = out_dir.join("peer0.toml");
+    let config = config::parse_peer_config(&fs::read_to_string(&peer).unwrap(), &peer).unwrap();
+    let signed = fs::read(out_dir.join("genesis.signed.nrt")).unwrap();
+    // Use the production startup path to publish genesis, then ask its successor
+    // for the frozen policy actually used by output admission at height two.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let _discriminant = staged_genesis_chain_discriminant(&manifest);
+            let validated = iroha_genesis::validate_prepared_genesis_bundle(
+                &signed,
+                &manifest,
+                &config.genesis.public_key,
+                config.genesis.expected_hash,
+            )
+            .unwrap();
+            let genesis = GenesisBlock(validated.block().clone());
+            assert_eq!(genesis_validators(&genesis).unwrap().len(), 4);
+            let (state, _storage, authority) =
+                configured_initial_genesis_state(&manifest, Some(&config), &genesis).unwrap();
+            let bootstrap = state.view().world().parameters().block();
+            assert_eq!(
+                bootstrap
+                    .fastpq_source()
+                    .maximum_network_inputs(bootstrap.execution_output())
+                    .unwrap(),
+                11
+            );
+            let next_header = BlockHeader::new(
+                std::num::NonZeroU64::new(2).unwrap(),
+                Some(genesis.0.hash()),
+                None,
+                u64::try_from(genesis.0.header().creation_time().as_millis()).unwrap()
+                    + BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS,
+                0,
+            );
+            apply_genesis(
+                &state,
+                genesis.0,
+                &authority,
+                iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+                None,
+            )
+            .unwrap();
+            let successor = state.try_block(next_header).unwrap();
+            assert_eq!(successor.world().parameters().block(), parameters.block);
+            assert_eq!(
+                successor
+                    .world()
+                    .consensus_schedule()
+                    .ready(2)
+                    .unwrap()
+                    .params
+                    .block_time_ms,
+                BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
+            );
+            let (source, output) = successor.fastpq_source_policy_at_block_start();
+            assert_eq!(
+                source.maximum_network_inputs(output).unwrap(),
+                BlockParameters::TRANSFER_BENCHMARK_INPUTS.get()
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -329,10 +708,16 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
         .load_operator_key_pair()
         .expect("Mochi's operator signer binds every validator");
     assert_genesis_applies(&directory);
+    let directory = directory.canonicalize().expect("canonical generation");
     for index in 0..4 {
-        let table = peer_table(&directory, index);
-        assert!(table.contains_key("data_dir"));
+        let table = assert_data_dir_form(&directory, &directory, index);
         assert_eq!(table["torii"]["mcp"]["enabled"].as_bool(), Some(true));
+        let path = &prepared.peers[index].config_path;
+        let rendered = fs::read_to_string(path).expect("read managed peer config");
+        let parsed = config::parse_peer_config(&rendered, path).expect("node accepts peer config");
+        assert_loads_from_data_dir(&directory, index, &parsed);
+        assert!(!table.contains_key("concurrency"));
+        assert!(!table.contains_key("pipeline"));
     }
     assert!(!directory.join("start.sh").exists());
     let client = fs::read_to_string(directory.join("client.toml"))
@@ -343,6 +728,23 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
         client["http_transport_policy"].as_str(),
         Some(HttpTransportPolicy::DirectLoopback.as_str())
     );
+}
+
+#[test]
+fn storage_workers_share_host_capacity_across_the_local_committee() {
+    for (cpus, expected) in [
+        (0, 1),
+        (1, 1),
+        (3, 1),
+        (7, 1),
+        (8, 2),
+        (16, 4),
+        (32, 8),
+        (64, 8),
+        (usize::MAX, 8),
+    ] {
+        assert_eq!(config::storage_workers_per_peer(cpus), expected);
+    }
 }
 
 #[test]
@@ -391,12 +793,19 @@ fn storage_preparation_binds_four_native_configs_and_a_private_client() {
     assert_eq!(authorities.manager, config.account);
     let operator = prepared.load_operator_key_pair().unwrap();
     assert_ne!(operator.public_key(), config.key_pair.public_key());
+    let mut first_worker_count = None;
     for (index, peer) in prepared.peers.iter().enumerate() {
         let bytes = iroha_fs::read_private(&peer.config_path, 1024 * 1024).unwrap();
         let table: toml::Table = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
         let config =
             config::parse_peer_config(std::str::from_utf8(&bytes).unwrap(), &peer.config_path)
                 .unwrap();
+        let workers = config.pipeline.workers;
+        assert!(workers > 0);
+        assert_eq!(*first_worker_count.get_or_insert(workers), workers);
+        assert_eq!(config.concurrency.scheduler_min_threads, workers);
+        assert_eq!(config.concurrency.scheduler_max_threads, workers);
+        assert_eq!(config.concurrency.rayon_global_threads, workers);
         // Proof validity is committed chain policy; generated node settings must
         // neither select a backend nor preserve a retired compatibility setting.
         let local_zk = table.get("zk").and_then(toml::Value::as_table);
@@ -456,6 +865,8 @@ fn storage_preparation_binds_four_native_configs_and_a_private_client() {
         );
         let node = root.join("nodes").join(format!("peer{index}"));
         assert_eq!(table["data_dir"].as_str(), node.to_str());
+        assert_data_dir_form(&root, &root, index);
+        assert_loads_from_data_dir(&root, index, &config);
         assert!(table["sumeragi"].get("mint_finality_seed_fd").is_none());
         assert_eq!(
             table["nexus"]["storage"]["local_budget_bytes"].as_integer(),
@@ -509,5 +920,92 @@ fn custom_chain_prefix_configs_leave_default_governance_accounts_implicit() {
     assert_eq!(
         parsed.gov.sorafs_pin_fee_treasury_account,
         iroha_config::parameters::defaults::governance::sorafs_pin_fee::treasury_account_id()
+    );
+}
+
+#[test]
+fn node_layout_paths_follow_the_data_dir_layout() {
+    let root = Path::new("/bundle");
+    let data_dir = config::peer_data_dir(root, 2);
+    assert_eq!(data_dir.root(), Path::new("/bundle/nodes/peer2"));
+    assert_eq!(
+        config::sorafs_storage_dir(root, 2),
+        Path::new("/bundle/nodes/peer2/state/sorafs")
+    );
+    assert_eq!(
+        config::records_dir_in_data_dir(),
+        Path::new("state/kura-sumeragi-records"),
+        "a sibling of the derived Kura store, outside it"
+    );
+}
+
+#[test]
+fn seeded_generations_reproduce_every_node_key_and_fresh_ones_do_not() {
+    let (_temporary, parent) = private_parent();
+    let keys = |out_dir: &Path| {
+        [
+            NodeSecretFile::Validator,
+            NodeSecretFile::Transport,
+            NodeSecretFile::Streaming,
+        ]
+        .map(|file| fs::read(config::peer_data_dir(out_dir, 3).secret(file)).expect("node key"))
+    };
+    let generated = ["first", "second", "fresh"].map(|name| {
+        let out_dir = parent.join(name);
+        let mut opts = options(out_dir.clone(), SumeragiConsensusMode::Permissioned);
+        if name == "fresh" {
+            opts.seed = None;
+        }
+        generate_into(&opts);
+        keys(&out_dir)
+    });
+    assert_eq!(generated[0], generated[1], "a seed fixes every node key");
+    for (seeded, fresh) in generated[0].iter().zip(&generated[2]) {
+        assert_ne!(seeded, fresh, "an unseeded generation draws fresh keys");
+    }
+}
+
+/// The generated layout fails closed exactly like a hand-written `data_dir` node: the parser
+/// reads the validator key only as an owner-only file and never falls back to another source.
+#[cfg(unix)]
+#[test]
+fn generated_peer_config_refuses_unsafe_or_missing_node_keys() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_temporary, parent) = private_parent();
+    let out_dir = parent.join("custody");
+    generate_into(&options(
+        out_dir.clone(),
+        SumeragiConsensusMode::Permissioned,
+    ));
+    let path = out_dir.join("peer1.toml");
+    let rendered = fs::read_to_string(&path).expect("read peer config");
+    let load = || config::parse_peer_config(&rendered, &path);
+    load().expect("the generated layout loads");
+    let validator = config::peer_data_dir(&out_dir, 1).secret(NodeSecretFile::Validator);
+    fs::set_permissions(&validator, fs::Permissions::from_mode(0o640)).expect("group-readable");
+    assert!(load().is_err(), "a group-readable validator key is refused");
+    fs::set_permissions(&validator, fs::Permissions::from_mode(0o600)).expect("owner-only");
+    load().expect("restored custody loads again");
+    let aside = validator.with_file_name("validator.key.aside");
+    fs::rename(&validator, &aside).expect("move the key aside");
+    assert!(load().is_err(), "a missing validator key is refused");
+    // Another validator's key cannot stand in: the peer file pins its public key.
+    fs::copy(
+        config::peer_data_dir(&out_dir, 2).secret(NodeSecretFile::Validator),
+        &validator,
+    )
+    .expect("substitute a foreign key");
+    assert!(load().is_err(), "a foreign validator key is refused");
+    fs::remove_file(&validator).expect("remove the substitute");
+    fs::rename(&aside, &validator).expect("restore the key");
+    load().expect("the original key loads again");
+    let without_data_dir = rendered
+        .lines()
+        .filter(|line| !line.starts_with("data_dir = "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        config::parse_peer_config(&without_data_dir, &path).is_err(),
+        "a peer file without data_dir names no keys"
     );
 }

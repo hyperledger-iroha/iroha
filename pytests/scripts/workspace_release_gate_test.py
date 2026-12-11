@@ -40,7 +40,7 @@ BUILD_EFFICIENCY_PROVENANCE_TEST = (
     "scripts/tests/check_build_efficiency_provenance_test.py"
 )
 RESULT_CONSUMERS = (
-    "BINARY_FREE", "NETWORK", "BUILD", "CONSISTENCY", "KOTODAMA", "PYTESTS",
+    "STANDARD", "SWAP", "PRIVACY", "NETWORK", "BUILD", "CONSISTENCY", "KOTODAMA", "PYTESTS",
     "PARLIAMENT",
 )
 REQUIRED_NUMERIC_TEST_COMMANDS = (
@@ -63,6 +63,11 @@ RELEASE_GATE_COMMAND = (
     "cargo nextest run --profile release-gate --locked --offline --no-tests=fail"
 )
 RELEASE_GATE_BUILD = "cargo build --locked --offline --workspace"
+# Complete workspace test routes compile Torii fixtures and the `dev-tools` executables
+# whose unit tests live in the binary (release publisher, Python delivery helper).
+WORKSPACE_TEST_FEATURES = (
+    "iroha_torii/test-fixtures,iroha_release_bundle/dev-tools,iroha_native_source_delivery/dev-tools,iroha_core/dev-tools"
+)
 RELEASE_GATE_BUILD_STEP = "- name: Build the full workspace"
 DIAGNOSTIC_CONDITION = (
     "    if: ${{ github.event_name == 'schedule' || inputs.run_diagnostics }}"
@@ -439,6 +444,8 @@ def _aggregate_results(environment: dict[str, str]) -> subprocess.CompletedProce
 
     job = _job_block(PR_WORKFLOW.read_text(encoding="utf-8"), "rust_required")
     script = textwrap.dedent(job.split("        run: |\n", 1)[1])
+    selections = [environment.get(f"{pool}_SELECTED") for pool in ("STANDARD", "SWAP", "PRIVACY")]
+    environment = {"BINARY_FREE_SELECTED": str("true" in selections).lower(), **environment}
     return subprocess.run(
         ["bash", "-c", script], env={**os.environ, **environment},
         capture_output=True, text=True, check=False,
@@ -449,11 +456,38 @@ def _aggregate_results(environment: dict[str, str]) -> subprocess.CompletedProce
 def test_required_aggregate_accepts_only_explicit_success_or_skip(selected: bool) -> None:
     """A fully selected run and an explicitly empty run both aggregate correctly."""
 
-    environment = {"CLASSIFIER_RESULT": "success"}
+    environment = {"CLASSIFIER_RESULT": "success", "SOURCE_GUARDS_RESULT": "success"}
     for name in RESULT_CONSUMERS:
         environment[f"{name}_SELECTED"] = str(selected).lower()
         environment[f"{name}_RESULT"] = "success" if selected else "skipped"
     assert _aggregate_results(environment).returncode == 0
+
+
+@pytest.mark.parametrize("standard", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("privacy", [False, True])
+def test_required_aggregate_matches_original_binary_free_selection(standard, swap, privacy) -> None:
+    """All resource pools must cover the independently selected binary-free work."""
+    environment = {"CLASSIFIER_RESULT": "success", "SOURCE_GUARDS_RESULT": "success"}
+    for name in RESULT_CONSUMERS:
+        selected = {"STANDARD": standard, "SWAP": swap, "PRIVACY": privacy}.get(name, False)
+        environment[f"{name}_SELECTED"] = str(selected).lower()
+        environment[f"{name}_RESULT"] = "success" if selected else "skipped"
+    environment["BINARY_FREE_SELECTED"] = str(standard or swap or privacy).lower()
+    assert _aggregate_results(environment).returncode == 0
+    environment["BINARY_FREE_SELECTED"] = str(not (standard or swap or privacy)).lower()
+    assert _aggregate_results(environment).returncode != 0
+    environment["BINARY_FREE_SELECTED"] = ""
+    assert _aggregate_results(environment).returncode != 0
+
+
+@pytest.mark.parametrize("result", ("failure", "cancelled", "skipped", ""))
+def test_required_aggregate_requires_completed_source_guards(result: str) -> None:
+    environment = {"CLASSIFIER_RESULT": "success", "SOURCE_GUARDS_RESULT": result}
+    for name in RESULT_CONSUMERS:
+        environment[f"{name}_SELECTED"] = "false"
+        environment[f"{name}_RESULT"] = "skipped"
+    assert _aggregate_results(environment).returncode != 0
 
 
 @pytest.mark.parametrize("name", RESULT_CONSUMERS)
@@ -461,7 +495,7 @@ def test_required_aggregate_accepts_only_explicit_success_or_skip(selected: bool
 def test_required_aggregate_rejects_every_selected_consumer_failure(name: str, result: str) -> None:
     """A missing, cancelled, or failed selected consumer cannot produce green CI."""
 
-    environment = {"CLASSIFIER_RESULT": "success"}
+    environment = {"CLASSIFIER_RESULT": "success", "SOURCE_GUARDS_RESULT": "success"}
     for consumer in RESULT_CONSUMERS:
         environment[f"{consumer}_SELECTED"] = "false"
         environment[f"{consumer}_RESULT"] = "skipped"
@@ -473,11 +507,14 @@ def test_required_aggregate_rejects_every_selected_consumer_failure(name: str, r
 def test_required_aggregate_rejects_classifier_failure_and_absent_decisions() -> None:
     """Empty classifier outputs cannot masquerade as an intentional skipped run."""
 
-    assert _aggregate_results({"CLASSIFIER_RESULT": "failure"}).returncode != 0
-    environment = {"CLASSIFIER_RESULT": "success"}
+    environment = {"CLASSIFIER_RESULT": "failure", "SOURCE_GUARDS_RESULT": "success"}
+    for name in RESULT_CONSUMERS:
+        environment[f"{name}_SELECTED"] = "false"
+        environment[f"{name}_RESULT"] = "skipped"
+    assert _aggregate_results(environment).returncode != 0
+    environment["CLASSIFIER_RESULT"] = "success"
     for name in RESULT_CONSUMERS:
         environment[f"{name}_SELECTED"] = ""
-        environment[f"{name}_RESULT"] = "skipped"
     assert _aggregate_results(environment).returncode != 0
 
 
@@ -486,7 +523,7 @@ def test_required_aggregate_rejects_classifier_failure_and_absent_decisions() ->
 def test_required_aggregate_rejects_unselected_jobs_that_ran(name: str, result: str) -> None:
     """A routed-off job must be skipped; execution is a classification mismatch."""
 
-    environment = {"CLASSIFIER_RESULT": "success"}
+    environment = {"CLASSIFIER_RESULT": "success", "SOURCE_GUARDS_RESULT": "success"}
     for consumer in RESULT_CONSUMERS:
         environment[f"{consumer}_SELECTED"] = "false"
         environment[f"{consumer}_RESULT"] = "skipped"
@@ -687,10 +724,11 @@ def _validate_release_workflow(workflow: str, nextest_config: str | None = None)
             "name: workspace-release-compile-units",
             f"path: {COMPILE_UNIT_REPORT}",
             "if-no-files-found: error",
-            "cargo test --locked --workspace --no-fail-fast --features iroha_torii/test-fixtures",
+            "cargo test --locked --workspace --no-fail-fast --features " + WORKSPACE_TEST_FEATURES,
         ),
         "coverage": (
-            "mold --run cargo llvm-cov nextest --workspace --locked --features iroha_torii/test-fixtures --branch --no-report",
+            "mold --run cargo llvm-cov nextest --workspace --locked --features "
+            + WORKSPACE_TEST_FEATURES + " --branch --no-report",
             "mold --run cargo llvm-cov --doc --branch --no-report",
             "cargo llvm-cov report --doctests --ignore-filename-regex "
             "'iroha_cli|iroha_torii' --lcov --output-path lcov.info",
@@ -793,18 +831,7 @@ def _validate_pr_parity(workflow: str) -> list[str]:
             "fetch-depth: 0",
             "python3 scripts/rust_ci.py validate",
             "python3 -m pytest -q pytests/scripts/rust_ci_test.py",
-            "pytests/scripts/check_cargo_feature_hygiene_test.py",
-            "pytests/scripts/check_workspace_target_inventory_test.py",
-            BUILD_EFFICIENCY_PROVENANCE_TEST,
-            "scripts/tests/sdk_operation_inventory_test.py",
-            "scripts/tests/check_compile_unit_budget_test.py",
-            "scripts/tests/check_generated_artifacts_test.py",
-            "python3 scripts/check_cargo_feature_hygiene.py",
-            "python3 scripts/check_workspace_target_inventory.py",
             BUILD_EFFICIENCY_PROVENANCE_COMMAND,
-            "python3 scripts/check_dependency_budget.py --check-boundaries",
-            "python3 scripts/sdk_operation_inventory.py",
-            "python3 scripts/check_generated_artifacts.py",
             'FULL_REQUESTED: ${{ contains(github.event.pull_request.labels.*.name, '
             "'ci/full') }}",
             'scope_args=(--base "$BASE_SHA")',
@@ -818,55 +845,87 @@ def _validate_pr_parity(workflow: str) -> list[str]:
                 errors.append(
                     f"PR Rust classifier is missing required behavior: {requirement}"
                 )
-        provenance_position = normalized_classifier.find(
-            BUILD_EFFICIENCY_PROVENANCE_COMMAND
-        )
-        provenance_followers = (
+    guards_job = _job_block(workflow, "rust_source_guards")
+    if not guards_job:
+        errors.append("PR workflow is missing the repository source guards")
+    if re.search(r"^    (if|continue-on-error):", guards_job, re.MULTILINE):
+        errors.append("PR repository source guards must run unconditionally")
+    normalized_guards = _normalized(guards_job)
+    for requirement in (
+        "pytests/scripts/check_cargo_feature_hygiene_test.py",
+        "pytests/scripts/check_workspace_target_inventory_test.py",
+        BUILD_EFFICIENCY_PROVENANCE_TEST,
+        "scripts/tests/sdk_operation_inventory_test.py",
+        "scripts/tests/check_compile_unit_budget_test.py",
+        "scripts/tests/check_generated_artifacts_test.py",
+        "python3 scripts/check_cargo_feature_hygiene.py",
+        "python3 scripts/check_workspace_target_inventory.py",
+        BUILD_EFFICIENCY_PROVENANCE_COMMAND,
+        "python3 scripts/check_dependency_budget.py --check-boundaries",
+        "python3 scripts/sdk_operation_inventory.py",
+        "python3 scripts/check_generated_artifacts.py",
+    ):
+        if requirement not in normalized_guards:
+            errors.append(f"PR repository source guards are missing required behavior: {requirement}")
+
+    # These jobs run concurrently. Each verifies its own checkout before
+    # its commands can resolve dependencies or evaluate their budgets.
+    for job, followers in (
+        (classifier_job, (
             "python3 scripts/rust_ci.py validate",
             "python3 -m pytest -q pytests/scripts/rust_ci_test.py",
+        )),
+        (guards_job, (
+            'fetch --locked --target "$native_target"',
             "python3 scripts/check_cargo_feature_hygiene.py",
             "python3 scripts/check_workspace_target_inventory.py",
             "python3 scripts/check_compile_time_table_assets.py",
             "python3 scripts/check_dependency_budget.py",
             "python3 scripts/check_dependency_budget.py --check-boundaries",
-        )
-        if provenance_position >= 0 and any(
-            normalized_classifier.find(command) < provenance_position
-            for command in provenance_followers
-            if normalized_classifier.find(command) >= 0
+        )),
+    ):
+        normalized_job = _normalized(job)
+        provenance = normalized_job.find(BUILD_EFFICIENCY_PROVENANCE_COMMAND)
+        if provenance >= 0 and any(
+            0 <= normalized_job.find(command) < provenance for command in followers
         ):
             errors.append(
                 "PR build-efficiency provenance guard must run before dependency "
                 "and Cargo-facing checks"
             )
 
-    affected_job = _job_block(workflow, "rust_affected")
-    if not affected_job:
-        errors.append("PR workflow is missing affected Rust validation")
-    else:
+    for job_name, pool in (("rust_affected", "standard"), ("rust_affected_swap", "swap")):
+        affected_job = _job_block(workflow, job_name)
         normalized_affected = _normalized(affected_job)
-        affected_requirements = (
-            "matrix: ${{ fromJSON(needs.rust_changes.outputs.binary_free_matrix) }}",
-            "if: needs.rust_changes.outputs.has_binary_free_rust == 'true'",
+        affected_requirements = [
+            f"matrix: ${{{{ fromJSON(needs.rust_changes.outputs.{pool}_matrix) }}}}",
+            f"if: needs.rust_changes.outputs.has_{pool}_rust == 'true'",
             "needs: [rust_changes, ci_image]",
+            "image: ${{ needs.ci_image.outputs.image }}",
             "uses: actions-rust-lang/setup-rust-toolchain@"
             f"{SETUP_RUST_TOOLCHAIN_COMMIT}",
             'cache: "false"',
             f"toolchain: {PINNED_RUST}",
             f"shared-key: rust-lane-{PINNED_RUST}-${{{{ matrix.lane }}}}",
-            "if: matrix.lane == 'execution'",
-            COMPILE_UNIT_GUARD_COMMAND,
-            "if: always() && matrix.lane == 'execution'",
-            "name: compile-units-${{ matrix.lane }}",
-            f"path: {COMPILE_UNIT_REPORT}",
-            "if-no-files-found: error",
             'python3 scripts/rust_ci.py run --packages "${{ matrix.packages }}" '
             "--checks clippy,build,test,doc",
-        )
+        ]
+        if pool == "swap":
+            affected_requirements.extend((
+                "uses: ./.github/actions/start-core-test-container",
+                "if: matrix.compile_unit_budget",
+                "docker exec --env CARGO_BUILD_WARNINGS=deny iroha-core-tests " + COMPILE_UNIT_GUARD_COMMAND,
+                "docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS",
+                "iroha-core-tests python3 scripts/rust_ci.py run",
+                "if: always() && matrix.compile_unit_budget",
+                "name: compile-units-${{ matrix.lane }}",
+                f"path: {COMPILE_UNIT_REPORT}",
+                "if-no-files-found: error",
+            ))
         for requirement in affected_requirements:
             if requirement not in normalized_affected:
                 errors.append(
-                    f"PR affected Rust job is missing required behavior: {requirement}"
+                    f"PR affected Rust job is missing required behavior: {job_name}: {requirement}"
                 )
         if "pre_build" in affected_job or "TEST_NETWORK_BIN_" in affected_job:
             errors.append("PR binary-free Rust job must not depend on prebuilt network binaries")
@@ -874,6 +933,12 @@ def _validate_pr_parity(workflow: str) -> list[str]:
     for job_name, requirements in {
         "pre_build": (
             "needs: [rust_changes, ci_image]",
+            "uses: ./.github/actions/start-core-test-container",
+            "image: ${{ needs.ci_image.outputs.image }}",
+            "docker exec --env CARGO_BUILD_WARNINGS=deny iroha-core-tests",
+            "--output-dir prebuilt-binaries",
+            "path: prebuilt-binaries",
+            "if-no-files-found: error",
             "if: needs.rust_changes.outputs.has_binaries == 'true'",
             "REQUIRED_BINARIES: ${{ needs.rust_changes.outputs.binaries }}",
             'python3 scripts/rust_ci.py build-binaries \\ --binaries "$REQUIRED_BINARIES"',
@@ -882,9 +947,22 @@ def _validate_pr_parity(workflow: str) -> list[str]:
             "needs: [rust_changes, pre_build, ci_image]",
             "if: needs.rust_changes.outputs.has_binary_rust == 'true'",
             "matrix: ${{ fromJSON(needs.rust_changes.outputs.binary_matrix) }}",
-            "TEST_NETWORK_BIN_IROHAD: bins/iroha3d",
-            "TEST_NETWORK_BIN_IROHA: bins/iroha",
-            "TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES: bins/iroha3d_private_settlement_routes",
+            'binaries="$GITHUB_WORKSPACE/bins"',
+            'test "$revision" = "$GITHUB_SHA"',
+            'network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")',
+            'printf \'VERGEN_GIT_SHA=%s\\n\' "$revision"',
+            'mkdir -m 700 "$network_root/beacon"',
+            'printf \'TEST_NETWORK_TMP_DIR=%s\\n\' "$network_root"',
+            'printf \'TAIRA_TESTNET_BEACON_FIXTURE_DIR=%s/beacon\\n\' "$network_root"',
+            'printf \'TMPDIR=%s\\n\' "$network_root"',
+            'printf \'TEST_NETWORK_BIN_IROHAD=%s/iroha3d\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_IROHAD_TAIRA=%s/iroha3d_taira\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER=%s/iroha_test_runtime_provider_broker\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_IROHA=%s/iroha\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES=%s/iroha3d_private_settlement_routes\\n\' "$binaries"',
+            'printf \'KAGAMI_BIN=%s/kagami\\n\' "$binaries"',
+            'printf \'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\\n\' "$binaries"',
+            'RUST_TEST_THREADS: "1"',
             'IROHA_TEST_REQUIRE_NETWORK: "1"',
             'python3 scripts/rust_ci.py run --packages "${{ matrix.packages }}" --checks clippy,build,test,doc',
         ),
@@ -923,7 +1001,17 @@ def _validate_pr_parity(workflow: str) -> list[str]:
         normalized_required = _normalized(required_job)
         for requirement in (
             "if: always()",
-            "needs: [rust_changes, rust_affected, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]",
+            "needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_privacy, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]",
+            "SOURCE_GUARDS_RESULT: ${{ needs.rust_source_guards.result }}",
+            "BINARY_FREE_SELECTED: ${{ needs.rust_changes.outputs.has_binary_free_rust }}",
+            'test "$BINARY_FREE_SELECTED" = "$pool_selected"',
+            "STANDARD_RESULT: ${{ needs.rust_affected.result }}",
+            "STANDARD_SELECTED: ${{ needs.rust_changes.outputs.has_standard_rust }}",
+            "SWAP_RESULT: ${{ needs.rust_affected_swap.result }}",
+            "SWAP_SELECTED: ${{ needs.rust_changes.outputs.has_swap_rust }}",
+            "PRIVACY_RESULT: ${{ needs.rust_privacy.result }}",
+            "PRIVACY_SELECTED: ${{ needs.rust_changes.outputs.has_privacy_rust }}",
+            'test "$SOURCE_GUARDS_RESULT" = success',
             'test "$CLASSIFIER_RESULT" = success',
             "true:success|false:skipped) return 0",
             *(
@@ -1550,10 +1638,11 @@ ReleaseMutation = Callable[[str], str]
         (
             lambda workflow: _replace_once(
                 workflow,
-                "cargo test --locked --workspace --no-fail-fast --features iroha_torii/test-fixtures",
-                "cargo test --workspace --no-fail-fast --features iroha_torii/test-fixtures",
+                "cargo test --locked --workspace --no-fail-fast --features " + WORKSPACE_TEST_FEATURES,
+                "cargo test --workspace --no-fail-fast --features " + WORKSPACE_TEST_FEATURES,
             ),
-            "test is missing required command: cargo test --locked --workspace --no-fail-fast --features iroha_torii/test-fixtures",
+            "test is missing required command: cargo test --locked --workspace --no-fail-fast --features "
+            + WORKSPACE_TEST_FEATURES,
         ),
         (
             lambda workflow: _replace_once_in_job(
@@ -1630,29 +1719,72 @@ def test_release_workflow_guard_rejects_weakening(
         (
             lambda workflow: _replace_once_in_job(
                 workflow,
-                "rust_changes",
+                "rust_source_guards",
                 "python3 scripts/check_cargo_feature_hygiene.py",
                 "true # Cargo feature guard removed",
             ),
-            "PR Rust classifier is missing required behavior",
+            "PR repository source guards are missing required behavior",
         ),
         (
             lambda workflow: _replace_once_in_job(
                 workflow,
-                "rust_changes",
+                "rust_source_guards",
                 "python3 scripts/check_workspace_target_inventory.py",
                 "true # Cargo target guard removed",
             ),
-            "PR Rust classifier is missing required behavior",
+            "PR repository source guards are missing required behavior",
         ),
         (
             lambda workflow: _replace_once_in_job(
                 workflow,
-                "rust_changes",
+                "rust_source_guards",
                 BUILD_EFFICIENCY_PROVENANCE_TEST,
                 "scripts/tests/check_compile_unit_budget_test.py",
             ),
-            "PR Rust classifier is missing required behavior",
+            "PR repository source guards are missing required behavior",
+        ),
+        (
+            lambda workflow: _replace_once_in_job(
+                workflow, "rust_source_guards", BUILD_EFFICIENCY_PROVENANCE_COMMAND,
+                "true # missing independent checkout verification",
+            ),
+            "PR repository source guards are missing required behavior",
+        ),
+        (
+            lambda workflow: _replace_once_in_job(
+                _replace_once_in_job(
+                    workflow, "rust_source_guards", "python3 scripts/sdk_operation_inventory.py",
+                    "true # inventory check moved into the classifier",
+                ),
+                "rust_changes", "python3 scripts/rust_ci.py validate",
+                "python3 scripts/rust_ci.py validate\n          python3 scripts/sdk_operation_inventory.py",
+            ),
+            "PR repository source guards are missing required behavior",
+        ),
+        (
+            lambda workflow: _replace_once_in_job(
+                _replace_once_in_job(
+                    workflow, "rust_source_guards", BUILD_EFFICIENCY_PROVENANCE_COMMAND,
+                    "true # verification delayed until after dependency resolution",
+                ),
+                "rust_source_guards", 'fetch --locked --target "$native_target"',
+                f'fetch --locked --target "$native_target"\n          {BUILD_EFFICIENCY_PROVENANCE_COMMAND}',
+            ),
+            "PR build-efficiency provenance guard must run before",
+        ),
+        (
+            lambda workflow: _replace_once_in_job(
+                workflow, "rust_source_guards", "    name: Validate repository source guards",
+                "    if: false\n    name: Validate repository source guards",
+            ),
+            "PR repository source guards must run unconditionally",
+        ),
+        (
+            lambda workflow: _replace_once_in_job(
+                workflow, "rust_required", 'test "$SOURCE_GUARDS_RESULT" = success',
+                "true # bypass independent source guards",
+            ),
+            "PR Rust result aggregator is missing required behavior",
         ),
         (
             lambda workflow: _replace_once_in_job(
@@ -1686,7 +1818,7 @@ def test_release_workflow_guard_rejects_weakening(
         (
             lambda workflow: _replace_once_in_job(
                 workflow,
-                "rust_affected",
+                "rust_affected_swap",
                 "--artifact-scope workspace",
                 "--artifact-scope all",
             ),
@@ -1704,8 +1836,8 @@ def test_release_workflow_guard_rejects_weakening(
         (
             lambda workflow: _replace_once_in_job(
                 workflow,
-                "rust_affected",
-                "if: matrix.lane == 'execution'",
+                "rust_affected_swap",
+                "if: matrix.compile_unit_budget",
                 "if: false",
             ),
             "PR affected Rust job is missing required behavior",

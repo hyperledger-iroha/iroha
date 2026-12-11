@@ -19,7 +19,7 @@ use super::{
     profile::{ZK_X509_MAX_PROOF_BYTES_V1, ZK_X509_PROOF_VERSION_V1},
 };
 use crate::privacy_engines::transparent_stark::GoldilocksFieldV1 as F;
-use iroha_data_model::privacy::{IrohaZkX509StarkP256StatementV1, PrivacyStatementV1};
+use iroha_data_model::privacy::{IrohaZkX509StarkP256StatementV1, PrivacyRuntimeStatementV1};
 use thiserror::Error;
 const CREDENTIAL_MAGIC_V1: [u8; 4] = *b"X5S1";
 const MAIN_AGGREGATE_MAGIC_V1: [u8; 4] = *b"X5M1";
@@ -87,7 +87,7 @@ impl ZkX509CredentialPublicBindingV1 {
         if genesis_hash == [0; 32] || statement.context.network_id.as_bytes() != &genesis_hash {
             return Err(ZkX509CredentialProofErrorV1::InvalidStatement);
         }
-        let statement_digest = PrivacyStatementV1::IrohaZkX509StarkP256V1(statement.clone())
+        let statement_digest = PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement.clone())
             .digest()
             .map_err(|_| ZkX509CredentialProofErrorV1::InvalidStatement)?
             .into_bytes();
@@ -714,11 +714,11 @@ mod tests {
     #[test]
     fn exact_maximum_envelope_includes_the_single_authoritative_outer_frame() {
         assert_eq!(ZK_X509_CREDENTIAL_ENVELOPE_FRAMING_BYTES_V1, 4_348);
-        assert_eq!(ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1, 9_435_984);
+        assert_eq!(ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1, 9_436_144);
         assert_eq!(ZK_X509_MAIN_AGGREGATE_MAX_PROOF_BYTES_V1, 7_934_010);
         assert_eq!(
             ZK_X509_MAX_PROOF_BYTES_V1 - ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1,
-            1_200
+            1_040
         );
         let maximum_inner = ZK_X509_MAIN_PRE_DEEP_MAXIMUM_BYTES_V1
             + ZK_X509_CA_PRE_DEEP_MAXIMUM_BYTES_V1

@@ -545,7 +545,13 @@ pub fn available() -> bool {
     }
     !matches!(backend(), Backend::Cpu)
 }
+/// Compress an owned payload using the selected hardware or CPU backend.
 pub fn encode_all(payload: Vec<u8>, level: i32) -> io::Result<Vec<u8>> {
+    encode_slice(&payload, level)
+}
+
+/// Borrow the original bytes so an adaptive caller can still emit them.
+pub(super) fn encode_slice(payload: &[u8], level: i32) -> io::Result<Vec<u8>> {
     let min_gpu_bytes = super::heuristics::get().min_compress_bytes_gpu;
     if payload.len() < min_gpu_bytes || !super::hw::gpu_policy_allowed() || backend_disabled() {
         return zstd::encode_all(std::io::Cursor::new(payload), level);
@@ -553,16 +559,16 @@ pub fn encode_all(payload: Vec<u8>, level: i32) -> io::Result<Vec<u8>> {
     match backend() {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         Backend::Metal { compress, .. } => {
-            if let Some(out) = try_gpu_encode(*compress, &payload, level)
-                && validate_or_disable_encoded_sample(&payload, &out)
+            if let Some(out) = try_gpu_encode(*compress, payload, level)
+                && validate_or_disable_encoded_sample(payload, &out)
             {
                 return Ok(out);
             }
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         Backend::Cuda { compress, .. } => {
-            if let Some(out) = try_gpu_encode(*compress, &payload, level)
-                && validate_or_disable_encoded_sample(&payload, &out)
+            if let Some(out) = try_gpu_encode(*compress, payload, level)
+                && validate_or_disable_encoded_sample(payload, &out)
             {
                 return Ok(out);
             }

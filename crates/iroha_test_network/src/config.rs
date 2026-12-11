@@ -251,6 +251,7 @@ pub(crate) fn test_network_crypto_admission_policy() -> CryptoAdmissionPolicyV1 
         Algorithm::Ed25519,
         Algorithm::Secp256k1,
         Algorithm::BlsNormal,
+        Algorithm::MlDsa,
     ])
     .expect("the test-network profile authors a canonical algorithm list")
 }
@@ -1398,7 +1399,9 @@ pub(crate) fn validate_genesis_with_runtime_config(
 fn first_genesis_execution_error(
     outputs: &[iroha_data_model::block::execution_output::ExecutionOutputV1],
 ) -> Option<String> {
-    use iroha_data_model::block::execution_output::ExecutionOutputV1;
+    use iroha_data_model::block::execution_output::{
+        ExecutionOutputV1, ExecutionSourceC10V1, TransactionRejectionRef,
+    };
 
     outputs.iter().enumerate().find_map(|(index, output)| {
         let error = output.result().as_ref().err()?;
@@ -1413,8 +1416,23 @@ fn first_genesis_execution_error(
             ExecutionOutputV1::Time(_) | ExecutionOutputV1::TimeWithLifecycle(_) => {
                 format!("time output#{index}")
             }
+            ExecutionOutputV1::GovernanceBlockStart(_) => {
+                format!("governance block-start output#{index}")
+            }
+            ExecutionOutputV1::C10(row) => match &row.source {
+                ExecutionSourceC10V1::Network(index) => format!("tx#{index}"),
+                ExecutionSourceC10V1::Pipeline { .. } => format!("pipeline output#{index}"),
+                ExecutionSourceC10V1::Time { .. } => format!("time output#{index}"),
+            },
         };
-        Some(format!("{source}: {error}; details: {error:?}"))
+        Some(match error {
+            TransactionRejectionRef::Baseline(reason) => {
+                format!("{source}: {reason}; details: {reason:?}")
+            }
+            TransactionRejectionRef::C10(reason) => {
+                format!("{source}: {reason}; details: C10({reason:?})")
+            }
+        })
     })
 }
 
@@ -1523,8 +1541,7 @@ fn validate_genesis_on_current_thread(
         state.set_oracle(config.oracle.clone());
         state.install_node_fraud_monitoring(config.fraud_monitoring.clone());
         state.set_gov(config.gov.clone());
-        state.content = config.content.clone();
-        state.set_settlement(config.settlement);
+        let _ = state.install_node_content(config.content.clone());
     }
     if let Some(zk_config) = runtime_config.map(|config| &config.zk).or(zk_config) {
         // As on a node: the configuration supplies local ZK resources only; validity
@@ -1819,6 +1836,16 @@ mod tests {
         ];
         let detail = "LimitCheck(TransactionLimitError { reason: \"execution output exceeds consensus byte limit\" })";
         for (rejected, expected_source) in cases {
+            let c10 = rejected
+                .clone()
+                .into_c10_output_limit()
+                .expect("C10 limit row");
+            assert_eq!(
+                first_genesis_execution_error(&[success.clone(), lifecycle_success.clone(), c10]),
+                Some(format!(
+                    "{expected_source}: Failed to validate transaction limits; details: C10({detail})"
+                ))
+            );
             let outputs = [
                 success.clone(),
                 lifecycle_success.clone(),
@@ -3280,9 +3307,12 @@ mod tests {
             };
             assert_eq!(rejection.output_index, expected_rejection_index);
             assert!(
-                matches!(rejection.reason.as_ref(), TransactionRejectionReason::Validation(
-                ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(cause)))
-                if cause.as_ref() == expected_cause),
+                matches!(
+                    rejection.reason.as_borrowed().baseline(),
+                    Some(TransactionRejectionReason::Validation(
+                        ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(cause))
+                    )) if cause.as_ref() == expected_cause
+                ),
                 "unexpected staking rejection: {report:#}"
             );
             assert!(
@@ -3405,13 +3435,13 @@ mod tests {
             lane_id: LaneId::from_lane_index(0, lane_count).expect("lane 0 id"),
             dataspace_id: DataSpaceId::UNIVERSAL,
             alias: "alpha".to_string(),
-            proof_scheme: DaProofScheme::MerkleSha256,
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
         };
         let policy1 = DaProofPolicy {
             lane_id: LaneId::from_lane_index(1, lane_count).expect("lane 1 id"),
             dataspace_id: DataSpaceId::new(7),
             alias: "beta".to_string(),
-            proof_scheme: DaProofScheme::MerkleSha256,
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
         };
         let bundle = DaProofPolicyBundle::new(vec![policy0, policy1]);
         let nexus = super::resolve_preexec_nexus_config(None, Some(&bundle))
@@ -3512,6 +3542,10 @@ mod tests {
         );
     }
     #[test]
+    fn built_in_genesis_admits_the_default_signing_algorithm() {
+        assert!(test_network_crypto_admission_policy().allows(Algorithm::default()));
+    }
+    #[test]
     fn genesis_with_explicit_policy_embeds_exactly_one_authenticated_parameter() {
         use iroha_data_model::{isi::SetParameter, parameter::Parameter, transaction::Executable};
         fn embedded_crypto_policy(block: &GenesisBlock) -> CryptoAdmissionPolicyV1 {
@@ -3601,8 +3635,8 @@ mod tests {
                         }
                         if let Some(RegisterBox::Account(isi)) =
                             instr.as_any().downcast_ref::<RegisterBox>()
-                            && isi.object().id().expect_single_signatory()
-                                == CARPENTER_KEYPAIR.public_key()
+                            && *isi.object().id()
+                                == AccountId::new(CARPENTER_KEYPAIR.public_key().clone())
                         {
                             saw_carpenter = true;
                             continue;

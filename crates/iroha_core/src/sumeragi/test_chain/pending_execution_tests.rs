@@ -18,7 +18,7 @@ fn pending_execution_retains_one_source_and_publishes_once() {
     let inspect = |original: super::super::super::executor::PendingExecutionView<'_, '_>| {
         original
             .state
-            .verify_sumeragi_execution_witness(original.block.as_ref(), original.witness.wire())
+            .verify_captured_execution_witness(original.block.as_ref(), original.witness.captured())
             .unwrap();
         (
             original.block.as_ref().hash(),
@@ -83,9 +83,9 @@ fn original_wire_witness_and_world_tampering_fail_before_durable_staging() {
             .inspect(move |mut original| {
                 original
                     .state
-                    .verify_sumeragi_execution_witness(
+                    .verify_captured_execution_witness(
                         original.block.as_ref(),
-                        original.witness.wire(),
+                        original.witness.captured(),
                     )
                     .unwrap();
                 match mutation {
@@ -212,9 +212,9 @@ fn original_wire_witness_and_world_tampering_fail_before_durable_staging() {
                         );
                         original
                             .state
-                            .verify_sumeragi_execution_witness(
+                            .verify_captured_execution_witness(
                                 original.block.as_ref(),
-                                original.witness.wire(),
+                                original.witness.captured(),
                             )
                             .expect("refused mutation preserves the original witness");
                         return;
@@ -255,9 +255,9 @@ fn original_wire_witness_and_world_tampering_fail_before_durable_staging() {
                         assert!(
                             original
                                 .state
-                                .verify_sumeragi_execution_witness(
+                                .verify_captured_execution_witness(
                                     original.block.as_ref(),
-                                    original.witness.wire(),
+                                    original.witness.captured(),
                                 )
                                 .is_err()
                         );
@@ -267,9 +267,9 @@ fn original_wire_witness_and_world_tampering_fail_before_durable_staging() {
                 assert!(
                     original
                         .state
-                        .verify_sumeragi_execution_witness(
+                        .verify_captured_execution_witness(
                             original.block.as_ref(),
-                            original.witness.wire()
+                            original.witness.captured()
                         )
                         .is_err()
                 );
@@ -343,6 +343,39 @@ fn discarded_unprepared_execution_leaves_original_state_unchanged() {
         iroha_sumeragi::types::ControlWitness::default(),
     );
     assert_eq!(state.view().height(), 2);
+}
+
+#[test]
+fn dropped_durable_execution_recovers_only_from_original_certified_suffix() {
+    let mut chain = chain();
+    let state = Arc::clone(chain.state());
+    let kura = Arc::clone(chain.kura());
+    let proposal = chain.proposal(Some(2000), Vec::new());
+    let mut pending = chain
+        .begin_proposal(proposal, iroha_sumeragi::types::ControlWitness::default())
+        .unwrap();
+    let expected_result = pending.result();
+    pending.prepare(Signers::Quorum).unwrap();
+    pending.append_prepared().unwrap();
+    assert_eq!(state.view().height(), 1);
+    assert_eq!(kura.blocks_count(), 2);
+    drop(pending);
+    let original_wire = kura
+        .canonical_block_wire_bytes_for_testing(std::num::NonZeroUsize::new(2).unwrap())
+        .unwrap();
+
+    chain.replay_durable_unobserved_suffix().unwrap();
+    assert_eq!(chain.height(), 2);
+    assert_eq!(state.view().height(), 2);
+    assert_eq!(chain.committed(2).result(), expected_result);
+    chain.replay_durable_unobserved_suffix().unwrap();
+    assert_eq!(chain.height(), 2, "an already observed durable suffix is inert");
+    assert_eq!(
+        kura.canonical_block_wire_bytes_for_testing(std::num::NonZeroUsize::new(2).unwrap())
+            .unwrap(),
+        original_wire,
+        "recovery never rewrites the original certified frame",
+    );
 }
 
 #[test]

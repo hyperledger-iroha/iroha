@@ -15,6 +15,7 @@ use iroha_data_model::{
     block::BlockHeader,
     transaction::{Executable, FeePaymentIntent, IvmBytecode, TransactionBuilder},
 };
+use ivm_abi::error::{VmDeferral, VmTrap};
 use std::{
     future::Future,
     num::NonZeroU64,
@@ -37,8 +38,11 @@ fn header() -> BlockHeader {
 }
 
 fn program() -> Vec<u8> {
-    let mut bytes = ivm::ProgramMetadata::default().encode();
-    bytes.extend(ivm::encoding::wide::encode_halt().to_le_bytes());
+    let mut bytes = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
+        ..ivm::ProgramMetadata::default()
+    });
+    bytes.extend(ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     bytes
 }
 
@@ -56,7 +60,10 @@ fn vm_stage_projection_keeps_original_capacity_release_and_completed_errors() {
     let original = budget.try_reserve_bytes(1).unwrap_err();
     let ExecutionAttemptError::Deferred(deferred) = vm_error(
         "ivm.run",
-        ivm::VMError::metered(7, ivm::VMError::AllocationDeferred(original.clone())),
+        ivm::VMError::metered(
+            7,
+            ivm::VMError::Deferred(VmDeferral::AllocationDeferred(original.clone())),
+        ),
     ) else {
         panic!("original capacity refusal must stay deferred");
     };
@@ -70,8 +77,10 @@ fn vm_stage_projection_keeps_original_capacity_release_and_completed_errors() {
     drop(occupied);
     assert_eq!(Pin::new(&mut wait).poll(&mut context), Poll::Ready(()));
     drop(wait);
-    assert!(matches!(vm_error("ivm.run", ivm::VMError::InvalidMetadata),
-        ExecutionAttemptError::Rejected(message) if message.starts_with("ivm.run: ")));
+    assert!(
+        matches!(vm_error("ivm.run", ivm::VMError::Trap(VmTrap::InvalidMetadata)),
+        ExecutionAttemptError::Rejected(message) if message.starts_with("ivm.run: "))
+    );
     drop(registration);
     assert_eq!(budget.reserved_bytes(), 0);
 }
@@ -147,12 +156,12 @@ fn raw_selector_preparation_refusal_retries_the_same_state_owner() {
     let baseline = budget.reserved_bytes();
     budget.set_limit_bytes(0);
     assert!(matches!(
-        prepare(&cache, &bytes),
+        prepare_in_world(&cache, view.world(), &bytes),
         Err(ExecutionAttemptError::Deferred(_))
     ));
     assert_eq!(budget.reserved_bytes(), baseline);
     budget.set_limit_bytes(original_limit);
-    let prepared = prepare(&cache, &bytes).unwrap();
+    let prepared = prepare_in_world(&cache, view.world(), &bytes).unwrap();
     assert_eq!(prepared.code_hash(), ivm::contract_code_hash(&bytes));
     assert!(budget.reserved_bytes() > baseline);
 }

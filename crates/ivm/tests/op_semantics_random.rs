@@ -1,4 +1,5 @@
-use ivm::{IVM, Memory, ProgramMetadata, VMError, encoding, instruction};
+use ivm::{IVM, ProgramMetadata, VMError, encoding, instruction};
+use ivm_abi::error::VmTrap;
 const CLASSIC_LOAD_OPCODE: u32 = 0x03;
 const CLASSIC_STORE_OPCODE: u32 = 0x23;
 fn run_prog(code_words: &[u32]) -> IVM {
@@ -48,7 +49,10 @@ fn loads_stores_alignment_semantics() {
     vm_store.set_register(2, ivm::Memory::HEAP_START);
     vm_store.set_register(3, 0x99);
     let res = vm_store.run();
-    assert!(matches!(res, Err(VMError::MisalignedAccess { .. })));
+    assert!(matches!(
+        res,
+        Err(VMError::Trap(VmTrap::MisalignedAccess { .. }))
+    ));
     let load_misal = encoding::wide::encode_load(instruction::wide::memory::LOAD64, 4, 2, 1);
     let mut load_bytes = ProgramMetadata::default().encode();
     for w in [addi_base, store64, load_misal, halt] {
@@ -59,7 +63,10 @@ fn loads_stores_alignment_semantics() {
     vm_load.set_register(2, ivm::Memory::HEAP_START);
     vm_load.set_register(3, 0x55AA);
     let res2 = vm_load.run();
-    assert!(matches!(res2, Err(VMError::MisalignedAccess { .. })));
+    assert!(matches!(
+        res2,
+        Err(VMError::Trap(VmTrap::MisalignedAccess { .. }))
+    ));
 }
 #[test]
 fn classic_word_ops_rejected() {
@@ -75,7 +82,7 @@ fn classic_word_ops_rejected() {
     let err = vm
         .load_program(&bytes)
         .expect_err("classic 32-bit ops must be rejected");
-    assert!(matches!(err, VMError::InvalidOpcode(_)));
+    assert!(matches!(err, VMError::Trap(VmTrap::InvalidOpcode(_))));
 }
 #[test]
 fn branches_randomized_consistency() {
@@ -110,27 +117,4 @@ fn branches_randomized_consistency() {
             }
         }
     }
-}
-#[test]
-fn vector_ops_mode_gating() {
-    let mut meta = ProgramMetadata::default();
-    let mut bytes = meta.encode();
-    let sha = encoding::wide::encode_rr(instruction::wide::crypto::SHA256BLOCK, 16, 32, 0);
-    bytes.extend_from_slice(&sha.to_le_bytes());
-    let mut vm = IVM::new(1_000);
-    vm.load_program(&bytes).unwrap();
-    vm.set_register(32, Memory::HEAP_START);
-    let err = vm.run().expect_err("vector op should be gated");
-    assert!(matches!(err, VMError::VectorExtensionDisabled));
-    meta.mode = ivm::ivm_mode::VECTOR;
-    let mut bytes2 = meta.encode();
-    bytes2.extend_from_slice(&sha.to_le_bytes());
-    bytes2.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut vm2 = IVM::new(1_000);
-    vm2.load_program(&bytes2).unwrap();
-    vm2.set_register(32, Memory::HEAP_START);
-    vm2.memory
-        .store_bytes(Memory::HEAP_START, &[0u8; 64])
-        .unwrap();
-    vm2.run().expect("vector op succeeds when enabled");
 }

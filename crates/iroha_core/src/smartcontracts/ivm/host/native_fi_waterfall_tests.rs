@@ -14,6 +14,7 @@ use iroha_data_model::{
 };
 use iroha_model_base::{domain::DomainId, topology::DataSpaceId};
 use iroha_test_samples::{ALICE_ID, BOB_ID};
+use ivm_abi::error::{VmErrorRef, VmTrap};
 
 const SOURCE: &str = r"seiyaku LinkedFiSettlement {
     kotoage fn settle(
@@ -70,7 +71,7 @@ fn check_compiled_calls(source: &str, expected_indices: &[usize]) {
     let program = kotodama_lang::compiler::Compiler::new()
         .compile_source(source)
         .expect("compile typed FI and controlled waterfall calls");
-    let metadata = ivm::ProgramMetadata::parse(&program).unwrap();
+    let metadata = crate::ivm_test_support::parse_declared(&program).unwrap();
     let entrypoint = metadata
         .contract_interface
         .as_ref()
@@ -125,7 +126,11 @@ fn check_compiled_calls(source: &str, expected_indices: &[usize]) {
         }));
         host.set_entrypoint_argument_record(Some(prepared.clone()));
         let mut vm = IVM::new(50_000_000);
-        vm.load_program(&program).unwrap();
+        vm.load_program_for_profile(
+            &program,
+            crate::ivm_test_support::declared_profile(&program),
+        )
+        .unwrap();
         vm.set_register(1, vm.memory.code_len());
         vm.set_program_counter(metadata.prefix_len() as u64 + entrypoint.entry_pc)
             .unwrap();
@@ -278,7 +283,7 @@ fn linked_fi_and_waterfall_hosts_require_the_actual_controller_frame() {
         let mut absent = CoreHost::new(ALICE_ID.clone());
         assert!(matches!(
             dispatch(call, &mut absent, &vm),
-            Err(ivm::VMError::PermissionDenied)
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ));
         assert!(absent.queued.is_empty());
         let mut substituted = configured_host();
@@ -289,7 +294,7 @@ fn linked_fi_and_waterfall_hosts_require_the_actual_controller_frame() {
             .contract_subject = ALICE_ID.clone();
         assert!(matches!(
             dispatch(call, &mut substituted, &vm),
-            Err(ivm::VMError::PermissionDenied)
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
         ));
         assert!(substituted.queued.is_empty());
     }
@@ -307,7 +312,7 @@ fn every_linked_fi_and_waterfall_argument_must_be_public_before_queueing() {
             assert!(
                 matches!(
                     dispatch(call, &mut host, &vm),
-                    Err(ivm::VMError::PrivacyViolation)
+                    Err(ivm::VMError::Trap(VmTrap::PrivacyViolation))
                 ),
                 "{call:?} accepted private register {register}"
             );
@@ -335,7 +340,11 @@ impl ivm::IVMHost for GasObservedHost {
         self.inner.allows_syscall(policy, number)
     }
 
-    fn prepare_syscall(&self, number: u32, vm: &IVM) -> Result<u64, ivm::VMError> {
+    fn prepare_syscall(
+        &self,
+        number: u32,
+        vm: ivm::host::SyscallQuote<'_>,
+    ) -> Result<u64, ivm::VMError> {
         if number == self.target {
             assert!(
                 self.prepared_remaining
@@ -346,7 +355,11 @@ impl ivm::IVMHost for GasObservedHost {
         self.inner.prepare_syscall(number, vm)
     }
 
-    fn syscall(&mut self, number: u32, vm: &mut IVM) -> Result<u64, ivm::VMError> {
+    fn syscall(
+        &mut self,
+        number: u32,
+        vm: &mut dyn ivm::host::SyscallContext,
+    ) -> Result<u64, ivm::VMError> {
         if number == self.target {
             assert!(
                 self.invoked_reserve
@@ -375,7 +388,7 @@ fn run_gas_probe(
     target: u32,
     gas_limit: u64,
 ) -> (Result<(), ivm::VMError>, IVM, GasObservedHost) {
-    let metadata = ivm::ProgramMetadata::parse(program).unwrap();
+    let metadata = crate::ivm_test_support::parse_declared(program).unwrap();
     let entrypoint = metadata
         .contract_interface
         .as_ref()
@@ -413,7 +426,8 @@ fn run_gas_probe(
         actual_gas: None,
     };
     let mut vm = IVM::new(gas_limit);
-    vm.load_program(program).unwrap();
+    vm.load_program_for_profile(program, crate::ivm_test_support::declared_profile(program))
+        .unwrap();
     vm.set_register(1, vm.memory.code_len());
     vm.set_program_counter(metadata.prefix_len() as u64 + entrypoint.entry_pc)
         .unwrap();
@@ -447,7 +461,10 @@ fn linked_fi_and_waterfall_hosts_preserve_queue_on_gas_refusal() {
         // instruction lacks one unit: a preceding numeric error cannot pass.
         let (result, _, refused) = run_gas_probe(&program, target, before_target + actual - 1);
         let error = result.expect_err("native instruction cannot exceed its VM budget");
-        assert!(matches!(error.as_unmetered(), ivm::VMError::OutOfGas));
+        assert!(matches!(
+            error.as_unmetered(),
+            VmErrorRef::Trap(VmTrap::OutOfGas)
+        ));
         assert_eq!(refused.prepared_remaining.get(), Some(actual - 1));
         if let Some(reserved) = refused.invoked_reserve {
             assert!(

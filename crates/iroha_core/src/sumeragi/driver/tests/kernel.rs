@@ -406,6 +406,90 @@ fn served_bodies_become_local_events() {
     }
 }
 
+#[test]
+fn pending_custody_coalesces_acquire_only_for_a_wanted_body_in_the_original_pool() {
+    let vals = FakeValidators::new(4, 7, None);
+    let bytes = [1, 2, 3];
+    let original = block(1, Hash32([0xa0; 32]), Hash32([0xa1; 32]), &bytes);
+    let source = original.source().clone();
+    let mut config = source.config().clone();
+    config.params.payload_retry_interval += 1;
+    let author = |config: &HeightConfig, budget: &iroha_allocation::AllocationBudget| {
+        let mut header = original.header().clone();
+        header.availability_digest = Hash32::ZERO;
+        iroha_sumeragi::testing::author_body(
+            header,
+            &bytes,
+            config,
+            budget,
+            &vals.crypto,
+            vals.signer(0),
+        )
+    };
+    let other_source = author(&config, &super::test_budget());
+    let foreign_pool = author(
+        source.config(),
+        &iroha_allocation::AllocationBudget::new(1 << 28),
+    );
+    assert_eq!(hash(&other_source), hash(&original));
+    assert_ne!(other_source.source(), &source);
+    assert_eq!(foreign_pool.source(), &source);
+
+    let qc = vals.qc(
+        VoteKind::Commit,
+        &INSTANCE,
+        1,
+        0,
+        &hash(&original),
+        &Hash32([3; 32]),
+        &[1, 2, 3],
+    );
+    let certified_tip = Event::Message {
+        from: vals.key(1),
+        msg: WireMessage::Status(Box::new(Status {
+            instance: INSTANCE,
+            height: 2,
+            committed_qc: Some(qc),
+            ..Status::default()
+        })),
+    };
+    let acquire = Action::AcquirePayload {
+        source,
+        manifest: iroha_sumeragi::message::PayloadManifest {
+            header: original.header().clone(),
+            availability: original.availability().clone(),
+        },
+    };
+    for (body, establish_want, expected) in [
+        (other_source, true, 1),
+        (foreign_pool, true, 1),
+        (original.clone(), false, 1),
+        (original, true, 0),
+    ] {
+        let (mut kernel, _) = start_kernel(0);
+        settle(&mut kernel);
+        if establish_want {
+            kernel.handle(0, certified_tip.clone());
+        }
+        let event = Event::BodyAvailable { block: body };
+        kernel.complete(
+            0,
+            Completion::Served(Served {
+                events: vec![event.clone()],
+                ..Served::default()
+            }),
+        );
+        let before = kernel.serve.len();
+        kernel.effect(acquire.clone());
+        assert_eq!(
+            kernel.serve.len() - before,
+            expected,
+            "only pending custody accepted by Core can suppress a fresh acquisition"
+        );
+        assert_eq!(kernel.local.back(), Some(&event));
+    }
+}
+
 /// §12.2 serving limits: a flood of `SyncRequest`s from three peers leaves one pending
 /// `ServeBlocks` per peer (one in flight), and the node's own `FetchBody` — a body it lacks
 /// for a `CommitQC` — runs after the in-flight request and its mandatory lifetime cleanup,

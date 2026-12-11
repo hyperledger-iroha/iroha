@@ -10,9 +10,7 @@
 //! The first-release module exposes only this threshold-beacon construction;
 //! retired per-validator VRF constructions are deliberately absent.
 
-/// Signed all-edge DKG ceremony, seat credentials and install certificates.
 pub mod ceremony;
-/// Runtime credential codec for global-beacon seat shares.
 pub mod credential;
 /// Proof-bearing custody of every exact prepared target seat.
 pub mod seat_readiness;
@@ -215,6 +213,7 @@ pub struct GlobalThresholdBeaconSessionBindingV1 {
     JsonSerialize,
     JsonDeserialize,
 )]
+#[cfg_attr(test, derive(iroha_schema::IntoSchema))]
 pub struct GlobalThresholdBeaconPulseLinkV1 {
     /// Identifier of the latest admitted pulse or genesis origin.
     pub pulse_id: [u8; 32],
@@ -541,6 +540,7 @@ fn verify_global_threshold_beacon_dkg_share_acceptance_v1_with<
 )]
 #[norito_schema(name = "iroha_core::beacon::GlobalThresholdBeaconDkgSnapshotV1")]
 #[norito(decode_fields)]
+#[cfg_attr(test, derive(iroha_schema::IntoSchema))]
 pub struct GlobalThresholdBeaconDkgSnapshotV1 {
     /// Immutable DKG session and consensus-height schedule.
     pub session: GlobalThresholdBeaconDkgSessionV1,
@@ -587,6 +587,7 @@ impl GlobalThresholdBeaconDkgSnapshotV1 {
     norito::NoritoSchema,
 )]
 #[norito_schema(name = "iroha_core::beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1")]
+#[cfg_attr(test, derive(iroha_schema::IntoSchema))]
 pub struct FinalizedGlobalThresholdBeaconKeySessionRecordV1 {
     /// Canonical finalized threshold-beacon session and full public transcript.
     pub session: GlobalThresholdBeaconKeySessionV1,
@@ -1839,19 +1840,6 @@ pub trait GlobalThresholdBeaconPartialSignerV1: Send + Sync {
     > {
         seat_readiness::prove_with_partial_signer(self, session, generation, context)
     }
-
-    /// Return whether the feature-isolated test daemon must corrupt this
-    /// provider's outbound share after signing and before broadcast.
-    ///
-    /// This hook does not exist in ordinary builds. Its sole caller skips
-    /// local reducer admission for the deliberately malformed share so the
-    /// live network exercises receiver-side proof rejection without granting
-    /// the faulty validator a hidden local contribution.
-    #[cfg(feature = "test-network-parliament-signers")]
-    #[doc(hidden)]
-    fn test_network_emit_invalid_outbound_partial_v1(&self) -> bool {
-        false
-    }
 }
 
 /// Non-secret exact-session custody result from an authenticated runtime owner.
@@ -1994,6 +1982,11 @@ impl InMemoryGlobalThresholdBeaconPartialSignerV1 {
             components[2],
         )?;
         Self::from_validated_share(session, share)
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "iroha-core-tests"))]
+    pub(crate) fn consume_test_chain_share(self) -> zeroize::Zeroizing<[[u8; 32]; 3]> {
+        self.share.into_components_for_runtime_custody()
     }
 
     /// Return the one-based frozen DKG signer seat without exposing key material.

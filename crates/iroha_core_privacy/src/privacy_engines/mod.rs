@@ -7,6 +7,8 @@ pub(crate) mod aggregate_stark;
 pub mod anonymous_pgc;
 pub mod atomic_private_settlement;
 pub mod bootle_lantern;
+#[path = "zk_x509/composition_masking.rs"]
+mod composition_masking;
 pub mod fcmp_plus_plus;
 pub mod ivm_private_note;
 pub mod jindo;
@@ -14,6 +16,9 @@ pub mod orchard;
 pub mod p256;
 pub mod pq_masp;
 pub(crate) mod privacy_outer_hash;
+pub mod private_swap;
+#[path = "zk_x509/private_table.rs"]
+mod private_table;
 #[doc(hidden)]
 pub mod proof_managed_accumulator;
 pub(crate) mod proof_managed_note_stark;
@@ -23,9 +28,7 @@ pub(crate) mod transparent_stark;
 pub mod vega;
 pub mod verange;
 pub(crate) mod x25519_wallet;
-#[cfg(feature = "zk-stark")]
 pub mod zk_ace;
-#[cfg(feature = "zk-stark")]
 #[doc(hidden)]
 pub mod zk_ace_stark;
 pub mod zk_ams;
@@ -42,7 +45,7 @@ use self::zk_x509::credential_stark::{
 };
 use iroha_data_model::privacy::{
     IrohaZkX509StarkP256StatementV1, PrivacyConsensusLimitsV1, PrivacyProofManagedPoolBootstrapV1,
-    PrivacyProtocolIdV1, PrivacyRootV1, PrivacyStatementV1,
+    PrivacyRootV1, PrivacyRuntimeProtocolIdV1, PrivacyRuntimeStatementV1,
 };
 use thiserror::Error;
 /// Exact maximum byte length of one canonical first-release `X5S1` proof.
@@ -78,7 +81,7 @@ pub fn validate_zk_x509_credential_proof_container_v1(
     canonical_genesis_hash: [u8; 32],
     encoded_proof: &[u8],
 ) -> Result<(), ZkX509CredentialProofContainerErrorV1> {
-    PrivacyStatementV1::IrohaZkX509StarkP256V1(statement.clone())
+    PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement.clone())
         .validate(&PrivacyConsensusLimitsV1::taira_default())
         .map_err(|_| ZkX509CredentialProofContainerErrorV1::InvalidStatement)?;
     let expected = ZkX509CredentialPublicBindingV1::from_consensus_context_v1(
@@ -117,7 +120,7 @@ pub enum ProofManagedPoolRootErrorV1 {
     #[error("native accumulator for {protocol_id:?} rejected its genesis set: {source}")]
     InvalidGenesis {
         /// Exact note protocol.
-        protocol_id: PrivacyProtocolIdV1,
+        protocol_id: PrivacyRuntimeProtocolIdV1,
         /// Structural accumulator failure.
         source: ProofManagedAccumulatorErrorV1,
     },
@@ -195,7 +198,7 @@ mod tests {
     fn fixture() -> (IrohaZkX509StarkP256StatementV1, [u8; 32], Vec<u8>) {
         let (mut statement, _) = crate::privacy_engines::zk_x509::projection_air::tests::fixture();
         statement.context.action_index = 0;
-        PrivacyStatementV1::IrohaZkX509StarkP256V1(statement.clone())
+        PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement.clone())
             .validate(&PrivacyConsensusLimitsV1::taira_default())
             .expect("canonical worker statement");
         let genesis = *statement.context.network_id.as_bytes();
@@ -307,3 +310,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod apz1_rom_model;

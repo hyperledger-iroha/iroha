@@ -20,24 +20,23 @@ class PrivacyExact12CapabilityManifestV1Test {
     @Test
     fun parsesTheManifestCoreSerializes() {
         val manifest = parseCoreManifest()
-        val current = manifest.consensusPolicy.currentLimits
-        assertEquals(2_048, current.retainedRootCount)
-        val next = manifest.consensusPolicy.pendingUpdate!!.nextLimits
-        assertEquals(1_024, next.retainedRootCount)
-        for (protocol in listOf(
-            PrivacyProtocolIdV1.IROHA_IVM_PRIVATE_NOTE_STARK_V1,
-            PrivacyProtocolIdV1.ANONYMOUS_PGC_K_OUT_OF_N_V1,
-        )) {
-            val policy = manifest.rowFor(protocol).policy!!
-            assertTrue(policy.currentLimits != policy.pendingUpdate!!.nextLimits)
+        val policy = manifest.consensusPolicy
+        assertEquals(2048, policy.currentLimits.retainedRootCount)
+        assertEquals(1024, policy.pendingUpdate!!.nextLimits.retainedRootCount)
+        assertEquals(4.toBigInteger(), policy.pendingUpdate!!.effectiveAtHeight)
+        val pgc = manifest.rowFor(PrivacyProtocolIdV1.ANONYMOUS_PGC_K_OUT_OF_N_V1)
+        assertEquals(32, pgc.policy!!.pendingUpdate!!.nextLimits.values!!.getValue("max_anonymity_set_size"))
+        val note = manifest.rowFor(PrivacyProtocolIdV1.IROHA_IVM_PRIVATE_NOTE_STARK_V1)
+        assertEquals(1, note.policy!!.pendingUpdate!!.nextLimits.values!!.getValue("max_input_count"))
+        for (row in listOf(pgc, note)) {
+            assertTrue(row.policy!!.currentLimits != row.policy!!.pendingUpdate!!.nextLimits)
         }
         assertTrue(manifest.canonicalBytes().contentEquals(coreManifestArchive()))
         // Core wraps each digest and the mask in a one-element array; the model exposes the inner value.
-        val closing = manifest.rowFor(PrivacyProtocolIdV1.IROHA_IVM_PRIVATE_NOTE_STARK_V1)
-        assertEquals(7, closing.privacyFeatureMask)
+        assertEquals(7, note.privacyFeatureMask)
         assertEquals(
             PrivacyFixed32V1(ByteArray(32) { 1 }),
-            assertIs<PrivacyCompiledProfileResultV1.Available>(closing.compiledProfile).profile.parameterId,
+            assertIs<PrivacyCompiledProfileResultV1.Available>(note.compiledProfile).profile.parameterId,
         )
         // Every unavailable reason keeps its own detail shape.
         val schemaInvalid = assertIs<PrivacyCompiledProfileResultV1.Unavailable>(
@@ -63,6 +62,23 @@ class PrivacyExact12CapabilityManifestV1Test {
     }
 
     @Test
+    fun refusesLimitAndUpdateFieldsCoreDoesNotSerialize() {
+        val core = coreManifestJson()
+        val protocolUpdate = Regex(""""effective_at_height":\s*4,\s*"next_limits":\s*\{\s*"protocol"""")
+        for (extended in listOf(
+            core.replaceFirst("\"retained_root_count\": 2048", "\"retained_root_count\": 2048, \"private_settlement\": {}"),
+            core.replaceFirst("\"retained_root_count\": 1024", "\"retained_root_count\": 1024, \"private_settlement\": {}"),
+            protocolUpdate.replaceFirst(
+                core,
+                "\"effective_at_height\": 4, \"private_settlement_drain_blocks\": null, \"next_limits\": { \"protocol\"",
+            ),
+        )) {
+            assertTrue(extended != core)
+            assertFailsWith<IllegalArgumentException> { parseCoreManifest(extended) }
+        }
+    }
+
+    @Test
     fun refusesADigestOrFeatureMaskWithoutCoresTupleStructArray() {
         val core = coreManifestJson()
         val mask = Regex(""""privacy_feature_mask":\s*\[\s*(\d+)\s*\]""")
@@ -74,21 +90,6 @@ class PrivacyExact12CapabilityManifestV1Test {
             parameter.replaceFirst(core, "\"parameter_id\": $1"),
             digest.replaceFirst(core, "\"manifest_digest\": $1"),
             digest.replaceFirst(core, "\"manifest_digest\": [$1, $1]"),
-        )) {
-            assertTrue(retired != core)
-            assertFailsWith<IllegalArgumentException> { parseCoreManifest(retired) }
-        }
-    }
-
-    @Test
-    fun refusesRetiredPrivateSettlementFieldsInResourcePolicies() {
-        val core = coreManifestJson()
-        for (retired in listOf(
-            core.replaceFirst("\"current_limits\": {", "\"current_limits\": {\"private_settlement\":null,"),
-            core.replaceFirst(
-                Regex(""""next_limits":(\s*\{\s*"protocol")"""),
-                "\"private_settlement_drain_blocks\":null,\"next_limits\":$1",
-            ),
         )) {
             assertTrue(retired != core)
             assertFailsWith<IllegalArgumentException> { parseCoreManifest(retired) }

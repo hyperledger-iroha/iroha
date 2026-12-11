@@ -2,8 +2,8 @@
 use iroha_data_model::{account::AccountId, asset::prelude::AssetDefinitionId};
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::name::Name;
+use iroha_primitives::nonzero;
 use iroha_primitives::numeric::Quantity;
-use nonzero_ext::nonzero;
 use std::{
     collections::BTreeMap,
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
@@ -65,7 +65,8 @@ pub mod runtime_provider_broker {
     pub const OBSERVER_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 
     /// Finite aggregate public-transcript memory for one credential registry (64 MiB).
-    pub const CREDENTIAL_MAX_MEMORY_BYTES: NonZeroUsize = nonzero_ext::nonzero!(67_108_864usize);
+    pub const CREDENTIAL_MAX_MEMORY_BYTES: NonZeroUsize =
+        iroha_primitives::nonzero!(67_108_864usize);
 
     /// Default Unix socket path for the local runtime-provider broker.
     #[cfg(target_os = "macos")]
@@ -258,6 +259,15 @@ pub mod taira {
     /// Effective `SoraFS` component cap derived from the aggregate budget.
     pub const SORAFS_STORAGE_CAP_BYTES: u64 =
         NEXUS_STORAGE_BUDGET_BYTES * NEXUS_SORAFS_BPS as u64 / STORAGE_WEIGHT_BASIS_POINTS as u64;
+    /// Aggregate SORA Nexus disk budget for a validator that also runs a `SoraFS` provider.
+    ///
+    /// With the fixed weights its `SoraFS` share holds a 4 GiB provider store beside the
+    /// 1600 MiB guest and 512 MiB bundle ceilings, with 1472 MiB headroom.
+    pub const PROVIDER_NEXUS_STORAGE_BUDGET_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+    /// Effective `SoraFS` component cap of a provider validator.
+    pub const PROVIDER_SORAFS_STORAGE_CAP_BYTES: u64 = PROVIDER_NEXUS_STORAGE_BUDGET_BYTES
+        * NEXUS_SORAFS_BPS as u64
+        / STORAGE_WEIGHT_BASIS_POINTS as u64;
     /// Inrou egress request budget per minute.
     pub const INROU_EGRESS_RATE_PER_MINUTE: u32 = 600;
     /// Inrou egress byte budget per minute.
@@ -524,12 +534,30 @@ pub mod queue {
     pub const CAPACITY_PER_USER: NonZeroUsize = nonzero!(2_usize.pow(14));
     /// Estimated maximum retained queue memory budget in bytes.
     pub const MAX_RETAINED_BYTES: NonZeroU64 = nonzero!(128_u64 * 1024 * 1024);
+    /// Global and per-authority pending transaction limit in the 20k transfer benchmark.
+    pub const TRANSFER_BENCHMARK_CAPACITY: u32 = 32_768;
+    /// Retained-byte ceiling for the 20k transfer benchmark. A 32,768-entry window
+    /// of its fee-paying transfers fits at the measured 7,768-byte admission charge.
+    pub const TRANSFER_BENCHMARK_RETAINED_BYTES: u32 = 256 * 1024 * 1024;
     /// Time-to-live for queued transactions before automatic eviction.
     pub const TRANSACTION_TIME_TO_LIVE: Duration = Duration::from_hours(24);
     /// Minimum interval between expired-transaction sweeps.
     pub const EXPIRED_CULL_INTERVAL: Duration = Duration::from_secs(1);
     /// Maximum number of entries scanned per expired-transaction sweep.
     pub const EXPIRED_CULL_BATCH: NonZeroUsize = nonzero!(256_usize);
+    /// Most verified signerless anonymous ballots the queue keeps resident in its ballot
+    /// partition. The partition has its own budget: it never consumes [`CAPACITY`].
+    pub const ANONYMOUS_BALLOT_PENDING_LIMIT: NonZeroUsize = nonzero!(1_024_usize);
+    /// Estimated retained memory budget of the ballot partition in bytes: room for
+    /// [`ANONYMOUS_BALLOT_PENDING_LIMIT`] carriers at their largest wire size. It is separate
+    /// from [`MAX_RETAINED_BYTES`].
+    pub const ANONYMOUS_BALLOT_MAX_RETAINED_BYTES: NonZeroU64 = nonzero!(320_u64 * 1024 * 1024);
+    /// Most ballot proofs the queue verifies at once.
+    pub const ANONYMOUS_BALLOT_VERIFIER_CONCURRENCY: NonZeroUsize = nonzero!(2_usize);
+    /// Ballot proof verifications the queue starts per second, over every local source.
+    pub const ANONYMOUS_BALLOT_VERIFICATION_RATE_PER_SEC: NonZeroU32 = nonzero!(8_u32);
+    /// Ballot proof verifications the queue starts in one burst.
+    pub const ANONYMOUS_BALLOT_VERIFICATION_BURST: NonZeroU32 = nonzero!(16_u32);
 }
 /// Transaction admission defaults enforced at pipeline ingress.
 pub mod transaction {
@@ -781,10 +809,6 @@ pub mod content {
             row_parity_stripes: 0,
         }
     }
-    /// Default auth mode string for content lane ("public" | "role:<role>" | "sponsor:<uaid>").
-    pub fn default_auth_mode() -> String {
-        "public".to_string()
-    }
 }
 /// Oracle pipeline defaults.
 pub mod oracle {
@@ -954,7 +978,7 @@ pub mod kura {
         parameters::actual::{KuraFastpqArtifactPolicy, KuraMembershipStoragePolicy},
     };
     use iroha_config_base::util::Bytes;
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use std::{
         num::{NonZeroU64, NonZeroUsize},
         time::Duration,
@@ -1051,6 +1075,60 @@ pub mod network {
     pub const TRANSACTION_GOSSIP_MAX_SIZE: NonZeroU32 = nonzero!(512u32);
     /// Default maximum number of transactions sent or accepted in one gossip batch.
     pub const TRANSACTION_GOSSIP_SIZE: NonZeroU32 = nonzero!(500u32);
+    /// Existing localnet resend and target reshuffle horizon, in milliseconds.
+    pub const LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS: u64 = 100;
+
+    /// Local benchmark poll period (milliseconds) and resend delay (polls).
+    /// A single ingress peer can announce a full block in bounded wire batches.
+    /// The minimum polling granularity is one millisecond.
+    #[must_use]
+    pub fn benchmark_transaction_gossip(cadence_ms: u64, inputs: NonZeroU32) -> (u64, u32) {
+        let batches = inputs.get().div_ceil(TRANSACTION_GOSSIP_SIZE.get());
+        let period_ms =
+            (cadence_ms / u64::from(batches)).clamp(1, LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS);
+        let resend_ticks = LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS.div_ceil(period_ms);
+        (
+            period_ms,
+            u32::try_from(resend_ticks).expect("at most 100 localnet polls"),
+        )
+    }
+
+    /// Poll twice per batch of fresh paid transfers so repair traffic has equal headroom.
+    /// The 20k profile keeps its 500-entry wire batch and 100 ms resend horizon.
+    #[must_use]
+    pub fn benchmark_paid_transfer_gossip(cadence_ms: u64) -> (u64, u32) {
+        benchmark_transaction_gossip(
+            cadence_ms / 2,
+            iroha_data_model::parameter::system::BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn paid_transfer_gossip_budgets_fresh_and_repair_polls() {
+        assert_eq!(benchmark_paid_transfer_gossip(100), (10, 10));
+        assert_eq!(benchmark_paid_transfer_gossip(0), (1, 100));
+        assert_eq!(benchmark_paid_transfer_gossip(u64::MAX), (100, 1));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn benchmark_transaction_gossip_covers_the_block_and_preserves_resend_time() {
+        for (inputs, cadence, expected) in [
+            (1, 100, (100, 1)),
+            (500, 100, (100, 1)),
+            (501, 100, (50, 2)),
+            (1_024, 100, (33, 4)),
+            (2_048, 100, (20, 5)),
+            (2_048, 50, (10, 10)),
+            (2_048, u64::MAX, (100, 1)),
+            (u32::MAX, 1, (1, 100)),
+        ] {
+            let actual = benchmark_transaction_gossip(cadence, NonZeroU32::new(inputs).unwrap());
+            assert_eq!(actual, expected);
+            assert!(actual.0 * u64::from(actual.1) >= LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS);
+        }
+    }
     /// Drop transaction gossip for dataspaces that are missing from the lane catalog instead of
     /// falling back to restricted targeting.
     pub const TX_GOSSIP_DROP_UNKNOWN_DATASPACE: bool = false;
@@ -1850,10 +1928,10 @@ pub mod sorafs {
         pub const RUNTIME_CHECKPOINT_MAX_BYTES: Bytes = Bytes(64 * 1024 * 1024);
         /// Finalized reconciliation cadence for durable proof-outcome delivery.
         pub const RUNTIME_PROOF_OUTCOME_FORWARDER_INTERVAL_MS: std::num::NonZeroU64 =
-            nonzero_ext::nonzero!(1_000_u64);
+            iroha_primitives::nonzero!(1_000_u64);
         /// Submission attempts allowed for one exact proof-outcome transaction.
         pub const RUNTIME_PROOF_OUTCOME_MAX_ATTEMPTS: std::num::NonZeroU32 =
-            nonzero_ext::nonzero!(8_u32);
+            iroha_primitives::nonzero!(8_u32);
         /// Default telemetry alias advertised by the node.
         pub fn alias() -> Option<String> {
             None
@@ -1928,7 +2006,7 @@ pub mod sorafs {
         /// Durable native orderbook transaction worker defaults.
         pub mod orderbook_worker {
             use iroha_config_base::util::Bytes;
-            use nonzero_ext::nonzero;
+            use iroha_primitives::nonzero;
             use std::num::{NonZeroU32, NonZeroU64};
             /// New work generation is opt-in; storage enablement still activates durable drain.
             pub const ENABLED: bool = false;
@@ -1968,7 +2046,7 @@ pub mod sorafs {
         /// Durable native reserve/rent transaction worker defaults.
         pub mod reserve_worker {
             use iroha_config_base::util::Bytes;
-            use nonzero_ext::nonzero;
+            use iroha_primitives::nonzero;
             use std::num::{NonZeroU32, NonZeroU64};
             /// New work generation is opt-in; storage enablement still activates durable drain.
             pub const ENABLED: bool = false;
@@ -2244,7 +2322,7 @@ pub mod sorafs {
         /// Static-site host binding file defaults.
         pub mod site_bindings {
             use iroha_config_base::util::Bytes;
-            use nonzero_ext::nonzero;
+            use iroha_primitives::nonzero;
             use std::{num::NonZeroUsize, path::PathBuf};
             /// Optional JSON binding document loaded and validated when Torii starts.
             #[must_use]
@@ -2372,13 +2450,35 @@ pub mod sorafs {
 }
 /// Torii API defaults (HTTP + query service).
 pub mod torii {
+    /// Local immutable checkpoint-package serving limits; these do not set chain policy.
+    pub mod runtime_checkpoint {
+        use iroha_primitives::nonzero;
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        /// Maximum bounded inventory size, including proof frames.
+        pub const MAX_ARTIFACTS: NonZeroUsize = nonzero!(1_048_576usize);
+        /// Maximum complete exported package (64 GiB).
+        pub const MAX_TOTAL_BYTES: NonZeroU64 = nonzero!(68_719_476_736u64);
+        /// Maximum single artifact (16 GiB), read in bounded chunks.
+        pub const MAX_ARTIFACT_BYTES: NonZeroU64 = nonzero!(17_179_869_184u64);
+        /// Default response/read chunk (1 MiB).
+        pub const CHUNK_BYTES: NonZeroUsize = nonzero!(1_048_576usize);
+        /// Fixed upper transport chunk bound (4 MiB).
+        pub const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+        /// Finite original source inventory and working-buffer pool (256 MiB).
+        pub const SOURCE_MEMORY_BYTES: NonZeroUsize = nonzero!(268_435_456usize);
+        /// Deadline of one remote checkpoint request (30 seconds).
+        pub const REQUEST_TIMEOUT_MS: u64 = 30_000;
+        /// Absolute deadline of a complete checkpoint reception (30 minutes).
+        pub const TRANSFER_TIMEOUT_MS: u64 = 1_800_000;
+    }
     use iroha_config_base::util::Bytes;
     use iroha_data_model::{
         da::types::{BlobClass, GovernanceTag, RetentionPolicy},
         sorafs::pin_registry::StorageClass as SorafsStorageClass,
     };
+    use iroha_primitives::nonzero;
     use iroha_primitives::numeric::XorQuantity;
-    use nonzero_ext::nonzero;
     use std::{
         num::{NonZeroU32, NonZeroUsize},
         path::PathBuf,
@@ -2393,6 +2493,23 @@ pub mod torii {
     pub const TRANSACTION_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS: NonZeroUsize = nonzero!(4usize);
     /// Maximum signed transactions accepted by one HTTP batch submission.
     pub const TRANSACTION_INGRESS_MAX_BATCH_TRANSACTIONS: NonZeroUsize = nonzero!(512usize);
+    /// Maximum concurrent anonymous-ballot ingress jobs (body read, decode, admission, proof).
+    /// They never take a transaction-ingress compute permit.
+    pub const ANONYMOUS_BALLOT_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS: NonZeroUsize = nonzero!(2usize);
+    /// First-release upper bound of the configured body limit: the envelope cap `E_max`,
+    /// defined once in the data model.
+    pub const ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES_V1: usize =
+        iroha_data_model::governance::anonymous_ballot::ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1;
+    /// Largest anonymous-ballot submission body: one canonical envelope frame.
+    pub const ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES: NonZeroUsize =
+        match NonZeroUsize::new(ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES_V1) {
+            Some(bytes) => bytes,
+            None => panic!("the envelope cap is nonzero"),
+        };
+    /// Anonymous-ballot submissions admitted per second over all callers together.
+    pub const ANONYMOUS_BALLOT_INGRESS_SUBMISSIONS_PER_SEC: NonZeroU32 = nonzero!(16u32);
+    /// Anonymous-ballot submissions admitted in one burst over all callers together.
+    pub const ANONYMOUS_BALLOT_INGRESS_SUBMISSION_BURST: NonZeroU32 = nonzero!(32u32);
     /// Maximum concurrent verified-source compiler working sets.
     pub const VERIFIED_SOURCE_MAX_CONCURRENT_COMPILES: NonZeroUsize = nonzero!(1usize);
     /// First-release upper bound for configured verified-source compiler concurrency.
@@ -2413,7 +2530,7 @@ pub mod torii {
     pub const QUERY_FANOUT_MAX_RETAINED_BYTES: Bytes = Bytes(512_000_000);
     /// Maximum complete working set owned by one query, independent of aggregate concurrency.
     pub const QUERY_FANOUT_MAX_WORKING_SET_BYTES: Bytes = Bytes(48_000_000);
-    /// Complete initial full-native-finality working-set ceiling, sharing the existing fanout pool.
+    /// Initial native-finality and completed-anchor working-set ceiling, sharing the fanout pool.
     pub const FINALITY_MAX_WORKING_SET_BYTES: Bytes = Bytes(384_000_000);
     /// Persistent SCCP history-node backing, independent of transient query leases.
     pub const SCCP_HISTORY_CACHE_MAX_BYTES: Bytes = Bytes(8_000_000);
@@ -2973,6 +3090,8 @@ pub mod torii {
     pub const DA_REPLAY_CACHE_MAX_SEQUENCE_LAG: u64 = 4_096;
     /// Maximum number of concurrent CPU-intensive DA ingest jobs.
     pub const DA_MAX_CONCURRENT_COMPUTE_JOBS: NonZeroUsize = nonzero!(1usize);
+    /// Total retained DA shard custody charge per manifest spool (4 GiB).
+    pub const DA_SOURCE_STORAGE_BUDGET_BYTES: std::num::NonZeroU64 = nonzero!(4_294_967_296u64);
     /// Maximum number of DA spool batches queued for async disk persistence.
     pub const DA_SPOOL_QUEUE_CAPACITY: NonZeroUsize = nonzero!(1024usize);
     /// Maximum number of DA spool batches flushed by one worker write pass.
@@ -3093,7 +3212,7 @@ pub mod torii {
     /// Transport-specific defaults (Norito-RPC, future streaming surfaces, etc.).
     pub mod transport {
         use iroha_config_base::util::Bytes;
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
         use std::num::NonZeroUsize;
         /// Explicit trusted proxy hosts whose appended `X-Forwarded-For` chain
         /// is used to derive the canonical remote IP.
@@ -3461,6 +3580,36 @@ pub mod nexus {
         /// Hard byte ceiling implemented by the V1 sidecar store.
         pub const SIDECAR_MAX_TOTAL_BYTES_LIMIT: u64 =
             12 * 1024 * 1024 * SIDECAR_MAX_RECORDS_LIMIT as u64;
+        /// Sidecar records one sponsor may hold before a Prepare certificate or
+        /// committed finalization ends their charge.
+        ///
+        /// A validator holds at most one record per leg it serves, so a three-leg
+        /// bundle leaves at most three unbound records on one validator. 32 holds
+        /// ten such bundles from one sponsor on the same validator, failed
+        /// attempts included until their signed retention passes.
+        pub const SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR: u32 = 32;
+        /// Canonical sidecar bytes one sponsor may hold before a Prepare
+        /// certificate or committed finalization ends their charge.
+        ///
+        /// Every admitted record is below the 12 MiB record cap, so at this default
+        /// the byte quota never binds before the record quota.
+        pub const SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR: u64 =
+            12 * 1024 * 1024 * SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR as u64;
+        /// Private-settlement requests of one class doing blocking proof, signing
+        /// or storage work at once.
+        ///
+        /// Sponsor-account, operator-key and unauthenticated status and receipt
+        /// requests each get this many permits. 32 admits four sponsors at the per-account cap,
+        /// or eight sponsors each running one bundle (four requests apiece).
+        pub const MAX_INFLIGHT_REQUESTS: u32 = 32;
+        /// Hard ceiling for the private-settlement in-flight request bound.
+        pub const MAX_INFLIGHT_REQUESTS_LIMIT: u32 = 1_024;
+        /// Private-settlement requests one account may have in flight at once.
+        ///
+        /// The SDK runs at most four legs of one phase together and sends each
+        /// committee member one request per leg, so one bundle puts at most four
+        /// concurrent requests on a validator. Eight admit two such bundles.
+        pub const MAX_INFLIGHT_REQUESTS_PER_ACCOUNT: u32 = 8;
     }
     /// Storage budget defaults for Nexus nodes.
     pub mod storage {
@@ -3578,13 +3727,6 @@ pub mod nexus {
         /// Drain grace window after the last member leaves a shared HF lease pool (milliseconds).
         pub const DRAIN_GRACE_MS: u64 = 5_000;
     }
-    /// Encrypted uploaded-model registry admission defaults.
-    pub mod uploaded_models {
-        /// Maximum plaintext bytes admitted for one uploaded model.
-        pub const MAX_PLAINTEXT_BYTES_PER_MODEL: u64 = 64 * 1024 * 1024 * 1024;
-        /// Maximum encrypted chunk count admitted for one uploaded model.
-        pub const MAX_CHUNK_COUNT_PER_MODEL: u32 = 16_384;
-    }
     /// Lane compliance configuration defaults.
     pub mod compliance {
         /// Compliance disabled by default.
@@ -3638,7 +3780,7 @@ pub mod nexus {
     /// Public-lane validator capacity defaults. Monetary policy has no node defaults.
     pub mod staking {
         use super::super::NonZeroU32;
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
         /// Maximum number of validators allowed per lane.
         pub const MAX_VALIDATORS: NonZeroU32 = nonzero!(32_u32);
     }
@@ -3647,8 +3789,22 @@ pub mod nexus {
         use iroha_data_model::account::AccountId;
         use iroha_primitives::numeric::Quantity;
         /// Account that receives collected fees (string form).
+        ///
+        /// TODO(account-id cutover): the retired-layout literal of
+        /// [`fee_sink_account`]; only tests read it, and it goes with the
+        /// pinned literals of `specs/account_id_commitment.md` section 9.1.
         pub const FEE_SINK_ACCOUNT_ID: &str = super::pipeline::GAS_TECH_ACCOUNT_ID;
+        /// Account that receives collected fees (string form): the gas
+        /// technical account, built from its key.
+        pub fn fee_sink_account() -> String {
+            super::pipeline::gas_tech_account()
+        }
         /// Protocol account that physically custodies isolated sponsor-program vault assets.
+        ///
+        /// TODO(account-id cutover): the retired-layout literal of
+        /// [`sponsor_vault_custody_account_id`], which every default uses; only
+        /// tests read it, and it goes with the pinned literals of
+        /// `specs/account_id_commitment.md` section 9.1.
         pub const SPONSOR_VAULT_CUSTODY_ACCOUNT_ID: &str =
             "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT";
         /// Base fee charged per transaction.
@@ -3723,10 +3879,6 @@ pub mod nexus {
         pub const PER_ATTESTER_SHARDS: u16 = 25;
         /// Number of consecutive block heights in one deterministic ingest quota window.
         pub const INGEST_QUOTA_WINDOW_BLOCKS: u64 = 100;
-        /// Maximum accepted DA ingests per account in one quota window.
-        pub const INGEST_QUOTA_MAX_COUNT_PER_ACCOUNT: u64 = 1_024;
-        /// Maximum canonical DA payload bytes per account in one quota window (64 GiB).
-        pub const INGEST_QUOTA_MAX_BYTES_PER_ACCOUNT: u64 = 64 << 30;
         /// Rolling audit defaults ensuring long-term coverage.
         pub mod audit {
             use std::time::Duration;
@@ -3828,7 +3980,7 @@ pub mod time {
     pub const NTS_PER_PEER_BUFFER: usize = 16;
     /// Enable EMA smoothing of network offset.
     pub const NTS_SMOOTHING_ENABLED: bool = false;
-    /// EMA alpha in [0,1]; higher means more responsive.
+    /// EMA alpha in the inclusive range from 0 to 1. Higher values respond faster.
     pub const NTS_SMOOTHING_ALPHA: f64 = 0.2;
     /// Maximum allowed adjustment per minute (ms) when smoothing.
     pub const NTS_MAX_ADJUST_MS_PER_MIN: u64 = 50;
@@ -3843,7 +3995,7 @@ pub mod time {
 }
 /// Execution pipeline defaults (scheduler, overlay, batching).
 pub mod pipeline {
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use std::num::NonZeroU64;
     /// Enable dynamic prepass (IVM read-only run to derive access sets).
     pub const DYNAMIC_PREPASS: bool = true;
@@ -3920,7 +4072,7 @@ pub mod pipeline {
         /// Additional canonical encoding work per scheduled attempt, independent of native source work. Zero refuses this work.
         pub const ENCODING_WORK_PER_ATTEMPT: usize = 64 * 1024 * 1024;
     }
-    /// Rayon worker cap for prover/trace verification (0 = number of physical cores).
+    /// Rayon worker cap for prover/trace verification (0 = available parallelism).
     pub const IVM_PROVER_THREADS: usize = 0;
     /// Ed25519-specific batch size (0 disables batching).
     pub const SIGNATURE_BATCH_MAX_ED25519: usize = 64;
@@ -3931,8 +4083,22 @@ pub mod pipeline {
     /// BLS-specific batch size (0 disables batching).
     pub const SIGNATURE_BATCH_MAX_BLS: usize = 16;
     /// Default gas-collection technical account identifier (encoded-only literal).
+    ///
+    /// TODO(account-id cutover): a retired-layout literal, equal to
+    /// [`gas_tech_account`] today. It stays for its readers in other crates
+    /// (`iroha_core`: `kiso.rs`, `state.rs`, `state/deserialize_world.rs`,
+    /// `pipeline/overlay.rs`, `pipeline_gas_policy/gas_admission.rs`) until
+    /// they read [`gas_tech_account`], and then goes.
     pub const GAS_TECH_ACCOUNT_ID: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
-    /// Admission-time upper bound for `max_cycles` embedded in IVM bytecode headers.
+    /// Default gas-collection technical account: the I105 literal, under the
+    /// default chain discriminant, of the single-key account of
+    /// [`super::governance::BOND_ESCROW_PUBLIC_KEY`] (the published sample key
+    /// `ALICE`), built from the key so that it takes the account ID layout of
+    /// the build.
+    pub fn gas_tech_account() -> String {
+        super::governance::bond_escrow_account()
+    }
+    /// Admission-time upper bound for the ZK trace bound `max_cycles` of ZK-mode IVM headers.
     pub const IVM_MAX_CYCLES_UPPER_BOUND: NonZeroU64 = nonzero!(1_000_000_u64);
     /// Maximum decoded Kotodama instructions accepted during admission (0 = unlimited).
     pub const IVM_MAX_DECODED_INSTRUCTIONS: u64 = 1_048_576;
@@ -3944,8 +4110,8 @@ pub mod pipeline {
     pub const QUERY_MAX_FETCH_SIZE: u64 = super::torii::APP_API_MAX_FETCH_SIZE as u64;
     /// Maximum number of transactions allowed in the quarantine lane per block (0 = disabled).
     pub const QUARANTINE_MAX_TXS_PER_BLOCK: usize = 0;
-    /// Per-transaction cycle cap enforced for the quarantine lane (0 = unlimited).
-    pub const QUARANTINE_TX_MAX_CYCLES: u64 = 0;
+    /// Per-transaction gas cap enforced for the quarantine lane (0 = no cap).
+    pub const QUARANTINE_TX_MAX_GAS: u64 = 0;
     /// Minimum gas units required before stored cursor mode can be used (0 = disabled).
     pub const QUERY_STORED_MIN_GAS_UNITS: u64 = 0;
     /// AMX per-dataspace execution budget in milliseconds.
@@ -3981,9 +4147,9 @@ pub mod tiered_state {
 }
 /// Concurrency defaults for thread pools and global Rayon.
 pub mod concurrency {
-    /// Minimum scheduler worker threads (0 = auto/physical cores)
+    /// Minimum scheduler worker threads (0 = available parallelism)
     pub const SCHEDULER_MIN: usize = 0;
-    /// Maximum scheduler worker threads (0 = auto/physical cores)
+    /// Maximum scheduler worker threads (0 = available parallelism)
     pub const SCHEDULER_MAX: usize = 0;
     /// Global Rayon thread pool size (0 = auto/physical cores)
     pub const RAYON_GLOBAL: usize = 0;
@@ -4059,7 +4225,7 @@ pub mod accel {
 pub mod zk {
     /// SCCP proof-admission and deterministic verifier-work defaults.
     pub mod sccp {
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
         use std::num::{NonZeroU32, NonZeroU64};
         /// Maximum closed SCCP proofs in one transaction.
         pub const MAX_PROOFS_PER_TRANSACTION: NonZeroU32 = nonzero!(1_u32);
@@ -4108,7 +4274,7 @@ pub mod zk {
     /// FASTPQ prover defaults.
     pub mod fastpq {
         use iroha_config_base::util::Bytes;
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
         use std::num::NonZeroUsize;
         /// Retry unresolved local proof work even while the native chain is idle.
         pub const PRODUCER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -4184,8 +4350,6 @@ pub mod zk {
     /// Native STARK/FRI verifier configuration defaults.
     pub mod stark {
         /// Runtime toggle for STARK verification in hosts.
-        ///
-        /// Acceptance still requires binaries built with `zk-stark`.
         pub const ENABLED: bool = true;
         /// Maximum accepted outer STARK `OpenVerifyEnvelope` length (bytes).
         pub const MAX_ENVELOPE_BYTES: usize = 1024 * 1024; // 1 MiB
@@ -4517,7 +4681,7 @@ pub mod governance {
         }
         /// Treasury account that receives public pin fees.
         pub fn treasury_account() -> String {
-            super::super::nexus::fees::FEE_SINK_ACCOUNT_ID.to_string()
+            super::super::nexus::fees::fee_sink_account()
         }
         /// Treasury account parsed under the default Sora chain discriminant.
         pub fn treasury_account_id() -> AccountId {
@@ -4861,6 +5025,18 @@ pub mod sccp {
             "135.181.132.253:46529:jLO6yoooqUQqg4/1QXflpv2qGCoXmzZCR+bOsYJ2hxw=",
             "54.39.158.156:51565:TDg+ILLlRugRB4Kpg3wXjPcoc+d+Eeb7kuVe16CS9z8=",
             "185.86.79.9:4701:G6cNAr6wXBBByWDzddEWP5xMFsAcp6y13fXA8Q7EJlM=",
+        ];
+
+        /// TON testnet ADNL endpoints from <https://ton.org/testnet-global.config.json>.
+        pub const TON_TESTNET_LITESERVERS: &[&str] = &[
+            "49.12.147.32:27842:sU7QavX2F964iI9oToP9gffQpCQIoOLppeqL/pdPvpM=",
+            "168.119.95.207:27787:Y/QVf6G5VDiKTZOKitbFVm067WsuocTN8Vg036A4zGk=",
+            "185.100.234.132:34724:7ywfGd/K8DE43eBZuNfceAF0FZDqMLWuAn2e8T1sjMc=",
+            "212.8.249.11:58742:yoTE89L4QUQbm82Z6TJtc2y76dhTaOhrAnr0sWV8haI=",
+            "89.39.106.108:36414:pknFID61xW6bLJu/oh3LfD9waCN3boHhlLAgLm2oAD8=",
+            "62.112.8.51:36005:39EIFy/IaCjgJSu1WvHJjD/mNbGI0c+bM/hrkCjzfrw=",
+            "95.217.141.49:17439:0MIADpLH4VQn+INHfm0FxGiuZZAA8JfTujRqQugkkA8=",
+            "65.21.238.183:16351:Mf/JGvcWAvcrN3oheze8RF/ps6p7oL6ifrIzFmGQFQ8=",
         ];
     }
 }

@@ -7,6 +7,7 @@ use super::{
 };
 use norito::core::{DecodeFromSlice, SerializePayload};
 use std::{fmt, str::FromStr, sync::Arc};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 const WORDS_PER_INSTRUCTION: usize = 6;
@@ -19,10 +20,19 @@ pub const RAM_LFE_HIDDEN_PROGRAM_MAX_BYTES: usize = 40 + 2 + 3 + 3 + 2 + 8 + MAX
 const DECODE_ALLOCATION_BYTES: usize =
     MAX_TAPE_BYTES + std::mem::size_of::<Program>() + 2 * std::mem::size_of::<usize>();
 
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 struct Tape {
     bytes: Zeroizing<Vec<u8>>,
     count: usize,
+}
+
+impl PartialEq for Tape {
+    fn eq(&self, other: &Self) -> bool {
+        // Both admitted tapes occupy MAX_TAPE_BYTES. Compare the entire padded
+        // allocation even when the private counts or the first opcodes differ.
+        let bytes_equal = self.bytes.as_slice().ct_eq(other.bytes.as_slice());
+        bool::from(bytes_equal & self.count.ct_eq(&other.count))
+    }
 }
 
 impl Tape {
@@ -68,8 +78,10 @@ struct Program {
 /// [`super::validate_hidden_ram_fhe_program`] for the diagnostic evaluator.
 ///
 /// Use [`Self::builder`] for typed instructions or [`Self::from_bytes`] for a
-/// canonical private frame. Clones share the allocation; Debug never prints the
-/// tape. Instructions read from the tape and explicitly serialized bytes remain
+/// canonical private frame. Clones share the allocation. Equality of distinct
+/// admitted owners compares the full padded tapes and their private counts
+/// without an early exit. Debug never prints the tape.
+/// Instructions read from the tape and explicitly serialized bytes remain
 /// private material. Clearing covers the owned tape and byte buffers; typed
 /// instruction values and compiler-created copies require separate care.
 /// Generic archive decoders are deliberately unavailable because their scratch

@@ -22,6 +22,9 @@ use std::{
 };
 /// Generate a domainless [`AccountId`] using the given `domain` label as seed scope.
 ///
+/// The key is Ed25519, random or derived from the calibration seed, so sample accounts are
+/// admitted by the default crypto admission policy whatever `Algorithm::default()` is.
+///
 /// # Panics
 ///
 /// Panics if the given `domain` is invalid as a [`DomainId`] label.
@@ -48,9 +51,9 @@ pub fn try_gen_account_in(
         Some(base_seed) => {
             log_active_seed_once(&base_seed);
             let seed_bytes = next_calibration_seed(&base_seed, &domain_str);
-            KeyPair::try_from_seed(seed_bytes, Algorithm::default())?
+            KeyPair::try_from_seed(seed_bytes, Algorithm::Ed25519)?
         }
-        None => KeyPair::try_random()?,
+        None => KeyPair::try_random_with_algorithm(Algorithm::Ed25519)?,
     };
     let _: DomainId =
         DomainId::try_new(domain_str.as_str(), "universal").expect("domain name should be valid");
@@ -146,7 +149,7 @@ mod calibration_tests {
         let (account, key_pair) = super::gen_account_in("wonderland");
         let material = format!("{seed_value}:wonderland:0");
         let hash_bytes: [u8; Hash::LENGTH] = Hash::new(material).into();
-        let expected_key = KeyPair::try_from_seed(hash_bytes.to_vec(), Algorithm::default())
+        let expected_key = KeyPair::try_from_seed(hash_bytes.to_vec(), Algorithm::Ed25519)
             .expect("fixed calibration seed must derive");
         let expected_account = AccountId::new(expected_key.public_key().clone());
         assert_eq!(account, expected_account);
@@ -160,7 +163,7 @@ mod calibration_tests {
             super::try_gen_account_in("wonderland").expect("checked sample account");
         let material = format!("{seed_value}:wonderland:0");
         let hash_bytes: [u8; Hash::LENGTH] = Hash::new(material).into();
-        let expected_key = KeyPair::try_from_seed(hash_bytes.to_vec(), Algorithm::default())
+        let expected_key = KeyPair::try_from_seed(hash_bytes.to_vec(), Algorithm::Ed25519)
             .expect("fixed calibration seed must derive");
         assert_eq!(account, AccountId::new(expected_key.public_key().clone()));
         assert_eq!(
@@ -168,7 +171,7 @@ mod calibration_tests {
                 .public_key()
                 .try_algorithm()
                 .expect("sample account public-key algorithm"),
-            Algorithm::default()
+            Algorithm::Ed25519
         );
         assert_eq!(key_pair.public_key(), expected_key.public_key());
     }
@@ -214,7 +217,7 @@ mod calibration_tests {
     fn assert_derived_account(account: &AccountId, key_pair: &KeyPair, seed: &str, ordinal: u64) {
         let hash_bytes: [u8; Hash::LENGTH] =
             Hash::new(format!("{seed}:wonderland:{ordinal}")).into();
-        let expected_key = KeyPair::try_from_seed(hash_bytes.to_vec(), Algorithm::default())
+        let expected_key = KeyPair::try_from_seed(hash_bytes.to_vec(), Algorithm::Ed25519)
             .expect("fixed calibration seed must derive");
         assert_eq!(account, &AccountId::new(expected_key.public_key().clone()));
         assert_eq!(key_pair.public_key(), expected_key.public_key());

@@ -501,6 +501,14 @@
           {
             "discriminant": 10,
             "tag": "Sm2"
+          },
+          {
+            "discriminant": 11,
+            "tag": "MlDsa87"
+          },
+          {
+            "discriminant": 12,
+            "tag": "AigisSig2Sm3"
           }
         ]
       },
@@ -727,6 +735,14 @@
           {
             "discriminant": 10,
             "tag": "Sm2"
+          },
+          {
+            "discriminant": 11,
+            "tag": "MlDsa87"
+          },
+          {
+            "discriminant": 12,
+            "tag": "AigisSig2Sm3"
           }
         ]
       },
@@ -945,6 +961,14 @@
           {
             "discriminant": 10,
             "tag": "Sm2"
+          },
+          {
+            "discriminant": 11,
+            "tag": "MlDsa87"
+          },
+          {
+            "discriminant": 12,
+            "tag": "AigisSig2Sm3"
           }
         ]
       },
@@ -1158,6 +1182,14 @@
           {
             "discriminant": 10,
             "tag": "Sm2"
+          },
+          {
+            "discriminant": 11,
+            "tag": "MlDsa87"
+          },
+          {
+            "discriminant": 12,
+            "tag": "AigisSig2Sm3"
           }
         ]
       },
@@ -1357,6 +1389,14 @@
           {
             "discriminant": 10,
             "tag": "Sm2"
+          },
+          {
+            "discriminant": 11,
+            "tag": "MlDsa87"
+          },
+          {
+            "discriminant": 12,
+            "tag": "AigisSig2Sm3"
           }
         ]
       },
@@ -1552,6 +1592,14 @@
           {
             "discriminant": 10,
             "tag": "Sm2"
+          },
+          {
+            "discriminant": 11,
+            "tag": "MlDsa87"
+          },
+          {
+            "discriminant": 12,
+            "tag": "AigisSig2Sm3"
           }
         ]
       },
@@ -2267,6 +2315,14 @@
           {
             "discriminant": 10,
             "tag": "Sm2"
+          },
+          {
+            "discriminant": 11,
+            "tag": "MlDsa87"
+          },
+          {
+            "discriminant": 12,
+            "tag": "AigisSig2Sm3"
           }
         ]
       },
@@ -2564,6 +2620,14 @@
           {
             "discriminant": 10,
             "tag": "Sm2"
+          },
+          {
+            "discriminant": 11,
+            "tag": "MlDsa87"
+          },
+          {
+            "discriminant": 12,
+            "tag": "AigisSig2Sm3"
           }
         ]
       },
@@ -3066,6 +3130,14 @@
           {
             "discriminant": 10,
             "tag": "Sm2"
+          },
+          {
+            "discriminant": 11,
+            "tag": "MlDsa87"
+          },
+          {
+            "discriminant": 12,
+            "tag": "AigisSig2Sm3"
           }
         ]
       },

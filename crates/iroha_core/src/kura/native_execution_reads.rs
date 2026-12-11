@@ -298,7 +298,7 @@ impl NativeFrameBinding {
             if height > count {
                 return Ok(None);
             }
-            if Kura::read_durable_hash_at_height(&mut store, height)? != Some(hash) {
+            if store.read_block_hash(position)? != hash {
                 return Err(Error::CanonicalBlockWireMismatch { height });
             }
             let slot = store.read_block_index(position)?;
@@ -339,7 +339,7 @@ impl NativeFrameBinding {
                 || store.read_exact_durable_index_count()? != count
                 || confirmed.start != slot.start
                 || confirmed.length != slot.length
-                || Kura::read_durable_hash_at_height(&mut store, height)? != Some(hash)
+                || store.read_block_hash(position)? != hash
                 || !Kura::native_frame_journal_images_unchanged(
                     &before,
                     &kura.native_frame_journal_binding(&mut store)?,
@@ -399,7 +399,7 @@ impl NativeFrameBinding {
             if height > count {
                 return Ok(None);
             }
-            if Kura::read_durable_hash_at_height(&mut store, height)? != Some(hash) {
+            if store.read_block_hash(position)? != hash {
                 return Err(Error::CanonicalBlockWireMismatch { height });
             }
             let slot = store.read_block_index(position)?;
@@ -430,7 +430,7 @@ impl NativeFrameBinding {
             if store.read_exact_durable_index_count()? != count
                 || confirmed.start != slot.start
                 || confirmed.length != slot.length
-                || Kura::read_durable_hash_at_height(&mut store, height)? != Some(hash)
+                || store.read_block_hash(position)? != hash
                 || !Kura::native_frame_journal_images_unchanged(
                     &before,
                     &kura.native_frame_journal_binding(&mut store)?,
@@ -616,10 +616,13 @@ impl Kura {
         if height > store.read_exact_durable_index_count()? {
             return Ok(None);
         }
-        if Self::read_durable_hash_at_height(&mut store, height)? != Some(hash) {
+        if store.read_block_hash(position)? != hash {
             return Err(Error::CanonicalBlockWireMismatch { height });
         }
         let slot = store.read_block_index(position)?;
+        if store.valid_checkpoint_omission(height, &slot) {
+            return Ok(None);
+        }
         let wire_len = slot.length;
         if wire_len == 0 || wire_len > STRICT_INIT_MAX_BLOCK_BYTES {
             return Err(Error::CorruptedBlockLength {

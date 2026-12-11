@@ -766,7 +766,7 @@ def require_retired_parliament_broker_exposure() -> None:
         attributes=('#[expect(clippy::needless_pass_by_value, reason = '
                     '"each blocking session owns its shared permits and ordered transcript")]',),
     )
-    if rust_token_digest(server) != "34291b440f43b692acfcc036937ecf3f961c85770985a4ce1b287d286b1fa9ba":
+    if rust_token_digest(server) != "d91bcb67f122835c5dc1663f766ea85736def8071b2cedecd64b4fcf61868d41":
         raise RuntimeError(f"{transport_path}: live broker request/discriminator binding changed")
     # Retain the shared live broker's original pre-dispatch requalification.
     dispatch = unconditional_rust_item(sources[dispatch_path], "fn dispatch_server_operation_with_session(", dispatch_path)
@@ -795,8 +795,13 @@ def require_public_finding_endorsement_order(types: str) -> None:
 
 
 def require_sortition_registration_guards(world: str) -> None:
-    """Follow both registration transitions into their shared admission helper."""
+    """Follow both registration transitions into their shared admission helper.
+
+    Comments and literals are masked first, so a commented or quoted copy of the
+    shared admission call cannot stand in for a disconnected live call.
+    """
     path = "crates/iroha_core/src/smartcontracts/isi/world.rs"
+    world = mask_rust(world)
     for start, end, snapshot, candidates in (
         (
             "gov::ParliamentLifecycleTransitionV1::RegisterInitialSortition => {",
@@ -815,9 +820,9 @@ def require_sortition_registration_guards(world: str) -> None:
         require_all(path, branch, (snapshot,))
         admission = re.compile(
             r"no_result_kind\s*=\s*apply_parliament_sortition_request_batch_v1\s*\(\s*"
-            r"&mut\s+attempt\s*,\s*payload\s*,\s*"
+            r"&mut\s+attempt\s*,\s*payload\s*,\s*&\s*\(\s*"
             + re.escape(candidates)
-            + r"\s*,\s*state_transaction\s*,?\s*\)\s*\?"
+            + r"\s*\)\s*,\s*state_transaction\s*,?\s*\)\s*\?"
         )
         if admission.search(branch) is None:
             raise RuntimeError(
@@ -889,19 +894,21 @@ def require_substitution_path_absent(relative: str, source: str) -> None:
         )
 
 
-def require_sortition_slot_rule(reducer: str, planner: str, world: str) -> None:
+def require_sortition_slot_rule(reducer: str, planner: str, world: str, world_host: str) -> None:
     """A sortition slot is the first consensus-native pulse height, frozen at request time.
 
     slot = aligned(max(request_height + delay, highest earlier generation slot + 1), L)
     with the delay and the NPoS epoch length L frozen in the attempt. One pure
     helper aligns, one method derives, both registration paths and the persistence
-    recheck use it, and the executor rejects attempt creation without an NPoS
-    cadence before any write. An election awaiting its pulse has no failure arm,
-    no planner step and no terminal shape: it waits for exactly its slot.
+    recheck use it, and the one attempt-creation function shared by both executors
+    rejects a chain without an NPoS cadence before any write. An election awaiting
+    its pulse has no failure arm, no planner step and no terminal shape: it waits
+    for exactly its slot.
     """
     path = "crates/iroha_core/src/governance/parliament.rs"
     planner_path = "crates/iroha_core/src/governance/parliament/planner.rs"
     world_path = "crates/iroha_core/src/smartcontracts/isi/world.rs"
+    world_host_path = "crates/iroha_core/src/smartcontracts/isi/world_authority_host.rs"
 
     def body(source: str, declaration: str, relative: str) -> str:
         return compact_rust(mask_rust(rust_item(source, declaration, relative)))
@@ -971,6 +978,9 @@ def require_sortition_slot_rule(reducer: str, planner: str, world: str) -> None:
     constructor_owner = "pub(crate) fn try_new_with_randomness_redraws_before_attempt("
     constructor = body(reducer, constructor_owner, path)
     require_ordered_once(path, constructor_owner, constructor, (
+        # Both frozen inputs are `u64`: the destructuring order alone gives them meaning.
+        "policy_version:u64,(sortition_pulse_delay_blocks,sortition_pulse_epoch_length_blocks):"
+        "(u64,u64),effect_preimage_hash:[u8;32],",
         "if" + schedule_floor.format(""),
         "policy_version,sortition_pulse_delay_blocks,sortition_pulse_epoch_length_blocks,"
         "effect_preimage_hash,",
@@ -978,7 +988,7 @@ def require_sortition_slot_rule(reducer: str, planner: str, world: str) -> None:
     simple = body(reducer, "pub fn try_new(", path)
     require_ordered_once(path, "pub fn try_new(", simple, (
         "Self::try_new_with_randomness_redraws_before_attempt(attempt,0,policy_version,"
-        "sortition_pulse_delay_blocks,sortition_pulse_epoch_length_blocks,"
+        "(sortition_pulse_delay_blocks,sortition_pulse_epoch_length_blocks,),"
         "effect_preimage_hash,expected_head,required_bodies,)}",
     ))
     validate_owner = "pub fn validate(&self) -> Result<(), ParliamentReducerErrorV1> {"
@@ -1195,10 +1205,7 @@ def require_sortition_slot_rule(reducer: str, planner: str, world: str) -> None:
                     state.consume_sortition_pulse_batch(
                         id,
                         request_ids,
-                        session,
-                        pulse_height,
-                        pulse_id,
-                        seed,
+                        (session, pulse_height, pulse_id, seed),
                         network_id,
                         governance,
                     )
@@ -1239,14 +1246,14 @@ def require_sortition_slot_rule(reducer: str, planner: str, world: str) -> None:
         raise RuntimeError(
             f"{world_path}: the NPoS cadence rejection must keep its one stable message"
         )
-    equal(world, "    fn parliament_sortition_pulse_epoch_length_v1(", world_path, """
-        fn parliament_sortition_pulse_epoch_length_v1(
+    equal(world, "    pub(crate) fn parliament_sortition_pulse_epoch_length_v1(", world_path, """
+        pub(crate) fn parliament_sortition_pulse_epoch_length_v1(
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<u64, Error> {
             let no_native_cadence = || {
-                Error::from(InstructionExecutionError::InvariantViolation(
+                InstructionExecutionError::InvariantViolation(
                     PARLIAMENT_SORTITION_REQUIRES_NPOS_CADENCE_V1.into(),
-                ))
+                )
             };
             let policy = match state_transaction.world.sumeragi_npos_parameters() {
                 Ok(policy) => policy,
@@ -1254,9 +1261,7 @@ def require_sortition_slot_rule(reducer: str, planner: str, world: str) -> None:
                     return Err(contract_attempt_instruction_error(
                         state_transaction,
                         error.map_rejection(|message| {
-                            Error::from(InstructionExecutionError::InvariantViolation(
-                                message.into(),
-                            ))
+                            InstructionExecutionError::InvariantViolation(message.into())
                         }),
                     ));
                 }
@@ -1283,32 +1288,72 @@ def require_sortition_slot_rule(reducer: str, planner: str, world: str) -> None:
         }
     """, "attempt creation must require both committed NPoS signals: the genesis policy and "
          "an Npos schedule epoch ending on a multiple of its length")
-    create_owner = "    impl Execute for gov::CreateParliamentGovernanceAttemptV1 {"
+    # Both attempt executors (the baseline proposal table and the hosted SoraFS
+    # authority proposal) only read, then delegate to one creation function. The
+    # proposal host's writers (`write_status`, `apply_effect`) count as writes.
+    writes = (".put_", ".insert(", ".remove(", ".emit_events(", "_mut(",
+              ".write_status(", ".apply_effect(")
+    create_owner = "    fn create_parliament_host_attempt("
     create = body(world, create_owner, world_path)
     cadence = (
         "letsortition_pulse_epoch_length_blocks="
         "parliament_sortition_pulse_epoch_length_v1(state_transaction)?;"
     )
     require_ordered_once(world_path, create_owner, create, (
+        "letproposal_content_id=iroha_data_model::governance::types::ProposalContentId::new("
+        "host.fingerprint());",
+        "letgovernance_attempt_id=GovernanceAttemptId::derive_v1(proposal_content_id,"
+        "attempt_sequence);",
         cadence,
         "crate::governance::parliament::ParliamentAttemptStateV1::"
-        "try_new_with_randomness_redraws_before_attempt(self.canonical_attempt(risk_tier),"
+        "try_new_with_randomness_redraws_before_attempt("
+        "iroha_data_model::governance::types::GovernanceAttemptV1{id:governance_attempt_id,"
+        "proposal_content_id,sequence:attempt_sequence,risk_tier,"
+        "stage:iroha_data_model::governance::types::GovernanceStageV1::Qualification,"
+        "status:GovernanceAttemptStatusV1::Active,},"
         "randomness_redraws_before_attempt,PARLIAMENT_GOVERNANCE_POLICY_VERSION_V1,"
-        "state_transaction.gov.parliament_sortition_pulse_delay_blocks,"
-        "sortition_pulse_epoch_length_blocks,effect_preimage_hash,expected_head,required_bodies,)"
+        "(state_transaction.gov.parliament_sortition_pulse_delay_blocks,"
+        "sortition_pulse_epoch_length_blocks),effect_preimage_hash,expected_head,required_bodies,)"
         ".map_err(parliament_reducer_error)?;",
-        ".put_governance_proposal(proposal_id,retried_proposal)",
+        "host.write_status(crate::state::GovernanceProposalStatus::Proposed,state_transaction,)?;",
         ".put_parliament_attempt(attempt)",
         ".emit_events(",
     ))
     before_cadence = create[:create.index(cadence)]
-    for write in (".put_", ".insert(", ".remove(", ".emit_events(", "_mut("):
+    for write in writes:
         if write in before_cadence:
             raise RuntimeError(
                 f"{world_path}: the NPoS cadence check must precede every write of attempt "
                 f"creation; found {write!r} before it"
             )
+    for relative, source, owner, delegation in (
+        (world_path, world, "    impl Execute for gov::CreateParliamentGovernanceAttemptV1 {",
+         "create_parliament_host_attempt(ParliamentProposalHost::Baseline(proposal_record),"
+         "self.attempt_sequence,state_transaction,)}}"),
+        (world_host_path, world_host,
+         "impl Execute for iroha_data_model::isi::sorafs_authority::"
+         "CreateSorafsAuthorityParliamentAttemptV1 {",
+         "create_parliament_host_attempt(host,self.attempt_sequence,tx)}}"),
+    ):
+        executor = body(source, owner, relative)
+        if executor.count("create_parliament_host_attempt(") != 1 or not executor.endswith(delegation):
+            raise RuntimeError(
+                f"{relative}: {owner.strip()} must end by delegating to the one attempt creation"
+            )
+        for write in writes:
+            if write in executor[:-len(delegation)]:
+                raise RuntimeError(
+                    f"{relative}: {owner.strip()} must not write before attempt creation checks "
+                    f"the NPoS cadence; found {write!r}"
+                )
     world_code = re.sub(r"\s+", "", production_rust(world))
+    # The definition and the baseline executor; the SoraFS executor in the host.
+    for relative, code, count in (
+        (world_path, world_code, 2),
+        (world_host_path, re.sub(r"\s+", "", production_rust(world_host)), 1),
+    ):
+        if code.count("create_parliament_host_attempt(") != count:
+            raise RuntimeError(f"{relative}: attempt creation must keep its closed caller set")
     for token, count in (
         ("parliament_sortition_pulse_epoch_length_v1(", 2),
         (".next_sortition_generation_pulse_height_v1(request_height,beacon_session_id)"
@@ -1359,7 +1404,10 @@ def require_sortition_slot_rule(reducer: str, planner: str, world: str) -> None:
             "request.id,request.canonical_id()",
         ),
     )
-    for relative, source in ((path, reducer), (planner_path, planner), (world_path, world)):
+    for relative, source in (
+        (path, reducer), (planner_path, planner), (world_path, world),
+        (world_host_path, world_host),
+    ):
         require_substitution_path_absent(relative, source)
 
 
@@ -1520,6 +1568,8 @@ def require_block_start_construction(state: str) -> None:
         reason = "the acquired block owns the supplied header independently of its caller")]'''
     replacement_lint = '''#[expect(clippy::large_types_passed_by_value,
         reason = "the replacement block owns the supplied header independently of its caller")]'''
+    fields_lint = '''#[expect(clippy::struct_excessive_bools,
+        reason = "Independent block journals retain their own completion and refusal observations")]'''
     # Pin the defining module routes as actual top-level declarations. An intact
     # path spelling below cfg(any()), a macro or another module is not a route.
     for location, declaration, attributes in (
@@ -1539,11 +1589,11 @@ def require_block_start_construction(state: str) -> None:
     # its invocation binds exactly the original four State Cell sources.
     owners = (
         (path, "pub(super) fn construct_acquired_block<'state, R>(", "impl State", (lint,),
-         "original writers and armed continuation", "b598f2643ff1f30ea3e3656e6f15857285acb579c4a3ad9bb45f0e55524d5940"),
+         "original writers and armed continuation", "b75e1add31aafeb3f6afc4b6cfbd44ae44d94bc65c71377ba051b9c2e6958a74"),
         (path, "fn finish_state_block_construction<R>(", None, ("#[inline(never)]",),
          "bounded borrowed finish", "aa4f6e7dd39969dd98751ac40f7f1b87bd4664a960a937cd8ccadc99487831b1"),
         (acquisition_path, "macro_rules! runtime_cells", None, (),
-         "original acquisition field and release inventory", "9cb2d3ab7b464383a53bd8cef93cb1a9a955a4c02fc4101bb5f6481b7126745c"),
+         "original acquisition field and release inventory", "5aa79ff60434f078f739dd2d6afec96b9dd2fafe7935a8e0f685e46085965ca2"),
         (acquisition_path, "runtime_cells! {", None, (),
          "original four Cell sources", "f9ba176bbbc91b965a3d867296e37fcc62c3ccf5479e507fe5b20919b565821d"),
         (acquisition_path, "pub(in crate::state) struct AcquiredRuntimeBlock<'state>", None, (),
@@ -1557,20 +1607,20 @@ def require_block_start_construction(state: str) -> None:
         (hydration_path, "impl<'state> DaRewindReleases<'state>", None, (gate,),
          "conditional original rewind sources", "2154aecc0c638b4f0fdf7d8ae636cd20746dd373a1360d6b30355df3dd683ac1"),
         (hydration_path, "pub(super) fn rewind_da_indexes_to_height_with_releases(", "impl State", (gate,),
-         "borrowed original rewind kernel", "4da09f62d000c110745209e8993f4c3fa669d8c5bf640fe7eec2a8aceaf9b3a8"),
+         "borrowed original rewind kernel", "39db8f45edd603db73f72e9aba6ff2958f1c3b9497415cf71106afaaad11560a"),
         (state_path, "pub struct StateBlock<'state>", None, (),
-         "original armed State owner", "7e13644044a601096aaeb2925833a17155627e291f47483344d61dd793e0397b"),
-        (state_path, "pub struct StateBlockFields<'state>", None, (),
-         "original armed State owner fields and paired cfg", "38f3579738e338befdf0c76b96f0818b50ea4af8d923e1117125764057a55e9e"),
+         "original armed State owner", "ee7a37d3566f8a3fad4f005953b388cb00aeb4324a49d8243cfb5c0e755b3cd9"),
+        (state_path, "pub struct StateBlockFields<'state>", None, (fields_lint,),
+         "original armed State owner fields and paired cfg", "bca75572b944299dd5c5bae8e9d13b768594d1b318d39f8660d83ffeca646bfe"),
         (state_path, "fn from_fields(", "impl<'state> StateBlock<'state>", (),
-         "original armed State owner", "a946ab2482fdd67135614e20b672dba30bfd09176105b2d94838ba89ef09eac9"),
+         "original armed State owner", "098683d5a1eef932becc2dc383c875f30a3bea4b6f2dcebb15bc3022b8cd21ce"),
         (state_path, "impl mv::BlockRetirement for StateBlock<'_>", None, (),
          "original armed State owner writer retirement", "2e13183a5b1d2bf71b0e24ebe42df5cecc2f97025d4930b9a9c8f0be410b53e1"),
         (state_path, "impl Drop for StateBlock<'_>", None, (),
          "original armed State owner refund and notice order", "777282508d62d77ce46bdcf1b6bd52824be655d44dab69a9b92940e3e89866ba"),
         (state_path, "fn block_and_revert_with_pristine_carrier_stage_inner<E: std::fmt::Debug>(",
          "impl State", (replacement_lint, gate),
-         "conditional replacement acquisition and handoff", "e9ba6d7f38ccf3bb91b170167ca26774c5db42beca0097cdc907fbccef4a967b"),
+         "conditional replacement acquisition and handoff", "1dd9b60856d1a6696871eb26ebf421ec7f2c48eb86ce99957278649ce63abf2c"),
     )
     for location, declaration, owner, attributes, obligation, expected in owners:
         item = construction_rust_item(sources[location], declaration, location, owner, attributes)
@@ -1584,11 +1634,12 @@ def require_block_start_construction(state: str) -> None:
     # This still trusts the surrounding Rust crate/dependency resolver/compiler;
     # it is not a complete semantic proof of arbitrary Rust programs.
     for location, expected in (
-        (path, "694dd24b7abcd0d7d55406b5ad8d007bf57b3c0c8524db70d7fbf88118023235"),
-        (runtime_path, "a2686034fb1ab48518d0c9f2f01d88230ba5a5ca297639cde2046f34a7554994"),
-        (policy_path, "13607ca92e0c04219d4af4c7e38db727da756ae15fc221ecffda3b53ee2e596c"),
-        (acquisition_path, "876c3b13faf12679ac157b5dd030780f30dbdfd74686fb0ef7874d279ede035a"),
-        (hydration_path, "da39434761a9214486ebf0d5b65e697e763bf247358d784a9eeeafac55c06755"),
+        (path, "f229b4d21acd99b6c349a6a10bc709d20d49c0e206db9d0cb20b9363ff886a68"),
+        (runtime_path, "e41e1b591e85ae5c2388051a9dc97fbdfc4e953de9352427db6172c7b8525d85"),
+        (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
+        (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
+        # Proposal readiness uses try_read(); hydration clones the original bundle slice in wire order.
+        (hydration_path, "481bedf128822f19d4e790b4a912da95e4cbea1b116cfc3f0e0af593dbe52783"),
     ):
         if rust_token_digest(sources[location]) != expected:
             raise RuntimeError(f"{location}: start construction changed its defining module tokens")
@@ -1616,7 +1667,7 @@ def torii_without_reviewed_lint_attributes(source: str) -> str:
             raise RuntimeError(f"{path}: Torii exposure has an unclosed inner attribute")
         spans.append((match.start(), end))
     attributes = " ".join(source[start:end] for start, end in spans)
-    if rust_token_digest(attributes) != "3cfefcb2f50982444ad977cb430d5d8e2497115d1d78d23cffd8e47ed54e83d8":
+    if rust_token_digest(attributes) != "ddf2d74124e2b0448b3c08b09a3c2df581bff953c013b5e1234e9dca3f822d69":
         raise RuntimeError(f"{path}: Torii exposure changed reviewed leading lint attributes")
     located = list(source)
     for start, end in spans:
@@ -1636,6 +1687,160 @@ PARLIAMENT_PUBLIC_ROUTES = (
     ("ATTEMPT_PLAN", "attempt_plan", "app_signed_get", "attempts/{governance_attempt_id}/plan", "attempt.plan"),
     ("TRANSITION_DRAFT", "transition_draft", "app_signed_post", "transitions/draft", "transition.draft"),
 )
+
+
+ANONYMOUS_BALLOT_PUBLIC_ROUTES = (
+    ("SUBMIT", "governance.anonymous_ballot.submit", "/v1/gov/anonymous-ballots",
+     "handler_gov_anonymous_ballot_submit"),
+)
+# Public whole-record reads of the family: (tag, operation, path, Torii handler, projection owner).
+# Neither takes a credential, a seat, an assignment or a nullifier as a selector.
+ANONYMOUS_BALLOT_PUBLIC_READS = (
+    ("BOARD_READ", "governance.anonymous_ballot.board.read",
+     "/v1/gov/anonymous-ballots/boards/{scope}",
+     "handler_gov_anonymous_ballot_board_read", "handle_gov_anonymous_ballot_board_read"),
+    ("ATTEMPT_READ", "governance.anonymous_ballot.attempt.read",
+     "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}",
+     "handler_gov_anonymous_parliament_attempt_read", "handle_gov_anonymous_parliament_attempt_read"),
+)
+# What an account- and session-free handler never names: a caller credential, a caller address,
+# the ordinary transaction permit or its per-token accounting.
+ANONYMOUS_BALLOT_HANDLER_FORBIDDEN = (
+    "validate_api_token", "authenticated_principal", "tx_preauth_rate_limiter",
+    "transaction_ingress_compute_inflight", "try_acquire_transaction_ingress_compute",
+    "HeaderMap", "remote_addr", "RemoteAddr", "ConnectInfo", "cookie", "authorization",
+)
+
+
+def require_anonymous_ballot_public_route() -> None:
+    """Pin the anonymous family's public surface: one account- and session-free submission route.
+
+    The baseline `/v1/gov/parliament/*` set stays pinned by
+    `require_retired_parliament_release_exposure`. This rule keeps the anonymous family's own
+    route set exact, its admission class proof-based and unauthenticated, its handler free of
+    caller credentials and ordinary transaction permits, and the account-authenticated
+    entrypoint route closed to ballots. It checks source structure only: it does not qualify
+    the proof profile, the ingress bounds or any anonymity transport.
+    """
+    catalog_path = "crates/iroha_torii_shared/src/route_catalog.rs"
+    torii_path = "crates/iroha_torii/src/lib.rs"
+    catalog, torii = read(catalog_path), read(torii_path)
+    every = ANONYMOUS_BALLOT_PUBLIC_ROUTES + ANONYMOUS_BALLOT_PUBLIC_READS
+    constants = tuple("GOV_ANONYMOUS_BALLOT_" + row[0] for row in every)
+    found = tuple(re.findall(r"\bGOV_ANONYMOUS_BALLOT_[A-Z_]+\b", mask_rust(catalog)))
+    if found != constants + constants:
+        raise RuntimeError(f"{catalog_path}: anonymous-ballot route definition/registry set changed")
+    paths = tuple(re.findall(r'"(/v1/gov/anonymous-ballots[^"\n]*)"', strip_rust_comments(catalog)))
+    if paths != tuple(row[2] for row in every):
+        raise RuntimeError(f"{catalog_path}: anonymous-ballot route path set changed")
+    draft_rows = (("ATTEMPT", "attempts"), ("TRANSITION", "transitions"), ("CREDENTIAL", "credentials"))
+    draft_ids = tuple("GOV_ANONYMOUS_PARLIAMENT_" + tag + "_DRAFT" for tag, _ in draft_rows)
+    observed = tuple(re.findall(r"\bGOV_ANONYMOUS_PARLIAMENT_[A-Z_]+\b", mask_rust(catalog)))
+    if observed != draft_ids + draft_ids:
+        raise RuntimeError(f"{catalog_path}: authenticated anonymous Parliament draft set changed")
+    for (tag, segment), descriptor_id in zip(draft_rows, draft_ids):
+        owner = tag.lower()
+        path = f"/v1/gov/anonymous-parliament/{segment}/draft"
+        descriptor = (f'pub const {descriptor_id}: RouteDescriptor = app_signed_post('
+                      f'"governance.anonymous_parliament.{owner}.draft", "{path}", );')
+        mount = (f"{descriptor_id} => canonical_account_post(gov::anonymous_drafts::{owner}, "
+                 "app_state, runtime_governance_body_limit);")
+        if (compact_rust(strip_rust_comments(catalog)).count(compact_rust(descriptor)) != 1
+                or compact_rust(torii).count(compact_rust(mount)) != 1):
+            raise RuntimeError(f"{torii_path}: {descriptor_id} requires its bounded authenticated mount")
+    gov_path = "crates/iroha_torii/src/gov.rs"
+    gov = read(gov_path)
+    for tag, operation, path, handler, owner in ANONYMOUS_BALLOT_PUBLIC_READS:
+        matches = list(re.finditer(rf"\bpub\s+const\s+GOV_ANONYMOUS_BALLOT_{tag}\s*:", mask_rust(catalog)))
+        if len(matches) != 1:
+            raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor is not unique")
+        start = matches[0].start()
+        descriptor = compact_rust(strip_rust_comments(catalog[start:catalog.index(";", start) + 1]))
+        expected = compact_rust(
+            f"pub const GOV_ANONYMOUS_BALLOT_{tag}: RouteDescriptor = RouteDescriptor::new("
+            f'"{operation}", HttpMethod::Get, "{path}", ApiSurface::Public, Listener::Torii, '
+            "RouteEffect::ReadOnly, AdmissionPolicy::Public,)"
+            '.with_feature_gate(FeatureGate::Feature("app_api"))'
+            ".with_projections(RouteProjections::OPENAPI_AND_SDK);"
+        )
+        if descriptor != expected:
+            raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor changed")
+        mount = f"GOV_ANONYMOUS_BALLOT_{tag} => public_get({handler});"
+        if compact_rust(torii).count(compact_rust(mount)) != 1:
+            raise RuntimeError(f"{torii_path}: anonymous-ballot {tag} mount changed")
+        # The projection is the whole committed record of one public key: no secret material,
+        # and no request field beyond the path parameter selects anything.
+        projection = mask_rust(rust_item(gov, f"pub fn {owner}(", gov_path))
+        signature = compact_rust(projection[:projection.index("{")])
+        if not re.fullmatch(
+            rf"pubfn{owner}\(state:&iroha_core::state::State,[a-z_]+:&str,?\)->Result<Vec<u8>,crate::Error>",
+            signature,
+        ):
+            raise RuntimeError(f"{gov_path}: {owner} takes more than its one public path parameter")
+        if "state.query_view()" not in projection or "to_bytes_bounded" not in projection:
+            raise RuntimeError(f"{gov_path}: {owner} must project one bounded committed record")
+        for forbidden in ("secret", "CredentialHandle", "nullifier", "assignment_id", "account"):
+            if re.search(rf"\b{forbidden}\b", projection):
+                raise RuntimeError(f"{gov_path}: {owner} names {forbidden}")
+    for tag, operation, path, handler in ANONYMOUS_BALLOT_PUBLIC_ROUTES:
+        matches = list(re.finditer(rf"\bpub\s+const\s+GOV_ANONYMOUS_BALLOT_{tag}\s*:", mask_rust(catalog)))
+        if len(matches) != 1:
+            raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor is not unique")
+        start = matches[0].start()
+        descriptor = compact_rust(strip_rust_comments(catalog[start:catalog.index(";", start) + 1]))
+        expected = compact_rust(
+            f"pub const GOV_ANONYMOUS_BALLOT_{tag}: RouteDescriptor = RouteDescriptor::new("
+            f'"{operation}", HttpMethod::Post, "{path}", ApiSurface::Public, Listener::Torii, '
+            "RouteEffect::Mutation, AdmissionPolicy::AnonymousBallotProof,)"
+            ".with_authentication(AuthenticationPolicy::Unauthenticated)"
+            '.with_feature_gate(FeatureGate::Feature("app_api"))'
+            ".with_projections(RouteProjections::OPENAPI_AND_SDK)"
+            ".with_cors_options(true);"
+        )
+        if descriptor != expected:
+            raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor changed")
+        mount = (f"GOV_ANONYMOUS_BALLOT_{tag} => limited_unauthenticated_post("
+                 f"{handler}, anonymous_ballot_body_limit);")
+        if compact_rust(torii).count(compact_rust(mount)) != 1:
+            raise RuntimeError(f"{torii_path}: anonymous-ballot {tag} mount changed")
+        body = mask_rust(rust_item(torii, f"async fn {handler}(", torii_path))
+        for forbidden in ANONYMOUS_BALLOT_HANDLER_FORBIDDEN:
+            if re.search(rf"\b{re.escape(forbidden)}\b", body):
+                raise RuntimeError(
+                    f"{torii_path}: {handler} reads a caller credential or an ordinary permit: {forbidden}"
+                )
+        for required in ("anonymous_ballot_rate_limiter", "anonymous_ballot_ingress_inflight",
+                         "anonymous_ballot_max_body_bytes"):
+            if not re.search(rf"\b{required}\b", body):
+                raise RuntimeError(f"{torii_path}: {handler} lost its own bound {required}")
+    entrypoint = compact_rust(strip_rust_comments(
+        rust_item(torii, "async fn handler_post_transaction_entrypoint(", torii_path)))
+    refusal = compact_rust(
+        "if matches!(transaction, TransactionEntrypoint::AnonymousBallot(_)) {"
+        "return Err(Error::AppQueryValidation {"
+        'code: "anonymous_ballot_route_required",'
+    )
+    token = compact_rust("validate_api_token(app.as_ref(), &headers)")
+    if (entrypoint.count(refusal) != 1 or entrypoint.count(token) != 1
+            or entrypoint.index(refusal) > entrypoint.index(token)):
+        raise RuntimeError(
+            f"{torii_path}: the account-authenticated entrypoint route must refuse a ballot before any token"
+        )
+    gate = compact_rust(strip_rust_comments(rust_item(torii, "async fn enforce_api_token(", torii_path)))
+    bypass = compact_rust(
+        "if !app.is_private_root() && is_anonymous_ballot_submission_route(&req) {"
+        "return Ok(next.run(req).await); }"
+    )
+    if gate.count(bypass) != 1:
+        raise RuntimeError(f"{torii_path}: the anonymous-ballot listener-token exemption changed")
+    predicate = compact_rust(strip_rust_comments(
+        rust_item(torii, "fn is_anonymous_ballot_submission_metadata(", torii_path)))
+    if predicate != compact_rust(
+        "fn is_anonymous_ballot_submission_metadata(route: &MatchedRouteMetadata) -> bool {"
+        "route.stable_route_id() == "
+        "route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id() }"
+    ):
+        raise RuntimeError(f"{torii_path}: the anonymous-ballot route predicate changed")
 
 
 def require_retired_parliament_release_exposure() -> None:
@@ -1676,10 +1881,10 @@ def require_retired_parliament_release_exposure() -> None:
     if actual_paths != expected_paths:
         raise RuntimeError(f"{catalog_path}: current Parliament route path set changed")
     handler_pins = (
-        ("f3368e5759a111d1fc7345b59ec62dde64d061aa2452a8ab549923e950222bea", "d6ac2c27e2627068f946bd4993d78e41602b42547e540c13c6a2a8d151f0d950"),
-        ("ebab8d0b25d5b1e220eb54bfcc4bdf6e5a499bf1ae392025bf445c25adf81611", "3da534aa6aa16c64f0615f60df91b6276eca276febf904653e233eee45715797"),
+        ("f3368e5759a111d1fc7345b59ec62dde64d061aa2452a8ab549923e950222bea", "0ee16ebb7e543a5e0763d0db95f02deb69c2256446476ad882bd6d3b75b4d27d"),
+        ("ebab8d0b25d5b1e220eb54bfcc4bdf6e5a499bf1ae392025bf445c25adf81611", "3aa253c10544d5d3cafb896276ad9e9b045b583f44b6eff0c7464fe1cdc42eb6"),
         ("53304c10dfd3ac9fb3defe2b9a26cbfd64ad11b447c47eaa9aa5a280f144c594", "4cf9d6c3c2b0116783c9699dcad8aea8e607903576b02cd6b718a58c7b0182e9"),
-        ("27c316273576b5c4bcd15fa8c9b9c89cb06b81caa02080b01a9e4e39e497f0e7", "8ec3a6d6e2989ad06461ec32d000a5804981349078df5ffe93931e982419ede6"),
+        ("27c316273576b5c4bcd15fa8c9b9c89cb06b81caa02080b01a9e4e39e497f0e7", "39c01c9a6e45176df47b719159988730ce368e9f69cc3e0ac156a19658c9f172"),
     )
     for row, pins in zip(PARLIAMENT_PUBLIC_ROUTES, handler_pins):
         tag, name, method, suffix, operation = row
@@ -1718,7 +1923,7 @@ def require_retired_parliament_release_exposure() -> None:
     startup = rust_item(daemon, "async fn activate_with_runtime_deps(", daemon_path)
     builder = rust_item(startup, "let runtime_deps = (|| {", daemon_path)
     if (compact_rust(mask_rust(startup)).count("letruntime_deps=(||{") != 1
-            or rust_token_digest(builder) != "bf8d2d1be278b37cbad45a1dffe497b98fa7267b1b9e815190cbbf518b8ed284"
+            or rust_token_digest(builder) != "facce9d46ab161dd696b14a9cc5d61e9c488bcaa2689c2d90cbf1ec649380e51"
             or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(")();letqueue_backpressure=")):
         raise RuntimeError(f"{daemon_path}: current Torii dependency construction changed")
 
@@ -1765,24 +1970,35 @@ def require_block_start_phase_call_order(state: str) -> None:
         "        let current_slot =",
         state_path,
     )
-    # This small statement region contains only the original height and the
-    # unconditional calls: private-settlement expiry, SCCP S0, G0 draw, G2a
-    # reconciliation, Parliament enactment, the same returned pause batch's G3
-    # enactment, then G4 lapse cleanup (specs/sccp.md §4.7.2, §4.14.7).
+    # This small statement region contains only the original height, the voted
+    # SoraFS authority term pass (selected by the committed runtime, inside its
+    # own rollback boundary on the same block), and the unconditional calls:
+    # private-settlement expiry, SCCP S0, G0 draw, the one positioned pass (which
+    # runs the baseline Parliament enactments between G2c and its G3 pause
+    # enactments), then G4 lapse cleanup (specs/sccp.md §4.7.2, §4.14.7).
     # Ignore comments, but reject hidden conditions,
     # substituted owners/heights, duplicate calls, or swapped execution order.
     phases = strip_rust_comments(phases)
     expected = (
         "let now_h = sb._curr_block.height().get();"
+        "if crate::runtime::sorafs_authority_enabled(sb.world.runtime_selection())"
+        ".map_err(|error| StateBlockStartError::Policy(error.to_string()))?"
+        "&& (sb.world.sorafs_authority_proposals.iter().next().is_some()"
+        "|| sb.world.sorafs_authority_leases.iter().next().is_some())"
+        "{let mut terms = sb.try_transaction()?;"
+        "let result = crate::smartcontracts::isi::sorafs_authority::advance_terms(&mut terms);"
+        "terms.ensure_execution_ready().map_err(StateBlockStartError::ExecutionDeferred)?;"
+        "result.map_err(|error| {"
+        'StateBlockStartError::Policy(format!("authority term execution: {error:?}"))})?;'
+        "terms.apply();}"
         "Self::apply_block_start_private_settlement_expiry(&mut sb, now_h)"
         ".map_err(StateBlockStartError::Storage)?;"
         "crate::smartcontracts::isi::sccp::hook::begin_block(&mut sb)"
         ".map_err(StateBlockStartError::Storage)?;"
         "crate::smartcontracts::isi::sccp::fast_pause::draw::at_boundary(&mut sb)?;"
-        "let sccp_pauses = "
-        "crate::smartcontracts::isi::sccp::governance_clock::advance_reconciliation(&mut sb)?;"
-        "Self::apply_block_start_parliament_enactments(&mut sb, now_h)?;"
-        "sccp_pauses.enact(&mut sb)?;"
+        "governance_start::run(&mut sb, |sb| {"
+        "Self::apply_block_start_parliament_enactments(sb, now_h)"
+        "})?;"
         "crate::smartcontracts::isi::sccp::pause_lifecycle::lapse_after_enactments(&mut sb)"
         ".map_err(StateBlockStartError::Storage)?;"
     )
@@ -1814,9 +2030,7 @@ def require_block_start_phase_call_order(state: str) -> None:
         "Self::apply_block_start_private_settlement_expiry(&mutsb,now_h).map_err(StateBlockStartError::Storage)?;",
         "crate::smartcontracts::isi::sccp::hook::begin_block(&mutsb).map_err(StateBlockStartError::Storage)?;",
         "crate::smartcontracts::isi::sccp::fast_pause::draw::at_boundary(&mutsb)?;",
-        "letsccp_pauses=crate::smartcontracts::isi::sccp::governance_clock::advance_reconciliation(&mutsb)?;",
-        "Self::apply_block_start_parliament_enactments(&mutsb,now_h)?;",
-        "sccp_pauses.enact(&mutsb)?;",
+        "governance_start::run(&mutsb,|sb|{Self::apply_block_start_parliament_enactments(sb,now_h)})?;",
         "crate::smartcontracts::isi::sccp::pause_lifecycle::lapse_after_enactments(&mutsb)"
         ".map_err(StateBlockStartError::Storage)?;",
         "sb.start_of_block_effects_applied=true;",
@@ -1826,12 +2040,118 @@ def require_block_start_phase_call_order(state: str) -> None:
     positions = [compact.find(token) for token in ordered]
     if any(compact.count(token) != 1 for token in ordered) or positions != sorted(positions):
         raise RuntimeError(f"{state_path}: start phases must finish before the original continuation")
+    require_block_start_world_transition_refusals(located, compact)
     # Region matching alone cannot rule out an outer conditional, substituted
     # closure, or early successful return around intact call text. Pin the whole
     # reviewed entry bodies with literal-preserving tokens; changes need review.
     if (rust_token_digest(wrapper_source) != "36d421b3f6c6311c4a41af89ad1982e9f9c9647fed5c27659b86b219487c8ca8"
-            or rust_token_digest(constructor) != "443683719d777fb1bdf8f7189d2a18b16660e918190c99bc98f984697151a065"):
+            or rust_token_digest(constructor) != BLOCK_START_CONSTRUCTOR_DIGEST):
         raise RuntimeError(f"{state_path}: start phases changed their reviewed complete entry bodies")
+
+
+# Complete reviewed start constructor after its world-transition callee began
+# returning the start error itself (N14 migration refusals); see the explicit
+# post-Parliament checks in `require_block_start_world_transition_refusals`.
+BLOCK_START_CONSTRUCTOR_DIGEST = "4aee46509bbc3ca8cd7fea904f4591f83544f16e29d038b332114e7eb76219b5"
+
+
+def require_block_start_world_transition_refusals(located: str, constructor: str) -> None:
+    """World transitions follow Parliament and keep migration refusals local and typed.
+
+    The constructor no longer maps the callee's storage refusal: the callee now
+    returns `StateBlockStartError<E>` itself because a selected migration stage can
+    also defer locally. Bind that one post-Parliament call, its sibling order, and
+    the callee's three-way mapping, so a local migration deferral cannot become a
+    policy verdict on the block and no refusal can be swallowed. `constructor` is
+    the comment- and literal-masked compact constructor body checked above.
+    """
+    state_path = "crates/iroha_core/src/state.rs"
+    tail = compact_rust("""
+        crate::smartcontracts::isi::sccp::pause_lifecycle::lapse_after_enactments(&mut sb)
+            .map_err(StateBlockStartError::Storage)?;
+        let current_slot =
+            current_axt_slot_from_block(&sb._curr_block, sb.nexus.axt.slot_length_ms);
+        Self::apply_block_start_world_transitions(&mut sb, now_h, current_slot)?;
+        Self::sweep_expired_governance_locks_at_block_start(&mut sb, now_h)
+            .map_err(StateBlockStartError::Storage)?;
+        Self::apply_block_start_oracle_changes(&mut sb, now_h, current_slot)
+            .map_err(StateBlockStartError::Storage)?;
+        Self::apply_block_start_confidential_policies(&mut sb, now_h)
+            .map_err(StateBlockStartError::Storage)?;
+        sb.start_of_block_effects_applied = true;
+    """)
+    if constructor.count(tail) != 1 or constructor.count("apply_block_start_world_transitions(") != 1:
+        raise RuntimeError(
+            f"{state_path}: start phases must propagate world-transition refusals after Parliament"
+        )
+    transitions = compact_rust(strip_rust_comments(rust_item(
+        located, "    fn apply_block_start_world_transitions<E: std::fmt::Debug>(", state_path,
+    )))
+    signature = compact_rust("""
+        fn apply_block_start_world_transitions<E: std::fmt::Debug>(
+            sb: &mut StateBlock<'_>,
+            now_h: u64,
+            current_slot: u64,
+        ) -> Result<(), StateBlockStartError<E>> {
+    """)
+    stages = compact_rust("""
+            crate::runtime::migration::run_stages(&mut fields.world, now_h, &mut context).map_err(
+                |error| match error {
+                    crate::runtime::migration::MigrationBoundaryError::Execution(
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original),
+                    ) => StateBlockStartError::ExecutionDeferred(original),
+                    crate::runtime::migration::MigrationBoundaryError::Execution(
+                        crate::execution_attempt::ExecutionAttemptError::Rejected(reason),
+                    ) => StateBlockStartError::Policy(reason),
+                    crate::runtime::migration::MigrationBoundaryError::Storage(original) => {
+                        StateBlockStartError::Storage(original)
+                    }
+                },
+            )?;
+    """)
+    expire = "crate::runtime::containment::expire_due(&mutwtx,now_h,now_ms);"
+    referenda = "letto_open:Vec<(String,u64,u64)>=wtx"
+    if (not transitions.startswith(signature) or transitions.count(stages) != 1
+            or transitions.count("run_stages(") != 1
+            or not 0 <= transitions.find(expire) < transitions.find(stages) < transitions.find(referenda)):
+        raise RuntimeError(
+            f"{state_path}: start phases must keep migration refusals local and typed before governance referenda"
+        )
+
+
+def require_governance_start_dispatch(dispatch: str) -> None:
+    """Bind the one positioned pass to the global chain and to the root's selection.
+
+    The pass runs once per block of the global chain. Parliament's items exist only where
+    the committed selection installs the anonymous family, the baseline enactments run
+    exactly once on every path, and the pass's rows and its applied flag stay with the
+    block that ran it (design section 12.3, slice 3; specs/sccp.md section 4.7.2).
+    """
+    path = "crates/iroha_core/src/state/governance_start.rs"
+    compact = compact_rust(mask_rust(strip_rust_comments(dispatch)))
+    ordered = (
+        "ifstate.sumeragi_schedule.original_root_scope()!=Some(SumeragiRootScope::Global)"
+        "{returnbefore_enactments(state);}",
+        "run_on_global_chain(state,before_enactments)",
+        "letinstalled=crate::runtime::parliament_anonymous_installed(state.world.runtime_selection())"
+        ".map_err(StateBlockStartError::Policy)?",
+        "letparliament=installed.then(||{",
+        "letreport=run_governance_pass(state,parliament,&mutsccp,before_enactments)"
+        ".map_err(start_error)?;",
+        "state.governance_due_applied=report.governance_due_applied();",
+        "ifinstalled{state.governance_start_outputs=Some(report.rows);}",
+    )
+    positions = [compact.find(token) for token in ordered]
+    if any(compact.count(token) != 1 for token in ordered) or positions != sorted(positions):
+        raise RuntimeError(f"{path}: the positioned pass must run once on the selected global root")
+    # A refusal the node cannot decide is a deferral, never a verdict on the block.
+    require_all(path, dispatch, (
+        "let local = error.is_local()",
+        "AnonymousPassWorldErrorV1::Storage(error) if local => StateBlockStartError::Storage(error),",
+        "StateBlockStartError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable.into())",
+        "ExecutionDeferral::VerifierArtifactsUnavailable.into(),",
+        'error => StateBlockStartError::Policy(format!("governance block-start pass: {error}")),',
+    ))
 
 
 def require_block_start_enactment_phases(state: str) -> None:
@@ -1839,6 +2159,7 @@ def require_block_start_enactment_phases(state: str) -> None:
     state_path = "crates/iroha_core/src/state.rs"
     require_block_start_phase_call_order(state)
     require_block_start_construction(state)
+    require_governance_start_dispatch(read("crates/iroha_core/src/state/governance_start.rs"))
     expiry = section(
         state,
         "    fn apply_block_start_private_settlement_expiry(",
@@ -1846,7 +2167,9 @@ def require_block_start_enactment_phases(state: str) -> None:
         state_path,
     )
     require_all(state_path, expiry, (
-        "barrier.manifest.expiry_height < now_h",
+        ".private_settlement_lock_expiries",
+        ".first_key_value()",
+        ".is_some_and(|((expiry, _), ())| *expiry < now_h)",
         "let mut expiry = sb.try_transaction()?;",
         ".reconcile_expired_private_settlement_staged_locks_v1()",
         "expiry.apply();",
@@ -2095,8 +2418,8 @@ def require_kura_claim_cleanup(lease: str, raw: str, retained: str) -> None:
             Self { kura, lease: None, releases: KuraPublicationReleases::new(kura), }
         }
     """, "impl<'kura> KuraPublicationSlot<'kura>")
-    exact(lease, lease_path, "pub(crate) struct KuraPublicationReleases", """
-        pub(crate) struct KuraPublicationReleases {
+    exact(lease, lease_path, "pub struct KuraPublicationReleases", """
+        pub struct KuraPublicationReleases {
             source: super::KuraInstanceIdentity,
             fences: [iroha_allocation::release::DeferredReleaseBatch; 4],
             claims: super::lane_geometry::RawGeometryReleases,
@@ -2126,8 +2449,8 @@ def require_kura_claim_cleanup(lease: str, raw: str, retained: str) -> None:
             }
         }
     """)
-    exact(raw, raw_path, "pub(crate) struct RawGeometryReleases", """
-        pub(crate) struct RawGeometryReleases { head: Option<Arc<ClaimSignal>>, }
+    exact(raw, raw_path, "pub struct RawGeometryReleases", """
+        pub struct RawGeometryReleases { head: Option<Arc<ClaimSignal>>, }
     """)
     exact(raw, raw_path, "impl RawGeometryReleases", """
         impl RawGeometryReleases {
@@ -2264,14 +2587,22 @@ def require_publication_kura_cleanup(publication: str) -> None:
             or "*irreversible=" in before_effects.replace(mutation, "", 1)):
         raise RuntimeError(f"{path}: original effect refusal must precede irreversible geometry")
     engine = compact_rust(strip_rust_comments(rust_item(
-        publication, "    fn try_publish_inner(", path,
+        publication, "    pub(crate) fn try_publish_with_queue_fees(", path,
     )))
     notices = ('self.publication.as_mut().expect("retainedoriginalpublication")'
                '.geometry_cleanup.retire_notices();')
     unwind = ('Err(payload)=>{original.poisoned=true;self.publication=Some(original);'
               'mv::BlockRetirement::release_writers(self);' + notices + 'resume_unwind(payload);}')
+    # Retired keyed versions can wake allocation waiters: they drop only after every
+    # terminal writer is released, and before any original Kura notice.
     terminal = ('letterminal=original.poisoned||original.published;self.publication=Some(original);'
-                'ifterminal{mv::BlockRetirement::release_writers(self);}' + notices + 'result}')
+                'ifterminal{mv::BlockRetirement::release_writers(self);'
+                # A published block's prepared runtime checkpoint publishes once its writers are released.
+                'ifself.publication.as_ref().is_some_and(|publication|publication.published)'
+                '&&letSome(checkpoint)=self.publication.as_mut().expect("publication").runtime_checkpoint.take()'
+                '{checkpoint.publish();}'
+                'drop(self.publication.as_mut().expect("publication").retired_keyed.take(),);}'
+                + notices + 'result}')
     if (engine.count(".retire_notices()") != 2 or engine.count(notices) != 2 or engine.count(unwind) != 1
             or not engine.endswith(terminal) or attempt.count('.retire_notices()') != 0):
         raise RuntimeError(f"{path}: original Kura notices must follow complete State cleanup")
@@ -2359,6 +2690,424 @@ def require_publication_kura_cleanup(publication: str) -> None:
             raise RuntimeError(f"{tests_path}: original Kura native cleanup regression is disconnected")
 
 
+# The only World storage refusals a migration barrier may suspend on, and the only
+# `LocalStateStorage` refusals a suspended original may retry. Both sites must agree.
+N14_RETRYABLE_WORLD_STORAGE = (
+    "mv::storage::AdmittedStorageError::Busy { .. }"
+    " | mv::storage::AdmittedStorageError::Allocation(_)"
+    " | mv::storage::AdmittedStorageError::Allocator { .. }"
+)
+
+N14_RESUME_BARRIER = """
+pub(crate) fn resume_barrier(
+    world: &mut WorldBlock<'_>,
+    height: u64,
+    progress: &mut BarrierProgress,
+) -> MigrationBoundaryResult<()> {
+    if world.runtime_migrations.iter().next().is_none() {
+        return Ok(());
+    }
+    let catalog = release_catalog().map_err(|error| {
+        MigrationBoundaryError::Execution(
+            crate::execution_attempt::ExecutionAttemptError::Rejected(error.to_string()),
+        )
+    })?;
+    let held = scratch::barrier_census(world, progress.completed_through)?;
+    for entry in held.entries() {
+        let id = entry.id;
+        let Some(migration) = catalog.migration(&id).copied() else {
+            progress.completed_through = Some(id);
+            continue;
+        };
+        if entry.barrier_holds {
+            migration.code.barrier(world, held.cursor(entry))?;
+        } else if matches!(
+            entry.status,
+            MigrationStatusV1::CutOver(_) | MigrationStatusV1::Drained(_)
+        ) && migration.code.stale(world)
+        {
+            iroha_logger::error!(
+                migration = %id,
+                "a write reached the old storage after the cutover; the drain stops"
+            );
+            world
+                .runtime_migrations
+                .get_mut(&id)
+                .expect("selected engine-owned migration record remains present")
+                .status = MigrationStatusV1::StaleWrite(height);
+        }
+        progress.completed_through = Some(id);
+    }
+    Ok(())
+}
+"""
+
+N14_TABLE_BARRIER = """
+    fn barrier(&self, world: &mut WorldBlock<'_>, cursor: &[u8]) -> MigrationBoundaryResult<()> {
+        let budget = world.sccp_committee_generations.allocation_budget().clone();
+        let (source, successor) = (self.pair.block)(world);
+        let mut child = successor.try_transaction().map_err(|original| {
+            MigrationBoundaryError::Storage(crate::state::StateStorageAdmissionError::World(
+                mv::storage::AdmittedStorageError::Planning(original),
+            ))
+        })?;
+        (self.barrier)(
+            BarrierStorage {
+                scratch: Scratch { budget: &budget },
+                source: SourceChanges { storage: source },
+                successor: BarrierSuccessor {
+                    storage: &mut child,
+                },
+            },
+            cursor,
+        )?;
+        child.apply();
+        Ok(())
+    }
+"""
+
+N14_SUSPENSION_NOTICE_OWNERS = (
+    ("    pub(crate) fn finish_suspension(&mut self) {", """
+    pub(crate) fn finish_suspension(&mut self) {
+        let Some(Phase::Suspending(slot)) = self.phase.as_mut() else {
+            panic!("original suspension slot required");
+        };
+        slot.suspend();
+        let Some(Phase::Suspending(slot)) = self.phase.take() else {
+            unreachable!()
+        };
+        let (original, cleanup) = slot.into_suspended();
+        self.phase = Some(Phase::Suspended(original));
+        self.suspension_cleanup = cleanup;
+    }
+    """),
+    ("    pub(crate) fn finish_resumption(&mut self) {", """
+    pub(crate) fn finish_resumption(&mut self) {
+        let Some(Phase::Resuming(slot)) = self.phase.as_mut() else {
+            panic!("prepared original resumption slot required");
+        };
+        assert!(slot.is_resumed());
+        let original = slot.take_block();
+        let Some(Phase::Resuming(slot)) = self.phase.take() else {
+            unreachable!()
+        };
+        self.phase = Some(Phase::Executing(original));
+        self.resumption_cleanup = Some(slot);
+    }
+    """),
+    ("    pub(crate) fn recover_resumption(&mut self) {", """
+    pub(crate) fn recover_resumption(&mut self) {
+        let original = match self.phase.as_mut() {
+            Some(Phase::Suspended(_)) => return,
+            Some(Phase::Resuming(slot)) => slot.recover_suspended(),
+            _ => panic!("original suspended or resuming field required"),
+        };
+        let Some(Phase::Resuming(slot)) = self.phase.take() else {
+            unreachable!()
+        };
+        self.phase = Some(Phase::Suspended(original));
+        self.resumption_cleanup = Some(slot);
+    }
+    """),
+    ("    pub(crate) fn retire_suspension_cleanup(&mut self) {", """
+    pub(crate) fn retire_suspension_cleanup(&mut self) {
+        assert!(matches!(
+            self.phase,
+            Some(Phase::Suspended(_) | Phase::Frozen(_) | Phase::Reading(_))
+        ));
+        drop(self.resumption_cleanup.take());
+        drop(std::mem::take(&mut self.suspension_cleanup));
+    }
+    """),
+)
+
+
+def require_publication_barrier_suspension(publication: str) -> None:
+    """Bind the resumable N14 migration barrier to the one retained original publisher.
+
+    The completed World tail is retained before the barrier can refuse, and the
+    non-World fields freeze once before it. Only a local barrier deferral or a
+    reviewed World storage refusal suspends the original executing World; a
+    rejection or any other refusal stays terminal. A retry first reacquires that
+    same World against the original State and predecessor generation under the
+    commit fence, then resumes only the barrier's unfinished suffix and folds the
+    accumulator once. A failed barrier callback discards its successor child.
+    Partial reacquisition recovers before any suspension, resumption or non-World
+    freeze notice retires, and those notices stay in their original slots until
+    the attempt's fences are released. This is a structural obligation; the
+    native publication migration tests own the executable codec, pool,
+    contention, changed-predecessor, dropped-owner and prefix regressions.
+    """
+    path = "crates/iroha_core/src/state/publication.rs"
+    storage_retry = compact_rust(N14_RETRYABLE_WORLD_STORAGE)
+    engine = compact_rust(strip_rust_comments(rust_item(publication, "    pub(crate) fn try_publish_with_queue_fees(", path)))
+    cleanup = compact_rust("""
+        let mut result = self.attempt_original_publication(&mut original, fees);
+        if original.world_suspended && !original.irreversible {
+            let fields = self.fields.as_mut().expect("original completed tail");
+            fields.world.recover_resumption();
+            fields.world.retire_suspension_cleanup();
+            fields.canonical_runtime.retire_frozen_cleanup();
+            fields.native_execution_tip.retire_frozen_cleanup();
+            fields.prev_commit_topology.retire_frozen_cleanup();
+            fields.commit_topology.retire_frozen_cleanup();
+            fields.transactions.retire_frozen_cleanup();
+        }
+        if original.fields_frozen && !original.irreversible {
+            self.recover_original_publication_fields();
+            self.retire_original_publication_notices();
+    """)
+    if (engine.count(cleanup) != 1 or engine.count(".recover_resumption();") != 1
+            or engine.count(".retire_suspension_cleanup();") != 1
+            or engine.count(".retire_frozen_cleanup();") != 5):
+        raise RuntimeError(
+            f"{path}: a suspended original must recover every partial reacquisition before its notices"
+        )
+    retry = compact_rust("""
+        let retryable = (original.fields_frozen || original.world_suspended)
+            && !original.irreversible
+            && matches!(
+                &error,
+                TransactionsBlockError::ExecutionDeferred(_)
+                    | TransactionsBlockError::CaptureDeferred(_)
+                    | TransactionsBlockError::CheckpointDeferred(_)
+                    | TransactionsBlockError::CheckpointReadDeferred(_)
+                    | TransactionsBlockError::BlockHashesBusy(_)
+                    | TransactionsBlockError::PublicationBusy(_)
+                    | TransactionsBlockError::MembershipAdmission(
+                        storage_transactions::MembershipAdmissionError::Busy(_)
+                    )
+                    | TransactionsBlockError::LocalStateStorage(
+                        StateStorageAdmissionError::World(
+    """) + storage_retry + compact_rust("""
+                        )
+                    )
+            );
+        if retryable {
+    """)
+    if engine.count(retry) != 1 or engine.count("letretryable=") != 1:
+        raise RuntimeError(f"{path}: only reviewed local refusals of a reversible original may retry")
+
+    attempt = compact_rust(strip_rust_comments(rust_item(
+        publication, "    fn attempt_original_publication(", path,
+    )))
+    resumption = compact_rust("""
+        fn attempt_original_publication(
+            &mut self,
+            original: &mut StatePublication<'state>,
+            fees: Option<(&crate::queue::Queue, &[HashOf<TransactionEntrypoint>])>,
+        ) -> Result<(), TransactionsBlockError> {
+            self.require_storage_admission()
+                .map_err(TransactionsBlockError::LocalStateStorage)?;
+            if original.world_suspended {
+                let _commit = original.commit_fence.lock();
+                let generation = self.state_ref.state_view_generation();
+                if !generation.is_multiple_of(2) || original.predecessor_generation != Some(generation)
+                {
+                    return Err(TransactionsBlockError::SnapshotObservationChanged);
+                }
+                let fields = self.fields.as_mut().expect("original suspended tail");
+                fields
+                    .world
+                    .install_suspended_resumption(&fields.state_ref.world);
+                fields
+                    .world
+                    .try_resume()
+                    .map_err(original_preparation_error)?;
+                fields.world.finish_resumption();
+                original.world_suspended = false;
+            }
+            let StatePublication {
+                capture_policy,
+                geometry_cleanup,
+                effect_cleanup,
+                lifecycle_index_releases,
+                publication_notice,
+                world_effects,
+                non_world_frozen,
+                world_suspended,
+                barrier_progress,
+                world_cut,
+    """)
+    if not attempt.startswith(resumption):
+        raise RuntimeError(
+            f"{path}: a suspended original must reacquire its exact World before any other step"
+        )
+    barrier = compact_rust("""
+                        TransactionsBlockError::ExecutionDeferred(reason)
+                    }
+                }
+            })?;
+            *world_effects = Some(effects);
+        }
+        if !*fields_frozen {
+            if !*non_world_frozen {
+                canonical_runtime.begin_freeze();
+                native_execution_tip.begin_freeze();
+                prev_committed_topology.begin_freeze();
+                committed_topology.begin_freeze();
+                transactions.finish_freeze()?;
+                canonical_runtime.finish_freeze();
+                native_execution_tip.finish_freeze();
+                prev_committed_topology.finish_freeze();
+                committed_topology.finish_freeze();
+                *non_world_frozen = true;
+            }
+            if let Err(error) =
+                crate::runtime::migration::resume_barrier(world, block_height, barrier_progress)
+            {
+                let retryable = match &error {
+                    crate::runtime::migration::MigrationBoundaryError::Execution(
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(_),
+                    ) => true,
+                    crate::runtime::migration::MigrationBoundaryError::Storage(
+                        StateStorageAdmissionError::World(
+    """) + storage_retry + compact_rust("""
+                            ,
+                        ),
+                    ) => true,
+                    _ => false,
+                };
+                if retryable {
+                    world.begin_suspension();
+                    world.finish_suspension();
+                    *world_suspended = true;
+                }
+                return Err(match error {
+                    crate::runtime::migration::MigrationBoundaryError::Execution(
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original),
+                    ) => TransactionsBlockError::ExecutionDeferred(original),
+                    crate::runtime::migration::MigrationBoundaryError::Execution(
+                        crate::execution_attempt::ExecutionAttemptError::Rejected(_),
+                    ) => TransactionsBlockError::WorldCommitPreparation,
+                    crate::runtime::migration::MigrationBoundaryError::Storage(original) => {
+                        TransactionsBlockError::LocalStateStorage(original)
+                    }
+                });
+            }
+            if !crate::runtime::keyed_state::selected(world.runtime_selection.get()) {
+                world
+                    .advance_state_accumulator(_curr_block.is_genesis())
+                    .map_err(|error| {
+                        error!(
+                            block_height,
+                            ?error,
+                            "failed to advance the World state accumulator"
+                        );
+                        TransactionsBlockError::WorldCommitPreparation
+                    })?;
+            }
+            world.begin_freeze();
+            world.finish_freeze();
+            *fields_frozen = true;
+        }
+        if !*runtime_checkpoint_prepared {
+    """)
+    if attempt.count(barrier) != 1:
+        raise RuntimeError(
+            f"{path}: only a local barrier refusal may suspend the retained World tail before its freeze"
+        )
+
+    publication_code = mask_rust(publication)
+    code = compact_rust(publication_code)
+    for token, expected in (
+        ("crate::runtime::migration::resume_barrier(", 1), ("migration::barrier(", 0),
+        ("BarrierProgress::default()", 1), (".begin_suspension();", 1),
+        (".finish_suspension();", 1), (".install_suspended_resumption(", 1),
+        (".try_resume()", 1), (".finish_resumption();", 1), (".recover_resumption();", 1),
+        (".retire_suspension_cleanup();", 1), ("observe_tail(", 1),
+        ("#[cfg(test)]migration_tests::observe_tail();leteffects=", 1),
+    ):
+        if code.count(token) != expected:
+            raise RuntimeError(f"{path}: N14 barrier owner {token!r} must occur {expected} time(s)")
+    # Like the Musubi success markers, each N14 marker has no other live mention.
+    for marker, owners in (
+        ("world_suspended", (
+            "world_suspended:bool,", "world_suspended:false,",
+            "iforiginal.world_suspended&&!original.irreversible{",
+            "(original.fields_frozen||original.world_suspended)&&!original.irreversible&&",
+            "iforiginal.world_suspended{let_commit=original.commit_fence.lock();",
+            "fields.world.finish_resumption();original.world_suspended=false;}",
+            ",non_world_frozen,world_suspended,barrier_progress,",
+            "world.finish_suspension();*world_suspended=true;}",
+        )),
+        ("non_world_frozen", (
+            "non_world_frozen:bool,", "non_world_frozen:false,",
+            ",world_effects,non_world_frozen,world_suspended,",
+            "if!*non_world_frozen{canonical_runtime.begin_freeze();",
+            "committed_topology.finish_freeze();*non_world_frozen=true;}",
+        )),
+        ("barrier_progress", (
+            "barrier_progress:crate::runtime::migration::BarrierProgress,",
+            "barrier_progress:crate::runtime::migration::BarrierProgress::default(),",
+            ",world_suspended,barrier_progress,world_cut,",
+            "crate::runtime::migration::resume_barrier(world,block_height,barrier_progress)",
+        )),
+    ):
+        mentions = re.findall(rf"(?<![A-Za-z0-9_]){marker}(?![A-Za-z0-9_])", publication_code)
+        if len(mentions) != len(owners) or any(code.count(owner) != 1 for owner in owners):
+            raise RuntimeError(f"{path}: N14 marker {marker!r} must stay with its reviewed owners")
+
+    # Barrier progress advances only after one migration completes, and the census
+    # skips exactly that completed prefix. Its cursor is private to the engine.
+    migration_path = "crates/iroha_core/src/runtime/migration.rs"
+    migration = read(migration_path)
+    resume = compact_rust(strip_rust_comments(unconditional_rust_item(
+        migration, "pub(crate) fn resume_barrier(", migration_path,
+    )))
+    migration_code = compact_rust(strip_rust_comments(migration))
+    if (resume != compact_rust(N14_RESUME_BARRIER)
+            or migration_code.count(
+                "#[derive(Default)]pub(crate)structBarrierProgress{completed_through:Option<DefinitionId>,}"
+            ) != 1
+            or migration_code.count("completed_through") != 4):
+        raise RuntimeError(f"{migration_path}: barrier progress must advance only after each migration completes")
+    scratch_path = "crates/iroha_core/src/runtime/migration/scratch.rs"
+    census = compact_rust(strip_rust_comments(rust_item(
+        read(scratch_path), "pub(super) fn barrier_census(", scratch_path,
+    )))
+    if (census.count(
+            "completed_through.is_none_or(|done|**id>done)&&selection.active.binary_search(id).is_ok()"
+        ) != 1 or census.count("completed_through") != 2):
+        raise RuntimeError(f"{scratch_path}: the barrier census must skip exactly the completed prefix")
+    storage_path = "crates/iroha_core/src/runtime/migration/storage.rs"
+    table_barrier = compact_rust(strip_rust_comments(rust_item(
+        read(storage_path),
+        "    fn barrier(&self, world: &mut WorldBlock<'_>, cursor: &[u8]) -> MigrationBoundaryResult<()> {",
+        storage_path,
+    )))
+    if table_barrier != compact_rust(N14_TABLE_BARRIER):
+        raise RuntimeError(f"{storage_path}: a refused barrier callback must discard its successor child")
+
+    # Suspension/resumption notices stay in their own slots until every sibling and
+    # fence is free; frozen retirement also retires a completed resumption's slot.
+    frozen_path = "crates/iroha_core/src/state/block_field/frozen.rs"
+    retire = compact_rust(strip_rust_comments(rust_item(
+        read(frozen_path), "    pub(crate) fn retire_frozen_cleanup(&mut self) {", frozen_path,
+    )))
+    if retire != compact_rust("""
+        pub(crate) fn retire_frozen_cleanup(&mut self) {
+            assert!(!self.released, "field was terminally released");
+            assert!(
+                matches!(self.phase, Some(Phase::Frozen(_) | Phase::Reading(_))),
+                "complete original frozen field required"
+            );
+            self.retire_suspension_cleanup();
+            drop(self.retry_cleanup.take());
+            drop(std::mem::take(&mut self.freeze_cleanup));
+        }
+    """):
+        raise RuntimeError(f"{frozen_path}: frozen retirement must also retire suspension notices")
+    suspended_path = "crates/iroha_core/src/state/block_field/suspended.rs"
+    suspended = read(suspended_path)
+    for declaration, expected in N14_SUSPENSION_NOTICE_OWNERS:
+        item = compact_rust(strip_rust_comments(rust_item(suspended, declaration, suspended_path)))
+        if item != compact_rust(expected):
+            raise RuntimeError(
+                f"{suspended_path}: suspension notices must stay in their original slots until retirement"
+            )
+
+
 def require_parliament_commit_publication(state: str) -> None:
     """Publish Parliament metrics only from the retained State owner, once, after publication."""
     state_path = "crates/iroha_core/src/state.rs"
@@ -2388,10 +3137,10 @@ def require_parliament_commit_publication(state: str) -> None:
     """))
     custody = commit.find(prepared_custody)
     authority = commit.find("letnative_execution=NativeExecutionAuthorization{")
-    visibility = commit.find("matchpublish(overlay){")
+    visibility = commit.find("matchpublish(overlay,fees){")
     if (commit.count(prepared_custody) != 1
             or commit.count("letnative_execution=NativeExecutionAuthorization{") != 1
-            or commit.count("matchpublish(overlay){") != 1
+            or commit.count("matchpublish(overlay,fees){") != 1
             or not 0 <= custody < authority < visibility):
         raise RuntimeError(
             f"{executor_path}: original prepared certificate must retain pool custody "
@@ -2516,14 +3265,20 @@ def require_parliament_commit_publication(state: str) -> None:
     publication = read(path)
     source_compact = re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", publication))
     require_all(path, source_compact, (
-        "pub(crate)fntry_publish(&mutself)->StatePublicationOutcome{self.try_publish_inner()}",
-        "pub(super)fncommit_inner(mutself)->Result<(),TransactionsBlockError>{self.try_publish_inner().into_result()}",
+        "pub(crate)fntry_publish(&mutself)->StatePublicationOutcome{self.try_publish_with_queue_fees(None)}",
+        "pub(super)fncommit_inner(mutself)->Result<(),TransactionsBlockError>{self.try_publish().into_result()}",
         "letmutoriginal=self.publication.take().unwrap_or_else(||StatePublication::new(self.state_ref,self.pipeline.state_capture));",
         "iforiginal.published{self.publication=Some(original);returnStatePublicationOutcome::Published;}",
         "iforiginal.poisoned{self.publication=Some(original);returnStatePublicationOutcome::RecoveryRequired(TransactionsBlockError::PublicationRecoveryRequired,);}",
-        "letresult=self.attempt_original_publication(&mutoriginal);",
-        "iforiginal.fields_frozen&&!original.irreversible{self.recover_original_publication_fields();self.retire_original_publication_notices();}",
-        "self.publication=Some(original);ifterminal{mv::BlockRetirement::release_writers(self);}"
+        "letmutresult=self.attempt_original_publication(&mutoriginal,fees);",
+        "iforiginal.fields_frozen&&!original.irreversible{self.recover_original_publication_fields();self.retire_original_publication_notices();"
+        "ifmatches!(result,Err(TransactionsBlockError::CheckpointDeferred(_)))&&letSome(checkpoint)=original.runtime_checkpoint.as_ref()"
+        "&&letErr(reason)=checkpoint.request(){result=Err(TransactionsBlockError::CheckpointDeferred(reason));}}",
+        "self.publication=Some(original);ifterminal{mv::BlockRetirement::release_writers(self);"
+        "ifself.publication.as_ref().is_some_and(|publication|publication.published)"
+        "&&letSome(checkpoint)=self.publication.as_mut().expect(\"publication\").runtime_checkpoint.take()"
+        "{checkpoint.publish();}"
+        "drop(self.publication.as_mut().expect(\"publication\").retired_keyed.take(),);}"
         "self.publication.as_mut().expect(\"retainedoriginalpublication\").geometry_cleanup.retire_notices();result",
         '#[cfg(feature="telemetry")]lettelemetry_origin=this.committed_telemetry_origin().map_err(|_|TransactionsBlockError::WorldCommitPreparation)?;',
     ))
@@ -2607,15 +3362,44 @@ def require_parliament_commit_publication(state: str) -> None:
     # These are the original destructured inputs and the observed generation.
     # The complete live owner is also pinned below: use counts alone would not
     # reject replacing the source of an otherwise unchanged local binding.
+    # After the frozen keyed cut borrows the original fields, the publication
+    # fields are borrowed again from that same original owner, each by its name.
+    # Checkpoint preparation serializes that same finalized overlay directly
+    # after the joint freeze, before the keyed cut installs the membership
+    # publisher, and retains its original result before publication is attempted.
     require_ordered_once(path, "original capture inputs", preparation_code, (
         "letStatePublication{capture_policy,geometry_cleanup,",
         "refunds:_,}=original;letthis=self;",
         "letstate_ref=this.state_ref;",
-        "}=this.fields.as_mut().expect();",
+        "}=this.fields.as_mut().expect();#[cfg(feature=)]letcommitted_parliament_attempt_counts=",
         "letcurrent_generation=state_ref.state_view_generation();",
+        "*fields_frozen=true;}if!*runtime_checkpoint_prepared{"
+        "*runtime_checkpoint=state_ref.runtime_checkpoint_capture.prepare(this)?;"
+        "*runtime_checkpoint_prepared=true;}"
+        "ifletSome(checkpoint)=runtime_checkpoint.as_ref(){checkpoint.durability()?;}"
+        "ifkeyed_cut.is_none()&&letSome(execution)=&this.keyed_execution{",
+        "*keyed_cut=Some(published);}"
+        "letStateBlockFields{canonical_runtime,native_execution_tip,"
+        "world,block_hashes,transactions,commit_topology:committed_topology,"
+        "prev_commit_topology:prev_committed_topology,nexus,pending_da_commitments,"
+        "pending_autoscale_lifecycle,#[cfg(feature=)]pending_parliament_telemetry_events,"
+        "pending_public_lane_slash_observability,_curr_block,..}=this.fields.as_mut().expect();",
     ))
+    if preparation_code.count("=this.fields.as_mut().expect();") != 2:
+        raise RuntimeError(f"{path}: original publication must borrow its fields from the original owner only")
+    # This exact current lint attribute cannot disable the engine owner. Every
+    # other attribute remains visible to the scoped unconditional-owner locator.
+    engine_lint = """#[expect(
+    clippy::result_large_err,
+    reason = "Refusal returns the original retained owner without an additional fallible error allocation"
+)]
+impl<'state> StateBlock<'state> {
+"""
+    if publication.count(engine_lint) != 1:
+        raise RuntimeError(f"{path}: original publication changed its reviewed lint attributes")
     original_attempt = unconditional_rust_item(
-        publication, "fn attempt_original_publication(", path, "impl<'state> StateBlock<'state>",
+        publication.replace(engine_lint, "impl<'state> StateBlock<'state> {\n", 1),
+        "fn attempt_original_publication(", path, "impl<'state> StateBlock<'state>",
     )
     # A success marker has no other live mention: it is declared, constructed
     # false, bound once from the original owner, and read and granted only in
@@ -2646,7 +3430,11 @@ def require_parliament_commit_publication(state: str) -> None:
         "*tiered_snapshot=Some(",
         "letprepared_geometry=pending_autoscale_lifecycle.as_ref().map(|pending|{",
         "ifprepared_geometry.is_some(){geometry_lease.try_prepare().map_err(|error|matcherror{",
-        "letstate_write_lock_wait_start=Instant::now();let_state_write_lock=write_fence.lock();",
+        # Queue admission takes the lane lifecycle fence before its State view, so the
+        # final writer first retains that fence (unless the autoscale guard already
+        # holds it) and certified fee holds are released inside the visibility interval.
+        "letstate_write_lock_wait_start=Instant::now();let_fee_admission=fees.filter(|(_,hashes)|!hashes.is_empty())"
+        ".and_then(|_|admission_fence.take()).map(|fence|fence.lock());let_state_write_lock=write_fence.lock();",
         "block_hashes.try_prepare_publication().map_err(|error|matcherror{",
         "world.try_prepare_frozen_publication().map_err(original_preparation_error)?;",
         "effect_locks.try_prepare().map_err(|(_,wait)|TransactionsBlockError::PublicationBusy(wait))?;",
@@ -2655,6 +3443,7 @@ def require_parliament_commit_publication(state: str) -> None:
         "transactions.publish_prepared();",
         "canonical_runtime.publish_prepared();",
         "world.publish_prepared();",
+        "ifletSome((queue,hashes))=fees{queue.release_published_fees(hashes);}",
         "block_hashes.publish_prepared();",
         "world_effects.take().expect(\"originalpreparedWorldeffects\").publish(",
         "drop(autoscale_lifecycle_guard);",
@@ -2664,14 +3453,11 @@ def require_parliament_commit_publication(state: str) -> None:
         "*published=true;",
     )
     positions = [compact.find(token) for token in ordered]
-    # The same State writer is also acquired once during the earlier preflight.
-    # Bind this occurrence to the one after reversible geometry preparation,
-    # retaining exactly one match for every other stage.
+    # The same State writer is also acquired once during the earlier preflight,
+    # without the fee admission fence; the ordered final writer above retains it.
     writer = "letstate_write_lock_wait_start=Instant::now();let_state_write_lock=write_fence.lock();"
-    writer_index = ordered.index(writer)
-    positions[writer_index] = compact.rfind(writer)
-    if (compact.count(writer) != 2
-            or any(compact.count(token) != 1 for token in ordered if token != writer)
+    if (compact.count(writer) != 1
+            or any(compact.count(token) != 1 for token in ordered)
             or positions != sorted(positions)):
         raise RuntimeError(f"{path}: Parliament telemetry requires ordered prepared State publication")
     # The enclosing final writer block follows the complete Kura preparation
@@ -2747,11 +3533,21 @@ def require_parliament_commit_publication(state: str) -> None:
         raise RuntimeError(f"{path}: Parliament telemetry must follow successful canonical publication")
     if compact.count(".record_committed_parliament_transition(") != 1:
         raise RuntimeError(f"{path}: Parliament commit must have one exact transition-metric publisher")
+    # The N14 resumable barrier follows every earlier explanatory check, so each
+    # retains its own diagnostic; its new invariants are explicit before the pin.
+    require_publication_barrier_suspension(read(path))
     # Bind the complete reviewed defining owner after the specific explanatory
     # checks. This covers substitutions, shadows and conditional bypasses while
     # retaining literals, typed refusals and the original frozen journal sources.
-    if rust_token_digest(original_attempt) != "cca5ce3f63b777f930d7c3253689c35982d8ec36a90e4afd8065512c2b873cf0":
+    if rust_token_digest(original_attempt) != ORIGINAL_PUBLICATION_OWNER_DIGEST:
         raise RuntimeError(f"{path}: original publication changed its complete live owner")
+
+
+# Complete reviewed attempt owner after the N14 resumable barrier and the
+# certified queue fee release; its new suspension, progress and retry invariants
+# are explicit in `require_publication_barrier_suspension`, and the fee admission
+# fence and release in the ordered publication above, before this whole-owner pin.
+ORIGINAL_PUBLICATION_OWNER_DIGEST = "5ef8cf50106f3b522d7d58d12ec815506f76d586ffecca6bd16fc737871745c9"
 
 
 EPOCH_BEACON_PATH = "crates/iroha_core/src/sumeragi/epoch_beacon.rs"
@@ -2802,7 +3598,7 @@ def require_validator_committee_boundary(committee: str) -> None:
 def require_beacon_finalization_roster(committee: str) -> None:
     """Finalization authenticates the original current and frozen target rosters."""
     committee_path = "crates/iroha_core/src/state/validator_committee.rs"
-    finalization = section(committee, "pub(crate) fn validate_beacon_finalization(",
+    finalization = section(committee, "pub fn validate_beacon_finalization(",
                            "impl StateBlock<'_> {", committee_path)
     require_all(committee_path, finalization, (
         "current_authority(state)?", "validate_against_generation(authority)",
@@ -2875,7 +3671,7 @@ def require_beacon_borrowed_witness(beacon: str, producer: str, control: str) ->
     premises. This source check does not establish byte, allocation or runtime
     equivalence and does not qualify production.
     """
-    for declaration in ("pub(crate) mod control;", "pub(crate) mod producer;"):
+    for declaration in ("pub mod control;", "pub mod producer;"):
         construction_rust_item(beacon, declaration, EPOCH_BEACON_PATH)
     construction_rust_item(producer, "use super::control;", BEACON_PRODUCER_PATH)
     build = construction_rust_item(
@@ -2909,9 +3705,9 @@ def require_beacon_borrowed_witness(beacon: str, producer: str, control: str) ->
             f"{BEACON_PRODUCER_PATH}: original prepared context and actual demanded shares "
             "must reach the borrowed witness encoder with error propagation"
         )
-    encode = construction_rust_item(control, "pub(crate) fn encode(", BEACON_CONTROL_PATH)
+    encode = construction_rust_item(control, "pub fn encode(", BEACON_CONTROL_PATH)
     expected_encode = """
-        pub(crate) fn encode(pulse: Option<&Pulse>) -> Result<ControlWitness, ControlCodecError> {
+        pub fn encode(pulse: Option<&Pulse>) -> Result<ControlWitness, ControlCodecError> {
             let mut witness = ControlWitness::empty();
             if let Some(pulse) = pulse {
                 norito::core::write_canonical_to_writer(pulse, &mut witness)?;
@@ -2924,7 +3720,7 @@ def require_beacon_borrowed_witness(beacon: str, producer: str, control: str) ->
             f"{BEACON_CONTROL_PATH}: borrowed original pulse must stream into its returned "
             "witness with codec error propagation"
         )
-    if rust_token_digest(control) != "477c9f6fe212385c3c7eb308d3ab42e711a86f138d866f37984ed68a07660e04":
+    if rust_token_digest(control) != "fc542c8e9acb60d3aa77f204887fbe6792ea217b187bd707a21735a5e14f8804":
         raise RuntimeError(f"{BEACON_CONTROL_PATH}: borrowed witness codec changed defining module tokens")
 
 
@@ -2965,9 +3761,9 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
         )
     # Demand is the NPoS pre-boundary height and nothing else. The Parliament index
     # is read only by the HC224 mutation hook, which no production build compiles.
-    requirement = compact_rust(rust_item(beacon, "pub(crate) fn required(", path))
+    requirement = compact_rust(rust_item(beacon, "pub fn required(", path))
     expected = compact_rust("""
-        pub(crate) fn required(
+        pub fn required(
             scope: SumeragiRootScope,
             world: &impl WorldReadOnly,
             current: &ValidatorEpochContextV1,
@@ -3026,7 +3822,7 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
     # Follower admission: a demanded pulse is obligatory, an unrequested one is
     # refused, and a supplied pulse passes the committed slot history and the
     # height roster before its threshold proof is verified.
-    admission = compact_rust(rust_item(beacon, "pub(crate) fn capture(", path))
+    admission = compact_rust(rust_item(beacon, "pub fn capture(", path))
     admission_order = (
         "current.validate()?;",
         compact_rust("""
@@ -3275,14 +4071,15 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
     # attestation flag or project the signing refusal into a successful output.
     drive = compact_rust(rust_item(producer, "    pub(crate) fn drive(", producer_path))
     signing = compact_rust("""
-        if active.own.is_none() {
-            if let (Some(index), Some(signer)) = (active.local, self.signer.as_ref()) {
-                signer
-                    .attest_partial_signing_capability(active.aggregator.session(), index)
-                    .map_err(|_| NativeBeaconError::LocalSigning)?;
-                let partial = signer
-                    .sign_partial(active.aggregator.session(), active.aggregator.payload())
-                    .map_err(|_| NativeBeaconError::LocalSigning)?;
+        if active.own.is_none()
+            && let (Some(index), Some(signer)) = (active.local, self.signer.as_ref())
+        {
+            signer
+                .attest_partial_signing_capability(active.aggregator.session(), index)
+                .map_err(|_| NativeBeaconError::LocalSigning)?;
+            let partial = signer
+                .sign_partial(active.aggregator.session(), active.aggregator.payload())
+                .map_err(|_| NativeBeaconError::LocalSigning)?;
     """)
     if drive.count(signing) != 1:
         raise RuntimeError(
@@ -3728,8 +4525,9 @@ def require_native_beacon_pulse_application(
     execution_order = (
         "Self::validate_sumeragi_consensus_effects(block)?;",
         ".block_with_recorded_pristine_carrier_stage(",
-        ".request_sumeragi_schedule(genesis_height,block,profile.sumeragi_pulse(),"
-        "profile.sumeragi_pulse_context(),).map_err(BlockValidationError::from)?;",
+        ".request_sumeragi_schedule_with_preparation(crate::sumeragi::startup::GENESIS_HEIGHT,"
+        "block,profile.sumeragi_pulse(),profile.sumeragi_pulse_context(),successor_context,)"
+        ".map_err(BlockValidationError::from)?;",
     )
     positions = [execution.find(token) for token in execution_order]
     if (any(execution.count(token) != 1 for token in execution_order)
@@ -3758,11 +4556,14 @@ def require_native_beacon_pulse_application(
 
     schedule_path = SCHEDULE_EXECUTION_PATH
     request = compact_rust(rust_item(
-        schedule, "    pub(crate) fn request_sumeragi_schedule(", schedule_path
+        schedule, "    pub(crate) fn request_sumeragi_schedule_with_preparation(", schedule_path
     ))
+    # A retained native successor preparation rechecks the same successor-context
+    # kernel; a standalone request authenticates directly. Neither may skip it.
     require_all(schedule_path, request, (
         "source.header()!=self._curr_block",
-        "authenticate_successor_context(self,&self._curr_block,expected)?;",
+        "ifletSome(original)=successor{original.recheck(self,&self._curr_block,expected)?;}"
+        "else{authenticate_successor_context(self,&self._curr_block,expected)?;}",
     ))
     capture = (
         "epoch_beacon::capture(root_scope,&self.world,self.block_hashes(),{epoch},height,"
@@ -3856,7 +4657,7 @@ def require_beacon_parliament_pulse_fixtures(
         producer_tests, BEACON_PRODUCER_TESTS_PATH, r"mod\s+execution_tests\s*;",
         '#[path="execution_tests.rs"]',
     )
-    rust_item(fixtures, "pub(crate) fn pending_batched_sortition_attempt(", tests_path)
+    rust_item(fixtures, "pub fn pending_batched_sortition_attempt(", tests_path)
 
     # Canonical admission maintains the one governance-local slot index. A pulse wait
     # has no expiry, never conflicts with a finalized pulse, and only consuming the
@@ -4307,36 +5108,78 @@ def require_signed_deferred_authority_and_native_fees(
     def item(source: str, declaration: str, path: str) -> str:
         return re.sub(r"\s+", "", mask_rust(rust_item(source, declaration, path)))
 
+    def function_item(source: str, declaration: str, path: str) -> str:
+        """Like `item`, for a function whose parameters may destructure a struct.
+
+        `declaration` ends with the parameter list's opening parenthesis. The body
+        opens at the first brace after the balanced parameter list, so a braced
+        parameter pattern cannot end the located item early.
+        """
+        masked = mask_rust(source)
+        starts = [match.start() for match in re.finditer(re.escape(declaration), masked)]
+        if len(starts) != 1 or not declaration.endswith("("):
+            raise RuntimeError(
+                f"{path}: expected one live declaration {declaration!r}, found {len(starts)}"
+            )
+        depth, index = 1, starts[0] + len(declaration)
+        while depth and index < len(masked):
+            depth += (masked[index] == "(") - (masked[index] == ")")
+            index += 1
+        opening = masked.find("{", index)
+        if depth or opening < 0:
+            raise RuntimeError(f"{path}: unclosed item {declaration!r}")
+        for end in range(opening, len(masked)):
+            depth += (masked[end] == "{") - (masked[end] == "}")
+            if depth == 0:
+                return re.sub(r"\s+", "", masked[starts[0]:end + 1])
+        raise RuntimeError(f"{path}: unclosed item {declaration!r}")
+
     def require(path: str, source: str, bindings: tuple[str, ...]) -> None:
         require_all(path, source, tuple(re.sub(r"\s+", "", x) for x in bindings))
 
     core_code = mask_rust(core)
+    # Every Core module declaration carries one test-only lint level, which
+    # cannot gate compilation. The complete attribute run must be exactly that
+    # attribute: any cfg, cfg_attr, path or other attribute refuses.
+    module_attributes = ("#[cfg_attr(test,deny(clippy::large_stack_arrays))]",)
     for module in ("deferred_authority", "retail_fee", "validation_fee", "tx"):
         declarations = list(re.finditer(
             rf"(?m)^pub(?:\(crate\))? mod {module};$", core_code
         ))
-        if len(declarations) != 1 or core_code[:declarations[0].start()].rstrip().endswith("]"):
+        if (len(declarations) != 1 or live_item_attributes(
+                core_code, declarations[0].group(0), core_path) != module_attributes):
             raise RuntimeError(f"{core_path}: native fee owner {module!r} must be unconditional")
 
-    deferred = item(fee, "pub(crate) fn enforce_opaque_deferred_instruction_groups(", fee_path)
+    # Owned groups delegate their whole body to the borrowed-view owner, which
+    # checks every instruction of every group before any policy lookup.
+    owned_groups = item(fee, "pub(crate) fn enforce_opaque_deferred_instruction_groups(", fee_path)
+    if owned_groups[owned_groups.index("{"):] != re.sub(r"\s+", "", """{
+            enforce_opaque_deferred_instruction_views(
+                groups.iter().flat_map(|(authority, instructions)| {
+                    instructions.iter().map(move |instruction| (authority, instruction))
+                }),
+                groups.len(),
+                &ordered.iter().map(|(authority, instruction)| (authority, instruction)),
+                stx,
+                origin,
+            )
+        }"""):
+        raise RuntimeError(f"{fee_path}: opaque deferred groups must delegate to their borrowed owner")
+    deferred = item(fee, "pub(crate) fn enforce_opaque_deferred_instruction_views<'a>(", fee_path)
     require(fee_path, deferred, (
-        "{crate::deferred_authority::reject_opaque_deferred_authority(groups, stx)"
-        ".map_err(|error| transaction_attempt_rejection(stx, error))?;"
+        "{crate::deferred_authority::reject_opaque_instruction_authority("
+        "groups.clone().map(|(_, instruction)| instruction), stx,)"
+        ".map_err(|error| {transaction_attempt_rejection(stx,"
+        "error.map_rejection(TransactionRejectionReason::Validation),)})?;"
         "let registry = validated_policy_registry(stx)",
         "active_policy_from_validated_registry(registry.as_ref(), stx)",
     ))
-    authoritative = item(authority, "pub(crate) fn reject_opaque_deferred_authority(", authority_path)
-    require(authority_path, authoritative, (
-        "Result<(), Attempt<TransactionRejectionReason>>",
-        "reject_opaque_instruction_authority(instruction_groups.values()"
-        ".flat_map(|instructions| instructions.iter()),state_transaction,)",
-        ".map_err(|error| error.map_rejection(TransactionRejectionReason::Validation))",
-    ))
-    shared_authority = item(authority, "pub(crate) fn reject_opaque_instruction_authority<'a>(", authority_path)
+    shared_authority = item(authority, "pub fn reject_opaque_instruction_authority<'a>(", authority_path)
     require(authority_path, shared_authority, (
         "Result<(), Attempt<ValidationFail>>",
         "reject_opaque_committee_operations_with(instructions, &mut visited, 0, &mut |approve|",
-        "live_proposal_instructions_for_approval(state_transaction, approve)",
+        "live_proposal_instructions_for_approval(state_transaction, approve),"
+        "state_transaction.world.runtime_selection.get(),)",
         ".map_err(|error| {error.map_rejection(|error| {ValidationFail::NotPermitted(",
     ))
     refusal = item(fee, "fn transaction_attempt_rejection(", fee_path)
@@ -4348,7 +5191,7 @@ def require_signed_deferred_authority_and_native_fees(
     classifier = item(authority, "fn monetary_staking_wire_id(", authority_path)
     require(authority_path, classifier, (
         "instruction.as_any().downcast_ref::<$ty>().is_some()",
-        "return iroha_data_model::isi::instruction_wire_id(instruction);",
+        "return iroha_data_model::isi::wire_id_of::<$ty>();",
         "classify!(RegisterPublicLaneCandidate, RegisterPublicLaneValidator,"
         "BondPublicLaneStake, FinalizePublicLaneUnbond, SlashPublicLaneValidator,"
         "ClaimPublicLaneRewards,);",
@@ -4364,8 +5207,9 @@ def require_signed_deferred_authority_and_native_fees(
     require(authority_path, recursive, (
         "if depth > MAX_OPAQUE_DEFERRED_PROPOSAL_DEPTH {return Err(OpaqueDeferredAuthorityError::ProposalDepthExceeded.into());}",
         "reject_opaque_committee_operation(instruction, index)?;",
+        "crate::runtime::ironwood::admission::multisig_instruction(instruction, selection)",
         "MultisigInstructionBox::Propose(proposal)",
-        "reject_opaque_committee_operations_with(proposal.instructions.iter(), visited, depth + 1, resolve,)?;",
+        "reject_opaque_committee_operations_with(proposal.instructions.iter(), visited, depth + 1, resolve, selection,)?;",
         "MultisigInstructionBox::Approve(approval)",
         "Result<(), Attempt<OpaqueDeferredAuthorityError>>",
         "multisig_instruction_decode_attempt(error, |_| ())",
@@ -4373,15 +5217,15 @@ def require_signed_deferred_authority_and_native_fees(
         "Attempt::Rejected(()) => None",
         "let Some((authority, instructions)) = resolve(&approval).map_err(|error| {"
         "error.map_rejection(|error| {OpaqueDeferredAuthorityError::ProposalReadFailed(error.to_string())})})?else",
-        "reject_opaque_committee_operations_with(instructions.iter(), visited, depth + 1, resolve,)?;",
+        "reject_opaque_committee_operations_with(instructions.iter(), visited, depth + 1, resolve, selection,)?;",
         "return Err(OpaqueDeferredAuthorityError::UnresolvedMultisigApproval",
         "if visited.insert(identity)",
         "Executable::Instructions(nested)",
-        "reject_opaque_committee_operations_with(nested.iter(), visited, depth + 1, resolve,)?;",
+        "reject_opaque_committee_operations_with(nested.iter(), visited, depth + 1, resolve, selection,)?;",
         "Executable::IvmProved(proved)",
-        "reject_opaque_committee_operations_with(proved.overlay.iter(), visited, depth + 1, resolve,)?;",
+        "reject_opaque_committee_operations_with(proved.overlay.iter(), visited, depth + 1, resolve, selection,)?;",
         "Executable::Batch(items)",
-        "std::slice::from_ref(instruction), visited, depth + 1, resolve,",
+        "std::slice::from_ref(instruction), visited, depth + 1, resolve, selection,)?;",
     ))
     require(authority_path, re.sub(r"\s+", "", mask_rust(authority)), (
         "const MAX_OPAQUE_DEFERRED_PROPOSAL_DEPTH: usize = 64;",
@@ -4424,7 +5268,10 @@ def require_signed_deferred_authority_and_native_fees(
     deferred_admit = item(retail, "pub(crate) fn admit_deferred(", retail_path)
     require(retail_path, deferred_admit, (
         "decode_assessment_marker(log)",
-        "if reviewed.replace(assessment).is_some() {return Err(rejection(",
+        "if let Some(log) = instruction.as_any().downcast_ref::<Log>()"
+        "&& let Some(assessment) = decode_assessment_marker(log)"
+        ".map_err(|error| transaction_marker_error(stx, error))?"
+        "&& reviewed.replace(assessment).is_some() {return Err(rejection(",
         "bind_assessment(stx, assessment)?;",
         "stx.world.retail_fee_assessment_marker_pending = true;",
     ))
@@ -4484,7 +5331,7 @@ def require_signed_deferred_authority_and_native_fees(
         raise RuntimeError(f"{retail_path}: native fee must revalidate before debiting")
 
     transfer = rust_item(asset, "impl PreparedNumericTransferPlan {", asset_path)
-    prepare = item(transfer, "fn prepare(", asset_path)
+    prepare = function_item(transfer, "fn prepare(", asset_path)
     require(asset_path, prepare, (
         "retail_payment: matches!(source_policy, NumericAssetTransferSourcePolicy::User"
         " | NumericAssetTransferSourcePolicy::PrivacyPoolDeposit(_))",
@@ -4504,10 +5351,23 @@ def require_signed_deferred_authority_and_native_fees(
         "ExecutionAttemptError::Deferred(reason)",
         "state_transaction.defer_execution(reason)",
     ))
-    execute = item(transaction, "pub(crate) fn execute_accepted_transaction_in_overlay(", tx_path)
+    # The accepted entrypoint hands its external signed input to the one signed
+    # execution owner on the same overlay, marked external, and never finishes a
+    # fee itself.
+    accepted = item(transaction, "pub(crate) fn execute_accepted_transaction_in_overlay(", tx_path)
+    require(tx_path, accepted, (
+        "let signed = match tx.entrypoint() {",
+        "TransactionEntrypoint::External(signed) => signed,",
+    ))
+    delegation = re.sub(r"\s+", "", "Self::execute_signed_transaction_in_overlay(signed,"
+                        "state_transaction, ivm_cache, routing_decision, policy_route, genesis, true,)}")
+    if (not accepted.endswith(delegation) or accepted.count("execute_signed_transaction_in_overlay(") != 1
+            or "crate::retail_fee::finalize(" in accepted):
+        raise RuntimeError(f"{tx_path}: native fee must finish once in the original transaction overlay")
+    execute = item(transaction, "fn execute_signed_transaction_in_overlay(", tx_path)
     sequence = (
         "Self::validate_stateful_admission(",
-        "Self::validate_transaction_with_runtime_executor(signed.clone(), state_transaction, ivm_cache,)?;",
+        "Self::validate_transaction_with_runtime_executor(signed, state_transaction, ivm_cache)?;",
         "state_transaction.execute_data_triggers_dfs(&authority)",
         "crate::retail_fee::finalize(state_transaction)?;",
         "state_transaction.world.tx_sequences.insert(authority.clone(), seq);",
@@ -4963,13 +5823,11 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
             }
         }
     }""", "impl Queue")
+    # A signerless ballot pays no fee and spends no ordinary gas: the per-block ballot budget
+    # bounds it (design section 3.6). Any other quote for it is a change to review.
     exact_body(queue, queue_path, "pub(crate) fn compute_proposal_gas_cost(", """{
         match tx.entrypoint() {
-            TransactionEntrypoint::AnonymousBallot(_) => {
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
-                    crate::tx::anonymous_ballot_unavailable(),
-                ))
-            }
+            TransactionEntrypoint::AnonymousBallot(_) => Ok(0),
             iroha_data_model::transaction::TransactionEntrypoint::External(signed) => {
                 Self::signed_executable_proposal_gas_cost(signed, zk_gas)
             }
@@ -4995,7 +5853,7 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
     admission = mask_rust(original_admission)
     signature = """fn prepare_checked_for_enqueue<C: QueueAdmissionStateAccess>(
         &self, checked: CheckedTransaction<'static>, routing_plan: RoutingPlan,
-        state_access: &mut C,
+        state_access: &mut C, retired: &mut QueuePrivacyRetirements,
         #[cfg(feature = "telemetry")] telemetry_handle: &StateTelemetry,
     ) -> Result<PreparedQueueAdmission, Failure>"""
     if compact_rust(strip_rust_comments(original_admission[:original_admission.index("{")])) != compact_rust(signature):
@@ -5046,7 +5904,7 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
     # alone cannot prove rejection: Err can be shadowed or recovered with
     # or_else. Pin the complete reviewed prefix instead of interpreting it.
     quote = re.search(r"\blet\s+zk_gas\s*=", admission)
-    if quote is None or rust_token_digest(original_admission[:quote.start()]) != "7b34fd1fc961c54f9b406a79822c4759f2fa4ebaac1712e29ce8cb5f4e40bb08":
+    if quote is None or rust_token_digest(original_admission[:quote.start()]) != "fa9b3d69ccbdec58af9c70cfd757d7b5a6a55583417d6c387cf11ea88db71c87":
         raise RuntimeError(f"{queue_path}: signed proposal gas admission prefix changed")
     literal_admission = re.sub(r"\s+", "", strip_rust_comments(original_admission))
     if not literal_admission.endswith(re.sub(r"\s+", "", tail)):
@@ -5073,7 +5931,7 @@ def require_parliament_attempt_read_bound(source: str) -> None:
     ))
     # Presence alone would accept a dead bounded call or a shadowed payload.
     # Keep the entire reviewed handler, including its return and qualifiers.
-    if rust_token_digest(item) != "3da534aa6aa16c64f0615f60df91b6276eca276febf904653e233eee45715797":
+    if rust_token_digest(item) != "3aa253c10544d5d3cafb896276ad9e9b045b583f44b6eff0c7464fe1cdc42eb6":
         raise RuntimeError(f"{path}: attempt-read changed its complete bounded response owner")
 
 
@@ -5778,7 +6636,7 @@ def main() -> int:
             '"active Parliament TLE key session is not bound to the current commit topology"',
             "let randomness_redraws_before_attempt = previous",
             "ParliamentAttemptStateV1::randomness_redraws_used_v1",
-            "randomness_redraws_before_attempt\n                    >= crate::governance::parliament::MAX_PARLIAMENT_RANDOMNESS_REDRAWS_V1",
+            "randomness_redraws_before_attempt\n                >= crate::governance::parliament::MAX_PARLIAMENT_RANDOMNESS_REDRAWS_V1",
             "ParliamentAttemptStateV1::try_new_with_randomness_redraws_before_attempt(",
         ),
     )
@@ -5887,7 +6745,8 @@ def main() -> int:
         require_all(world_path, branch, bindings)
     require_sortition_registration_guards(world)
     require_sortition_slot_rule(
-        reducer, read("crates/iroha_core/src/governance/parliament/planner.rs"), world
+        reducer, read("crates/iroha_core/src/governance/parliament/planner.rs"), world,
+        read("crates/iroha_core/src/smartcontracts/isi/world_authority_host.rs"),
     )
     for forbidden in (
         "ParliamentLifecycleTransitionV1::ConstructCertificate",
@@ -6960,17 +7819,28 @@ def main() -> int:
         "impl World {",
         state_path,
     )
-    # The derived Parliament indexes are a function of the attempts alone: no stored
-    # pulse can make their rebuild fail.
+    # The derived Parliament indexes are a function of the attempts and of the
+    # hosted SoraFS proposals' height-deadline receipts alone: no stored pulse can
+    # make their rebuild fail. A closed proposal keeps its attempts but loses their
+    # live work, exactly as `close_sorafs_authority_attempt_work` removes it.
     derived_owner = "fn parliament_derived_read_indexes_v1<'a>("
     derived_code = compact_rust(mask_rust(rust_item(state, derived_owner, state_path)))
     if (not derived_code.startswith(
             "fnparliament_derived_read_indexes_v1<'a>(attempts:implIntoIterator<Item="
-            "(&'aGovernanceAttemptId,&'aParliamentAttemptStateV1)>,)"
+            "(&'aGovernanceAttemptId,&'aParliamentAttemptStateV1)>,"
+            "is_closed:implFn(ProposalContentId)->bool,)"
             "->Result<ParliamentDerivedReadIndexesV1,String>{")
             or "global_beacon" in derived_code or "finalized_beacon" in derived_code):
         raise RuntimeError(
-            f"{state_path}: Parliament derived indexes must be rebuilt from attempts alone"
+            f"{state_path}: Parliament derived indexes must be rebuilt from attempts and closure receipts alone"
+        )
+    if derived_code.count(
+            "forpulse_slotinattempt.required_beacon_pulse_slots_v1().into_iter()"
+            ".filter(|_|!is_closed(attempt.proposal_content_id())){"
+            "required_beacon_pulse_slots.entry(pulse_slot).or_default()"
+            ".insert(*governance_attempt_id);}") != 1:
+        raise RuntimeError(
+            f"{state_path}: Parliament pulse demand must be every open attempt's frozen slots"
         )
     require_all(
         state_path,
@@ -6983,7 +7853,6 @@ def main() -> int:
             "let mut certified_enactments =",
             "attempt.certified_enactment_height_v1()",
             "let mut required_beacon_pulse_slots =",
-            "for pulse_slot in attempt.required_beacon_pulse_slots_v1()",
             "let mut tle_key_session_retention_deadlines =",
             "attempt.tle_key_session_retention_contributions_v1()",
             ".entry(opening_deadline)",
@@ -7003,11 +7872,9 @@ def main() -> int:
             "-> Result<(), String>",
             "self.citizens.view().len() > maximum_citizens",
             "MAX_PARLIAMENT_CITIZENS_V1",
-            "parliament_derived_read_indexes_v1(attempts.iter())?",
             "tle_key_session_selection_intervals_v1(",
             "let reverted_attempts = self.parliament_attempts.block_and_revert()",
             "let reverted_lifecycles = self.tle_key_session_lifecycles.block_and_revert()",
-            "let previous_parliament = parliament_derived_read_indexes_v1(",
             "let previous_tle_key_session_selection_intervals =",
             "let ParliamentDerivedReadIndexesV1 {",
             "self.parliament_timed_ovn_resource_reservations =",
@@ -7019,6 +7886,22 @@ def main() -> int:
             "Ok(())",
         ),
     )
+    # Current and predecessor indexes each take their closure receipts from the
+    # hosted proposal table of the same version as their attempts.
+    rebuilt_code = compact_rust(mask_rust(rebuilt_reservations))
+    require_ordered_once(state_path, "rebuild_governance_read_indexes", rebuilt_code, (
+        "letcurrent_parliament={letattempts=self.parliament_attempts.view();"
+        "lethosted=self.sorafs_authority_proposals.view();"
+        "parliament_derived_read_indexes_v1(attempts.iter(),|content|{hosted.get(content.as_bytes())"
+        ".is_some_and(|r|r.deadline_closure.is_some())})?};",
+        "letreverted_attempts=self.parliament_attempts.block_and_revert();"
+        "letreverted_hosted=self.sorafs_authority_proposals.block_and_revert();",
+        "letprevious_parliament=parliament_derived_read_indexes_v1(reverted_attempts.iter(),"
+        "|content|{reverted_hosted.get(content.as_bytes())"
+        ".is_some_and(|r|r.deadline_closure.is_some())})?;",
+    ))
+    if rebuilt_code.count("parliament_derived_read_indexes_v1(") != 2:
+        raise RuntimeError(f"{state_path}: Parliament derived indexes must be rebuilt exactly twice")
     if rebuilt_reservations.find("parliament_derived_read_indexes_v1(") > rebuilt_reservations.find(
         "self.parliament_timed_ovn_resource_reservations ="
     ):
@@ -7193,7 +8076,7 @@ def main() -> int:
     )
     casting_snapshot = section(
         casting,
-        "pub(crate) fn derive_parliament_timed_ovn_casting_snapshot_v1(",
+        "pub fn derive_parliament_timed_ovn_casting_snapshot_v1(",
         "fn compact_binding_from_world_v1(",
         casting_path,
     )
@@ -7295,6 +8178,7 @@ def main() -> int:
     route_catalog_path = "crates/iroha_torii_shared/src/route_catalog.rs"
     route_catalog = read(route_catalog_path)
     require_retired_parliament_release_exposure()
+    require_anonymous_ballot_public_route()
 
     retired_public_parliament_identifiers = (
         "ParliamentTerm",

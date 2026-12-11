@@ -9,9 +9,14 @@ use super::*;
 #[cfg(test)]
 mod account_history_multisig_tests;
 
+#[cfg(test)]
+mod account_permissions_tests;
+
 mod account_aliases;
 #[cfg(test)]
 mod account_aliases_tests;
+mod roles;
+pub(crate) mod trigger_completions;
 use account_aliases::AccountAliasJoin;
 
 use crate::collections::{self, CollectionError, CollectionSpec, Limits, RowPage, specs};
@@ -48,6 +53,10 @@ pub enum CollectionTarget {
     ContractEvents,
     /// `/v1/repo/agreements`
     RepoAgreements,
+    /// `/v1/roles`
+    Roles,
+    /// `/v1/accounts/{account_id}/roles`
+    AccountRoles(String),
     /// `/v1/accounts/{account_id}/permissions`
     AccountPermissions(String),
     /// `/v1/subscriptions/plans`
@@ -60,6 +69,8 @@ pub enum CollectionTarget {
     Bonds,
     /// `/v1/bonds/{bond_id}/entitlements` (path literal: canonical bond address)
     BondEntitlements(String),
+    /// `/v1/triggers/completed` (operator read of committed trigger completions)
+    TriggerCompletions,
 }
 
 impl CollectionTarget {
@@ -80,12 +91,15 @@ impl CollectionTarget {
             Self::ContractActivity => &specs::CONTRACT_ACTIVITY,
             Self::ContractEvents => &specs::CONTRACT_EVENTS,
             Self::RepoAgreements => &specs::REPO_AGREEMENTS,
+            Self::Roles => &specs::ROLES,
+            Self::AccountRoles(_) => &specs::ACCOUNT_ROLES,
             Self::AccountPermissions(_) => &specs::ACCOUNT_PERMISSIONS,
             Self::SubscriptionPlans => &specs::SUBSCRIPTION_PLANS,
             Self::Subscriptions => &specs::SUBSCRIPTIONS,
             Self::UaidManifests(_) => &specs::UAID_MANIFESTS,
             Self::Bonds => &specs::BONDS,
             Self::BondEntitlements(_) => &specs::BOND_ENTITLEMENTS,
+            Self::TriggerCompletions => &specs::TRIGGER_COMPLETIONS,
         }
     }
 
@@ -98,10 +112,12 @@ impl CollectionTarget {
             | Self::AssetMovements(literal)
             | Self::AccountTransactions(literal)
             | Self::AccountHistory(literal)
+            | Self::AccountRoles(literal)
             | Self::AccountPermissions(literal)
             | Self::UaidManifests(literal)
             | Self::BondEntitlements(literal) => literal,
             Self::Domains
+            | Self::Roles
             | Self::Accounts
             | Self::AssetDefinitions
             | Self::Nfts
@@ -112,7 +128,8 @@ impl CollectionTarget {
             | Self::RepoAgreements
             | Self::SubscriptionPlans
             | Self::Subscriptions
-            | Self::Bonds => "",
+            | Self::Bonds
+            | Self::TriggerCompletions => "",
         }
     }
 
@@ -133,12 +150,15 @@ impl CollectionTarget {
             Self::ContractActivity => ENDPOINT_CONTRACTS_ACTIVITY,
             Self::ContractEvents => ENDPOINT_CONTRACTS_EVENTS,
             Self::RepoAgreements => ENDPOINT_REPO_AGREEMENTS_QUERY,
+            Self::Roles => "/v1/roles",
+            Self::AccountRoles(_) => "/v1/accounts/{account_id}/roles",
             Self::AccountPermissions(_) => ENDPOINT_ACCOUNTS_PERMISSIONS,
             Self::SubscriptionPlans => ENDPOINT_SUBSCRIPTION_PLANS_LIST,
             Self::Subscriptions => ENDPOINT_SUBSCRIPTIONS_LIST,
             Self::UaidManifests(_) => ENDPOINT_SPACE_DIRECTORY_MANIFESTS,
             Self::Bonds => ENDPOINT_BONDS,
             Self::BondEntitlements(_) => ENDPOINT_BOND_ENTITLEMENTS,
+            Self::TriggerCompletions => trigger_completions::ENDPOINT,
         }
     }
 }
@@ -784,12 +804,12 @@ fn execute_prepared_collection_local(
                 (
                     entry_after_cursor(asset_id, after.as_ref(), descending),
                     visibility.allows_asset(&world, asset_id).then(|| {
-                        asset_holder_row(&live_asset_holder_item(
+                        live_asset_holder_row(
                             asset_id,
                             value.as_ref(),
-                            &asset_literal,
+                            (&definition, asset_literal.as_str()),
                             asset_alias.as_ref(),
-                        ))
+                        )
                     }),
                 )
             });
@@ -864,6 +884,11 @@ fn execute_prepared_collection_local(
                 |transaction, position| Some(transaction_row(transaction, position)),
             );
         }
+        CollectionTarget::Roles | CollectionTarget::AccountRoles(_) => {
+            return roles::execute(
+                state, target, query, telemetry, visibility, prepared, limits,
+            );
+        }
         CollectionTarget::AccountPermissions(account_literal) => {
             let (account, _) = parse_account_path_segment_with_state(
                 state,
@@ -877,21 +902,16 @@ fn execute_prepared_collection_local(
             } else {
                 BTreeSet::new()
             };
-            let rows = permissions.iter().map(|permission| {
-                let payload = norito::json::from_str::<Value>(permission.payload().get()).map_err(
-                    |error| conversion_error(format!("invalid permission payload: {error}")),
-                )?;
-                Ok(Map::from_iter([
-                    ("name".to_owned(), Value::from(permission.name().to_owned())),
-                    ("payload".to_owned(), payload),
-                ]))
-            });
-            let mut failure = None;
-            let page = prepared.execute(until_error(rows, &mut failure), limits);
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            page
+            prepared.execute_canonical(
+                specs::ACCOUNT_PERMISSION_FIELDS,
+                permissions
+                    .iter()
+                    .map(|permission| collections::CanonicalRow {
+                        text: permission.name(),
+                        json: permission.payload().get(),
+                    }),
+                limits,
+            )
         }
         CollectionTarget::SubscriptionPlans => {
             let world = state.world_view();
@@ -1050,6 +1070,9 @@ fn execute_prepared_collection_local(
         }
         CollectionTarget::ContractEvents => {
             return contract_emission_page(state, prepared, visibility);
+        }
+        CollectionTarget::TriggerCompletions => {
+            return trigger_completions::page(state, prepared, visibility);
         }
         CollectionTarget::Bonds => {
             let world = state.world_view();
@@ -1519,24 +1542,14 @@ fn contract_emission_page(
                     "rejected output retains contract emissions".into(),
                 ));
             }
+            // A governance block-start row has no execution call and emits no contract event.
+            if output.governance_block_start().is_some() {
+                continue;
+            }
             let execution_hash = output
                 .execution_call_hash(block.hash(), &*block)
                 .map_err(conversion_error)?;
-            let fee_payment = match output {
-                iroha_data_model::block::execution_output::ExecutionOutputV1::Network(network) => {
-                    let entrypoint = block
-                        .network_entrypoint_at(network.input_index as usize)
-                        .ok_or_else(|| {
-                            conversion_error("emission output lost its Network input".into())
-                        })?;
-                    tx_fee_projection(&BorrowedNetworkTransaction {
-                        entrypoint,
-                        entrypoint_hash: entrypoint.hash(),
-                        result: &network.result,
-                    })
-                }
-                _ => None,
-            };
+            let fee_payment = output_fee_projection(&block, output)?;
             for (emission_index, emission) in
                 output.result().contract_events().iter().enumerate().rev()
             {
@@ -1804,9 +1817,25 @@ pub async fn execute_collection_response(
     app: Option<&crate::SharedAppState>,
     state: &Arc<CoreState>,
     target: &CollectionTarget,
+    query: ListQuery,
+    telemetry: &MaybeTelemetry,
+    visibility: &DataspaceReadVisibility,
+) -> Result<Response> {
+    execute_collection_response_retaining(app, state, target, query, telemetry, visibility, ())
+        .await
+}
+
+/// [`execute_collection_response`] whose physical worker also owns `retained` until it
+/// has encoded the page. A read admitted through additional permits passes them here,
+/// so cancelling its HTTP task frees no capacity while the scan is still running.
+pub async fn execute_collection_response_retaining<G: Send + 'static>(
+    app: Option<&crate::SharedAppState>,
+    state: &Arc<CoreState>,
+    target: &CollectionTarget,
     mut query: ListQuery,
     telemetry: &MaybeTelemetry,
     visibility: &DataspaceReadVisibility,
+    retained: G,
 ) -> Result<Response> {
     // Capture task-local custody and geometry before crossing to a physical
     // worker. Cancellation cannot release its backing while execution runs.
@@ -1825,6 +1854,8 @@ pub async fn execute_collection_response(
     let telemetry = telemetry.clone();
     let visibility = visibility.clone();
     run_collection_worker(owner, move |owner| {
+        // Dropped only when this worker returns, after the response is encoded.
+        let _retained = retained;
         canonicalize_collection_query(&state, &target, &mut query, &telemetry)?;
         let prepared = collections::prepare(target.spec(), target.scope(), &query, &limits)?;
         let page = execute_prepared_collection_local(
@@ -2044,20 +2075,58 @@ fn account_asset_row(item: &AccountAssetListItem) -> Map {
     row
 }
 
-fn asset_holder_row(item: &AssetHolderListItem) -> Map {
+/// One live holder row of `asset_id`'s balance partition.
+///
+/// The partition literal is [`AssetId::canonical_literal`],
+/// `<definition>#<account>[#dataspace:<id>]`, whose first two segments are the
+/// row's `asset` and `account_id` texts; when the partition belongs to
+/// `definition` (whose text is `asset`) each identity is therefore rendered
+/// once. Every string owns exactly its length, like the clones this row used
+/// to be built from, so the engine's capacity-based row charges are unchanged.
+fn live_asset_holder_row(
+    asset_id: &AssetId,
+    quantity: &iroha_primitives::numeric::Quantity,
+    (definition, asset): (&AssetDefinitionId, &str),
+    asset_alias: Option<&String>,
+) -> Map {
+    // `AssetId` uniquely keys `(account, definition, scope)`, so one indexed asset entry is
+    // already one holder partition; retaining a second aggregation map cannot combine rows.
+    let account = asset_id.account().to_string();
+    let scope = asset_balance_scope_literal(asset_id.scope());
+    let partition_id = if asset_id.definition() == definition {
+        let suffix = match asset_id.scope() {
+            iroha_data_model::asset::AssetBalanceScope::Global => None,
+            iroha_data_model::asset::AssetBalanceScope::Dataspace(_) => Some(scope.as_str()),
+        };
+        let length = asset.len() + 1 + account.len() + suffix.map_or(0, |text| 1 + text.len());
+        let mut literal = String::with_capacity(length);
+        literal.push_str(asset);
+        literal.push('#');
+        literal.push_str(&account);
+        if let Some(text) = suffix {
+            literal.push('#');
+            literal.push_str(text);
+        }
+        literal
+    } else {
+        exact_text(asset_id.canonical_literal())
+    };
     let mut row = Map::new();
-    row.insert("id".into(), Value::from(item.partition_id.clone()));
-    row.insert("account_id".into(), Value::from(item.canonical_id.clone()));
-    row.insert("asset".into(), Value::from(item.asset.clone()));
+    row.insert("id".into(), Value::from(partition_id));
+    row.insert("account_id".into(), Value::from(exact_text(account)));
+    row.insert("asset".into(), Value::from(asset.to_owned()));
     row.insert(
         "asset_alias".into(),
-        item.asset_alias
-            .as_ref()
-            .map_or(Value::Null, |alias| Value::from(alias.clone())),
+        asset_alias.map_or(Value::Null, |alias| Value::from(alias.clone())),
     );
-    row.insert("scope".into(), Value::from(item.scope.clone()));
-    row.insert("quantity".into(), Value::from(item.quantity.to_string()));
+    row.insert("scope".into(), Value::from(exact_text(scope)));
+    row.insert("quantity".into(), Value::from(quantity.to_string()));
     row
+}
+
+/// `text` owning exactly its length, as a clone of it would.
+fn exact_text(text: String) -> String {
+    text.into_boxed_str().into_string()
 }
 
 /// Bound every account membership, role membership and expanded permission before
@@ -2478,6 +2547,43 @@ mod tests {
         assert!(pool.try_acquire_parts([WORKING as u64]).is_some());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn retained_admission_moves_into_the_collection_worker_until_the_page_is_encoded() {
+        /// Reports the thread that released it.
+        struct Retained(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Retained {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (state, _, _) = fixture();
+        let (released_tx, released_rx) = std::sync::mpsc::channel();
+        let response = execute_collection_response_retaining(
+            None,
+            &state,
+            &CollectionTarget::Domains,
+            ListQuery::new(),
+            &MaybeTelemetry::for_tests(),
+            &DataspaceReadVisibility::all_for_tests(),
+            Retained(released_tx),
+        )
+        .await
+        .expect("standalone page");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let released_on = released_rx
+            .try_recv()
+            .expect("the worker released the guard before its response returned");
+        assert_ne!(
+            released_on,
+            std::thread::current().id(),
+            "the guard is owned by the physical worker, not by the cancellable HTTP task"
+        );
+        assert!(
+            released_rx.try_recv().is_err(),
+            "the guard is released exactly once"
+        );
+    }
+
     #[test]
     fn effective_permissions_charge_empty_role_and_account_memberships() {
         let alice = authority(0xC1);
@@ -2653,6 +2759,114 @@ mod tests {
         let mut rose_ids = rose_ids;
         rose_ids.sort();
         (state, rose, rose_ids)
+    }
+
+    /// The live holder row as it was built before identities were rendered once:
+    /// a formatted list item whose strings were then cloned into the row.
+    fn reference_holder_row(
+        asset_id: &dm::AssetId,
+        quantity: &Quantity,
+        asset: &str,
+        asset_alias: Option<&String>,
+    ) -> Map {
+        let fields = [
+            ("id", asset_id.canonical_literal()),
+            ("account_id", asset_id.account().to_string()),
+            ("asset", asset.to_owned()),
+            ("scope", asset_balance_scope_literal(asset_id.scope())),
+        ];
+        let mut row: Map = fields
+            .iter()
+            .map(|(key, value)| ((*key).into(), Value::from(value.clone())))
+            .collect();
+        row.insert(
+            "asset_alias".into(),
+            asset_alias.map_or(Value::Null, |alias| Value::from(alias.clone())),
+        );
+        row.insert("quantity".into(), Value::from(quantity.to_string()));
+        row
+    }
+
+    #[test]
+    fn live_holder_rows_keep_the_partition_literal_and_exact_string_charges() {
+        let definition = |name: &str| {
+            dm::AssetDefinitionId::derive_from_components(
+                domain_id("holders"),
+                name.parse().unwrap(),
+            )
+        };
+        let (rose, tulip) = (definition("rose"), definition("tulip"));
+        let asset = rose.to_string();
+        let alias = "rose#holders.universal".to_owned();
+        let scoped = |seed, scope| dm::AssetId::with_scope(rose.clone(), authority(seed), scope);
+        for (asset_id, quantity) in [
+            (
+                dm::AssetId::new(rose.clone(), authority(0xE1)),
+                Quantity::from(3_u32),
+            ),
+            (
+                scoped(
+                    0xE2,
+                    iroha_data_model::asset::AssetBalanceScope::Dataspace(DataSpaceId::new(7)),
+                ),
+                "1234.5678".parse().unwrap(),
+            ),
+            (
+                scoped(
+                    0xE3,
+                    iroha_data_model::asset::AssetBalanceScope::Dataspace(DataSpaceId::new(
+                        u64::MAX,
+                    )),
+                ),
+                Quantity::zero(),
+            ),
+            // A partition of another definition keeps its own complete literal.
+            (
+                dm::AssetId::new(tulip.clone(), authority(0xE4)),
+                Quantity::from(9_u32),
+            ),
+        ] {
+            for asset_alias in [None, Some(&alias)] {
+                let row = live_asset_holder_row(
+                    &asset_id,
+                    &quantity,
+                    (&rose, asset.as_str()),
+                    asset_alias,
+                );
+                let reference = reference_holder_row(&asset_id, &quantity, &asset, asset_alias);
+                assert_eq!(
+                    norito::json::to_vec(&row).unwrap(),
+                    norito::json::to_vec(&reference).unwrap()
+                );
+                assert_eq!(
+                    row["id"].as_str(),
+                    Some(asset_id.canonical_literal().as_str())
+                );
+                // The engine charges retained rows by string capacity.
+                for (field, value) in &reference {
+                    if let Value::String(expected) = value {
+                        let Some(Value::String(actual)) = row.get(field) else {
+                            panic!("`{field}` must stay a string");
+                        };
+                        assert_eq!(actual.capacity(), expected.capacity(), "`{field}` charge");
+                    }
+                }
+                assert_eq!(
+                    collections::memory::map_heap_bytes(&row).unwrap(),
+                    collections::memory::map_heap_bytes(&reference).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_text_owns_exactly_its_length() {
+        let mut text = String::with_capacity(64);
+        text.push_str("dataspace:7");
+        let exact = exact_text(text);
+        assert_eq!(exact, "dataspace:7");
+        assert_eq!(exact.capacity(), exact.len());
+        assert_eq!(exact_text(String::new()).capacity(), 0);
     }
 
     #[tokio::test]

@@ -16,6 +16,7 @@ const FORBIDDEN_AUTH_HEADERS = new Set([
   "x-iroha-signature",
   "x-iroha-timestamp-ms",
   "x-iroha-nonce",
+  "x-iroha-public-key",
   "x-iroha-witness",
   "x-iroha-iso-profile",
   "x-iroha-operator-public-key",

@@ -4,6 +4,7 @@ use iroha_core::smartcontracts::ivm::host::CoreHost;
 use iroha_data_model::prelude::*;
 use iroha_model_base::domain::DomainId;
 use ivm::{PointerType, ProgramMetadata};
+use ivm_abi::error::VmTrap;
 use norito::to_bytes;
 fn tlv_envelope(type_id: u16, payload: &[u8]) -> Vec<u8> {
     let mut blob = Vec::with_capacity(2 + 1 + 4 + payload.len() + 32);
@@ -22,12 +23,16 @@ fn domainid_allowed_under_abi_current() {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 1,
+        max_cycles: 0,
         abi_version: 1,
     };
     let mut vm = ivm::IVM::new(10_000);
-    vm.load_program(&meta.encode()).expect("load v1 meta");
+    vm.load_program_for_profile(
+        &meta.encode(),
+        ivm::IvmProfileId::declared(&meta.encode())
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("load v1 meta");
     // Prepare DomainId TLV
     let did: DomainId = DomainId::try_new("wonder", "universal").unwrap();
     let payload = to_bytes(&did).expect("encode DomainId");
@@ -46,12 +51,16 @@ fn unknown_pointer_type_rejected_under_current() {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 1,
+        max_cycles: 0,
         abi_version: 1, // v1
     };
     let mut vm = ivm::IVM::new(10_000);
-    vm.load_program(&meta.encode()).expect("load v1 meta");
+    vm.load_program_for_profile(
+        &meta.encode(),
+        ivm::IvmProfileId::declared(&meta.encode())
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("load v1 meta");
     // Construct a TLV with an unknown type id (0x00FF)
     let payload = b"deadbeef".to_vec();
     let tlv = tlv_envelope(0x00FF, &payload);
@@ -60,5 +69,5 @@ fn unknown_pointer_type_rejected_under_current() {
     let err =
         CoreHost::decode_tlv_typed::<AccountId>(&vm, ivm::Memory::INPUT_START, PointerType::Blob)
             .expect_err("unknown pointer type id must be rejected");
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
 }

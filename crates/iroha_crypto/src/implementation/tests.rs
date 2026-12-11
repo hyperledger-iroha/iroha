@@ -17,7 +17,7 @@ fn all_canonical_capabilities_report_exact_missing_operation_without_allocation(
         ] {
             let expected = match algorithm {
                 Algorithm::Ed25519 | Algorithm::Secp256k1 => true,
-                Algorithm::MlDsa => {
+                Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => {
                     operation == CryptoOperation::ParsePublicKey || cfg!(feature = "pqc")
                 }
                 Algorithm::BlsNormal | Algorithm::BlsSmall => cfg!(feature = "bls"),
@@ -71,7 +71,14 @@ fn missing_backends_preserve_constructor_and_verifier_error_categories() {
             })
         );
         // A raw private test fixture exercises dispatch only, never claims a valid key/proof.
-        let payload = [1; crate::ML_DSA_65_PUBLIC_KEY_BYTES];
+        let payload = vec![
+            1;
+            match algorithm {
+                Algorithm::MlDsa87 => crate::ML_DSA_87_PUBLIC_KEY_BYTES,
+                Algorithm::AigisSig2Sm3 => crate::AIGIS_SIG2_PUBLIC_KEY_BYTES,
+                _ => crate::ML_DSA_65_PUBLIC_KEY_BYTES,
+            }
+        ];
         let key = PublicKey(PublicKeyCompact::new(algorithm, &payload));
         let signature = Signature::from_bytes(&[1; 64]);
         let expected = UnsupportedImplementation {

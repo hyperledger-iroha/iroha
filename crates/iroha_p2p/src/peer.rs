@@ -566,7 +566,7 @@ impl SoranetHandshakeConfig {
                 relay_capabilities: iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES
                     .to_vec(),
                 trust_gossip: true,
-                kem_id: 1,
+                kem_id: MlKemSuite::DEFAULT.kem_id(),
                 sig_id: 1,
                 resume_hash: None,
                 puzzle_params: PuzzleParameters::try_new(
@@ -3952,6 +3952,7 @@ mod run {
         state::{ConnectedFrom, Connecting, Ready},
         *,
     };
+    #[cfg(test)]
     use crate::Priority;
     use crate::network::message::{ClassifyTopic, Topic};
     use iroha_logger::prelude::*;
@@ -3984,11 +3985,13 @@ mod run {
         High,
         Low,
     }
+    #[cfg(test)]
     struct PendingInbound<T: Pload> {
         message: PeerMessage<T>,
         topic: Topic,
         priority: Priority,
     }
+    #[derive(Default)]
     struct InboundDispatchWorkers(Vec<tokio::task::JoinHandle<()>>);
     impl InboundDispatchWorkers {
         fn abort(&self) {
@@ -4037,8 +4040,7 @@ mod run {
         conn_id: ConnectionId,
         peer: Option<Peer>,
         delivery_drain: Option<Arc<InboundDeliveryDrain>>,
-        dispatch_producers: Vec<mpsc::UnboundedSender<PendingInbound<T>>>,
-        dispatch_workers: Option<InboundDispatchWorkers>,
+        dispatch_workers: InboundDispatchWorkers,
         armed: bool,
     }
     impl<T: Pload> PeerTaskTerminationGuard<T> {
@@ -4051,8 +4053,7 @@ mod run {
                 conn_id,
                 peer: None,
                 delivery_drain: None,
-                dispatch_producers: Vec::new(),
-                dispatch_workers: None,
+                dispatch_workers: InboundDispatchWorkers::default(),
                 armed: true,
             }
         }
@@ -4063,15 +4064,6 @@ mod run {
             debug_assert!(self.delivery_drain.is_none());
             self.delivery_drain = Some(delivery_drain);
         }
-        fn set_dispatch_workers(
-            &mut self,
-            dispatch_producers: Vec<mpsc::UnboundedSender<PendingInbound<T>>>,
-            dispatch_workers: InboundDispatchWorkers,
-        ) {
-            debug_assert!(self.dispatch_workers.is_none());
-            self.dispatch_producers = dispatch_producers;
-            self.dispatch_workers = Some(dispatch_workers);
-        }
         fn spawn_cleanup(&mut self) -> tokio::task::JoinHandle<()> {
             debug_assert!(self.armed, "peer termination cleanup is spawned once");
             let service_message_sender = self
@@ -4081,18 +4073,12 @@ mod run {
             let conn_id = self.conn_id;
             let peer = self.peer.take();
             let delivery_drain = self.delivery_drain.take();
-            let dispatch_producers = core::mem::take(&mut self.dispatch_producers);
-            let dispatch_workers = self.dispatch_workers.take();
+            let dispatch_workers = core::mem::take(&mut self.dispatch_workers);
             self.armed = false;
             tokio::spawn(async move {
-                // The peer task's local producer handles are dropped when its
-                // future exits. Drop the cleanup-owned clones before joining so
-                // each worker observes a closed, finite queue and can transfer
-                // every already-admitted item to the actor.
-                drop(dispatch_producers);
-                if let Some(dispatch_workers) = dispatch_workers
-                    && let Err(failures) = dispatch_workers.shutdown().await
-                {
+                // The connection drops the class senders on exit or cancellation.
+                // Join every overflow worker before publishing the producer fence.
+                if let Err(failures) = dispatch_workers.shutdown().await {
                     iroha_logger::error!(
                         conn_id,
                         failures = failures.len(),
@@ -4582,7 +4568,7 @@ mod run {
         let max_encrypted = super::receive_credit::record::encrypted_len::<E>(max_plaintext)?;
         checked_encoded_frame_len::<T, E>(message, max_encrypted)
     }
-    pub(super) fn receive_credit_encode<T: Pload>(
+    pub(crate) fn receive_credit_encode<T: Pload>(
         message: &T,
         output: &mut Vec<u8>,
     ) -> Result<(), Error> {
@@ -5178,7 +5164,7 @@ mod run {
                 let mut guard = PeerTaskTerminationGuard::new(service_tx, conn_id);
                 guard.set_peer(task_peer);
                 guard.set_delivery_drain(task_drain);
-                guard.set_dispatch_workers(vec![pending_tx.clone()], workers);
+                guard.dispatch_workers = workers;
                 pending_tx
                     .send(pending)
                     .expect("queue authenticated reliable delivery");
@@ -5907,6 +5893,9 @@ mod run {
         }
     }
 }
+/// Encode the canonical public address and policy fields used in a peer identity hello.
+/// A separately provisioned observer can pin the exact metadata of its validator.
+pub use state::identity_profile_tail;
 mod state {
     //! Module for peer stages.
     use super::{cryptographer::Cryptographer, *};
@@ -5986,6 +5975,67 @@ mod state {
         pub(super) crypto: HandshakeCryptoMeta,
         pub(super) trust: HandshakeTrustMeta,
     }
+    /// Encode the address, relay role, consensus, confidentiality, cryptography and trust
+    /// fields in their exact identity-hello wire order for an independently implemented peer.
+    #[must_use]
+    pub fn identity_profile_tail(
+        addr: iroha_primitives::addr::SocketAddr,
+        relay: RelayRole,
+        consensus: Option<&ConsensusHandshakeCaps>,
+        confidential: Option<&crate::ConfidentialHandshakeCaps>,
+        crypto: Option<&crate::CryptoHandshakeCaps>,
+        trust_gossip: bool,
+        scion_supported: bool,
+    ) -> Vec<u8> {
+        #[derive(Encode)]
+        struct Tail {
+            addr: iroha_primitives::addr::SocketAddr,
+            relay: RelayRole,
+            consensus: HandshakeConsensusMeta,
+            confidential: HandshakeConfidentialMeta,
+            crypto: HandshakeCryptoMeta,
+            trust: HandshakeTrustMeta,
+        }
+        Tail {
+            addr,
+            relay,
+            consensus: build_consensus_meta(consensus),
+            confidential: build_confidential_meta(confidential),
+            crypto: build_crypto_meta(crypto),
+            trust: build_trust_meta(trust_gossip, scion_supported),
+        }
+        .encode()
+    }
+
+    #[test]
+    fn identity_profile_tail_matches_signed_hello_fields() {
+        let addr = "127.0.0.1:1337"
+            .parse::<iroha_primitives::addr::SocketAddr>()
+            .unwrap();
+        let tail = identity_profile_tail(
+            addr.clone(),
+            RelayRole::Disabled,
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        let hello = HandshakeHello {
+            network_id: super::test_network_id("identity-profile"),
+            public_key: vec![19; 48],
+            signature: vec![23; 96],
+            addr,
+            relay: RelayRole::Disabled,
+            consensus: build_consensus_meta(None),
+            confidential: build_confidential_meta(None),
+            crypto: build_crypto_meta(None),
+            trust: build_trust_meta(true, false),
+        };
+        assert!(hello.encode().ends_with(&tail));
+        assert!(!tail.is_empty());
+    }
+
     fn build_consensus_meta(caps: Option<&ConsensusHandshakeCaps>) -> HandshakeConsensusMeta {
         caps.map_or(
             HandshakeConsensusMeta {
@@ -7610,15 +7660,15 @@ mod handshake_flow {
 }
 #[cfg(test)]
 pub(crate) use run::data_message_wire_len;
-#[cfg(any(test, feature = "test-fixtures"))]
-pub(crate) use run::materialized_data_message_wire_len;
 pub(crate) use run::{checked_data_message_wire_len, data_message_wire_len_from_payload_len};
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) use run::{materialized_data_message_wire_len, receive_credit_encode};
 pub mod message {
     //! Module for peer messages
     use super::*;
     use iroha_model_base::peer::Peer;
-    /// Connection-local count of reliable deliveries which crossed a peer
-    /// dispatch worker but have not yet left their final local consumer.
+    /// Counts deliveries admitted to actor dispatch until their final local
+    /// consumer releases them, including deliveries queued in an overflow worker.
     ///
     /// The peer task closes the producer only after every dispatch worker has
     /// drained.  A network actor may therefore retire the connection's reply

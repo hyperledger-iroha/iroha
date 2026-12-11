@@ -203,7 +203,18 @@ def test_native_filesystem_owner_selects_real_custody_consumers() -> None:
         "iroha_fs", "iroha_contract_deploy", "iroha_deploy",
         "iroha_kagami", "iroha_storage_client",
     } <= set(result.impacted_packages)
-    assert result.lane_packages["foundation"] == ("iroha_fs", "iroha_operation_journal")
+    # Configuration and Windows telemetry custody depend on iroha_fs, and the closure
+    # follows iroha_derive's dev-only iroha_config_base edge into the derive users.
+    # TODO: stop reverse propagation at dev-only edges (the dependant's own tests are
+    # impacted, its library dependants are not); this selection then narrows to
+    # iroha_config_base, iroha_derive, iroha_fs, iroha_operation_journal and iroha_telemetry.
+    assert result.lane_packages["foundation"] == (
+        "build-support", "iroha_config_base", "iroha_crypto", "iroha_derive", "iroha_fhe",
+        "iroha_fs", "iroha_i18n", "iroha_macro", "iroha_measurement", "iroha_model_base",
+        "iroha_operation_journal", "iroha_petal", "iroha_primitives", "iroha_primitives_derive",
+        "iroha_schema", "iroha_schema_derive", "iroha_telemetry", "iroha_version", "mv",
+        "norito", "norito_derive",
+    )
     assert "iroha_storage_client" in result.lane_packages["services"]
     assert "iroha_deploy" in result.lane_packages["node"]
 
@@ -600,8 +611,8 @@ def test_checked_in_external_binary_requirements_are_package_scoped() -> None:
     manifest = rust_ci.load_lane_manifest()
     assert manifest.daemon_packages == ("irohad", "irohad_lib")
     assert manifest.package_binaries == {
-        "integration_tests": ("iroha", "iroha3d", "iroha3d_private_settlement_routes"),
-        "iroha_test_network": ("iroha", "iroha3d", "iroha3d_private_settlement_routes"),
+        "integration_tests": ("iroha", "iroha3d", "iroha3d_private_settlement_routes", "iroha_test_runtime_provider_broker", "kagami", "sorafs_cli"),
+        "iroha_test_network": ("iroha", "iroha3d", "iroha3d_private_settlement_routes", "iroha3d_taira", "iroha_test_runtime_provider_broker", "kagami"),
         "izanami": ("iroha", "iroha3d"),
     }
     assert manifest.consumers["consistency"].binaries == ("iroha", "kagami")
@@ -923,7 +934,7 @@ def test_mixed_foundation_and_network_changes_select_complete_artifact_union(tmp
     assert not result.foundation_only and not result.full
     assert result.deferred_packages == result.deferred_consumers == ()
     assert "irohad" in result.lane_packages["node"]
-    assert result.binaries == ("iroha", "iroha3d", "iroha3d_private_settlement_routes", "kagami")
+    assert result.binaries == ("iroha", "iroha3d", "iroha3d_private_settlement_routes", "iroha3d_taira", "iroha_test_runtime_provider_broker", "kagami", "sorafs_cli")
     assert result.as_dict()["binary_matrix"]["include"] == [
         {"lane": "node", "packages": "iroha_test_network", "package_count": 1},
         {"lane": "integration", "packages": "integration_tests", "package_count": 1},
@@ -1024,6 +1035,31 @@ def test_empty_binary_union_requires_an_explicit_qualified_owner(tmp_path: Path)
         rust_ci.load_lane_manifest(path)
 
 
+def test_publication_cli_artifact_retains_required_feature_owners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Network publication runs the actual orchestrator CLI with all binary features."""
+
+    calls = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> None:
+        calls.append(command)
+        target = Path(command[command.index("--target-dir") + 1]) / "release"
+        target.mkdir(parents=True)
+        (target / "sorafs_cli").write_bytes(b"publication CLI")
+
+    monkeypatch.setattr(rust_ci, "_run", fake_run)
+    output = tmp_path / "artifacts"
+    rust_ci.build_binaries(("sorafs_cli",), output, root=tmp_path)
+    assert calls == [[
+        "cargo", "build", "--locked", "--release", "--target-dir",
+        str(tmp_path / "target/ci-binaries/shipping"),
+        "-p", "sorafs_orchestrator", "--bin", "sorafs_cli", "--features",
+        "sorafs_orchestrator/cli-orchestrator,sorafs_orchestrator/moderation-grpc",
+    ]]
+    assert (output / "sorafs_cli").read_bytes() == b"publication CLI"
+
+
 def test_route_control_artifact_build_and_staging_preserve_shipping_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1050,6 +1086,31 @@ def test_route_control_artifact_build_and_staging_preserve_shipping_identity(
     assert sorted(path.name for path in output.iterdir()) == ["iroha3d", "iroha3d_private_settlement_routes"]
     assert (output / "iroha3d").read_bytes() == b"shipping daemon"
     assert (output / "iroha3d_private_settlement_routes").read_bytes() == b"route-control daemon"
+
+
+def test_taira_beacon_launcher_and_disposable_broker_build_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Build the ordinary launcher and feature-isolated broker from their own targets."""
+
+    calls = []
+
+    def build(command: list[str], **kwargs: Any) -> None:
+        calls.append(command)
+        target = Path(command[command.index("--target-dir") + 1])
+        (target / "release").mkdir(parents=True)
+        (target / "release" / command[command.index("--bin") + 1]).write_text(target.name)
+
+    monkeypatch.setattr(rust_ci, "_run", build)
+    output = tmp_path / "artifacts"
+    broker = "iroha_test_runtime_provider_broker"
+    rust_ci.build_binaries(("iroha3d_taira", broker), output, root=tmp_path)
+    assert [cmd[cmd.index("-p"):] for cmd in calls] == [
+        ["-p", "irohad", "--bin", broker, "--features", "irohad/test-network-disposable-broker"],
+        ["-p", "irohad", "--bin", "iroha3d_taira"],
+    ]
+    assert (output / "iroha3d_taira").read_text() == "shipping"
+    assert (output / broker).read_text() == "disposable-broker"
 
 
 def test_isolated_build_failure_never_publishes_a_partial_binary_bundle(
@@ -1122,9 +1183,12 @@ def test_supported_feature_matrix_preserves_all_current_nonmutation_features() -
     assert "governance" not in inventory["iroha_data_model"]
     assert {"application-model", "transparent_api", "test-fixtures",
             "fault_injection"} <= set(inventory["iroha_data_model"])
-    assert {"iroha-core-tests", "node", "simd", "zk-stark",
+    assert {"iroha-core-tests", "node", "simd", "zk-preverify",
             "test-network-private-settlement-evidence",
             "test-network-parliament-signers"} <= set(inventory["iroha_core"])
+    # Native STARK/FRI verification is compiled into every build: no package has a feature for it.
+    for package in ("iroha_core", "iroha_core_zk", "iroha_core_privacy", "iroha_torii", "irohad_lib"):
+        assert not {"zk-stark", "proofs-stark", "proofs-full"} & set(inventory[package]), package
     assert "sim" in inventory["iroha_sumeragi"]
     assert "test-network-disposable-broker" in inventory["irohad_lib"]
     for command in rust_ci.commands_for_checks(tuple(sorted(inventory)), ("clippy", "doc"),
@@ -1203,11 +1267,30 @@ def test_torii_test_commands_keep_explicit_integration_fixtures(workspace: bool)
         ("iroha_core", "iroha_torii"), ("build", "test"), workspace=workspace,
     )
     assert "--features" not in build
-    assert test[test.index("--features") + 1] == "iroha_torii/test-fixtures"
+    assert test[test.index("--features") + 1] == "iroha_torii/test-fixtures,iroha_core/dev-tools"
     assert ("--workspace" in test) is workspace
     assert "mutation-testing" not in " ".join(test)
-    other, = rust_ci.commands_for_checks(("iroha_core",), ("test",), workspace=workspace)
+    torii, = rust_ci.commands_for_checks(("iroha_torii",), ("test",), workspace=workspace)
+    assert torii[torii.index("--features") + 1] == "iroha_torii/test-fixtures"
+    other, = rust_ci.commands_for_checks(("iroha_data_model",), ("test",), workspace=workspace)
     assert "--features" not in other
+
+
+@pytest.mark.parametrize("workspace", (False, True))
+def test_gated_executable_owners_test_their_dev_tools_targets(workspace: bool) -> None:
+    """Test routes compile `dev-tools` executables whose unit tests live in the binary."""
+
+    build, test = rust_ci.commands_for_checks(
+        ("iroha_core", "iroha_native_source_delivery", "iroha_release_bundle", "iroha_torii"),
+        ("build", "test"), workspace=workspace,
+    )
+    assert "--features" not in build
+    assert test[test.index("--features") + 1] == (
+        "iroha_torii/test-fixtures,iroha_release_bundle/dev-tools,"
+        "iroha_native_source_delivery/dev-tools,iroha_core/dev-tools"
+    )
+    only, = rust_ci.commands_for_checks(("iroha_release_bundle",), ("test",), workspace=workspace)
+    assert only[only.index("--features") + 1] == "iroha_release_bundle/dev-tools"
 
 
 @pytest.mark.parametrize("inventory", ({}, {"iroha_data_model": ("mutation-testing",)},
@@ -1368,3 +1451,176 @@ def test_default_base_prefers_the_configured_branch_then_falls_back(tmp_path: Pa
     assert rust_ci.default_base(tmp_path) == "origin/main"
     git("update-ref", "refs/remotes/origin/next", "HEAD")
     assert rust_ci.default_base(tmp_path) == "origin/next"
+
+
+def test_execution_swap_jobs_preserve_packages_and_supported_features() -> None:
+    """Execution keeps one binary-free owner per package and the complete feature plan."""
+    packages = rust_ci.load_lane_manifest().lanes["execution"]
+    result = rust_ci.Classification(
+        changed_paths=(), changed_packages=packages, impacted_packages=packages,
+        lane_packages={"execution": packages}, full=True, reasons=(),
+    )
+    document = result.as_dict()
+    rows = document["swap_matrix"]["include"]
+    assert {row["lane"] for row in rows} == {
+        "execution-model", "execution-vm", "execution-kagemusha",
+    }
+    assert document["standard_matrix"] == document["binary_matrix"] == {"include": []}
+    assert document["has_swap_rust"] and not document["has_standard_rust"]
+    assert document["has_privacy_rust"] and not document["privacy_compile_unit_budget"]
+    assert document["binary_free_matrix"] == document["matrix"]
+    assert document["matrix"]["include"][0]["packages"].split(",") == list(packages)
+    assert [row["lane"] for row in rows if row["compile_unit_budget"]] == ["execution-model"]
+
+    inventory = rust_ci.workspace_check_features()
+    original = rust_ci.commands_for_checks(packages, rust_ci.CHECK_NAMES, features_by_package=inventory)
+    remaining = document["privacy_packages"].split(",")
+    assert "iroha_core_privacy" in remaining and "fastpq_prover" in remaining
+    commands = [rust_ci.commands_for_checks(remaining, rust_ci.CHECK_NAMES, features_by_package=inventory)]
+    for row in rows:
+        members = row["packages"].split(",")
+        assert row["package_count"] == len(members)
+        commands.append(rust_ci.commands_for_checks(members, rust_ci.CHECK_NAMES, features_by_package=inventory))
+    for initial, *pieces in zip(original, *commands, strict=True):
+        def arguments(cmd, flag):
+            return [value for key, value in zip(cmd, cmd[1:]) if key == flag]
+        for piece in pieces:
+            assert piece[:3] == initial[:3]
+        assert sorted(p for cmd in pieces for p in arguments(cmd, "-p")) == sorted(packages)
+        assert sorted(f for cmd in pieces for group in arguments(cmd, "--features") for f in group.split(",")) == sorted(
+            f for group in arguments(initial, "--features") for f in group.split(",")
+        )
+
+
+@pytest.mark.parametrize("binary_packages", [(), ("iroha_core",), ("ivm",), ("ivm", "iroha_core")])
+def test_swap_routing_preserves_network_ownership_and_focused_guard(binary_packages) -> None:
+    """Split on binary need first, then select exact Core and execution package names."""
+    lanes = {"execution": ("ivm", "new_execution_package"), "node": ("iroha_core", "iroha_core_other")}
+    packages = tuple(package for members in lanes.values() for package in members)
+    result = rust_ci.Classification(
+        changed_paths=(), changed_packages=packages, impacted_packages=packages,
+        lane_packages=lanes, full=False, reasons=(),
+        package_binaries={package: ("iroha3d",) for package in binary_packages},
+    ).as_dict()
+    swap = result["swap_matrix"]["include"]
+    standard = result["standard_matrix"]["include"]
+    network = result["binary_matrix"]["include"]
+    def members(rows):
+        return [p for row in rows for p in row["packages"].split(",")]
+    assert sorted(members(swap) + members(standard) + members(network)) == sorted(packages)
+    assert sorted(members(network)) == sorted(binary_packages)
+    assert ("iroha_core" in members(swap)) == ("iroha_core" not in binary_packages)
+    assert ("iroha_core_other" in members(standard)) == ("iroha_core" in binary_packages)
+    assert next(row for row in swap if "new_execution_package" in row["packages"])["lane"] == "execution"
+    budgets = [row for row in swap if row["compile_unit_budget"]]
+    assert len(budgets) == 1 and budgets[0]["lane"].startswith("execution")
+
+
+def test_privacy_only_keeps_its_original_compile_budget_and_binary_boundary() -> None:
+    """A selected privacy suite and a future binary-consuming route each keep a sole owner."""
+    packages = ("iroha_core_privacy",)
+    selection = dict(changed_paths=(), changed_packages=packages, impacted_packages=packages,
+                     lane_packages={"execution": packages}, full=False, reasons=())
+    privacy = rust_ci.Classification(**selection).as_dict()
+    assert privacy["has_privacy_rust"] and privacy["privacy_compile_unit_budget"]
+    assert not privacy["has_swap_rust"] and not privacy["has_standard_rust"]
+    assert privacy["privacy_packages"] == packages[0]
+    binary = rust_ci.Classification(**selection, package_binaries={packages[0]: ("iroha3d",)}).as_dict()
+    assert not binary["has_privacy_rust"] and not binary["privacy_compile_unit_budget"]
+    assert binary["privacy_packages"] == ""
+    assert binary["binary_matrix"]["include"][0]["packages"] == packages[0]
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "missing", "extra", "duplicate", "omitted", "filter", "wrong-package",
+              "with-auxiliary", "missing-auxiliary", "unexpected-auxiliary"],
+)
+def test_privacy_partitions_require_every_runnable_test_exactly_once(tmp_path: Path, fault: str) -> None:
+    """Exercise the workflow's matrix producer and final gate against missing or narrowed workers."""
+    tool = [sys.executable, "-I", "-S", str(ROOT / "ci/privacy_test_partitions.py")]
+    workers = json.loads(subprocess.check_output(tool, text=True))["include"]
+    count = len(workers)
+    assert count > 1
+    assert workers == [{"index": i, "partition": f"hash:{i}/{count}"} for i in range(1, count + 1)]
+
+    def inventory(index: int | None) -> str:
+        names = {f"test_{i}": {"ignored": False, "filter-match": {"status": "matches"}}
+                 for i in range(1, count + 2)}
+        for i, case in enumerate(names.values(), 1):
+            owner = min(i, count)
+            matches = index is None or index == owner
+            if fault == "duplicate" and i == 1 and index == count:
+                matches = True
+            if fault == "omitted" and i == count + 1 and index == count:
+                matches = False
+            if not matches:
+                case["filter-match"] = {"status": "mismatch", "reason": "partition"}
+        if fault == "filter" and index is None:
+            names["test_1"]["filter-match"] = {"status": "mismatch", "reason": "expression"}
+        names["ignored"] = {"ignored": True, "filter-match": {"status": "mismatch", "reason": "ignored"}}
+        suite = {"status": "listed", "binary-id": "unit", "package-name": "iroha_core_privacy",
+                 "testcases": names}
+        if fault == "wrong-package" and index == 1:
+            suite["package-name"] = "iroha_core"
+        return json.dumps({"test-count": len(names), "rust-suites": {"unit": suite}})
+
+    complete = json.loads(inventory(None))
+    packages = "iroha_core_privacy"
+    auxiliary = {"status": "listed", "binary-id": "integration", "package-name": "iroha_execution_stark",
+                 "testcases": {"proof": {"ignored": False, "filter-match": {"status": "matches"}}}}
+    if fault in ("with-auxiliary", "missing-auxiliary"):
+        packages += ",iroha_execution_stark"
+        complete["rust-suites"]["integration"] = auxiliary
+        complete["test-count"] += 1
+    if fault in ("with-auxiliary", "unexpected-auxiliary"):
+        (tmp_path / "other.json").write_text(json.dumps({
+            "test-count": 1, "rust-suites": {"integration": auxiliary},
+        }), encoding="utf-8")
+    (tmp_path / "complete.json").write_text(json.dumps(complete), encoding="utf-8")
+    if fault in ("none", "with-auxiliary"):
+        plan = subprocess.check_output([*tool, "--plan", str(tmp_path / "complete.json"),
+                                        "--packages", packages], text=True).splitlines()
+        assert plan[0] == ("has_other=true" if fault == "with-auxiliary" else "has_other=false")
+        matrix = json.loads(plan[1].removeprefix("matrix="))["include"]
+        assert matrix == (workers + [{"index": "other", "partition": ""}] if fault == "with-auxiliary" else workers)
+    for worker in workers:
+        index = worker["index"]
+        if fault != "missing" or index != 1:
+            (tmp_path / f"partition-{index}.json").write_text(inventory(index), encoding="utf-8")
+    if fault == "extra":
+        (tmp_path / f"partition-{count + 1}.json").write_text(inventory(1), encoding="utf-8")
+    result = subprocess.run([*tool, "--verify", str(tmp_path), "--packages", packages], capture_output=True, text=True)
+    assert (result.returncode == 0) == (fault in ("none", "with-auxiliary")), result.stderr
+
+
+def test_privacy_workflow_keeps_cargo_targets_and_requires_successful_partitions() -> None:
+    """Keep Cargo's doctests, default-feature binaries, archived execution and required receipt verification."""
+    workflow = (ROOT / ".github/workflows/rust_privacy_tests.yml").read_text(encoding="utf-8")
+    build, rest = workflow.split("\n  tests:\n")
+    workers, verifier = rest.split("\n  verify:\n")
+    assert "if: always() && inputs.compile_unit_budget" in build
+    assert '--packages "$EXECUTION_PACKAGES" --checks clippy,build,doc' in build
+    assert 'ci/privacy_test_partitions.py --build --packages "$EXECUTION_PACKAGES"' in build
+    assert 'ci/privacy_test_partitions.py --plan target/ci/privacy/complete.json' in build
+    assert "name: execution-nextest-archive" in build and "name: privacy-nextest-archive" in build
+    assert workers.count("needs: build") == 1 and "fail-fast: false" in workers
+    assert 'execution-nextest-archive' in workers and 'privacy-nextest-archive' in workers
+    assert '--ignore-default-filter' in workers and '--partition "$PARTITION"' in workers
+    assert '"${ci[@]}" run "${selection[@]}" --extract-to "$GITHUB_WORKSPACE"' in workers
+    assert '--retries 0 --no-tests=fail --no-fail-fast' in workers
+    assert workers.index('"${ci[@]}" run') < workers.index('"${ci[@]}" list') < workers.index('name: privacy-coverage-')
+    assert 'needs: [build, tests]' in verifier and 'if: always()' in verifier
+    assert 'test "$BUILD" = success' in verifier and 'test "$TESTS" = success' in verifier
+    assert 'python3 -I -S ci/privacy_test_partitions.py --verify target/ci/privacy' in verifier
+    assert "continue-on-error:" not in workflow
+
+def test_privacy_workflow_keeps_the_selected_shared_feature_group() -> None:
+    """Keep VM and binary consumers separate while preserving the generic execution selection."""
+    packages = ("fastpq_isi", "iroha_core_privacy", "iroha_fold", "iroha_pasta", "ivm")
+    result = rust_ci.Classification(changed_paths=(), changed_packages=packages, impacted_packages=packages,
+                                    lane_packages={"execution": packages}, full=False, reasons=(),
+                                    package_binaries={"iroha_pasta": ("iroha3d",)}).as_dict()
+    assert result["privacy_packages"] == "fastpq_isi,iroha_core_privacy,iroha_fold"
+    assert result["binary_matrix"]["include"][0]["packages"] == "iroha_pasta"
+    assert [row["packages"] for row in result["swap_matrix"]["include"]] == ["ivm"]
+    assert result["privacy_compile_unit_budget"]

@@ -1,16 +1,15 @@
 //! Core IVM struct implementing the complete Iroha VM v1.1 specification.
 //!
 //! The VM handles instruction decoding, gas accounting, memory safety and
-//! optional zero-knowledge padding exactly as defined by the spec. All opcodes,
-//! including field arithmetic, vector operations and advanced control flow are
-//! supported and `MAXCYCLES` is enforced when a cycle limit is set.
+//! optional zero-knowledge padding exactly as defined by the spec. Every admitted
+//! opcode is a scalar, memory, control-flow or syscall instruction, and `MAXCYCLES`
+//! is enforced when a cycle limit is set.
 //!
-//! This implementation incorporates the updated architecture with 256 tagged
-//! registers and basic hardware feature detection. Vector operations use a
-//! deterministic logical lane count capped by the ABI, with hardware helpers
-//! kept behind byte-identical fallbacks.
+//! The machine has 32 tagged registers. Hardware feature detection selects only
+//! throughput implementations of host-side helpers, behind byte-identical fallbacks.
+use crate::error::VmTrap;
 use crate::{
-    SyscallPolicy,
+    IvmEngine, IvmProfileId, SyscallPolicy,
     contract_return_stack::ContractReturnStack,
     decoder,
     error::{Perm, VMError, VmTrapKind},
@@ -37,10 +36,12 @@ use crate::{
     },
     vector,
     vector::SimdChoice,
-    zk::{self, Constraint, DeltaTraceLog, MemEvent, MemLog},
+    zk::{self, DeltaTraceLog, MemEvent, MemLog},
 };
 #[path = "call_runtime.rs"]
 mod call_runtime;
+#[cfg(test)]
+mod external_host_tests;
 #[cfg(test)]
 mod funded_instruction_tests;
 #[cfg(test)]
@@ -51,22 +52,21 @@ mod literal_table;
 #[path = "execution_packets/runtime.rs"]
 mod native_packets;
 pub(crate) mod register_logging;
+mod run_observers;
+use run_observers::{ObservationSlot, RunObservers};
 mod trace_logging;
 pub(crate) use literal_table::{DecodedLiteral, DecodedLiteralTable, decode_literal_table};
+mod baseline;
+pub use baseline::{BaselineConstraint, VmCycleBudget};
 mod diagnostic;
+mod engine;
+pub(crate) use engine::metering_schedule_hash;
 #[cfg(test)]
 mod snapshot;
+use crate::branch_hint::unlikely;
 use diagnostic::TrapSnapshot;
 use iroha_allocation::AllocationBudget;
-use likely_stable::unlikely;
-#[cfg(feature = "beep")]
-use rodio::{
-    DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink, Player, Source, mixer::Mixer,
-    source::SineWave,
-};
 use sha2::{Digest, Sha256};
-#[cfg(feature = "beep")]
-use std::time::Duration;
 use std::{
     collections::{HashMap, VecDeque},
     panic::AssertUnwindSafe,
@@ -85,28 +85,15 @@ thread_local! {
     static REFUSE_DIAGNOSTIC_SNAPSHOT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REFUSE_CALL_RETURN_RESERVATION_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-/// Upper bound on logical vector length supported by the VM.
-const LOGICAL_VECTOR_MAX: usize = crate::metadata::VECTOR_LENGTH_MAX as usize;
-/// Default logical vector length when not specified by metadata.
-const DEFAULT_VECTOR_LENGTH: usize = 4;
 /// Canonical instruction width for first-release IVM bytecode.
 const WIDE_INSTRUCTION_LEN: u64 = 4;
 /// Number of prepared instruction streams retained outside the decode cache.
 const PREPARED_PROGRAM_CACHE_CAPACITY: usize = 128;
-#[cfg(feature = "beep")]
-fn with_audio_mixer(
-    open_stream: impl FnOnce() -> Result<MixerDeviceSink, DeviceSinkError>,
-    play: impl FnOnce(&Mixer),
-) {
-    if let Ok(stream) = open_stream() {
-        play(stream.mixer());
-    }
-}
 fn require_registered_syscall_metering(
     number: u32,
     metering: Option<SyscallMetering>,
 ) -> Result<SyscallMetering, VMError> {
-    metering.ok_or(VMError::UnknownSyscall(number))
+    metering.ok_or(VMError::Trap(VmTrap::UnknownSyscall(number)))
 }
 fn host_allows_syscall_masked(host: &dyn IVMHost, policy: SyscallPolicy, number: u32) -> bool {
     let _host_logger_mask = zk::RegLoggerGuard::mask();
@@ -128,7 +115,7 @@ fn resolve_syscall_metering(
     // mandatory registry entry is missing.
     host_allows_syscall_masked(host, policy, number)
         .then_some(SyscallMetering::Reserved)
-        .ok_or(VMError::UnknownSyscall(number))
+        .ok_or(VMError::Trap(VmTrap::UnknownSyscall(number)))
 }
 const SYSCALL_ARGS_0: &[usize] = &[];
 const SYSCALL_ARGS_1: &[usize] = &[10];
@@ -147,27 +134,8 @@ struct SavedSyscallOutputRegisters {
 struct HostRegisterLogIsolation {
     invocation_log: zk::SharedRegLog,
     detached_log: zk::SharedRegLog,
-    proof_state_epoch: u64,
-    code_hash: [u8; 32],
-    zk_mode: bool,
 }
 include!(concat!(env!("OUT_DIR"), "/syscall_signatures.rs"));
-fn default_vector_length() -> usize {
-    DEFAULT_VECTOR_LENGTH.clamp(1, LOGICAL_VECTOR_MAX)
-}
-fn setvl_length(raw: usize) -> Result<usize, VMError> {
-    let vl = if raw == 0 { 1 } else { raw };
-    if vl > LOGICAL_VECTOR_MAX {
-        return Err(VMError::InvalidVectorLength { vector_length: vl });
-    }
-    Ok(vl)
-}
-fn validate_vadd64_length(vl: usize) -> Result<(), VMError> {
-    if vl == 0 || !vl.is_multiple_of(2) {
-        return Err(VMError::InvalidVectorLength { vector_length: vl });
-    }
-    Ok(())
-}
 fn isqrt_u64(mut n: u64) -> u64 {
     // Shift to the highest power-of-four <= n.
     let mut bit = 1u64 << 62;
@@ -186,14 +154,32 @@ fn isqrt_u64(mut n: u64) -> u64 {
     }
     res
 }
+/// A zero divisor of a register division.
+const DIVISION_BY_ZERO: VMError = VMError::Trap(VmTrap::NumericFault(
+    crate::numeric::NumericFaultV1::DivisionByZero,
+));
+/// A signed 64-bit register result outside `i64` (`i64::MIN / -1`, `ABS(i64::MIN)`).
+const REGISTER_INTEGER_OVERFLOW: VMError = VMError::Trap(VmTrap::RegisterIntegerOverflow);
 fn checked_div_i64(num: i64, denom: i64) -> Result<i64, VMError> {
-    num.checked_div(denom).ok_or(VMError::AssertionFailed)
+    if denom == 0 {
+        return Err(DIVISION_BY_ZERO);
+    }
+    num.checked_div(denom).ok_or(REGISTER_INTEGER_OVERFLOW)
 }
 fn checked_rem_i64(num: i64, denom: i64) -> Result<i64, VMError> {
-    num.checked_rem(denom).ok_or(VMError::AssertionFailed)
+    if denom == 0 {
+        return Err(DIVISION_BY_ZERO);
+    }
+    num.checked_rem(denom).ok_or(REGISTER_INTEGER_OVERFLOW)
 }
 fn checked_abs_i64(value: i64) -> Result<i64, VMError> {
-    value.checked_abs().ok_or(VMError::AssertionFailed)
+    value.checked_abs().ok_or(REGISTER_INTEGER_OVERFLOW)
+}
+fn checked_div_u64(num: u64, denom: u64) -> Result<u64, VMError> {
+    num.checked_div(denom).ok_or(DIVISION_BY_ZERO)
+}
+fn checked_rem_u64(num: u64, denom: u64) -> Result<u64, VMError> {
+    num.checked_rem(denom).ok_or(DIVISION_BY_ZERO)
 }
 fn div_ceil_i64(num: i64, denom: i64) -> Result<i64, VMError> {
     let q = checked_div_i64(num, denom)?;
@@ -201,7 +187,7 @@ fn div_ceil_i64(num: i64, denom: i64) -> Result<i64, VMError> {
     if r == 0 {
         Ok(q)
     } else if (r > 0 && denom > 0) || (r < 0 && denom < 0) {
-        q.checked_add(1).ok_or(VMError::AssertionFailed)
+        q.checked_add(1).ok_or(REGISTER_INTEGER_OVERFLOW)
     } else {
         Ok(q)
     }
@@ -691,6 +677,20 @@ impl From<IvmConfigBuilder> for IvmBuilder {
         IvmBuilder::from_config_builder(builder)
     }
 }
+/// Reject an unassigned opcode or a set reserved operand bit.
+///
+/// # Errors
+/// Returns [`crate::error::VmTrap::InvalidOpcode`] for an unassigned opcode byte and
+/// [`crate::error::VmTrap::DecodeError`] for a word whose format-reserved bits are set.
+pub(crate) fn validate_instruction_word(word: u32) -> Result<(), VMError> {
+    match instruction::wide::validate_word(word) {
+        Ok(_) => Ok(()),
+        Err(instruction::wide::WordError::InvalidOpcode(op)) => {
+            Err(VMError::Trap(VmTrap::InvalidOpcode(u16::from(op))))
+        }
+        Err(instruction::wide::WordError::ReservedBits) => Err(VMError::Trap(VmTrap::DecodeError)),
+    }
+}
 #[derive(Clone, Copy)]
 struct PreparedOp {
     inst: u32,
@@ -698,19 +698,36 @@ struct PreparedOp {
     base_gas: Option<u64>,
 }
 impl PreparedOp {
-    fn from_decoded(op: &crate::ivm_cache::DecodedOp) -> Result<Self, VMError> {
+    /// Validate and price one decoded word with the rules of `engine`.
+    fn from_decoded(op: &crate::ivm_cache::DecodedOp, engine: IvmEngine) -> Result<Self, VMError> {
         if !op.pc.is_multiple_of(WIDE_INSTRUCTION_LEN) {
-            return Err(VMError::DecodeError);
+            return Err(VMError::Trap(VmTrap::DecodeError));
         }
-        let wide_op = instruction::wide::opcode(op.inst);
-        if !instruction::wide::is_valid_opcode(wide_op) {
-            return Err(VMError::InvalidOpcode((op.inst & 0xFFFF) as u16));
+        match engine {
+            IvmEngine::C10 => {
+                validate_instruction_word(op.inst)?;
+                Ok(Self {
+                    inst: op.inst,
+                    wide_op: instruction::wide::opcode(op.inst),
+                    base_gas: gas::cost_of(op.inst),
+                })
+            }
+            // The baseline admits every assigned opcode byte and reports a rejected word by its
+            // low 16 bits; it has no reserved-bit rule.
+            IvmEngine::Baseline => {
+                let wide_op = ivm_abi::baseline::instruction::wide::opcode(op.inst);
+                if !ivm_abi::baseline::instruction::wide::is_valid_opcode(wide_op) {
+                    return Err(VMError::Trap(VmTrap::InvalidOpcode(
+                        (op.inst & 0xFFFF) as u16,
+                    )));
+                }
+                Ok(Self {
+                    inst: op.inst,
+                    wide_op,
+                    base_gas: gas::baseline::cost_of(op.inst),
+                })
+            }
         }
-        Ok(Self {
-            inst: op.inst,
-            wide_op,
-            base_gas: gas::cost_of(op.inst),
-        })
     }
     fn fetched(&self) -> FetchedOp {
         FetchedOp {
@@ -731,16 +748,17 @@ impl PreparedProgram {
         decoded: &[crate::ivm_cache::DecodedOp],
         instruction_len: usize,
         budget: Option<&AllocationBudget>,
+        engine: IvmEngine,
     ) -> Result<crate::cache_memory::SharedAllocation<PreparedOp>, VMError> {
         let expected_len = decoded.len().saturating_mul(WIDE_INSTRUCTION_LEN as usize);
         if instruction_len != expected_len {
-            return Err(VMError::DecodeError);
+            return Err(VMError::Trap(VmTrap::DecodeError));
         }
         let values = decoded.iter().enumerate().map(|(idx, op)| {
             if op.pc != (idx as u64).saturating_mul(WIDE_INSTRUCTION_LEN) {
-                return Err(VMError::DecodeError);
+                return Err(VMError::Trap(VmTrap::DecodeError));
             }
-            PreparedOp::from_decoded(op)
+            PreparedOp::from_decoded(op, engine)
         });
         match budget {
             Some(budget) => {
@@ -759,11 +777,11 @@ impl PreparedProgram {
     ) -> Result<Self, VMError> {
         let expected_len = ops.len().saturating_mul(WIDE_INSTRUCTION_LEN as usize);
         if instruction_len != expected_len {
-            return Err(VMError::DecodeError);
+            return Err(VMError::Trap(VmTrap::DecodeError));
         }
         let end_pc = first_pc
             .checked_add(instruction_len as u64)
-            .ok_or(VMError::DecodeError)?;
+            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
         Ok(Self {
             first_pc,
             end_pc,
@@ -791,7 +809,9 @@ impl PreparedProgram {
         self.ops.belongs_to(budget)
     }
 }
-type PreparedProgramCacheKey = [u8; 32];
+/// Engine whose rules validated and priced the stream, and the SHA-256 of its code bytes.
+/// The same bytes prepared by two engines are distinct entries.
+type PreparedProgramCacheKey = (IvmEngine, [u8; 32]);
 struct PreparedProgramCache {
     map: HashMap<PreparedProgramCacheKey, crate::cache_memory::SharedAllocation<PreparedOp>>,
     order: VecDeque<PreparedProgramCacheKey>,
@@ -807,31 +827,32 @@ impl PreparedProgramCache {
             bytes: 0,
         }
     }
-    fn key_for(code: &[u8]) -> PreparedProgramCacheKey {
+    fn key_for(code: &[u8], engine: IvmEngine) -> PreparedProgramCacheKey {
         let mut hasher = Sha256::new();
         hasher.update(code);
         let hash = hasher.finalize();
         let mut out = [0u8; 32];
         out.copy_from_slice(&hash);
-        out
+        (engine, out)
     }
     fn get_or_prepare(
         &mut self,
         code: &[u8],
         decoded: &[crate::ivm_cache::DecodedOp],
+        engine: IvmEngine,
     ) -> Result<crate::cache_memory::SharedAllocation<PreparedOp>, VMError> {
         if crate::ivm_cache::cache_limits().capacity == 0
             || crate::cache_memory::memory_stats().limit_bytes == 0
         {
             self.clear_storage();
-            return PreparedProgram::prepare_ops(decoded, code.len(), None);
+            return PreparedProgram::prepare_ops(decoded, code.len(), None, engine);
         }
-        let key = Self::key_for(code);
+        let key = Self::key_for(code, engine);
         if let Some(hit) = self.map.get(&key).cloned() {
             self.touch(key);
             return Ok(hit);
         }
-        let prepared = PreparedProgram::prepare_ops(decoded, code.len(), None)?;
+        let prepared = PreparedProgram::prepare_ops(decoded, code.len(), None, engine)?;
         // Both instruction caches share one allocation-owned byte budget.
         // Evicted borrowers can keep it full; never wait for their execution.
         while !prepared.try_retain() {
@@ -927,9 +948,9 @@ pub(crate) fn validate_indexed_literal_instructions(
         if let Some(expects_i64) = expected {
             let literal = literals
                 .get(instruction::wide::literal_index(op.inst))
-                .ok_or(VMError::InvalidMetadata)?;
+                .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
             if matches!(literal, DecodedLiteral::I64(_)) != expects_i64 {
-                return Err(VMError::InvalidMetadata);
+                return Err(VMError::Trap(VmTrap::InvalidMetadata));
             }
         }
     }
@@ -937,18 +958,20 @@ pub(crate) fn validate_indexed_literal_instructions(
 }
 fn validate_generic_program_syscalls(
     decoded: &[crate::ivm_cache::DecodedOp],
+    engine: IvmEngine,
 ) -> Result<(), VMError> {
     for op in decoded {
-        let number = match instruction::wide::opcode(op.inst) {
-            instruction::wide::system::SCALL => u32::from(instruction::wide::imm8(op.inst) as u8),
-            instruction::wide::system::SYSTEM => crate::encoding::wide::decode_syscallx(op.inst),
-            _ => continue,
+        // The baseline also reaches syscalls through its 8-bit `SCALL` and 24-bit `SYSTEM`.
+        let Some(number) = engine.syscall_number(op.inst) else {
+            continue;
         };
         if !crate::syscalls::is_syscall_allowed(SyscallPolicy::AbiV1, number) {
-            return Err(VMError::UnknownSyscall(number));
+            return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
         if !crate::syscalls::is_generic_program_syscall_allowed(SyscallPolicy::AbiV1, number) {
-            return Err(VMError::GenericSyscallNotAllowed { syscall: number });
+            return Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed {
+                syscall: number,
+            }));
         }
     }
     Ok(())
@@ -959,16 +982,16 @@ fn validate_prepared_instruction_bytes(
 ) -> Result<(), VMError> {
     let (words, remainder) = code.as_chunks::<{ WIDE_INSTRUCTION_LEN as usize }>();
     if !remainder.is_empty() || words.len() != decoded.len() {
-        return Err(VMError::DecodeError);
+        return Err(VMError::Trap(VmTrap::DecodeError));
     }
     for (index, (bytes, op)) in words.iter().zip(decoded).enumerate() {
         let expected_pc = u64::try_from(index)
             .ok()
             .and_then(|index| index.checked_mul(WIDE_INSTRUCTION_LEN))
-            .ok_or(VMError::DecodeError)?;
+            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
         let expected_word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if op.pc != expected_pc || op.inst != expected_word {
-            return Err(VMError::DecodeError);
+            return Err(VMError::Trap(VmTrap::DecodeError));
         }
     }
     Ok(())
@@ -980,6 +1003,7 @@ pub(crate) fn prepare_instruction_stream(
     first_pc: u64,
     literals: &[DecodedLiteral],
     budget: Option<&AllocationBudget>,
+    engine: IvmEngine,
 ) -> Result<PreparedProgram, VMError> {
     // A prepared-cache hit is keyed by code bytes, so validate the caller's
     // decoded stream against those bytes before looking up or sharing any ops.
@@ -987,18 +1011,21 @@ pub(crate) fn prepare_instruction_stream(
     validate_indexed_literal_instructions(decoded, literals)?;
     let prepared_ops = if let Some(budget) = budget {
         // Original State custody never enters the code-only global cache.
-        PreparedProgram::prepare_ops(decoded, code.len(), Some(budget))?
+        PreparedProgram::prepare_ops(decoded, code.len(), Some(budget), engine)?
     } else {
         let mut guard = prepared_program_cache()
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        guard.get_or_prepare(code, decoded)?
+        guard.get_or_prepare(code, decoded, engine)?
     };
     PreparedProgram::from_prepared_ops(prepared_ops, first_pc, code.len())
 }
 struct ProgramLoadImage<'a> {
     code_region: &'a [u8],
     metadata: ProgramMetadata,
+    profile: IvmProfileId,
+    /// Logical vector length a baseline header declared; zero for C10 images.
+    vector_length: u8,
     contract_interface:
         Option<crate::cache_memory::SharedValue<crate::metadata::EmbeddedContractInterfaceV1>>,
     contract_debug: Option<EmbeddedContractDebugInfoV1>,
@@ -1153,125 +1180,9 @@ impl std::fmt::Display for RuntimeTemplateResetError {
     }
 }
 impl std::error::Error for RuntimeTemplateResetError {}
-/// One finite allowance of completed architectural VM cycles shared by a source's runs.
+/// Architectural cycles one completed instruction contributes to a ZK trace.
 ///
-/// This is a non-cloneable owner, not source authentication or a host-work budget.
-/// Each scoped run consumes the same allowance, including nested VMs and ZK padding.
-/// Failed instructions release their pending reservation; previously completed cycles
-/// remain consumed. Dropping this owner closes every retained runtime reference.
-#[derive(Debug)]
-pub struct VmCycleBudget {
-    shared: Arc<SharedVmCycleBudget>,
-}
-#[derive(Debug)]
-struct SharedVmCycleBudget {
-    limit: u64,
-    state: parking_lot::Mutex<VmCycleBudgetState>,
-}
-#[derive(Debug, Default)]
-struct VmCycleBudgetState {
-    consumed: u64,
-    reserved: u64,
-    refused: bool,
-    closed: bool,
-}
-impl VmCycleBudget {
-    /// Create an explicit finite allowance. The caller owns source/policy authentication.
-    pub fn new(limit: std::num::NonZeroU64) -> Self {
-        Self {
-            shared: Arc::new(SharedVmCycleBudget {
-                limit: limit.get(),
-                state: parking_lot::Mutex::new(VmCycleBudgetState::default()),
-            }),
-        }
-    }
-    /// The immutable finite allowance established by the owner.
-    pub fn limit(&self) -> u64 {
-        self.shared.limit
-    }
-    /// Completed architectural cycles, including completed nested execution and ZK padding.
-    pub fn consumed(&self) -> u64 {
-        self.shared.state.lock().consumed
-    }
-    /// Cycles available for another dispatch, excluding active parent reservations.
-    pub fn remaining(&self) -> u64 {
-        let state = self.shared.state.lock();
-        self.shared.limit - state.consumed - state.reserved
-    }
-    /// Whether the owner is open and has no local runtime-ownership fault.
-    ///
-    /// This is independent of deterministic cycle exhaustion.
-    pub fn is_open(&self) -> bool {
-        !self.shared.state.lock().closed
-    }
-    /// Whether any dispatch or padding reservation was refused for lack of cycles.
-    ///
-    /// Exact-fit successful execution has zero remaining cycles without exhaustion.
-    pub fn exhausted(&self) -> bool {
-        self.shared.state.lock().refused
-    }
-}
-impl Drop for VmCycleBudget {
-    fn drop(&mut self) {
-        self.shared.state.lock().closed = true;
-    }
-}
-impl SharedVmCycleBudget {
-    fn ensure_healthy(&self) -> Result<(), VMError> {
-        let state = self.state.lock();
-        if state.closed {
-            Err(VMError::HostUnavailable)
-        } else if state.refused {
-            Err(VMError::ExceededMaxCycles)
-        } else {
-            Ok(())
-        }
-    }
-    fn reserve(&self, cycles: u64) -> Result<VmCycleReservation<'_>, VMError> {
-        let mut state = self.state.lock();
-        if state.closed {
-            return Err(VMError::HostUnavailable);
-        }
-        if state.refused || cycles > self.limit - state.consumed - state.reserved {
-            state.refused = true;
-            return Err(VMError::ExceededMaxCycles);
-        }
-        state.reserved += cycles;
-        Ok(VmCycleReservation {
-            shared: self,
-            cycles,
-            pending: true,
-        })
-    }
-}
-struct VmCycleReservation<'a> {
-    shared: &'a SharedVmCycleBudget,
-    cycles: u64,
-    pending: bool,
-}
-impl VmCycleReservation<'_> {
-    fn complete(mut self, actual: Option<u64>) -> Result<(), VMError> {
-        let mut state = self.shared.state.lock();
-        state.reserved -= self.cycles;
-        self.pending = false;
-        if actual != Some(self.cycles) {
-            // A lifecycle mutation or a new opcode with an unreviewed cycle cost
-            // cannot turn an inaccurate reservation into accepted execution.
-            state.closed = true;
-            return Err(VMError::HostUnavailable);
-        }
-        state.consumed += self.cycles;
-        Ok(())
-    }
-}
-impl Drop for VmCycleReservation<'_> {
-    fn drop(&mut self) {
-        if self.pending {
-            self.shared.state.lock().reserved -= self.cycles;
-        }
-    }
-}
-/// Reservation cost matching the completed-cycle increments in the dispatch table.
+/// Cycles bound only ZK-mode traces (the header `max_cycles`); gas bounds all execution.
 fn completed_instruction_cycles(opcode: u8) -> u64 {
     match opcode {
         instruction::wide::arithmetic::ISQRT => 6,
@@ -1311,12 +1222,9 @@ pub struct IVM {
     argument_decode_prepaid_gas: Option<u64>,
     pub(crate) captured_root_tables: Option<call_runtime::CapturedRootTables>,
     cycles: u64,
-    /// Scoped shared cycle allowance; runtime resets cannot replenish it.
-    active_cycle_budget: Option<Arc<SharedVmCycleBudget>>,
     halted: bool,
     constraint_failed: bool,
     contract_abort_error: Option<CompletedContractAbort>,
-    constraints: zk::ConstraintLog,
     mem_log: MemLog,
     reg_log: Option<zk::SharedRegLog>,
     /// Whether a host callback currently owns `&mut IVM` with a detached
@@ -1326,25 +1234,22 @@ pub struct IVM {
     /// callback. This also gives trace-policy setters an exact TLS identity to
     /// match instead of trusting a sticky boolean after unwinding.
     host_trace_invocation_log: Option<zk::SharedRegLog>,
-    /// Changes whenever proof-facing state is discarded or replaced.
-    ///
-    /// Host callbacks may invoke public VM lifecycle methods. Capturing this
-    /// epoch while the register logger is detached prevents a callback from
-    /// resetting and then reconstructing the same apparent program identity
-    /// before the logger is reattached.
-    proof_state_epoch: u64,
     trace_log: DeltaTraceLog,
     step_log: zk::StepLog,
     trace_mode: TraceMode,
     pc_trace: zk::PcTraceLog,
     delta_trace: zk::DeltaTraceLog,
-    vector_enabled: bool,
     /// Maximum number of 64-bit lanes supported natively by the host CPU.
     max_vector_lanes: usize,
-    /// Current logical vector length for vector operations.
-    vector_length: usize,
     max_cycles: u64,
     metadata: ProgramMetadata,
+    /// Profile (engine and named policy) of the installed image.
+    profile: IvmProfileId,
+    /// Machine state only the baseline engine reads.
+    baseline: baseline::BaselineMachine,
+    /// A partially installed image must never run with mismatched code and policy.
+    /// Only a complete successful load can clear this quarantine; reset cannot.
+    program_image_valid: bool,
     code_hash: [u8; 32],
     contract_interface:
         Option<crate::cache_memory::SharedValue<crate::metadata::EmbeddedContractInterfaceV1>>,
@@ -1411,15 +1316,19 @@ impl IVM {
     /// Create a VM with the default adaptive policy, deferring on local allocation refusal.
     ///
     /// # Errors
-    /// Returns a local execution deferral if the VM memory image or Merkle backing
-    /// cannot be reserved and allocated. This error does not change transaction validity.
+    /// Returns a local execution deferral if the VM memory image or the register
+    /// Merkle backing cannot be reserved and allocated. The memory image's Merkle
+    /// storage is allocated later, by the first root or path request. This error
+    /// does not change transaction validity.
     pub fn try_new(gas_limit: u64) -> Result<Self, VMError> {
         Self::try_new_from_config(IvmConfig::adaptive(gas_limit))
     }
 
     /// Construct a VM with its fixed guest memory image prepaid by a local pool.
     ///
-    /// This funds the fixed image backing, memory and register Merkle nodes.
+    /// This funds the fixed image, dirty-leaf bitmaps and register Merkle backing.
+    /// The first memory root or path request admits its leaf and node storage
+    /// from this same pool.
     /// Root and nested frame initialization bitmaps are admitted before call
     /// entry. Runtime templates, frame-vector growth, and host scratch still
     /// require separate admission.
@@ -1431,6 +1340,27 @@ impl IVM {
     ) -> Result<Self, VMError> {
         Self::try_new_from_config_with_memory_budget(IvmConfig::adaptive(gas_limit), Some(budget))
     }
+    /// Construct a funded VM for an explicitly borrowed execution host.
+    ///
+    /// Guest memory, registers and later program storage use the original `budget`,
+    /// exactly as in [`Self::try_new_with_memory_budget`]. This constructor creates
+    /// no default host or owned syscall dispatcher. Execute through
+    /// [`Self::run_with_host`]; [`Self::run`] refuses with
+    /// [`crate::error::VmDeferral::HostUnavailable`] unless the caller explicitly
+    /// installs an owned host. No host is created on demand.
+    ///
+    /// This grants no profile or execution authority: the caller must still load
+    /// the exact selected profile and supply its admitted host capabilities.
+    ///
+    /// # Errors
+    /// Returns the original local allocation refusal before publishing the VM.
+    pub fn try_new_for_external_host_with_memory_budget(
+        gas_limit: u64,
+        budget: &AllocationBudget,
+    ) -> Result<Self, VMError> {
+        Self::try_new_from_config_with_host(IvmConfig::adaptive(gas_limit), Some(budget), false)
+    }
+
     /// Borrow the original allocation pool for host scratch associated with this VM.
     ///
     /// Hosts must retain each admitted scratch reservation until its owned graph is
@@ -1457,111 +1387,14 @@ impl IVM {
     pub fn new_with_config(config: IvmConfig) -> Self {
         IVM::new_from_config(config)
     }
-    /// First general register index used to hold vector register data.
-    const VECTOR_BASE: usize = 32;
     /// Play a short tune on the default audio device.
     ///
+    /// The tune is synthesized in-process and played with the platform's
+    /// built-in audio player; hosts without a player or audio device skip it.
     /// This function is only available when built with the `beep` feature.
     #[cfg(feature = "beep")]
     pub fn beep_music() {
-        const BPM: u64 = 120;
-        const BEAT_MS: u64 = 60_000 / BPM;
-        #[derive(Clone, Copy)]
-        enum Note {
-            A4,
-            B4,
-            G4,
-            E4,
-            Rest,
-        }
-        impl Note {
-            fn freq(self) -> Option<u32> {
-                match self {
-                    Note::A4 => Some(440),
-                    Note::B4 => Some(494),
-                    Note::G4 => Some(392),
-                    Note::E4 => Some(330),
-                    Note::Rest => None,
-                }
-            }
-        }
-        fn play_element(mixer: &Mixer, note: Note, beats: f32) {
-            let dur_ms = (BEAT_MS as f32 * beats) as u64;
-            if let Some(f) = note.freq() {
-                let sink = Player::connect_new(mixer);
-                let src = SineWave::new(f as f32)
-                    .take_duration(Duration::from_millis(dur_ms))
-                    .amplify(0.20);
-                sink.append(src);
-                sink.sleep_until_end();
-            } else {
-                std::thread::sleep(Duration::from_millis(dur_ms));
-            }
-        }
-        // Japanese song, Kagome-Kagome
-        fn play_kagome(mixer: &Mixer) {
-            let score = vec![
-                (Note::A4, 2.0),
-                (Note::A4, 1.0),
-                (Note::B4, 1.0),
-                (Note::A4, 1.0),
-                (Note::A4, 1.0),
-                (Note::A4, 1.0),
-                (Note::Rest, 1.0),
-                (Note::A4, 1.0),
-                (Note::A4, 0.5),
-                (Note::A4, 0.5),
-                (Note::A4, 1.0),
-                (Note::G4, 0.5),
-                (Note::G4, 0.5),
-                (Note::A4, 1.0),
-                (Note::A4, 0.5),
-                (Note::G4, 0.5),
-                (Note::E4, 1.0),
-                (Note::Rest, 1.0),
-                (Note::A4, 1.0),
-                (Note::G4, 1.0),
-                (Note::A4, 1.0),
-                (Note::G4, 1.0),
-                (Note::A4, 1.0),
-                (Note::A4, 0.5),
-                (Note::G4, 0.5),
-                (Note::E4, 1.0),
-                (Note::Rest, 1.0),
-                (Note::A4, 1.0),
-                (Note::A4, 1.0),
-                (Note::A4, 1.0),
-                (Note::B4, 1.0),
-                (Note::A4, 1.0),
-                (Note::A4, 1.0),
-                (Note::A4, 1.0),
-                (Note::Rest, 1.0),
-                (Note::A4, 1.0),
-                (Note::G4, 0.5),
-                (Note::G4, 0.5),
-                (Note::A4, 1.0),
-                (Note::G4, 0.5),
-                (Note::G4, 0.5),
-                (Note::A4, 1.0),
-                (Note::A4, 1.0),
-                (Note::E4, 1.0),
-                (Note::Rest, 1.0),
-                (Note::A4, 0.5),
-                (Note::A4, 0.5),
-                (Note::A4, 0.5),
-                (Note::A4, 0.5),
-                (Note::A4, 1.0),
-                (Note::B4, 1.0),
-                (Note::A4, 1.5),
-                (Note::G4, 0.5),
-                (Note::A4, 1.0),
-                (Note::Rest, 1.0),
-            ];
-            for (n, b) in score {
-                play_element(mixer, n, b);
-            }
-        }
-        with_audio_mixer(DeviceSinkBuilder::open_default_sink, play_kagome);
+        crate::beep::play_startup_jingle();
     }
     fn startup_banner(
         core_count: usize,
@@ -1626,7 +1459,7 @@ impl IVM {
     fn new_from_config(config: IvmConfig) -> Self {
         Self::try_new_from_config(config).expect("VM construction requires local memory")
     }
-    /// Construct a VM with fallible, allocation-charged memory and Merkle leaves.
+    /// Construct a VM with a fallible, allocation-charged memory image.
     fn try_new_from_config(config: IvmConfig) -> Result<Self, VMError> {
         Self::try_new_from_config_with_memory_budget(config, None)
     }
@@ -1634,6 +1467,14 @@ impl IVM {
     fn try_new_from_config_with_memory_budget(
         config: IvmConfig,
         memory_budget: Option<&AllocationBudget>,
+    ) -> Result<Self, VMError> {
+        Self::try_new_from_config_with_host(config, memory_budget, true)
+    }
+
+    fn try_new_from_config_with_host(
+        config: IvmConfig,
+        memory_budget: Option<&AllocationBudget>,
+        install_default_host: bool,
     ) -> Result<Self, VMError> {
         // Initially allocate memory for a reasonable code size (can be adjusted upon loading).
         let gas_limit = config.gas_limit();
@@ -1683,9 +1524,15 @@ impl IVM {
                 PrivateMemoryRanges::with_memory_budget,
             ),
             pc: 0,
-            host: Some(Box::new(crate::runtime::SyscallDispatcher::new(
-                DefaultHost::new(),
-            ))),
+            // Keep ordinary construction at its original point in the field order.
+            // External-host VMs never construct, drop or lazily replace this graph.
+            host: if install_default_host {
+                Some(Box::new(crate::runtime::SyscallDispatcher::new(
+                    DefaultHost::new(),
+                )))
+            } else {
+                None
+            },
             gas_limit,
             gas_remaining: gas_limit,
             syscall_gas_reserve: 0,
@@ -1694,26 +1541,24 @@ impl IVM {
             argument_decode_prepaid_gas: None,
             captured_root_tables: None,
             cycles: 0,
-            active_cycle_budget: None,
             halted: false,
             constraint_failed: false,
             contract_abort_error: None,
-            constraints: zk::ConstraintLog::default(),
             mem_log: MemLog::default(),
             reg_log: Some(zk::SharedRegLog::try_new(memory_budget)?),
             host_trace_log_detached: false,
             host_trace_invocation_log: None,
-            proof_state_epoch: 0,
             trace_log: DeltaTraceLog::new(memory_budget),
             step_log: zk::StepLog::new(memory_budget),
             trace_mode: TraceMode::Off,
             pc_trace: zk::PcTraceLog::new(memory_budget),
             delta_trace: zk::DeltaTraceLog::new(memory_budget),
-            vector_enabled: false,
             max_vector_lanes,
-            vector_length: default_vector_length(),
             max_cycles: 0,
             metadata: ProgramMetadata::default(),
+            profile: IvmProfileId::C10_ABI_V1,
+            baseline: baseline::BaselineMachine::default(),
+            program_image_valid: true,
             code_hash: [0u8; 32],
             contract_interface: None,
             call_layouts: None,
@@ -1756,8 +1601,8 @@ impl IVM {
     }
     /// Enable or disable zero-knowledge features.
     ///
-    /// When enabled and no explicit cycle limit has been set, the default
-    /// [`zk::MAX_CYCLES`] value is used. Disabling ZK clears the cycle limit.
+    /// Enabling ZK on code without a trace bound installs the default [`zk::MAX_CYCLES`];
+    /// disabling ZK clears the bound, since ordinary execution is bounded by gas alone.
     ///
     /// # Errors
     /// Private-range corruption or exhausted local diagnostic capacity leaves the
@@ -1766,7 +1611,6 @@ impl IVM {
         if !enabled {
             self.scrub_private_state()?;
         }
-        self.proof_state_epoch = self.proof_state_epoch.wrapping_add(1);
         self.zk_mode = enabled;
         if enabled {
             if self.max_cycles == 0 {
@@ -1781,9 +1625,7 @@ impl IVM {
     ///
     /// This does not change ZK-mode execution semantics: ZK opcodes, privacy
     /// tags, assertion handling, max-cycle padding, and gas accounting remain
-    /// active. Disabling this only suppresses proof/telemetry artifacts. A
-    /// change made by a host during execution applies to the next invocation;
-    /// the current invocation keeps the trace policy selected at its start.
+    /// active. An invocation selects its proof and telemetry collection policy at entry.
     pub fn set_zk_trace_enabled(&mut self, enabled: bool) {
         self.zk_trace_enabled = enabled;
         let scoped_invocation_log = zk::scoped_reg_logger();
@@ -1807,12 +1649,11 @@ impl IVM {
     pub fn zk_trace_enabled(&self) -> bool {
         self.zk_trace_enabled
     }
-    /// Set the maximum cycle count used for zero-knowledge padding and enforcement.
+    /// Set the ZK trace bound: the cycle count a ZK-mode run traps at and pads to.
+    ///
+    /// Loading a program installs its header bound, so this is a host/tooling override for raw
+    /// code or tests. Ordinary (non-ZK) execution has no cycle bound; gas alone limits it.
     pub fn set_max_cycles(&mut self, max: u64) {
-        // The active trace shape is fixed at invocation start. A host callback
-        // may configure a later invocation, but it must not silently truncate
-        // or backfill the proof that is currently being collected.
-        self.proof_state_epoch = self.proof_state_epoch.wrapping_add(1);
         self.max_cycles = max;
     }
     /// Load raw code bytes under the default non-ZK, non-vector execution profile.
@@ -1823,12 +1664,13 @@ impl IVM {
         self.last_diagnostic = None;
         self.check_trace_storage_owner()?;
         if code.len() > Memory::HEAP_START as usize {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
+        self.program_image_valid = false;
         self.scrub_private_state()?;
         self.metadata = ProgramMetadata::default();
-        self.vector_enabled = false;
-        self.vector_length = default_vector_length();
+        self.profile = IvmProfileId::C10_ABI_V1;
+        self.baseline.install(self.profile, 0, 0);
         self.max_cycles = 0;
         self.zk_mode = false;
         // Preserve INPUT/STACK contents but reset HEAP/OUTPUT for a clean run.
@@ -1861,6 +1703,7 @@ impl IVM {
         self.cycles = 0;
         self.memory.commit();
         self.memory.mark_template_clean();
+        self.program_image_valid = true;
         Ok(())
     }
     /// Validate the canonical program and its complete static execution policy.
@@ -1875,6 +1718,16 @@ impl IVM {
     pub fn validate_program(program: &[u8]) -> Result<(), VMError> {
         program_load::prepare(program, None)
     }
+    /// Validate under an explicitly selected named ABI V1 host profile.
+    ///
+    /// # Errors
+    /// Preserves the loader's exact protocol rejection or original local resource refusal.
+    pub fn validate_program_for_policy(
+        program: &[u8],
+        policy: SyscallPolicy,
+    ) -> Result<(), VMError> {
+        program_load::prepare_for_policy(program, None, policy)
+    }
 
     /// Load a program (bytecode) into the VM's code memory.
     pub fn load_program(&mut self, program: &[u8]) -> Result<(), VMError> {
@@ -1885,13 +1738,44 @@ impl IVM {
         }
         program_load::prepare(program, Some(self))
     }
+    /// Validate under one explicitly resolved profile, including the frozen baseline profile.
+    ///
+    /// # Errors
+    /// Preserves the profile engine's exact protocol rejection or local resource refusal.
+    pub fn validate_program_for_profile(
+        program: &[u8],
+        profile: IvmProfileId,
+    ) -> Result<(), VMError> {
+        program_load::prepare_for_profile(program, None, profile)
+    }
+    /// Load a program under one explicitly resolved profile, including the frozen baseline
+    /// profile ([`IvmProfileId::BASELINE_ABI_V1`]).
+    ///
+    /// # Errors
+    /// Preserves the profile engine's exact protocol rejection or local resource refusal.
+    pub fn load_program_for_profile(
+        &mut self,
+        program: &[u8],
+        profile: IvmProfileId,
+    ) -> Result<(), VMError> {
+        self.last_diagnostic = None;
+        program_load::prepare_for_profile(program, Some(self), profile)
+    }
+    /// Load a program under one explicitly selected named ABI V1 host profile.
+    /// Root-owned callers must derive the policy from their committed selection.
+    pub fn load_program_for_policy(
+        &mut self,
+        program: &[u8],
+        policy: SyscallPolicy,
+    ) -> Result<(), VMError> {
+        self.last_diagnostic = None;
+        program_load::prepare_for_policy(program, Some(self), policy)
+    }
     /// Load an already validated and prepared contract without reparsing it.
     ///
-    /// The immutable artifact, metadata, literal index, decoded stream, and
-    /// prepared operations share their original owner when it is this VM's pool.
-    /// A funded VM copies diagnostic or foreign-pool instruction and literal indexes
-    /// into its own admitted storage before installation. Code bytes are installed into
-    /// this VM's memory image.
+    /// The VM shares the prepared operations and literal index when they belong to
+    /// its allocation pool. A funded VM copies diagnostic or foreign-pool data
+    /// into its own admitted storage before installing the code bytes in VM memory.
     pub fn load_prepared(&mut self, contract: &PreparedContract) -> Result<(), VMError> {
         self.load_prepared_with_koto_test_capability(contract, false)
     }
@@ -1925,36 +1809,29 @@ impl IVM {
             Some(budget) => contract.literal_table().for_budget(budget)?,
             None => contract.literal_table().clone(),
         };
-        let (decoded, prepared) = if let Some(budget) = self.memory.allocation_budget()
-            && (!contract.decoded().belongs_to(budget)
-                || !contract.prepared_program().belongs_to(budget))
-        {
-            // A code-only cache or another State cannot lend this VM execution
-            // credit. Rebuild only instruction arrays from the admitted image.
-            let code = &contract.artifact()[contract.code_offset()..];
-            let decoded =
-                crate::ivm_cache::IvmCache::decode_stream_with_memory_budget(code, budget)?;
-            let prepared = prepare_instruction_stream(
-                code,
-                decoded.as_ref(),
-                contract.instruction_entry_pc(),
-                literal_table.entries(),
-                Some(budget),
-            )?;
-            (decoded, prepared)
-        } else {
-            (
-                contract.decoded().clone(),
-                contract.prepared_program().clone(),
-            )
+        let prepared = contract.prepared_program();
+        let prepared = match self.memory.allocation_budget() {
+            Some(budget) if !prepared.belongs_to(budget) => PreparedProgram {
+                // The admitted, profile-priced operations are immutable. A foreign
+                // VM must fund its own copy, including the shared control block.
+                ops: crate::cache_memory::SharedAllocation::try_copy_from_slice_with_memory_budget(
+                    &prepared.ops,
+                    budget,
+                )?,
+                first_pc: prepared.first_pc,
+                end_pc: prepared.end_pc,
+            },
+            _ => prepared.clone(),
         };
         self.install_program(ProgramLoadImage {
             code_region: contract.code_region(),
             metadata: contract.metadata().clone(),
+            profile: contract.profile_id(),
+            vector_length: contract.vector_length(),
             contract_interface: Some(contract.shared_contract_interface()),
             contract_debug: None,
             literal_table,
-            predecoded: Some(decoded),
+            predecoded: None,
             prepared: Some(prepared),
             code_hash: contract.code_hash().into(),
             entry_pc: contract.instruction_entry_pc(),
@@ -1965,10 +1842,10 @@ impl IVM {
     fn install_program(&mut self, image: ProgramLoadImage<'_>) -> Result<(), VMError> {
         self.last_diagnostic = None;
         self.check_trace_storage_owner()?;
-        let code_len =
-            u64::try_from(image.code_region.len()).map_err(|_| VMError::InvalidMetadata)?;
+        let code_len = u64::try_from(image.code_region.len())
+            .map_err(|_| VMError::Trap(VmTrap::InvalidMetadata))?;
         if code_len > Memory::HEAP_START || image.entry_pc > code_len {
-            return Err(VMError::InvalidMetadata);
+            return Err(VMError::Trap(VmTrap::InvalidMetadata));
         }
         // Prepare complete type traversal indexes before changing the loaded image.
         // Warm invocations retain these original-pool allocations without reanalysis.
@@ -1979,25 +1856,27 @@ impl IVM {
                 call_runtime::CallLayouts::prepare(interface, self.memory.allocation_budget())
             })
             .transpose()?;
+        // From this point onward a local refusal can leave a partial image.
+        // Keep execution quarantined until code, policy and every owner agree.
+        self.program_image_valid = false;
         self.scrub_private_state()?;
         self.memory.call_frames.clear();
         self.captured_root_tables = None;
         self.call_layouts = call_layouts;
         self.metadata = image.metadata.clone();
+        self.profile = image.profile;
+        self.baseline
+            .install(image.profile, image.metadata.mode, image.vector_length);
         self.contract_interface = image.contract_interface;
         self.contract_debug = image.contract_debug;
         self.literal_table = image.literal_table;
-        self.vector_enabled = image.metadata.mode & crate::metadata::mode::VECTOR != 0;
+        // The C10 header parser requires a nonzero trace bound exactly for ZK programs; a baseline
+        // ZK image without one pads to the default trace length.
         self.max_cycles = image.metadata.max_cycles;
         self.zk_mode = image.metadata.mode & crate::metadata::mode::ZK != 0;
-        if self.zk_mode && self.max_cycles == 0 {
+        if image.profile.engine() == IvmEngine::Baseline && self.zk_mode && self.max_cycles == 0 {
             self.max_cycles = zk::MAX_CYCLES;
         }
-        self.vector_length = if image.metadata.vector_length == 0 {
-            default_vector_length()
-        } else {
-            usize::from(image.metadata.vector_length)
-        };
         // Overlay code while preserving INPUT/STACK contents that may have
         // been preloaded by the host/tests. HEAP/OUTPUT are cleared per load.
         self.predecoded = image.predecoded;
@@ -2022,7 +1901,6 @@ impl IVM {
         self.halted = false;
         self.constraint_failed = false;
         self.contract_abort_error = None;
-        self.constraints = zk::ConstraintLog::default();
         self.mem_log = MemLog::default();
         if let Some(log) = &self.reg_log {
             log.lock().scrub();
@@ -2037,7 +1915,15 @@ impl IVM {
         self.recompute_input_bump_from_memory()?;
         self.memory.commit();
         self.memory.mark_template_clean();
+        self.program_image_valid = true;
         Ok(())
+    }
+    fn ensure_complete_program_image(&self) -> Result<(), VMError> {
+        if self.program_image_valid {
+            Ok(())
+        } else {
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        }
     }
     /// Set the gas limit for execution.
     pub fn set_gas_limit(&mut self, limit: u64) {
@@ -2051,7 +1937,7 @@ impl IVM {
     }
     pub(crate) fn prepay_argument_decode(&mut self, gas: u64) -> Result<(), VMError> {
         if self.argument_decode_prepaid_gas.is_some() || self.captured_root_tables.is_some() {
-            return Err(VMError::DecodeError);
+            return Err(VMError::Trap(VmTrap::DecodeError));
         }
         self.debit_gas(gas)?;
         self.argument_decode_prepaid_gas = Some(gas);
@@ -2065,7 +1951,7 @@ impl IVM {
     }
     pub(crate) fn consume_prepaid_argument_decode(&mut self, gas: u64) -> Result<(), VMError> {
         if !self.argument_decode_is_prepaid(gas) {
-            return Err(VMError::DecodeError);
+            return Err(VMError::Trap(VmTrap::DecodeError));
         }
         self.argument_decode_prepaid_gas = None;
         Ok(())
@@ -2080,12 +1966,14 @@ impl IVM {
             return Ok(());
         }
         if self.contract_return_stack.len() >= MAX_CONTRACT_CALL_DEPTH {
-            return Err(VMError::AssertionFailed);
+            return Err(VMError::Trap(VmTrap::CallDepthExceeded));
         }
         #[cfg(test)]
         if REFUSE_CALL_RETURN_RESERVATION_FOR_TEST.with(|refuse| refuse.replace(false)) {
-            return Err(VMError::ExecutionDeferred(
-                crate::error::ExecutionDeferral::AllocationUnavailable,
+            return Err(VMError::Deferred(
+                crate::error::VmDeferral::ExecutionDeferred(
+                    crate::error::ExecutionDeferral::AllocationUnavailable,
+                ),
             ));
         }
         self.contract_return_stack.preflight_one()
@@ -2111,12 +1999,16 @@ impl IVM {
             self.predecoded_misses += 1;
         }
         if self.prepared_required {
-            return Err(VMError::MemoryAccessViolation {
+            return Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                 addr: self.pc as u32,
                 perm: Perm::EXECUTE,
-            });
+            }));
         }
-        let inst = decoder::decode(&self.memory, self.pc)?;
+        let inst = decoder::decode_guest(&mut self.memory, self.pc)?;
+        if instruction::wide::validate_word(inst) == Err(instruction::wide::WordError::ReservedBits)
+        {
+            return Err(VMError::Trap(VmTrap::DecodeError));
+        }
         let wide_op = instruction::wide::opcode(inst);
         Ok(FetchedOp {
             inst,
@@ -2146,18 +2038,15 @@ impl IVM {
     fn zk_trace_collection_enabled(&self) -> bool {
         zk::scoped_reg_logger_enabled().unwrap_or(self.zk_mode && self.zk_trace_enabled)
     }
+    /// Destination tag of a two-source register operation: private when either source is.
+    ///
+    /// Joining never declassifies a value, so mixing public and private operands is permitted;
+    /// operations whose control flow or trap behavior depends on a value require public
+    /// operands separately ([`Self::zk_require_public_trap_operands`]).
     #[inline]
-    fn zk_match_tags(&self, rs1: usize, rs2: usize) -> Result<Option<bool>, VMError> {
-        if self.zk_mode {
-            let tag_a = self.registers.tag(rs1);
-            let tag_b = self.registers.tag(rs2);
-            if tag_a != tag_b {
-                return Err(VMError::PrivacyViolation);
-            }
-            Ok(Some(tag_a))
-        } else {
-            Ok(None)
-        }
+    fn zk_join_tags(&self, rs1: usize, rs2: usize) -> Option<bool> {
+        self.zk_mode
+            .then(|| self.registers.tag(rs1) || self.registers.tag(rs2))
     }
     /// Reject private operands before an operation whose trap behavior depends on their values. A
     /// private divide-by-zero, failed assertion, or inverse failure would otherwise reveal a
@@ -2169,7 +2058,7 @@ impl IVM {
                 .iter()
                 .any(|&register| self.registers.tag(register))
         {
-            return Err(VMError::PrivacyViolation);
+            return Err(VMError::Trap(VmTrap::PrivacyViolation));
         }
         Ok(())
     }
@@ -2192,7 +2081,7 @@ impl IVM {
         // Every store reaches this: build the error only on overflow.
         match addr.checked_add(len) {
             Some(end) => Ok(addr..end),
-            None => Err(VMError::PrivacyViolation),
+            None => Err(VMError::Trap(VmTrap::PrivacyViolation)),
         }
     }
     /// Return the privacy tag for a scalar memory load.
@@ -2209,16 +2098,18 @@ impl IVM {
         match private_count {
             0 => Ok(false),
             count if count == len => {
-                let end = addr.checked_add(len).ok_or(VMError::PrivacyViolation)?;
+                let end = addr
+                    .checked_add(len)
+                    .ok_or(VMError::Trap(VmTrap::PrivacyViolation))?;
                 if addr < Memory::STACK_START || end > self.memory.stack_top() {
                     // Host-issued private HEAP envelopes are opaque handles.
                     // Guest loads cannot reinterpret their canonical bytes and
                     // bypass the typed commitment boundary.
-                    return Err(VMError::PrivacyViolation);
+                    return Err(VMError::Trap(VmTrap::PrivacyViolation));
                 }
                 Ok(true)
             }
-            _ => Err(VMError::PrivacyViolation),
+            _ => Err(VMError::Trap(VmTrap::PrivacyViolation)),
         }
     }
     /// Reject any non-tag-propagating operation that reads private stack data.
@@ -2230,7 +2121,7 @@ impl IVM {
             .private_memory_bytes
             .intersects(Self::memory_privacy_range(addr, len)?)
         {
-            return Err(VMError::PrivacyViolation);
+            return Err(VMError::Trap(VmTrap::PrivacyViolation));
         }
         Ok(())
     }
@@ -2247,7 +2138,7 @@ impl IVM {
         }
         let range = Self::memory_privacy_range(addr, len)?;
         if range.start < Memory::STACK_START || range.end > self.memory.stack_top() {
-            return Err(VMError::PrivacyViolation);
+            return Err(VMError::Trap(VmTrap::PrivacyViolation));
         }
         Ok(())
     }
@@ -2353,7 +2244,7 @@ impl IVM {
     /// Set the current program counter to a decoded instruction boundary.
     ///
     /// # Errors
-    /// Returns [`VMError::DecodeError`] when `pc` does not refer to a decoded
+    /// Returns [`crate::error::VmTrap::DecodeError`] when `pc` does not refer to a decoded
     /// instruction in the currently loaded program.
     pub fn set_program_counter(&mut self, pc: u64) -> Result<(), VMError> {
         if self.prepared_contains_pc(pc) {
@@ -2365,7 +2256,7 @@ impl IVM {
             self.captured_root_tables = None;
             Ok(())
         } else {
-            Err(VMError::DecodeError)
+            Err(VMError::Trap(VmTrap::DecodeError))
         }
     }
     /// Allocate space in the INPUT region and write the provided TLV bytes.
@@ -2380,9 +2271,9 @@ impl IVM {
         }
         let end = off
             .checked_add(tlv.len() as u64)
-            .ok_or(VMError::MemoryOutOfBounds)?;
+            .ok_or(VMError::Trap(VmTrap::MemoryOutOfBounds))?;
         if end > Memory::INPUT_SIZE {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         self.memory.preload_input(off, tlv)?;
         self.input_bump_next = end;
@@ -2397,7 +2288,7 @@ impl IVM {
     pub fn alloc_host_tlv(&mut self, tlv: &[u8]) -> Result<u64, VMError> {
         match self.alloc_input_tlv(tlv) {
             Ok(ptr) => Ok(ptr),
-            Err(VMError::MemoryOutOfBounds) => {
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds)) => {
                 let addr = self.alloc_heap(tlv.len() as u64)?;
                 self.store_bytes(addr, tlv)?;
                 Ok(addr)
@@ -2411,12 +2302,12 @@ impl IVM {
     /// VM can scrub them before reset, program replacement, or leaving ZK mode.
     pub(crate) fn alloc_host_private_tlv(&mut self, tlv: &[u8]) -> Result<u64, VMError> {
         if !self.zk_mode {
-            return Err(VMError::PrivacyViolation);
+            return Err(VMError::Trap(VmTrap::PrivacyViolation));
         }
-        let len = u64::try_from(tlv.len()).map_err(|_| VMError::OutOfMemory)?;
+        let len = u64::try_from(tlv.len()).map_err(|_| VMError::Trap(VmTrap::OutOfMemory))?;
         let address = Memory::HEAP_START
             .checked_add(self.memory.heap_allocated_len())
-            .ok_or(VMError::OutOfMemory)?;
+            .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
         self.preflight_memory_store_privacy(address, len, true)?;
         let address = self.alloc_heap(len)?;
         self.memory.store_bytes(address, tlv)?;
@@ -2431,14 +2322,14 @@ impl IVM {
     ) -> Result<(), VMError> {
         const ALIGN: u64 = 8;
         for &length in tlv_lengths {
-            let length = u64::try_from(length).map_err(|_| VMError::OutOfMemory)?;
+            let length = u64::try_from(length).map_err(|_| VMError::Trap(VmTrap::OutOfMemory))?;
             let input_start = input_cursor
                 .checked_add(ALIGN - 1)
                 .map(|value| value & !(ALIGN - 1))
-                .ok_or(VMError::OutOfMemory)?;
+                .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
             let input_end = input_start
                 .checked_add(length)
-                .ok_or(VMError::OutOfMemory)?;
+                .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
             if input_end <= Memory::INPUT_SIZE {
                 input_cursor = input_end;
                 continue;
@@ -2446,26 +2337,15 @@ impl IVM {
             let heap_length = length
                 .checked_add(ALIGN - 1)
                 .map(|value| value & !(ALIGN - 1))
-                .ok_or(VMError::OutOfMemory)?;
+                .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
             heap_allocated = heap_allocated
                 .checked_add(heap_length)
-                .ok_or(VMError::OutOfMemory)?;
+                .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
             if heap_allocated > heap_limit {
-                return Err(VMError::OutOfMemory);
+                return Err(VMError::Trap(VmTrap::OutOfMemory));
             }
         }
         Ok(())
-    }
-    /// Prove that a sequence of host TLV allocations can complete atomically
-    /// with the VM's current INPUT cursor and HEAP ownership.
-    ///
-    /// Callers use this before the first allocation so a bounded operation can
-    /// never publish a partial pointer table and then fail for lack of memory.
-    pub(crate) fn preflight_host_tlv_allocations(
-        &self,
-        tlv_lengths: &[usize],
-    ) -> Result<(), VMError> {
-        self.preflight_host_tlv_allocations_with_reserved_heap(tlv_lengths, 0)
     }
     /// Prove that host TLVs and a separate compiler-owned HEAP reservation fit
     /// together before either allocation class mutates the VM.
@@ -2483,9 +2363,9 @@ impl IVM {
             .memory
             .heap_limit()
             .checked_sub(reserved_heap_bytes)
-            .ok_or(VMError::OutOfMemory)?;
+            .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
         if self.memory.heap_allocated_len() > available_heap_limit {
-            return Err(VMError::OutOfMemory);
+            return Err(VMError::Trap(VmTrap::OutOfMemory));
         }
         Self::preflight_host_tlv_allocations_from(
             self.input_bump_next,
@@ -2502,7 +2382,7 @@ impl IVM {
     ) -> Result<(), VMError> {
         let available_heap_limit = Memory::HEAP_SIZE
             .checked_sub(reserved_heap_bytes)
-            .ok_or(VMError::OutOfMemory)?;
+            .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
         Self::preflight_host_tlv_allocations_from(0, 0, available_heap_limit, tlv_lengths)
     }
     /// Require a prospective pointer-ABI envelope range to have public, VM-owned provenance.
@@ -2526,22 +2406,24 @@ impl IVM {
     /// stack-only, while owned pointer-ABI regions exclude the stack, so the
     /// complete privacy check can occur after the corresponding staged debit.
     pub(crate) fn ensure_owned_tlv_range(&self, address: u64, len: u64) -> Result<(), VMError> {
-        let end = address.checked_add(len).ok_or(VMError::NoritoInvalid)?;
+        let end = address
+            .checked_add(len)
+            .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?;
         let in_code = end <= self.memory.code_len() && self.is_validated_literal_pointer(address);
         let in_heap = address >= Memory::HEAP_START
             && end
                 <= Memory::HEAP_START
                     .checked_add(self.memory.heap_allocated_len())
-                    .ok_or(VMError::NoritoInvalid)?;
+                    .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?;
         let in_input = address >= Memory::INPUT_START
             && end
                 <= Memory::INPUT_START
                     .checked_add(Memory::INPUT_SIZE)
-                    .ok_or(VMError::NoritoInvalid)?;
+                    .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?;
         if in_code || in_heap || in_input {
             Ok(())
         } else {
-            Err(VMError::NoritoInvalid)
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
         }
     }
     /// Snapshot one complete opaque private TLV after reserved syscall gas was debited.
@@ -2551,7 +2433,7 @@ impl IVM {
         maximum_envelope: usize,
     ) -> Result<Vec<u8>, VMError> {
         if !self.zk_mode {
-            return Err(VMError::PrivacyViolation);
+            return Err(VMError::Trap(VmTrap::PrivacyViolation));
         }
         const HEADER_BYTES: u64 = 7;
         self.ensure_owned_tlv_range(address, HEADER_BYTES)?;
@@ -2559,27 +2441,33 @@ impl IVM {
             .memory
             .load_region(address, HEADER_BYTES)
             .map_err(|error| {
-                crate::error::preserve_execution_deferral(error, VMError::NoritoInvalid)
+                crate::error::preserve_execution_deferral(
+                    error,
+                    VMError::Trap(VmTrap::NoritoInvalid),
+                )
             })?;
         let payload_len = u32::from_be_bytes([header[3], header[4], header[5], header[6]]) as usize;
         let total = 7usize
             .checked_add(payload_len)
             .and_then(|bytes| bytes.checked_add(iroha_crypto::Hash::LENGTH))
-            .ok_or(VMError::NoritoInvalid)?;
+            .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?;
         if total > maximum_envelope {
-            return Err(VMError::NoritoInvalid);
+            return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
-        let total_u64 = u64::try_from(total).map_err(|_| VMError::NoritoInvalid)?;
+        let total_u64 = u64::try_from(total).map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
         self.ensure_owned_tlv_range(address, total_u64)?;
         let range = Self::memory_privacy_range(address, total_u64)?;
         if self.private_memory_bytes.intersection_len(range) != total_u64 {
-            return Err(VMError::PrivacyViolation);
+            return Err(VMError::Trap(VmTrap::PrivacyViolation));
         }
         self.memory
             .load_region(address, total_u64)
             .map(<[u8]>::to_vec)
             .map_err(|error| {
-                crate::error::preserve_execution_deferral(error, VMError::NoritoInvalid)
+                crate::error::preserve_execution_deferral(
+                    error,
+                    VMError::Trap(VmTrap::NoritoInvalid),
+                )
             })
     }
     /// Require a raw compiler-owned object to fit wholly within allocated HEAP.
@@ -2589,14 +2477,16 @@ impl IVM {
     /// provenance is the successful guest/host heap allocation itself.
     pub fn ensure_owned_heap_range(&self, address: u64, len: u64) -> Result<(), VMError> {
         self.ensure_public_memory(address, len)?;
-        let end = address.checked_add(len).ok_or(VMError::DecodeError)?;
+        let end = address
+            .checked_add(len)
+            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
         let heap_end = Memory::HEAP_START
             .checked_add(self.memory.heap_allocated_len())
-            .ok_or(VMError::DecodeError)?;
+            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
         if address >= Memory::HEAP_START && end <= heap_end {
             Ok(())
         } else {
-            Err(VMError::DecodeError)
+            Err(VMError::Trap(VmTrap::DecodeError))
         }
     }
     /// Return whether `address` is an exact loader-validated literal envelope start.
@@ -2607,10 +2497,11 @@ impl IVM {
             .is_ok()
     }
     fn inspect_owned_public_tlv_header(&self, ptr: u64) -> Result<(u64, u8), VMError> {
-        ptr.checked_add(7).ok_or(VMError::NoritoInvalid)?;
+        ptr.checked_add(7)
+            .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?;
         self.ensure_public_memory(ptr, 7)?;
         let hdr = self.memory.load_region(ptr, 7).map_err(|error| {
-            crate::error::preserve_execution_deferral(error, VMError::NoritoInvalid)
+            crate::error::preserve_execution_deferral(error, VMError::Trap(VmTrap::NoritoInvalid))
         })?;
         let len = u64::from(u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]));
         let total = 7_u64
@@ -2621,8 +2512,9 @@ impl IVM {
                         .expect("digest length always fits u64"),
                 )
             })
-            .ok_or(VMError::NoritoInvalid)?;
-        ptr.checked_add(total).ok_or(VMError::NoritoInvalid)?;
+            .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?;
+        ptr.checked_add(total)
+            .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?;
         // Privacy is a public-boundary invariant, not an owned-region
         // side-effect. Check the complete self-described range before
         // rejecting invalid provenance so stack-shaped envelopes cannot
@@ -2630,44 +2522,6 @@ impl IVM {
         self.ensure_public_memory(ptr, total)?;
         self.ensure_owned_tlv_range(ptr, total)?;
         Ok((len, hdr[2]))
-    }
-    /// Charge the byte-linear portion of a direct signature opcode before
-    /// checksum hashing or cryptographic verification.
-    ///
-    /// All operands are inspected even after a malformed public pointer so a
-    /// later private operand still fails with `PrivacyViolation`. Aliased
-    /// operands are charged independently because validation scans each role.
-    fn preflight_signature_opcode_payloads(&mut self, pointers: [u64; 3]) -> Result<bool, VMError> {
-        let mut payload_lengths = [0_u64; 3];
-        let mut malformed = false;
-        for (index, pointer) in pointers.into_iter().enumerate() {
-            match self.inspect_owned_public_tlv_header(pointer) {
-                Ok((length, version)) => {
-                    if version == 1 {
-                        payload_lengths[index] = length;
-                    } else {
-                        // Version rejection is fixed-header work. It precedes
-                        // checksum hashing, so it must not receive the
-                        // byte-linear surcharge.
-                        malformed = true;
-                    }
-                }
-                Err(VMError::PrivacyViolation) => return Err(VMError::PrivacyViolation),
-                Err(error) if error.execution_deferral().is_some() => return Err(error),
-                Err(_) => malformed = true,
-            }
-        }
-        if malformed {
-            return Ok(false);
-        }
-        let extra_gas = crate::gas::signature_opcode_extra_gas(
-            payload_lengths[0],
-            payload_lengths[1],
-            payload_lengths[2],
-        )
-        .ok_or(VMError::GasCostOverflow)?;
-        self.debit_gas(extra_gas)?;
-        Ok(true)
     }
     /// Validate a pointer-ABI TLV in any owned public region and return its decoded view.
     pub fn validate_tlv(&self, ptr: u64) -> Result<crate::pointer_abi::Tlv<'_>, VMError> {
@@ -2680,9 +2534,9 @@ impl IVM {
                         .expect("digest length always fits u64"),
                 )
             })
-            .ok_or(VMError::NoritoInvalid)?;
+            .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?;
         let envelope = self.memory.load_region(ptr, total).map_err(|error| {
-            crate::error::preserve_execution_deferral(error, VMError::NoritoInvalid)
+            crate::error::preserve_execution_deferral(error, VMError::Trap(VmTrap::NoritoInvalid))
         })?;
         match crate::pointer_abi::validate_tlv_bytes(envelope) {
             Ok(tlv) => {
@@ -2692,36 +2546,23 @@ impl IVM {
                 let disallowed_type =
                     !crate::pointer_abi::is_type_allowed_for_policy(policy, tlv.type_id);
                 if unsupported_abi || disallowed_type {
-                    return Err(VMError::AbiTypeNotAllowed {
+                    return Err(VMError::Trap(VmTrap::AbiTypeNotAllowed {
                         abi: abi_version,
                         type_id: tlv.type_id as u16,
-                    });
+                    }));
                 }
                 Ok(tlv)
             }
             Err(err) => Err(err),
         }
     }
-    /// Validate a public cryptographic operand with a boolean result for malformed TLVs.
-    /// Privacy violations and operational refusals never become verification failures.
-    fn validate_public_crypto_tlv(
-        &self,
-        ptr: u64,
-    ) -> Result<Option<crate::pointer_abi::Tlv<'_>>, VMError> {
-        match self.validate_tlv(ptr) {
-            Ok(tlv) => Ok(Some(tlv)),
-            Err(VMError::PrivacyViolation) => Err(VMError::PrivacyViolation),
-            Err(error) if error.execution_deferral().is_some() => Err(error),
-            Err(_) => Ok(None),
-        }
-    }
     /// Validate a pointer-ABI TLV in the INPUT region and return its decoded view.
     pub fn validate_input_tlv(&self, ptr: u64) -> Result<crate::pointer_abi::Tlv<'_>, VMError> {
         let input_end = Memory::INPUT_START
             .checked_add(Memory::INPUT_SIZE)
-            .ok_or(VMError::NoritoInvalid)?;
+            .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?;
         if !(Memory::INPUT_START..input_end).contains(&ptr) {
-            return Err(VMError::NoritoInvalid);
+            return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
         self.validate_tlv(ptr)
     }
@@ -2737,17 +2578,31 @@ impl IVM {
         out.extend_from_slice(&hash);
         Ok(out)
     }
+    /// Copy a validated public TLV while retaining this VM's original finite memory pool.
+    ///
+    /// # Errors
+    /// Rejects invalid pointers and standalone VMs, or preserves original pool/allocator refusal.
+    pub fn clone_tlv_with_original_memory(
+        &self,
+        ptr: u64,
+    ) -> Result<crate::host::FundedPublicTlv, VMError> {
+        let tlv = self.validate_tlv(ptr)?;
+        let budget = self
+            .allocation_budget()
+            .ok_or(VMError::Trap(crate::error::VmTrap::PermissionDenied))?;
+        crate::host::FundedPublicTlv::from_validated(tlv, budget)
+    }
     /// ABI version extracted from the program header.
     pub fn abi_version(&self) -> u8 {
         self.metadata.abi_version
     }
     /// Effective syscall policy for the currently loaded program.
     ///
-    /// The first release only accepts ABI v1 programs, so loaded programs
-    /// always use the canonical v1 syscall surface.
+    /// Both named policies use ABI V1. The admitted header's exact identity survives
+    /// warm prepared loads and snapshots; no current-root or cache heuristic selects it.
     pub fn syscall_policy(&self) -> SyscallPolicy {
         debug_assert_eq!(self.metadata.abi_version, 1);
-        SyscallPolicy::AbiV1
+        self.profile.policy()
     }
     /// Reset registers, PC and cycles while preserving loaded program and host.
     ///
@@ -2779,7 +2634,6 @@ impl IVM {
         self.halted = false;
         self.constraint_failed = false;
         self.contract_abort_error = None;
-        self.constraints = zk::ConstraintLog::default();
         self.mem_log = MemLog::default();
         if let Some(log) = &self.reg_log {
             log.lock().scrub();
@@ -2800,11 +2654,7 @@ impl IVM {
         self.last_staged_syscall = None;
         self.argument_decode_prepaid_gas = None;
         self.captured_root_tables = None;
-        self.vector_length = if self.metadata.vector_length == 0 {
-            default_vector_length()
-        } else {
-            usize::from(self.metadata.vector_length)
-        };
+        self.baseline.reset();
         Ok(())
     }
     /// Capture the current post-load state as a reusable execution baseline.
@@ -2819,6 +2669,7 @@ impl IVM {
     /// Defers locally if the baseline owns live call frames or any owned
     /// memory/register snapshot cannot be reserved.
     pub fn try_runtime_template(&mut self) -> Result<RuntimeTemplate, VMError> {
+        self.ensure_complete_program_image()?;
         // Exclusive access prevents interior read-log or Merkle-cache growth
         // between the allocation plan and the copy. No caller-supplied pool can
         // substitute equal-looking limits for the original State pool.
@@ -2829,15 +2680,24 @@ impl IVM {
             .map(|budget| {
                 let mut plan =
                     crate::execution_memory::ExecutionMemoryPlan::array::<u8>(owner_bytes)
-                        .map_err(VMError::AllocationDeferred)?;
+                        .map_err(|cause| {
+                            VMError::Deferred(crate::error::VmDeferral::AllocationDeferred(cause))
+                        })?;
                 plan.include_child(self.memory.runtime_template_memory_plan()?)
-                    .map_err(VMError::AllocationDeferred)?;
+                    .map_err(|cause| {
+                        VMError::Deferred(crate::error::VmDeferral::AllocationDeferred(cause))
+                    })?;
                 plan.include_child(self.registers.runtime_template_memory_plan()?)
-                    .map_err(VMError::AllocationDeferred)?;
+                    .map_err(|cause| {
+                        VMError::Deferred(crate::error::VmDeferral::AllocationDeferred(cause))
+                    })?;
                 plan.include_child(self.private_memory_bytes.runtime_template_memory_plan()?)
-                    .map_err(VMError::AllocationDeferred)?;
-                crate::execution_memory::ExecutionMemoryLease::reserve(budget, plan)
-                    .map_err(VMError::AllocationDeferred)
+                    .map_err(|cause| {
+                        VMError::Deferred(crate::error::VmDeferral::AllocationDeferred(cause))
+                    })?;
+                crate::execution_memory::ExecutionMemoryLease::reserve(budget, plan).map_err(
+                    |cause| VMError::Deferred(crate::error::VmDeferral::AllocationDeferred(cause)),
+                )
             })
             .transpose()?;
         let cache_reservation = crate::cache_memory::MemoryReservation::active(owner_bytes);
@@ -2947,17 +2807,17 @@ impl IVM {
     pub fn try_retain_cache_allocations(&mut self) -> bool {
         if self.contract_debug.is_some()
             || self.last_diagnostic.is_some()
-            || !matches!(self.constraints.allocated_bytes(), Ok(0))
             || !matches!(self.mem_log.allocated_bytes(), Ok(0))
             || !matches!(self.trace_log.allocated_bytes(), Ok(0))
             || !matches!(self.step_log.allocated_bytes(), Ok(0))
             || !matches!(self.delta_trace.allocated_bytes(), Ok(0))
             || !matches!(self.pc_trace.allocated_bytes(), Ok(0))
+            || self.baseline.constraints.capacity() != 0
         {
             return false;
         }
         self.host = None;
-        self.active_cycle_budget = None;
+        self.baseline.active_cycle_budget = None;
         self.contract_return_stack.compact_for_cache();
         let Some(log) = self.reg_log.as_ref() else {
             return false;
@@ -3033,10 +2893,10 @@ impl IVM {
     /// VM. Contract results use [`Self::public_call_result_word`]. Non-ZK programs have no private register tags and therefore always pass this check.
     ///
     /// # Errors
-    /// Returns [`VMError::PrivacyViolation`] when `idx` contains a private value in ZK mode.
+    /// Returns [`crate::error::VmTrap::PrivacyViolation`] when `idx` contains a private value in ZK mode.
     pub fn ensure_public_register(&self, idx: usize) -> Result<(), VMError> {
         if self.zk_mode && self.registers.tag(idx) {
-            return Err(VMError::PrivacyViolation);
+            return Err(VMError::Trap(VmTrap::PrivacyViolation));
         }
         Ok(())
     }
@@ -3089,39 +2949,9 @@ impl IVM {
             message: message.map(String::into_boxed_str),
         });
     }
-    /// Get a copy of a vector register (128-bit value as four 32-bit lanes).
-    pub fn vector_register(&self, idx: usize) -> [u32; 4] {
-        let stride = self.vector_length.max(1);
-        let start = Self::VECTOR_BASE + idx * stride;
-        let mut out = [0u32; 4];
-        if start >= 256 {
-            return out;
-        }
-        let lanes = stride.min(4).min(256 - start);
-        for (lane, slot) in out.iter_mut().enumerate().take(lanes) {
-            *slot = self.registers.get(start + lane) as u32;
-        }
-        out
-    }
-    /// Set the contents of a vector register.
-    pub fn set_vector_register(&mut self, idx: usize, values: [u32; 4]) {
-        let stride = self.vector_length.max(1);
-        let start = Self::VECTOR_BASE + idx * stride;
-        if start >= 256 {
-            return;
-        }
-        let lanes = stride.min(4).min(256 - start);
-        for (lane, value) in values.iter().enumerate().take(lanes) {
-            self.registers.set(start + lane, u64::from(*value));
-        }
-    }
     /// Maximum vector lanes supported by hardware.
     pub fn max_vector_lanes(&self) -> usize {
         self.max_vector_lanes
-    }
-    /// Current logical vector length.
-    pub fn vector_length(&self) -> usize {
-        self.vector_length
     }
     /// Replace the host environment used for syscalls.
     pub fn set_host<H: IVMHost + Send + Sync + 'static>(&mut self, host: H) {
@@ -3151,13 +2981,13 @@ impl IVM {
     /// Debit one staged syscall phase immediately before the corresponding work begins.
     ///
     /// If the phase is unaffordable, no gas is deducted for it and the method returns
-    /// [`VMError::SyscallOutOfGas`]. Gas charged by earlier completed phases remains consumed.
+    /// [`crate::error::VmTrap::SyscallOutOfGas`]. Gas charged by earlier completed phases remains consumed.
     ///
     /// # Errors
     ///
-    /// Returns [`VMError::SyscallMeteringModeMismatch`] outside an active
-    /// staged syscall, [`VMError::GasCostOverflow`] on accounting overflow, or
-    /// [`VMError::SyscallOutOfGas`] when the next phase cannot be afforded.
+    /// Returns [`crate::error::VmDeferral::SyscallMeteringModeMismatch`] outside an active
+    /// staged syscall, [`crate::error::VmTrap::GasCostOverflow`] on accounting overflow, or
+    /// [`crate::error::VmTrap::SyscallOutOfGas`] when the next phase cannot be afforded.
     pub fn charge_syscall_stage(
         &mut self,
         phase: SyscallMeteringPhase,
@@ -3167,12 +2997,14 @@ impl IVM {
             .staged_syscall
             .as_ref()
             .map(StagedSyscallContext::syscall)
-            .ok_or(VMError::SyscallMeteringModeMismatch { syscall: 0 })?;
+            .ok_or(VMError::Deferred(
+                crate::error::VmDeferral::SyscallMeteringModeMismatch { syscall: 0 },
+            ))?;
         if self.gas_remaining < gas {
-            return Err(VMError::SyscallOutOfGas {
+            return Err(VMError::Trap(VmTrap::SyscallOutOfGas {
                 syscall,
                 phase: phase.tag(),
-            });
+            }));
         }
         self.staged_syscall
             .as_mut()
@@ -3188,16 +3020,17 @@ impl IVM {
     ///
     /// # Errors
     ///
-    /// Returns [`VMError::SyscallMeteringModeMismatch`] outside an active staged syscall.
+    /// Returns [`crate::error::VmDeferral::SyscallMeteringModeMismatch`] outside an active staged syscall.
     pub fn mark_staged_syscall_recoverable_failure(&mut self) -> Result<(), VMError> {
-        let context = self
-            .staged_syscall
-            .as_mut()
-            .ok_or(VMError::SyscallMeteringModeMismatch { syscall: 0 })?;
+        let context = self.staged_syscall.as_mut().ok_or(VMError::Deferred(
+            crate::error::VmDeferral::SyscallMeteringModeMismatch { syscall: 0 },
+        ))?;
         if context.completion().is_some() {
-            return Err(VMError::SyscallMeteringModeMismatch {
-                syscall: context.syscall(),
-            });
+            return Err(VMError::Deferred(
+                crate::error::VmDeferral::SyscallMeteringModeMismatch {
+                    syscall: context.syscall(),
+                },
+            ));
         }
         context.finish(SyscallCompletion::RecoverableFailure);
         Ok(())
@@ -3241,7 +3074,7 @@ impl IVM {
             .allocation_budget()
             .is_some_and(|original| !original.same_pool(budget))
         {
-            return Err(VMError::HostUnavailable);
+            return Err(crate::error::VmDeferral::HostUnavailable.into());
         }
         budget.with_deferred_refund_notifications(|_| {
             let empty = zk::RegLog::new(self.memory.allocation_budget());
@@ -3249,14 +3082,15 @@ impl IVM {
             let register_log = register_log.as_deref().unwrap_or(&empty);
             let source = zk::DiagnosticTraceSource {
                 registers: zk::DiagnosticRegisterSource::Deltas(&self.trace_log),
-                constraints: &self.constraints.list,
                 memory_events: &self.mem_log.events,
                 register_events: register_log.as_slice(),
                 steps: self.step_log.as_slice(),
             };
             let plan = source.allocation_plan()?;
             let mut parent = crate::execution_memory::ExecutionMemoryLease::reserve(budget, plan)
-                .map_err(VMError::AllocationDeferred)?;
+                .map_err(|cause| {
+                VMError::Deferred(crate::error::VmDeferral::AllocationDeferred(cause))
+            })?;
             source.try_snapshot_from_parent(&mut parent)
         })
     }
@@ -3283,33 +3117,6 @@ impl IVM {
                 hasher.update((*index as u64).to_le_bytes());
                 hasher.update(value.to_le_bytes());
                 hasher.update([u8::from(*tag)]);
-            }
-        }
-        Self::finish_digest(hasher)
-    }
-    fn hash_constraints(constraints: &[Constraint]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(b"ivm-summary:constraints:v1");
-        hasher.update((constraints.len() as u64).to_le_bytes());
-        for constraint in constraints {
-            match *constraint {
-                Constraint::Zero { reg, cycle } => {
-                    hasher.update([0]);
-                    hasher.update((reg as u64).to_le_bytes());
-                    hasher.update(cycle.to_le_bytes());
-                }
-                Constraint::Eq { reg1, reg2, cycle } => {
-                    hasher.update([1]);
-                    hasher.update((reg1 as u64).to_le_bytes());
-                    hasher.update((reg2 as u64).to_le_bytes());
-                    hasher.update(cycle.to_le_bytes());
-                }
-                Constraint::Range { reg, bits, cycle } => {
-                    hasher.update([2]);
-                    hasher.update((reg as u64).to_le_bytes());
-                    hasher.update([bits]);
-                    hasher.update(cycle.to_le_bytes());
-                }
             }
         }
         Self::finish_digest(hasher)
@@ -3415,7 +3222,6 @@ impl IVM {
             .unwrap_or(u64::MAX)
             .saturating_add(u64::try_from(self.delta_trace.len()).unwrap_or(u64::MAX))
             .saturating_add(u64::try_from(self.trace_log.len()).unwrap_or(u64::MAX))
-            .saturating_add(u64::try_from(self.constraints.list.len()).unwrap_or(u64::MAX))
             .saturating_add(u64::try_from(self.mem_log.events.len()).unwrap_or(u64::MAX))
             .saturating_add(
                 u64::try_from(
@@ -3431,7 +3237,14 @@ impl IVM {
     ///
     /// The returned hashes are not an independently verifiable proof or an
     /// authenticated attestation of execution.
-    pub fn execution_summary(&mut self) -> ExecutionSummary {
+    ///
+    /// # Errors
+    /// Defers locally when the memory root is requested for the first time and
+    /// its Merkle storage cannot be allocated. Nothing else here can fail.
+    pub fn execution_summary(&mut self) -> Result<ExecutionSummary, VMError> {
+        // Ordinary execution never reads a memory root, so this request may be
+        // the one that allocates and hashes the image's Merkle storage.
+        let final_memory_root = *self.memory.root()?.as_ref();
         let register_log = self.proof_register_log_handle();
         let empty = zk::RegLog::new(self.memory.allocation_budget());
         let register_log = register_log.as_ref().map(zk::SharedRegLog::lock);
@@ -3442,16 +3255,15 @@ impl IVM {
         output_hasher.update((output.len() as u64).to_le_bytes());
         output_hasher.update(output);
         let gas_remaining = self.remaining_gas();
-        ExecutionSummary {
+        Ok(ExecutionSummary {
             version: EXECUTION_SUMMARY_VERSION_V1,
             code_hash: self.code_hash,
             final_register_root: self.register_root(),
-            final_memory_root: *self.memory.current_root().as_ref(),
+            final_memory_root,
             output_hash: Self::finish_digest(output_hasher),
             pc_trace_hash: Self::hash_pc_trace(self.pc_trace.as_slice()),
             delta_trace_hash: Self::hash_delta_trace(&self.delta_trace),
             register_trace_hash: Self::hash_delta_trace(&self.trace_log),
-            constraint_hash: Self::hash_constraints(&self.constraints.list),
             memory_log_hash: Self::hash_memory_log(&self.mem_log.events),
             register_log_hash: Self::hash_register_log(register_log.as_slice()),
             step_log_hash: Self::hash_step_log(self.step_log.as_slice()),
@@ -3462,24 +3274,26 @@ impl IVM {
             pc_trace_len: self.pc_trace.as_slice().len() as u64,
             delta_trace_len: self.delta_trace.len() as u64,
             register_trace_len: self.trace_log.len() as u64,
-            constraint_len: self.constraints.list.len() as u64,
             memory_log_len: self.mem_log.events.len() as u64,
             register_log_len: register_log.as_slice().len() as u64,
             step_log_len: self.step_log.as_slice().len() as u64,
             zk_mode: self.zk_mode,
             halted: self.halted,
-            constraint_failed: self.constraint_failed,
-        }
+        })
     }
     /// Get the Merkle root of the register file.
+    ///
+    /// A baseline image commits all 256 registers; a C10 image commits its 32.
     pub fn register_root(&self) -> [u8; 32] {
-        *self.registers.merkle_root().as_ref()
+        match self.engine() {
+            IvmEngine::C10 => *self.registers.merkle_root().as_ref(),
+            IvmEngine::Baseline => *self.registers.baseline_merkle_root().as_ref(),
+        }
     }
     pub fn trace_mode(&self) -> TraceMode {
         self.trace_mode
     }
     pub fn set_trace_mode(&mut self, mode: TraceMode) {
-        self.proof_state_epoch = self.proof_state_epoch.wrapping_add(1);
         self.trace_mode = mode;
         self.pc_trace.clear();
         self.delta_trace.scrub();
@@ -3502,14 +3316,10 @@ impl IVM {
     pub fn step_log(&self) -> &[zk::StepEntry] {
         self.step_log.as_slice()
     }
-    /// Access constraints logged during execution.
-    pub fn constraints(&self) -> &[Constraint] {
-        &self.constraints.list
-    }
     #[inline]
     pub(crate) fn debit_gas(&mut self, gas: u64) -> Result<(), VMError> {
         if unlikely(self.gas_remaining < gas) {
-            return Err(VMError::OutOfGas);
+            return Err(VMError::Trap(VmTrap::OutOfGas));
         }
         if let Some(recorder) = &mut self.native_packets {
             recorder.gas_debit(self.gas_remaining, gas)?;
@@ -3518,21 +3328,21 @@ impl IVM {
         Ok(())
     }
     #[inline]
-    fn validate_syscall_privacy(&self, number: u32) -> Result<(), VMError> {
+    pub(crate) fn validate_syscall_privacy(&self, number: u32) -> Result<(), VMError> {
         if matches!(
             number,
             crate::syscalls::SYSCALL_GET_PRIVATE_INPUT
                 | crate::syscalls::SYSCALL_PRIVATE_NUMERIC_VALCOM
         ) && !self.zk_mode
         {
-            return Err(VMError::PrivacyViolation);
+            return Err(VMError::Trap(VmTrap::PrivacyViolation));
         }
         if number == crate::syscalls::SYSCALL_PRIVATE_NUMERIC_VALCOM {
             // This is the sole host boundary allowed to consume opaque typed
             // private numeric pointers. Exact pointer and canonical payload
             // validation happens after the reserved quote is debited.
             if !self.registers.tag(10) || !self.registers.tag(11) {
-                return Err(VMError::PrivacyViolation);
+                return Err(VMError::Trap(VmTrap::PrivacyViolation));
             }
             return Ok(());
         }
@@ -3541,7 +3351,7 @@ impl IVM {
                 if self.registers.tag(register)
                     || self.syscall_argument_references_private_memory(self.registers.get(register))
                 {
-                    return Err(VMError::PrivacyViolation);
+                    return Err(VMError::Trap(VmTrap::PrivacyViolation));
                 }
             }
         }
@@ -3597,7 +3407,7 @@ impl IVM {
         }
         for &register in syscall_public_output_registers(number) {
             if self.registers.tag(register) {
-                return Err(VMError::PrivacyViolation);
+                return Err(VMError::Trap(VmTrap::PrivacyViolation));
             }
         }
         Ok(())
@@ -3617,15 +3427,18 @@ impl IVM {
         number: u32,
         prepared_log: Option<&register_logging::PreparedHostRegisterLog>,
     ) -> Result<(), VMError> {
+        self.ensure_complete_program_image()?;
         if crate::syscalls::is_koto_test_syscall(number) && !self.allow_koto_test_syscalls {
-            return Err(VMError::UnknownSyscall(number));
+            return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
         if self.contract_interface.is_none() {
             let policy = self.syscall_policy();
             if crate::syscalls::is_syscall_allowed(policy, number)
                 && !crate::syscalls::is_generic_program_syscall_allowed(policy, number)
             {
-                return Err(VMError::GenericSyscallNotAllowed { syscall: number });
+                return Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed {
+                    syscall: number,
+                }));
             }
         }
         let metering = resolve_syscall_metering(host, self.syscall_policy(), number)?;
@@ -3660,7 +3473,7 @@ impl IVM {
             // Mask the invocation logger so those accesses cannot contaminate
             // or disclose values through this VM's proof log.
             let _host_logger_mask = zk::RegLoggerGuard::mask();
-            host.prepare_syscall(number, self)
+            host.prepare_syscall(number, self.syscall_quote())
         })) {
             Ok(prepared) => prepared,
             Err(payload) => {
@@ -3672,7 +3485,11 @@ impl IVM {
                 std::panic::resume_unwind(payload);
             }
         };
-        self.restore_host_register_log(prepare_isolation)?;
+        if let Err(restore) = self.restore_host_register_log(prepare_isolation) {
+            return Err(register_logging::first_local_host_refusal(
+                prepared, restore,
+            ));
+        }
         let quoted = match prepared {
             Ok(quoted) => quoted,
             Err(error) => {
@@ -3718,9 +3535,12 @@ impl IVM {
                 self.record_host_register_changes(&register_values_before, &register_tags_before);
             }
             Ok(false) => {}
-            Err(error) => {
+            Err(restore) => {
                 self.syscall_gas_reserve = 0;
-                return Err(error);
+                return Err(register_logging::first_local_host_refusal(
+                    host_result,
+                    restore,
+                ));
             }
         }
         let (actual, outcome) = match host_result {
@@ -3738,7 +3558,9 @@ impl IVM {
         self.syscall_gas_reserve = 0;
         if actual > quoted {
             self.gas_remaining = 0;
-            return Err(VMError::SyscallGasQuoteExceeded { quoted, actual });
+            return Err(
+                crate::error::VmDeferral::SyscallGasQuoteExceeded { quoted, actual }.into(),
+            );
         }
         self.gas_remaining = self
             .gas_remaining
@@ -3758,21 +3580,21 @@ impl IVM {
     ) -> Result<(), VMError> {
         debug_assert_eq!(self.syscall_gas_reserve, 0);
         if self.staged_syscall.is_some() {
-            return Err(VMError::SyscallMeteringModeMismatch { syscall: number });
+            return Err(
+                crate::error::VmDeferral::SyscallMeteringModeMismatch { syscall: number }.into(),
+            );
         }
         self.staged_syscall = Some(StagedSyscallContext::new(number));
         if let Err(error) =
             self.charge_syscall_stage(SyscallMeteringPhase::Entry, STAGED_SYSCALL_ENTRY_GAS)
         {
-            self.finish_staged_syscall(SyscallCompletion::Trap);
-            return Err(error);
+            return Err(self.abort_staged_syscall(error));
         }
         // Privacy validation is bounded syscall-entry work. Debit the entry
         // phase first so a private or stack-backed pointer cannot trigger even
         // that validation for free or take precedence over entry-phase OOG.
         if let Err(error) = self.validate_syscall_privacy(number) {
-            self.finish_staged_syscall(SyscallCompletion::Trap);
-            return Err(error);
+            return Err(self.abort_staged_syscall(error));
         }
         self.sanitize_syscall_output_privacy(number);
         let register_values_before = self.registers.snapshot();
@@ -3780,8 +3602,7 @@ impl IVM {
         let syscall_isolation = match self.isolate_host_register_log(prepared_log) {
             Ok(isolation) => isolation,
             Err(error) => {
-                self.finish_staged_syscall(SyscallCompletion::Trap);
-                return Err(error);
+                return Err(self.abort_staged_syscall(error));
             }
         };
         let host_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3790,7 +3611,7 @@ impl IVM {
         })) {
             Ok(host_result) => host_result,
             Err(payload) => {
-                self.finish_staged_syscall(SyscallCompletion::Trap);
+                self.staged_syscall = None;
                 self.abort_host_register_log_isolation(syscall_isolation);
                 std::panic::resume_unwind(payload);
             }
@@ -3800,9 +3621,9 @@ impl IVM {
                 self.record_host_register_changes(&register_values_before, &register_tags_before);
             }
             Ok(false) => {}
-            Err(error) => {
-                self.finish_staged_syscall(SyscallCompletion::Trap);
-                return Err(error);
+            Err(restore) => {
+                let cause = register_logging::first_local_host_refusal(host_result, restore);
+                return Err(self.abort_staged_syscall(cause));
             }
         }
         match host_result {
@@ -3813,27 +3634,40 @@ impl IVM {
                     .and_then(StagedSyscallContext::completion)
                     .unwrap_or(SyscallCompletion::Success);
                 if completion == SyscallCompletion::Trap {
-                    self.finish_staged_syscall(SyscallCompletion::Trap);
-                    return Err(VMError::SyscallMeteringModeMismatch { syscall: number });
+                    let error =
+                        crate::error::VmDeferral::SyscallMeteringModeMismatch { syscall: number };
+                    return Err(self.abort_staged_syscall(error.into()));
+                }
+                if let Err(error) = self.finalize_syscall_output_privacy(number) {
+                    return Err(self.abort_staged_syscall(error));
                 }
                 self.finish_staged_syscall(completion);
-                self.finalize_syscall_output_privacy(number)?;
                 Ok(())
             }
             Ok(_actual) => {
-                self.finish_staged_syscall(SyscallCompletion::Trap);
-                Err(VMError::SyscallMeteringModeMismatch { syscall: number })
+                let error =
+                    crate::error::VmDeferral::SyscallMeteringModeMismatch { syscall: number };
+                Err(self.abort_staged_syscall(error.into()))
             }
             Err(error) => {
                 let (metered_gas, source) = error.split_metered();
-                self.finish_staged_syscall(SyscallCompletion::Trap);
-                if metered_gas.is_some() {
-                    Err(VMError::SyscallMeteringModeMismatch { syscall: number })
+                let cause = if metered_gas.is_some() {
+                    crate::error::VmDeferral::SyscallMeteringModeMismatch { syscall: number }.into()
                 } else {
-                    Err(source)
-                }
+                    source
+                };
+                Err(self.abort_staged_syscall(cause))
             }
         }
+    }
+    /// Keep a node-local refusal out of the observable completed syscall history.
+    fn abort_staged_syscall(&mut self, error: VMError) -> VMError {
+        if error.execution_deferral().is_some() {
+            self.staged_syscall = None;
+        } else {
+            self.finish_staged_syscall(SyscallCompletion::Trap);
+        }
+        error
     }
     fn finish_staged_syscall(&mut self, completion: SyscallCompletion) {
         if let Some(mut context) = self.staged_syscall.take() {
@@ -3843,7 +3677,11 @@ impl IVM {
             self.last_staged_syscall = Some(context);
         }
     }
-    fn record_host_register_changes(&self, values_before: &[u64; 256], tags_before: &[bool; 256]) {
+    fn record_host_register_changes(
+        &self,
+        values_before: &[u64; crate::parallel::REGISTER_COUNT],
+        tags_before: &[bool; crate::parallel::REGISTER_COUNT],
+    ) {
         let values_after = self.registers.snapshot();
         let tags_after = self.registers.snapshot_tags();
         for index in 1..values_after.len() {
@@ -3863,12 +3701,12 @@ impl IVM {
     /// loop terminates on `HALT` or when an error is encountered.
     pub fn run(&mut self) -> Result<(), VMError> {
         self.last_diagnostic = None;
+        self.ensure_complete_program_image()?;
         let Some(mut host) = self.host.take() else {
-            return Err(VMError::HostUnavailable);
+            return Err(crate::error::VmDeferral::HostUnavailable.into());
         };
-        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.run_with_host_ref(host.as_mut(), None)
-        }));
+        let outcome =
+            std::panic::catch_unwind(AssertUnwindSafe(|| engine::run(self, host.as_mut(), None)));
         self.host = Some(host);
         match outcome {
             Ok(result) => result,
@@ -3877,7 +3715,7 @@ impl IVM {
     }
     /// Execute the loaded program using a borrowed host without storing it in the VM.
     pub fn run_with_host(&mut self, host: &mut dyn IVMHost) -> Result<(), VMError> {
-        self.run_with_host_ref(host, None)
+        engine::run(self, host, None)
     }
     /// Run with a prepaid, local-only diagnostic step recorder.
     ///
@@ -3891,7 +3729,7 @@ impl IVM {
     ) -> Result<(), VMError> {
         self.last_diagnostic = None;
         recorder.begin_run()?;
-        let result = self.run_with_host_ref(host, Some(recorder));
+        let result = engine::run(self, host, Some(recorder));
         if recorder.end().is_none() {
             recorder.finish_run(DiagnosticRunEnd {
                 state: self.diagnostic_step_state(),
@@ -3927,61 +3765,6 @@ impl IVM {
             Err(payload) => std::panic::resume_unwind(payload),
         }
     }
-    /// Run with the caller's single finite allowance for completed architectural cycles.
-    ///
-    /// Reusing a VM or running another Batch segment does not replenish `budget`.
-    /// Core owns the signed-source binding and must use ordinary `run_with_host`
-    /// for separately executed trigger callbacks. Gas and per-program cycle checks
-    /// remain independent. A refused shared reservation returns `ExceededMaxCycles`.
-    pub fn run_with_host_and_cycle_budget(
-        &mut self,
-        host: &mut dyn IVMHost,
-        budget: &VmCycleBudget,
-    ) -> Result<(), VMError> {
-        self.run_with_host_and_shared_cycles(host, Arc::clone(&budget.shared))
-    }
-    /// Run a nested VM with the active parent's exact cycle allowance, if present.
-    ///
-    /// Hosts must use this for nested contract dispatch rather than creating a new
-    /// allowance or deriving one from a remaining-cycle scalar.
-    pub fn run_with_host_and_parent_cycle_budget(
-        &mut self,
-        host: &mut dyn IVMHost,
-        parent: &IVM,
-    ) -> Result<(), VMError> {
-        match &parent.active_cycle_budget {
-            Some(shared) => self.run_with_host_and_shared_cycles(host, Arc::clone(shared)),
-            None => self.run_with_host(host),
-        }
-    }
-    fn run_with_host_and_shared_cycles(
-        &mut self,
-        host: &mut dyn IVMHost,
-        shared: Arc<SharedVmCycleBudget>,
-    ) -> Result<(), VMError> {
-        self.last_diagnostic = None;
-        if self
-            .active_cycle_budget
-            .as_ref()
-            .is_some_and(|active| !Arc::ptr_eq(active, &shared))
-        {
-            // Rebinding a runtime retained by another active source is a local
-            // host ownership error, not deterministic capacity exhaustion.
-            shared.state.lock().closed = true;
-            if let Some(active) = &self.active_cycle_budget {
-                active.state.lock().closed = true;
-            }
-            return Err(VMError::HostUnavailable);
-        }
-        shared.ensure_healthy()?;
-        let previous = self.active_cycle_budget.replace(shared);
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| self.run_with_host(host)));
-        self.active_cycle_budget = previous;
-        match result {
-            Ok(result) => result,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
-    }
     #[inline]
     fn commit_memory_after_run_if_needed(&mut self) {
         if self.zk_trace_collection_enabled() {
@@ -3993,25 +3776,20 @@ impl IVM {
             pc: self.pc,
             gas_remaining: self.gas_remaining,
             cycles: self.cycles,
-            vector_length: self.vector_length,
             halted: self.halted,
             constraint_failed: self.constraint_failed,
             registers: self.registers.snapshot(),
             tags: self.registers.snapshot_tags(),
         }
     }
-    fn run_with_host_ref(
+    fn run_with_host_ref<O: RunObservers>(
         &mut self,
+        register_observer: O,
         host: &mut dyn IVMHost,
         mut recorder: Option<&mut DiagnosticStepRecorder>,
     ) -> Result<(), VMError> {
         self.last_diagnostic = None;
-        // Keep a local reference through host callbacks/lifecycle changes. This
-        // owner never comes from program bytes or a warmed runtime template.
-        let cycle_budget = self.active_cycle_budget.clone();
-        if let Some(budget) = &cycle_budget {
-            budget.ensure_healthy()?;
-        }
+        self.ensure_complete_program_image()?;
         // Admit the next logger before changing guest state or clearing the
         // preceding invocation. Invalid detached custody is severed without allocation.
         self.prepare_invocation_register_log()?;
@@ -4031,8 +3809,10 @@ impl IVM {
         self.clear_zk_trace_logs();
         if !self.zk_mode && (self.registers.has_private() || !self.private_memory_bytes.is_empty())
         {
-            return Err(VMError::ExecutionDeferred(
-                crate::error::ExecutionDeferral::LocalInvariantViolation,
+            return Err(VMError::Deferred(
+                crate::error::VmDeferral::ExecutionDeferred(
+                    crate::error::ExecutionDeferral::LocalInvariantViolation,
+                ),
             ));
         }
         let invocation_trace = self.begin_trace_invocation()?;
@@ -4046,7 +3826,7 @@ impl IVM {
         self.contract_return_stack.clear();
         self.contract_outer_return_pc = None;
         self.memory.call_frames.clear();
-        let mut pending_step: Option<PendingDiagnosticStep> = None;
+        let mut pending_step = O::Step::<PendingDiagnosticStep>::default();
         let mut fault_position =
             iroha_data_model::executor::fault::IvmFaultPositionV1::Initialization;
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4054,16 +3834,12 @@ impl IVM {
                 PointerPolicyGuard::install(self.syscall_policy(), self.abi_version());
             self.begin_root_call(host)?;
             let mut last_logged_cycle = 0;
-            let mut pending_cycles: Option<(u64, VmCycleReservation<'_>)> = None;
-            let mut pending_register_batch = None;
+            let mut pending_register_batch = O::Batch::<zk::RegEventBatch>::default();
             // Fetch-Decode-Execute loop
             loop {
                 fault_position = iroha_data_model::executor::fault::IvmFaultPositionV1::Execute {
                     pc_offset: self.pc.saturating_sub(self.program_prefix_len),
                 };
-                if let Some((before, reservation)) = pending_cycles.take() {
-                    reservation.complete(self.cycles.checked_sub(before))?;
-                }
                 if let Some(step) = pending_step.take() {
                     recorder
                         .as_deref_mut()
@@ -4074,11 +3850,15 @@ impl IVM {
                             DiagnosticStepOutcome::Completed,
                         )?;
                 }
-                self.native_finish_step();
+                if O::ENABLED {
+                    self.native_finish_step();
+                }
                 if let Some(batch) = pending_register_batch.take() {
                     drop(batch);
                 }
-                self.publish_trace_cycles(&invocation_trace, &mut last_logged_cycle)?;
+                if O::ENABLED {
+                    self.publish_trace_cycles(&invocation_trace, &mut last_logged_cycle)?;
+                }
                 // Stop the loop if HALT was executed. When a cycle limit is set we
                 // continue executing even after a failed assertion so the trace
                 // length is independent of witness values.
@@ -4086,14 +3866,22 @@ impl IVM {
                     break;
                 }
                 if unlikely(self.pc == self.memory.code_len()) {
-                    return Err(VMError::MissingHalt);
+                    return Err(VMError::Trap(VmTrap::MissingHalt));
                 }
-                if unlikely(self.max_cycles != 0 && self.cycles >= self.max_cycles) {
-                    return Err(VMError::ExceededMaxCycles);
+                // Gas bounds ordinary execution. Only ZK mode has a cycle bound:
+                // its fixed trace length, taken from the program header.
+                if unlikely(self.zk_mode && self.max_cycles != 0 && self.cycles >= self.max_cycles)
+                {
+                    return Err(VMError::Trap(VmTrap::ExceededMaxCycles));
                 }
-                self.record_trace_prefetch(&invocation_trace)?;
-                if let Some(recorder) = recorder.as_deref_mut() {
-                    pending_step = Some(recorder.begin_step(self.diagnostic_step_state())?);
+                if O::ENABLED {
+                    self.record_trace_prefetch(&invocation_trace);
+                }
+                if O::ENABLED
+                    && let Some(recorder) = recorder.as_deref_mut()
+                {
+                    pending_step
+                        .insert_observation(recorder.begin_step(self.diagnostic_step_state())?);
                     self.memory
                         .diagnostic_step_ordinal(recorder.records().len() as u64);
                 }
@@ -4104,80 +3892,47 @@ impl IVM {
                 }
                 let length = WIDE_INSTRUCTION_LEN;
                 let wide_op = fetched.wide_op;
-                if !instruction::wide::is_valid_opcode(wide_op) {
-                    return Err(VMError::InvalidOpcode((instr & 0xFFFF) as u16));
-                }
-                // Determine the gas cost for this operation and deduct it.
-                // Scale vector op costs by the current logical vector length.
-                let Some(cost) =
-                    gas::cost_from_parts(fetched.base_gas, wide_op, self.vector_length)
-                else {
-                    return Err(VMError::InvalidOpcode((instr & 0xFFFF) as u16));
+                // The gas schedule prices exactly the admitted opcodes, so a missing
+                // price is the invalid-opcode rejection.
+                let Some(cost) = fetched.base_gas else {
+                    return Err(VMError::Trap(VmTrap::InvalidOpcode(u16::from(wide_op))));
                 };
                 if let Some(step) = pending_step.as_mut() {
                     step.priced(cost);
                 }
                 if unlikely(self.gas_remaining < cost) {
-                    return Err(VMError::OutOfGas);
+                    return Err(VMError::Trap(VmTrap::OutOfGas));
                 }
-                let prepared_host_log =
-                    self.prepare_trace_instruction(&invocation_trace, instr, |vm| {
-                        // Every admitted opcode has a finite row bound, so an
-                        // untraced run skips only an inactive batch here.
-                        if traced {
-                            pending_register_batch =
-                                Some(vm.prepare_instruction_register_events(instr)?);
-                        }
-                        // Shell, shared-cycle and native capture demand all precede
-                        // base gas and execute under the same observation quota.
-                        let prepared_host_log = matches!(
-                            wide_op,
-                            instruction::wide::system::SCALL | instruction::wide::system::SYSTEM
-                        )
+                let mut admit_observers = |vm: &mut Self| {
+                    // Every admitted opcode has a finite row bound, so an
+                    // untraced run skips only an inactive batch here.
+                    if O::ENABLED && traced {
+                        pending_register_batch
+                            .insert_observation(vm.prepare_instruction_register_events(instr)?);
+                    }
+                    // Shell, shared-cycle and native capture demand all precede
+                    // base gas and execute under the same observation quota.
+                    let prepared_host_log = (wide_op == instruction::wide::system::SCALL)
                         .then(|| vm.prepare_host_register_log())
                         .transpose()?;
-                        if let Some(budget) = &cycle_budget {
-                            let reservation =
-                                budget.reserve(completed_instruction_cycles(wide_op))?;
-                            pending_cycles = Some((vm.cycles, reservation));
-                        }
+                    if O::ENABLED {
                         vm.native_preflight_step(instr, cost)?;
-                        Ok(prepared_host_log)
-                    })?;
+                    }
+                    Ok(prepared_host_log)
+                };
+                let prepared_host_log = if O::ENABLED {
+                    self.prepare_trace_instruction(&invocation_trace, instr, admit_observers)?
+                } else {
+                    admit_observers(self)?
+                };
                 self.gas_remaining -= cost;
-                // Execute the instruction
-                let opcode = instr & 0x7F;
-                // Dispatch via the canonical wide (8-bit opcode) instruction table. Classic
-                // encodings are no longer executable; unknown opcodes trap with `InvalidOpcode`.
+                // Dispatch on the primary opcode byte; unadmitted values trap with
+                // `InvalidOpcode` carrying that byte.
                 match wide_op {
-                    instruction::wide::system::GETGAS => {
-                        let rd = instruction::wide::rd(instr);
-                        self.registers.set(rd, self.gas_remaining);
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                        }
-                        self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
-                        self.cycles += 1;
-                        continue;
-                    }
                     instruction::wide::system::SCALL => {
-                        let imm8 = instruction::wide::imm8(instr) as u8 as u32;
-                        if !host_allows_syscall_masked(host, self.syscall_policy(), imm8) {
-                            return Err(VMError::UnknownSyscall(imm8));
-                        }
-                        self.execute_syscall_with_register_log(
-                            host,
-                            imm8,
-                            prepared_host_log.as_ref(),
-                        )?;
-                        self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::system::SYSTEM => {
-                        let number = crate::encoding::wide::decode_syscallx(instr);
+                        let number = instruction::wide::syscall_number(instr);
                         if !host_allows_syscall_masked(host, self.syscall_policy(), number) {
-                            return Err(VMError::UnknownSyscall(number));
+                            return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
                         }
                         self.execute_syscall_with_register_log(
                             host,
@@ -4192,12 +3947,12 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
+                        let tag = self.zk_join_tags(rs1, rs2);
                         let val = self
                             .registers
-                            .get(rs1)
-                            .wrapping_add(self.registers.get(rs2));
-                        self.registers.set(rd, val);
+                            .get_observed(register_observer, rs1)
+                            .wrapping_add(self.registers.get_observed(register_observer, rs2));
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4207,12 +3962,12 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
+                        let tag = self.zk_join_tags(rs1, rs2);
                         let val = self
                             .registers
-                            .get(rs1)
-                            .wrapping_sub(self.registers.get(rs2));
-                        self.registers.set(rd, val);
+                            .get_observed(register_observer, rs1)
+                            .wrapping_sub(self.registers.get_observed(register_observer, rs2));
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4222,9 +3977,10 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let val = self.registers.get(rs1) & self.registers.get(rs2);
-                        self.registers.set(rd, val);
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let val = self.registers.get_observed(register_observer, rs1)
+                            & self.registers.get_observed(register_observer, rs2);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4234,9 +3990,10 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let val = self.registers.get(rs1) | self.registers.get(rs2);
-                        self.registers.set(rd, val);
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let val = self.registers.get_observed(register_observer, rs1)
+                            | self.registers.get_observed(register_observer, rs2);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4246,9 +4003,10 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let val = self.registers.get(rs1) ^ self.registers.get(rs2);
-                        self.registers.set(rd, val);
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let val = self.registers.get_observed(register_observer, rs1)
+                            ^ self.registers.get_observed(register_observer, rs2);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4258,9 +4016,10 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let val = self.registers.get(rs1) << (self.registers.get(rs2) & 0x3f);
-                        self.registers.set(rd, val);
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let val = self.registers.get_observed(register_observer, rs1)
+                            << (self.registers.get_observed(register_observer, rs2) & 0x3f);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4270,9 +4029,10 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let val = self.registers.get(rs1) >> (self.registers.get(rs2) & 0x3f);
-                        self.registers.set(rd, val);
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let val = self.registers.get_observed(register_observer, rs1)
+                            >> (self.registers.get_observed(register_observer, rs2) & 0x3f);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4282,11 +4042,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let val = ((self.registers.get(rs1) as i64)
-                            >> (self.registers.get(rs2) & 0x3f))
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let val = ((self.registers.get_observed(register_observer, rs1) as i64)
+                            >> (self.registers.get_observed(register_observer, rs2) & 0x3f))
                             as u64;
-                        self.registers.set(rd, val);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4296,12 +4056,12 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
+                        let tag = self.zk_join_tags(rs1, rs2);
                         let val = self
                             .registers
-                            .get(rs1)
-                            .wrapping_mul(self.registers.get(rs2));
-                        self.registers.set(rd, val);
+                            .get_observed(register_observer, rs1)
+                            .wrapping_mul(self.registers.get_observed(register_observer, rs2));
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4311,11 +4071,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let a = self.registers.get(rs1) as i64 as i128;
-                        let b = self.registers.get(rs2) as i64 as i128;
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let a = self.registers.get_observed(register_observer, rs1) as i64 as i128;
+                        let b = self.registers.get_observed(register_observer, rs2) as i64 as i128;
                         let val = ((a * b) >> 64) as u64;
-                        self.registers.set(rd, val);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4325,11 +4085,13 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let prod = (self.registers.get(rs1) as u128)
-                            .wrapping_mul(self.registers.get(rs2) as u128);
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let prod = (self.registers.get_observed(register_observer, rs1) as u128)
+                            .wrapping_mul(
+                                self.registers.get_observed(register_observer, rs2) as u128
+                            );
                         let val = (prod >> 64) as u64;
-                        self.registers.set(rd, val);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4339,11 +4101,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let a = self.registers.get(rs1) as i64 as i128;
-                        let b = self.registers.get(rs2) as u64 as i128;
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let a = self.registers.get_observed(register_observer, rs1) as i64 as i128;
+                        let b = self.registers.get_observed(register_observer, rs2) as u64 as i128;
                         let val = ((a * b) >> 64) as u64;
-                        self.registers.set(rd, val);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4354,11 +4116,12 @@ impl IVM {
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
                         self.zk_require_public_trap_operands(&[rs1, rs2])?;
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let num = self.registers.get(rs1) as i64;
-                        let denom = self.registers.get(rs2) as i64;
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let num = self.registers.get_observed(register_observer, rs1) as i64;
+                        let denom = self.registers.get_observed(register_observer, rs2) as i64;
                         let val = checked_div_i64(num, denom)?;
-                        self.registers.set(rd, val as u64);
+                        self.registers
+                            .set_observed(register_observer, rd, val as u64);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4369,13 +4132,12 @@ impl IVM {
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
                         self.zk_require_public_trap_operands(&[rs1, rs2])?;
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let denom = self.registers.get(rs2);
-                        if denom == 0 {
-                            return Err(VMError::AssertionFailed);
-                        }
-                        let val = self.registers.get(rs1) / denom;
-                        self.registers.set(rd, val);
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let val = checked_div_u64(
+                            self.registers.get_observed(register_observer, rs1),
+                            self.registers.get_observed(register_observer, rs2),
+                        )?;
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4386,11 +4148,12 @@ impl IVM {
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
                         self.zk_require_public_trap_operands(&[rs1, rs2])?;
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let num = self.registers.get(rs1) as i64;
-                        let denom = self.registers.get(rs2) as i64;
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let num = self.registers.get_observed(register_observer, rs1) as i64;
+                        let denom = self.registers.get_observed(register_observer, rs2) as i64;
                         let val = checked_rem_i64(num, denom)?;
-                        self.registers.set(rd, val as u64);
+                        self.registers
+                            .set_observed(register_observer, rd, val as u64);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4401,13 +4164,12 @@ impl IVM {
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
                         self.zk_require_public_trap_operands(&[rs1, rs2])?;
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let denom = self.registers.get(rs2);
-                        if denom == 0 {
-                            return Err(VMError::AssertionFailed);
-                        }
-                        let val = self.registers.get(rs1) % denom;
-                        self.registers.set(rd, val);
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let val = checked_rem_u64(
+                            self.registers.get_observed(register_observer, rs1),
+                            self.registers.get_observed(register_observer, rs2),
+                        )?;
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4417,10 +4179,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let lhs = self.registers.get(rs1) as i64;
-                        let rhs = self.registers.get(rs2) as i64;
-                        self.registers.set(rd, u64::from(lhs < rhs));
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let lhs = self.registers.get_observed(register_observer, rs1) as i64;
+                        let rhs = self.registers.get_observed(register_observer, rs2) as i64;
+                        self.registers
+                            .set_observed(register_observer, rd, u64::from(lhs < rhs));
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4430,10 +4193,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let lhs = self.registers.get(rs1);
-                        let rhs = self.registers.get(rs2);
-                        self.registers.set(rd, u64::from(lhs < rhs));
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let lhs = self.registers.get_observed(register_observer, rs1);
+                        let rhs = self.registers.get_observed(register_observer, rs2);
+                        self.registers
+                            .set_observed(register_observer, rd, u64::from(lhs < rhs));
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4443,10 +4207,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let lhs = self.registers.get(rs1);
-                        let rhs = self.registers.get(rs2);
-                        self.registers.set(rd, u64::from(lhs == rhs));
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let lhs = self.registers.get_observed(register_observer, rs1);
+                        let rhs = self.registers.get_observed(register_observer, rs2);
+                        self.registers
+                            .set_observed(register_observer, rd, u64::from(lhs == rhs));
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4456,10 +4221,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let lhs = self.registers.get(rs1);
-                        let rhs = self.registers.get(rs2);
-                        self.registers.set(rd, u64::from(lhs != rhs));
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let lhs = self.registers.get_observed(register_observer, rs1);
+                        let rhs = self.registers.get_observed(register_observer, rs2);
+                        self.registers
+                            .set_observed(register_observer, rd, u64::from(lhs != rhs));
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4470,11 +4236,11 @@ impl IVM {
                         let src = instruction::wide::rs1(instr);
                         let cond = instruction::wide::rs2(instr);
                         if self.zk_mode && self.registers.tag(cond) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        if self.registers.get(cond) != 0 {
-                            let val = self.registers.get(src);
-                            self.registers.set(rd, val);
+                        if self.registers.get_observed(register_observer, cond) != 0 {
+                            let val = self.registers.get_observed(register_observer, src);
+                            self.registers.set_observed(register_observer, rd, val);
                             let tag = self.zk_unary_tag(src);
                             self.zk_apply_tag(rd, tag);
                         }
@@ -4486,8 +4252,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
-                        let val = self.registers.get(src).wrapping_neg();
-                        self.registers.set(rd, val);
+                        let val = self
+                            .registers
+                            .get_observed(register_observer, src)
+                            .wrapping_neg();
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4497,8 +4266,8 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
-                        let val = !self.registers.get(src);
-                        self.registers.set(rd, val);
+                        let val = !self.registers.get_observed(register_observer, src);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4508,10 +4277,14 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let amt = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(src, amt)?;
-                        let sh = (self.registers.get(amt) & 0x3f) as u32;
-                        let val = self.registers.get(src).rotate_left(sh);
-                        self.registers.set(rd, val);
+                        let tag = self.zk_join_tags(src, amt);
+                        let sh =
+                            (self.registers.get_observed(register_observer, amt) & 0x3f) as u32;
+                        let val = self
+                            .registers
+                            .get_observed(register_observer, src)
+                            .rotate_left(sh);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4521,10 +4294,14 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let amt = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(src, amt)?;
-                        let sh = (self.registers.get(amt) & 0x3f) as u32;
-                        let val = self.registers.get(src).rotate_right(sh);
-                        self.registers.set(rd, val);
+                        let tag = self.zk_join_tags(src, amt);
+                        let sh =
+                            (self.registers.get_observed(register_observer, amt) & 0x3f) as u32;
+                        let val = self
+                            .registers
+                            .get_observed(register_observer, src)
+                            .rotate_right(sh);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4534,9 +4311,12 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
-                        let sh = (instruction::wide::imm8(instr) as u8 as u32) & 0x3f;
-                        let val = self.registers.get(src).rotate_left(sh);
-                        self.registers.set(rd, val);
+                        let sh = instruction::wide::rotate_amount(instr);
+                        let val = self
+                            .registers
+                            .get_observed(register_observer, src)
+                            .rotate_left(sh);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
@@ -4546,9 +4326,12 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
-                        let sh = (instruction::wide::imm8(instr) as u8 as u32) & 0x3f;
-                        let val = self.registers.get(src).rotate_right(sh);
-                        self.registers.set(rd, val);
+                        let sh = instruction::wide::rotate_amount(instr);
+                        let val = self
+                            .registers
+                            .get_observed(register_observer, src)
+                            .rotate_right(sh);
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4558,8 +4341,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
-                        let val = self.registers.get(src).count_ones() as u64;
-                        self.registers.set(rd, val);
+                        let val = self
+                            .registers
+                            .get_observed(register_observer, src)
+                            .count_ones() as u64;
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4569,8 +4355,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
-                        let val = self.registers.get(src).leading_zeros() as u64;
-                        self.registers.set(rd, val);
+                        let val = self
+                            .registers
+                            .get_observed(register_observer, src)
+                            .leading_zeros() as u64;
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4580,8 +4369,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
-                        let val = self.registers.get(src).trailing_zeros() as u64;
-                        self.registers.set(rd, val);
+                        let val = self
+                            .registers
+                            .get_observed(register_observer, src)
+                            .trailing_zeros() as u64;
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4591,9 +4383,9 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
-                        let val = self.registers.get(src);
+                        let val = self.registers.get_observed(register_observer, src);
                         let root = isqrt_u64(val);
-                        self.registers.set(rd, root);
+                        self.registers.set_observed(register_observer, rd, root);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 6;
@@ -4603,11 +4395,14 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let a = self.registers.get(rs1) as i64;
-                        let b = self.registers.get(rs2) as i64;
-                        self.registers
-                            .set(rd, if a < b { a as u64 } else { b as u64 });
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let a = self.registers.get_observed(register_observer, rs1) as i64;
+                        let b = self.registers.get_observed(register_observer, rs2) as i64;
+                        self.registers.set_observed(
+                            register_observer,
+                            rd,
+                            if a < b { a as u64 } else { b as u64 },
+                        );
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4617,11 +4412,14 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let a = self.registers.get(rs1) as i64;
-                        let b = self.registers.get(rs2) as i64;
-                        self.registers
-                            .set(rd, if a > b { a as u64 } else { b as u64 });
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let a = self.registers.get_observed(register_observer, rs1) as i64;
+                        let b = self.registers.get_observed(register_observer, rs2) as i64;
+                        self.registers.set_observed(
+                            register_observer,
+                            rd,
+                            if a > b { a as u64 } else { b as u64 },
+                        );
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4632,9 +4430,10 @@ impl IVM {
                         let rs = instruction::wide::rs1(instr);
                         self.zk_require_public_trap_operands(&[rs])?;
                         let tag = self.zk_unary_tag(rs);
-                        let v = self.registers.get(rs) as i64;
+                        let v = self.registers.get_observed(register_observer, rs) as i64;
                         let abs = checked_abs_i64(v)?;
-                        self.registers.set(rd, abs as u64);
+                        self.registers
+                            .set_observed(register_observer, rd, abs as u64);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4645,11 +4444,12 @@ impl IVM {
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
                         self.zk_require_public_trap_operands(&[rs1, rs2])?;
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let num = self.registers.get(rs1) as i64;
-                        let denom = self.registers.get(rs2) as i64;
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let num = self.registers.get_observed(register_observer, rs1) as i64;
+                        let denom = self.registers.get_observed(register_observer, rs2) as i64;
                         let val = div_ceil_i64(num, denom)?;
-                        self.registers.set(rd, val as u64);
+                        self.registers
+                            .set_observed(register_observer, rd, val as u64);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 12;
@@ -4659,11 +4459,11 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let a = self.registers.get(rs1) as i64;
-                        let b = self.registers.get(rs2) as i64;
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let a = self.registers.get_observed(register_observer, rs1) as i64;
+                        let b = self.registers.get_observed(register_observer, rs2) as i64;
                         let g = gcd_i64(a, b);
-                        self.registers.set(rd, g);
+                        self.registers.set_observed(register_observer, rd, g);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 12;
@@ -4673,12 +4473,13 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let a = self.registers.get(rs1) as i64;
-                        let b = self.registers.get(rs2) as i64;
+                        let tag = self.zk_join_tags(rs1, rs2);
+                        let a = self.registers.get_observed(register_observer, rs1) as i64;
+                        let b = self.registers.get_observed(register_observer, rs2) as i64;
                         let sum = (a as i128) + (b as i128);
                         let avg = (sum / 2) as i64;
-                        self.registers.set(rd, avg as u64);
+                        self.registers
+                            .set_observed(register_observer, rd, avg as u64);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 3;
@@ -4688,9 +4489,10 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(rs1);
-                        let imm = i64::from(i16::from(instruction::wide::imm8(instr)));
-                        let val = (self.registers.get(rs1) as i64).wrapping_add(imm) as u64;
-                        self.registers.set(rd, val);
+                        let imm = i64::from(instruction::wide::imm14(instr));
+                        let val = (self.registers.get_observed(register_observer, rs1) as i64)
+                            .wrapping_add(imm) as u64;
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4700,9 +4502,9 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(rs1);
-                        let imm = instruction::wide::imm8(instr) as i64 as u64;
-                        let val = self.registers.get(rs1) & imm;
-                        self.registers.set(rd, val);
+                        let imm = i64::from(instruction::wide::imm14(instr)) as u64;
+                        let val = self.registers.get_observed(register_observer, rs1) & imm;
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4712,9 +4514,9 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(rs1);
-                        let imm = instruction::wide::imm8(instr) as i64 as u64;
-                        let val = self.registers.get(rs1) | imm;
-                        self.registers.set(rd, val);
+                        let imm = i64::from(instruction::wide::imm14(instr)) as u64;
+                        let val = self.registers.get_observed(register_observer, rs1) | imm;
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4724,9 +4526,9 @@ impl IVM {
                         let rd = instruction::wide::rd(instr);
                         let rs1 = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(rs1);
-                        let imm = instruction::wide::imm8(instr) as i64 as u64;
-                        let val = self.registers.get(rs1) ^ imm;
-                        self.registers.set(rd, val);
+                        let imm = i64::from(instruction::wide::imm14(instr)) as u64;
+                        let val = self.registers.get_observed(register_observer, rs1) ^ imm;
+                        self.registers.set_observed(register_observer, rd, val);
                         self.zk_apply_tag(rd, tag);
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4735,14 +4537,15 @@ impl IVM {
                     instruction::wide::arithmetic::CMOVI => {
                         let rd = instruction::wide::rd(instr);
                         let cond = instruction::wide::rs1(instr);
-                        let imm = i64::from(instruction::wide::imm8(instr)) as u64;
+                        let imm = i64::from(instruction::wide::imm14(instr)) as u64;
                         if self.zk_mode && self.registers.tag(cond) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        if self.registers.get(cond) != 0 {
-                            self.registers.set(rd, imm);
+                        if self.registers.get_observed(register_observer, cond) != 0 {
+                            self.registers.set_observed(register_observer, rd, imm);
                             if self.zk_mode {
-                                self.registers.set_tag(rd, false);
+                                self.registers
+                                    .set_tag_observed(register_observer, rd, false);
                             }
                         }
                         self.pc = self.pc.wrapping_add(length);
@@ -4757,13 +4560,14 @@ impl IVM {
                             .entries()
                             .get(index)
                             .copied()
-                            .ok_or(VMError::InvalidMetadata)?
+                            .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?
                         else {
-                            return Err(VMError::InvalidMetadata);
+                            return Err(VMError::Trap(VmTrap::InvalidMetadata));
                         };
-                        self.registers.set(rd, pointer);
+                        self.registers.set_observed(register_observer, rd, pointer);
                         if self.zk_mode {
-                            self.registers.set_tag(rd, false);
+                            self.registers
+                                .set_tag_observed(register_observer, rd, false);
                         }
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4777,13 +4581,14 @@ impl IVM {
                             .entries()
                             .get(index)
                             .copied()
-                            .ok_or(VMError::InvalidMetadata)?
+                            .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?
                         else {
-                            return Err(VMError::InvalidMetadata);
+                            return Err(VMError::Trap(VmTrap::InvalidMetadata));
                         };
-                        self.registers.set(rd, value);
+                        self.registers.set_observed(register_observer, rd, value);
                         if self.zk_mode {
-                            self.registers.set_tag(rd, false);
+                            self.registers
+                                .set_tag_observed(register_observer, rd, false);
                         }
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
@@ -4792,12 +4597,16 @@ impl IVM {
                     instruction::wide::memory::LOAD64 => {
                         let rd = instruction::wide::rd(instr);
                         let base = instruction::wide::rs1(instr);
-                        let imm = i64::from(i16::from(instruction::wide::imm8(instr)));
+                        let imm = i64::from(instruction::wide::imm14(instr));
                         if self.zk_mode && self.registers.tag(base) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        let addr = (self.registers.get(base) as i64).wrapping_add(imm) as u64;
-                        let value = self.memory.load_u64(addr)?;
+                        let addr = (self.registers.get_observed(register_observer, base) as i64)
+                            .wrapping_add(imm) as u64;
+                        let value = u64::from_le_bytes(
+                            self.memory
+                                .load_guest_word(addr, DiagnosticMemoryAccessKind::Read)?,
+                        );
                         let tag = self.memory_load_privacy_tag(addr, 8)?;
                         self.memory.diagnostic_classify_last_access(
                             addr,
@@ -4805,58 +4614,24 @@ impl IVM {
                             DiagnosticMemoryAccessKind::Read,
                             tag,
                         );
-                        self.registers.set(rd, value);
+                        self.registers.set_observed(register_observer, rd, value);
                         if self.zk_mode {
-                            self.registers.set_tag(rd, tag);
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::memory::LOAD128 => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let rd_lo = instruction::wide::rd(instr);
-                        let base = instruction::wide::rs1(instr);
-                        let rd_hi = instruction::wide::rs2(instr);
-                        if self.zk_mode && self.registers.tag(base) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        if rd_lo >= 256 || rd_hi >= 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let addr = self.registers.get(base);
-                        if !addr.is_multiple_of(16) {
-                            return Err(VMError::MisalignedAccess { addr: addr as u32 });
-                        }
-                        let value = self.memory.load_u128(addr)?;
-                        let tag = self.memory_load_privacy_tag(addr, 16)?;
-                        self.memory.diagnostic_classify_last_access(
-                            addr,
-                            16,
-                            DiagnosticMemoryAccessKind::Read,
-                            tag,
-                        );
-                        self.registers.set(rd_lo, value as u64);
-                        self.registers.set(rd_hi, (value >> 64) as u64);
-                        if self.zk_mode {
-                            self.registers.set_tag(rd_lo, tag);
-                            self.registers.set_tag(rd_hi, tag);
+                            self.registers.set_tag_observed(register_observer, rd, tag);
                         }
                         self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
                         continue;
                     }
                     instruction::wide::memory::STORE64 => {
-                        let base = instruction::wide::rd(instr);
-                        let rs = instruction::wide::rs1(instr);
-                        let imm = i64::from(i16::from(instruction::wide::imm8(instr)));
+                        let base = instruction::wide::store_base(instr);
+                        let rs = instruction::wide::store_value(instr);
+                        let imm = i64::from(instruction::wide::imm14(instr));
                         if self.zk_mode && self.registers.tag(base) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        let addr = (self.registers.get(base) as i64).wrapping_add(imm) as u64;
-                        let value = self.registers.get(rs);
+                        let addr = (self.registers.get_observed(register_observer, base) as i64)
+                            .wrapping_add(imm) as u64;
+                        let value = self.registers.get_observed(register_observer, rs);
                         let tag = self.zk_mode && self.registers.tag(rs);
                         self.validate_memory_store_privacy(addr, 8, tag)?;
                         self.preflight_memory_store_privacy(addr, 8, tag)?;
@@ -4866,38 +4641,9 @@ impl IVM {
                         self.cycles += 1;
                         continue;
                     }
-                    instruction::wide::memory::STORE128 => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let base = instruction::wide::rd(instr);
-                        let rs_lo = instruction::wide::rs1(instr);
-                        let rs_hi = instruction::wide::rs2(instr);
-                        if self.zk_mode && self.registers.tag(base) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        if rs_lo >= 256 || rs_hi >= 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let addr = self.registers.get(base);
-                        if !addr.is_multiple_of(16) {
-                            return Err(VMError::MisalignedAccess { addr: addr as u32 });
-                        }
-                        let lo = self.registers.get(rs_lo);
-                        let hi = self.registers.get(rs_hi);
-                        let tag = self.zk_match_tags(rs_lo, rs_hi)?.unwrap_or(false);
-                        self.validate_memory_store_privacy(addr, 16, tag)?;
-                        self.preflight_memory_store_privacy(addr, 16, tag)?;
-                        let value = ((hi as u128) << 64) | lo as u128;
-                        self.memory.store_u128(addr, value)?;
-                        self.record_memory_store_privacy(addr, 16, tag);
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
                     instruction::wide::control::HALT => {
                         if self.strict_return_integrity {
-                            return Err(VMError::AssertionFailed);
+                            return Err(VMError::Trap(VmTrap::ControlFlowViolation));
                         }
                         self.halted = true;
                         self.cycles += 1;
@@ -4906,147 +4652,15 @@ impl IVM {
                         // trace flushing, which may unwind while allocating.
                         continue;
                     }
-                    instruction::wide::crypto::SETVL => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        self.vector_length = setvl_length(instruction::wide::rs2(instr))?;
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::VADD32 | instruction::wide::crypto::VADD64 => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let vl = self.vector_length.max(1);
-                        let stride = vl;
-                        let rd = Self::VECTOR_BASE + instruction::wide::rd(instr) * stride;
-                        let rs = Self::VECTOR_BASE + instruction::wide::rs1(instr) * stride;
-                        let rt = Self::VECTOR_BASE + instruction::wide::rs2(instr) * stride;
-                        if rd + vl > 256 || rs + vl > 256 || rt + vl > 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        if wide_op == instruction::wide::crypto::VADD64 {
-                            validate_vadd64_length(vl)?;
-                            // Process full 128-bit chunks through the vector helpers when possible.
-                            let mut lane = 0usize;
-                            while lane + 4 <= vl {
-                                let mut a = [0u32; 4];
-                                let mut b = [0u32; 4];
-                                for offset in 0..4 {
-                                    let idx = lane + offset;
-                                    if self.zk_mode {
-                                        let a_tag = self.registers.tag(rs + idx);
-                                        let b_tag = self.registers.tag(rt + idx);
-                                        if a_tag != b_tag {
-                                            return Err(VMError::PrivacyViolation);
-                                        }
-                                        self.registers.set_tag(rd + idx, a_tag);
-                                    }
-                                    a[offset] = self.registers.get(rs + idx) as u32;
-                                    b[offset] = self.registers.get(rt + idx) as u32;
-                                }
-                                // Enforce pair tag alignment for zk mode (lo/hi halves must share a tag).
-                                if self.zk_mode {
-                                    for pair in 0..2 {
-                                        let lo = lane + pair * 2;
-                                        let hi = lo + 1;
-                                        let tag_lo = self.registers.tag(rd + lo);
-                                        let tag_hi = self.registers.tag(rd + hi);
-                                        if tag_lo != tag_hi {
-                                            return Err(VMError::PrivacyViolation);
-                                        }
-                                    }
-                                }
-                                let sum = vector::vadd64(a, b);
-                                for (offset, value) in sum.iter().enumerate() {
-                                    let idx = lane + offset;
-                                    self.registers.set(rd + idx, u64::from(*value));
-                                }
-                                lane += 4;
-                            }
-                            // Handle any remaining pairs with the scalar fallback.
-                            let pairs = (vl - lane) / 2;
-                            for pair in 0..pairs {
-                                let lo_idx = lane + pair * 2;
-                                let hi_idx = lo_idx + 1;
-                                let a_lo = self.registers.get(rs + lo_idx) & 0xffff_ffff;
-                                let a_hi = self.registers.get(rs + hi_idx) & 0xffff_ffff;
-                                let b_lo = self.registers.get(rt + lo_idx) & 0xffff_ffff;
-                                let b_hi = self.registers.get(rt + hi_idx) & 0xffff_ffff;
-                                if self.zk_mode {
-                                    let a_lo_tag = self.registers.tag(rs + lo_idx);
-                                    let a_hi_tag = self.registers.tag(rs + hi_idx);
-                                    let b_lo_tag = self.registers.tag(rt + lo_idx);
-                                    let b_hi_tag = self.registers.tag(rt + hi_idx);
-                                    if a_lo_tag != a_hi_tag
-                                        || b_lo_tag != b_hi_tag
-                                        || a_lo_tag != b_lo_tag
-                                    {
-                                        return Err(VMError::PrivacyViolation);
-                                    }
-                                    self.registers.set_tag(rd + lo_idx, a_lo_tag);
-                                    self.registers.set_tag(rd + hi_idx, a_lo_tag);
-                                }
-                                let a = (a_hi << 32) | a_lo;
-                                let b = (b_hi << 32) | b_lo;
-                                let sum = a.wrapping_add(b);
-                                self.registers.set(rd + lo_idx, sum & 0xffff_ffff);
-                                self.registers.set(rd + hi_idx, sum >> 32);
-                            }
-                        } else {
-                            let mut lane = 0usize;
-                            while lane + 4 <= vl {
-                                let mut a = [0u32; 4];
-                                let mut b = [0u32; 4];
-                                for offset in 0..4 {
-                                    let idx = lane + offset;
-                                    if self.zk_mode {
-                                        let taga = self.registers.tag(rs + idx);
-                                        let tagb = self.registers.tag(rt + idx);
-                                        if taga != tagb {
-                                            return Err(VMError::PrivacyViolation);
-                                        }
-                                        self.registers.set_tag(rd + idx, taga);
-                                    }
-                                    a[offset] = self.registers.get(rs + idx) as u32;
-                                    b[offset] = self.registers.get(rt + idx) as u32;
-                                }
-                                let sum = vector::vadd32(a, b);
-                                for (offset, value) in sum.iter().enumerate() {
-                                    let idx = lane + offset;
-                                    self.registers.set(rd + idx, u64::from(*value));
-                                }
-                                lane += 4;
-                            }
-                            for idx in lane..vl {
-                                let a = self.registers.get(rs + idx) as u32;
-                                let b = self.registers.get(rt + idx) as u32;
-                                if self.zk_mode {
-                                    let taga = self.registers.tag(rs + idx);
-                                    let tagb = self.registers.tag(rt + idx);
-                                    if taga != tagb {
-                                        return Err(VMError::PrivacyViolation);
-                                    }
-                                    self.registers.set_tag(rd + idx, taga);
-                                }
-                                self.registers.set(rd + idx, u64::from(a.wrapping_add(b)));
-                            }
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
                     instruction::wide::control::BEQ => {
                         let rs = instruction::wide::rd(instr);
                         let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
+                        let offset = i64::from(instruction::wide::imm14(instr));
                         if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        let a = self.registers.get(rs);
-                        let b = self.registers.get(rt);
+                        let a = self.registers.get_observed(register_observer, rs);
+                        let b = self.registers.get_observed(register_observer, rt);
                         let taken = a == b;
                         if taken {
                             let byte_off = offset as i64 * 4;
@@ -5060,12 +4674,12 @@ impl IVM {
                     instruction::wide::control::BNE => {
                         let rs = instruction::wide::rd(instr);
                         let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
+                        let offset = i64::from(instruction::wide::imm14(instr));
                         if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        let a = self.registers.get(rs);
-                        let b = self.registers.get(rt);
+                        let a = self.registers.get_observed(register_observer, rs);
+                        let b = self.registers.get_observed(register_observer, rt);
                         let taken = a != b;
                         if taken {
                             let byte_off = offset as i64 * 4;
@@ -5079,12 +4693,12 @@ impl IVM {
                     instruction::wide::control::BLT => {
                         let rs = instruction::wide::rd(instr);
                         let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
+                        let offset = i64::from(instruction::wide::imm14(instr));
                         if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        let a = self.registers.get(rs) as i64;
-                        let b = self.registers.get(rt) as i64;
+                        let a = self.registers.get_observed(register_observer, rs) as i64;
+                        let b = self.registers.get_observed(register_observer, rt) as i64;
                         let taken = a < b;
                         if taken {
                             let byte_off = offset as i64 * 4;
@@ -5098,12 +4712,12 @@ impl IVM {
                     instruction::wide::control::BGE => {
                         let rs = instruction::wide::rd(instr);
                         let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
+                        let offset = i64::from(instruction::wide::imm14(instr));
                         if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        let a = self.registers.get(rs) as i64;
-                        let b = self.registers.get(rt) as i64;
+                        let a = self.registers.get_observed(register_observer, rs) as i64;
+                        let b = self.registers.get_observed(register_observer, rt) as i64;
                         let taken = a >= b;
                         if taken {
                             let byte_off = offset as i64 * 4;
@@ -5117,12 +4731,12 @@ impl IVM {
                     instruction::wide::control::BLTU => {
                         let rs = instruction::wide::rd(instr);
                         let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
+                        let offset = i64::from(instruction::wide::imm14(instr));
                         if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        let a = self.registers.get(rs);
-                        let b = self.registers.get(rt);
+                        let a = self.registers.get_observed(register_observer, rs);
+                        let b = self.registers.get_observed(register_observer, rt);
                         let taken = a < b;
                         if taken {
                             let byte_off = offset as i64 * 4;
@@ -5136,12 +4750,12 @@ impl IVM {
                     instruction::wide::control::BGEU => {
                         let rs = instruction::wide::rd(instr);
                         let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
+                        let offset = i64::from(instruction::wide::imm14(instr));
                         if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        let a = self.registers.get(rs);
-                        let b = self.registers.get(rt);
+                        let a = self.registers.get_observed(register_observer, rs);
+                        let b = self.registers.get_observed(register_observer, rt);
                         let taken = a >= b;
                         if taken {
                             let byte_off = offset as i64 * 4;
@@ -5152,42 +4766,33 @@ impl IVM {
                         self.cycles += 1;
                         continue;
                     }
-                    instruction::wide::control::JR => {
-                        let rs = instruction::wide::rd(instr);
-                        if self.zk_mode && self.registers.tag(rs) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        if self.strict_return_integrity {
-                            return Err(VMError::AssertionFailed);
-                        }
-                        self.pc = self.registers.get(rs);
-                        self.cycles += 1;
-                        continue;
-                    }
                     instruction::wide::control::JALR => {
                         let rd = instruction::wide::rd(instr);
                         let rs = instruction::wide::rs1(instr);
                         if self.zk_mode && self.registers.tag(rs) {
-                            return Err(VMError::PrivacyViolation);
+                            return Err(VMError::Trap(VmTrap::PrivacyViolation));
                         }
-                        let imm = i64::from(instruction::wide::imm8(instr));
+                        let imm = i64::from(instruction::wide::imm14(instr));
                         if self.strict_return_integrity && !(rd == 0 && rs == 1 && imm == 0) {
-                            return Err(VMError::AssertionFailed);
+                            return Err(VMError::Trap(VmTrap::ControlFlowViolation));
                         }
-                        let raw_target = self.registers.get(rs).wrapping_add_signed(imm);
+                        let raw_target = self
+                            .registers
+                            .get_observed(register_observer, rs)
+                            .wrapping_add_signed(imm);
                         let target =
                             ((raw_target.wrapping_sub(self.pc_alignment)) & !3) | self.pc_alignment;
                         if self.strict_return_integrity {
                             if let Some(expected) = self.contract_return_stack.last().copied() {
                                 if target != expected {
-                                    return Err(VMError::AssertionFailed);
+                                    return Err(VMError::Trap(VmTrap::ControlFlowViolation));
                                 }
                             } else {
                                 if self.contract_outer_return_pc != Some(target) {
-                                    return Err(VMError::AssertionFailed);
+                                    return Err(VMError::Trap(VmTrap::ControlFlowViolation));
                                 }
                                 if target != self.memory.code_len() {
-                                    return Err(VMError::AssertionFailed);
+                                    return Err(VMError::Trap(VmTrap::ControlFlowViolation));
                                 }
                             }
                             self.finish_call()?;
@@ -5199,9 +4804,11 @@ impl IVM {
                             }
                         }
                         let return_pc = self.pc.wrapping_add(length);
-                        self.registers.set(rd, return_pc);
+                        self.registers
+                            .set_observed(register_observer, rd, return_pc);
                         if self.zk_mode {
-                            self.registers.set_tag(rd, false);
+                            self.registers
+                                .set_tag_observed(register_observer, rd, false);
                         }
                         self.pc = target;
                         self.cycles += 1;
@@ -5209,20 +4816,22 @@ impl IVM {
                     }
                     instruction::wide::control::JAL => {
                         let rd = instruction::wide::rd(instr);
-                        let imm = instruction::wide::imm16(instr) as i64;
+                        let imm = i64::from(instruction::wide::jal_offset(instr));
                         let return_pc = self.pc.wrapping_add(length);
                         if self.strict_return_integrity {
                             if rd != 0 && rd != 1 {
-                                return Err(VMError::AssertionFailed);
+                                return Err(VMError::Trap(VmTrap::ControlFlowViolation));
                             }
                             if rd == 1 {
                                 self.begin_child_call(((self.pc as i64) + (imm * 4)) as u64)?;
                                 self.push_contract_return(return_pc);
                             }
                         }
-                        self.registers.set(rd, return_pc);
+                        self.registers
+                            .set_observed(register_observer, rd, return_pc);
                         if self.zk_mode {
-                            self.registers.set_tag(rd, false);
+                            self.registers
+                                .set_tag_observed(register_observer, rd, false);
                         }
                         self.pc = ((self.pc as i64) + (imm * 4)) as u64;
                         self.cycles += 1;
@@ -5239,906 +4848,25 @@ impl IVM {
                         let return_pc = self.pc.wrapping_add(length);
                         self.begin_child_call(((self.pc as i64) + (imm * 4)) as u64)?;
                         self.push_contract_return(return_pc);
-                        self.registers.set(1, return_pc);
+                        self.registers.set_observed(register_observer, 1, return_pc);
                         if self.zk_mode {
-                            self.registers.set_tag(1, false);
+                            self.registers.set_tag_observed(register_observer, 1, false);
                         }
                         self.pc = ((self.pc as i64) + (imm * 4)) as u64;
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::VAND => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let vl = self.vector_length.max(1);
-                        let stride = vl;
-                        let rd = Self::VECTOR_BASE + instruction::wide::rd(instr) * stride;
-                        let rs = Self::VECTOR_BASE + instruction::wide::rs1(instr) * stride;
-                        let rt = Self::VECTOR_BASE + instruction::wide::rs2(instr) * stride;
-                        if rd + vl > 256 || rs + vl > 256 || rt + vl > 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let mut lane = 0usize;
-                        while lane + 4 <= vl {
-                            let mut a = [0u32; 4];
-                            let mut b = [0u32; 4];
-                            for offset in 0..4 {
-                                let idx = lane + offset;
-                                if self.zk_mode {
-                                    let taga = self.registers.tag(rs + idx);
-                                    let tagb = self.registers.tag(rt + idx);
-                                    if taga != tagb {
-                                        return Err(VMError::PrivacyViolation);
-                                    }
-                                    self.registers.set_tag(rd + idx, taga);
-                                }
-                                a[offset] = self.registers.get(rs + idx) as u32;
-                                b[offset] = self.registers.get(rt + idx) as u32;
-                            }
-                            let out = vector::vand(a, b);
-                            for (offset, value) in out.iter().enumerate() {
-                                let idx = lane + offset;
-                                self.registers.set(rd + idx, u64::from(*value));
-                            }
-                            lane += 4;
-                        }
-                        for idx in lane..vl {
-                            if self.zk_mode {
-                                let taga = self.registers.tag(rs + idx);
-                                let tagb = self.registers.tag(rt + idx);
-                                if taga != tagb {
-                                    return Err(VMError::PrivacyViolation);
-                                }
-                                self.registers.set_tag(rd + idx, taga);
-                            }
-                            let a = self.registers.get(rs + idx) as u32;
-                            let b = self.registers.get(rt + idx) as u32;
-                            self.registers.set(rd + idx, u64::from(a & b));
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::VXOR => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let vl = self.vector_length.max(1);
-                        let stride = vl;
-                        let rd = Self::VECTOR_BASE + instruction::wide::rd(instr) * stride;
-                        let rs = Self::VECTOR_BASE + instruction::wide::rs1(instr) * stride;
-                        let rt = Self::VECTOR_BASE + instruction::wide::rs2(instr) * stride;
-                        if rd + vl > 256 || rs + vl > 256 || rt + vl > 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let mut lane = 0usize;
-                        while lane + 4 <= vl {
-                            let mut a = [0u32; 4];
-                            let mut b = [0u32; 4];
-                            for offset in 0..4 {
-                                let idx = lane + offset;
-                                if self.zk_mode {
-                                    let taga = self.registers.tag(rs + idx);
-                                    let tagb = self.registers.tag(rt + idx);
-                                    if taga != tagb {
-                                        return Err(VMError::PrivacyViolation);
-                                    }
-                                    self.registers.set_tag(rd + idx, taga);
-                                }
-                                a[offset] = self.registers.get(rs + idx) as u32;
-                                b[offset] = self.registers.get(rt + idx) as u32;
-                            }
-                            let out = vector::vxor(a, b);
-                            for (offset, value) in out.iter().enumerate() {
-                                let idx = lane + offset;
-                                self.registers.set(rd + idx, u64::from(*value));
-                            }
-                            lane += 4;
-                        }
-                        for idx in lane..vl {
-                            if self.zk_mode {
-                                let taga = self.registers.tag(rs + idx);
-                                let tagb = self.registers.tag(rt + idx);
-                                if taga != tagb {
-                                    return Err(VMError::PrivacyViolation);
-                                }
-                                self.registers.set_tag(rd + idx, taga);
-                            }
-                            let a = self.registers.get(rs + idx) as u32;
-                            let b = self.registers.get(rt + idx) as u32;
-                            self.registers.set(rd + idx, u64::from(a ^ b));
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::VOR => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let vl = self.vector_length.max(1);
-                        let stride = vl;
-                        let rd = Self::VECTOR_BASE + instruction::wide::rd(instr) * stride;
-                        let rs = Self::VECTOR_BASE + instruction::wide::rs1(instr) * stride;
-                        let rt = Self::VECTOR_BASE + instruction::wide::rs2(instr) * stride;
-                        if rd + vl > 256 || rs + vl > 256 || rt + vl > 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let mut lane = 0usize;
-                        while lane + 4 <= vl {
-                            let mut a = [0u32; 4];
-                            let mut b = [0u32; 4];
-                            for offset in 0..4 {
-                                let idx = lane + offset;
-                                if self.zk_mode {
-                                    let taga = self.registers.tag(rs + idx);
-                                    let tagb = self.registers.tag(rt + idx);
-                                    if taga != tagb {
-                                        return Err(VMError::PrivacyViolation);
-                                    }
-                                    self.registers.set_tag(rd + idx, taga);
-                                }
-                                a[offset] = self.registers.get(rs + idx) as u32;
-                                b[offset] = self.registers.get(rt + idx) as u32;
-                            }
-                            let out = vector::vor(a, b);
-                            for (offset, value) in out.iter().enumerate() {
-                                let idx = lane + offset;
-                                self.registers.set(rd + idx, u64::from(*value));
-                            }
-                            lane += 4;
-                        }
-                        for idx in lane..vl {
-                            if self.zk_mode {
-                                let taga = self.registers.tag(rs + idx);
-                                let tagb = self.registers.tag(rt + idx);
-                                if taga != tagb {
-                                    return Err(VMError::PrivacyViolation);
-                                }
-                                self.registers.set_tag(rd + idx, taga);
-                            }
-                            let a = self.registers.get(rs + idx) as u32;
-                            let b = self.registers.get(rt + idx) as u32;
-                            self.registers.set(rd + idx, u64::from(a | b));
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::VROT32 => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let vl = self.vector_length.max(1);
-                        let stride = vl;
-                        let rd = Self::VECTOR_BASE + instruction::wide::rd(instr) * stride;
-                        let rs = Self::VECTOR_BASE + instruction::wide::rs1(instr) * stride;
-                        if rd + vl > 256 || rs + vl > 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let shift = (instruction::wide::imm8(instr) as u8 & 0x1F) as u32;
-                        let mut lane = 0usize;
-                        while lane + 4 <= vl {
-                            let mut a = [0u32; 4];
-                            for (offset, value) in a.iter_mut().enumerate() {
-                                let idx = lane + offset;
-                                if self.zk_mode {
-                                    let src_tag = self.registers.tag(rs + idx);
-                                    self.registers.set_tag(rd + idx, src_tag);
-                                }
-                                *value = self.registers.get(rs + idx) as u32;
-                            }
-                            let rotated = vector::vrot32(a, shift);
-                            for (offset, value) in rotated.iter().enumerate() {
-                                let idx = lane + offset;
-                                self.registers.set(rd + idx, u64::from(*value));
-                            }
-                            lane += 4;
-                        }
-                        for idx in lane..vl {
-                            if self.zk_mode {
-                                let src_tag = self.registers.tag(rs + idx);
-                                self.registers.set_tag(rd + idx, src_tag);
-                            }
-                            let value = self.registers.get(rs + idx) as u32;
-                            let rotated = value.rotate_left(shift) as u64;
-                            self.registers.set(rd + idx, rotated);
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::SHA256BLOCK => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let vl = self.vector_length.max(1);
-                        let stride = vl;
-                        let rd = instruction::wide::rd(instr);
-                        let ptr_reg = instruction::wide::rs1(instr);
-                        if self.zk_mode && self.registers.tag(ptr_reg) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let base = Self::VECTOR_BASE + rd * stride;
-                        let second = base + stride;
-                        if second + stride > 256 || ptr_reg >= 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let state_lanes = stride.min(4);
-                        if self.zk_mode
-                            && (0..state_lanes).any(|lane| {
-                                self.registers.tag(base + lane) || self.registers.tag(second + lane)
-                            })
-                        {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let addr = self.registers.get(ptr_reg);
-                        self.ensure_public_memory(addr, 64)?;
-                        let mut block = [0u8; 64];
-                        self.memory.load_bytes(addr, &mut block)?;
-                        if self.zk_trace_collection_enabled() {
-                            for (i, b) in block.iter().enumerate() {
-                                let (root, path) =
-                                    self.memory.merkle_root_and_path(addr + i as u64)?;
-                                self.mem_log.record(MemEvent::Load {
-                                    addr: addr + i as u64,
-                                    value: *b as u128,
-                                    size: 1,
-                                    path,
-                                    root,
-                                });
-                            }
-                        }
-                        let mut state = [0u32; 8];
-                        let first_lanes = state_lanes;
-                        for (lane, slot) in state.iter_mut().take(first_lanes).enumerate() {
-                            *slot = self.registers.get(base + lane) as u32;
-                        }
-                        let second_lanes = state_lanes;
-                        for (lane, slot) in state.iter_mut().skip(4).take(second_lanes).enumerate()
-                        {
-                            *slot = self.registers.get(second + lane) as u32;
-                        }
-                        vector::sha256_compress(&mut state, &block);
-                        for (lane, value) in state.iter().take(first_lanes).enumerate() {
-                            self.registers.set(base + lane, u64::from(*value));
-                        }
-                        for (lane, value) in state.iter().skip(4).take(second_lanes).enumerate() {
-                            self.registers.set(second + lane, u64::from(*value));
-                        }
-                        if self.zk_mode {
-                            for lane in 0..state_lanes {
-                                self.registers.set_tag(base + lane, false);
-                                self.registers.set_tag(second + lane, false);
-                            }
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::SHA3BLOCK => {
-                        let rd = instruction::wide::rd(instr);
-                        let rs_state = instruction::wide::rs1(instr);
-                        let rs_block = instruction::wide::rs2(instr);
-                        if self.zk_mode
-                            && (self.registers.tag(rd)
-                                || self.registers.tag(rs_state)
-                                || self.registers.tag(rs_block))
-                        {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        if rd >= 256 || rs_state >= 256 || rs_block >= 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let state_ptr = self.registers.get(rs_state);
-                        let block_ptr = self.registers.get(rs_block);
-                        let out_ptr = self.registers.get(rd);
-                        self.ensure_public_memory(state_ptr, (25 * 8) as u64)?;
-                        self.ensure_public_memory(block_ptr, 136)?;
-                        let mut state = [0u64; 25];
-                        let mut state_bytes = [0u8; 25 * 8];
-                        self.memory.load_bytes(state_ptr, &mut state_bytes)?;
-                        for i in 0..25 {
-                            let mut lane = [0u8; 8];
-                            lane.copy_from_slice(&state_bytes[i * 8..(i + 1) * 8]);
-                            state[i] = u64::from_le_bytes(lane);
-                        }
-                        let mut block = [0u8; 136];
-                        self.memory.load_bytes(block_ptr, &mut block)?;
-                        crate::sha3::sha3_absorb_block(&mut state, &block);
-                        let mut out_bytes = [0u8; 25 * 8];
-                        for i in 0..25 {
-                            out_bytes[i * 8..(i + 1) * 8].copy_from_slice(&state[i].to_le_bytes());
-                        }
-                        self.preflight_memory_store_privacy(
-                            out_ptr,
-                            out_bytes.len() as u64,
-                            false,
-                        )?;
-                        self.memory.store_bytes(out_ptr, &out_bytes)?;
-                        self.record_memory_store_privacy(out_ptr, out_bytes.len() as u64, false);
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::AESENC => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let rd = instruction::wide::rd(instr);
-                        let rs_state = instruction::wide::rs1(instr);
-                        let rs_key = instruction::wide::rs2(instr);
-                        if rd + 1 >= 256 || rs_state + 1 >= 256 || rs_key + 1 >= 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        if self.zk_mode {
-                            let state_tag_lo = self.registers.tag(rs_state);
-                            let state_tag_hi = self.registers.tag(rs_state + 1);
-                            let key_tag_lo = self.registers.tag(rs_key);
-                            let key_tag_hi = self.registers.tag(rs_key + 1);
-                            if state_tag_lo != state_tag_hi
-                                || key_tag_lo != key_tag_hi
-                                || state_tag_lo != key_tag_lo
-                            {
-                                return Err(VMError::PrivacyViolation);
-                            }
-                            self.registers.set_tag(rd, state_tag_lo);
-                            self.registers.set_tag(rd + 1, state_tag_lo);
-                        }
-                        let mut state = [0u8; 16];
-                        let s_lo = self.registers.get(rs_state).to_le_bytes();
-                        let s_hi = self.registers.get(rs_state + 1).to_le_bytes();
-                        state[..8].copy_from_slice(&s_lo);
-                        state[8..].copy_from_slice(&s_hi);
-                        let mut rk = [0u8; 16];
-                        let k_lo = self.registers.get(rs_key).to_le_bytes();
-                        let k_hi = self.registers.get(rs_key + 1).to_le_bytes();
-                        rk[..8].copy_from_slice(&k_lo);
-                        rk[8..].copy_from_slice(&k_hi);
-                        let out = crate::aes::aesenc(state, rk);
-                        let lo = u64::from_le_bytes(out[..8].try_into().unwrap());
-                        let hi = u64::from_le_bytes(out[8..].try_into().unwrap());
-                        self.registers.set(rd, lo);
-                        self.registers.set(rd + 1, hi);
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::AESDEC => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let rd = instruction::wide::rd(instr);
-                        let rs_state = instruction::wide::rs1(instr);
-                        let rs_key = instruction::wide::rs2(instr);
-                        if rd + 1 >= 256 || rs_state + 1 >= 256 || rs_key + 1 >= 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        if self.zk_mode {
-                            let state_tag_lo = self.registers.tag(rs_state);
-                            let state_tag_hi = self.registers.tag(rs_state + 1);
-                            let key_tag_lo = self.registers.tag(rs_key);
-                            let key_tag_hi = self.registers.tag(rs_key + 1);
-                            if state_tag_lo != state_tag_hi
-                                || key_tag_lo != key_tag_hi
-                                || state_tag_lo != key_tag_lo
-                            {
-                                return Err(VMError::PrivacyViolation);
-                            }
-                            self.registers.set_tag(rd, state_tag_lo);
-                            self.registers.set_tag(rd + 1, state_tag_lo);
-                        }
-                        let mut state = [0u8; 16];
-                        let s_lo = self.registers.get(rs_state).to_le_bytes();
-                        let s_hi = self.registers.get(rs_state + 1).to_le_bytes();
-                        state[..8].copy_from_slice(&s_lo);
-                        state[8..].copy_from_slice(&s_hi);
-                        let mut rk = [0u8; 16];
-                        let k_lo = self.registers.get(rs_key).to_le_bytes();
-                        let k_hi = self.registers.get(rs_key + 1).to_le_bytes();
-                        rk[..8].copy_from_slice(&k_lo);
-                        rk[8..].copy_from_slice(&k_hi);
-                        let out = crate::aes::aesdec(state, rk);
-                        let lo = u64::from_le_bytes(out[..8].try_into().unwrap());
-                        let hi = u64::from_le_bytes(out[8..].try_into().unwrap());
-                        self.registers.set(rd, lo);
-                        self.registers.set(rd + 1, hi);
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::BLAKE2S => {
-                        use iroha_crypto::blake2::{Blake2s256, Digest as _};
-                        let rd = instruction::wide::rd(instr);
-                        let rs = instruction::wide::rs1(instr);
-                        if self.zk_mode && self.registers.tag(rs) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        if rd + 1 >= 256 || rs >= 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let ptr = self.registers.get(rs);
-                        self.ensure_public_memory(ptr, 64)?;
-                        let mut input = [0u8; 64];
-                        self.memory.load_bytes(ptr, &mut input)?;
-                        let mut hasher = Blake2s256::new();
-                        hasher.update(input);
-                        let digest = hasher.finalize();
-                        let mut out = [0u8; 32];
-                        out.copy_from_slice(&digest);
-                        let lo = u64::from_le_bytes(out[..8].try_into().unwrap());
-                        let hi = u64::from_le_bytes(out[8..16].try_into().unwrap());
-                        self.registers.set(rd, lo);
-                        self.registers.set(rd + 1, hi);
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                            self.registers.set_tag(rd + 1, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::POSEIDON2 => {
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        if self.zk_mode && (self.registers.tag(rs1) || self.registers.tag(rs2)) {
-                            // This legacy scalar gadget returns only 64 bits
-                            // and is never a Secret<T> declassification path.
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let a = self.registers.get(rs1);
-                        let b = self.registers.get(rs2);
-                        let res = crate::poseidon::poseidon2(a, b);
-                        self.registers.set(rd, res);
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::POSEIDON6 => {
-                        let Some((rd, rs_base)) = crate::encoding::wide::decode_poseidon6(instr)
-                        else {
-                            return Err(VMError::DecodeError);
-                        };
-                        let rd = usize::from(rd);
-                        let rs_base = usize::from(rs_base);
-                        if self.zk_mode {
-                            for index in 0..instruction::wide::crypto::POSEIDON6_INPUTS {
-                                if self.registers.tag(rs_base + index) {
-                                    // This legacy scalar gadget returns only
-                                    // 64 bits and cannot consume Secret<T>.
-                                    return Err(VMError::PrivacyViolation);
-                                }
-                            }
-                        }
-                        let vals = std::array::from_fn(|index| {
-                            debug_assert!(index < instruction::wide::crypto::POSEIDON6_INPUTS);
-                            self.registers.get(rs_base + index)
-                        });
-                        let res = crate::poseidon::poseidon6(vals);
-                        self.registers.set(rd, res);
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::ED25519BATCHVERIFY => {
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        if self.zk_mode && self.registers.tag(rs1) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let mut fail_index = 0u64;
-                        let request_ptr = self.registers.get(rs1);
-                        let payload_len = match self.inspect_owned_public_tlv_header(request_ptr) {
-                            Ok((payload_len, _)) => Some(payload_len),
-                            Err(VMError::PrivacyViolation) => {
-                                return Err(VMError::PrivacyViolation);
-                            }
-                            Err(error) if error.execution_deferral().is_some() => {
-                                return Err(error);
-                            }
-                            Err(_) => None,
-                        };
-                        let ok = if let Some(payload_len) = payload_len {
-                            if payload_len
-                                > u64::try_from(crate::gas::ED25519_BATCH_MAX_PAYLOAD_BYTES)
-                                    .expect("batch payload limit always fits u64")
-                            {
-                                false
-                            } else {
-                                self.debit_gas(crate::gas::ed25519_batch_extra_gas(
-                                    payload_len,
-                                    0,
-                                ))?;
-                                let request = self
-                                    .validate_public_crypto_tlv(request_ptr)?
-                                    .and_then(|tlv_req| {
-                                        (tlv_req.type_id_raw()
-                                            == crate::pointer_abi::PointerType::NoritoBytes as u16)
-                                            .then(|| {
-                                                norito::decode_from_bytes_with_limits::<
-                                                    crate::signature::Ed25519BatchRequest,
-                                                >(
-                                                    tlv_req.payload,
-                                                    crate::gas::ED25519_BATCH_DECODE_LIMITS,
-                                                )
-                                                .ok()
-                                            })
-                                            .flatten()
-                                    });
-                                if let Some(request) = request {
-                                    if request.entries.is_empty() {
-                                        false
-                                    } else if request.entries.len()
-                                        > crate::gas::ED25519_BATCH_MAX_ENTRIES
-                                    {
-                                        fail_index = u64::try_from(request.entries.len())
-                                            .map_err(|_| VMError::GasCostOverflow)?;
-                                        false
-                                    } else {
-                                        let entry_count = u64::try_from(request.entries.len())
-                                            .map_err(|_| VMError::GasCostOverflow)?;
-                                        self.debit_gas(crate::gas::ed25519_batch_extra_gas(
-                                            0,
-                                            entry_count,
-                                        ))?;
-                                        match crate::signature::verify_ed25519_batch(
-                                            &request,
-                                            crate::gas::ED25519_BATCH_MAX_ENTRIES,
-                                        ) {
-                                            Ok(()) => true,
-                                            Err(err) => {
-                                                fail_index = match err {
-                                                    crate::signature::Ed25519BatchError::Empty => 0,
-                                                    crate::signature::Ed25519BatchError::TooMany {
-                                                        actual,
-                                                        ..
-                                                    } => u64::try_from(actual)
-                                                        .map_err(|_| VMError::GasCostOverflow)?,
-                                                    crate::signature::Ed25519BatchError::InvalidEntry {
-                                                        index,
-                                                    }
-                                                    | crate::signature::Ed25519BatchError::SignatureFailed {
-                                                        index,
-                                                    } => u64::try_from(index)
-                                                        .map_err(|_| VMError::GasCostOverflow)?,
-                                                };
-                                                false
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    false
-                                }
-                            }
-                        } else {
-                            false
-                        };
-                        self.registers.set(rd, if ok { 1 } else { 0 });
-                        self.registers.set(rs2, fail_index);
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                            self.registers.set_tag(rs2, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::ED25519VERIFY => {
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        if self.zk_mode
-                            && (self.registers.tag(rd)
-                                || self.registers.tag(rs1)
-                                || self.registers.tag(rs2))
-                        {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let msg_ptr = self.registers.get(rs1);
-                        let sig_ptr = self.registers.get(rs2);
-                        let pk_ptr = self.registers.get(rd);
-                        let operands_ready =
-                            self.preflight_signature_opcode_payloads([msg_ptr, sig_ptr, pk_ptr])?;
-                        let ok = if operands_ready
-                            && let (Some(tlv_msg), Some(tlv_sig), Some(tlv_pk)) = (
-                                self.validate_public_crypto_tlv(msg_ptr)?,
-                                self.validate_public_crypto_tlv(sig_ptr)?,
-                                self.validate_public_crypto_tlv(pk_ptr)?,
-                            ) {
-                            let types_ok = tlv_msg.type_id_raw()
-                                == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_sig.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_pk.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16;
-                            types_ok
-                                && crate::signature::verify_signature(
-                                    crate::signature::SignatureScheme::Ed25519,
-                                    tlv_msg.payload,
-                                    tlv_sig.payload,
-                                    tlv_pk.payload,
-                                )
-                        } else {
-                            false
-                        };
-                        self.registers.set(rd, if ok { 1 } else { 0 });
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::ECDSAVERIFY => {
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        if self.zk_mode
-                            && (self.registers.tag(rd)
-                                || self.registers.tag(rs1)
-                                || self.registers.tag(rs2))
-                        {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let msg_ptr = self.registers.get(rs1);
-                        let sig_ptr = self.registers.get(rs2);
-                        let pk_ptr = self.registers.get(rd);
-                        let operands_ready =
-                            self.preflight_signature_opcode_payloads([msg_ptr, sig_ptr, pk_ptr])?;
-                        let ok = if operands_ready
-                            && let (Some(tlv_msg), Some(tlv_sig), Some(tlv_pk)) = (
-                                self.validate_public_crypto_tlv(msg_ptr)?,
-                                self.validate_public_crypto_tlv(sig_ptr)?,
-                                self.validate_public_crypto_tlv(pk_ptr)?,
-                            ) {
-                            let types_ok = tlv_msg.type_id_raw()
-                                == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_sig.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_pk.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16;
-                            types_ok
-                                && crate::signature::verify_signature(
-                                    crate::signature::SignatureScheme::Secp256k1,
-                                    tlv_msg.payload,
-                                    tlv_sig.payload,
-                                    tlv_pk.payload,
-                                )
-                        } else {
-                            false
-                        };
-                        self.registers.set(rd, if ok { 1 } else { 0 });
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::DILITHIUMVERIFY => {
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        if self.zk_mode
-                            && (self.registers.tag(rd)
-                                || self.registers.tag(rs1)
-                                || self.registers.tag(rs2))
-                        {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let msg_ptr = self.registers.get(rs1);
-                        let sig_ptr = self.registers.get(rs2);
-                        let pk_ptr = self.registers.get(rd);
-                        let operands_ready =
-                            self.preflight_signature_opcode_payloads([msg_ptr, sig_ptr, pk_ptr])?;
-                        let ok = if operands_ready
-                            && let (Some(tlv_msg), Some(tlv_sig), Some(tlv_pk)) = (
-                                self.validate_public_crypto_tlv(msg_ptr)?,
-                                self.validate_public_crypto_tlv(sig_ptr)?,
-                                self.validate_public_crypto_tlv(pk_ptr)?,
-                            ) {
-                            let types_ok = tlv_msg.type_id_raw()
-                                == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_sig.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_pk.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16;
-                            types_ok
-                                && crate::signature::verify_signature(
-                                    crate::signature::SignatureScheme::MlDsa,
-                                    tlv_msg.payload,
-                                    tlv_sig.payload,
-                                    tlv_pk.payload,
-                                )
-                        } else {
-                            false
-                        };
-                        self.registers.set(rd, if ok { 1 } else { 0 });
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::zk::ASSERT => {
-                        if unlikely(!self.zk_mode) {
-                            return Err(VMError::ZkExtensionDisabled);
-                        }
-                        let rs = instruction::wide::rs1(instr);
-                        self.zk_require_public_trap_operands(&[rs])?;
-                        if self.zk_trace_collection_enabled() {
-                            self.constraints.record(Constraint::Zero {
-                                reg: rs,
-                                cycle: self.cycles,
-                            });
-                        }
-                        let value = self.registers.get(rs);
-                        if value != 0 {
-                            self.constraint_failed = true;
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::zk::ASSERT_EQ => {
-                        if unlikely(!self.zk_mode) {
-                            return Err(VMError::ZkExtensionDisabled);
-                        }
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        self.zk_require_public_trap_operands(&[rs1, rs2])?;
-                        if self.zk_trace_collection_enabled() {
-                            self.constraints.record(Constraint::Eq {
-                                reg1: rs1,
-                                reg2: rs2,
-                                cycle: self.cycles,
-                            });
-                        }
-                        let v1 = self.registers.get(rs1);
-                        let v2 = self.registers.get(rs2);
-                        if v1 != v2 {
-                            self.constraint_failed = true;
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::zk::FADD => {
-                        if unlikely(!self.zk_mode) {
-                            return Err(VMError::ZkExtensionDisabled);
-                        }
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let v1 = self.registers.get(rs1);
-                        let v2 = self.registers.get(rs2);
-                        let res = crate::field::add(v1, v2);
-                        self.registers.set(rd, res);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::zk::FSUB => {
-                        if unlikely(!self.zk_mode) {
-                            return Err(VMError::ZkExtensionDisabled);
-                        }
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let v1 = self.registers.get(rs1);
-                        let v2 = self.registers.get(rs2);
-                        let res = crate::field::sub(v1, v2);
-                        self.registers.set(rd, res);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::zk::FMUL => {
-                        if unlikely(!self.zk_mode) {
-                            return Err(VMError::ZkExtensionDisabled);
-                        }
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        let tag = self.zk_match_tags(rs1, rs2)?;
-                        let v1 = self.registers.get(rs1);
-                        let v2 = self.registers.get(rs2);
-                        let res = crate::field::mul(v1, v2);
-                        self.registers.set(rd, res);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::zk::FINV => {
-                        if unlikely(!self.zk_mode) {
-                            return Err(VMError::ZkExtensionDisabled);
-                        }
-                        let rd = instruction::wide::rd(instr);
-                        let rs = instruction::wide::rs1(instr);
-                        self.zk_require_public_trap_operands(&[rs])?;
-                        let tag = self.registers.tag(rs);
-                        let value = self.registers.get(rs);
-                        match crate::field::inv(value) {
-                            Some(inv) => {
-                                self.registers.set(rd, inv);
-                                self.zk_apply_tag(rd, Some(tag));
-                            }
-                            None => {
-                                self.constraint_failed = true;
-                            }
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::zk::ASSERT_RANGE => {
-                        if unlikely(!self.zk_mode) {
-                            return Err(VMError::ZkExtensionDisabled);
-                        }
-                        let rs = instruction::wide::rs1(instr);
-                        let imm = instruction::wide::imm8(instr) as u8;
-                        self.zk_require_public_trap_operands(&[rs])?;
-                        if self.zk_trace_collection_enabled() {
-                            self.constraints.record(Constraint::Range {
-                                reg: rs,
-                                bits: imm,
-                                cycle: self.cycles,
-                            });
-                        }
-                        if imm <= 64 {
-                            let mask = if imm == 64 {
-                                u64::MAX
-                            } else {
-                                (1u64 << imm) - 1
-                            };
-                            let value = self.registers.get(rs);
-                            if value & !mask != 0 {
-                                self.constraint_failed = true;
-                            }
-                        } else {
-                            self.constraint_failed = true;
-                        }
-                        self.pc = self.pc.wrapping_add(length);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::PARBEGIN | instruction::wide::crypto::PAREND => {
-                        // Parallel sections are markers; no state change required.
-                        self.pc = self.pc.wrapping_add(length);
                         self.cycles += 1;
                         continue;
                     }
                     _ => {
                         if crate::dev_env::debug_invalid_enabled() {
                             eprintln!(
-                                "[invalid wide opcode] pc=0x{pc:08x} instr=0x{ins:08x} op_lo=0x{op_lo:02x} op_hi=0x{op_hi:02x}",
+                                "[invalid opcode] pc=0x{pc:08x} instr=0x{ins:08x} opcode=0x{wide_op:02x}",
                                 pc = self.pc,
                                 ins = instr,
-                                op_lo = opcode,
-                                op_hi = wide_op,
                             );
                         }
-                        return Err(VMError::InvalidOpcode((instr & 0xFFFF) as u16));
+                        return Err(VMError::Trap(VmTrap::InvalidOpcode(u16::from(wide_op))));
                     }
                 }
-            }
-            if let Some((before, reservation)) = pending_cycles.take() {
-                reservation.complete(self.cycles.checked_sub(before))?;
             }
             if let Some(step) = pending_step.take() {
                 recorder
@@ -6158,31 +4886,28 @@ impl IVM {
                 let remaining = self.max_cycles - self.cycles;
                 // Preserve the existing OOG outcome when padding cannot be paid.
                 // Otherwise admit its complete root backing before any padding
-                // cycles, shared allowance or gas are consumed.
-                if self.gas_remaining >= remaining {
+                // cycles or gas are consumed.
+                if O::ENABLED && self.gas_remaining >= remaining {
                     self.prepare_trace_padding(&invocation_trace, remaining)?;
                 }
                 let native_before_padding = (self.gas_remaining, self.cycles);
-                if let Some(budget) = &cycle_budget {
-                    // Padding contributes to architectural cycles even when the
-                    // existing following gas check rejects the padded execution.
-                    budget.reserve(remaining)?.complete(Some(remaining))?;
-                }
                 self.cycles = self.max_cycles;
                 // Padding instructions still consume gas like NOPs (cost 1 each)
                 if self.gas_remaining < remaining {
-                    return Err(VMError::OutOfGas);
+                    return Err(VMError::Trap(VmTrap::OutOfGas));
                 } else {
                     self.gas_remaining -= remaining;
                 }
-                self.native_padding_completed(native_before_padding.0, native_before_padding.1);
-                self.publish_trace_cycles(&invocation_trace, &mut last_logged_cycle)?;
+                if O::ENABLED {
+                    self.native_padding_completed(native_before_padding.0, native_before_padding.1);
+                    self.publish_trace_cycles(&invocation_trace, &mut last_logged_cycle)?;
+                }
             }
             self.commit_memory_after_run_if_needed();
             if let Some(error) = self.contract_abort_error.clone() {
                 Err(error.into_vm_error())
             } else if self.constraint_failed {
-                Err(VMError::AssertionFailed)
+                Err(VMError::Trap(VmTrap::AssertionFailed))
             } else {
                 if self.strict_return_integrity {
                     self.call_result_word_count()?;
@@ -6204,13 +4929,6 @@ impl IVM {
             }
         };
         self.finish_trace_invocation(invocation_trace);
-        let result = result.and_then(|()| {
-            // A host may swallow a nested error and return from its last syscall.
-            // Never accept such a parent after a shared reservation was refused.
-            cycle_budget
-                .as_ref()
-                .map_or(Ok(()), |budget| budget.ensure_healthy())
-        });
         if let Some(recorder) = recorder {
             if let Some(step) = pending_step.take() {
                 let trap = result
@@ -6387,9 +5105,12 @@ impl IVM {
         // Gate by policy and invoke host handler directly
         let num = crate::syscalls::SYSCALL_GET_MERKLE_COMPACT;
         if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), num) {
-            return Err(VMError::UnknownSyscall(num));
+            return Err(VMError::Trap(VmTrap::UnknownSyscall(num)));
         }
-        let mut host = self.host.take().ok_or(VMError::HostUnavailable)?;
+        let mut host = self
+            .host
+            .take()
+            .ok_or(VMError::Deferred(crate::error::VmDeferral::HostUnavailable))?;
         let syscall_result = self.execute_syscall(host.as_mut(), num);
         self.host = Some(host);
         syscall_result?;
@@ -6401,7 +5122,7 @@ impl IVM {
         let mut buf = vec![0u8; total];
         self.memory.load_bytes(out_ptr, &mut buf)?;
         let (cp, _) = crate::merkle_utils::decode_compact_proof_bytes(&buf)
-            .map_err(|_| VMError::DecodeError)?;
+            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
         // Read root
         let mut root = [0u8; 32];
         self.memory.load_bytes(root_out, &mut root)?;
@@ -6427,9 +5148,9 @@ impl IVM {
         depth_cap: Option<usize>,
     ) -> Result<crate::merkle_utils::CompactProofBundle, VMError> {
         if idx >= crate::parallel::REGISTER_COUNT {
-            return Err(VMError::RegisterOutOfBounds);
+            return Err(VMError::Trap(VmTrap::RegisterOutOfBounds));
         }
-        let idx = u64::try_from(idx).map_err(|_| VMError::RegisterOutOfBounds)?;
+        let idx = u64::try_from(idx).map_err(|_| VMError::Trap(VmTrap::RegisterOutOfBounds))?;
         let out_ptr = Memory::OUTPUT_START;
         let root_out = out_ptr + 12288;
         // Set syscall arguments in registers
@@ -6440,9 +5161,12 @@ impl IVM {
         // Gate by policy and invoke host handler directly
         let num = crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT;
         if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), num) {
-            return Err(VMError::UnknownSyscall(num));
+            return Err(VMError::Trap(VmTrap::UnknownSyscall(num)));
         }
-        let mut host = self.host.take().ok_or(VMError::HostUnavailable)?;
+        let mut host = self
+            .host
+            .take()
+            .ok_or(VMError::Deferred(crate::error::VmDeferral::HostUnavailable))?;
         let syscall_result = self.execute_syscall(host.as_mut(), num);
         self.host = Some(host);
         syscall_result?;
@@ -6454,7 +5178,7 @@ impl IVM {
         let mut buf = vec![0u8; total];
         self.memory.load_bytes(out_ptr, &mut buf)?;
         let (cp, _) = crate::merkle_utils::decode_compact_proof_bytes(&buf)
-            .map_err(|_| VMError::DecodeError)?;
+            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
         // Read root
         let mut root = [0u8; 32];
         self.memory.load_bytes(root_out, &mut root)?;
@@ -6487,6 +5211,7 @@ mod ivm_sched_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{VmDeferral, VmTrap};
     use crate::{instruction, ivm_cache, metadata::LITERAL_SECTION_MAGIC};
     use std::{
         any::Any,
@@ -6494,18 +5219,6 @@ mod tests {
         collections::BTreeMap,
         sync::atomic::{AtomicU32, Ordering as AtomicOrdering},
     };
-    #[cfg(feature = "beep")]
-    #[test]
-    fn unavailable_audio_output_is_safe() {
-        let played = Cell::new(false);
-        with_audio_mixer(
-            || Err(DeviceSinkError::NoDevice),
-            |_| {
-                played.set(true);
-            },
-        );
-        assert!(!played.get());
-    }
     #[test]
     fn private_memory_ranges_merge_split_and_respect_half_open_boundaries() {
         let mut ranges = PrivateMemoryRanges::default();
@@ -6603,9 +5316,9 @@ mod tests {
         PrivateMemoryRanges::refuse_next_growth_for_testing();
         assert!(matches!(
             vm.store_u32(start + 4, 7),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(vm.memory.load_u32(start + 4).unwrap(), 0xAABB_CCDD);
         assert_eq!(vm.private_memory_bytes, before);
@@ -6625,9 +5338,9 @@ mod tests {
         PrivateMemoryRanges::refuse_next_growth_for_testing();
         assert!(matches!(
             vm.alloc_host_private_tlv(&[1, 2, 3]),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(vm.memory.heap_allocated_len(), heap);
         assert!(vm.private_memory_bytes.is_empty());
@@ -6652,7 +5365,7 @@ mod tests {
             .unwrap();
         let before = vm.private_memory_bytes.try_clone().unwrap();
         assert!(
-            matches!(vm.scrub_private_memory(), Err(VMError::ExecutionDeferred(__actual_error_field)) if __actual_error_field == (
+            matches!(vm.scrub_private_memory(), Err(VMError::Deferred(VmDeferral::ExecutionDeferred(__actual_error_field))) if __actual_error_field == (
                 crate::error::ExecutionDeferral::LocalInvariantViolation
             ))
         );
@@ -6667,7 +5380,7 @@ mod tests {
             number
         ));
         assert!(
-            matches!(require_registered_syscall_metering(number, None), Err(VMError::UnknownSyscall(__actual_error_field)) if __actual_error_field == (number))
+            matches!(require_registered_syscall_metering(number, None), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (number))
         );
     }
     #[test]
@@ -6677,12 +5390,20 @@ mod tests {
             dispatched: bool,
         }
         impl IVMHost for ToolingHost {
-            fn prepare_syscall(&self, number: u32, _vm: &IVM) -> Result<u64, VMError> {
+            fn prepare_syscall(
+                &self,
+                number: u32,
+                _vm: crate::host::SyscallQuote<'_>,
+            ) -> Result<u64, VMError> {
                 assert_eq!(number, 0x00FD_0001);
                 self.prepared.set(true);
                 Ok(0)
             }
-            fn syscall(&mut self, number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
+            fn syscall(
+                &mut self,
+                number: u32,
+                _vm: &mut dyn crate::host::SyscallContext,
+            ) -> Result<u64, VMError> {
                 assert_eq!(number, 0x00FD_0001);
                 self.dispatched = true;
                 Ok(0)
@@ -6705,7 +5426,7 @@ mod tests {
         assert!(!crate::syscalls::is_koto_test_syscall(number));
         assert!(host_syscall_metering_spec(SyscallPolicy::AbiV1, number).is_none());
         let mut code = Vec::new();
-        code.extend_from_slice(&crate::encoding::wide::encode_syscallx(number).to_le_bytes());
+        code.extend_from_slice(&crate::encoding::wide::encode_scall(number).to_le_bytes());
         code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
         let mut vm = IVM::new(u64::MAX);
         vm.load_code(&code)
@@ -6730,12 +5451,11 @@ mod tests {
             crate::syscalls::SYSCALL_STATE_COUNT,
         ] {
             let mut program = ProgramMetadata::default().encode();
-            program
-                .extend_from_slice(&crate::encoding::wide::encode_syscallx(syscall).to_le_bytes());
+            program.extend_from_slice(&crate::encoding::wide::encode_scall(syscall).to_le_bytes());
             program.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
             let mut vm = IVM::new(u64::MAX);
             assert!(
-                matches!((&(vm.load_program(&program)), &(VMError::GenericSyscallNotAllowed { syscall })), (Err(VMError::GenericSyscallNotAllowed { syscall: __actual_syscall }), VMError::GenericSyscallNotAllowed { syscall: __expected_syscall }) if __actual_syscall == __expected_syscall),
+                matches!((&(vm.load_program(&program)), &(VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall }))), (Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: __actual_syscall })), VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: __expected_syscall })) if __actual_syscall == __expected_syscall),
                 "generic admission accepted durable-state syscall {syscall:#08x}"
             );
         }
@@ -6749,19 +5469,19 @@ mod tests {
         ));
         assert!(!crate::syscalls::is_koto_test_syscall(syscall));
         let mut program = ProgramMetadata::default().encode();
-        program.extend_from_slice(&crate::encoding::wide::encode_syscallx(syscall).to_le_bytes());
+        program.extend_from_slice(&crate::encoding::wide::encode_scall(syscall).to_le_bytes());
         program.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
         let mut admitted = IVM::new(u64::MAX);
         assert!(
-            matches!(admitted.load_program(&program), Err(VMError::UnknownSyscall(__actual_error_field)) if __actual_error_field == (syscall))
+            matches!(admitted.load_program(&program), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (syscall))
         );
         let mut code = Vec::new();
-        code.extend_from_slice(&crate::encoding::wide::encode_syscallx(syscall).to_le_bytes());
+        code.extend_from_slice(&crate::encoding::wide::encode_scall(syscall).to_le_bytes());
         code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
         let mut raw = IVM::new(u64::MAX);
         raw.load_code(&code).expect("load raw generic program");
         assert!(
-            matches!(raw.run(), Err(VMError::UnknownSyscall(__actual_error_field)) if __actual_error_field == (syscall))
+            matches!(raw.run(), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (syscall))
         );
     }
     #[test]
@@ -6771,11 +5491,19 @@ mod tests {
             dispatched: bool,
         }
         impl IVMHost for DispatchSpy {
-            fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, VMError> {
+            fn prepare_syscall(
+                &self,
+                _number: u32,
+                _vm: crate::host::SyscallQuote<'_>,
+            ) -> Result<u64, VMError> {
                 self.prepared.set(true);
                 Ok(0)
             }
-            fn syscall(&mut self, _number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
+            fn syscall(
+                &mut self,
+                _number: u32,
+                _vm: &mut dyn crate::host::SyscallContext,
+            ) -> Result<u64, VMError> {
                 self.dispatched = true;
                 Ok(0)
             }
@@ -6795,7 +5523,7 @@ mod tests {
             crate::syscalls::SYSCALL_STATE_COUNT,
         ] {
             let mut code = Vec::new();
-            code.extend_from_slice(&crate::encoding::wide::encode_syscallx(syscall).to_le_bytes());
+            code.extend_from_slice(&crate::encoding::wide::encode_scall(syscall).to_le_bytes());
             code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
             let mut vm = IVM::new(u64::MAX);
             vm.load_code(&code).expect("load raw generic program");
@@ -6806,7 +5534,7 @@ mod tests {
                 dispatched: false,
             };
             assert!(
-                matches!((&(vm.run_with_host(&mut host)), &(VMError::GenericSyscallNotAllowed { syscall })), (Err(VMError::GenericSyscallNotAllowed { syscall: __actual_syscall }), VMError::GenericSyscallNotAllowed { syscall: __expected_syscall }) if __actual_syscall == __expected_syscall)
+                matches!((&(vm.run_with_host(&mut host)), &(VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall }))), (Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: __actual_syscall })), VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: __expected_syscall })) if __actual_syscall == __expected_syscall)
             );
             assert!(
                 !host.prepared.get(),
@@ -6823,11 +5551,19 @@ mod tests {
             dispatched: bool,
         }
         impl IVMHost for ToolingHost {
-            fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, VMError> {
+            fn prepare_syscall(
+                &self,
+                _number: u32,
+                _vm: crate::host::SyscallQuote<'_>,
+            ) -> Result<u64, VMError> {
                 self.prepared.set(true);
                 Ok(0)
             }
-            fn syscall(&mut self, _number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
+            fn syscall(
+                &mut self,
+                _number: u32,
+                _vm: &mut dyn crate::host::SyscallContext,
+            ) -> Result<u64, VMError> {
                 self.dispatched = true;
                 Ok(0)
             }
@@ -6844,7 +5580,7 @@ mod tests {
         }
         let number = crate::syscalls::SYSCALL_KOTO_TEST_INVOKE_ENTRYPOINT_AS;
         let mut code = Vec::new();
-        code.extend_from_slice(&crate::encoding::wide::encode_syscallx(number).to_le_bytes());
+        code.extend_from_slice(&crate::encoding::wide::encode_scall(number).to_le_bytes());
         code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
         let mut vm = IVM::new(u64::MAX);
         vm.load_code(&code)
@@ -6854,7 +5590,7 @@ mod tests {
             dispatched: false,
         };
         assert!(
-            matches!(vm.run_with_host(&mut host), Err(VMError::UnknownSyscall(__actual_error_field)) if __actual_error_field == (number))
+            matches!(vm.run_with_host(&mut host), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (number))
         );
         assert!(!host.prepared.get());
         assert!(!host.dispatched);
@@ -6960,7 +5696,7 @@ mod tests {
         }
         assert!(matches!(
             vm.finalize_syscall_output_privacy(crate::syscalls::SYSCALL_STATE_SCAN),
-            Err(VMError::PrivacyViolation)
+            Err(VMError::Trap(VmTrap::PrivacyViolation))
         ));
         for register in 10..=12 {
             assert!(
@@ -6995,13 +5731,21 @@ mod tests {
     fn run_with_host_accepts_non_sync_host() {
         struct NonSyncHost(Cell<u64>);
         impl IVMHost for NonSyncHost {
-            fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, VMError> {
+            fn prepare_syscall(
+                &self,
+                _number: u32,
+                _vm: crate::host::SyscallQuote<'_>,
+            ) -> Result<u64, VMError> {
                 Ok(0)
             }
-            fn syscall(&mut self, _number: u32, vm: &mut IVM) -> Result<u64, VMError> {
+            fn syscall(
+                &mut self,
+                _number: u32,
+                vm: &mut dyn crate::host::SyscallContext,
+            ) -> Result<u64, VMError> {
                 let next = self.0.get().saturating_add(1);
                 self.0.set(next);
-                vm.set_register(10, next);
+                vm.write_register(10, next)?;
                 Ok(0)
             }
             fn as_any(&mut self) -> &mut dyn Any
@@ -7038,8 +5782,9 @@ mod tests {
     }
     fn program_with_imm(imm: i16) -> Vec<u8> {
         let mut bytes = ProgramMetadata::default().encode();
-        let imm8 = imm.clamp(-128, 127) as i8;
-        let add = crate::encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 1, 0, imm8);
+        let imm14 = imm.clamp(instruction::wide::IMM14_MIN, instruction::wide::IMM14_MAX);
+        let add =
+            crate::encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 1, 0, imm14);
         bytes.extend_from_slice(&add.to_le_bytes());
         bytes.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
         bytes
@@ -7062,9 +5807,9 @@ mod tests {
             DefaultHost::new(),
         )));
         first.run().expect("first program runs");
-        let first_summary = first.execution_summary();
+        let first_summary = first.execution_summary().unwrap();
         second.run().expect("second program runs");
-        let second_summary = second.execution_summary();
+        let second_summary = second.execution_summary().unwrap();
         assert_eq!(first_summary, second_summary);
         assert_eq!(first_summary.version, EXECUTION_SUMMARY_VERSION_V1);
         assert_eq!(first_summary.code_hash, first.code_hash());
@@ -7088,7 +5833,7 @@ mod tests {
         let mut vm = quiet_vm(u64::MAX);
         vm.load_program(&store_program_with_mode(0, 0))
             .expect("program loads");
-        let before = vm.memory.current_root();
+        let before = vm.memory.root().unwrap();
         assert!(!vm.memory.dirty_for_testing());
         vm.set_register(1, Memory::HEAP_START);
         vm.set_register(2, 0xCAFE_BABE_DEAD_BEEFu64);
@@ -7097,9 +5842,81 @@ mod tests {
             vm.memory.dirty_for_testing(),
             "non-ZK execution should not rebuild the full memory Merkle tree eagerly"
         );
-        let summary = vm.execution_summary();
+        let summary = vm.execution_summary().unwrap();
         assert!(!vm.memory.dirty_for_testing());
         assert_ne!(summary.final_memory_root, *before.as_ref());
+    }
+    #[test]
+    fn ordinary_load_and_run_never_allocate_memory_merkle_storage() {
+        let program = store_program_with_mode(0, 0);
+        let mut vm = quiet_vm(u64::MAX);
+        assert!(!vm.memory.merkle_storage_allocated());
+        vm.load_program(&program).expect("program loads");
+        let template = vm.try_runtime_template().expect("capture baseline");
+        vm.set_register(1, Memory::HEAP_START);
+        vm.set_register(2, 0xCAFE_BABE_DEAD_BEEFu64);
+        vm.run().expect("program runs");
+        assert_eq!(
+            vm.memory.load_u64(Memory::HEAP_START).unwrap(),
+            0xCAFE_BABE_DEAD_BEEFu64
+        );
+        // Loading, capturing a baseline, running, a warm reset and a second
+        // run request no root.
+        vm.reset_from_runtime_template(&template)
+            .expect("warm reset");
+        vm.set_register(1, Memory::HEAP_START);
+        vm.set_register(2, 7);
+        vm.run().expect("program runs again");
+        assert!(!vm.memory.merkle_storage_allocated());
+        assert!(!template.data().memory.merkle_storage_allocated());
+        // The summary's first root request allocates the storage and commits
+        // every leaf written since the zero image.
+        let mut eager = quiet_vm(u64::MAX);
+        eager.memory.root().unwrap();
+        eager.load_program(&program).expect("program loads");
+        eager.set_register(1, Memory::HEAP_START);
+        eager.set_register(2, 7);
+        eager.run().expect("program runs");
+        let summary = vm.execution_summary().unwrap();
+        assert!(vm.memory.merkle_storage_allocated());
+        assert_eq!(
+            summary.final_memory_root,
+            eager.execution_summary().unwrap().final_memory_root
+        );
+    }
+    #[test]
+    fn zk_trace_collection_allocates_memory_merkle_storage_before_the_first_step() {
+        let mut vm = quiet_vm(u64::MAX);
+        vm.load_program(&store_program_with_mode(crate::ivm_mode::ZK, 4))
+            .expect("program loads");
+        vm.set_zk_trace_enabled(true);
+        assert!(!vm.memory.merkle_storage_allocated());
+        // A refused allocation defers the invocation before any guest effect.
+        crate::byte_merkle_tree::refuse_next_node_allocation_for_test();
+        vm.set_register(1, Memory::HEAP_START);
+        vm.set_register(2, 0xABCD_EF01_2345_6789u64);
+        assert!(matches!(
+            vm.run(),
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable
+            )))
+        ));
+        assert!(!vm.memory.merkle_storage_allocated());
+        assert_eq!(vm.memory.load_u64(Memory::HEAP_START).unwrap(), 0);
+        assert!(vm.step_log().is_empty());
+        vm.set_register(1, Memory::HEAP_START);
+        vm.set_register(2, 0xABCD_EF01_2345_6789u64);
+        vm.run().expect("program runs");
+        assert!(vm.memory.merkle_storage_allocated());
+        assert_eq!(
+            vm.memory.load_u64(Memory::HEAP_START).unwrap(),
+            0xABCD_EF01_2345_6789u64
+        );
+        let final_root = vm.memory.root().unwrap();
+        assert_eq!(
+            vm.step_log().last().expect("recorded cycles").mem_root,
+            final_root
+        );
     }
     #[test]
     fn zk_run_with_trace_collection_disabled_defers_memory_merkle_commit() {
@@ -7107,7 +5924,7 @@ mod tests {
         vm.load_program(&store_program_with_mode(crate::ivm_mode::ZK, 4))
             .expect("program loads");
         vm.set_zk_trace_enabled(false);
-        let before = vm.memory.current_root();
+        let before = vm.memory.root().unwrap();
         assert!(!vm.memory.dirty_for_testing());
         vm.set_register(1, Memory::HEAP_START);
         vm.set_register(2, 0xABCD_EF01_2345_6789u64);
@@ -7116,7 +5933,7 @@ mod tests {
             vm.memory.dirty_for_testing(),
             "ZK semantic execution without trace collection should not rebuild the full memory Merkle tree eagerly"
         );
-        let summary = vm.execution_summary();
+        let summary = vm.execution_summary().unwrap();
         assert!(!vm.memory.dirty_for_testing());
         assert_ne!(summary.final_memory_root, *before.as_ref());
     }
@@ -7131,7 +5948,7 @@ mod tests {
         vm.load_program(&store_program_with_mode(crate::ivm_mode::ZK, 4))
             .expect("program loads");
         vm.set_zk_trace_enabled(true);
-        let before = vm.memory.current_root();
+        let before = vm.memory.root().unwrap();
         assert!(!vm.memory.dirty_for_testing());
         vm.set_register(1, Memory::HEAP_START);
         vm.set_register(2, 0xABCD_EF01_2345_6789u64);
@@ -7140,7 +5957,7 @@ mod tests {
             !vm.memory.dirty_for_testing(),
             "ZK trace collection must keep the final memory root committed"
         );
-        assert_ne!(*vm.memory.current_root().as_ref(), *before.as_ref());
+        assert_ne!(*vm.memory.root().unwrap().as_ref(), *before.as_ref());
     }
     fn empty_blob_tlv() -> Vec<u8> {
         use crate::pointer_abi::PointerType;
@@ -7245,7 +6062,7 @@ mod tests {
             }],
             seiyaku_name: "TestContract".to_owned(),
             compiler_fingerprint: "ivm-runtime-tests".to_owned(),
-            abi_hash: crate::syscalls::compute_abi_hash(crate::SyscallPolicy::AbiV1),
+            abi_hash: crate::IvmProfileId::C10_ABI_V1.abi_hash(),
             features_bitmap: 0,
             access_set_hints: None,
             kotoba: Vec::new(),
@@ -7307,19 +6124,19 @@ mod tests {
         // Reject inconsistency both before preparation and after a valid call
         // may have warmed the code-keyed prepared cache.
         assert!(matches!(
-            prepare_instruction_stream(&code, &wrong_word, 0, &[], None),
-            Err(VMError::DecodeError)
+            prepare_instruction_stream(&code, &wrong_word, 0, &[], None, IvmEngine::C10),
+            Err(VMError::Trap(VmTrap::DecodeError))
         ));
-        assert!(prepare_instruction_stream(&code, &valid, 0, &[], None).is_ok());
+        assert!(prepare_instruction_stream(&code, &valid, 0, &[], None, IvmEngine::C10).is_ok());
         for decoded in [&wrong_word[..], &wrong_pc[..], &[][..]] {
             assert!(matches!(
-                prepare_instruction_stream(&code, decoded, 0, &[], None),
-                Err(VMError::DecodeError)
+                prepare_instruction_stream(&code, decoded, 0, &[], None, IvmEngine::C10),
+                Err(VMError::Trap(VmTrap::DecodeError))
             ));
         }
         assert!(matches!(
-            prepare_instruction_stream(&code[..3], &[], 0, &[], None),
-            Err(VMError::DecodeError)
+            prepare_instruction_stream(&code[..3], &[], 0, &[], None, IvmEngine::C10),
+            Err(VMError::Trap(VmTrap::DecodeError))
         ));
     }
 
@@ -7383,7 +6200,10 @@ mod tests {
         vm.load_program(&program)
             .expect("indexed i64 program loads");
         assert!(!vm.is_validated_literal_pointer(24));
-        assert!(matches!(vm.validate_tlv(24), Err(VMError::NoritoInvalid)));
+        assert!(matches!(
+            vm.validate_tlv(24),
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
+        ));
         vm.run().expect("indexed i64 program runs");
         assert_eq!(vm.register(5), 24);
     }
@@ -7479,7 +6299,10 @@ mod tests {
             for program in programs {
                 let mut vm = IVM::new(u64::MAX);
                 assert!(
-                    matches!(vm.load_program(&program), Err(VMError::InvalidMetadata)),
+                    matches!(
+                        vm.load_program(&program),
+                        Err(VMError::Trap(VmTrap::InvalidMetadata))
+                    ),
                     "indexed admission case {case_id} did not fail closed"
                 );
             }
@@ -7495,11 +6318,11 @@ mod tests {
             .expect("indexed literal start is owned program data");
         assert!(matches!(
             vm.validate_tlv(literal_pointer + 1),
-            Err(VMError::NoritoInvalid)
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
         assert!(matches!(
             vm.validate_tlv(vm.pc()),
-            Err(VMError::NoritoInvalid)
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
     }
     #[test]
@@ -7542,8 +6365,7 @@ mod tests {
     fn raw_code_resets_the_prior_program_execution_profile() {
         set_banner_enabled(false);
         let metadata = ProgramMetadata {
-            mode: crate::metadata::mode::VECTOR | crate::metadata::mode::ZK,
-            vector_length: 8,
+            mode: crate::metadata::mode::ZK,
             max_cycles: 7,
             ..ProgramMetadata::default()
         };
@@ -7553,7 +6375,6 @@ mod tests {
         reused
             .load_program(&profiled_program)
             .expect("profiled program loads");
-        assert!(reused.vector_enabled);
         assert!(reused.zk_mode_enabled());
         reused.pc_alignment = 3;
         reused.cycles = 9;
@@ -7565,18 +6386,11 @@ mod tests {
             17,
             None,
         );
-        let mut raw = Vec::new();
-        raw.extend_from_slice(
-            &crate::encoding::wide::encode_rr(instruction::wide::crypto::SETVL, 0, 0, 8)
-                .to_le_bytes(),
-        );
-        raw.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        let raw = crate::encoding::wide::encode_halt().to_le_bytes();
         reused.load_code(&raw).expect("raw code loads");
         assert_eq!(reused.metadata.mode, 0);
-        assert!(!reused.vector_enabled);
         assert!(!reused.zk_mode_enabled());
         assert_eq!(reused.max_cycles, 0);
-        assert_eq!(reused.vector_length(), default_vector_length());
         assert_eq!(reused.pc_alignment, 0);
         assert_eq!(reused.cycles, 0);
         assert!(!reused.halted);
@@ -7586,14 +6400,11 @@ mod tests {
         let mut fresh = IVM::new(u64::MAX);
         fresh.load_code(&raw).expect("raw code loads in fresh VM");
         let fresh_result = fresh.run();
-        assert!(matches!(
-            reused_result,
-            Err(VMError::VectorExtensionDisabled)
-        ));
-        assert!(matches!(
-            fresh_result,
-            Err(VMError::VectorExtensionDisabled)
-        ));
+        // The reused runtime behaves exactly like a fresh one.
+        assert!(reused_result.is_ok(), "{reused_result:?}");
+        assert!(fresh_result.is_ok(), "{fresh_result:?}");
+        assert_eq!(reused.get_cycle_count(), fresh.get_cycle_count());
+        assert_eq!(reused.remaining_gas(), fresh.remaining_gas());
     }
     #[test]
     fn deployable_contract_rejects_noncanonical_indirect_control_flow_at_admission() {
@@ -7604,7 +6415,10 @@ mod tests {
         program[instruction_start..].copy_from_slice(&indirect.to_le_bytes());
         let mut vm = IVM::new(u64::MAX);
         assert!(
-            matches!(vm.load_program(&program), Err(VMError::InvalidMetadata)),
+            matches!(
+                vm.load_program(&program),
+                Err(VMError::Trap(VmTrap::InvalidMetadata))
+            ),
             "unverifiable indirect control flow must fail before execution"
         );
     }
@@ -7620,10 +6434,10 @@ mod tests {
         let err = vm.run().expect_err("literal prefix must not execute");
         assert!(matches!(
             err,
-            VMError::MemoryAccessViolation {
+            VMError::Trap(VmTrap::MemoryAccessViolation {
                 perm: Perm::EXECUTE,
                 ..
-            }
+            })
         ));
     }
     #[test]
@@ -7633,20 +6447,28 @@ mod tests {
         let mut vm = IVM::new(u64::MAX);
         vm.load_code(&addi.to_le_bytes()).expect("load raw code");
         let err = vm.run().expect_err("fallthrough must trap");
-        assert!(matches!(err, VMError::MissingHalt));
+        assert!(matches!(err, VMError::Trap(VmTrap::MissingHalt)));
     }
     #[test]
-    fn scallx_dispatches_extended_syscall_id() {
+    fn scall_dispatches_extended_syscall_id() {
         struct RecordingHost {
             seen: Option<u32>,
         }
         impl IVMHost for RecordingHost {
-            fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, VMError> {
+            fn prepare_syscall(
+                &self,
+                _number: u32,
+                _vm: crate::host::SyscallQuote<'_>,
+            ) -> Result<u64, VMError> {
                 Ok(0)
             }
-            fn syscall(&mut self, number: u32, vm: &mut IVM) -> Result<u64, VMError> {
+            fn syscall(
+                &mut self,
+                number: u32,
+                vm: &mut dyn crate::host::SyscallContext,
+            ) -> Result<u64, VMError> {
                 self.seen = Some(number);
-                vm.set_register(10, u64::from(number));
+                vm.write_register(10, u64::from(number))?;
                 Ok(0)
             }
             fn as_any(&mut self) -> &mut dyn std::any::Any
@@ -7659,12 +6481,12 @@ mod tests {
         set_banner_enabled(false);
         let syscall = crate::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS;
         let mut code = Vec::new();
-        code.extend_from_slice(&crate::encoding::wide::encode_syscallx(syscall).to_le_bytes());
+        code.extend_from_slice(&crate::encoding::wide::encode_scall(syscall).to_le_bytes());
         code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
         let mut vm = IVM::new(u64::MAX);
         vm.load_code(&code).expect("load raw code");
         let mut host = RecordingHost { seen: None };
-        vm.run_with_host(&mut host).expect("SCALLX program runs");
+        vm.run_with_host(&mut host).expect("SCALL program runs");
         assert_eq!(host.seen, Some(syscall));
         assert_eq!(vm.register(10), u64::from(syscall));
     }
@@ -7673,10 +6495,10 @@ mod tests {
         let mut vm = quiet_vm(u64::MAX);
         let mut program = ProgramMetadata::default_for(1, 1, 1).encode();
         assert_eq!(program.len(), crate::HEADER_SIZE);
-        program[16] = 2;
+        program[crate::HEADER_ABI_VERSION_OFFSET] = 2;
         program.extend_from_slice(&crate::encoding::encode_halt().to_le_bytes());
         assert!(
-            matches!((&(vm.load_program(&program)), &(VMError::UnsupportedProgramAbiVersion { version: 2 })), (Err(VMError::UnsupportedProgramAbiVersion { version: __actual_version }), VMError::UnsupportedProgramAbiVersion { version: __expected_version }) if __actual_version == __expected_version)
+            matches!((&(vm.load_program(&program)), &(VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { version: 2 }))), (Err(VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { version: __actual_version })), VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { version: __expected_version })) if __actual_version == __expected_version)
         );
     }
     #[test]
@@ -7759,7 +6581,7 @@ mod tests {
         let err = vm
             .alloc_host_tlv(&empty_blob_tlv())
             .expect_err("host TLV spill should fail without heap space");
-        assert!(matches!(err, VMError::OutOfMemory));
+        assert!(matches!(err, VMError::Trap(VmTrap::OutOfMemory)));
     }
     #[test]
     fn host_tlv_preflight_honors_exact_heap_reservation_without_partial_state() {
@@ -7775,7 +6597,7 @@ mod tests {
                 &[small_tlv_len],
                 Memory::HEAP_SIZE + 1,
             ),
-            Err(VMError::OutOfMemory)
+            Err(VMError::Trap(VmTrap::OutOfMemory))
         ));
         let vm = IVM::new(u64::MAX);
         let input_before = vm.input_bump_next;
@@ -7785,7 +6607,7 @@ mod tests {
                 &[Memory::INPUT_SIZE as usize, small_tlv_len],
                 Memory::HEAP_SIZE,
             ),
-            Err(VMError::OutOfMemory)
+            Err(VMError::Trap(VmTrap::OutOfMemory))
         ));
         assert_eq!(vm.input_bump_next, input_before);
         assert_eq!(vm.memory.heap_allocated_len(), heap_before);
@@ -7798,7 +6620,7 @@ mod tests {
             .expect("write well-formed bytes into unallocated heap capacity");
         assert!(matches!(
             vm.validate_tlv(Memory::HEAP_START),
-            Err(VMError::NoritoInvalid)
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
         let ptr = vm
             .alloc_heap(u64::try_from(tlv.len()).expect("TLV length fits u64"))
@@ -7823,13 +6645,13 @@ mod tests {
             .expect("the central decoder accepts allocated HEAP");
         assert!(matches!(
             vm.validate_input_tlv(heap),
-            Err(VMError::NoritoInvalid)
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
         vm.store_bytes(Memory::OUTPUT_START, &tlv)
             .expect("store adversarial OUTPUT envelope");
         assert!(matches!(
             vm.validate_input_tlv(Memory::OUTPUT_START),
-            Err(VMError::NoritoInvalid)
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
     }
     #[test]
@@ -7842,7 +6664,7 @@ mod tests {
         assert!(!vm.argument_decode_is_prepaid(41));
         assert!(matches!(
             vm.consume_prepaid_argument_decode(41),
-            Err(VMError::DecodeError)
+            Err(VMError::Trap(VmTrap::DecodeError))
         ));
         assert!(
             vm.argument_decode_is_prepaid(40),
@@ -7881,7 +6703,7 @@ seiyaku Demo {
   }
 }
 "#;
-        let output = kotodama_lang::session::CompilerSession::default()
+        let output = kotodama_lang::session::CompilerSession::c10()
             .build(kotodama_lang::session::CompileRequest {
                 source,
                 source_name: Some("contracts/runtime_trap.ko"),
@@ -7912,7 +6734,7 @@ seiyaku Demo {
         vm.set_program_counter(entrypoint_pc)
             .expect("select hajimari entrypoint");
         let err = vm.run().expect_err("zero gas should trap");
-        assert!(matches!(err, VMError::OutOfGas));
+        assert!(matches!(err, VMError::Trap(VmTrap::OutOfGas)));
         let diag = vm.last_diagnostic().expect("diagnostic should be captured");
         assert_eq!(diag.trap_kind, VmTrapKind::OutOfGas);
         assert_eq!(diag.budget.gas_limit, 0);
@@ -7925,17 +6747,17 @@ seiyaku Demo {
     #[test]
     fn missing_halt_classifies_as_missing_halt_trap() {
         assert_eq!(
-            IVM::classify_trap(&VMError::MissingHalt),
+            IVM::classify_trap(&VMError::Trap(VmTrap::MissingHalt)),
             VmTrapKind::MissingHalt
         );
     }
     #[test]
     fn host_output_budget_error_has_a_distinct_trap_kind() {
-        let error = VMError::HostOutputBudgetExceeded {
+        let error = VMError::Trap(VmTrap::HostOutputBudgetExceeded {
             resource: crate::HostOutputResource::Bytes,
             attempted: 9,
             limit: 8,
-        };
+        });
         assert_eq!(
             IVM::classify_trap(&error),
             VmTrapKind::HostOutputBudgetExceeded
@@ -7945,23 +6767,28 @@ seiyaku Demo {
     fn unsupported_program_metadata_errors_preserve_exact_trap_kind() {
         let cases = [
             (
-                VMError::UnsupportedProgramVersion { major: 2, minor: 0 },
+                VMError::Trap(VmTrap::UnsupportedProgramVersion { major: 2, minor: 0 }),
                 VmTrapKind::UnsupportedProgramVersion,
             ),
             (
-                VMError::UnsupportedProgramFeatureBits { bits: 0x80 },
+                VMError::Trap(VmTrap::UnsupportedProgramFeatureBits { bits: 0x80 }),
                 VmTrapKind::UnsupportedProgramFeatureBits,
             ),
             (
-                VMError::UnsupportedProgramAbiVersion { version: 2 },
+                VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { version: 2 }),
                 VmTrapKind::UnsupportedProgramAbiVersion,
             ),
             (
-                VMError::ProgramVectorLengthTooLarge {
-                    vector_length: u8::MAX,
-                    max_allowed: 64,
-                },
-                VmTrapKind::ProgramVectorLengthTooLarge,
+                VMError::Trap(VmTrap::CallDepthExceeded),
+                VmTrapKind::CallDepthExceeded,
+            ),
+            (
+                VMError::Trap(VmTrap::ReentrantCall),
+                VmTrapKind::ReentrantCall,
+            ),
+            (
+                VMError::Trap(VmTrap::ControlFlowViolation),
+                VmTrapKind::ControlFlowViolation,
             ),
         ];
         for (error, expected) in cases {
@@ -7970,7 +6797,7 @@ seiyaku Demo {
     }
     #[test]
     fn metered_trap_classifies_as_source_error() {
-        let err = VMError::metered(17, VMError::PermissionDenied);
+        let err = VMError::metered(17, VMError::Trap(VmTrap::PermissionDenied));
         assert_eq!(IVM::classify_trap(&err), VmTrapKind::PermissionDenied);
     }
     #[test]
@@ -8239,10 +7066,6 @@ seiyaku Demo {
     }
 }
 
-#[cfg(test)]
-#[path = "vm_cycle_budget_tests.rs"]
-mod vm_cycle_budget_tests;
-
 /// Completed contract abort details; local attempt failures can never enter this cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CompletedContractAbort {
@@ -8255,13 +7078,201 @@ struct CompletedContractAbort {
 }
 impl CompletedContractAbort {
     fn into_vm_error(self) -> VMError {
-        VMError::ContractAbort {
+        VMError::Trap(VmTrap::ContractAbort {
             contract: self.contract,
             name: self.name,
             error_type: self.error_type,
             schema_hash: self.schema_hash,
             code: self.code,
             message: self.message,
+        })
+    }
+}
+
+#[cfg(test)]
+mod failed_program_install_tests {
+    use super::*;
+    use crate::error::{VmDeferral, VmTrap};
+    use iroha_allocation::AllocationBudget;
+    use kotodama_lang::compiler::{Compiler, CompilerOptions};
+
+    fn compiled(policy: SyscallPolicy) -> PreparedContract {
+        let bytes = Compiler::new_with_options(CompilerOptions {
+            host_policy: policy,
+            ..CompilerOptions::c10()
+        })
+        .compile_source("seiyaku CompleteImage { view fn main() authorize(anyone) { () } }")
+        .unwrap();
+        let profile = IvmProfileId::of_engine_policy(crate::IvmEngine::C10, policy)
+            .expect("C10 implements every named policy");
+        crate::prepare_contract_for_profile(Arc::<[u8]>::from(bytes), profile).unwrap()
+    }
+
+    fn refuse_loader_memory(vm: &mut IVM) {
+        let budget = AllocationBudget::new(1024 * 1024);
+        let recorder = DiagnosticMemoryAccessRecorder::try_new(0, &budget).unwrap();
+        recorder.begin_run(false).unwrap();
+        vm.memory
+            .install_diagnostic_access_recorder(recorder)
+            .unwrap();
+    }
+
+    #[derive(Default)]
+    struct CountingHost {
+        quotes: std::cell::Cell<usize>,
+        calls: usize,
+    }
+    impl IVMHost for CountingHost {
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            _vm: crate::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
+            self.quotes.set(self.quotes.get() + 1);
+            Ok(0)
         }
+        fn syscall(
+            &mut self,
+            _number: u32,
+            _vm: &mut dyn crate::host::SyscallContext,
+        ) -> Result<u64, VMError> {
+            self.calls += 1;
+            Ok(0)
+        }
+        fn as_any(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn failed_named_install_blocks_execution_reset_snapshot_and_template_until_retry() {
+        let baseline = compiled(SyscallPolicy::AbiV1);
+        let named = compiled(SyscallPolicy::AbiV1RuntimeLifecycle);
+        let mut vm = IVM::new(1_000_000);
+        vm.load_prepared(&baseline).unwrap();
+        let baseline_bytes = vm.memory.read_code_bytes();
+        refuse_loader_memory(&mut vm);
+        assert!(matches!(
+            vm.load_prepared(&named),
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::ActiveMemoryCapacity
+            )))
+        ));
+        vm.memory.clear_diagnostic_access_recorder();
+        assert_eq!(vm.memory.read_code_bytes(), baseline_bytes);
+        assert_eq!(vm.syscall_policy(), SyscallPolicy::AbiV1RuntimeLifecycle);
+        let mut host = CountingHost::default();
+        assert!(matches!(
+            vm.run(),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
+        assert!(matches!(
+            vm.run_with_host(&mut host),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
+        assert!(matches!(
+            vm.execute_syscall(&mut host, crate::syscalls::SYSCALL_DEBUG_PRINT),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
+        assert_eq!((host.quotes.get(), host.calls), (0, 0));
+        assert!(matches!(
+            vm.try_runtime_template(),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
+        let mut snapshot = vm.try_clone_snapshot().unwrap();
+        assert!(matches!(
+            snapshot.run(),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
+        vm.reset().unwrap();
+        assert!(matches!(
+            vm.run(),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
+        vm.load_prepared(&named).unwrap();
+        vm.select_entrypoint("main").unwrap();
+        vm.run().unwrap();
+        assert_eq!(vm.syscall_policy(), SyscallPolicy::AbiV1RuntimeLifecycle);
+        assert!(matches!(
+            snapshot.run(),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
+    }
+
+    #[test]
+    fn failed_raw_install_stays_quarantined_until_successful_raw_reload() {
+        let halt = crate::encoding::wide::encode_halt().to_le_bytes();
+        let mut vm = IVM::new(1_000_000);
+        vm.load_prepared(&compiled(SyscallPolicy::AbiV1RuntimeLifecycle))
+            .unwrap();
+        refuse_loader_memory(&mut vm);
+        assert!(matches!(
+            vm.load_code(&halt),
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::ActiveMemoryCapacity
+            )))
+        ));
+        vm.memory.clear_diagnostic_access_recorder();
+        assert_eq!(vm.syscall_policy(), SyscallPolicy::AbiV1);
+        assert!(matches!(
+            vm.run(),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
+        vm.load_code(&halt).unwrap();
+        vm.run().unwrap();
+        assert_eq!(vm.syscall_policy(), SyscallPolicy::AbiV1);
+    }
+
+    #[test]
+    fn failed_child_reload_preserves_the_parent_program() {
+        struct ReloadingHost(usize);
+        impl IVMHost for ReloadingHost {
+            fn prepare_syscall(
+                &self,
+                _number: u32,
+                _vm: crate::host::SyscallQuote<'_>,
+            ) -> Result<u64, VMError> {
+                Ok(0)
+            }
+            fn syscall(
+                &mut self,
+                _number: u32,
+                vm: &mut dyn crate::host::SyscallContext,
+            ) -> Result<u64, VMError> {
+                self.0 += 1;
+                let mut child = vm.try_new_in_same_memory_pool(1_000_000)?;
+                refuse_loader_memory(&mut child);
+                assert!(matches!(
+                    child.load_code(&crate::encoding::wide::encode_halt().to_le_bytes()),
+                    Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                        crate::error::ExecutionDeferral::ActiveMemoryCapacity
+                    )))
+                ));
+                child.memory.clear_diagnostic_access_recorder();
+                assert!(matches!(
+                    child.run(),
+                    Err(VMError::Trap(VmTrap::InvalidMetadata))
+                ));
+                Ok(0)
+            }
+            fn as_any(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+        let syscall = crate::encoding::wide::encode_scall(crate::syscalls::SYSCALL_DEBUG_PRINT);
+        let code = [syscall, syscall, crate::encoding::wide::encode_halt()]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut vm = IVM::new(1_000_000);
+        vm.load_code(&code).unwrap();
+        let mut host = ReloadingHost(0);
+        let parent_hash = vm.code_hash();
+        vm.run_with_host(&mut host).unwrap();
+        assert_eq!(vm.code_hash(), parent_hash);
+        assert_eq!(
+            host.0, 2,
+            "the parent continues with its original instructions"
+        );
     }
 }

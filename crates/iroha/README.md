@@ -24,6 +24,16 @@ mandatory. Cleartext loopback pools do not load trust roots or follow redirects.
 * Read Torii collections with one filter, sort and cursor language
 * Request data based on Iroha Queries from a Peer
 
+`Client::resolve_account_alias_rekey_authenticated(alias, anchor)` resolves an
+alias only when its current controller is the pinned account or a native rekey
+descendant. Ordinary alias reassignment breaks continuity. The signed request
+and successful response bind the exact canonical `rekey_from_account_id`; a
+server that omits or changes that echo is rejected. This is an authenticated
+read from the configured ledger reader, not an independently verified finality
+proof. The `_with_readers` variant uses explicitly selected readers with one
+finite deadline and retries only unavailable transports; refusals, malformed
+responses and exact absence stop immediately.
+
 `Client::get_explorer_transaction_proof(entrypoint_hash)` reads selective Explorer
 evidence with the configured native account signature. Every response status has a 16 MiB body ceiling. Typed native decoding checks the network,
 selected input/output and header bindings. The returned `ExplorerTransactionProof`
@@ -33,8 +43,11 @@ it for settlement. Hidden/private denials remain errors without whole-block fall
 
 Transaction finality waits require state-resolved `Applied` status. Temporary
 HTTP 429 responses repeat only the status read, respecting Torii's delta-seconds
-`Retry-After` and the original wait deadline. They never resubmit the transaction;
-an exhausted deadline retains the last backpressure diagnostic.
+`Retry-After` and the original wait deadline. A transient transport failure of
+that read (a refused, reset or prematurely closed connection, or a transport
+timeout) repeats it at the poll interval within the same deadline. Neither
+resubmits the transaction; an exhausted deadline retains the last read error.
+Other read failures end the wait at once, and one-shot status reads never repeat.
 
 `VerifiedPaymentReceipt::verify` independently joins one direct `SettleAtomic`
 payment to a successful certified Network output. Supply the network, signed
@@ -51,6 +64,15 @@ business reference. When another carrier committed that same independently
 retained intent, `verify_recovered` authenticates the original successful carrier
 and returns its hash through the same verifier. A replay outcome's block locator
 only selects evidence; it never grants receipt authority.
+
+`AccountClient::state_rows(height, rows)` signs one canonical-network POST to
+`/v1/ledger/state-proof/{height}` with exact ascending `(table, bare Norito key)`
+selectors. It returns the bounded native `KeyedStateRowsV1` projection; callers
+must run its shared `verify` method against their verified block and selected
+schema. `account.kagemusha().fee_payout_rows(height, scheme, credit)` requests
+exactly the payout row and runtime-selection cell needed by the native wallet.
+See the [bridge evidence contract](../connect_norito_bridge/README.md#fee-payout-state-evidence)
+for its exact grants and three-original acknowledgement inputs.
 
 `AccountClient::native_payment` composes that verification with submission and
 durable recovery. Supply a `NativePaymentRequest` with the complete intent and
@@ -511,6 +533,22 @@ returns require a future consensus-owned cumulative allowance.
 settlement materials, durable workflow storage, caller-key
 `FilePrivateSettlementFinality` custody and an independently rooted verifier.
 It owns their durable submission/recovery workflow.
+Independent requests to the four members of one private-settlement committee run
+concurrently. Every started request joins before roster-ordered response checks,
+quorum selection or phase handoff. Availability, promotion, Prepare, Commit,
+recovery and auditor calls retain the same exact certificate and quorum rules.
+Legs are independent committees: within one phase at most four legs, so sixteen
+requests, are in flight together, and every started leg joins before any result
+is used. Results are read in leg order, so the first leg that failed or has no
+certificate yet decides the phase exactly as a leg-by-leg loop would; later legs
+of that window have already been asked, later phases never start. Every
+availability certificate is durable before any promotion, every promotion joins
+before any Prepare vote, and Register finality precedes every Commit vote.
+Request and leg workers run in the calling thread's Tokio runtime context, if it
+has one, so a call made inside an async runtime is refused as it would be without
+the fan-out.
+Availability validates and encodes one immutable payload per committee, while
+transport retains a separate owned body and fresh signature for every endpoint.
 Genuine native wallet/prover/sealer orchestration belongs to the separate internal
 [`iroha_private_settlement`](../iroha_private_settlement) crate. Construct its
 `OneCallPrivateSettlementOperation::new(account, request, storage, artifacts,

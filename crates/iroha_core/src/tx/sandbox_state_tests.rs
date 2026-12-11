@@ -1,10 +1,9 @@
 #[test]
 fn sandbox_accounts_are_deterministic() {
     for (name, public, _) in SANDBOX_ACCOUNT_KEYS {
-        assert_eq!(
-            ACCOUNT[name].id.expect_single_signatory().to_string(),
-            *public
-        );
+        let public_key: iroha_crypto::PublicKey = public.parse().unwrap();
+        assert_eq!(public_key.to_string(), *public);
+        assert_eq!(ACCOUNT[name].id, AccountId::new(public_key));
     }
 }
 /// Account credentials used by the sandbox (ID and signing key).
@@ -17,7 +16,8 @@ pub struct Credential {
 }
 /// Credentials of the special genesis account used to bootstrap state.
 pub static GENESIS_ACCOUNT: LazyLock<Credential> = LazyLock::new(|| {
-    let (id, key_pair) = gen_account_in(GENESIS_DOMAIN_ID.name());
+    // Ed25519, which the signed test genesis admits; the default ML-DSA is not admitted.
+    let (id, key_pair) = gen_ed25519_account();
     Credential {
         id,
         key: key_pair.into_parts().1,
@@ -153,7 +153,7 @@ impl<'a> AssetEventSnapshot<'a> {
 fn format_asset_id_for_snapshot(asset_id: &AssetId) -> String {
     let account = asset_id.account();
     let account_str = ACCOUNT_ALIAS_BY_ID.get(account).map_or_else(
-        || format!("{}@{}", account.expect_single_signatory(), DOMAIN_STR),
+        || format!("{account}@{DOMAIN_STR}"),
         |alias| format!("{alias}@{DOMAIN_STR}"),
     );
     if asset_id.definition() == &*ASSET {
@@ -491,18 +491,19 @@ impl Sandbox {
         repeats: Repeats,
         label: u32,
     ) -> Self {
+        let mut action = Action::new(
+            transfer(src, quantity, dest),
+            repeats,
+            GENESIS_ACCOUNT.id.clone(),
+            TimeEventFilter::new(ExecutionTime::PreCommit),
+        )
+        .expect("sandbox time-trigger action satisfies validation invariants");
+        action.metadata = self.trigger_registration_metadata(false);
         let mut block = self.state.world.triggers.block();
         let mut transaction = block.transaction();
         let trigger = Trigger::new(
             format!("time-{src}-{dest}-{label}").parse().unwrap(),
-            Action::new(
-                transfer(src, quantity, dest),
-                repeats,
-                GENESIS_ACCOUNT.id.clone(),
-                TimeEventFilter::new(ExecutionTime::PreCommit),
-            )
-            .expect("sandbox time-trigger action satisfies validation invariants")
-            .with_metadata(self.trigger_registration_metadata(false)),
+            action,
         )
         .try_into()
         .unwrap();
@@ -574,24 +575,25 @@ impl Sandbox {
         repeats: Repeats,
         label: u32,
     ) -> Self {
+        let mut action = Action::new(
+            [InstructionBox::from(Transfer::asset_quantity(
+                asset(src),
+                amount,
+                ACCOUNT[dest].id.clone(),
+            ))],
+            repeats,
+            GENESIS_ACCOUNT.id.clone(),
+            AssetEventFilter::new()
+                .for_events(AssetEventSet::Added)
+                .for_asset(asset(src)),
+        )
+        .expect("sandbox data-trigger action satisfies validation invariants");
+        action.metadata = self.trigger_registration_metadata(true);
         let mut block = self.state.world.triggers.block();
         let mut transaction = block.transaction();
         let trigger = Trigger::new(
             format!("data-{src}-{dest}-{label}").parse().unwrap(),
-            Action::new(
-                [InstructionBox::from(Transfer::asset_quantity(
-                    asset(src),
-                    amount,
-                    ACCOUNT[dest].id.clone(),
-                ))],
-                repeats,
-                GENESIS_ACCOUNT.id.clone(),
-                AssetEventFilter::new()
-                    .for_events(AssetEventSet::Added)
-                    .for_asset(asset(src)),
-            )
-            .expect("sandbox data-trigger action satisfies validation invariants")
-            .with_metadata(self.trigger_registration_metadata(true)),
+            action,
         )
         .try_into()
         .unwrap();

@@ -4,7 +4,7 @@
 //!
 //! Topology only affects liveness and routing; no safety rule depends on positions.
 
-use std::collections::BTreeMap;
+use std::{borrow::Borrow, collections::BTreeMap};
 
 use crate::{
     crypto::Crypto,
@@ -66,30 +66,66 @@ pub fn demotion_window(height: u64, genesis_height: u64, window: u64) -> Option<
     (lo <= hi).then_some((lo, hi))
 }
 
+/// Whether a committed header whose `skipped_leaders` names `skipped` members is demotion
+/// evidence (§2.1): it is when its skipped leaders could all be faulty, that is when
+/// `skipped ≤ f`. A header naming more than `f` distinct members skipped at least one honest,
+/// responsive leader (for example the views of an idle chain, §6.10), and the committed data
+/// cannot tell which ones, so it is evidence against none of them.
+pub fn skip_is_evidence(skipped: usize, f: usize) -> bool {
+    skipped <= f
+}
+
 /// `D_h` (§2.1): members of `committee` that were skipped leaders at some height of the window
-/// `J_h`, sorted by (latest such height descending, canonical index ascending), truncated to
-/// `f_h`. `headers` are committed headers (any superset of the window; others are ignored); the
-/// caller must supply every header of `J_h` it holds (the core holds all of them, §6.8).
+/// `J_h` whose header is evidence ([`skip_is_evidence`] with `f_h`), sorted by (latest such
+/// height descending, canonical index ascending), truncated to `f_h`. `headers` are committed
+/// headers (any superset of the window; others are ignored); the caller must supply every
+/// header of `J_h` it holds (the core holds all of them, §6.8).
 pub fn demoted_set(
     committee: &Committee,
     height: u64,
     genesis_height: u64,
     window: u64,
-    headers: impl IntoIterator<Item = impl std::borrow::Borrow<BlockHeader>>,
+    headers: impl IntoIterator<Item = impl Borrow<BlockHeader>>,
+) -> Vec<ValidatorIndex> {
+    demoted_set_by(
+        committee,
+        height,
+        genesis_height,
+        window,
+        headers,
+        |entry| {
+            let header = entry.borrow();
+            (header.height, &header.skipped_leaders)
+        },
+    )
+}
+
+/// Rank skipped leaders using the same fields from full headers or the core's compact window.
+pub(crate) fn demoted_set_by<T>(
+    committee: &Committee,
+    height: u64,
+    genesis_height: u64,
+    window: u64,
+    records: impl IntoIterator<Item = T>,
+    fields: impl Fn(&T) -> (u64, &[PublicKey]),
 ) -> Vec<ValidatorIndex> {
     let Some((lo, hi)) = demotion_window(height, genesis_height, window) else {
         return Vec::new();
     };
     let mut last: BTreeMap<ValidatorIndex, u64> = BTreeMap::new();
-    for header in headers {
-        let header = std::borrow::Borrow::borrow(&header);
-        if header.height < lo || header.height > hi {
+    for record in records {
+        let (height, skipped) = fields(&record);
+        if height < lo || height > hi {
             continue;
         }
-        for key in &header.skipped_leaders {
+        #[cfg(not(sumeragi_mutation = "ML7b"))]
+        if !skip_is_evidence(skipped.len(), committee.f()) {
+            continue;
+        }
+        for key in skipped {
             if let Some(index) = committee.index_of(key) {
-                let entry = last.entry(index).or_insert(header.height);
-                *entry = (*entry).max(header.height);
+                let entry = last.entry(index).or_insert(height);
+                *entry = (*entry).max(height);
             }
         }
     }
@@ -182,11 +218,23 @@ impl Topology {
         window: u64,
         headers: &[BlockHeader],
     ) -> Self {
-        let perm = committee_permutation(crypto, instance, epoch, committee);
         let demoted = demoted_set(committee, height, genesis_height, window, headers);
+        Self::from_demoted(crypto, instance, epoch, committee, height, &demoted)
+    }
+
+    /// Construct the height topology using the demotions ranked for its committee.
+    pub(crate) fn from_demoted(
+        crypto: &dyn Crypto,
+        instance: &Hash32,
+        epoch: &EpochConfig,
+        committee: &Committee,
+        height: u64,
+        demoted: &[ValidatorIndex],
+    ) -> Self {
+        let perm = committee_permutation(crypto, instance, epoch, committee);
         // Committee construction proves n >= 1; shuffle preserves a permutation and
         // demotion retains at most f < n members. No substitute committee is permissible.
-        Self::from_parts(perm, &demoted, height).expect("validated committee gives a topology")
+        Self::from_parts(perm, demoted, height).expect("validated committee gives a topology")
     }
 
     /// Height `h`.
@@ -470,6 +518,38 @@ mod tests {
         // f = 0: nobody is demoted.
         assert_eq!(
             demoted_set(&committee(3), 15, 0, 128, &headers),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn det_l7b_idle_heights_are_not_evidence() {
+        // A header naming at most f skipped leaders is evidence; one naming more is not.
+        assert!(skip_is_evidence(0, 1) && skip_is_evidence(1, 1) && skip_is_evidence(2, 2));
+        assert!(!skip_is_evidence(2, 1) && !skip_is_evidence(3, 2));
+        let c = committee(7); // f = 2
+        // Accepted: exactly f names, every one a candidate.
+        let at_bound = [header(10, &[key(3)]), header(11, &[key(5), key(6)])];
+        assert_eq!(demoted_set(&c, 15, 0, 128, &at_bound), vec![4, 5]);
+        // Rejected: f + 1 names (an idle run of three views) demote nobody.
+        let idle = [header(11, &[key(1), key(2), key(5)])];
+        assert_eq!(demoted_set(&c, 15, 0, 128, &idle), Vec::<u32>::new());
+        // Rejected headers never displace: key(3) was skipped alone at 10, an idle run of every
+        // member follows at 12; key(3) stays demoted, nobody else is.
+        let all: Vec<_> = (1..=7).map(key).collect();
+        let displaced = [header(10, &[key(3)]), header(12, &all)];
+        assert_eq!(demoted_set(&c, 15, 0, 128, &displaced), vec![2]);
+        // The same records with the idle run cut to f members would displace it.
+        let short = [header(10, &[key(3)]), header(12, &[key(1), key(2)])];
+        assert_eq!(demoted_set(&c, 15, 0, 128, &short), vec![0, 1]);
+        // n = 4, f = 1: one name is evidence, two are not.
+        let c4 = committee(4);
+        assert_eq!(
+            demoted_set(&c4, 15, 0, 128, &[header(12, &[key(2)])]),
+            vec![1]
+        );
+        assert_eq!(
+            demoted_set(&c4, 15, 0, 128, &[header(12, &[key(2), key(3)])]),
             Vec::<u32>::new()
         );
     }

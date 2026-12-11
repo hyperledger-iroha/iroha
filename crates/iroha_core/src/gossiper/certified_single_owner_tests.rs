@@ -191,7 +191,7 @@ fn shipped_gossip_frames_carry_the_maximum_admitted_signed_transaction() {
     )
     .expect_err("one additional signed byte must exceed the governed transaction cap");
     assert!(
-        matches!(error, AcceptTransactionFail::TransactionLimit(limit)
+        matches!(error, crate::tx::AcceptTransactionFail::TransactionLimit(limit)
         if limit.reason.contains("Transaction size"))
     );
 

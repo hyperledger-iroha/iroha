@@ -28,7 +28,7 @@ impl NativeTransactionsV1 {
         fee_payment: FeePaymentIntent,
         timeout: Duration,
     ) -> Result<Self, SignerOperationErrorV1> {
-        if operator.try_signatory() != Some(operator_key.public_key())
+        if operator.bind_signer_key(operator_key.public_key()).is_err()
             || operator_key.public_key() == observer_key.public_key()
             || operator_key.public_key().algorithm() != Algorithm::Ed25519
             || observer_key.public_key().algorithm() != Algorithm::Ed25519
@@ -130,7 +130,9 @@ impl NativeTransactionsV1 {
             .push_with_lane_with_state_and_routing_plan(accepted, &self.state, plan)
             .map_err(|_| SignerOperationErrorV1::StateUnavailable)?;
         while let Ok(remaining) = self.remaining(deadline) {
-            {
+            // A miss only delays the next poll. Recheck membership in the same full
+            // snapshot whose tip certificate is verified before accepting a hit.
+            if self.state.has_committed_entrypoint(hash) {
                 let view = self.state.view();
                 if view.has_entrypoint(hash) {
                     let height = view.block_hashes().len() as u64;
@@ -171,9 +173,11 @@ impl NativeTransactionsV1 {
             .map_err(|_| SignerOperationErrorV1::ProviderUnavailable)
     }
 }
+/// Load the canonical private key at `path` and require `accept` to admit its
+/// public key.
 pub(super) fn load_key(
     path: &Path,
-    expected: &PublicKey,
+    accept: impl FnOnce(&PublicKey) -> bool,
 ) -> Result<KeyPair, SignerOperationErrorV1> {
     let bytes = load_bounded_runtime_credential_v1(path, 2, 16 * 1024 + 256)
         .map_err(|_| SignerOperationErrorV1::ProviderUnavailable)?;
@@ -194,7 +198,7 @@ pub(super) fn load_key(
     }
     let key = KeyPair::from_private_key(private.0)
         .map_err(|_| SignerOperationErrorV1::ProviderUnavailable)?;
-    if key.public_key() != expected {
+    if !accept(key.public_key()) {
         return Err(SignerOperationErrorV1::ProviderUnavailable);
     }
     Ok(key)

@@ -82,7 +82,7 @@ impl OriginalTlsIdentity {
         roots
             .add(CertificateDer::from(self.root.to_vec()))
             .map_err(|_| GatewayBuildError::InvalidPinnedTlsRoots)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let standard =
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
                 .build()

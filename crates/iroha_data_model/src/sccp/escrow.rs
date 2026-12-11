@@ -3,14 +3,16 @@
 //! One escrow account per route holds every XOR the route has locked. Its id is derived from
 //! the live Taira `NetworkId`, the route id and the asset id — never from a revision — as a
 //! hash-to-point Ed25519 public key with no known scalar, so nobody can sign for it.
-//! `InitializeSccpV1` creates all three escrows in genesis.
+//! `InitializeSccpV1` creates the route escrows in genesis.
 
 use super::registry::route_id_for;
-use crate::{NetworkId, account::AccountId, asset::AssetDefinitionId, bridge::SccpNetworkV1};
-use iroha_crypto::derive_non_signing_ed25519_public_key;
+use crate::{
+    NetworkId,
+    account::{AccountId, protocol_domains},
+    asset::AssetDefinitionId,
+    bridge::SccpNetworkV1,
+};
 
-/// Domain tag of the route escrow derivation.
-pub const SCCP_ROUTE_ESCROW_DOMAIN_V1: &[u8] = b"iroha:sccp:v1:route-escrow";
 /// SCCP `asset_id` text of Taira XOR (§3.2).
 pub const SCCP_XOR_ASSET_ID_TEXT: &str = "xor";
 /// Canonical address literal of the Taira XOR asset definition.
@@ -18,23 +20,24 @@ pub const SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1: &str = "6TEAJqbb8oEPmLncoNiMRbL
 
 /// Derive the non-signable escrow account of one route (§4.15).
 ///
-/// The derivation is revision-free: every revision of a route shares the escrow. Each input is
-/// length-framed by [`derive_non_signing_ed25519_public_key`], so distinct `(network_id,
-/// route_id, asset_id)` triples never collide by concatenation.
+/// The escrow is the protocol account of [`protocol_domains::SCCP_ROUTE_ESCROW`]
+/// (`iroha:sccp:v1:route-escrow`). The derivation is revision-free: every revision of a route
+/// shares the escrow. Each input is length-framed by [`AccountId::protocol`], so distinct
+/// `(network_id, route_id, asset_id)` triples never collide by concatenation.
 #[must_use]
 pub fn sccp_route_escrow_account_id_v1(
     network_id: &NetworkId,
     route_id: &str,
     asset_id: &str,
 ) -> AccountId {
-    AccountId::new(derive_non_signing_ed25519_public_key(
-        SCCP_ROUTE_ESCROW_DOMAIN_V1,
+    AccountId::protocol(
+        protocol_domains::SCCP_ROUTE_ESCROW,
         &[
             network_id.as_bytes(),
             route_id.as_bytes(),
             asset_id.as_bytes(),
         ],
-    ))
+    )
 }
 
 /// Return the XOR escrow of `network`'s route, or `None` for `sora-taira`.
@@ -63,7 +66,7 @@ mod tests {
     use super::*;
     use crate::sccp::registry::{
         SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
-        SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
+        SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1, SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
     };
     use iroha_crypto::{Algorithm, Hash, HashOf};
     use std::collections::BTreeSet;
@@ -74,15 +77,19 @@ mod tests {
         ))
     }
 
-    const ROUTES: [&str; 3] = [
+    const ROUTES: [&str; 4] = [
         SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
+        SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
     ];
 
     #[test]
     fn constants_match_the_spec() {
-        assert_eq!(SCCP_ROUTE_ESCROW_DOMAIN_V1, b"iroha:sccp:v1:route-escrow");
+        assert_eq!(
+            protocol_domains::SCCP_ROUTE_ESCROW.as_bytes(),
+            b"iroha:sccp:v1:route-escrow"
+        );
         assert_eq!(SCCP_XOR_ASSET_ID_TEXT, "xor");
     }
 
@@ -101,7 +108,7 @@ mod tests {
                 assert!(seen.insert(escrow), "distinct per route and NetworkId");
             }
         }
-        assert_eq!(seen.len(), 6);
+        assert_eq!(seen.len(), 8);
         let id = network_id(1);
         assert_ne!(
             sccp_route_escrow_account_id_v1(&id, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1, "xor"),
@@ -119,10 +126,7 @@ mod tests {
     fn escrow_key_is_ed25519_and_network_helper_matches() {
         let id = network_id(3);
         let escrow = sccp_route_escrow_account_id_v1(&id, SCCP_ROUTE_ID_TAIRA_TON_XOR_V1, "xor");
-        let controller = escrow
-            .try_signatory()
-            .expect("escrow is a single-key account");
-        assert_eq!(controller.algorithm(), Algorithm::Ed25519);
+        assert_eq!(escrow.single_key_algorithm(), Ok(Algorithm::Ed25519));
         assert_eq!(
             sccp_xor_route_escrow_account_id_v1(&id, SccpNetworkV1::TonMainnet),
             Some(escrow)
@@ -137,6 +141,10 @@ mod tests {
                 SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
             ),
             (SccpNetworkV1::BscMainnet, SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1),
+            (
+                SccpNetworkV1::TonTestnet,
+                SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
+            ),
         ] {
             assert_eq!(
                 sccp_xor_route_escrow_account_id_v1(&id, network),

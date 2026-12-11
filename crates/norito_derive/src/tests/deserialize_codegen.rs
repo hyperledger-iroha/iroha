@@ -71,12 +71,13 @@ fn context_field_paths_delegate_copy_and_context_setup_to_core() {
     ));
     for expansion in [&struct_expansion, &tuple_expansion, &enum_expansion] {
         assert!(
-            expansion
-                .contains("norito::core::decode_context_field_canonical::<Opaque>(ptr,&mutoffset)"),
+            expansion.contains(
+                "norito::core::decode_context_field_canonical::<Opaque>(__archived,&mutoffset)"
+            ),
             "framed fields must use the shared canonical context-field helper"
         );
         assert!(
-            expansion.contains("finish_context_fields(ptr,offset)"),
+            expansion.contains("finish_context_fields(__archived,offset)"),
             "full-consumption validation must remain shared"
         );
         assert!(
@@ -92,7 +93,9 @@ fn context_field_paths_delegate_copy_and_context_setup_to_core() {
             "decode_context_field_archived::<",
             "decode_context_field_archived_compat",
             "decode_context_field_fixed_archived",
-            "payload_slice_from_ptr(ptr)",
+            "payload_slice_from_ptr",
+            "payload_range_from_ptr",
+            "as*const_as*constu8",
             "read_len_dyn_slice",
             "try_read_len_ptr_unchecked",
             "__fallback",
@@ -110,11 +113,12 @@ fn context_field_paths_delegate_copy_and_context_setup_to_core() {
         }
     }
     assert!(
-        enum_expansion.contains("decode_context_field_canonical::<u64>(ptr,&mutoffset)"),
+        enum_expansion.contains("decode_context_field_canonical::<u64>(__archived,&mutoffset)"),
         "fixed-size enum fields keep their length-prefixed frame"
     );
     assert!(
-        enum_expansion.contains("decode_context_field_canonical::<Vec<u32>>(ptr,&mutoffset)"),
+        enum_expansion
+            .contains("decode_context_field_canonical::<Vec<u32>>(__archived,&mutoffset)"),
         "self-delimiting enum fields keep their length-prefixed frame"
     );
     assert!(
@@ -122,12 +126,12 @@ fn context_field_paths_delegate_copy_and_context_setup_to_core() {
         "enum fields must not consume bytes beyond their declared frame"
     );
     assert!(
-        enum_expansion.contains("payload_range_from_ptr(ptr,4)"),
-        "enum tags must use the bounded payload helper"
+        enum_expansion.contains("read_enum_tag(__archived)"),
+        "enum tags must use the bounded, marker-bound, layout-aware payload helper"
     );
     assert!(
         struct_expansion.contains(
-            "ifnorito::debug_trace_enabled(){norito::trace_struct_decode(stringify!(Record),ptr);}"
+            "ifnorito::debug_trace_enabled(){norito::trace_struct_decode(stringify!(Record),__archived);}"
         ),
         "the named-struct trace must stay behind the debug toggle in the cold norito helper"
     );
@@ -335,10 +339,37 @@ fn ordinary_enum_fields_use_counted_length_streaming() {
         &input.attrs,
         true,
     ));
+    assert_eq!(expansion.matches("add_framed_field_len(").count(), 4);
     assert!(expansion.matches("write_len_prefixed(").count() >= 2);
     assert!(!expansion.contains("write_len_prefixed_exact("));
     assert!(expansion.contains("EncodeValueDepthGuard::enter()"));
 }
+#[test]
+fn unit_enum_lengths_and_writes_use_the_declared_wire_indices() {
+    let input: DeriveInput = syn::parse_quote! {
+        enum Tags { A, #[codec(index = 255)] B, C = 32_768 }
+    };
+    let Data::Enum(data) = &input.data else {
+        unreachable!()
+    };
+    let expansion = compact(derive_enum_serialize(
+        &input.ident,
+        &input.generics,
+        data,
+        &input.attrs,
+        true,
+    ));
+    assert_eq!(
+        expansion.matches("EncodeValueDepthGuard::enter()").count(),
+        2
+    );
+    assert_eq!(expansion.matches("core::enum_tag_len(").count(), 1);
+    assert_eq!(expansion.matches("core::write_enum_tag(").count(), 1);
+    for wire_tag in ["Self::A=>0u32", "Self::B=>255u32", "Self::C=>32768u32"] {
+        assert_eq!(expansion.matches(wire_tag).count(), 2, "{expansion}");
+    }
+}
+
 #[test]
 fn enum_byte_array_lengths_use_the_raw_wire_width() {
     let input: DeriveInput = syn::parse_quote! {
@@ -502,11 +533,15 @@ fn enum_byte_array_fields_use_the_exact_raw_field_helper() {
         &input.attrs,
     ));
     assert_eq!(
-        expansion.matches("decode_context_framed_byte_array::<{2}>(ptr,&mutoffset)?").count(),
+        expansion
+            .matches("decode_context_framed_byte_array::<{2}>(__archived,&mutoffset)?")
+            .count(),
         2,
         "both enum field forms must follow their raw-byte encoder"
     );
-    assert!(expansion.contains("finish_context_fields(ptr,offset)"));
+    assert!(expansion.contains("finish_context_fields(__archived,offset)"));
     assert!(!expansion.contains("decode_context_field_canonical::<[u8;2]>"));
-    assert!(expansion.contains("decode_context_field_canonical::<Vec<u16>>(ptr,&mutoffset)"));
+    assert!(
+        expansion.contains("decode_context_field_canonical::<Vec<u16>>(__archived,&mutoffset)")
+    );
 }

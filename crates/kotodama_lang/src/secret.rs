@@ -28,7 +28,7 @@ pub(crate) fn type_contains_secret(ty: &Type) -> bool {
         Type::StateMap(key, value) => type_contains_secret(key) || type_contains_secret(value),
         Type::Option(inner) | Type::List(inner, _) => type_contains_secret(inner),
         Type::Result(ok, err) => type_contains_secret(ok) || type_contains_secret(err),
-        Type::Tuple(items) => items.iter().any(type_contains_secret),
+        Type::Tuple(items) => items.contains_secret(),
         Type::Struct { fields, .. } => fields
             .iter()
             .any(|(_, field_ty)| type_contains_secret(field_ty)),
@@ -89,9 +89,10 @@ pub(crate) fn reject_secret_state_value(expr: &TypedExpr) -> Result<(), Semantic
 /// Check secret arguments before a builtin's ordinary signature validation.
 ///
 /// The accepted declassifiers deliberately require all scalar operands to be
-/// secret.  Besides matching the VM's equal-tag rule, this prevents an
-/// accidentally public salt or blinding factor from making a commitment easy
-/// to brute force. The V1 source commitment surface is Secret-only.
+/// secret. The VM joins privacy tags instead of rejecting mixed operands, so
+/// this compiler rule is what prevents an accidentally public salt or blinding
+/// factor from making a commitment easy to brute force. The V1 source
+/// commitment surface is Secret-only.
 pub(crate) fn validate_builtin_call(
     builtin: Builtin,
     args: &[TypedExpr],
@@ -116,7 +117,7 @@ pub(crate) fn validate_builtin_call(
                 ),
             ))
         }
-        Builtin::Poseidon2 | Builtin::Poseidon6 | Builtin::Pubkgen => Err(error(
+        Builtin::Pubkgen => Err(error(
             "E_SECRET_FULL_WIDTH_CRYPTO_REQUIRED",
             format!(
                 "`{}` has only a scalar-register implementation and cannot consume Secret<T>; use `crypto::valcom` until a full-width proof representation is available",
@@ -298,7 +299,11 @@ fn validate_statement(
             }
             Ok(())
         }
-        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => Ok(()),
+        // Specifications mention no secret value: semantic analysis rejects them.
+        TypedStatement::Return(None)
+        | TypedStatement::Break
+        | TypedStatement::Continue
+        | TypedStatement::Prove(_) => Ok(()),
         TypedStatement::If {
             cond,
             then_branch,
@@ -503,7 +508,14 @@ fn validate_expr(expr: &TypedExpr, functions: &HashSet<String>) -> Result<(), Se
         | ExprKind::Bool(_)
         | ExprKind::String(_)
         | ExprKind::Bytes(_)
+        | ExprKind::SpecResult
         | ExprKind::Ident(_) => Ok(()),
+        ExprKind::Old(value) | ExprKind::Quantified { body: value, .. } => {
+            validate_expr(value, functions)
+        }
+        ExprKind::Spec { args, .. } => args
+            .iter()
+            .try_for_each(|argument| validate_expr(argument, functions)),
     }
 }
 fn expression_contains_secret(expr: &TypedExpr) -> bool {
@@ -520,6 +532,8 @@ fn expression_contains_secret(expr: &TypedExpr) -> bool {
         | ExprKind::OptionSome { value: expr }
         | ExprKind::ResultOk { value: expr }
         | ExprKind::ResultErr { error: expr }
+        | ExprKind::Old(expr)
+        | ExprKind::Quantified { body: expr, .. }
         | ExprKind::Propagate { value: expr } => expression_contains_secret(expr),
         ExprKind::Conditional {
             cond,
@@ -560,9 +574,7 @@ fn expression_contains_secret(expr: &TypedExpr) -> bool {
             match name.builtin() {
                 // Approved cryptographic calls explicitly declassify to their
                 // public result type.
-                Some(
-                    Builtin::Poseidon2 | Builtin::Poseidon6 | Builtin::Pubkgen | Builtin::Valcom,
-                ) => false,
+                Some(Builtin::Pubkgen | Builtin::Valcom) => false,
                 // Other builtins may not hide a secret dependency behind a
                 // public result (and are rejected as sinks separately).
                 Some(_) => args.iter().any(expression_contains_secret),
@@ -572,7 +584,7 @@ fn expression_contains_secret(expr: &TypedExpr) -> bool {
                 None => false,
             }
         }
-        ExprKind::Tuple(items) | ExprKind::List(items) => {
+        ExprKind::Tuple(items) | ExprKind::List(items) | ExprKind::Spec { args: items, .. } => {
             items.iter().any(expression_contains_secret)
         }
         ExprKind::ListComprehension {
@@ -603,6 +615,7 @@ fn expression_contains_secret(expr: &TypedExpr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::String(_)
         | ExprKind::Bytes(_)
+        | ExprKind::SpecResult
         | ExprKind::Ident(_) => false,
     }
 }
@@ -627,7 +640,8 @@ fn statement_contains_secret(statement: &TypedStatement) -> bool {
             expression_contains_secret(value)
         }
         TypedStatement::Return(value) => value.as_ref().is_some_and(expression_contains_secret),
-        TypedStatement::Break | TypedStatement::Continue => false,
+        // Specifications mention no secret value: semantic analysis rejects them.
+        TypedStatement::Break | TypedStatement::Continue | TypedStatement::Prove(_) => false,
         TypedStatement::If {
             cond,
             then_branch,
@@ -769,10 +783,10 @@ mod tests {
     #[test]
     fn user_helper_named_like_crypto_builtin_is_not_a_declassifier() {
         let source = r#"module SecretNames {
-            fn poseidon2(Secret<int> value) -> Secret<int> { value }
+            fn pubkgen(Secret<int> value) -> Secret<int> { value }
             fn leak() {
                 let Secret<int> value = crypto::private_input(0);
-                debug::info(poseidon2(value));
+                debug::info(pubkgen(value));
             }
         }"#;
         let error = analyze_error(source);
@@ -780,30 +794,28 @@ mod tests {
     }
     #[test]
     fn flat_crypto_spellings_are_rejected() {
-        for (call, code) in [
-            ("poseidon2(left: 1, right: 2)", "E_INTERNAL_BUILTIN"),
+        for (call, code, message) in [
+            (
+                "poseidon2(left: 1, right: 2)",
+                "K2002",
+                "unknown function or builtin `poseidon2`",
+            ),
             (
                 "poseidon6(a: 1, b: 2, c: 3, d: 4, e: 5, f: 6)",
-                "E_INTERNAL_BUILTIN",
+                "K2002",
+                "unknown function or builtin `poseidon6`",
             ),
-            ("pubkgen(1)", "E_INTERNAL_BUILTIN"),
-            ("valcom(left: 1, right: 2)", "E_NON_CANONICAL_BUILTIN"),
+            ("pubkgen(1)", "E_INTERNAL_BUILTIN", "compiler-internal"),
+            (
+                "valcom(left: 1, right: 2)",
+                "E_NON_CANONICAL_BUILTIN",
+                "non-canonical builtin spelling `valcom` is not supported; use `crypto::valcom`",
+            ),
         ] {
             let source = format!("seiyaku Privacy {{ fn rejected() {{ let _value = {call}; }} }}");
             let error = analyze_error(&source);
             assert_eq!(error.code, code, "{call}");
-            if code == "E_INTERNAL_BUILTIN" {
-                assert!(
-                    error.message.contains("compiler-internal"),
-                    "{call}: {error:?}"
-                );
-            } else {
-                assert!(
-                    error.message.contains("non-canonical builtin spelling")
-                        && error.message.contains("crypto::"),
-                    "{call}: {error:?}"
-                );
-            }
+            assert!(error.message.contains(message), "{call}: {error:?}");
         }
     }
 }

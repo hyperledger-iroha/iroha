@@ -82,3 +82,6 @@ fn candidate_matches_owning_parser_for_deterministic_candidate_corpus() {
         assert_eq!(actual, expected, "seed {seed}");
     }
 }
+
+#[path = "differential_tests.rs"]
+mod differential_tests;

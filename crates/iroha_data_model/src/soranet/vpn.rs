@@ -8,7 +8,11 @@
 use super::RelayId;
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
-use crate::{NetworkId, account::AccountId, asset::AssetDefinitionId};
+use crate::{
+    NetworkId,
+    account::{AccountClass, AccountId, SignerKeyError, curve::CurveId},
+    asset::AssetDefinitionId,
+};
 use blake3;
 use core::fmt;
 
@@ -410,6 +414,30 @@ impl Drop for VpnCellV1 {
         clear_vpn_plaintext(&mut self.payload);
     }
 }
+/// A decoded V1 cell whose payload borrows its original padded frame.
+pub struct VpnCellViewV1<'a> {
+    /// Decoded cell header.
+    pub header: VpnCellHeaderV1,
+    /// Payload bytes, excluding the header and padding.
+    pub payload: &'a [u8],
+}
+impl fmt::Debug for VpnCellViewV1<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VpnCellViewV1")
+            .field("header", &self.header)
+            .field("payload", &"<redacted>")
+            .finish()
+    }
+}
+impl From<VpnCellViewV1<'_>> for VpnCellV1 {
+    fn from(view: VpnCellViewV1<'_>) -> Self {
+        Self {
+            header: view.header,
+            payload: view.payload.to_vec(),
+        }
+    }
+}
 impl VpnCellV1 {
     /// Maximum payload length (bytes) permitted in a single cell.
     #[must_use]
@@ -637,9 +665,7 @@ impl VpnPaddedCellV1 {
         bytes: &[u8],
         max_flow_label_bits: u8,
     ) -> Result<VpnCellV1, VpnCellError> {
-        let cell = Self::parse_bytes(bytes)?;
-        cell.header.flow_label.ensure_width(max_flow_label_bits)?;
-        Ok(cell)
+        VpnCellViewV1::parse(bytes, max_flow_label_bits).map(Into::into)
     }
     /// Parse an arbitrary byte slice into a VPN cell, expecting a full padded frame.
     ///
@@ -647,6 +673,18 @@ impl VpnPaddedCellV1 {
     /// Returns [`VpnCellError`] when the frame length, header, flags, payload length,
     /// or padding are invalid.
     pub fn parse_bytes(bytes: &[u8]) -> Result<VpnCellV1, VpnCellError> {
+        Self::parse_bytes_with_flow_label_bits(bytes, VpnFlowLabelV1::MAX_BITS)
+    }
+}
+impl<'a> VpnCellViewV1<'a> {
+    /// Validate a complete padded frame and borrow its payload in place.
+    ///
+    /// # Errors
+    /// Returns [`VpnCellError`] for an invalid frame, including nonzero padding
+    /// or a flow label that exceeds the configured width.
+    pub fn parse(bytes: &'a [u8], max_flow_label_bits: u8) -> Result<Self, VpnCellError> {
+        const BLOCK_BYTES: usize = 32;
+
         if bytes.len() != VPN_CELL_LEN {
             return Err(VpnCellError::FrameLengthMismatch {
                 expected: VPN_CELL_LEN,
@@ -699,20 +737,26 @@ impl VpnPaddedCellV1 {
             });
         }
         let payload_end = VPN_HEADER_LEN + payload_len_usize;
-        if payload_end < bytes.len()
-            && let Some((offset, value)) = bytes[payload_end..]
-                .iter()
-                .copied()
-                .enumerate()
-                .find(|(_, byte)| *byte != 0)
+        let padding = &bytes[payload_end..];
+        // Skip whole zero blocks, then locate the exact error byte in wire order.
+        let (blocks, _) = padding.as_chunks::<BLOCK_BYTES>();
+        let zero_blocks = blocks
+            .iter()
+            .position(|block| *block != [0; BLOCK_BYTES])
+            .unwrap_or(blocks.len());
+        let zero_prefix_len = zero_blocks * BLOCK_BYTES;
+        if let Some(offset) = padding[zero_prefix_len..]
+            .iter()
+            .position(|&byte| byte != 0)
         {
+            let index = payload_end + zero_prefix_len + offset;
             return Err(VpnCellError::NonZeroPadding {
-                index: payload_end + offset,
-                value,
+                index,
+                value: bytes[index],
             });
         }
-        let payload = bytes[VPN_HEADER_LEN..payload_end].to_vec();
-        Ok(VpnCellV1 {
+        flow_label.ensure_width(max_flow_label_bits)?;
+        Ok(Self {
             header: VpnCellHeaderV1 {
                 version,
                 class,
@@ -724,7 +768,7 @@ impl VpnPaddedCellV1 {
                 padding_budget_ms,
                 payload_len,
             },
-            payload,
+            payload: &bytes[VPN_HEADER_LEN..payload_end],
         })
     }
 }
@@ -745,19 +789,39 @@ impl VpnCoverScheduleV1 {
     /// Generate a deterministic cover/data plan using the provided seed.
     #[must_use]
     pub fn plan(self, seed: [u8; 32], frames: usize) -> Vec<VpnCoverPlanEntryV1> {
-        let mut prng = DeterministicPrng::new(seed);
-        let mut entries = Vec::with_capacity(frames);
-        let mut cover_streak = 0u16;
-        for idx in 0..frames {
-            let threshold = u16::try_from(prng.next_below(1_000)).unwrap_or(0);
-            let mut is_cover = threshold < self.cover_to_data_per_mille;
-            if is_cover {
-                if cover_streak >= self.max_cover_burst {
-                    is_cover = false;
-                    cover_streak = 0;
-                } else {
-                    cover_streak = cover_streak.saturating_add(1);
+        self.slots(seed).take(frames).collect()
+    }
+
+    /// Generate the shortest prefix of the seeded schedule containing `data_frames` data slots.
+    /// A nonempty prefix ends on its last data slot. The burst cap guarantees a data slot
+    /// at least once every `max_cover_burst + 1` slots.
+    #[must_use]
+    pub fn plan_for_data(self, seed: [u8; 32], data_frames: usize) -> Vec<VpnCoverPlanEntryV1> {
+        if data_frames == 0 {
+            return Vec::new();
+        }
+        let mut entries = Vec::with_capacity(data_frames);
+        let mut remaining = data_frames;
+        for slot in self.slots(seed) {
+            entries.push(slot);
+            if !slot.is_cover {
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
                 }
+            }
+        }
+        entries
+    }
+
+    fn slots(self, seed: [u8; 32]) -> impl Iterator<Item = VpnCoverPlanEntryV1> {
+        let mut prng = DeterministicPrng::new(seed);
+        let mut cover_streak = 0u16;
+        (0u64..).map(move |idx| {
+            let is_cover = prng.next_below(1_000) < u64::from(self.cover_to_data_per_mille)
+                && cover_streak < self.max_cover_burst;
+            if is_cover {
+                cover_streak += 1;
             } else {
                 cover_streak = 0;
             }
@@ -768,22 +832,25 @@ impl VpnCoverScheduleV1 {
                 prng.next_below(jitter + 1)
             };
             let slot_ms = u64::from(self.heartbeat_ms);
-            let slot_start = slot_ms.saturating_mul(idx as u64);
+            let slot_start = slot_ms.saturating_mul(idx);
             let scheduled_ms = slot_start + jitter_offset;
-            entries.push(VpnCoverPlanEntryV1 {
+            VpnCoverPlanEntryV1 {
                 slot_ms: scheduled_ms,
                 is_cover,
-            });
-        }
-        entries
+            }
+        })
     }
 }
+const COVER_PRNG_WORDS_PER_BLOCK: usize = blake3::BLOCK_LEN / size_of::<u64>();
+
 /// Deterministic PRNG seeded by a 32-byte buffer.
 ///
 /// The generator streams bytes from a BLAKE3 XOF so all seed bits influence the
 /// schedule while keeping the output stable across platforms.
 struct DeterministicPrng {
     reader: blake3::OutputReader,
+    block: zeroize::Zeroizing<[[u8; 8]; COVER_PRNG_WORDS_PER_BLOCK]>,
+    next_word: usize,
 }
 impl DeterministicPrng {
     fn new(seed: [u8; 32]) -> Self {
@@ -792,12 +859,19 @@ impl DeterministicPrng {
         hasher.update(&seed);
         Self {
             reader: hasher.finalize_xof(),
+            block: zeroize::Zeroizing::new([[0; 8]; COVER_PRNG_WORDS_PER_BLOCK]),
+            next_word: COVER_PRNG_WORDS_PER_BLOCK,
         }
     }
     fn next_u64(&mut self) -> u64 {
-        let mut buf = [0u8; 8];
-        self.reader.fill(&mut buf);
-        u64::from_le_bytes(buf)
+        // Consume every word before asking the XOF to compress another output block.
+        if self.next_word == COVER_PRNG_WORDS_PER_BLOCK {
+            self.reader.fill(self.block.as_flattened_mut());
+            self.next_word = 0;
+        }
+        let value = u64::from_le_bytes(self.block[self.next_word]);
+        self.next_word += 1;
+        value
     }
     fn next_below(&mut self, upper: u64) -> u64 {
         if upper == 0 {
@@ -1305,7 +1379,13 @@ impl VpnSignedQuoteV1 {
             ));
         }
         let public_key = PublicKey::from(private_key.clone());
-        if body.operator_account_id.try_signatory() != Some(&public_key) {
+        // TODO(account-id cutover): the quote also carries the bound key as
+        // `operator_key` (`specs/account_id_commitment.md` section 6.2).
+        if body
+            .operator_account_id
+            .bind_signer_key(&public_key)
+            .is_err()
+        {
             return Err(iroha_crypto::Error::Other(
                 "VPN quote operator account does not match signing private key".to_owned(),
             ));
@@ -1319,14 +1399,19 @@ impl VpnSignedQuoteV1 {
     /// Returns [`VpnQuoteSignatureError`] for multisignature or non-Ed25519
     /// operators, malformed signatures, or a failed signature check.
     pub fn verify(&self) -> Result<(), VpnQuoteSignatureError> {
-        let public_key = self
-            .body
-            .operator_account_id
-            .try_signatory()
-            .ok_or(VpnQuoteSignatureError::MultisignatureOperator)?;
-        if public_key.try_algorithm() != Ok(Algorithm::Ed25519) {
+        // Section 6.2 order: class, the clear curve byte, then the bound key.
+        let operator = &self.body.operator_account_id;
+        if operator.class() != AccountClass::SingleKey {
+            return Err(VpnQuoteSignatureError::MultisignatureOperator);
+        }
+        if operator.curve_id() != Some(CurveId::ED25519.as_u8()) {
             return Err(VpnQuoteSignatureError::NonEd25519Operator);
         }
+        // TODO(account-id cutover): a key mismatch maps to `OperatorKeyMismatch`;
+        // until then only the class can fail, and it was checked above.
+        let public_key = self
+            .operator_key()
+            .map_err(|_| VpnQuoteSignatureError::MultisignatureOperator)?;
         let signature = match iroha_crypto::ed25519_parse_signature(self.signature.payload()) {
             Ok(signature) => signature,
             Err(iroha_crypto::Error::Parse(error)) => {
@@ -1337,6 +1422,27 @@ impl VpnSignedQuoteV1 {
         signature
             .verify(public_key, &vpn_quote_signing_bytes(&self.body))
             .map_err(VpnQuoteSignatureError::Signature)
+    }
+    /// The operator's key, once it is bound to `body.operator_account_id`
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// The section 6.2 order puts the curve check between class and binding,
+    /// so a verifier maps a non-single-key class to `MultisignatureOperator`,
+    /// checks `body.operator_account_id.curve_id() == Some(0x01)`
+    /// (`NonEd25519Operator`), and only then calls this, mapping a mismatch to
+    /// `OperatorKeyMismatch` before it verifies the signature.
+    ///
+    /// TODO(account-id cutover): checks the carried `operator_key` field with
+    /// [`AccountId::bind_signer_key`]. Until then the key is the one embedded in
+    /// the operator ID, so only the class can fail.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol operator,
+    /// and from the cutover [`SignerKeyError::KeyMismatch`] for a key that is
+    /// not the operator's.
+    pub fn operator_key(&self) -> Result<&PublicKey, SignerKeyError> {
+        self.body.operator_account_id.embedded_signer_key()
     }
 }
 fn vpn_quote_signing_bytes(body: &VpnQuoteBodyV1) -> Vec<u8> {
@@ -2717,16 +2823,32 @@ mod tests {
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         0xff, 0x7f,
     ];
-    fn checked_random_keypair() -> KeyPair {
-        KeyPair::try_random().expect("test fixture random key generation should succeed")
+    fn checked_random_ed25519_keypair() -> KeyPair {
+        checked_random_keypair_with_algorithm(Algorithm::Ed25519)
     }
     fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm).unwrap_or_else(|err| {
             panic!("{algorithm:?} VPN fixture key generation should succeed: {err}")
         })
     }
+    #[test]
+    fn cover_prng_matches_unbuffered_xof_across_refills() {
+        for seed in [[0; 32], [0xff; 32], core::array::from_fn(|i| i as u8)] {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"soranet-vpn-cover-prng");
+            hasher.update(&seed);
+            let mut reference = hasher.finalize_xof();
+            let mut prng = DeterministicPrng::new(seed);
+            for _ in 0..=(3 * COVER_PRNG_WORDS_PER_BLOCK) {
+                let mut word = [0; 8];
+                reference.fill(&mut word);
+                assert_eq!(prng.next_below(0), 0);
+                assert_eq!(prng.next_u64(), u64::from_le_bytes(word));
+            }
+        }
+    }
     fn checked_random_public_key() -> iroha_crypto::PublicKey {
-        checked_random_keypair().public_key().clone()
+        checked_random_ed25519_keypair().public_key().clone()
     }
     fn relay_receipt_keypair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
@@ -2896,7 +3018,7 @@ mod tests {
         bytes[signature_offset..].copy_from_slice(signature.payload());
     }
     fn sample_usage_voucher() -> (KeyPair, VpnUsageVoucherV1) {
-        let key_pair = checked_random_keypair();
+        let key_pair = checked_random_ed25519_keypair();
         let body = VpnUsageVoucherBodyV1 {
             session_id: [0x11; 16],
             quote_id: [0x22; 32],
@@ -3483,7 +3605,7 @@ mod tests {
     }
     #[test]
     fn usage_voucher_try_sign_uses_checked_signature_and_verifies() {
-        let key_pair = checked_random_keypair();
+        let key_pair = checked_random_ed25519_keypair();
         let body = VpnUsageVoucherBodyV1 {
             session_id: [0x01; 16],
             quote_id: [0x02; 32],
@@ -3560,7 +3682,7 @@ mod tests {
     }
     #[test]
     fn usage_voucher_rejects_undomained_body_signature() {
-        let key_pair = checked_random_keypair();
+        let key_pair = checked_random_ed25519_keypair();
         let body = VpnUsageVoucherBodyV1 {
             session_id: [0x51; 16],
             quote_id: [0x52; 32],
@@ -3591,14 +3713,14 @@ mod tests {
     #[test]
     fn usage_voucher_rejects_public_key_substitution() {
         let (_key_pair, mut voucher) = sample_usage_voucher();
-        let other_key_pair = checked_random_keypair();
+        let other_key_pair = checked_random_ed25519_keypair();
         voucher.client_public_key = other_key_pair.public_key().clone();
         assert!(voucher.verify().is_err());
     }
     #[test]
     fn usage_voucher_rejects_signature_substitution() {
         let (_key_pair, mut voucher) = sample_usage_voucher();
-        let other_key_pair = checked_random_keypair();
+        let other_key_pair = checked_random_ed25519_keypair();
         voucher.signature = VpnUsageVoucherV1::try_sign(voucher.body, other_key_pair.private_key())
             .expect("checked wrong-key voucher")
             .signature;
@@ -3618,7 +3740,7 @@ mod tests {
         let mut public_key_changed = voucher.clone();
         public_key_changed.client_public_key = checked_random_public_key();
         assert_ne!(base_hash, public_key_changed.hash());
-        let signature_key_pair = checked_random_keypair();
+        let signature_key_pair = checked_random_ed25519_keypair();
         let signature_changed = VpnUsageVoucherV1 {
             signature: VpnUsageVoucherV1::try_sign(voucher.body, signature_key_pair.private_key())
                 .expect("checked changed-signature voucher")
@@ -3894,7 +4016,7 @@ mod tests {
     }
     #[test]
     fn operator_quote_signature_binds_network_economics_identity_trust_and_slot() {
-        let operator = checked_random_keypair();
+        let operator = checked_random_ed25519_keypair();
         let client = AccountId::new(checked_random_public_key());
         let body = sample_quote_body(
             test_network_id(0x41),
@@ -3929,7 +4051,7 @@ mod tests {
                 "every security-sensitive field substitution must invalidate the quote"
             );
         }
-        let wrong_signer = checked_random_keypair();
+        let wrong_signer = checked_random_ed25519_keypair();
         assert!(
             VpnSignedQuoteV1::try_sign(quote.body, wrong_signer.private_key()).is_err(),
             "a non-operator key must not issue the quote"
@@ -3963,8 +4085,67 @@ mod tests {
         ));
     }
     #[test]
+    fn operator_quote_operator_key_is_the_single_key_of_the_operator() {
+        let operator = checked_random_ed25519_keypair();
+        let body = sample_quote_body(
+            test_network_id(0x53),
+            [0x75; 32],
+            VpnAddressSlotV1::new(21).expect("fixture slot"),
+            AccountId::new(checked_random_public_key()),
+            AccountId::new(operator.public_key().clone()),
+            checked_random_public_key(),
+        );
+        let quote = VpnSignedQuoteV1::try_sign(body, operator.private_key())
+            .expect("Ed25519 operator signs canonical quote");
+        assert_eq!(quote.operator_key(), Ok(operator.public_key()));
+        assert_eq!(quote.body.operator_account_id.curve_id(), Some(0x01));
+        quote
+            .verify()
+            .expect("the quote verifies under the same key");
+
+        let second = checked_random_ed25519_keypair();
+        let policy = crate::account::MultisigPolicy::new(
+            1,
+            vec![
+                crate::account::MultisigMember::new(operator.public_key().clone(), 1)
+                    .expect("member"),
+                crate::account::MultisigMember::new(second.public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy");
+        let refused = |error: iroha_crypto::Error| {
+            matches!(
+                error,
+                iroha_crypto::Error::Other(ref message)
+                    if message == "VPN quote operator account does not match signing private key"
+            )
+        };
+        assert!(refused(
+            VpnSignedQuoteV1::try_sign(quote.body.clone(), second.private_key())
+                .expect_err("a non-operator key must not issue the quote")
+        ));
+        let mut multisig = quote;
+        multisig.body.operator_account_id = AccountId::new_multisig(policy);
+        assert_eq!(
+            multisig.operator_key(),
+            Err(SignerKeyError::NotSingleKey(
+                crate::account::AccountClass::Multisig
+            ))
+        );
+        assert!(matches!(
+            multisig.verify(),
+            Err(VpnQuoteSignatureError::MultisignatureOperator)
+        ));
+        // A multisig operator has no single signing key, even for a member's key.
+        assert!(refused(
+            VpnSignedQuoteV1::try_sign(multisig.body, operator.private_key())
+                .expect_err("a multisig operator must not issue the quote")
+        ));
+    }
+    #[test]
     fn operator_quote_reports_malformed_ed25519_signature_payload() {
-        let operator = checked_random_keypair();
+        let operator = checked_random_ed25519_keypair();
         let body = sample_quote_body(
             test_network_id(0x52),
             [0x74; 32],
@@ -4153,6 +4334,18 @@ mod tests {
         };
         let padded = cell.clone().into_padded_frame().expect("frame padded");
         let parsed = padded.parse().expect("frame parsed");
+        let view = VpnCellViewV1::parse(padded.as_ref(), VpnFlowLabelV1::MAX_BITS)
+            .expect("borrow frame payload");
+        assert_eq!(view.header, parsed.header);
+        assert_eq!(view.payload, parsed.payload);
+        assert_eq!(
+            view.payload.as_ptr(),
+            padded.as_ref()[VPN_HEADER_LEN..].as_ptr()
+        );
+        let debug = format!("{view:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("[204,"));
+        assert_eq!(VpnCellV1::from(view), parsed);
         assert_eq!(cell.header.version, parsed.header.version);
         assert_eq!(cell.header.class, parsed.header.class);
         assert_eq!(cell.header.flags, parsed.header.flags);
@@ -4273,30 +4466,50 @@ mod tests {
         ));
     }
     #[test]
-    fn parse_rejects_non_zero_padding_trailing() {
+    fn parse_reports_first_nonzero_padding_before_flow_width_errors() {
         let header = VpnCellHeaderV1 {
             version: 1,
             class: VpnCellClassV1::Data,
             flags: VpnCellFlagsV1::new(false, false, false, false),
             circuit_id: [0x11; 16],
-            flow_label: VpnFlowLabelV1::from_u32(1).expect("flow"),
+            flow_label: VpnFlowLabelV1::from_u32(0x100).expect("flow"),
             sequence: 0,
             ack: 0,
             padding_budget_ms: 5,
             payload_len: 0,
         };
-        let payload = vec![0xAB; 4];
-        let mut frame = VpnCellV1 { header, payload }
+        let max = VpnCellV1::max_payload_len();
+        for payload_len in (0..=31).chain(max - 31..=max) {
+            let mut frame = VpnCellV1 {
+                header,
+                payload: vec![0xAB; payload_len],
+            }
             .into_padded_frame()
             .expect("frame");
-        let last = VPN_CELL_LEN - 1;
-        frame.as_mut()[last] = 1;
-        let parsed = frame.parse();
-        assert!(matches!(
-            parsed,
-            Err(VpnCellError::NonZeroPadding { index, value })
-                if index == last && value == 1
-        ));
+            assert_eq!(
+                frame.parse().expect("valid padding").payload.len(),
+                payload_len
+            );
+            assert_eq!(
+                frame.parse_with_flow_label_bits(8).expect_err("wide label"),
+                VpnCellError::FlowLabelOverflow {
+                    value: 0x100,
+                    max_bits: 8
+                }
+            );
+
+            // Grow a corrupt suffix from the last byte back to the payload boundary.
+            for index in (VPN_HEADER_LEN + payload_len..VPN_CELL_LEN).rev() {
+                let value = if index % 2 == 0 { 0x80 } else { 1 };
+                frame.as_mut()[index] = value;
+                assert_eq!(
+                    frame
+                        .parse_with_flow_label_bits(8)
+                        .expect_err("invalid padding"),
+                    VpnCellError::NonZeroPadding { index, value }
+                );
+            }
+        }
     }
     #[test]
     fn parse_rejects_flag_class_mismatch() {
@@ -4326,6 +4539,39 @@ mod tests {
             })
         ));
     }
+    #[test]
+    fn cover_plan_for_data_stops_at_the_last_requested_data_slot() {
+        for (ratio, burst, jitter) in [
+            (0, 64, 1),
+            (250, 8, 17),
+            (999, 3, 0),
+            (1_000, 64, 0),
+            (u16::MAX, 0, u16::MAX),
+        ] {
+            let schedule = VpnCoverScheduleV1 {
+                cover_to_data_per_mille: ratio,
+                heartbeat_ms: 50,
+                max_cover_burst: burst,
+                jitter_ms: jitter,
+            };
+            for seed in [[0; 32], [0x3a; 32], [0xff; 32]] {
+                for data_frames in [0, 1, 8, 23] {
+                    let prefix = schedule.plan_for_data(seed, data_frames);
+                    let full = schedule.plan(seed, data_frames * (usize::from(burst) + 1));
+                    assert_eq!(full.get(..prefix.len()), Some(prefix.as_slice()));
+                    assert_eq!(
+                        prefix.iter().filter(|slot| !slot.is_cover).count(),
+                        data_frames
+                    );
+                    assert_eq!(
+                        prefix.last().map(|slot| slot.is_cover),
+                        (data_frames != 0).then_some(false)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn cover_schedule_is_deterministic() {
         let schedule = VpnCoverScheduleV1 {
@@ -4672,3 +4918,6 @@ mod tests {
 
 #[cfg(test)]
 mod captured_vpn_schema_tests;
+
+#[cfg(test)]
+mod cover_plan_benchmark;

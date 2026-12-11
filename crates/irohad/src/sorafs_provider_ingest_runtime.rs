@@ -1222,6 +1222,22 @@ impl ObservedArchivedFinalizedAssignmentLedgerV1 {
         Self { archived, probe }
     }
 }
+impl sorafs_node::provider_ingest_runtime::ProviderIngestFinalizedAnchorRetainerV1
+    for ObservedArchivedFinalizedAssignmentLedgerV1
+{
+    fn retain_exact_cursor(
+        &self,
+        cursor: ProviderIngestFinalizedCursorV1,
+    ) -> ProviderIngestFutureV1<
+        '_,
+        Result<
+            sorafs_node::provider_ingest_runtime::ProviderIngestFinalizedAnchorLeaseV1,
+            ProviderIngestFinalizedLedgerErrorV1,
+        >,
+    > {
+        sorafs_node::provider_ingest_runtime::ProviderIngestFinalizedAnchorRetainerV1::retain_exact_cursor(self.archived.as_ref(), cursor)
+    }
+}
 impl ProviderIngestFinalizedLedgerV1 for ObservedArchivedFinalizedAssignmentLedgerV1 {
     fn read_assignment_page(
         &self,
@@ -1268,25 +1284,68 @@ impl NativeProviderIngestLocalStorageV1 {
     }
 }
 
+fn staged_publisher_authority_rejected_v1() -> StorageError {
+    StorageError::Io(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "publisher staging current native authority unavailable",
+    ))
+}
+fn staged_publisher_unix_now_v1() -> std::result::Result<u64, StorageError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .map_err(|_| staged_publisher_authority_rejected_v1())
+}
+#[cfg(test)]
 fn current_staged_publisher_assignment_v1(
     state: &State,
     authorization: &FinalizedProviderIngestAuthorizationV1,
     expected_revision: Option<u64>,
 ) -> std::result::Result<u64, StorageError> {
+    let view = state.view();
+    let now = staged_publisher_unix_now_v1()?;
+    current_staged_publisher_assignment_in_view_v1(&view, authorization, expected_revision, now)
+}
+/// Capture the exact assignment revision and check current authority on every storage boundary.
+///
+/// An unchanged committed head cannot extend provider admission or establish that durable
+/// finality remains readable. Each invocation releases its State view before returning to storage.
+fn staged_publisher_authority_callback_v1<'a>(
+    state: &'a State,
+    authorization: &'a FinalizedProviderIngestAuthorizationV1,
+    mut now: impl FnMut() -> std::result::Result<u64, StorageError> + 'a,
+) -> std::result::Result<
+    (
+        u64,
+        impl FnMut() -> std::result::Result<(), StorageError> + 'a,
+    ),
+    StorageError,
+> {
+    let revision = {
+        let view = state.view();
+        current_staged_publisher_assignment_in_view_v1(&view, authorization, None, now()?)?
+    };
+    Ok((revision, move || {
+        let view = state.view();
+        current_staged_publisher_assignment_in_view_v1(&view, authorization, Some(revision), now()?)
+            .map(|_| ())
+    }))
+}
+/// Exact live-authority check for one committed view and wall-clock second.
+fn current_staged_publisher_assignment_in_view_v1(
+    view: &iroha_core::state::StateView<'_>,
+    authorization: &FinalizedProviderIngestAuthorizationV1,
+    expected_revision: Option<u64>,
+    now: u64,
+) -> std::result::Result<u64, StorageError> {
     use iroha_core::query::provider_ingest_source::{
         PublisherSourceBindingV1, authorize_publisher_source_v1,
     };
-    let rejected = || {
-        StorageError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "publisher staging current native authority unavailable",
-        ))
-    };
+    let rejected = staged_publisher_authority_rejected_v1;
     authorization.validate().map_err(|_| rejected())?;
-    let view = state.view();
     let floor = authorization.admission_finalized_cursor();
     iroha_core::query::signer_finality::verify_signer_finality_v1(
-        &view,
+        view,
         floor.height,
         floor.block_hash,
     )
@@ -1312,12 +1371,8 @@ fn current_staged_publisher_assignment_v1(
     {
         return Err(rejected());
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| rejected())?
-        .as_secs();
     authorize_publisher_source_v1(
-        &view,
+        view,
         &pin.submitted_by,
         &PublisherSourceBindingV1 {
             provider_id: ProviderId::new(authorization.provider_id()),
@@ -1521,17 +1576,12 @@ impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>
                     if existing.is_some() {
                         return Ok(existing);
                     }
-                    let revision =
-                        current_staged_publisher_assignment_v1(&state, &authorization, None)
-                            .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
-                    let mut current_authority = || {
-                        current_staged_publisher_assignment_v1(
-                            &state,
-                            &authorization,
-                            Some(revision),
-                        )
-                        .map(|_| ())
-                    };
+                    let (revision, mut current_authority) = staged_publisher_authority_callback_v1(
+                        &state,
+                        &authorization,
+                        staged_publisher_unix_now_v1,
+                    )
+                    .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
                     if node
                         .ingest_staged_publisher_source(
                             &authorization,
@@ -2251,8 +2301,8 @@ fn observe_committed_provider_transaction(
     }
     match u32::try_from(index)
         .ok()
-        .and_then(|index| block.network_output_at(index))
-        .map(|(_, output)| output.result.as_ref())
+        .and_then(|index| block.network_execution_output_at(index))
+        .map(|(_, output)| output.result().as_ref())
     {
         Some(Ok(_)) => ProviderIngestTransactionObservationV1::CommittedSuccess,
         Some(Err(_)) => ProviderIngestTransactionObservationV1::CommittedRejected,

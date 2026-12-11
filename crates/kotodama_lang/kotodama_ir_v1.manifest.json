@@ -11,8 +11,8 @@
       "owner": "crates/kotodama_lang/src/ir.rs",
       "declaration": "mod sum;",
       "source": "crates/kotodama_lang/src/ir/sum.rs",
-      "bytes": 8860,
-      "sha256": "15b789d3490328433b2084fecbf01878e703080d55014fde4e194be970f1af6e",
+      "bytes": 8867,
+      "sha256": "8b5d0d5be278a1f48aa738616c07ad2357f91fdbcc36cbb33c588c86b3d829b2",
       "functions": [
         "sum_layout_for_type",
         "sum_active_payload_type",
@@ -78,8 +78,6 @@
     "Mean",
     "Isqrt",
     "LoadVar",
-    "Poseidon2",
-    "Poseidon6",
     "Pubkgen",
     "Valcom",
     "PrivateNumericValcom",
@@ -128,7 +126,6 @@
     "TupleGet",
     "CreateNftsForAllUsers",
     "SetExecutionDepth",
-    "SetVl",
     "Call",
     "CallMulti",
     "SetAccountDetail",
@@ -279,7 +276,6 @@
     "\"direct builtin {} has no syscall in the canonical registry\"",
     "\"durable map value should decode\"",
     "\"durable state value is not encodable\"",
-    "\"entry env must contain variable\"",
     "\"entrypoint `{entrypoint_name}` has an invalid return schema\"",
     "\"entrypoint `{entrypoint_name}` returns {words} flattened words, exceeding the ABI v1 public table limit of {}\"",
     "\"entrypoint exceeds the ABI v1 limit of {} source parameters and {} flattened words\"",
@@ -308,6 +304,7 @@
     "\"internal error: List.take result lost List type\"",
     "\"internal error: List.try_push receiver lost List type\"",
     "\"internal error: List.try_set receiver lost List type\"",
+    "\"internal error: a specification expression reached code generation\"",
     "\"internal error: aggregate equality expected Option or Result\"",
     "\"internal error: aggregate parameter `{}` ABI word count mismatch\"",
     "\"internal error: bounded iteration requires a List\"",
@@ -467,7 +464,6 @@
     "mixed_value_and_divergent_function_tails_have_no_reachable_unit_return",
     "lower_pointer_constructors_to_datarefs",
     "lower_bytes_literal_to_dataref",
-    "source_cannot_lower_setvl_builtin",
     "lower_trigger_event_builtin",
     "lower_resolve_account_alias_builtin",
     "lower_resolve_account_alias_builtin_uses_string_literal",
@@ -492,6 +488,7 @@
     "lower_bytes_equality_uses_pointer_eq",
     "lower_get_unwrap_or_on_state_map_reads_without_writing",
     "lower_get_or_insert_writes_the_default_only_on_absence",
+    "a_labelled_default_is_as_lazy_as_a_positional_one",
     "transfer_without_dataspace_passes_a_null_scope_word",
     "signature_scheme_values_pass_their_host_scheme_code",
     "scalar_state_map_get_reuses_presence_blob",
@@ -576,7 +573,6 @@
     "mixed_value_and_divergent_function_tails_have_no_reachable_unit_return",
     "lower_pointer_constructors_to_datarefs",
     "lower_bytes_literal_to_dataref",
-    "source_cannot_lower_setvl_builtin",
     "lower_trigger_event_builtin",
     "lower_resolve_account_alias_builtin",
     "lower_resolve_account_alias_builtin_uses_string_literal",
@@ -601,6 +597,7 @@
     "lower_bytes_equality_uses_pointer_eq",
     "lower_get_unwrap_or_on_state_map_reads_without_writing",
     "lower_get_or_insert_writes_the_default_only_on_absence",
+    "a_labelled_default_is_as_lazy_as_a_positional_one",
     "transfer_without_dataspace_passes_a_null_scope_word",
     "signature_scheme_values_pass_their_host_scheme_code",
     "scalar_state_map_get_reuses_presence_blob",
@@ -623,11 +620,12 @@
     "exact_decimal_constants_fold_and_invalid_arithmetic_is_diagnosed",
     "native_event_lowering_captures_each_field_once_before_emission",
     "rounded_numeric_division_is_constant_folded_or_one_numeric_round_instruction",
-    "wrapping_builtins_have_distinct_ir"
+    "wrapping_builtins_have_distinct_ir",
+    "durable_list_reads_are_not_cached"
   ],
   "test_leaves": {
     "public": "cfed705f16dedfb2b285f2c471a4568abddad4fda0769e8dc0111490c4a73d78",
-    "tail": "57a81a87cdf5a70ea8a8235c369cb42689a508c428f182d16e0f75b909e3b801"
+    "tail": "500b2e589bebc8a5dbf8f3b1eca560c5610894b3c81419a9db49342c71ecd82e"
   },
   "assets": [
     {
@@ -965,6 +963,12 @@
       "owner": "crates/kotodama_lang/src/ir_tail_tests.rs",
       "bytes": 273,
       "sha256": "818b1e1d07e82ffcca9780b5c360828eb7ece0e530778f8d20e5f2bd2e4742cc"
+    },
+    {
+      "path": "crates/kotodama_lang/src/ir/test_sources/durable_list_reads_are_not_cached_1.ko",
+      "owner": "crates/kotodama_lang/src/ir_tail_tests.rs",
+      "bytes": 510,
+      "sha256": "d18846af06dde1f14190dbf210beda7ea31a7c796c41aef6aaf3244b56c54da2"
     }
   ],
   "helpers": [
@@ -1045,12 +1049,12 @@
     },
     {
       "name": "append_value_word_types",
-      "sha256": "722228c40975cbb7b296f993384a34a064dce38ad95061a140a09b4116c69585",
+      "sha256": "51aeb66654aefe3f7d14fad886ec4db2e30996df25df0bbdbf72c83aa5519822",
       "calls": 4
     },
     {
       "name": "lower_map_fallback",
-      "sha256": "2119749bdda50d7f29358f67b1dd7bc20edd507985151fb175f42addc63cb969",
+      "sha256": "7abe88ca1b5b273e9f30c1bce93a4ad38678c0ec981a54ccc17c95074d324a06",
       "calls": 1
     },
     {
@@ -1073,7 +1077,7 @@
     [
       "append_value_word_types",
       "append_value_word_types",
-      "append_value_word_types(&item,words)"
+      "append_value_word_types(item,words)"
     ],
     [
       "function_value_word_types",
@@ -1566,12 +1570,12 @@
       "emit_copy(ctx,slot,temp)"
     ],
     [
-      "copy_env_to_loop_phi",
+      "copy_env_to_phi",
       "emit_copy",
       "emit_copy(ctx,captured,*src)"
     ],
     [
-      "copy_env_to_loop_phi",
+      "copy_env_to_phi",
       "emit_copy",
       "emit_copy(ctx,dest,src)"
     ],
@@ -1954,7 +1958,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 428057,
-    "sha256": "34027d16faaeb51258b7bb6debc7995095c55ff03a907015bf636bda965e994a"
+    "bytes": 437484,
+    "sha256": "f6691ac18f6b3c3f4b8a6a0b33b1deda661c717dace04fb8c2cb433e46c12b24"
   }
 }

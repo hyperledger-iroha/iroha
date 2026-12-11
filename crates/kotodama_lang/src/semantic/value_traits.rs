@@ -66,6 +66,9 @@ impl PartialEq for Type {
                     pending.push((left_element, right_element));
                 }
                 (Self::Tuple(left), Self::Tuple(right)) => {
+                    if Arc::ptr_eq(&left.0, &right.0) {
+                        continue;
+                    }
                     if left.len() != right.len() {
                         return false;
                     }
@@ -116,7 +119,6 @@ impl Clone for Type {
             Option,
             Result,
             List(u8),
-            Tuple(usize),
         }
 
         let mut pending = vec![Pending::Type(self)];
@@ -180,10 +182,7 @@ impl Clone for Type {
                         pending.push(Pending::List(*capacity));
                         pending.push(Pending::Type(element));
                     }
-                    Self::Tuple(items) => {
-                        pending.push(Pending::Tuple(items.len()));
-                        pending.extend(items.iter().rev().map(Pending::Type));
-                    }
+                    Self::Tuple(items) => values.push(Self::Tuple(items.clone())),
                     Self::Struct { name, fields } => values.push(Self::Struct {
                         name: name.clone(),
                         fields: Arc::clone(fields),
@@ -215,11 +214,6 @@ impl Clone for Type {
                 Pending::List(capacity) => {
                     let element = values.pop().expect("visited list element type");
                     values.push(Self::List(Box::new(element), capacity));
-                }
-                Pending::Tuple(len) => {
-                    let start = values.len().saturating_sub(len);
-                    let items = values.split_off(start);
-                    values.push(Self::Tuple(items));
                 }
             }
         }
@@ -265,6 +259,10 @@ impl std::fmt::Debug for ExprKind {
                 Self::JsonArray(_) => "JsonArray(..)",
                 Self::Member { .. } => "Member(..)",
                 Self::Index { .. } => "Index(..)",
+                Self::Old(_) => "Old(..)",
+                Self::SpecResult => "SpecResult",
+                Self::Quantified { .. } => "Quantified(..)",
+                Self::Spec { .. } => "Spec(..)",
                 Self::VariantCode(_)
                 | Self::IntLiteral(_)
                 | Self::DecimalLiteral { .. }
@@ -607,6 +605,48 @@ fn typed_semantic_eq(initial: TypedEq<'_>) -> bool {
                         return false;
                     }
                 }
+                (ExprKind::SpecResult, ExprKind::SpecResult) => {}
+                (ExprKind::Old(left), ExprKind::Old(right)) => {
+                    pending.push(TypedEq::Expr(left, right));
+                }
+                (
+                    ExprKind::Quantified {
+                        universal: left_universal,
+                        binders: left_binders,
+                        body: left_body,
+                    },
+                    ExprKind::Quantified {
+                        universal: right_universal,
+                        binders: right_binders,
+                        body: right_body,
+                    },
+                ) => {
+                    if left_universal != right_universal || left_binders != right_binders {
+                        return false;
+                    }
+                    pending.push(TypedEq::Expr(left_body, right_body));
+                }
+                (
+                    ExprKind::Spec {
+                        op: left_op,
+                        args: left_args,
+                    },
+                    ExprKind::Spec {
+                        op: right_op,
+                        args: right_args,
+                    },
+                ) => {
+                    if left_op != right_op || left_args.len() != right_args.len() {
+                        return false;
+                    }
+                    pending.extend(
+                        left_args
+                            .iter()
+                            .zip(right_args)
+                            .rev()
+                            .map(|(left, right)| TypedEq::Expr(left, right)),
+                    );
+                }
                 _ => return false,
             },
             TypedEq::Statement(left, right) => match (left, right) {
@@ -701,6 +741,7 @@ fn typed_semantic_eq(initial: TypedEq<'_>) -> bool {
                         init: left_init,
                         cond: left_cond,
                         step: left_step,
+                        invariants: left_invariants,
                         body: left_body,
                     },
                     TypedStatement::For {
@@ -708,10 +749,12 @@ fn typed_semantic_eq(initial: TypedEq<'_>) -> bool {
                         init: right_init,
                         cond: right_cond,
                         step: right_step,
+                        invariants: right_invariants,
                         body: right_body,
                     },
                 ) => {
                     if left_line != right_line
+                        || left_invariants != right_invariants
                         || left_init.is_some() != right_init.is_some()
                         || left_cond.is_some() != right_cond.is_some()
                         || left_step.is_some() != right_step.is_some()
@@ -734,16 +777,21 @@ fn typed_semantic_eq(initial: TypedEq<'_>) -> bool {
                         key: left_key,
                         value: left_value,
                         map: left_map,
+                        invariants: left_invariants,
                         body: left_body,
                     },
                     TypedStatement::ForEachMap {
                         key: right_key,
                         value: right_value,
                         map: right_map,
+                        invariants: right_invariants,
                         body: right_body,
                     },
                 ) => {
-                    if left_key != right_key || left_value != right_value {
+                    if left_key != right_key
+                        || left_value != right_value
+                        || left_invariants != right_invariants
+                    {
                         return false;
                     }
                     pending.push(TypedEq::Block(left_body, right_body));
@@ -764,6 +812,11 @@ fn typed_semantic_eq(initial: TypedEq<'_>) -> bool {
                     pending.push(TypedEq::Expr(left_value, right_value));
                     pending.push(TypedEq::Expr(left_key, right_key));
                     pending.push(TypedEq::Expr(left_map, right_map));
+                }
+                (TypedStatement::Prove(left), TypedStatement::Prove(right)) => {
+                    if left != right {
+                        return false;
+                    }
                 }
                 _ => return false,
             },
@@ -836,13 +889,24 @@ enum TypedKindClone<'a> {
     StructLiteral(&'a str, &'a [(String, TypedExpr)]),
     Tuple(usize),
     List(usize),
-    ListComprehension { item: &'a str, has_condition: bool },
+    ListComprehension {
+        item: &'a str,
+        has_condition: bool,
+    },
     JsonObject(&'a [(String, TypedExpr)]),
     JsonArray(usize),
     Member(&'a str),
     Index,
+    Old,
+    Quantified {
+        universal: bool,
+        binders: &'a [(String, Type)],
+    },
+    Spec(SpecOp, usize),
 }
 
+// Specification clauses hold neither loops nor further clauses, so cloning them through their own
+// work list cannot nest.
 enum TypedStatementClone<'a> {
     Let(&'a str),
     Expr,
@@ -855,10 +919,12 @@ enum TypedStatementClone<'a> {
         has_init: bool,
         has_cond: bool,
         has_step: bool,
+        invariants: &'a [TypedClause],
     },
     ForEachMap {
         key: &'a str,
         value: &'a Option<String>,
+        invariants: &'a [TypedClause],
     },
     MapSet,
 }
@@ -1106,6 +1172,31 @@ fn clone_typed_semantic(initial: TypedCloneTask<'_>) -> TypedCloneValue {
                     )));
                     pending.extend(items.iter().rev().map(TypedCloneTask::Expr));
                 }
+                ExprKind::SpecResult => {
+                    values.push(TypedCloneValue::Kind(ExprKind::SpecResult));
+                }
+                ExprKind::Old(value) => {
+                    pending.push(TypedCloneTask::BuildKind(TypedKindClone::Old));
+                    pending.push(TypedCloneTask::Expr(value));
+                }
+                ExprKind::Quantified {
+                    universal,
+                    binders,
+                    body,
+                } => {
+                    pending.push(TypedCloneTask::BuildKind(TypedKindClone::Quantified {
+                        universal: *universal,
+                        binders,
+                    }));
+                    pending.push(TypedCloneTask::Expr(body));
+                }
+                ExprKind::Spec { op, args } => {
+                    pending.push(TypedCloneTask::BuildKind(TypedKindClone::Spec(
+                        *op,
+                        args.len(),
+                    )));
+                    pending.extend(args.iter().rev().map(TypedCloneTask::Expr));
+                }
                 ExprKind::Member { object, field } => {
                     pending.push(TypedCloneTask::BuildKind(TypedKindClone::Member(field)));
                     pending.push(TypedCloneTask::Expr(object));
@@ -1205,6 +1296,7 @@ fn clone_typed_semantic(initial: TypedCloneTask<'_>) -> TypedCloneValue {
                     init,
                     cond,
                     step,
+                    invariants,
                     body,
                 } => {
                     pending.push(TypedCloneTask::BuildStatement(TypedStatementClone::For {
@@ -1212,6 +1304,7 @@ fn clone_typed_semantic(initial: TypedCloneTask<'_>) -> TypedCloneValue {
                         has_init: init.is_some(),
                         has_cond: cond.is_some(),
                         has_step: step.is_some(),
+                        invariants,
                     }));
                     pending.push(TypedCloneTask::Block(body));
                     if let Some(step) = step {
@@ -1228,13 +1321,23 @@ fn clone_typed_semantic(initial: TypedCloneTask<'_>) -> TypedCloneValue {
                     key,
                     value,
                     map,
+                    invariants,
                     body,
                 } => {
                     pending.push(TypedCloneTask::BuildStatement(
-                        TypedStatementClone::ForEachMap { key, value },
+                        TypedStatementClone::ForEachMap {
+                            key,
+                            value,
+                            invariants,
+                        },
                     ));
                     pending.push(TypedCloneTask::Block(body));
                     pending.push(TypedCloneTask::Expr(map));
+                }
+                TypedStatement::Prove(clause) => {
+                    values.push(TypedCloneValue::Statement(TypedStatement::Prove(
+                        clause.clone(),
+                    )));
                 }
                 TypedStatement::MapSet { map, key, value } => {
                     pending.push(TypedCloneTask::BuildStatement(TypedStatementClone::MapSet));
@@ -1401,6 +1504,16 @@ fn clone_typed_semantic(initial: TypedCloneTask<'_>) -> TypedCloneValue {
                             index: Box::new(index),
                         }
                     }
+                    TypedKindClone::Old => ExprKind::Old(Box::new(pop_cloned_expr(&mut values))),
+                    TypedKindClone::Quantified { universal, binders } => ExprKind::Quantified {
+                        universal,
+                        binders: binders.to_vec(),
+                        body: Box::new(pop_cloned_expr(&mut values)),
+                    },
+                    TypedKindClone::Spec(op, len) => ExprKind::Spec {
+                        op,
+                        args: pop_cloned_exprs(&mut values, len),
+                    },
                 };
                 values.push(TypedCloneValue::Kind(kind));
             }
@@ -1445,6 +1558,7 @@ fn clone_typed_semantic(initial: TypedCloneTask<'_>) -> TypedCloneValue {
                         has_init,
                         has_cond,
                         has_step,
+                        invariants,
                     } => {
                         let body = pop_cloned_block(&mut values);
                         let step = has_step.then(|| Box::new(pop_cloned_statement(&mut values)));
@@ -1455,16 +1569,22 @@ fn clone_typed_semantic(initial: TypedCloneTask<'_>) -> TypedCloneValue {
                             init,
                             cond,
                             step,
+                            invariants: invariants.to_vec(),
                             body,
                         }
                     }
-                    TypedStatementClone::ForEachMap { key, value } => {
+                    TypedStatementClone::ForEachMap {
+                        key,
+                        value,
+                        invariants,
+                    } => {
                         let body = pop_cloned_block(&mut values);
                         let map = pop_cloned_expr(&mut values);
                         TypedStatement::ForEachMap {
                             key: key.to_owned(),
                             value: value.clone(),
                             map,
+                            invariants: invariants.to_vec(),
                             body,
                         }
                     }
@@ -1530,6 +1650,7 @@ impl std::fmt::Debug for TypedStatement {
             Self::For { .. } => "For(..)",
             Self::ForEachMap { .. } => "ForEachMap(..)",
             Self::MapSet { .. } => "MapSet(..)",
+            Self::Prove(_) => "Prove(..)",
         })
     }
 }

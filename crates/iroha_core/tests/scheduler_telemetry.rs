@@ -128,8 +128,8 @@ fn canonical_execution_does_not_populate_retired_dag_metrics() {
 #[cfg(feature = "telemetry")]
 #[allow(clippy::too_many_lines)]
 fn nexus_lane_and_dataspace_metadata_exposed() {
+    use iroha_primitives::nonzero;
     use iroha_telemetry::metrics::Metrics;
-    use nonzero_ext::nonzero;
     let metrics = Arc::new(Metrics::default());
     let telemetry = iroha_core::telemetry::StateTelemetry::new(metrics.clone(), true);
     let lane_core = ModelLaneConfig {
@@ -564,9 +564,9 @@ fn nexus_config_diff_counter_and_event_emitted() {
     use iroha_config::parameters::actual::{
         Autoscale, Commit, Da, Fusion, GovernanceCatalog, LaneRegistry, LaneRoutingMatcher,
         LaneRoutingPolicy, LaneRoutingRule, Nexus, NexusAtomicPrivateSettlement, NexusAxt,
-        NexusHfSharedLeases, NexusUploadedModels,
+        NexusHfSharedLeases,
     };
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use norito::json::to_string as to_json_string;
     let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
     let telemetry = iroha_core::telemetry::StateTelemetry::new(metrics.clone(), true);
@@ -628,7 +628,6 @@ fn nexus_config_diff_counter_and_event_emitted() {
         staking: NexusStaking::default(),
         fees: iroha_config::parameters::defaults::nexus::fees::genesis_policy(),
         hf_shared_leases: NexusHfSharedLeases::default(),
-        uploaded_models: NexusUploadedModels::default(),
         endorsement: NexusEndorsement::default(),
         axt: NexusAxt::default(),
         atomic_private_settlement: NexusAtomicPrivateSettlement::default(),
@@ -646,6 +645,7 @@ fn nexus_config_diff_counter_and_event_emitted() {
         autoscale: Autoscale::default(),
         commit: Commit::default(),
         da,
+        legacy_genesis: None,
     };
     let event = telemetry
         .record_nexus_config_diff(&nexus)

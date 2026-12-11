@@ -102,6 +102,7 @@ pub fn fixture() -> Fixture {
             fi: b"approved FI".to_vec(),
             actor: b"authenticated account actor".to_vec(),
             release: b"approved release".to_vec(),
+            previous_enrollment_releases: Vec::new(),
             session_valid_from_ms: 0,
             session_expires_at_ms: 600_000,
             scheme,
@@ -323,7 +324,7 @@ pub fn issuer_result(f: &Fixture, request: &RequestV1) -> ResultV1 {
     )
 )]
 pub fn enroll<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1>(
-    provider: KagemushaWalletProviderV1<F, P>,
+    provider: crate::kagemusha_wallet_state_v1::NativeProviderV1<F, P>,
     f: &Fixture,
 ) -> [Vec<u8>; 4] {
     let mut owner = EnrollmentOwnerV1::new(provider, f.config.clone())

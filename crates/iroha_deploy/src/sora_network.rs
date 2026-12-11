@@ -828,11 +828,17 @@ struct LocalnetTxGossipOverrides {
 }
 /// Protocol-owned custody has no signing scalar, including when genesis is public.
 pub(crate) fn localnet_gas_account_id(genesis_public_key: &iroha_crypto::PublicKey) -> AccountId {
+    AccountId::new(localnet_gas_account_key(genesis_public_key))
+}
+/// The derived non-signing key of the localnet gas custody account.
+pub(crate) fn localnet_gas_account_key(
+    genesis_public_key: &iroha_crypto::PublicKey,
+) -> iroha_crypto::PublicKey {
     let genesis_identity = genesis_public_key.to_string();
-    AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
+    iroha_crypto::derive_non_signing_ed25519_public_key(
         LOCALNET_GAS_ACCOUNT_DOMAIN,
         &[genesis_identity.as_bytes()],
-    ))
+    )
 }
 fn account_id_raw_string(account_id: &AccountId) -> String {
     account_id.to_string()
@@ -2852,6 +2858,7 @@ pub(crate) fn generate_raw_genesis(
             iroha_crypto::Algorithm::Ed25519,
             iroha_crypto::Algorithm::Secp256k1,
             iroha_crypto::Algorithm::BlsNormal,
+            iroha_crypto::Algorithm::MlDsa,
         ])
         .expect("explicit canonical genesis producer policy"),
     )
@@ -7001,32 +7008,13 @@ fn copy_rans_tables(out_dir: &Path) -> Result<PathBuf> {
             out_dir.display()
         )
     })?;
-    let repo_root = repo_root_path();
-    let src = repo_root.join("codec/rans/tables");
     let dest = out_dir.join("codec/rans/tables");
     custody::ensure_directory(&dest)
         .wrap_err_with(|| format!("failed to create rANS tables directory {}", dest.display()))?;
-    let mut copied_seed = false;
-    if let Ok(entries) = fs::read_dir(&src) {
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                let fname = entry.file_name();
-                if fname == "rans_seed0.toml" {
-                    copied_seed = true;
-                }
-                custody::write(
-                    dest.join(fname),
-                    iroha_fs::read_regular(entry.path(), 16 * 1024 * 1024)?.as_slice(),
-                )
-                .wrap_err("copy rANS table file")?;
-            }
-        }
-    }
+    // The only table is compiled in. Never read the build checkout at run time: an installed
+    // bundle must not depend on, or be refused by the custody of, the tree it was built from.
     let seed_path = out_dir.join(LOCALNET_RANS_TABLE_RELATIVE_PATH);
-    if !copied_seed {
-        custody::write(&seed_path, RANS_SEED0_TABLE).wrap_err("write embedded rANS table")?;
-    }
+    custody::write(&seed_path, RANS_SEED0_TABLE).wrap_err("write embedded rANS table")?;
     let canonical_seed_path = fs::canonicalize(&seed_path).wrap_err_with(|| {
         format!(
             "failed to canonicalize generated rANS table {}",
@@ -7564,7 +7552,10 @@ impl crate::managed::PreparedLocalnet {
         )?;
         let runtime =
             iroha_fs::PrivateDirectory::open(root.path().join(LOCALNET_RUNTIME_DIRECTORY))?;
-        let bytes = runtime.read(LOCALNET_OPERATOR_SIGNER_KEY_FILE, 4096)?;
+        let bytes = runtime.read(
+            LOCALNET_OPERATOR_SIGNER_KEY_FILE,
+            iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES,
+        )?;
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
         let literal = text.strip_suffix('\n').ok_or_else(invalid)?;
         let key: ExposedPrivateKey = literal.parse().map_err(|_| invalid())?;

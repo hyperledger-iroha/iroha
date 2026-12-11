@@ -205,7 +205,7 @@ where
     // It produces no execution verdict or negative registry entry; the live executor repeats
     // original scope/authorization admission before any effect or fee can be published.
     code::with_code_bytes(state_ro, &artifact_id, |bytecode| {
-        cache.get_or_prepare(artifact_id.code_hash, bytecode)
+        cache.get_or_prepare_in_world(state_ro.world(), artifact_id.code_hash, bytecode)
     })
     .ok()??
     .ok()
@@ -240,7 +240,10 @@ fn add_embedded_entrypoint_authorization_read(
     let Some(selector) = requested_contract_entrypoint(metadata) else {
         return true;
     };
-    let Ok(parsed) = ivm::ProgramMetadata::parse(bytecode) else {
+    let Ok(parsed) = ivm::ProgramMetadata::parse_for_profile(
+        bytecode,
+        crate::smartcontracts::ivm::profile::interface_profile_id(),
+    ) else {
         return false;
     };
     let Some(interface) = parsed.contract_interface.as_ref() else {
@@ -297,7 +300,11 @@ fn resolve_callable_contract_entrypoint(
     ),
     ExecutionAttemptError<String>,
 > {
-    let parsed = ivm::ProgramMetadata::parse(bytecode).map_err(|error| {
+    let parsed = ivm::ProgramMetadata::parse_for_profile(
+        bytecode,
+        crate::smartcontracts::ivm::profile::interface_profile_id(),
+    )
+    .map_err(|error| {
         dynamic_execution::vm_error(
             "invalid contract artifact for contract call dispatch",
             error,
@@ -326,9 +333,12 @@ fn resolve_callable_contract_entrypoint(
     ))
 }
 fn is_self_describing_contract(bytecode: &[u8]) -> Result<bool, ExecutionAttemptError<String>> {
-    ivm::ProgramMetadata::parse(bytecode)
-        .map(|parsed| parsed.contract_interface.is_some())
-        .map_err(|error| dynamic_execution::vm_error("ivm.metadata", error))
+    ivm::ProgramMetadata::parse_for_profile(
+        bytecode,
+        crate::smartcontracts::ivm::profile::interface_profile_id(),
+    )
+    .map(|parsed| parsed.contract_interface.is_some())
+    .map_err(|error| dynamic_execution::vm_error("ivm.metadata", error))
 }
 fn parse_contract_call_execution_context(
     metadata: &Metadata,
@@ -535,7 +545,7 @@ fn apply_contract_call_execution_context(
     {
         // Match runtime contract-call semantics during access derivation so
         // non-`main` entrypoints can return cleanly to the VM end-of-stream.
-        vm.set_register(1, vm.memory.code_len());
+        vm.set_register(1, vm.code_len());
         vm.set_program_counter(entrypoint_pc).map_err(|err| {
             format!(
                 "contract entrypoint `{}` resolved to invalid pc: {err}",
@@ -545,6 +555,39 @@ fn apply_contract_call_execution_context(
     }
     Ok(())
 }
+/// The planner can read the authenticated compiler hints of a C10 artifact after its
+/// registered manifest and host have been captured. Its C10 signing frame is separate
+/// from the baseline planner cache.
+fn planner_manifest<'a>(
+    world: &'a impl crate::state::WorldReadOnly,
+    artifact: &ContractArtifactId,
+    contract: &'a ivm::PreparedContract,
+) -> Option<(&'a ContractManifest, bool)> {
+    if contract.profile_id() == ivm::IvmProfileId::C10_ABI_V1 {
+        let registered = crate::smartcontracts::code::registered_manifest::RegisteredManifest::get(
+            world, artifact,
+        )?;
+        if !matches!(
+            registered,
+            crate::smartcontracts::code::registered_manifest::RegisteredManifest::C10(_)
+        ) || registered.hashes()
+            != (
+                Some(artifact.code_hash),
+                Some(IrohaHash::prehashed(contract.profile_id().abi_hash())),
+            )
+            || contract.code_hash() != artifact.code_hash
+        {
+            return None;
+        }
+        Some((contract.manifest(), false))
+    } else {
+        world
+            .contract_manifests()
+            .get(artifact)
+            .map(|manifest| (manifest, true))
+    }
+}
+
 fn manifest_access_set(
     manifest: &ContractManifest,
     artifact_id: ContractArtifactId,
@@ -698,13 +741,14 @@ where
                     .filter(|contract| contract.code_hash() == identity.code_hash)
                     .cloned()
                     .or_else(|| prepared_contract_for_access(view, artifact_id))
-                && let Some(manifest) = view.world().contract_manifests().get(&artifact_id)
+                && let Some((manifest, cacheable)) =
+                    planner_manifest(view.world(), &artifact_id, &contract)
             {
                 if let Some((set, source)) = manifest_access_set(
                     manifest,
                     artifact_id,
                     &contract,
-                    view.pipeline().access_set_cache_enabled,
+                    cacheable && view.pipeline().access_set_cache_enabled,
                     Some(call.entrypoint.as_str()),
                     view.prepared_contract_cache().execution_budget(),
                 ) {
@@ -789,14 +833,19 @@ where
             // Prepared overlays retain this exact immutable contract. Cold State
             // callers prepare from their original pool; state-free inspection
             // retains the conservative dependency barrier below.
-            let prepared = prepared_contract.cloned().or_else(|| {
-                state_ro.and_then(|state| {
-                    state
-                        .prepared_contract_cache()
-                        .get_or_prepare(ivm::contract_code_hash(bytecode_ref), bytecode_ref)
+            let prepared = prepared_contract
+                .filter(|contract| contract.profile_id() != ivm::IvmProfileId::C10_ABI_V1)
+                .cloned()
+                .or_else(|| {
+                    state_ro.and_then(|state| {
+                        dynamic_execution::prepare_in_world(
+                            &state.prepared_contract_cache(),
+                            state.world(),
+                            bytecode_ref,
+                        )
                         .ok()
-                })
-            });
+                    })
+                });
             if let Some(contract) = prepared.as_ref() {
                 debug_assert_eq!(contract.artifact(), bytecode_ref);
                 let code_hash = contract.code_hash();
@@ -1012,7 +1061,11 @@ fn is_conservative_global(set: &AccessSet) -> bool {
     set.read_keys.is_empty() && set.write_keys.len() == 1 && set.write_keys.contains("*")
 }
 fn apply_unverified_ivm_access_fence(bytecode: &[u8], set: &mut AccessSet) -> bool {
-    let fence = ivm::analysis::program_syscall_numbers(bytecode).map_or(
+    let fence = ivm::analysis::program_syscall_numbers_for_profile(
+        bytecode,
+        crate::smartcontracts::ivm::profile::interface_profile_id(),
+    )
+    .map_or(
         crate::pipeline::overlay::VmAccessFence::Global,
         crate::pipeline::overlay::VmAccessFence::from_syscall_numbers,
     );
@@ -1207,7 +1260,7 @@ fn hint_access_set_if_safe(
     read_keys: &[String],
     write_keys: &[String],
 ) -> Option<AccessSet> {
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(bytecode)).ok()?;
+    let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(bytecode)).ok()?;
     hint_access_set_with_dynamic_if_safe(
         &prepared,
         read_keys,
@@ -1223,7 +1276,7 @@ fn entrypoint_access_set_from_bytecode_if_safe(
     bytecode: &[u8],
     entrypoint: &EntrypointDescriptor,
 ) -> Option<AccessSet> {
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(bytecode)).ok()?;
+    let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(bytecode)).ok()?;
     entrypoint_access_set_if_safe(&prepared, entrypoint, &static_state_test_budget())
 }
 #[cfg(test)]
@@ -1231,7 +1284,7 @@ fn manifest_hint_access_set_from_bytecode_if_safe(
     bytecode: &[u8],
     hints: &iroha_data_model::smart_contract::manifest::AccessSetHints,
 ) -> Option<AccessSet> {
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(bytecode)).ok()?;
+    let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(bytecode)).ok()?;
     manifest_hint_access_set_if_safe(&prepared, hints, &static_state_test_budget())
 }
 #[cfg(test)]
@@ -1242,7 +1295,7 @@ fn manifest_access_set_from_bytecode(
     cache_enabled: bool,
     requested_entrypoint: Option<&str>,
 ) -> Option<(AccessSet, AccessSetSource)> {
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(bytecode)).ok()?;
+    let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(bytecode)).ok()?;
     manifest_access_set(
         manifest,
         ContractArtifactId::new(
@@ -1980,9 +2033,20 @@ where
 {
     let mut set = AccessSet::new();
     let triggers = state_ro.world().triggers();
-    let Some((executable, metadata)) = triggers.inspect_by_id(trigger_id, |action| {
+    let (executable, metadata) = if let Some(row) = state_ro.world().c10_triggers().get(trigger_id)
+    {
+        let action = &row.trigger().action;
+        let Ok(executable) =
+            crate::runtime::deferred_consent::trigger_executable_ref(action.executable())
+        else {
+            return AccessSet::global();
+        };
+        (executable, action.metadata().clone())
+    } else if let Some(action) = triggers.inspect_by_id(trigger_id, |action| {
         (action.executable().clone(), action.metadata().clone())
-    }) else {
+    }) {
+        action
+    } else {
         return set;
     };
     match executable {
@@ -2007,12 +2071,13 @@ where
                     identity.code_hash,
                 )
                 && let Some(contract) = prepared_contract_for_access(state_ro, artifact_id)
-                && let Some(manifest) = state_ro.world().contract_manifests().get(&artifact_id)
+                && let Some((manifest, cacheable)) =
+                    planner_manifest(state_ro.world(), &artifact_id, &contract)
                 && let Some((hinted, _source)) = manifest_access_set(
                     manifest,
                     artifact_id,
                     &contract,
-                    state_ro.pipeline().access_set_cache_enabled,
+                    cacheable && state_ro.pipeline().access_set_cache_enabled,
                     Some(invocation.entrypoint.as_str()),
                     state_ro.prepared_contract_cache().execution_budget(),
                 )
@@ -2061,7 +2126,7 @@ where
     let manifest = state_ro.world().contract_manifests().get(&artifact_id)?;
     let cache = state_ro.prepared_contract_cache();
     let contract = cache
-        .get_or_prepare(artifact_id.code_hash, bytecode_ref)
+        .get_or_prepare_in_world(state_ro.world(), artifact_id.code_hash, bytecode_ref)
         .ok()?;
     manifest_access_set(
         manifest,
@@ -2267,7 +2332,11 @@ where
             metadata,
         )
         .map_err(|error| error.to_string())?;
-        let prepared = dynamic_execution::prepare(&state_ro.prepared_contract_cache(), bytecode)?;
+        let prepared = dynamic_execution::prepare_in_world(
+            &state_ro.prepared_contract_cache(),
+            state_ro.world(),
+            bytecode,
+        )?;
         if prepared.code_hash() != identity.code_hash {
             return Err(
                 ("raw contract bytecode no longer matches its live binding".to_owned()).into(),
@@ -2408,8 +2477,12 @@ where
 {
     // Execute VM with CoreHost to collect queued ISIs; do not apply.
     if let DynamicIvmProgram::Raw(bytecode) = program {
-        ivm::ProgramMetadata::parse(bytecode)
-            .map_err(|error| dynamic_execution::vm_error("ivm.metadata", error))?;
+        ivm::ProgramMetadata::parse_for_profile(
+            bytecode,
+            crate::smartcontracts::ivm::profile::resolve_raw_artifact(state_ro.world(), bytecode)
+                .id(),
+        )
+        .map_err(|error| dynamic_execution::vm_error("ivm.metadata", error))?;
     }
     if let Some(context) = contract_call_context {
         match (&context.entrypoint, &context.authorization) {
@@ -2452,8 +2525,7 @@ where
         .smart_contract()
         .memory()
         .get();
-    vm.memory
-        .set_heap_max_limit(heap_limit)
+    vm.set_heap_max_limit(heap_limit)
         .map_err(|error| dynamic_execution::vm_error("ivm.heap_limit", error))?;
     // Supply accounts snapshot for vendor helpers to become deterministic.
     let accounts = state_ro.accounts_snapshot();
@@ -2509,7 +2581,14 @@ where
         .map_err(|error| dynamic_execution::vm_error("ivm.begin_tx", error))?;
     match program {
         DynamicIvmProgram::Raw(bytecode) => vm
-            .load_program(bytecode)
+            .load_program_for_profile(
+                bytecode,
+                crate::smartcontracts::ivm::profile::resolve_raw_artifact(
+                    state_ro.world(),
+                    bytecode,
+                )
+                .id(),
+            )
             .map_err(|error| dynamic_execution::vm_error("ivm.load_program", error))?,
         DynamicIvmProgram::Prepared(contract) => vm
             .load_prepared(contract)
@@ -2678,7 +2757,7 @@ mod tests {
         }
     }
     fn fixture_callable(code: &[u8], pc: u64) -> ivm::call::EmbeddedCallableV1 {
-        use ivm::instruction::wide;
+        use ivm_abi::baseline::instruction::wide;
         let mut callable = crate::ivm_test_support::unit_callable(pc);
         let start = usize::try_from(pc).expect("fixture value fits usize");
         if let Some(bytes) = code.get(start..start + 4) {
@@ -2694,7 +2773,8 @@ mod tests {
         callable
     }
     fn literal_clobber_call_program(long_call: bool, fresh_literal: bool) -> Vec<u8> {
-        use ivm::{encoding::wide as enc, instruction::wide};
+        use ivm_abi::baseline::encoding::wide as enc;
+        use ivm_abi::baseline::instruction::wide;
         // r16 is caller-clobbered. Descriptor staging does not erase its literal,
         // so provenance must be invalidated specifically at the direct call.
         let mut words = vec![
@@ -2712,7 +2792,7 @@ mod tests {
             } else {
                 enc::encode_ri(wide::arithmetic::ADDI, 10, 16, 0)
             },
-            enc::encode_syscallx(ivm::syscalls::SYSCALL_STATE_SET),
+            crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_STATE_SET),
             enc::encode_load(wide::memory::LOAD64, 12, 31, 8),
             enc::encode_store(wide::memory::STORE64, 12, 0, 0),
             enc::encode_ri(wide::arithmetic::ADDI, 10, 12, 0),
@@ -2731,7 +2811,7 @@ mod tests {
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>();
-        code.extend_from_slice(&crate::ivm_test_support::unit_return());
+        code.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
         code
     }
     fn test_contract_artifact(
@@ -2751,8 +2831,7 @@ mod tests {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            vector_length: 0,
-            max_cycles: 10_000,
+            max_cycles: 1_000,
             abi_version: 1,
         };
         let embedded_entrypoints = entrypoints
@@ -2776,7 +2855,7 @@ mod tests {
         let mut callables = std::collections::BTreeMap::new();
         callables.insert(0, fixture_callable(code, 0));
         for (index, bytes) in code.as_chunks::<4>().0.iter().enumerate() {
-            use ivm::instruction::wide;
+            use ivm_abi::baseline::instruction::wide;
             let word = u32::from_le_bytes(*bytes);
             let offset = match wide::opcode(word) {
                 wide::control::JALS => i64::from(wide::imm24(word)),
@@ -2812,7 +2891,7 @@ mod tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = meta.encode();
+        let mut artifact = crate::ivm_test_support::baseline_header(meta.clone());
         let interface = interface.encode_section();
         artifact.extend_from_slice(&interface);
         if !literals.is_empty() {
@@ -2867,7 +2946,8 @@ mod tests {
             artifact.extend(std::iter::repeat_n(0, post_padding));
         }
         artifact.extend_from_slice(code);
-        let verified = ivm::verify_contract_artifact(&artifact).expect("valid test artifact");
+        let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
+            .expect("valid test artifact");
         (artifact, verified.code_hash, verified.manifest)
     }
     fn default_test_entrypoint() -> EntrypointDescriptor {
@@ -3057,29 +3137,24 @@ mod tests {
         assert_eq!(source, Some(AccessSetSource::ConservativeFallback));
     }
     fn generic_state_get_test_program() -> Vec<u8> {
-        let mut program = ivm::ProgramMetadata::default().encode();
+        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
+            ..ivm::ProgramMetadata::default()
+        });
         program.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_STATE_GET)
-                    .expect("syscall identifier fits in 8 bits"),
-            )
-            .to_le_bytes(),
+            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_STATE_GET)
+                .to_le_bytes(),
         );
-        program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
         program
     }
     fn state_get_test_program() -> Vec<u8> {
         let mut code = Vec::new();
         code.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_STATE_GET)
-                    .expect("syscall identifier fits in 8 bits"),
-            )
-            .to_le_bytes(),
+            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_STATE_GET)
+                .to_le_bytes(),
         );
-        code.extend_from_slice(&crate::ivm_test_support::unit_return());
+        code.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
         let mut entrypoint = default_test_entrypoint();
         entrypoint.read_keys = vec!["state:*".to_owned()];
         test_contract_artifact(&code, None, &[entrypoint]).0
@@ -3134,11 +3209,62 @@ mod tests {
         );
     }
     #[test]
+    fn raw_prepass_refuses_selected_c10_even_with_a_warm_deployed_contract() {
+        let (authority, keypair) = iroha_test_samples::gen_account_in("wonderland");
+        let state = generic_prepass_test_state(&authority);
+        crate::runtime::activate_additions_for_testing(
+            &state.world,
+            crate::runtime::catalog::additions::IVM_C10.module,
+        )
+        .unwrap();
+        let (code, _) = kotodama_lang::compiler::Compiler::new_c10()
+            .compile_source_with_manifest(
+                "seiyaku Counter { kotoage fn answer() authorize(anyone) { } }",
+            )
+            .unwrap();
+        let block = state.block(prepass_test_header());
+        let cache = block.prepared_contract_cache();
+        let contract = cache
+            .get_or_prepare_in_world(block.world(), ivm::contract_code_hash(&code), &code)
+            .expect("deployed profile is selected");
+        assert_eq!(contract.profile_id(), ivm::IvmProfileId::C10_ABI_V1);
+        assert!(dynamic_execution::prepare_in_world(&cache, block.world(), &code).is_err());
+        let error =
+            derive_from_ivm_dynamic_with_context(&code, &authority, None, &block, TEST_GAS_LIMIT)
+                .map_err(crate::execution_attempt::expect_completed_rejection)
+                .expect_err("raw admission refused before prepass execution");
+        let original =
+            ivm::ProgramMetadata::parse_for_profile(&code, ivm::IvmProfileId::BASELINE_ABI_V1)
+                .unwrap_err();
+        assert_eq!(error, format!("ivm.metadata: {original}"));
+        let transaction = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(code)))
+        .sign(keypair.private_key());
+        for prepared in [None, Some(&contract)] {
+            let (set, source) = derive_for_transaction_with_source_and_prepared(
+                &transaction,
+                Some(&block),
+                IvmStrategy::DynamicThenConservative,
+                prepared,
+            );
+            assert!(set.write_keys.contains("*"));
+            assert_eq!(source, Some(AccessSetSource::ConservativeFallback));
+        }
+    }
+
+    #[test]
     fn dynamic_generic_prepass_rejects_reserved_metadata_before_vm_execution() {
         let (alice, _) = iroha_test_samples::gen_account_in("wonderland");
         let state = generic_prepass_test_state(&alice);
-        let mut halt = ivm::ProgramMetadata::default().encode();
-        halt.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        let mut halt = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
+            ..ivm::ProgramMetadata::default()
+        });
+        halt.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
         for reserved_key in ["contract_payload", "contract_address", "contract_alias"] {
             let mut metadata = Metadata::default();
             metadata.insert(
@@ -3166,8 +3292,11 @@ mod tests {
         let (alice, _) = iroha_test_samples::gen_account_in("wonderland");
         let state = generic_prepass_test_state(&alice);
         let block = state.block(prepass_test_header());
-        let mut halt = ivm::ProgramMetadata::default().encode();
-        halt.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        let mut halt = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
+            ..ivm::ProgramMetadata::default()
+        });
+        halt.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
         let set = derive_from_ivm_dynamic(
             &halt,
             &alice,
@@ -3203,7 +3332,7 @@ mod tests {
     #[test]
     fn verified_empty_entrypoint_access_is_distinct_from_missing_or_incomplete_metadata() {
         let program = test_contract_artifact(
-            &crate::ivm_test_support::unit_return(),
+            &crate::ivm_test_support::baseline_unit_return(),
             None,
             &[default_test_entrypoint()],
         )
@@ -3254,7 +3383,7 @@ mod tests {
     #[test]
     fn protected_entrypoint_reads_the_authorization_scheduler_epoch() {
         let program = test_contract_artifact(
-            &crate::ivm_test_support::unit_return(),
+            &crate::ivm_test_support::baseline_unit_return(),
             None,
             &[default_test_entrypoint()],
         )
@@ -3286,7 +3415,7 @@ mod tests {
             crate::query::store::LiveQueryStore::start_test(),
         );
         let entrypoint = default_test_entrypoint();
-        let code = crate::ivm_test_support::unit_return().to_vec();
+        let code = crate::ivm_test_support::baseline_unit_return().to_vec();
         let (artifact, _, _) = test_contract_artifact(&code, None, &[entrypoint]);
         let mut metadata = Metadata::default();
         metadata.insert(
@@ -3471,8 +3600,10 @@ seiyaku StaticAccessCounter { permission CanWrite;
             assert_ne!(descriptor.write_keys[0], "state:*");
             manifest_access_set_from_bytecode(&manifest, code_hash, &program, false, Some(name))
                 .unwrap_or_else(|| {
-                    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(program.clone()))
-                        .expect("prepare static-access contract for failure diagnostics");
+                    let prepared = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(
+                        program.clone(),
+                    ))
+                    .expect("prepare static-access contract for failure diagnostics");
                     let analysis = ivm::analysis::analyze_prepared_static_state_accesses(
                         &prepared,
                         Some(name),
@@ -4049,79 +4180,86 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
         let value_tlv = make_tlv(ivm::PointerType::Json as u16, &value_payload);
         let mut code = Vec::new();
         code.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_GET_AUTHORITY)
-                    .expect("syscall identifier fits in 8 bits"),
-            )
-            .to_le_bytes(),
+            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_GET_AUTHORITY)
+                .to_le_bytes(),
         );
         code.extend_from_slice(
-            &kotodama_lang::compiler::encode_addi(13, 10, 0)
-                .expect("encode addi")
-                .to_le_bytes(),
+            &ivm_abi::baseline::encoding::wide::encode_ri(
+                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+                13,
+                10,
+                0,
+            )
+            .to_le_bytes(),
         ); // save account ptr
         code.extend_from_slice(
-            &ivm::encoding::wide::encode_literal(ivm::instruction::wide::memory::LDLIT, 10, 0)
-                .to_le_bytes(),
-        );
-        code.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_INPUT_PUBLISH_TLV)
-                    .expect("syscall identifier fits in 8 bits"),
+            &ivm_abi::baseline::encoding::wide::encode_literal(
+                ivm_abi::baseline::instruction::wide::memory::LDLIT,
+                10,
+                0,
             )
             .to_le_bytes(),
         );
         code.extend_from_slice(
-            &kotodama_lang::compiler::encode_addi(11, 10, 0)
-                .expect("encode addi")
+            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_INPUT_PUBLISH_TLV)
                 .to_le_bytes(),
+        );
+        code.extend_from_slice(
+            &ivm_abi::baseline::encoding::wide::encode_ri(
+                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+                11,
+                10,
+                0,
+            )
+            .to_le_bytes(),
         ); // r11 = key ptr
         code.extend_from_slice(
-            &ivm::encoding::wide::encode_literal(ivm::instruction::wide::memory::LDLIT, 10, 1)
-                .to_le_bytes(),
-        );
-        code.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_INPUT_PUBLISH_TLV)
-                    .expect("syscall identifier fits in 8 bits"),
+            &ivm_abi::baseline::encoding::wide::encode_literal(
+                ivm_abi::baseline::instruction::wide::memory::LDLIT,
+                10,
+                1,
             )
             .to_le_bytes(),
         );
         code.extend_from_slice(
-            &kotodama_lang::compiler::encode_addi(12, 10, 0)
-                .expect("encode addi")
+            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_INPUT_PUBLISH_TLV)
                 .to_le_bytes(),
+        );
+        code.extend_from_slice(
+            &ivm_abi::baseline::encoding::wide::encode_ri(
+                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+                12,
+                10,
+                0,
+            )
+            .to_le_bytes(),
         ); // r12 = value ptr
         code.extend_from_slice(
-            &kotodama_lang::compiler::encode_addi(10, 13, 0)
-                .expect("encode addi")
-                .to_le_bytes(),
-        ); // r10 = account ptr
-        code.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_SET_ACCOUNT_DETAIL)
-                    .expect("syscall identifier fits in 8 bits"),
+            &ivm_abi::baseline::encoding::wide::encode_ri(
+                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+                10,
+                13,
+                0,
             )
             .to_le_bytes(),
+        ); // r10 = account ptr
+        code.extend_from_slice(
+            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_SET_ACCOUNT_DETAIL)
+                .to_le_bytes(),
         );
-        code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        code.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
         let meta = ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            vector_length: 0,
-            max_cycles: 10_000,
+            max_cycles: 1_000,
             abi_version: 1,
         };
         let literals = [&key_tlv, &value_tlv];
         let descriptor_bytes = literals.len() * core::mem::size_of::<u64>();
         let literal_data_len = literals.iter().map(|literal| literal.len()).sum::<usize>();
         let post_pad = (4 - ((16 + descriptor_bytes + literal_data_len) % 4)) % 4;
-        let mut prog = meta.encode();
+        let mut prog = crate::ivm_test_support::baseline_header(meta.clone());
         prog.extend_from_slice(&LITERAL_SECTION_MAGIC);
         prog.extend_from_slice(
             &u32::try_from(literals.len())
@@ -4255,29 +4393,26 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
             parameters.commit();
         }
         let view = state.block(prepass_test_header());
-        let mut program = ivm::ProgramMetadata {
+        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            vector_length: 0,
-            max_cycles: 10_000,
+            max_cycles: 1_000,
             abi_version: 1,
-        }
-        .encode();
+        });
         program.extend_from_slice(
-            &kotodama_lang::compiler::encode_addi(10, 0, 72)
-                .expect("encode allocation size")
-                .to_le_bytes(),
-        );
-        program.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_ALLOC)
-                    .expect("syscall identifier fits in 8 bits"),
+            &ivm_abi::baseline::encoding::wide::encode_ri(
+                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+                10,
+                0,
+                72,
             )
             .to_le_bytes(),
         );
-        program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        program.extend_from_slice(
+            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_ALLOC).to_le_bytes(),
+        );
+        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
         let error =
             derive_from_ivm_dynamic_with_context(&program, &alice, None, &view, TEST_GAS_LIMIT)
                 .map_err(crate::execution_attempt::expect_completed_rejection)
@@ -4305,28 +4440,28 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
         let mut code = Vec::new();
         for rd in [10_u8, 11, 12] {
             code.extend_from_slice(
-                &ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, rd, 0, 0)
-                    .to_le_bytes(),
+                &ivm_abi::baseline::encoding::wide::encode_ri(
+                    ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+                    rd,
+                    0,
+                    0,
+                )
+                .to_le_bytes(),
             );
         }
         code.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_SET_ACCOUNT_DETAIL)
-                    .expect("syscall identifier fits in 8 bits"),
-            )
-            .to_le_bytes(),
+            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_SET_ACCOUNT_DETAIL)
+                .to_le_bytes(),
         );
-        code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        code.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
         let meta = ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            vector_length: 0,
-            max_cycles: 10_000,
+            max_cycles: 1_000,
             abi_version: 1,
         };
-        let mut prog = meta.encode();
+        let mut prog = crate::ivm_test_support::baseline_header(meta.clone());
         prog.extend_from_slice(&LITERAL_SECTION_MAGIC);
         prog.extend_from_slice(&0u32.to_le_bytes()); // literal entries
         prog.extend_from_slice(&0u32.to_le_bytes()); // post-pad bytes
@@ -4369,15 +4504,15 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
     fn bytecode_access_fence_serializes_state_and_nested_targets_conservatively() {
         use iroha_data_model::transaction::IvmProved;
         fn program_with_syscall(number: u32) -> Vec<u8> {
-            let mut program = ivm::ProgramMetadata::default().encode();
+            let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+                max_cycles: 1_000,
+                ..ivm::ProgramMetadata::default()
+            });
             program.extend_from_slice(
-                &ivm::encoding::wide::encode_sys(
-                    ivm::instruction::wide::system::SCALL,
-                    u8::try_from(number).expect("test syscall fits in the encoded immediate"),
-                )
-                .to_le_bytes(),
+                &crate::ivm_test_support::baseline_syscall(number).to_le_bytes(),
             );
-            program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+            program
+                .extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
             program
         }
         let mut state_set = AccessSet::new();
@@ -4443,9 +4578,15 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
             (ivm::syscalls::SYSCALL_STATE_SCAN, "state:*"),
             (0x01_0030, "*"),
         ] {
-            let mut program = ivm::ProgramMetadata::default().encode();
-            program.extend_from_slice(&ivm::encoding::wide::encode_syscallx(syscall).to_le_bytes());
-            program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+            let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+                max_cycles: 1_000,
+                ..ivm::ProgramMetadata::default()
+            });
+            program.extend_from_slice(
+                &crate::ivm_test_support::baseline_syscall(syscall).to_le_bytes(),
+            );
+            program
+                .extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
             let mut set = AccessSet::new();
             assert!(apply_unverified_ivm_access_fence(&program, &mut set));
             assert_eq!(set.write_keys, BTreeSet::from([expected.to_owned()]));
@@ -4481,18 +4622,21 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
     }
     #[test]
     fn helper_hidden_privileged_and_dynamic_syscalls_force_global_serialization() {
-        use ivm::instruction::wide;
+        use ivm_abi::baseline::instruction::wide;
         for (label, syscall) in [
             ("ledger write", ivm::syscalls::SYSCALL_TRANSFER_ASSET_SCOPED),
             ("dynamic nested call", ivm::syscalls::SYSCALL_CALL_CONTRACT),
         ] {
             let code = [
-                ivm::encoding::wide::encode_offset24(wide::control::JALS, 2),
-                ivm::encoding::wide::encode_halt(),
-                ivm::encoding::wide::encode_syscallx(syscall),
-                ivm::encoding::wide::encode_rr(wide::control::JALR, 0, 1, 0),
+                ivm_abi::baseline::encoding::wide::encode_offset24(wide::control::JALS, 2),
+                ivm_abi::baseline::encoding::wide::encode_halt(),
+                crate::ivm_test_support::baseline_syscall(syscall),
+                ivm_abi::baseline::encoding::wide::encode_rr(wide::control::JALR, 0, 1, 0),
             ];
-            let mut program = ivm::ProgramMetadata::default().encode();
+            let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+                max_cycles: 1_000,
+                ..ivm::ProgramMetadata::default()
+            });
             program.extend(code.into_iter().flat_map(u32::to_le_bytes));
             assert!(
                 hint_access_set_if_safe(
@@ -4793,7 +4937,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
             smart_contract::manifest::{AccessSetHints, MANIFEST_METADATA_KEY},
         };
         use iroha_primitives::json::Json;
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
 
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         // World/state setup with one account to own the manifest
@@ -4822,7 +4966,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
             dynamic_reads: Vec::new(),
             dynamic_writes: Vec::new(),
         };
-        let code = crate::ivm_test_support::unit_return().to_vec();
+        let code = crate::ivm_test_support::baseline_unit_return().to_vec();
         let mut entrypoint = default_test_entrypoint();
         entrypoint.read_keys = hints.read_keys.clone();
         entrypoint.write_keys = hints.write_keys.clone();
@@ -4900,7 +5044,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
             dynamic_reads: Vec::new(),
             dynamic_writes: Vec::new(),
         };
-        let code = crate::ivm_test_support::unit_return().to_vec();
+        let code = crate::ivm_test_support::baseline_unit_return().to_vec();
         let mut entrypoint = default_test_entrypoint();
         entrypoint.read_keys = hints.read_keys.clone();
         entrypoint.write_keys = hints.write_keys.clone();
@@ -4936,7 +5080,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
     #[test]
     fn artifact_custody_is_checked_before_shared_preparation_cache() {
         let (program, hash, _) = test_contract_artifact(
-            &crate::ivm_test_support::unit_return(),
+            &crate::ivm_test_support::baseline_unit_return(),
             None,
             &[default_test_entrypoint()],
         );
@@ -4995,7 +5139,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
     #[test]
     fn access_set_cache_invalidates_on_manifest_update() {
         use iroha_data_model::smart_contract::manifest::AccessSetHints;
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
 
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         access_set_cache_clear();
@@ -5012,7 +5156,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
             query,
         );
         let (prog, code_hash, _) = test_contract_artifact(
-            &crate::ivm_test_support::unit_return(),
+            &crate::ivm_test_support::baseline_unit_return(),
             None,
             &[default_test_entrypoint()],
         );
@@ -5109,7 +5253,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
     #[test]
     fn ivm_access_falls_back_when_manifest_hints_invalid() {
         use iroha_data_model::smart_contract::manifest::AccessSetHints;
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
 
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         let (alice, kp) = iroha_test_samples::gen_account_in("wonderland");
@@ -5124,9 +5268,12 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
             kura,
             query,
         );
-        let mut prog = ivm::ProgramMetadata::default().encode();
+        let mut prog = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
+            ..ivm::ProgramMetadata::default()
+        });
         prog.extend_from_slice(&[0x01, 0x00]); // dummy body
-        ivm::ProgramMetadata::parse(&prog).expect("header parse");
+        crate::ivm_test_support::parse_declared(&prog).expect("header parse");
         let code_hash = ivm::contract_code_hash(&prog);
         let hints = AccessSetHints {
             read_keys: vec!["perm.account:historical-scoped-literal:can_transfer".to_owned()],
@@ -5183,7 +5330,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
         use iroha_data_model::smart_contract::manifest::{
             AccessSetHints, ContractManifest, EntryPointKind, EntrypointDescriptor,
         };
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
 
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         let (alice, kp) = iroha_test_samples::gen_account_in("wonderland");
@@ -5200,17 +5347,16 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
         );
         let mut code = Vec::new();
         code.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_STATE_GET)
-                    .expect("syscall identifier fits in 8 bits"),
-            )
-            .to_le_bytes(),
+            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_STATE_GET)
+                .to_le_bytes(),
         );
-        code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-        let mut prog = ivm::ProgramMetadata::default().encode();
+        code.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        let mut prog = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
+            ..ivm::ProgramMetadata::default()
+        });
         prog.extend_from_slice(&code);
-        ivm::ProgramMetadata::parse(&prog).expect("header parse");
+        crate::ivm_test_support::parse_declared(&prog).expect("header parse");
         let code_hash = ivm::contract_code_hash(&prog);
         let entrypoints = vec![
             EntrypointDescriptor {
@@ -5306,7 +5452,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
         use iroha_data_model::smart_contract::manifest::{
             ContractManifest, EntryPointKind, EntrypointDescriptor,
         };
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
 
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         let (alice, kp) = iroha_test_samples::gen_account_in("wonderland");
@@ -5323,17 +5469,18 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
         );
         let mut code = Vec::new();
         code.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_TRANSFER_ASSET_SCOPED)
-                    .expect("syscall identifier fits in 8 bits"),
+            &crate::ivm_test_support::baseline_syscall(
+                ivm::syscalls::SYSCALL_TRANSFER_ASSET_SCOPED,
             )
             .to_le_bytes(),
         );
-        code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-        let mut prog = ivm::ProgramMetadata::default().encode();
+        code.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        let mut prog = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
+            ..ivm::ProgramMetadata::default()
+        });
         prog.extend_from_slice(&code);
-        ivm::ProgramMetadata::parse(&prog).expect("header parse");
+        crate::ivm_test_support::parse_declared(&prog).expect("header parse");
         let code_hash = ivm::contract_code_hash(&prog);
         let entrypoints = vec![EntrypointDescriptor {
             name: "main".to_owned(),
@@ -5402,7 +5549,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
             asset::id::{AssetDefinitionId, AssetId},
             smart_contract::manifest::{ContractManifest, EntryPointKind, EntrypointDescriptor},
         };
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
 
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         let (alice, kp) = iroha_test_samples::gen_account_in("wonderland");
@@ -5419,17 +5566,18 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
         );
         let mut code = Vec::new();
         code.extend_from_slice(
-            &ivm::encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                u8::try_from(ivm::syscalls::SYSCALL_TRANSFER_ASSET_SCOPED)
-                    .expect("syscall identifier fits in 8 bits"),
+            &crate::ivm_test_support::baseline_syscall(
+                ivm::syscalls::SYSCALL_TRANSFER_ASSET_SCOPED,
             )
             .to_le_bytes(),
         );
-        code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-        let mut prog = ivm::ProgramMetadata::default().encode();
+        code.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        let mut prog = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
+            ..ivm::ProgramMetadata::default()
+        });
         prog.extend_from_slice(&code);
-        ivm::ProgramMetadata::parse(&prog).expect("header parse");
+        crate::ivm_test_support::parse_declared(&prog).expect("header parse");
         let code_hash = ivm::contract_code_hash(&prog);
         let asset_def: AssetDefinitionId =
             iroha_data_model::asset::AssetDefinitionId::derive_from_components(
@@ -5579,7 +5727,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
     }
     #[test]
     fn execute_trigger_includes_access_from_trigger_instructions() {
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
         let kura = crate::kura::Kura::blank_kura_for_testing();
         let query = crate::query::store::LiveQueryStore::start_test();
         let state = State::new(trigger_component_world(), kura, query);
@@ -5662,7 +5810,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
     }
     #[test]
     fn execute_trigger_includes_trigger_metadata_keys() {
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
         let kura = crate::kura::Kura::blank_kura_for_testing();
         let query = crate::query::store::LiveQueryStore::start_test();
         let state = State::new(trigger_component_world(), kura, query);
@@ -5723,7 +5871,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
     #[test]
     fn execute_trigger_uses_retained_entrypoint_hints_without_repreparing() {
         use iroha_data_model::smart_contract::manifest::AccessSetHints;
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
 
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         access_set_cache_clear();
@@ -5749,7 +5897,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
                 dynamic_reads: Vec::new(),
                 dynamic_writes: Vec::new(),
             };
-            let code = crate::ivm_test_support::unit_return().to_vec();
+            let code = crate::ivm_test_support::baseline_unit_return().to_vec();
             let mut entrypoint = default_test_entrypoint();
             entrypoint.read_keys = hints.read_keys.clone();
             entrypoint.write_keys = hints.write_keys.clone();
@@ -5862,7 +6010,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
     #[test]
     fn execute_trigger_without_selector_does_not_use_entrypoint_hints() {
         use iroha_data_model::smart_contract::manifest::AccessSetHints;
-        use nonzero_ext::nonzero;
+        use iroha_primitives::nonzero;
 
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         access_set_cache_clear();
@@ -5888,7 +6036,7 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
                 dynamic_reads: Vec::new(),
                 dynamic_writes: Vec::new(),
             };
-            let code = crate::ivm_test_support::unit_return().to_vec();
+            let code = crate::ivm_test_support::baseline_unit_return().to_vec();
             let mut entrypoint = default_test_entrypoint();
             entrypoint.read_keys = hints.read_keys.clone();
             entrypoint.write_keys = hints.write_keys.clone();

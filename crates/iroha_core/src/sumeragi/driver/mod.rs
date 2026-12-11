@@ -570,6 +570,18 @@ impl Kernel {
 
     /// Carry out an effect the barrier let through.
     fn effect(&mut self, action: Action) {
+        // A tick or an older local event may ask for the same source before Core
+        // consumes the worker's completion. Only coalesce against custody Core
+        // can accept under its current want, height authority and allocation pool.
+        #[cfg(not(all(test, sumeragi_core_mutation = "HC988")))]
+        if let Action::AcquirePayload { source, .. } = &action
+            && self.local.iter().any(|event| {
+                matches!(event, Event::BodyAvailable { block }
+                if block.source() == source && self.core.wanted_body_hash(block).is_some())
+            })
+        {
+            return;
+        }
         // Effects produced before recovery may still be held behind an O2 write. Do not
         // release their votes, proposals or publications after the terminal local failure.
         if matches!(
@@ -871,11 +883,41 @@ pub(in crate::sumeragi) fn assemble_startup_history(
         // availability owner continue its original ancestry walk with constant custody.
         // Init still receives the exact same ascending window and original certificates.
         recent_headers.push(header.clone());
-        for height in (first..t).rev() {
-            let entry = startup_entry(blocks, height)?;
-            recent_headers.push(entry.manifest.header);
+        let retained = if first < t {
+            blocks.startup_headers(first, t - 1).map_err(|error| {
+                error.map_rejection(|source| StartupHistoryError::Read {
+                    height: first,
+                    source,
+                })
+            })?
+        } else {
+            None
+        };
+        if let Some(mut headers) = retained {
+            if headers.len() as u64 != t - first
+                || headers
+                    .iter()
+                    .enumerate()
+                    .any(|(index, header)| header.height != first + index as u64)
+            {
+                return Err(StartupHistoryError::Read {
+                    height: first,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "authenticated startup header window is incomplete or unordered",
+                    ),
+                }
+                .into());
+            }
+            headers.push(recent_headers.pop().expect("original tip header"));
+            recent_headers = headers;
+        } else {
+            for height in (first..t).rev() {
+                let entry = startup_entry(blocks, height)?;
+                recent_headers.push(entry.manifest.header);
+            }
+            recent_headers.reverse();
         }
-        recent_headers.reverse();
     }
     Ok(StartupHistory {
         tip,
@@ -1873,6 +1915,16 @@ fn check_frame_limit(config: &DriverConfig, start: &DriverStart) -> Result<(), D
     Ok(())
 }
 
+/// Run a native replay operation through the same dispatch as the executor thread.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(super) fn replay_worker<E: Executor, K: BlockStore + ?Sized>(
+    executor: &mut E,
+    blocks: &K,
+    op: ExecOp,
+) -> ExecDone {
+    run_exec(executor, blocks, op)
+}
+
 /// Exercise the actual append completion boundary with an original prepared fixture frame.
 #[cfg(test)]
 pub(crate) fn run_original_append_for_test<E: Executor, K: BlockStore + ?Sized>(
@@ -1892,7 +1944,8 @@ fn run_exec<E: Executor, K: BlockStore + ?Sized>(
     op: ExecOp,
 ) -> ExecDone {
     let failed = |what: &str| format!("executor panicked in {what}");
-    match op {
+    let timing = audit::WorkerTiming::start(&op);
+    let done = match op {
         ExecOp::Execute {
             block,
             block_hash,
@@ -2035,7 +2088,11 @@ fn run_exec<E: Executor, K: BlockStore + ?Sized>(
             }));
             ExecDone::Rejected
         }
+    };
+    if let Some(timing) = timing {
+        timing.finish(&done);
     }
+    done
 }
 
 /// Gate each physical send, including responses emitted inside a serving operation.

@@ -298,15 +298,31 @@ fn ordinary_continuation_requested_and_done_rollback_reuse_exact_graph_at_full_c
         norito::encode_canonical(&lease.get().schedule).unwrap(),
         pristine
     );
-    let completed = CompletedExecution::Retained(lease.complete(altered, None)).into_inputs();
+    let completed = CompletedExecution::Retained(lease.complete(altered, None));
     assert_eq!(pointers(completed.get()), physical);
     assert!(completed.belongs_to(&pool));
     assert!(
         original.prepare(&view, &header, None, expected).is_err(),
         "consumed output cannot reopen its original capture"
     );
-    drop(held);
     drop(completed);
+    assert_eq!(pool.reserved_bytes(), retained);
+    assert_eq!(
+        poll(&mut registration, &refusal),
+        Poll::Pending,
+        "extracted schedule rollback cannot refund its original graph"
+    );
+    original.prepare(&view, &header, None, expected).unwrap();
+    let returned = original
+        .lend(&view, &header, SumeragiRootScope::Global, &verified)
+        .unwrap();
+    assert_eq!(pointers(returned.get()), physical);
+    assert_eq!(
+        norito::encode_canonical(&returned.get().schedule).unwrap(),
+        pristine
+    );
+    drop(returned);
+    drop(held);
 }
 
 fn requested<'a>(block: &'a StateBlock<'_>) -> &'a NativeExecutionInputs {
@@ -322,10 +338,15 @@ fn requested<'a>(block: &'a StateBlock<'_>) -> &'a NativeExecutionInputs {
 #[test]
 fn ordinary_continuation_native_world_request_and_done_drop_return_original_custody() {
     let _retirement = crossbeam_epoch::pin();
-    let chain = chain();
+    verify_continuation_drops(&chain());
+}
+
+// Construct the certified genesis before reserving space for the three World overlays.
+#[inline(never)]
+fn verify_continuation_drops(chain: &CertifiedTestChain) {
     let proposal = chain.proposal(Some(2_000), Vec::new());
     let header = proposal.header();
-    let expected = expected(&chain, &header);
+    let expected = expected(chain, &header);
     let mut original = SuccessorContextPreparation::default();
     {
         let view = chain.state().view();
@@ -399,6 +420,50 @@ fn ordinary_continuation_native_world_request_and_done_drop_return_original_cust
     assert!(complete.belongs_to(&chain.state().ivm_execution_budget()));
     drop(complete);
     drop(third);
+}
+
+#[test]
+fn abandoned_completed_execution_returns_its_original_graph_for_reexecution() {
+    let _retirement = crossbeam_epoch::pin();
+    let chain = chain();
+    let proposal = chain.proposal(Some(2_000), Vec::new());
+    let header = proposal.header();
+    let expected = expected(&chain, &header);
+    let prepare = |original: &mut SuccessorContextPreparation| {
+        let view = chain.state().view();
+        original.authenticate(&view, &header, &expected)?;
+        original.prepare_continuation(&view, &header, None, expected)
+    };
+    let execute = |original: &SuccessorContextPreparation| {
+        let mut block = chain
+            .state()
+            .block_with_pristine_carrier_stage(&proposal, |block| {
+                block.request_sumeragi_schedule_with_preparation(
+                    1,
+                    &proposal,
+                    None,
+                    Some(expected),
+                    Some(original),
+                )
+            })
+            .unwrap();
+        block.advance_requested_sumeragi_schedule().unwrap();
+        block.take_sumeragi_execution_inputs().unwrap()
+    };
+    let mut original = SuccessorContextPreparation::default();
+    prepare(&mut original).unwrap();
+    let completed = execute(&original);
+    let backing = pointers(completed.get());
+    // A CT5 freshness rollback abandons the completed execution before publication.
+    drop(completed);
+    prepare(&mut original).unwrap();
+    let reexecuted = execute(&original);
+    assert_eq!(
+        pointers(reexecuted.get()),
+        backing,
+        "re-execution lends the same original graph"
+    );
+    assert!(reexecuted.belongs_to(&chain.state().ivm_execution_budget()));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Canonical provider-admission council policy and exact signed-claim validation.
 //!
-//! Parliament enacts this policy and the signed admission effects in [`governance`]. Constructing
+//! Parliament enacts this policy and the signed admission effects in [`crate::sorafs::provider_admission::governance`]. Constructing
 //! or decoding a value does not enact it. Core reads policy, provider owner and admission history
 //! from one State view and authenticates its exact committed head against durable Kura finality.
 
@@ -158,7 +158,7 @@ mod bounded_council_signers {
         }
 
         fn try_deserialize(archived: &'de ncore::Archived<Self>) -> Result<Self, ncore::Error> {
-            let bytes = ncore::payload_slice_from_ptr(core::ptr::from_ref(archived).cast::<u8>())?;
+            let bytes = ncore::payload_slice(archived)?;
             let (value, used) = Self::decode_from_slice(bytes)?;
             // Packed self-delimiting fields may be followed by other fields in
             // this context. Report the exact prefix without requiring bytes.len().
@@ -218,7 +218,7 @@ impl<'de> DeserializePayload<'de> for ProviderAdmissionCouncilPolicyV1 {
     }
 
     fn try_deserialize(archived: &'de ncore::Archived<Self>) -> Result<Self, ncore::Error> {
-        let bytes = ncore::payload_slice_from_ptr(core::ptr::from_ref(archived).cast::<u8>())?;
+        let bytes = ncore::payload_slice(archived)?;
         let (value, used) = ProviderAdmissionCouncilPolicyDecodedV1::decode_from_slice(bytes)?;
         if used != bytes.len() {
             return Err(ncore::Error::LengthMismatch);

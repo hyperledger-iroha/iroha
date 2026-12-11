@@ -161,33 +161,12 @@ impl MusubiPublicationFinalizedPinRegistrationReaderV1 {
             &query.transaction,
             query.manifest_digest,
         )?;
-        let height = usize::try_from(query.finalized_height)
-            .ok()
-            .and_then(NonZeroUsize::new)
-            .ok_or(Invalid)?;
-        if height.get() > view.block_hashes().len() {
-            return Err(LocallyAhead);
-        }
-        let canonical_hash = view
-            .block_hashes()
-            .get(height.get() - 1)
-            .copied()
-            .ok_or(Invalid)?;
-        let block = view
-            .kura()
-            .get_block(height, &view.execution_budget())?
-            .ok_or(Invalid)?;
-        if !validate_finalized_block_wire(
+        require_finalized_transaction(
             &view,
             &self.network_id,
             query.finalized_height,
-            canonical_hash,
-            &block,
-        )? || block.validate_output_merkle_cache().is_err()
-            || !exact_successful_pin_transaction(&query.transaction, &block)?
-        {
-            return Err(Invalid);
-        }
+            &query.transaction,
+        )?;
         let record = view
             .world()
             .pin_manifests()
@@ -203,6 +182,39 @@ impl MusubiPublicationFinalizedPinRegistrationReaderV1 {
         }
         Ok(record.clone())
     }
+}
+
+/// Authenticate one exact successful ordinary envelope at its selected canonical height.
+pub(super) fn require_finalized_transaction(
+    view: &iroha_core::state::StateQueryView<'_>,
+    network: &NetworkId,
+    finalized_height: u64,
+    transaction: &SignedTransaction,
+) -> Result<(), MusubiPublicationFinalizedPinRegistrationReadErrorV1> {
+    use MusubiPublicationFinalizedPinRegistrationReadErrorV1::{Invalid, LocallyAhead};
+    let height = usize::try_from(finalized_height)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or(Invalid)?;
+    if height.get() > view.block_hashes().len() {
+        return Err(LocallyAhead);
+    }
+    let canonical_hash = view
+        .block_hashes()
+        .get(height.get() - 1)
+        .copied()
+        .ok_or(Invalid)?;
+    let block = view
+        .kura()
+        .get_block(height, &view.execution_budget())?
+        .ok_or(Invalid)?;
+    if !validate_finalized_block_wire(view, network, finalized_height, canonical_hash, &block)?
+        || block.validate_output_merkle_cache().is_err()
+        || !exact_successful_external_transaction(transaction, &block)?
+    {
+        return Err(Invalid);
+    }
+    Ok(())
 }
 
 pub(super) fn validate_signed_pin_intent(
@@ -223,10 +235,17 @@ pub(super) fn validate_signed_pin_intent(
     {
         return Err(Invalid);
     }
-    let signer = transaction.authority().try_signatory().ok_or(Invalid)?;
+    // The transaction carries its authority's witness; `bound_authority_witness`
+    // yields it only once it binds the authority (section 5.3, W1 to W4), and a
+    // direct authority's witness is then its one key.
+    let signer = transaction
+        .bound_authority_witness()
+        .ok()
+        .and_then(|bound| bound.view().single_public_key().ok())
+        .ok_or(Invalid)?;
     let hash = iroha_crypto::HashOf::try_new(transaction.payload())
         .map_err(|error| codec_refusal(&error))?;
-    iroha_crypto::verify_signature_borrowed(&transaction.signature().0, signer, hash.as_ref())
+    iroha_crypto::verify_signature_borrowed(&transaction.signature().0, &signer, hash.as_ref())
         .map_err(|_| Invalid)?;
     let Executable::Instructions(instructions) = transaction.instructions() else {
         return Err(Invalid);
@@ -299,7 +318,7 @@ pub(super) fn codec_refusal(
     }
 }
 
-fn exact_successful_pin_transaction(
+fn exact_successful_external_transaction(
     expected: &SignedTransaction,
     block: &iroha_data_model::block::SignedBlock,
 ) -> Result<bool, MusubiPublicationFinalizedPinRegistrationReadErrorV1> {
@@ -338,11 +357,11 @@ fn exact_successful_pin_transaction(
         }
         let Some((_, output)) = u32::try_from(input_index)
             .ok()
-            .and_then(|index| block.network_output_at(index))
+            .and_then(|index| block.network_execution_output_at(index))
         else {
             return Ok(false);
         };
-        if found || output.result.is_err() {
+        if found || output.result().is_err() {
             return Ok(false);
         }
         let actual = transaction
@@ -604,7 +623,9 @@ mod tests {
         let foreign_key =
             KeyPair::try_from_seed(vec![0x38; 32], Algorithm::Ed25519).expect("foreign key");
         let foreign_authority = AccountId::new(foreign_key.public_key().clone());
-        let wrong_signature = transaction
+        // The carried witness still names the original key, which does not
+        // bind the foreign authority: refused before any signature check.
+        let foreign_witness = transaction
             .clone()
             .with_authority(foreign_authority.clone());
         assert!(matches!(
@@ -612,7 +633,30 @@ mod tests {
                 &network,
                 &foreign_authority,
                 &archive,
-                &wrong_signature,
+                &foreign_witness,
+                digest,
+            ),
+            Err(MusubiPublicationFinalizedPinRegistrationReadErrorV1::Invalid)
+        ));
+        let multisig_authority = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                        .expect("multisig member"),
+                ],
+            )
+            .expect("multisig policy"),
+        );
+        let multisig_signed = transaction
+            .clone()
+            .with_authority(multisig_authority.clone());
+        assert!(matches!(
+            validate_signed_pin_intent(
+                &network,
+                &multisig_authority,
+                &archive,
+                &multisig_signed,
                 digest,
             ),
             Err(MusubiPublicationFinalizedPinRegistrationReadErrorV1::Invalid)
@@ -642,13 +686,13 @@ mod tests {
         // This block exercises the existing output matcher only, not a native-finality proof.
         let block = result_bearing_block(transaction.clone(), true);
         let refused = norito::with_decode_limits_scope(zero, || {
-            exact_successful_pin_transaction(&transaction, &block)
+            exact_successful_external_transaction(&transaction, &block)
         });
         assert!(matches!(
             refused,
             Err(MusubiPublicationFinalizedPinRegistrationReadErrorV1::Deferred(_))
         ));
-        assert!(exact_successful_pin_transaction(&transaction, &block).unwrap());
+        assert!(exact_successful_external_transaction(&transaction, &block).unwrap());
     }
 
     #[test]
@@ -744,9 +788,9 @@ mod tests {
         let transaction = signed_pin(network, authority, &key, &manifest, false);
         let successful = result_bearing_block(transaction.clone(), true);
         assert!(successful.validate_output_merkle_cache().is_ok());
-        assert!(exact_successful_pin_transaction(&transaction, &successful).unwrap());
+        assert!(exact_successful_external_transaction(&transaction, &successful).unwrap());
         let rejected = result_bearing_block(transaction.clone(), false);
-        assert!(!exact_successful_pin_transaction(&transaction, &rejected).unwrap());
+        assert!(!exact_successful_external_transaction(&transaction, &rejected).unwrap());
         let other = signed_pin(
             network,
             AccountId::new(key.public_key().clone()),
@@ -754,6 +798,6 @@ mod tests {
             &manifest,
             true,
         );
-        assert!(!exact_successful_pin_transaction(&other, &successful).unwrap());
+        assert!(!exact_successful_external_transaction(&other, &successful).unwrap());
     }
 }

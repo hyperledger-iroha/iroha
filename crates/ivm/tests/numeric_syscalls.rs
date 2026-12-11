@@ -16,10 +16,11 @@ use ivm::{
     syscall_metering::{SyscallCompletion, SyscallMetering, SyscallMeteringPhase},
     syscalls,
 };
+use ivm_abi::error::{VmDeferral, VmTrap};
 use std::collections::{BTreeMap, BTreeSet};
 fn program(syscall: u32) -> Vec<u8> {
     let mut program = ProgramMetadata::default_for(1, 1, 1).encode();
-    program.extend_from_slice(&encoding::wide::encode_syscallx(syscall).to_le_bytes());
+    program.extend_from_slice(&encoding::wide::encode_scall(syscall).to_le_bytes());
     program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     program
 }
@@ -30,11 +31,57 @@ fn vm_for(syscall: u32, gas: u64) -> IVM {
     vm.set_host(DefaultHost::new());
     vm
 }
+
+#[test]
+fn numeric_syscall_words_and_instruction_gas_match_each_profile() {
+    use ivm::IvmProfileId;
+    use ivm_abi::baseline::encoding::wide as baseline;
+
+    let number = syscalls::SYSCALL_INT_FROM_I64;
+    for (profile, call, expected_word, halt) in [
+        (
+            IvmProfileId::BASELINE_ABI_V1,
+            baseline::encode_syscallx(number),
+            0x6201_0100,
+            baseline::encode_halt(),
+        ),
+        (
+            IvmProfileId::C10_ABI_V1,
+            encoding::wide::encode_scall(number),
+            0x6001_0100,
+            encoding::wide::encode_halt(),
+        ),
+    ] {
+        assert_eq!(call, expected_word);
+        let mut image = ProgramMetadata::default().encode_for_profile(profile, 0);
+        image.extend(call.to_le_bytes());
+        image.extend(halt.to_le_bytes());
+        for gas in [4, 1000] {
+            let mut vm = IVM::new(gas);
+            vm.load_program_for_profile(&image, profile).unwrap();
+            vm.set_register(10, 42);
+            if gas < 5 {
+                assert!(matches!(vm.run(), Err(VMError::Trap(VmTrap::OutOfGas))));
+                assert_eq!(vm.remaining_gas(), gas);
+                assert!(vm.last_staged_syscall_context().is_none());
+            } else {
+                vm.run().unwrap();
+                assert_eq!(result_int(&vm), BigInt::from_i128(42));
+                let staged = vm.last_staged_syscall_context().unwrap();
+                assert_eq!(staged.syscall(), number);
+                assert_eq!(gas - vm.remaining_gas(), 5 + staged.charged());
+            }
+        }
+    }
+}
+
 fn zk_vm_for(syscall: u32, gas: u64) -> IVM {
     let mut metadata = ProgramMetadata::default_for(1, 1, 1);
     metadata.mode = ivm_mode::ZK;
+    // ZK headers declare their trace bound.
+    metadata.max_cycles = 64;
     let mut program = metadata.encode();
-    program.extend_from_slice(&encoding::wide::encode_syscallx(syscall).to_le_bytes());
+    program.extend_from_slice(&encoding::wide::encode_scall(syscall).to_le_bytes());
     program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let mut vm = IVM::new(gas);
     vm.load_program(&program).expect("load ZK numeric program");
@@ -194,7 +241,7 @@ where
         .last_staged_syscall_context()
         .expect("baseline staged context")
         .charged();
-    let instruction = ivm::cost_of(encoding::wide::encode_syscallx(syscall)).expect("SCALLX gas");
+    let instruction = ivm::cost_of(encoding::wide::encode_scall(syscall)).expect("SCALL gas");
     let maximum_budget = instruction
         .checked_add(staged)
         .expect("bounded staged test budget");
@@ -206,10 +253,10 @@ where
         let original_result_register = probe_vm.register(10);
         match probe_vm.run() {
             Ok(()) => Probe::Success,
-            Err(VMError::SyscallOutOfGas {
+            Err(VMError::Trap(VmTrap::SyscallOutOfGas {
                 syscall: failed,
                 phase,
-            }) => {
+            })) => {
                 assert_eq!(failed, syscall);
                 assert_eq!(probe_vm.register(10), original_result_register);
                 let context = probe_vm
@@ -281,14 +328,17 @@ fn abi_contains_exactly_the_61_numeric_calls_and_rejects_retired_numbers() {
         let metering = ivm::host::host_syscall_metering_spec(vm.syscall_policy(), number)
             .expect("numeric metering registration");
         assert_eq!(metering.metering, SyscallMetering::Staged);
-        assert!(matches!(host.prepare_syscall(number, &vm), Ok(0)));
+        assert!(matches!(
+            host.prepare_syscall(number, vm.syscall_quote()),
+            Ok(0)
+        ));
     }
     for retired in (0x69..=0x76)
         .chain(0xd2..=0xde)
         .chain(0x01_0040..=0x01_004d)
     {
         assert!(
-            matches!(host.prepare_syscall(retired, &vm), Err(VMError::UnknownSyscall(__actual_error_field)) if __actual_error_field == (retired))
+            matches!(host.prepare_syscall(retired, vm.syscall_quote()), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (retired))
         );
     }
 }
@@ -1002,7 +1052,7 @@ fn checked_int_endpoints_fault_before_output_in_trap_and_status_modes() {
             vm.set_register(14, mode);
             if mode == NUMERIC_FAILURE_TRAP {
                 assert!(
-                    matches!((&(vm.run()), &(VMError::NumericFault(NumericFaultV1::MantissaOverflow))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value),
+                    matches!((&(vm.run()), &(VMError::Trap(VmTrap::NumericFault(NumericFaultV1::MantissaOverflow)))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value),
                     "trap syscall {syscall:#x}"
                 );
             } else {
@@ -1029,7 +1079,7 @@ fn checked_int_zero_divisors_stop_before_arithmetic_in_both_failure_modes() {
             vm.set_register(14, mode);
             if mode == NUMERIC_FAILURE_TRAP {
                 assert!(
-                    matches!((&(vm.run()), &(VMError::NumericFault(NumericFaultV1::DivisionByZero))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value),
+                    matches!((&(vm.run()), &(VMError::Trap(VmTrap::NumericFault(NumericFaultV1::DivisionByZero)))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value),
                     "trap syscall {syscall:#x}"
                 );
             } else {
@@ -1208,7 +1258,9 @@ fn negative_quantity_factors_report_negative_quantity_in_trap_and_status_modes()
                 assert!(
                     matches!(
                         outcome,
-                        Err(VMError::NumericFault(NumericFaultV1::NegativeQuantity))
+                        Err(VMError::Trap(VmTrap::NumericFault(
+                            NumericFaultV1::NegativeQuantity
+                        )))
                     ),
                     "{syscall:#x} must trap with NegativeQuantity"
                 );
@@ -1230,7 +1282,7 @@ fn malformed_operand_precedes_invalid_controls_and_control_faults_are_distinct()
     malformed.set_register(12, 9);
     malformed.set_register(14, 99);
     assert!(
-        matches!(malformed.run(), Err(VMError::PointerAbiFault(__actual_error_field)) if __actual_error_field == (
+        matches!(malformed.run(), Err(VMError::Trap(VmTrap::PointerAbiFault(__actual_error_field))) if __actual_error_field == (
             PointerAbiFaultV1::PayloadHashMismatch
         ))
     );
@@ -1241,9 +1293,11 @@ fn malformed_operand_precedes_invalid_controls_and_control_faults_are_distinct()
     reserved.set_register(11, rhs);
     reserved.set_register(12, 1);
     reserved.set_register(14, 99);
-    assert!(matches!((&(reserved.run()), &(VMError::NumericFault(
+    assert!(
+        matches!((&(reserved.run()), &(VMError::Trap(VmTrap::NumericFault(
             NumericFaultV1::ReservedRegisterNonZero
-        ))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value));
+        )))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value)
+    );
     let mut failure = vm_for(syscalls::SYSCALL_INT_ADD, u64::MAX);
     let lhs = install_int(&mut failure, &BigInt::one());
     let rhs = install_int(&mut failure, &BigInt::one());
@@ -1251,7 +1305,7 @@ fn malformed_operand_precedes_invalid_controls_and_control_faults_are_distinct()
     failure.set_register(11, rhs);
     failure.set_register(14, 99);
     assert!(
-        matches!((&(failure.run()), &(VMError::NumericFault(NumericFaultV1::InvalidFailureMode))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value)
+        matches!((&(failure.run()), &(VMError::Trap(VmTrap::NumericFault(NumericFaultV1::InvalidFailureMode)))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value)
     );
     for invalid_tag in [7, u64::MAX] {
         let mut rounding = vm_for(syscalls::SYSCALL_DECIMAL_DIV_ROUND, u64::MAX);
@@ -1264,7 +1318,7 @@ fn malformed_operand_precedes_invalid_controls_and_control_faults_are_distinct()
         rounding.set_register(13, invalid_tag);
         rounding.set_register(14, NUMERIC_FAILURE_TRAP);
         assert!(
-            matches!((&(rounding.run()), &(VMError::NumericFault(NumericFaultV1::InvalidRoundingMode))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value),
+            matches!((&(rounding.run()), &(VMError::Trap(VmTrap::NumericFault(NumericFaultV1::InvalidRoundingMode)))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value),
             "rounding tag {invalid_tag} must be rejected"
         );
     }
@@ -1285,7 +1339,7 @@ fn malformed_operand_precedes_invalid_controls_and_control_faults_are_distinct()
     bad_scale_pointer.set_register(13, u64::MAX);
     bad_scale_pointer.set_register(14, u64::MAX);
     assert!(
-        matches!(bad_scale_pointer.run(), Err(VMError::PointerAbiFault(__actual_error_field)) if __actual_error_field == (
+        matches!(bad_scale_pointer.run(), Err(VMError::Trap(VmTrap::PointerAbiFault(__actual_error_field))) if __actual_error_field == (
             PointerAbiFaultV1::PayloadHashMismatch
         ))
     );
@@ -1309,7 +1363,9 @@ fn malformed_operand_precedes_invalid_controls_and_control_faults_are_distinct()
         vm.set_register(12, scale);
         vm.set_register(13, rounding_tag);
         vm.set_register(14, failure_tag);
-        assert!(matches!(vm.run(), Err(VMError::NumericFault(actual)) if actual == expected));
+        assert!(
+            matches!(vm.run(), Err(VMError::Trap(VmTrap::NumericFault(actual))) if actual == expected)
+        );
     }
     let mut invalid_scale = vm_for(syscalls::SYSCALL_DECIMAL_DIV_ROUND, u64::MAX);
     let lhs = install_decimal(&mut invalid_scale, &Numeric::new(1, 0));
@@ -1334,7 +1390,7 @@ fn malformed_operand_precedes_invalid_controls_and_control_faults_are_distinct()
     zero_with_bad_mode.set_register(11, rhs);
     zero_with_bad_mode.set_register(14, u64::MAX);
     assert!(
-        matches!((&(zero_with_bad_mode.run()), &(VMError::NumericFault(NumericFaultV1::InvalidFailureMode))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value)
+        matches!((&(zero_with_bad_mode.run()), &(VMError::Trap(VmTrap::NumericFault(NumericFaultV1::InvalidFailureMode)))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value)
     );
     // Required-zero registers have precedence over the rounded conversion's
     // rounding tag because they are earlier in the public register contract.
@@ -1343,9 +1399,11 @@ fn malformed_operand_precedes_invalid_controls_and_control_faults_are_distinct()
     reserved_round.set_register(10, value);
     reserved_round.set_register(11, 1);
     reserved_round.set_register(13, u64::MAX);
-    assert!(matches!((&(reserved_round.run()), &(VMError::NumericFault(
+    assert!(
+        matches!((&(reserved_round.run()), &(VMError::Trap(VmTrap::NumericFault(
             NumericFaultV1::ReservedRegisterNonZero
-        ))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value));
+        )))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value)
+    );
 }
 #[test]
 fn structural_failure_precedes_canonical_phase_and_body_failure_follows_it() {
@@ -1364,7 +1422,9 @@ fn structural_failure_precedes_canonical_phase_and_body_failure_follows_it() {
     bad_crc.set_register(14, NUMERIC_FAILURE_TRAP);
     assert!(matches!(
         bad_crc.run(),
-        Err(VMError::PointerAbiFault(PointerAbiFaultV1::MalformedFrame))
+        Err(VMError::Trap(VmTrap::PointerAbiFault(
+            PointerAbiFaultV1::MalformedFrame
+        )))
     ));
     let context = bad_crc
         .last_staged_syscall_context()
@@ -1390,7 +1450,7 @@ fn structural_failure_precedes_canonical_phase_and_body_failure_follows_it() {
     noncanonical.set_register(10, pointer);
     noncanonical.set_register(14, NUMERIC_FAILURE_TRAP);
     assert!(
-        matches!(noncanonical.run(), Err(VMError::PointerAbiFault(__actual_error_field)) if __actual_error_field == (PointerAbiFaultV1::NonCanonical))
+        matches!(noncanonical.run(), Err(VMError::Trap(VmTrap::PointerAbiFault(__actual_error_field))) if __actual_error_field == (PointerAbiFaultV1::NonCanonical))
     );
     let context = noncanonical
         .last_staged_syscall_context()
@@ -1423,8 +1483,7 @@ fn every_decode_and_output_phase_has_a_charge_before_work() {
         context.phase_charge(SyscallMeteringPhase::PayloadHash),
         32 + u64::try_from(frame_bytes).expect("bounded frame")
     );
-    let instruction_gas =
-        ivm::cost_of(encoding::wide::encode_syscallx(syscall)).expect("SCALLX gas");
+    let instruction_gas = ivm::cost_of(encoding::wide::encode_scall(syscall)).expect("SCALL gas");
     let phases = [
         SyscallMeteringPhase::Entry,
         SyscallMeteringPhase::PointerHeader,
@@ -1444,10 +1503,10 @@ fn every_decode_and_output_phase_has_a_charge_before_work() {
         vm.set_register(10, operand);
         vm.set_register(14, NUMERIC_FAILURE_TRAP);
         assert!(
-            matches!((&(vm.run()), &(VMError::SyscallOutOfGas {
+            matches!((&(vm.run()), &(VMError::Trap(VmTrap::SyscallOutOfGas {
                 syscall,
                 phase: phase.tag(),
-            })), (Err(VMError::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase }), VMError::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase }) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase),
+            }))), (Err(VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase })), VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase })) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase),
             "phase {phase:?}"
         );
         assert_eq!(
@@ -1485,7 +1544,7 @@ fn maximum_frame_hash_and_output_traversals_are_pinned_and_oog_safe() {
         context.phase_charge(SyscallMeteringPhase::OutputSerialization),
         4 * output_length_work(&result) + output_bytes + 2 * output_frame
     );
-    let instruction = ivm::cost_of(encoding::wide::encode_syscallx(syscall)).expect("SCALLX gas");
+    let instruction = ivm::cost_of(encoding::wide::encode_scall(syscall)).expect("SCALL gas");
     let hash_prefix = instruction
         + context.phase_charge(SyscallMeteringPhase::Entry)
         + context.phase_charge(SyscallMeteringPhase::PointerHeader)
@@ -1499,10 +1558,12 @@ fn maximum_frame_hash_and_output_traversals_are_pinned_and_oog_safe() {
         .expect("maximum hash operand");
     hash_oog.set_register(10, operand);
     hash_oog.set_register(14, NUMERIC_FAILURE_TRAP);
-    assert!(matches!((&(hash_oog.run()), &(VMError::SyscallOutOfGas {
+    assert!(
+        matches!((&(hash_oog.run()), &(VMError::Trap(VmTrap::SyscallOutOfGas {
             syscall,
             phase: SyscallMeteringPhase::PayloadHash.tag(),
-        })), (Err(VMError::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase }), VMError::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase }) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase));
+        }))), (Err(VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase })), VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase })) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase)
+    );
     let output_charge = context.phase_charge(SyscallMeteringPhase::OutputSerialization);
     let before_output = instruction + context.charged() - output_charge;
     let mut output_oog = vm_for(syscall, before_output + output_charge - 1);
@@ -1511,27 +1572,30 @@ fn maximum_frame_hash_and_output_traversals_are_pinned_and_oog_safe() {
         .expect("maximum output operand");
     output_oog.set_register(10, operand);
     output_oog.set_register(14, NUMERIC_FAILURE_TRAP);
-    assert!(matches!((&(output_oog.run()), &(VMError::SyscallOutOfGas {
+    assert!(
+        matches!((&(output_oog.run()), &(VMError::Trap(VmTrap::SyscallOutOfGas {
             syscall,
             phase: SyscallMeteringPhase::OutputSerialization.tag(),
-        })), (Err(VMError::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase }), VMError::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase }) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase));
+        }))), (Err(VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase })), VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase })) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase)
+    );
     assert_eq!(output_oog.register(10), operand);
 }
 #[test]
 fn entry_oog_precedes_staged_numeric_privacy_validation() {
     let syscall = syscalls::SYSCALL_INT_NEG;
-    let instruction_gas =
-        ivm::cost_of(encoding::wide::encode_syscallx(syscall)).expect("SCALLX gas");
+    let instruction_gas = ivm::cost_of(encoding::wide::encode_scall(syscall)).expect("SCALL gas");
     let mut vm = zk_vm_for(
         syscall,
         instruction_gas + ivm::numeric_gas::NUMERIC_ENTRY_GAS - 1,
     );
     vm.set_register(10, 1);
     vm.registers.set_tag(10, true);
-    assert!(matches!((&(vm.run()), &(VMError::SyscallOutOfGas {
+    assert!(
+        matches!((&(vm.run()), &(VMError::Trap(VmTrap::SyscallOutOfGas {
             syscall,
             phase: SyscallMeteringPhase::Entry.tag(),
-        })), (Err(VMError::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase }), VMError::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase }) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase));
+        }))), (Err(VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase })), VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase })) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase)
+    );
     let context = vm
         .last_staged_syscall_context()
         .expect("entry OOG staged context");
@@ -1779,7 +1843,7 @@ fn numeric_failure_paths_charge_completed_work_without_output_and_oog_precedes_c
         NumericFaultV1::ExactDivisionScaleOverflow.tag(),
     );
     let syscall = syscalls::SYSCALL_DECIMAL_DIV_ROUND;
-    let instruction = ivm::cost_of(encoding::wide::encode_syscallx(syscall)).expect("SCALLX gas");
+    let instruction = ivm::cost_of(encoding::wide::encode_scall(syscall)).expect("SCALL gas");
     let mut invalid = vm_for(
         syscall,
         instruction + ivm::numeric_gas::NUMERIC_ENTRY_GAS + 6,
@@ -1793,10 +1857,10 @@ fn numeric_failure_paths_charge_completed_work_without_output_and_oog_precedes_c
     invalid.set_register(13, u64::MAX);
     invalid.set_register(14, u64::MAX);
     assert!(
-        matches!((&(invalid.run()), &(VMError::SyscallOutOfGas {
+        matches!((&(invalid.run()), &(VMError::Trap(VmTrap::SyscallOutOfGas {
             syscall,
             phase: SyscallMeteringPhase::PointerHeader.tag(),
-        })), (Err(VMError::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase }), VMError::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase }) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase),
+        }))), (Err(VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase })), VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase })) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase),
         "unaffordable operand validation precedes invalid rounding/failure controls"
     );
 }
@@ -1815,7 +1879,7 @@ fn allocation_failure_is_fully_charged_and_never_publishes_result_registers() {
     vm.memory.set_heap_limit(0).expect("disable heap spill");
     vm.set_register(10, operand);
     vm.set_register(14, NUMERIC_FAILURE_TRAP);
-    assert!(matches!(vm.run(), Err(VMError::OutOfMemory)));
+    assert!(matches!(vm.run(), Err(VMError::Trap(VmTrap::OutOfMemory))));
     assert_eq!(vm.register(10), operand);
     let context = vm
         .last_staged_syscall_context()
@@ -2038,7 +2102,7 @@ fn integer_helpers_cover_full_width_results_and_staged_failures() {
             vm.set_register(14, mode);
             if mode == NUMERIC_FAILURE_TRAP {
                 assert!(
-                    matches!((&(vm.run()), &(VMError::NumericFault(fault))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value)
+                    matches!((&(vm.run()), &(VMError::Trap(VmTrap::NumericFault(fault)))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value)
                 );
                 assert_eq!(vm.register(10), pointer);
             } else {
@@ -2098,7 +2162,7 @@ fn assert_int_helper_gas_boundaries(
             Err(fault) => {
                 if mode == NUMERIC_FAILURE_TRAP {
                     assert!(
-                        matches!((&(outcome), &(VMError::NumericFault(fault))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value)
+                        matches!((&(outcome), &(VMError::Trap(VmTrap::NumericFault(fault)))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value)
                     );
                     assert_eq!(vm.register(10), original[0]);
                     assert_eq!(vm.register(11), original[1]);
@@ -2133,10 +2197,7 @@ fn assert_int_helper_gas_boundaries(
                 Err(_) => SyscallCompletion::Trap,
             })
         );
-        assert_eq!(
-            ivm::cost_of(encoding::wide::encode_syscallx(syscall)),
-            Some(5)
-        );
+        assert_eq!(ivm::cost_of(encoding::wide::encode_scall(syscall)), Some(5));
         // One gas unit short of each independently known event must trap before
         // that event. Even Status mode cannot turn an observer refusal into a result.
         let mut completed_work = 0;
@@ -2146,10 +2207,12 @@ fn assert_int_helper_gas_boundaries(
             vm.reset_from_runtime_template(&template)
                 .expect("restore same initialized operands");
             vm.set_gas_limit(gas);
-            assert!(matches!((&(vm.run()), &(VMError::SyscallOutOfGas {
+            assert!(
+                matches!((&(vm.run()), &(VMError::Trap(VmTrap::SyscallOutOfGas {
                     syscall,
                     phase: SyscallMeteringPhase::Arithmetic.tag(),
-                })), (Err(VMError::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase }), VMError::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase }) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase));
+                }))), (Err(VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase })), VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase })) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase)
+            );
             assert_eq!(
                 [10, 11, 12, 13, 14].map(|register| vm.register(register)),
                 original,
@@ -2489,17 +2552,19 @@ fn borrowed_numeric_outputs_keep_exact_frames_and_both_output_refusal_boundaries
                 context.phase_charge(SyscallMeteringPhase::OutputSerialization),
                 probe + byte_debit
             );
-            let instruction = ivm::cost_of(encoding::wide::encode_syscallx(syscall)).unwrap();
+            let instruction = ivm::cost_of(encoding::wide::encode_scall(syscall)).unwrap();
             let prior_stages = context.charged() - probe - byte_debit;
             for (completed_output, next_debit) in [(0, probe), (probe, byte_debit)] {
                 let gas = instruction + prior_stages + completed_output + next_debit - 1;
                 vm.reset_from_runtime_template(&template)
                     .expect("same original input custody");
                 vm.set_gas_limit(gas);
-                assert!(matches!((&(vm.run()), &(VMError::SyscallOutOfGas {
+                assert!(
+                    matches!((&(vm.run()), &(VMError::Trap(VmTrap::SyscallOutOfGas {
                         syscall,
                         phase: SyscallMeteringPhase::OutputSerialization.tag()
-                    })), (Err(VMError::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase }), VMError::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase }) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase));
+                    }))), (Err(VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __actual_syscall, phase: __actual_phase })), VMError::Trap(VmTrap::SyscallOutOfGas { syscall: __expected_syscall, phase: __expected_phase })) if __actual_syscall == __expected_syscall && __actual_phase == __expected_phase)
+                );
                 assert_eq!(
                     [10, 11, 12, 13, 14].map(|register| vm.register(register)),
                     original,
@@ -2560,7 +2625,7 @@ fn conversions_preserve_exact_faults_and_output_in_both_failure_modes() {
             vm.set_register(14, mode);
             if mode == NUMERIC_FAILURE_TRAP {
                 assert!(
-                    matches!((&(vm.run()), &(VMError::NumericFault(fault))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value),
+                    matches!((&(vm.run()), &(VMError::Trap(VmTrap::NumericFault(fault)))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value),
                     "{syscall:#x}"
                 );
                 assert_eq!(vm.register(10), input);
@@ -2612,7 +2677,7 @@ fn conversion_modes_and_reserved_registers_fail_after_authentication_before_arit
         wrong_type.set_register(11, 2);
         wrong_type.set_register(14, 2);
         assert!(
-            matches!(wrong_type.run(), Err(VMError::PointerAbiFault(__actual_error_field)) if __actual_error_field == (PointerAbiFaultV1::WrongType))
+            matches!(wrong_type.run(), Err(VMError::Trap(VmTrap::PointerAbiFault(__actual_error_field))) if __actual_error_field == (PointerAbiFaultV1::WrongType))
         );
         assert_eq!(wrong_type.register(10), wrong_input);
         for invalid_register in [11, 12, 13, 14] {
@@ -2636,7 +2701,7 @@ fn conversion_modes_and_reserved_registers_fail_after_authentication_before_arit
                 NumericFaultV1::ReservedRegisterNonZero
             };
             assert!(
-                matches!((&(vm.run()), &(VMError::NumericFault(expected))), (Err(VMError::NumericFault(__actual_value)), VMError::NumericFault(__expected_value)) if __actual_value == __expected_value),
+                matches!((&(vm.run()), &(VMError::Trap(VmTrap::NumericFault(expected)))), (Err(VMError::Trap(VmTrap::NumericFault(__actual_value))), VMError::Trap(VmTrap::NumericFault(__expected_value))) if __actual_value == __expected_value),
                 "{syscall:#x}"
             );
             assert_eq!(vm.register(10), input);
@@ -2646,6 +2711,114 @@ fn conversion_modes_and_reserved_registers_fail_after_authentication_before_arit
                     .unwrap()
                     .phase_charge(SyscallMeteringPhase::Arithmetic),
                 0
+            );
+        }
+    }
+}
+
+#[test]
+fn completed_staged_syscalls_distinguish_semantic_traps_from_local_refusals() {
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Local,
+        WrongMeter,
+        Semantic,
+        PrivateRead,
+        Unwind,
+    }
+
+    struct Host(Outcome);
+    impl IVMHost for Host {
+        fn prepare_syscall(&self, _: u32, _: ivm::host::SyscallQuote<'_>) -> Result<u64, VMError> {
+            unreachable!("numeric syscalls use staged metering")
+        }
+
+        fn syscall(
+            &mut self,
+            number: u32,
+            vm: &mut dyn ivm::host::SyscallContext,
+        ) -> Result<u64, VMError> {
+            if number == syscalls::SYSCALL_QUANTITY_ADD {
+                return Ok(0);
+            }
+            match self.0 {
+                Outcome::Local => Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                    ivm::error::ExecutionDeferral::ActiveMemoryCapacity,
+                ))),
+                Outcome::WrongMeter => Ok(1),
+                Outcome::Semantic => Err(VMError::Trap(VmTrap::OutOfGas)),
+                Outcome::PrivateRead => {
+                    vm.public_register(17)?;
+                    Ok(0)
+                }
+                Outcome::Unwind => panic!("local host unwind"),
+            }
+        }
+
+        fn as_any(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    for earlier in [false, true] {
+        for outcome in [
+            Outcome::Local,
+            Outcome::WrongMeter,
+            Outcome::Semantic,
+            Outcome::PrivateRead,
+            Outcome::Unwind,
+        ] {
+            let mut header = ProgramMetadata::default_for(1, 1, 1);
+            header.mode = ivm_mode::ZK;
+            header.max_cycles = 16;
+            let mut program = header.encode();
+            if earlier {
+                program.extend(
+                    encoding::wide::encode_scall(syscalls::SYSCALL_QUANTITY_ADD).to_le_bytes(),
+                );
+            }
+            program
+                .extend(encoding::wide::encode_scall(syscalls::SYSCALL_QUANTITY_SUB).to_le_bytes());
+            program.extend(encoding::wide::encode_halt().to_le_bytes());
+            let mut vm = IVM::new(10_000);
+            vm.load_program(&program).unwrap();
+            vm.registers
+                .set_tag(17, matches!(outcome, Outcome::PrivateRead));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                vm.run_with_host(&mut Host(outcome))
+            }));
+            match (outcome, result) {
+                (
+                    Outcome::Local,
+                    Ok(Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                        ivm::error::ExecutionDeferral::ActiveMemoryCapacity,
+                    )))),
+                )
+                | (
+                    Outcome::WrongMeter,
+                    Ok(Err(VMError::Deferred(VmDeferral::SyscallMeteringModeMismatch {
+                        syscall: syscalls::SYSCALL_QUANTITY_SUB,
+                    }))),
+                )
+                | (Outcome::Semantic, Ok(Err(VMError::Trap(VmTrap::OutOfGas))))
+                | (Outcome::PrivateRead, Ok(Err(VMError::Trap(VmTrap::PrivacyViolation))))
+                | (Outcome::Unwind, Err(_)) => {}
+                _ => panic!("incorrect result for {outcome:?}"),
+            }
+            let expected = match outcome {
+                Outcome::Semantic | Outcome::PrivateRead => {
+                    Some((syscalls::SYSCALL_QUANTITY_SUB, SyscallCompletion::Trap))
+                }
+                _ => {
+                    earlier.then_some((syscalls::SYSCALL_QUANTITY_ADD, SyscallCompletion::Success))
+                }
+            };
+            assert!(vm.staged_syscall_context().is_none());
+            assert_eq!(
+                vm.last_staged_syscall_context()
+                    .map(|ctx| (ctx.syscall(), ctx.completion().unwrap())),
+                expected,
+                "{earlier:?} {outcome:?}"
             );
         }
     }

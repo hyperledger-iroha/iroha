@@ -171,13 +171,49 @@ fn deterministic_ed25519_authority_and_private_key() -> (String, String) {
     let private_key = ExposedPrivateKey(keypair.private_key().clone()).to_string();
     (authority, private_key)
 }
-fn publication_fee_quote(server: &MockServer) -> httpmock::Mock<'_> {
+fn absent_then_refused_preparation(server: &MockServer) -> httpmock::Mock<'_> {
+    let first = std::sync::atomic::AtomicBool::new(true);
     server.mock(|when, then| {
-        when.method(POST)
+        when.method(POST).path("/v1/sorafs/publish/prepare");
+        then.respond_with(move |_: &httpmock::HttpMockRequest| {
+            let absent = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+            httpmock::HttpMockResponse::builder()
+                .status(if absent { 404 } else { 409 })
+                .body("fixture has no finalized publication")
+                .build()
+        });
+    })
+}
+
+/// Taira's I105 account discriminant, selected by both deploy fixture client configs.
+const DEPLOY_CHAIN_DISCRIMINANT: u16 = 369;
+
+fn publication_fee_quote(server: &MockServer) -> httpmock::Mock<'_> {
+    fee_quote(server, None)
+}
+
+/// A node of the configured network only decodes account literals under its own discriminant,
+/// so the deploy fee draft must name its authority for that chain, never the SORA default.
+fn deploy_fee_quote(server: &MockServer) -> httpmock::Mock<'_> {
+    fee_quote(server, Some(DEPLOY_CHAIN_DISCRIMINANT))
+}
+
+fn fee_quote(server: &MockServer, discriminant: Option<u16>) -> httpmock::Mock<'_> {
+    server.mock(|when, then| {
+        let when = when
+            .method(POST)
             .path("/v1/fees/quote")
             .header_exists("X-Iroha-Account")
             .header_exists("X-Iroha-Signature");
-        then.respond_with(|request: &httpmock::HttpMockRequest| {
+        if let Some(discriminant) = discriminant {
+            let authority = AccountId::new(deploy_keypair().public_key().clone())
+                .to_i105_for_discriminant(discriminant)
+                .expect("deploy authority literal");
+            when.body_includes(format!("\"{authority}\""));
+        }
+        then.respond_with(move |request: &httpmock::HttpMockRequest| {
+            let _chain =
+                discriminant.map(iroha_data_model::account::address::ChainDiscriminantGuard::enter);
             let request: iroha_torii_shared::FeeQuoteRequest =
                 from_slice(request.body().as_ref()).expect("exact publication fee draft");
             let intent = request.payload.fee_payment_intent().clone();
@@ -260,21 +296,19 @@ chain_discriminant = 369
     .expect("write deploy client config");
     (path, private_key)
 }
-fn write_deploy_client_config_with_chain(
-    dir: &Path,
-    torii_url: &str,
-    chain: &str,
-) -> (PathBuf, String) {
+fn write_profile_deploy_client_config(dir: &Path, torii_url: &str) -> (PathBuf, String) {
     let keypair = deploy_keypair();
     let public_key = keypair.public_key().to_string();
     let private_key = ExposedPrivateKey(keypair.private_key().clone()).to_string();
-    let network_id = deploy_checkpoint().network_id();
-    let path = dir.join("client-known-chain.toml");
+    let checkpoint = deploy_checkpoint();
+    let chain_id = checkpoint.chain_id();
+    let network_id = checkpoint.network_id();
+    let path = dir.join("client-profile.toml");
     fs::write(
         &path,
         format!(
             r#"
-chain = "{chain}"
+chain = "{chain_id}"
 torii_url = "{torii_url}"
 network_id = "{network_id}"
 [account]
@@ -284,7 +318,7 @@ profile = "taira"
 "#
         ),
     )
-    .expect("write deploy client config with chain");
+    .expect("write profile deploy client config");
     (path, private_key)
 }
 fn make_stream_token_b64(
@@ -1475,9 +1509,11 @@ fn storage_prepare_composes_large_directory_and_rejects_late_asset_substitution(
         .arg(format!("--summary-out={}", rejected_summary.display()))
         .assert()
         .failure();
+    let stderr = String::from_utf8_lossy(&refused.get_output().stderr);
     assert!(
-        String::from_utf8_lossy(&refused.get_output().stderr)
-            .contains("payload chunk-plan commitment does not match the canonical manifest")
+        stderr.contains("payload does not match the canonical manifest")
+            && stderr.contains("chunk_digest_sha3_256"),
+        "expected the chunk-plan commitment refusal, got: {stderr}"
     );
     assert!(refused.get_output().stdout.is_empty());
     for path in [&rejected_payload, &rejected_files, &rejected_summary] {
@@ -1508,12 +1544,8 @@ fn deploy_gateway_readback_cannot_claim_finalized_provider_publication() {
     let payload = b"sorafs deploy payload".to_vec();
     fs::write(&payload_path, &payload).expect("write payload");
     let primary = MockServer::start();
-    let fee_quote = publication_fee_quote(&primary);
-    let preparation = primary.mock(|when, then| {
-        when.method(POST).path("/v1/sorafs/publish/prepare");
-        then.status(409)
-            .body("fixture has no finalized publication");
-    });
+    let fee_quote = deploy_fee_quote(&primary);
+    let preparation = absent_then_refused_preparation(&primary);
     let (client_config, private_key) =
         write_deploy_client_config(tempdir.path(), &primary.base_url());
     let status = primary.mock(|when, then| {
@@ -1606,6 +1638,15 @@ fn deploy_gateway_readback_cannot_claim_finalized_provider_publication() {
             .and_then(Value::as_str),
         Some("unverified")
     );
+    // Gateway readback does not establish finality-qualified provider publication.
+    assert!(
+        summary
+            .get("provider_ingest")
+            .and_then(Value::as_object)
+            .and_then(|ingest| ingest.get("error"))
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.contains("publication preparation rejected"))
+    );
     assert!(
         summary
             .get("provider_ingest")
@@ -1633,7 +1674,7 @@ fn deploy_gateway_readback_cannot_claim_finalized_provider_publication() {
             .and_then(Value::as_bool),
         Some(true)
     );
-    preparation.assert_calls(1);
+    preparation.assert_calls(2);
     fee_quote.assert_calls(1);
 }
 #[test]
@@ -1643,17 +1684,10 @@ fn deploy_accepts_profile_client_config_without_account_chain_discriminant() {
     let payload = b"sorafs deploy known chain payload".to_vec();
     fs::write(&payload_path, &payload).expect("write payload");
     let primary = MockServer::start();
-    let fee_quote = publication_fee_quote(&primary);
-    let preparation = primary.mock(|when, then| {
-        when.method(POST).path("/v1/sorafs/publish/prepare");
-        then.status(409)
-            .body("fixture has no finalized publication");
-    });
-    let (client_config, _private_key) = write_deploy_client_config_with_chain(
-        tempdir.path(),
-        &primary.base_url(),
-        deploy_checkpoint().chain_id(),
-    );
+    let fee_quote = deploy_fee_quote(&primary);
+    let preparation = absent_then_refused_preparation(&primary);
+    let (client_config, _private_key) =
+        write_profile_deploy_client_config(tempdir.path(), &primary.base_url());
     let register = primary.mock(|when, then| {
         when.method(POST)
             .path("/v1/sorafs/pin/register")
@@ -1691,7 +1725,7 @@ fn deploy_accepts_profile_client_config_without_account_chain_discriminant() {
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
     let summary: Value = norito::json::from_str(stdout.trim()).expect("deploy summary json");
     assert_eq!(summary.get("success").and_then(Value::as_bool), Some(false));
-    preparation.assert_calls(1);
+    preparation.assert_calls(2);
     fee_quote.assert_calls(1);
 }
 #[test]
@@ -1701,12 +1735,8 @@ fn deploy_falls_back_to_primary_when_peer_discovery_404() {
     let payload = b"fallback deploy".to_vec();
     fs::write(&payload_path, &payload).expect("write payload");
     let primary = MockServer::start();
-    let fee_quote = publication_fee_quote(&primary);
-    let preparation = primary.mock(|when, then| {
-        when.method(POST).path("/v1/sorafs/publish/prepare");
-        then.status(409)
-            .body("fixture has no finalized publication");
-    });
+    let fee_quote = deploy_fee_quote(&primary);
+    let preparation = absent_then_refused_preparation(&primary);
     let (client_config, _private_key) =
         write_deploy_client_config(tempdir.path(), &primary.base_url());
     let status = primary.mock(|when, then| {
@@ -1762,7 +1792,8 @@ fn deploy_falls_back_to_primary_when_peer_discovery_404() {
             .and_then(Value::as_str)
             .is_some()
     );
-    preparation.assert_calls(1);
+    // Publication uses the primary Torii after peer discovery refuses.
+    preparation.assert_calls(2);
     fee_quote.assert_calls(1);
 }
 #[test]
@@ -1772,12 +1803,8 @@ fn deploy_does_not_fallback_or_replay_when_pin_register_route_is_unavailable() {
     let payload = b"fallback transaction deploy".to_vec();
     fs::write(&payload_path, &payload).expect("write payload");
     let primary = MockServer::start();
-    let fee_quote = publication_fee_quote(&primary);
-    let preparation = primary.mock(|when, then| {
-        when.method(POST).path("/v1/sorafs/publish/prepare");
-        then.status(409)
-            .body("fixture has no finalized publication");
-    });
+    let fee_quote = deploy_fee_quote(&primary);
+    let preparation = absent_then_refused_preparation(&primary);
     let (client_config, _private_key) =
         write_deploy_client_config(tempdir.path(), &primary.base_url());
     let register = primary.mock(|when, then| {
@@ -1851,7 +1878,8 @@ fn deploy_does_not_fallback_or_replay_when_pin_register_route_is_unavailable() {
             .and_then(Value::as_str)
             .is_some_and(|error| error.contains("generic transaction fallback is not supported"))
     );
-    preparation.assert_calls(0);
+    // A refused registration is never followed by a publication attempt.
+    preparation.assert_calls(1);
     fee_quote.assert_calls(1);
 }
 #[test]
@@ -1860,12 +1888,8 @@ fn deploy_gateway_hash_mismatch_fails_even_when_length_matches() {
     let payload_path = tempdir.path().join("payload.bin");
     fs::write(&payload_path, b"abc").expect("write payload");
     let primary = MockServer::start();
-    let fee_quote = publication_fee_quote(&primary);
-    let preparation = primary.mock(|when, then| {
-        when.method(POST).path("/v1/sorafs/publish/prepare");
-        then.status(409)
-            .body("fixture has no finalized publication");
-    });
+    let fee_quote = deploy_fee_quote(&primary);
+    let preparation = absent_then_refused_preparation(&primary);
     let (client_config, _private_key) =
         write_deploy_client_config(tempdir.path(), &primary.base_url());
     primary.mock(|when, then| {
@@ -1913,7 +1937,7 @@ fn deploy_gateway_hash_mismatch_fails_even_when_length_matches() {
         .expect("gateway check");
     assert_eq!(check.get("length_ok").and_then(Value::as_bool), Some(true));
     assert_eq!(check.get("hash_ok").and_then(Value::as_bool), Some(false));
-    preparation.assert_calls(1);
+    preparation.assert_calls(2);
     fee_quote.assert_calls(1);
 }
 #[test]

@@ -4,8 +4,13 @@
 use super::*;
 use crate::kagemusha_wallet_advance_v1::KagemushaWalletStorageCountersV1 as Counters;
 use std::ops::ControlFlow;
-use std::sync::{atomic::AtomicBool, mpsc};
+use std::sync::{OnceLock, atomic::AtomicBool, mpsc};
 use std::time::Instant;
+
+/// How long a paused proof may keep running after its fold was asked to stop.
+const PREEMPTION_BOUND: Duration = Duration::from_secs(5);
+/// Harness hang guard only: a pause nobody releases fails instead of spinning forever.
+const UNRELEASED_PAUSE_GUARD: Duration = Duration::from_secs(600);
 
 /// Holds the next mock proof, which runs without the wallet owner, until a cancelling signal
 /// or until `finish` lets it complete.
@@ -15,6 +20,10 @@ pub(super) struct Pause {
     released: Arc<AtomicUsize>,
     expected_checkpoint: PrivateArchiveBytes,
     finish: Arc<AtomicBool>,
+    // Set by the canceller immediately before it asks the fold to stop. Preemption is timed
+    // from that request, never from the proof's entry: the canceller's own wake-up is not
+    // part of the fold's preemption.
+    stop_requested: Arc<OnceLock<Instant>>,
 }
 impl Pause {
     pub(super) fn run(
@@ -38,14 +47,56 @@ impl Pause {
         );
         let _workspace = Workspace(self.released.clone(), vec![0; 1024]);
         self.entered.send(()).expect("announce active fold");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let entered = Instant::now();
         loop {
             cancellation.check()?;
             if self.finish.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            assert!(Instant::now() < deadline, "fold was not preempted");
+            if let Some(requested) = self.stop_requested.get() {
+                assert!(
+                    requested.elapsed() < PREEMPTION_BOUND,
+                    "fold was not preempted"
+                );
+            }
+            assert!(
+                entered.elapsed() < UNRELEASED_PAUSE_GUARD,
+                "paused proof was never released"
+            );
             std::thread::yield_now();
+        }
+    }
+}
+
+/// Wait until the paused proof announces itself. The fold's own work before its proof spends
+/// no wall-clock budget here; a fold that returns without reaching the pause fails.
+fn await_pause<T>(active: &mpsc::Receiver<()>, fold: &std::thread::JoinHandle<T>) {
+    loop {
+        match active.recv_timeout(Duration::from_millis(10)) {
+            Ok(()) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) if !fold.is_finished() => {}
+            Err(_) => {
+                assert!(
+                    active.try_recv().is_ok(),
+                    "the fold returned before its paused proof ran"
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Wait until the paused proof announces itself while this thread's counterpart runs it.
+/// `proved` is set once that proof returned, so a proof that never pauses fails here.
+fn await_held_pause(active: &mpsc::Receiver<()>, proved: &AtomicBool) {
+    loop {
+        let finished = proved.load(Ordering::SeqCst);
+        match active.recv_timeout(Duration::from_millis(10)) {
+            Ok(()) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) if !finished => {}
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the proof returned before its pause ran")
+            }
         }
     }
 }
@@ -78,19 +129,22 @@ fn cancel_and_resume(payment: bool) {
     assert_eq!(before.folded_balance, None);
     let (entered, active) = mpsc::channel();
     let released = Arc::new(AtomicUsize::new(0));
+    let stop_requested = Arc::new(OnceLock::new());
     wallet.proofs.fold_pause = Some(Arc::new(Pause {
         armed: AtomicBool::new(true),
         entered,
         released: released.clone(),
         expected_checkpoint: original.proof,
         finish: Arc::default(),
+        stop_requested: stop_requested.clone(),
     }));
     let calls = wallet.proofs.folds.clone();
     let worker = std::thread::spawn(move || {
         let result = wallet.fold_once();
         (wallet, result)
     });
-    active.recv_timeout(Duration::from_secs(5)).unwrap();
+    await_pause(&active, &worker);
+    stop_requested.set(Instant::now()).unwrap();
     let priority = if payment {
         // Production payment admission joins fold_once before returning this guard.
         let priority = scheduler.payment();
@@ -166,6 +220,12 @@ impl FoldObserverV1 for Observed {
     fn sub_proof(&self, record: &FoldSubProofV1) {
         self.0.lock().expect("fold telemetry").record(record);
     }
+    fn running(&self, running: &FoldRunningV1) {
+        self.0.lock().expect("fold telemetry").set_running(running);
+    }
+    fn ended(&self, running: &FoldRunningV1) {
+        self.0.lock().expect("fold telemetry").end_running(running);
+    }
 }
 impl Observed {
     fn metrics(&self) -> FoldMetricsV1 {
@@ -189,19 +249,22 @@ fn interrupt<T>(mut wallet: Wallet, cancel: impl FnOnce(&Scheduler) -> T) -> (Wa
         .unwrap();
     let original: Checkpoint = archive::decode(&retained).unwrap();
     let (entered, active) = mpsc::channel();
+    let stop_requested = Arc::new(OnceLock::new());
     wallet.proofs.fold_pause = Some(Arc::new(Pause {
         armed: AtomicBool::new(true),
         entered,
         released: Arc::new(AtomicUsize::new(0)),
         expected_checkpoint: original.proof,
         finish: Arc::default(),
+        stop_requested: stop_requested.clone(),
     }));
     let scheduler = wallet.scheduler();
     let worker = std::thread::spawn(move || {
         let result = wallet.fold_once();
         (wallet, result)
     });
-    active.recv_timeout(Duration::from_secs(5)).unwrap();
+    await_pause(&active, &worker);
+    stop_requested.set(Instant::now()).unwrap();
     let held = cancel(&scheduler);
     let (wallet, result) = worker.join().unwrap();
     assert!(matches!(result, Err(Error::Cancelled)));
@@ -451,12 +514,15 @@ fn hold(wallet: &mut Wallet, finish: Arc<AtomicBool>) -> mpsc::Receiver<()> {
         .unwrap();
     let original: Checkpoint = archive::decode(&retained).unwrap();
     let (entered, active) = mpsc::channel();
+    // A held proof is released by `finish` or by a cancelling call whose own work before it
+    // takes priority is not preemption latency, so no stop request is timed here.
     wallet.proofs.fold_pause = Some(Arc::new(Pause {
         armed: AtomicBool::new(true),
         entered,
         released: Arc::new(AtomicUsize::new(0)),
         expected_checkpoint: original.proof,
         finish,
+        stop_requested: Arc::default(),
     }));
     active
 }
@@ -492,21 +558,27 @@ fn ingests_during_an_unlocked_proof_never_cancel_it_and_its_publication_rebases(
     let active = hold(&mut wallet, finish.clone());
     let scheduler = wallet.scheduler();
     let job = prepared(&mut wallet);
+    let returned = Arc::new(AtomicBool::new(false));
     // The job owns its inputs: the wallet serves ingests and reads on another thread while
     // the proof runs on this one.
-    let ingesting = std::thread::spawn(move || {
-        active.recv_timeout(Duration::from_secs(5)).unwrap();
-        scheduler.ingest();
-        let read = wallet.snapshot().unwrap();
-        scheduler.ingest();
-        // An unrelated ingest moves the selected manifest.
-        let (selected, mut manifest) = wallet.sync_manifest().unwrap();
-        manifest.finality_epoch = Some(7);
-        wallet.publish_manifest(selected, &manifest).unwrap();
-        finish.store(true, Ordering::SeqCst);
-        (wallet, read)
-    });
-    let proved = job.prove().expect("ingests never cancel the proof");
+    let ingesting = {
+        let returned = returned.clone();
+        std::thread::spawn(move || {
+            await_held_pause(&active, &returned);
+            scheduler.ingest();
+            let read = wallet.snapshot().unwrap();
+            scheduler.ingest();
+            // An unrelated ingest moves the selected manifest.
+            let (selected, mut manifest) = wallet.sync_manifest().unwrap();
+            manifest.finality_epoch = Some(7);
+            wallet.publish_manifest(selected, &manifest).unwrap();
+            finish.store(true, Ordering::SeqCst);
+            (wallet, read)
+        })
+    };
+    let proved = job.prove();
+    returned.store(true, Ordering::SeqCst);
+    let proved = proved.expect("ingests never cancel the proof");
     let (mut wallet, read) = ingesting.join().unwrap();
     assert_eq!(read.fold_backlog, 1);
     assert_eq!(
@@ -556,13 +628,19 @@ fn an_advance_during_the_unlocked_proof_cancels_it_and_nothing_is_published() {
     let (mut wallet, boot, observed) = folding_wallet();
     let active = hold(&mut wallet, Arc::default());
     let job = prepared(&mut wallet);
-    let advancing = std::thread::spawn(move || {
-        active.recv_timeout(Duration::from_secs(5)).unwrap();
-        // The Advance takes payment priority: it cancels and joins the proof first.
-        wallet.commit(receive(&boot)).expect("Advance");
-        wallet
-    });
-    assert!(matches!(job.prove(), Err(Error::Cancelled)));
+    let returned = Arc::new(AtomicBool::new(false));
+    let advancing = {
+        let returned = returned.clone();
+        std::thread::spawn(move || {
+            await_held_pause(&active, &returned);
+            // The Advance takes payment priority: it cancels and joins the proof first.
+            wallet.commit(receive(&boot)).expect("Advance");
+            wallet
+        })
+    };
+    let proof = job.prove();
+    returned.store(true, Ordering::SeqCst);
+    assert!(matches!(proof, Err(Error::Cancelled)));
     let mut wallet = advancing.join().unwrap();
     let cancelled = *observed.metrics().records().back().unwrap();
     assert_eq!(
@@ -617,6 +695,80 @@ fn a_proof_is_discarded_when_its_fold_fields_change_before_publication() {
         }
     );
     assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn a_running_turn_is_reported_from_its_selection_until_its_own_record() {
+    let (mut wallet, _, observed) = folding_wallet();
+    // The turn that proved checkpoint 0 was recorded and runs no longer.
+    assert_eq!(observed.metrics().running(), None);
+    // A proved sub-proof runs until its publication records it. Its prepare named the head,
+    // the head's operation and its whole schedule: three checkpoints and Ω.
+    let first = prepared(&mut wallet).prove().unwrap();
+    let running = observed.metrics().running().expect("runs until recorded");
+    assert_eq!(
+        running,
+        FoldRunningV1 {
+            started_native_micros: running.started_native_micros,
+            sequence: 0,
+            operation: Some(KagemushaWalletOperationKindV1::Bootstrap),
+            ordinal: 1,
+            stages: Some(4),
+        }
+    );
+    // The proof released the slot: a second turn of the same sub-proof starts later and
+    // replaces it while the first awaits its publication.
+    let second = prepared(&mut wallet);
+    let replaced = observed.metrics().running().expect("the second turn runs");
+    assert!(replaced.started_native_micros > running.started_native_micros);
+    assert_eq!((replaced.sequence, replaced.ordinal), (0, 1));
+    // The first turn's record ends only the first turn.
+    assert_eq!(
+        wallet.fold_publish(first).unwrap().status,
+        FoldStatus::Checkpoint {
+            sequence: 0,
+            ordinal: 1
+        }
+    );
+    let record = *observed.metrics().records().back().unwrap();
+    assert_eq!(
+        (record.started_native_micros, record.outcome),
+        (running.started_native_micros, FoldOutcomeV1::Checkpoint)
+    );
+    assert_eq!(observed.metrics().running(), Some(replaced));
+    // The second turn, dropped before its proof, ends its own facts without a record.
+    let recorded = observed.metrics().counts().sub_proofs;
+    drop(second);
+    assert_eq!(observed.metrics().running(), None);
+    assert_eq!(observed.metrics().counts().sub_proofs, recorded);
+    // The next turn proves ordinal 2; its record ends it.
+    assert_eq!(
+        wallet.fold_once().unwrap(),
+        FoldStatus::Checkpoint {
+            sequence: 0,
+            ordinal: 2
+        }
+    );
+    assert_eq!(observed.metrics().running(), None);
+}
+
+#[test]
+fn replacing_an_observer_does_not_strand_the_running_turn_in_its_previous_observer() {
+    let (mut wallet, _, previous) = folding_wallet();
+    let first = prepared(&mut wallet).prove().unwrap();
+    let replacement = Arc::new(Observed::default());
+    wallet.scheduler().observe(replacement.clone());
+    assert!(previous.metrics().running().is_some());
+    assert_eq!(replacement.metrics().running(), None);
+    let previous_count = previous.metrics().counts().sub_proofs;
+    wallet.fold_publish(first).unwrap();
+    assert_eq!(previous.metrics().running(), None);
+    assert_eq!(previous.metrics().counts().sub_proofs, previous_count + 1);
+    assert_eq!(replacement.metrics().counts().sub_proofs, 0);
+    wallet.fold_once().unwrap();
+    assert_eq!(replacement.metrics().running(), None);
+    assert_eq!(replacement.metrics().counts().sub_proofs, 1);
+    assert_eq!(previous.metrics().counts().sub_proofs, previous_count + 1);
 }
 
 #[test]

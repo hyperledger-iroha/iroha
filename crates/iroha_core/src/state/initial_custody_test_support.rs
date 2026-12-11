@@ -12,6 +12,8 @@ use crate::{pipeline_gas_policy::RetainedStateParameters, sumeragi::amx::Retaine
 /// Empty-World controls, excluding retained parameter graphs and retired generations.
 pub(super) fn world_live_bytes() -> usize {
     let maps = [
+        super::ArtifactStorage::initial_allocation_demand(),
+        super::CarrierStorage::initial_allocation_demand(),
         sccp_reconciliation_store::Records::initial_allocation_demand(),
         sccp_reconciliation_store::Proofs::initial_allocation_demand(),
         sccp_reconciliation_store::Refunds::initial_allocation_demand(),
@@ -33,7 +35,7 @@ pub(super) fn world_live_bytes() -> usize {
         + initialized_cell_bytes::<RetainedStateParameters>()
 }
 
-fn initialized_cell_bytes<T: mv::Value>() -> usize {
+fn initialized_cell_bytes<T: mv::CellValue>() -> usize {
     CellInitialization::<T>::allocation_layouts()
         .into_iter()
         .map(|layout| layout.size())
@@ -50,7 +52,7 @@ pub(super) fn world_retired_bytes() -> usize {
         + retired_cell_bytes::<RetainedStateParameters>()
 }
 
-fn retired_cell_bytes<T: mv::Value>() -> usize {
+fn retired_cell_bytes<T: mv::CellValue>() -> usize {
     Cell::<T, AllocationCharge>::allocation_layouts()
         .into_iter()
         .map(|layout| layout.size())

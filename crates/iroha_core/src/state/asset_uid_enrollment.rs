@@ -17,20 +17,54 @@ fn reject(message: impl Into<String>) -> Error {
     Error::InvariantViolation(message.into().into())
 }
 
-fn digest(value: impl std::fmt::Display) -> String {
-    hex::encode(Hash::new(value.to_string().as_bytes()).as_ref())
+fn definition_digest(definition: &AssetDefinitionId) -> String {
+    hex::encode(super::canonical_text_digest::definition(definition).as_ref())
+}
+
+fn account_digest(account: &AccountId) -> String {
+    hex::encode(super::canonical_text_digest::account(account).as_ref())
 }
 
 pub fn enrollment_key(definition: &AssetDefinitionId) -> StatePath {
-    format!("{ENROLLMENT_ROOT}{}", digest(definition))
+    format!("{ENROLLMENT_ROOT}{}", definition_digest(definition))
         .parse()
         .expect("fixed native asset enrollment path")
 }
 
+#[cfg(test)]
+#[test]
+fn enrollment_keys_keep_the_original_identifier_text_digest_spelling() {
+    use iroha_test_samples::ALICE_ID;
+    let definition = AssetDefinitionId::derive_from_components(
+        iroha_model_base::domain::DomainId::try_new("retail", "bpng").expect("test domain"),
+        "kina".parse().expect("asset name"),
+    );
+    let text_digest = |text: String| hex::encode(Hash::new(text.as_bytes()).as_ref());
+    let d = text_digest(definition.to_string());
+    let a = text_digest(ALICE_ID.to_string());
+    let path = |text: String| text.parse::<StatePath>().expect("test path");
+    for _repeat in 0..2 {
+        assert_eq!(definition_digest(&definition), d);
+        assert_eq!(account_digest(&ALICE_ID), a);
+        assert_eq!(
+            enrollment_key(&definition),
+            path(format!("{ENROLLMENT_ROOT}{d}"))
+        );
+        assert_eq!(
+            system_key(&definition, &ALICE_ID),
+            path(format!("{SYSTEM_ROOT}{d}/{a}"))
+        );
+    }
+}
+
 pub fn system_key(definition: &AssetDefinitionId, account: &AccountId) -> StatePath {
-    format!("{SYSTEM_ROOT}{}/{}", digest(definition), digest(account))
-        .parse()
-        .expect("fixed native system enrollment path")
+    format!(
+        "{SYSTEM_ROOT}{}/{}",
+        definition_digest(definition),
+        account_digest(account)
+    )
+    .parse()
+    .expect("fixed native system enrollment path")
 }
 
 fn read<T>(world: &impl WorldReadOnly, key: &StatePath) -> Result<Option<T>, Error>

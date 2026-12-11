@@ -689,6 +689,79 @@ def test_expect_status_ignores_adversarial_non_string_reject_code() -> None:
     assert "array" not in message
 
 
+def test_expect_status_types_a_decoded_error_envelope_and_keeps_other_bodies() -> None:
+    # A Norito-negotiating route receives Torii's envelope as binary bytes; the
+    # injected decoder sees them with the response media type in both read modes.
+    binary = b"\x80binary-envelope\xff"
+    seen = []
+
+    def decode(content_type, body):
+        seen.append((content_type, body))
+        return ("typed_code", "  exact message  ", None) if body == binary else None
+
+    for maximum_body_bytes in (None, 64):
+        seen.clear()
+        response = StubResponse(
+            409,
+            raw=binary,
+            headers={"Content-Type": "application/x-norito", "x-iroha-reject-code": "PRTRY:TYPED"},
+        )
+        with pytest.raises(torii_module.ToriiConflictError) as exc:
+            ToriiClient._expect_status(
+                response, (200,), maximum_body_bytes=maximum_body_bytes, decode_error_envelope=decode
+            )
+        assert seen == [("application/x-norito", binary)]
+        error = exc.value
+        assert (error.status, error.code, error.message, error.details) == (
+            409,
+            "typed_code",
+            "  exact message  ",
+            {},
+        )
+        assert error.reject_code == "PRTRY:TYPED"
+
+    # Decoded details type the error; without Torii's headers they also supply
+    # the reject code and the retry delay.
+    details = {"reject_code": "PRTRY:QUEUE_FULL", "retry_after_seconds": 7}
+    response = StubResponse(429, raw=binary, headers={"Content-Type": "application/x-norito"})
+    with pytest.raises(torii_module.ToriiRateLimitedError) as exc:
+        ToriiClient._expect_status(
+            response,
+            (200,),
+            decode_error_envelope=lambda _type, _body: ("queue_full", "queue is full", details),
+        )
+    error = exc.value
+    assert (error.code, error.message, error.details) == ("queue_full", "queue is full", details)
+    assert (error.reject_code, error.retry_after) == ("PRTRY:QUEUE_FULL", 7)
+    response = StubResponse(
+        429,
+        raw=binary,
+        headers={
+            "Content-Type": "application/x-norito",
+            "x-iroha-reject-code": "PRTRY:HEADER",
+            "Retry-After": "2",
+        },
+    )
+    with pytest.raises(torii_module.ToriiRateLimitedError) as exc:
+        ToriiClient._expect_status(
+            response,
+            (200,),
+            decode_error_envelope=lambda _type, _body: ("queue_full", "queue is full", details),
+        )
+    assert (exc.value.reject_code, exc.value.retry_after) == ("PRTRY:HEADER", 2)
+
+    # A body the decoder refuses keeps the previous classification and strictness.
+    response = StubResponse(409, raw=b"plain failure", headers={"Content-Type": "text/plain"})
+    with pytest.raises(torii_module.ToriiConflictError) as exc:
+        ToriiClient._expect_status(response, (200,), decode_error_envelope=decode)
+    assert (exc.value.code, exc.value.message) == (None, "plain failure")
+    response = StubResponse(409, raw=b"\x80other", headers={"Content-Type": "application/x-norito"})
+    with pytest.raises(ValueError, match="strict UTF-8"):
+        ToriiClient._expect_status(
+            response, (200,), maximum_body_bytes=64, decode_error_envelope=decode
+        )
+
+
 VPN_ACCOUNT = "vpn-user@paynet"
 VPN_OPERATOR = "vpn-operator@paynet"
 VPN_ESCROW = "vpn-escrow@paynet"
@@ -6407,89 +6480,6 @@ def test_connect_admission_manifest_helpers() -> None:
     put_call = session.calls[1]
     assert put_call["method"] == "PUT"
     assert json.loads(put_call["data"]) == manifest_payload
-
-
-def test_trigger_listing_and_lookup_roundtrip() -> None:
-    session = RecordingSession()
-    list_payload: Dict[str, Any] = {
-        "items": [
-            {
-                "id": "daily-airdrop",
-                "action": {"Mint": {"params": {"asset_id": CANONICAL_ASSET_ID}}},
-                "metadata": {"cron": "0 0 * * *"},
-            }
-        ],
-        "total": 1,
-    }
-    session.queue(StubResponse(payload=list_payload))
-    session.queue(StubResponse(payload=list_payload["items"][0]))
-    session.queue(StubResponse(status_code=404))
-    client = ToriiClient("http://node.test", session=session)
-
-    page = client.list_triggers(namespace="core", authority=CANONICAL_OWNER, limit=5, offset=10)
-    trigger = client.get_trigger("daily-airdrop")
-    missing = client.get_trigger("unknown-trigger")
-
-    assert page.total == 1
-    assert page.items[0].id == "daily-airdrop"
-    assert trigger is not None and trigger.metadata["cron"] == "0 0 * * *"
-    assert missing is None
-
-    assert session.calls[0]["params"] == {
-        "namespace": "core",
-        "authority": CANONICAL_OWNER,
-        "limit": 5,
-        "offset": 10,
-    }
-    assert session.calls[0]["url"].endswith("/v1/triggers")
-    assert session.calls[1]["url"].endswith("/v1/triggers/daily-airdrop")
-    assert session.calls[2]["url"].endswith("/v1/triggers/unknown-trigger")
-
-
-def test_trigger_registration_deletion_and_query() -> None:
-    session = RecordingSession()
-    session.queue(StubResponse(status_code=201, payload={"ok": True}))
-    session.queue(StubResponse(status_code=204))
-    session.queue(StubResponse(status_code=404))
-    session.queue(
-        StubResponse(
-            payload={
-                "items": [
-                    {
-                        "id": "hook",
-                        "action": {"Grant": {"params": {}}},
-                        "metadata": {},
-                    }
-                ],
-                "total": 1,
-            }
-        )
-    )
-    client = ToriiClient("http://node.test", session=session)
-
-    result = client.register_trigger({"id": "hook", "action": {"Grant": {}}})
-    deleted = client.delete_trigger("hook")
-    deleted_missing = client.delete_trigger("missing")
-    page = client.query_triggers(filter={"id": {"$eq": "hook"}}, fetch_size=1, query_name="named_query")
-
-    assert result["ok"] is True
-    assert deleted is True
-    assert deleted_missing is False
-    assert page.total == 1
-    assert page.items[0].id == "hook"
-
-    post_call = session.calls[0]
-    assert post_call["method"] == "POST"
-    assert post_call["url"].endswith("/v1/triggers")
-    assert json.loads(post_call["data"].decode("utf-8")) == {"id": "hook", "action": {"Grant": {}}}
-
-    query_call = session.calls[-1]
-    assert query_call["url"].endswith("/v1/triggers/query")
-    assert json.loads(query_call["data"].decode("utf-8")) == {
-        "filter": {"id": {"$eq": "hook"}},
-        "fetch_size": 1,
-        "query_name": "named_query",
-    }
 
 
 def test_status_snapshot_parses_mode_and_consensus_caps() -> None:

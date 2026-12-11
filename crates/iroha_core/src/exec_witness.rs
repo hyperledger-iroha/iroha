@@ -5,8 +5,8 @@
 //! canonical JSON strings from `iroha_primitives::json::Json` for metadata maps.
 //!
 //! This module is internal and accessed from execution/merge paths and the actor.
-//! The sparse Merkle tree ([`smt`]) and the witness-to-root projections
-//! ([`roots`]) that turn a drained witness into state roots live alongside it.
+//! The sparse Merkle tree (`smt`) and the witness-to-root projections
+//! (`roots`) that turn a drained witness into state roots live alongside it.
 #[cfg(test)]
 use crate::state::{StateBlock, WorldReadOnly};
 #[cfg(test)]
@@ -770,6 +770,19 @@ pub(crate) fn record_write_amx_record(
     });
     Ok(())
 }
+/// Record already encoded native transfer evidence after all fallible preflight succeeds.
+/// The caller supplies the selected protocol's reserved key and canonical original value.
+pub(crate) fn record_write_native_game(key: Vec<u8>, value: Vec<u8>) {
+    with_active_slot(|witness| {
+        witness.writes.insert(key, value);
+    });
+}
+/// Record selected permanent retirement evidence after every fallible native check succeeds.
+pub(crate) fn record_write_runtime_retirement(key: Vec<u8>, value: Vec<u8>) {
+    with_active_slot(|witness| {
+        witness.writes.insert(key, value);
+    });
+}
 /// Commit an irreversible native game export in the same transaction witness as its State removal.
 pub(crate) fn record_write_game_unit_export(
     record: &iroha_data_model::game_partition::GameUnitExportV1,
@@ -1070,9 +1083,9 @@ mod tests {
         role::{Role, RoleId},
     };
     use iroha_model_base::metadata::Metadata;
+    use iroha_primitives::nonzero;
     use iroha_primitives::numeric::Quantity;
     use iroha_test_samples::{ALICE_ID, BOB_ID, CARPENTER_ID};
-    use nonzero_ext::nonzero;
     use std::collections::BTreeMap;
     struct AccessKeyFixture {
         state: State,

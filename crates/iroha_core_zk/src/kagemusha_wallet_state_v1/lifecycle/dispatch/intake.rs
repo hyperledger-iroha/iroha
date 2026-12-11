@@ -132,8 +132,7 @@ impl<'de> norito::DeserializePayload<'de> for BatchObjects {
         Self::try_deserialize(archived).expect("bounded intake objects")
     }
     fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> Result<Self, norito::Error> {
-        let bytes =
-            norito::core::payload_slice_from_ptr(core::ptr::from_ref(archived).cast::<u8>())?;
+        let bytes = norito::core::payload_slice(archived)?;
         <Self as norito::core::DecodeFromSlice>::decode_from_slice(bytes)
             .map(|(objects, _)| objects)
     }
@@ -274,7 +273,7 @@ impl<C: Custody, A: ArchiveStore, N: NativePreparation> Coordinator<C, A, N> {
         speculative: Option<&N::Speculative>,
     ) -> Result<Option<(Plan, N::Prepared)>, Error> {
         let key = ArchiveKey::PreparationDraft(request.request_id());
-        let source_digest = source.released().frozen.capsule.custody_digest();
+        let source_digest = source.released().capsule().custody_digest();
         let mut planned = None;
         let recovered = match self.read_intake_batch(request.request_id(), entry)? {
             // A stale Receive/Archive batch can be replaced only before a plan/capsule was selected.

@@ -23,6 +23,9 @@ impl From<state::NativeOpenErrorV1> for Failure {
     }
 }
 pub(super) trait Admission: Send {
+    fn spartan(&mut self, _action: super::spartan::Action<'_>) -> Result<Response> {
+        Err(Failure::code(ARTIFACTS_UNAVAILABLE))
+    }
     fn enrollment(&mut self, _action: super::enrollment::Action<'_>) -> Result<Response> {
         Err(Failure::code(INVALID))
     }
@@ -39,6 +42,7 @@ enum Phase<P: advance::KagemushaWalletPlatformV1, S: OriginalSourceV1 + Send> {
 }
 pub(super) struct Runtime<P: advance::KagemushaWalletPlatformV1, S: OriginalSourceV1 + Send> {
     phase: Option<Phase<P, S>>,
+    future: Option<Box<dyn super::spartan::FutureSession>>,
     binding: Option<super::installed::BoundOriginals>,
     enrollment_session: Option<super::installed::Session>,
     enrolled_originals: Option<[Vec<u8>; 4]>,
@@ -46,6 +50,50 @@ pub(super) struct Runtime<P: advance::KagemushaWalletPlatformV1, S: OriginalSour
 impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: OriginalSourceV1 + Send + 'static>
     Admission for Runtime<P, S>
 {
+    fn spartan(&mut self, action: super::spartan::Action<'_>) -> Result<Response> {
+        // Raw program buffers authenticated through this retained proof engine's scheme are
+        // an isolated-fixture transfer only. Shipped builds install Spartan programs solely
+        // through the signed carrier intake (`installed::spartan`), which never builds this
+        // owner, so a retained wallet generation answers every Spartan call as unavailable
+        // and keeps its exclusive custody and account admission unchanged.
+        #[cfg(any(test, feature = "spartan-device-fixture"))]
+        if let super::spartan::Action::Install {
+            bundle,
+            manifest,
+            signature,
+        } = action
+        {
+            if let Some(future) = self.future.as_deref_mut() {
+                return future.call(action);
+            }
+            let phase = self.phase.take().ok_or(Failure::code(CLOSED))?;
+            let Phase::Ready(runtime) = phase else {
+                self.phase = Some(phase);
+                return Err(Failure::code(CONFLICT));
+            };
+            return match runtime.into_spartan(bundle, manifest, *signature) {
+                Ok(runtime) => {
+                    let bytes = runtime.parameter_id().to_vec();
+                    self.future = Some(Box::new(super::spartan::Session::new(
+                        runtime, bundle, manifest, signature,
+                    )));
+                    Ok(Response {
+                        kind: 81,
+                        bytes,
+                        ..Response::default()
+                    })
+                }
+                Err((runtime, error)) => {
+                    self.phase = Some(Phase::Ready(Box::new(runtime)));
+                    Err(error.into())
+                }
+            };
+        }
+        self.future
+            .as_deref_mut()
+            .ok_or(Failure::code(ARTIFACTS_UNAVAILABLE))?
+            .call(action)
+    }
     fn enrollment(&mut self, action: super::enrollment::Action<'_>) -> Result<Response> {
         use super::enrollment::Action;
         if let Action::RenewSession(originals) = action {
@@ -279,7 +327,7 @@ fn validate(originals: [&[u8]; 4]) -> Result<()> {
     }
     Ok(())
 }
-fn runtime(id: u64) -> Result<Arc<RuntimeOwner>> {
+pub(super) fn runtime(id: u64) -> Result<Arc<RuntimeOwner>> {
     let owner = registry()
         .lock()
         .map_err(|_| Failure::code(INTERNAL))?
@@ -538,7 +586,7 @@ pub enum NativeStartupFailure<P: advance::KagemushaWalletPlatformV1, S: Original
 /// Every error retains the exclusive provider and sole original source in its typed failure.
 pub fn start_native_wallet<P, S>(
     config: state::NativeInstallationConfigV1,
-    provider: advance::KagemushaWalletProviderV1<advance::KagemushaWalletStdFsV1, P>,
+    provider: state::NativeProviderV1<advance::KagemushaWalletStdFsV1, P>,
     verifier_pack: &[u8],
     producer_inventory: &[u8],
     originals: S,
@@ -581,6 +629,16 @@ where
 {
     Arc::new(runtime_owner(Box::new(runtime), Some(binding)))
 }
+/// Retain one already authenticated admission in the same owner shape as a loaded runtime.
+/// The admission keeps every custody and binding it was built with. This creates no registry
+/// entry, ID, reservation, enrollment or monetary permission.
+pub(super) fn admission_owner(admission: Box<dyn Admission>) -> Arc<RuntimeOwner> {
+    Arc::new(RuntimeOwner {
+        closing: Arc::new(closing::CloseState::default()),
+        admission: Mutex::new(Some(admission)),
+        finished: Mutex::new(None),
+    })
+}
 fn runtime_owner<P, S>(
     runtime: Box<state::NativeWalletRuntimeV1<advance::KagemushaWalletStdFsV1, P, S>>,
     binding: Option<super::installed::BoundOriginals>,
@@ -593,6 +651,7 @@ where
         closing: Arc::new(closing::CloseState::default()),
         admission: Mutex::new(Some(Box::new(Runtime {
             phase: Some(Phase::Ready(runtime)),
+            future: None,
             binding,
             enrollment_session: None,
             enrolled_originals: None,
@@ -913,6 +972,53 @@ mod tests {
         assert!(drops.lock().unwrap().is_empty());
         closing::close_with(&selected, id).unwrap();
         assert_eq!(*drops.lock().unwrap(), vec![1, 2]);
+        assert!(selected.lock().unwrap().runtimes.is_empty());
+    }
+    #[test]
+    fn admission_owner_retains_one_admission_until_registered_close_and_grants_nothing() {
+        let selected = Mutex::new(Registry::default());
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let owner = admission_owner(Box::new(RegistrationDataAdmission {
+            _originals: RegistrationOriginals {
+                runtime: RegistrationDataToken {
+                    tag: 1,
+                    drops: Arc::clone(&drops),
+                },
+                binding: RegistrationDataToken {
+                    tag: 2,
+                    drops: Arc::clone(&drops),
+                },
+            },
+        }));
+        assert!(owner.admission.lock().unwrap().is_some());
+        assert!(owner.finished.lock().unwrap().is_none());
+        assert!(selected.lock().unwrap().runtimes.is_empty());
+        // An owner without Spartan programs answers every Spartan call as unavailable.
+        assert_eq!(
+            owner
+                .admission
+                .lock()
+                .unwrap()
+                .as_deref_mut()
+                .unwrap()
+                .spartan(super::super::spartan::Action::Execute(1))
+                .unwrap_err()
+                .status,
+            ARTIFACTS_UNAVAILABLE
+        );
+        let id = register_owned_runtime(&selected, &owner).unwrap();
+        assert!(
+            selected
+                .lock()
+                .unwrap()
+                .runtimes
+                .get(&id)
+                .is_some_and(|active| Arc::ptr_eq(active, &owner))
+        );
+        assert!(drops.lock().unwrap().is_empty());
+        closing::close_with(&selected, id).unwrap();
+        assert_eq!(*drops.lock().unwrap(), vec![1, 2]);
+        assert!(owner.admission.lock().unwrap().is_none());
         assert!(selected.lock().unwrap().runtimes.is_empty());
     }
     #[test]

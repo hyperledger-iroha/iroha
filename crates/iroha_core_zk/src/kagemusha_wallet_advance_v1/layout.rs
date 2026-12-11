@@ -126,7 +126,7 @@ pub fn kagemusha_wallet_is_staging_name_v1(name: &str) -> bool {
 pub struct KagemushaWalletEntryNameV1(String);
 
 impl KagemushaWalletEntryNameV1 {
-    /// Validate `name` ([`kagemusha_wallet_valid_entry_name_v1`]).
+    /// Accept a name of 1 to 128 bytes from `[a-z0-9._-]`, excluding `.` and `..`.
     #[must_use]
     pub fn new(name: &str) -> Option<Self> {
         kagemusha_wallet_valid_entry_name_v1(name).then(|| Self(name.to_owned()))

@@ -85,7 +85,14 @@ impl Source for OnlineSource {
     ) -> WorkflowFuture<'a, Result<VerifiedAmxDebitApprovalV1>> {
         Box::pin(async move {
             self.client
-                .get_amx_debit_approval_state_async(approval, relay, schema, block)
+                .get_amx_debit_approval_state_async(
+                    approval,
+                    relay,
+                    iroha_core::state::State::native_world_schemas_for_anchor_v1(schema)
+                        .map_err(eyre::Report::msg)?
+                        .as_slice(),
+                    block,
+                )
                 .await
         })
     }
@@ -1325,7 +1332,7 @@ fn evidence(block: &SignedBlock, index: u32) -> Result<CommittedTransaction> {
         .ok_or_else(|| eyre!("AMX carrier input missing"))?
         .clone();
     let (output_index, _) = block
-        .network_output_at(index)
+        .network_execution_output_at(index)
         .ok_or_else(|| eyre!("AMX carrier execution missing"))?;
     let output = block
         .execution_outputs()

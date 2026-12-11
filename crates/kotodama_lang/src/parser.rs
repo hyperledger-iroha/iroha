@@ -587,6 +587,7 @@ fn block_element_syntax_kind(element: &ParsedBlockElement) -> SyntaxKind {
             Statement::Continue => SyntaxKind::ContinueStmt,
             Statement::If { .. } | Statement::IfLet { .. } => SyntaxKind::IfStmt,
             Statement::For { .. } | Statement::ForEachMap { .. } => SyntaxKind::ForStmt,
+            Statement::Prove(_) => SyntaxKind::ProveStmt,
             _ => SyntaxKind::ExprStmt,
         },
     }
@@ -693,10 +694,61 @@ fn lifecycle_hook_help(kind: &TokenKind) -> String {
 struct FunctionAttributes {
     is_test: bool,
     test_fixture: Option<String>,
+    verified: bool,
 }
 impl FunctionAttributes {
     fn is_empty(&self) -> bool {
-        !self.is_test && self.test_fixture.is_none()
+        !self.is_test && self.test_fixture.is_none() && !self.verified
+    }
+    /// Spelling of an attribute that is present, for misplacement diagnostics.
+    const fn spelling(&self) -> &'static str {
+        if self.verified && !self.is_test {
+            "#[verified]"
+        } else {
+            "#[test]"
+        }
+    }
+}
+/// Function attributes accepted by the V1 grammar, as stated in diagnostics.
+const FUNCTION_ATTRIBUTES_HELP: &str = "the function attributes are `#[test]` and `#[verified]`";
+/// Specification grammar active while an expression is parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpecificationGrammar {
+    /// A public `requires`: executed code, where `ledger::asset::balance` is the runtime read.
+    Executable,
+    /// Every other specification.
+    Verifier,
+}
+/// Clauses parsed before the function body, released iteratively on failure.
+struct PendingSpec {
+    verified: bool,
+    requires: PendingValues<RequiresClause>,
+    ensures: PendingValues<EnsuresClause>,
+}
+impl PendingSpec {
+    fn new(verified: bool) -> Self {
+        Self {
+            verified,
+            requires: PendingValues::new(|clause: RequiresClause| {
+                crate::ast::drop_expression_iterative(clause.condition);
+                if let Some(error) = clause.error {
+                    crate::ast::drop_expression_iterative(error);
+                }
+            }),
+            ensures: PendingValues::new(|clause: EnsuresClause| {
+                crate::ast::drop_expression_iterative(clause.condition);
+            }),
+        }
+    }
+    fn has_clauses(&self) -> bool {
+        self.requires.len() != 0 || self.ensures.len() != 0
+    }
+    fn into_inner(self) -> FunctionSpec {
+        FunctionSpec {
+            verified: self.verified,
+            requires: self.requires.into_inner(),
+            ensures: self.ensures.into_inner(),
+        }
     }
 }
 /// Parse a KOTODAMA source string into a [`Program`].
@@ -1101,6 +1153,11 @@ struct CstAstLowerer<'a> {
     /// Start of the declaration token already reported as following a body
     /// whose `}` is missing, so enclosing blocks do not report it again.
     missing_close_reported: Option<u32>,
+    /// Specification whose contextual names are active, when any.
+    specification: Option<SpecificationGrammar>,
+    /// Whether this source declares a function named `prove`, so that a `prove(...)` statement
+    /// is a call to it.
+    declares_prove: bool,
 }
 impl<'a> CstAstLowerer<'a> {
     fn new(
@@ -1139,6 +1196,11 @@ impl<'a> CstAstLowerer<'a> {
             declared_function_parameters: std::collections::BTreeMap::new(),
             syntax,
             missing_close_reported: None,
+            specification: None,
+            declares_prove: tokens.windows(2).any(|pair| {
+                pair[0].kind == TokenKind::Fn
+                    && matches!(&pair[1].kind, TokenKind::Ident(name) if name == "prove")
+            }),
         }
     }
     fn current_start(&self) -> u32 {
@@ -1268,6 +1330,7 @@ impl<'a> CstAstLowerer<'a> {
             Some(TokenKind::Permission) => SyntaxKind::PermissionItem,
             Some(TokenKind::Import) => SyntaxKind::ImportItem,
             Some(TokenKind::Ident(name)) if name == "fixture" => SyntaxKind::FixtureItem,
+            Some(TokenKind::Ident(name)) if name == "invariant" => SyntaxKind::InvariantItem,
             Some(TokenKind::Ident(name)) if name == "koto_test" => SyntaxKind::TestTargetItem,
             _ => SyntaxKind::ErrorNode,
         }
@@ -1778,7 +1841,7 @@ impl<'a> CstAstLowerer<'a> {
         token: &Token,
         unit: SourceUnitKind,
     ) -> (Box<ParseError>, Option<ItemRecovery>) {
-        const ITEMS: &str = "`fn`, `kotoage fn`/`言挙げ fn`, `view fn`, `hajimari`/`始まり`, `kaizen`/`改善`, `trigger`, `struct`, `enum`, `error enum`, `const` or `state`";
+        const ITEMS: &str = "`fn`, `kotoage fn`/`言挙げ fn`, `view fn`, `hajimari`/`始まり`, `kaizen`/`改善`, `trigger`, `struct`, `enum`, `error enum`, `const`, `state` or `invariant`";
         let next = self.tokens.get(self.pos + 1).map(|token| &token.kind);
         let in_module = unit == SourceUnitKind::Module;
         if let TokenKind::Ident(word) = &token.kind {
@@ -1847,8 +1910,20 @@ impl<'a> CstAstLowerer<'a> {
                 }
             }
             let candidates = [
-                "fn", "kotoage", "view", "hajimari", "kaizen", "trigger", "struct", "error",
-                "const", "state", "include", "import", "export",
+                "fn",
+                "kotoage",
+                "view",
+                "hajimari",
+                "kaizen",
+                "trigger",
+                "struct",
+                "error",
+                "const",
+                "state",
+                "include",
+                "import",
+                "export",
+                "invariant",
             ];
             if let Some(suggestion) = crate::diagnostic::suggest::closest(word, candidates) {
                 let recovery = match suggestion {
@@ -1913,6 +1988,7 @@ impl<'a> CstAstLowerer<'a> {
             },
             declaration_start,
             Some(hook.clone()),
+            attrs.verified,
         )
     }
     /// Consume a `keyword(...)` clause whose keyword was just consumed and
@@ -2438,11 +2514,12 @@ impl<'a> CstAstLowerer<'a> {
                     if !attrs.is_empty() {
                         let token = self.current_token();
                         let spelling = self.spelling(&token).to_owned();
+                        let attribute = attrs.spelling();
                         return Err(self
                             .coded_error(
                                 token,
                                 "K1001",
-                                format!("`#[test]` cannot be attached to an `{spelling}` directive"),
+                                format!("`{attribute}` cannot be attached to an `{spelling}` directive"),
                             )
                             .with_help("attributes apply only to the function declared directly after them; remove the attribute"));
                     }
@@ -2484,6 +2561,7 @@ impl<'a> CstAstLowerer<'a> {
                 } else {
                     None
                 };
+                let attribute = attrs.spelling();
                 let attributes_error = |this: &Self| {
                     let token = this.current_token();
                     let found = describe_found(this.source, &token);
@@ -2491,7 +2569,7 @@ impl<'a> CstAstLowerer<'a> {
                         token,
                         "K1001",
                         format!(
-                            "`#[test]` must be followed by a function declaration, found {found}"
+                            "`{attribute}` must be followed by a function declaration, found {found}"
                         ),
                     )
                     .with_help("place the attribute directly above the `fn` it marks")
@@ -2601,6 +2679,7 @@ impl<'a> CstAstLowerer<'a> {
                             },
                             declaration_start,
                             None,
+                            attrs.verified,
                         )?);
                     }
                 } else if self.peek(TokenKind::Kotoage) || self.peek(TokenKind::View) {
@@ -2661,6 +2740,7 @@ impl<'a> CstAstLowerer<'a> {
                         },
                         declaration_start,
                         Some(role),
+                        attrs.verified,
                     )?);
                 } else if self.peek(TokenKind::Hajimari) || self.peek(TokenKind::Kaizen) {
                     let hook = self.current_token();
@@ -2702,6 +2782,21 @@ impl<'a> CstAstLowerer<'a> {
                             "source-level `meta { ... }` is not supported",
                         )
                         .with_help("select execution capabilities and the cycle ceiling in the compiler build configuration"));
+                } else if self.invariant_item_starts_here() {
+                    if !attrs.is_empty() {
+                        return Err(attributes_error(self));
+                    }
+                    if kind == SourceUnitKind::Module {
+                        let token = self.current_token();
+                        return Err(self
+                            .coded_error(
+                                token,
+                                "E_SPEC_POSITION",
+                                "module units cannot declare invariants",
+                            )
+                            .with_help("an invariant constrains durable state, which belongs to a seiyaku; declare it there, and state module properties with `requires` and `ensures`"));
+                    }
+                    parts.push_item(self.parse_invariant_decl()?);
                 } else if self.peek_ident_n(0, "fixture") {
                     if !attrs.is_empty() {
                         return Err(attributes_error(self));
@@ -2747,6 +2842,7 @@ impl<'a> CstAstLowerer<'a> {
                                 },
                                 declaration_start,
                                 Some(token),
+                                attrs.verified,
                             )?);
                         }
                         ItemRecovery::Hook(hook_kind) => {
@@ -2772,7 +2868,7 @@ impl<'a> CstAstLowerer<'a> {
                         Item::Struct(value) | Item::Event(value) => &value.name,
                         Item::Enum(value) => &value.name,
                         Item::Const(value) => &value.name,
-                        Item::State(_) | Item::Trigger(_) => {
+                        Item::State(_) | Item::Trigger(_) | Item::Invariant(_) => {
                             unreachable!("export kind was checked before parsing")
                         }
                     };
@@ -3369,7 +3465,7 @@ impl<'a> CstAstLowerer<'a> {
                 } else {
                     return Err(self
                         .expected_error(attr_tok, "an attribute name")
-                        .with_help("the only function attribute is `#[test]`"));
+                        .with_help(FUNCTION_ATTRIBUTES_HELP));
                 };
                 match attr_name.as_str() {
                     "access" => {
@@ -3382,12 +3478,23 @@ impl<'a> CstAstLowerer<'a> {
                             .with_help("access metadata is generated by the compiler from each function's operations; remove the attribute"));
                     }
                     "test" => self.parse_test_attribute_body(&mut attrs)?,
+                    "verified" => {
+                        if std::mem::replace(&mut attrs.verified, true) {
+                            return Err(self
+                                .coded_error(
+                                    attr_tok,
+                                    "K1001",
+                                    "`#[verified]` is written more than once",
+                                )
+                                .with_help("one `#[verified]` covers the whole function; remove the repeated attribute"));
+                        }
+                    }
                     _ => {
                         let text = self.spelling(&attr_tok).to_owned();
                         let help = if text == "message" {
-                            "`#[message(\"...\")]` belongs on a variant of an `error enum`; the only function attribute is `#[test]`"
+                            "`#[message(\"...\")]` belongs on a variant of an `error enum`; the function attributes are `#[test]` and `#[verified]`"
                         } else {
-                            "the only function attribute is `#[test]`"
+                            FUNCTION_ATTRIBUTES_HELP
                         };
                         return Err(self
                             .coded_error(
@@ -3745,6 +3852,7 @@ impl<'a> CstAstLowerer<'a> {
         mut modifiers: FunctionModifiers,
         declaration_start: u32,
         role: Option<Token>,
+        verified: bool,
     ) -> ParseResult<Item> {
         let role_spelling = role.as_ref().map(|token| self.spelling(token).to_owned());
         // A role recovered from an English word or typo was already reported.
@@ -3820,7 +3928,8 @@ impl<'a> CstAstLowerer<'a> {
                 }
                 let function_body_or_modifier = this.peek(TokenKind::LBrace)
                     || this.peek(TokenKind::Arrow)
-                    || this.peek(TokenKind::Authorize);
+                    || this.peek(TokenKind::Authorize)
+                    || this.function_clause_starts_here();
                 this.expect_or_insert(TokenKind::RParen, function_body_or_modifier)?;
                 Ok(params)
             });
@@ -3836,7 +3945,31 @@ impl<'a> CstAstLowerer<'a> {
             let mut ret_ty = None;
             let mut return_clause = None;
             let mut authorize_clause: Option<TextRange> = None;
+            let mut spec = PendingSpec::new(verified);
+            // End of the signature proper, before any specification clause.
+            let mut signature_end = self.previous_end(declaration_start);
             while !self.peek(TokenKind::LBrace) && !self.peek(TokenKind::EOF) {
+                if self.function_clause_starts_here() {
+                    self.parse_function_clause(&mut spec, modifiers.kind != FunctionKind::Private)?;
+                    continue;
+                }
+                if spec.has_clauses()
+                    && (self.peek(TokenKind::Authorize) || self.peek(TokenKind::Arrow))
+                {
+                    let token = self.current_token();
+                    let what = if token.kind == TokenKind::Arrow {
+                        "the return type"
+                    } else {
+                        "`authorize(...)`"
+                    };
+                    return Err(self
+                        .coded_error(
+                            token,
+                            "E_SPEC_POSITION",
+                            format!("{what} comes before the specification clauses"),
+                        )
+                        .with_help("write the signature first, then one clause per line: `kotoage fn name(params) authorize(Admin) -> Type requires(...) ensures(...) { ... }`"));
+                }
                 if self.peek(TokenKind::Authorize) {
                     let authorize = self.bump();
                     if matches!(
@@ -3844,6 +3977,7 @@ impl<'a> CstAstLowerer<'a> {
                         FunctionKind::Hajimari | FunctionKind::Kaizen
                     ) {
                         let clause = self.skip_balanced_clause(&authorize);
+                        signature_end = self.previous_end(signature_end);
                         let hook = role_spelling.clone().unwrap_or_else(|| name.clone());
                         self.report(self.coded_error(authorize, "E_LIFECYCLE_AUTHORIZATION",
                             format!("`{hook}` cannot declare `authorize(...)`: lifecycle hooks are authorized by the runtime"))
@@ -3917,6 +4051,7 @@ impl<'a> CstAstLowerer<'a> {
                             name: perm.clone(),
                         });
                     authorize_clause = Some(clause);
+                    signature_end = clause.end;
                     modifiers.authorization = Some(perm);
                 } else if self.peek(TokenKind::Arrow) && ret_ty.is_none() {
                     let arrow = self.bump();
@@ -3925,16 +4060,24 @@ impl<'a> CstAstLowerer<'a> {
                         arrow.range.start,
                         self.previous_end(arrow.range.end),
                     ));
+                    signature_end = self.previous_end(arrow.range.end);
                 } else {
                     let tok = self.current_token();
                     if let TokenKind::Ident(word) = &tok.kind
-                        && crate::diagnostic::suggest::closest(word, ["authorize"]).is_some()
+                        && let Some(suggestion) = crate::diagnostic::suggest::closest(
+                            word,
+                            ["authorize", "requires", "ensures"],
+                        )
                     {
-                        return Err(self.keyword_typo_error(&tok, "authorize"));
+                        return Err(self.keyword_typo_error(&tok, suggestion));
                     }
                     return Err(self.expected_error(
                         tok,
-                        "`authorize(Admin)`, a return type, or the function body `{`",
+                        if spec.has_clauses() {
+                            "`requires(...)`, `ensures(...)`, or the function body `{`"
+                        } else {
+                            "`authorize(Admin)`, a return type, a specification clause, or the function body `{`"
+                        },
                     ));
                 }
             }
@@ -3943,9 +4086,8 @@ impl<'a> CstAstLowerer<'a> {
                 && !role_recovered
             {
                 let spelling = role_spelling.clone().unwrap_or_else(|| "public".to_owned());
-                let insertion = TextRange::empty(
-                    return_clause.map_or(self.previous_end(declaration_start), |range| range.start),
-                );
+                let insertion =
+                    TextRange::empty(return_clause.map_or(signature_end, |range| range.start));
                 let code = if modifiers.kind == FunctionKind::View {
                     "E_VIEW_AUTHORIZATION_MISSING"
                 } else {
@@ -3962,6 +4104,7 @@ impl<'a> CstAstLowerer<'a> {
                 params: params.into_inner(),
                 ret_ty: ret_ty.as_mut().map(PendingType::take),
                 body,
+                spec: spec.into_inner(),
                 modifiers,
                 location,
             }))
@@ -3971,6 +4114,121 @@ impl<'a> CstAstLowerer<'a> {
             self.finish_node(node);
         }
         result
+    }
+    /// Whether a `requires(...)` or `ensures(...)` clause starts at the cursor.
+    fn function_clause_starts_here(&self) -> bool {
+        (self.peek_ident_n(0, "requires") || self.peek_ident_n(0, "ensures"))
+            && self.peek_n(1, TokenKind::LParen)
+    }
+    /// Whether a seiyaku-level `invariant name(...)` declaration starts at the cursor.
+    fn invariant_item_starts_here(&self) -> bool {
+        self.peek_ident_n(0, "invariant")
+            && self.peek_n_ident(1)
+            && self.peek_n(2, TokenKind::LParen)
+    }
+    /// Whether a `prove(...)` statement starts at the cursor.
+    fn prove_statement_starts_here(&self) -> bool {
+        !self.declares_prove && self.peek_ident_n(0, "prove") && self.peek_n(1, TokenKind::LParen)
+    }
+    /// Parse one specification expression with its contextual names active.
+    fn parse_specification(&mut self, grammar: SpecificationGrammar) -> ParseResult<Expr> {
+        let previous = self.specification.replace(grammar);
+        let allow_struct_literals = std::mem::replace(&mut self.allow_struct_literals, true);
+        let result = self.parse_expr();
+        self.allow_struct_literals = allow_struct_literals;
+        self.specification = previous;
+        result
+    }
+    /// Parse the parenthesized condition of `ensures`, `invariant` or `prove`.
+    fn parse_parenthesized_specification(&mut self, form: &str) -> ParseResult<Expr> {
+        self.expect(TokenKind::LParen)?;
+        let mut condition =
+            PendingExpr::new(self.parse_specification(SpecificationGrammar::Verifier)?);
+        if self.peek(TokenKind::Comma) {
+            let comma = self.bump();
+            if !self.peek(TokenKind::RParen) {
+                return Err(self
+                    .coded_error(
+                        comma,
+                        "E_SPEC_POSITION",
+                        format!("`{form}` takes exactly one condition"),
+                    )
+                    .with_help("combine conditions with `&&`, or write one clause for each; only a public `requires` names an error value"));
+            }
+        }
+        self.expect(TokenKind::RParen)?;
+        Ok(condition.take())
+    }
+    /// Parse one `requires(...)` or `ensures(...)` clause.
+    fn parse_function_clause(&mut self, spec: &mut PendingSpec, public: bool) -> ParseResult<()> {
+        let start = self.current_start();
+        if self.peek_ident_n(0, "ensures") {
+            let condition = self.with_syntax(SyntaxKind::EnsuresClause, start, |this| {
+                this.bump();
+                this.parse_parenthesized_specification("ensures")
+            })?;
+            spec.ensures.push(EnsuresClause { condition });
+            return Ok(());
+        }
+        let clause = self.with_syntax(SyntaxKind::RequiresClause, start, |this| {
+            this.bump();
+            this.expect(TokenKind::LParen)?;
+            let mut condition = PendingExpr::new(this.parse_specification(if public {
+                SpecificationGrammar::Executable
+            } else {
+                SpecificationGrammar::Verifier
+            })?);
+            let mut error = None;
+            if this.peek(TokenKind::Comma) {
+                this.bump();
+                if !this.peek(TokenKind::RParen) {
+                    error = Some(PendingExpr::new(this.parse_expr()?));
+                    if this.peek(TokenKind::Comma) {
+                        this.bump();
+                    }
+                }
+            }
+            this.expect(TokenKind::RParen)?;
+            Ok(RequiresClause {
+                condition: condition.take(),
+                error: error.as_mut().map(PendingExpr::take),
+            })
+        })?;
+        spec.requires.push(clause);
+        Ok(())
+    }
+    /// Parse `invariant name(condition);`.
+    fn parse_invariant_decl(&mut self) -> ParseResult<Item> {
+        let node = self.begin_node(AstNodeKind::Invariant, self.current_start());
+        self.bump(); // `invariant`
+        let (name, name_token) = self.expect_ident_token()?;
+        self.record_declaration(
+            node,
+            name.clone(),
+            name_token.range,
+            DeclarationKind::Invariant,
+            None,
+        );
+        let mut condition = PendingExpr::new(self.parse_parenthesized_specification("invariant")?);
+        self.expect(TokenKind::Semicolon)?;
+        self.finish_node(node);
+        Ok(Item::Invariant(InvariantDecl {
+            name,
+            condition: condition.take(),
+        }))
+    }
+    /// Parse the `invariant(...)` clauses between a loop header and its body.
+    fn parse_loop_invariants(&mut self) -> ParseResult<PendingExprs> {
+        let mut invariants = PendingExprs::new(Vec::new());
+        while self.peek_ident_n(0, "invariant") && self.peek_n(1, TokenKind::LParen) {
+            let start = self.current_start();
+            let invariant = self.with_syntax(SyntaxKind::LoopInvariant, start, |this| {
+                this.bump();
+                this.parse_parenthesized_specification("invariant")
+            })?;
+            invariants.push(invariant);
+        }
+        Ok(invariants)
     }
     fn parse_block(&mut self) -> ParseResult<Block> {
         let block_start = self.current_start();
@@ -4084,6 +4342,7 @@ impl<'a> CstAstLowerer<'a> {
                 .is_some_and(|token| matches!(token.kind, TokenKind::Ident(_))),
             Some(TokenKind::Error) => self.peek_n(1, TokenKind::Enum),
             Some(TokenKind::State) => !self.peek_n(1, TokenKind::ColonColon),
+            Some(TokenKind::Ident(_)) => self.invariant_item_starts_here(),
             _ => false,
         }
     }
@@ -4259,12 +4518,14 @@ impl<'a> CstAstLowerer<'a> {
                 let mut init = PendingStatement::new(init);
                 let mut cond = PendingExpr::new(cond);
                 let mut step = PendingStatement::new(step);
+                let invariants = self.parse_loop_invariants()?;
                 let body = self.parse_block()?;
                 Ok(ParsedBlockElement::Statement(Statement::For {
                     line: for_line,
                     init: Some(Box::new(init.take())),
                     cond: Some(cond.take()),
                     step: Some(Box::new(step.take())),
+                    invariants: invariants.into_inner(),
                     body,
                 }))
             } else if let Some((owner, pat, map)) = self.parse_for_each_map(for_start)? {
@@ -4272,6 +4533,7 @@ impl<'a> CstAstLowerer<'a> {
                 if self.peek(TokenKind::DotDot) {
                     self.report_range_operator(map.as_ref())?;
                 }
+                let invariants = self.parse_loop_invariants()?;
                 let body = self.parse_block()?;
                 let range = TextRange::new(for_start, self.previous_end(for_start));
                 Ok(ParsedBlockElement::Statement(self.finish_owned_statement(
@@ -4280,6 +4542,7 @@ impl<'a> CstAstLowerer<'a> {
                     Statement::ForEachMap {
                         pat,
                         map: map.take(),
+                        invariants: invariants.into_inner(),
                         body,
                     },
                 )))
@@ -4305,6 +4568,13 @@ impl<'a> CstAstLowerer<'a> {
                     ),
                 )
                 .with_help("execution is metered and must be bounded: iterate `for i in range(N)` with a compile-time `N`, or a collection with a proven capacity, and exit early with `break`"))
+        } else if self.prove_statement_starts_here() {
+            self.bump();
+            let mut condition = PendingExpr::new(self.parse_parenthesized_specification("prove")?);
+            self.expect(TokenKind::Semicolon)?;
+            Ok(ParsedBlockElement::Statement(Statement::Prove(
+                condition.take(),
+            )))
         } else {
             // Try assignments including compound ops and field/indexed lvalues
             let save = self.pos;
@@ -5923,7 +6193,8 @@ impl<'a> CstAstLowerer<'a> {
                 | TokenKind::Export
         ) || matches!(
             &token.kind,
-            TokenKind::Ident(name) if matches!(name.as_str(), "fixture" | "koto_test")
+            TokenKind::Ident(name)
+                if matches!(name.as_str(), "fixture" | "koto_test" | "invariant")
         )
     }
     fn bump(&mut self) -> Token {
@@ -6094,7 +6365,8 @@ fn block_expression_flow(expression: &Expr) -> BlockExpressionFlow {
                 }
                 | Statement::While { .. }
                 | Statement::For { .. }
-                | Statement::ForEachMap { .. } => results.push(BlockExpressionFlow::Unit),
+                | Statement::ForEachMap { .. }
+                | Statement::Prove(_) => results.push(BlockExpressionFlow::Unit),
             },
             Pending::FinishBranches(branches) => {
                 let start = results.len().saturating_sub(branches);
@@ -6422,6 +6694,32 @@ mod tests {
                 .expect("public key"),
         )
         .to_string()
+    }
+    #[test]
+    fn parenthesized_operands_continue_the_enclosing_group() {
+        for (source, plain) in [
+            ("((a + 5) * 3)", "(a + 5) * 3"),
+            ("(((a) + 5) * 3)", "(a + 5) * 3"),
+            ("((a + 5))", "a + 5"),
+            ("((a), (b + 1))", "(a, b + 1)"),
+            ("(((a) + 1, b))", "(a + 1, b)"),
+            ("((f((a), (b)) - 1) / (a + 2))", "(f(a, b) - 1) / (a + 2)"),
+        ] {
+            let value = |text: &str| {
+                let program = parse_module(&format!("fn f() {{ return {text}; }}"))
+                    .unwrap_or_else(|error| panic!("{text}: {error}"));
+                let Item::Function(function) = &program.items[0] else {
+                    panic!("expected function item");
+                };
+                let Statement::Return(Some(expression)) = function.body.statements[0].kind() else {
+                    panic!("expected a returned value");
+                };
+                expression.clone()
+            };
+            assert_eq!(value(source), value(plain), "{source}");
+        }
+        let nested = format!("{}a{}", "(".repeat(60), ")".repeat(60));
+        parse_module(&format!("fn f() {{ let x = {nested}; }}")).expect("redundant groups");
     }
     #[test]
     fn parse_return_statements() {
@@ -8195,6 +8493,14 @@ mod tests {
             source::{FrontendBudget, SourceFile, SourceId},
         };
         include!("parser/tests/diagnostics.rs");
+    }
+    mod specifications {
+        use super::super::parse;
+        use crate::{
+            ast::*,
+            source::{FrontendBudget, SourceFile, SourceId},
+        };
+        include!("parser/tests/specifications.rs");
     }
     #[test]
     fn native_events_share_product_fields_but_require_emit_record_statements() {

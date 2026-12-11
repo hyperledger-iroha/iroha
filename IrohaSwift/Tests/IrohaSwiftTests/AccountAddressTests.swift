@@ -111,7 +111,7 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testGoldenRoundTrip() throws {
-        let address = try AccountAddress.fromAccount(publicKey: Self.canonicalEd25519PublicKey)
+        let address = try AccountAddress.fromAccount(publicKey: Self.canonicalEd25519PublicKey, algorithm: "ed25519")
 
         let canonical = try address.canonicalHex()
         let i105 = try address.toI105(networkPrefix: 753)
@@ -193,7 +193,7 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testRejectsNonV1AndControllerClassInconsistentHeaders() throws {
-        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x01))
+        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x01), algorithm: "ed25519")
         let canonical = try address.canonicalBytes()
 
         var nonV1Header = canonical
@@ -216,7 +216,7 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testParseEncodedRejectsCanonicalHex() throws {
-        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x42))
+        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x42), algorithm: "ed25519")
         let canonical = try address.canonicalHex()
         XCTAssertThrowsError(try AccountAddress.parseEncoded(canonical)) { error in
             XCTAssertEqual(error as? AccountAddressError, .unsupportedAddressFormat)
@@ -224,7 +224,7 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testCanonicalBytesRejectRetiredDomainSelectorPrefix() throws {
-        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x01))
+        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x01), algorithm: "ed25519")
         let canonical = try address.canonicalBytes()
         var selectorPrefixed = Data([canonical[0], 0x01])
         selectorPrefixed.append(contentsOf: (1...12).map(UInt8.init))
@@ -234,7 +234,7 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testParseEncodedRejectsFullwidthSentinelI105() throws {
-        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x31))
+        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x31), algorithm: "ed25519")
         let canonical = try address.toI105(networkPrefix: 753)
         var noncanonical = canonical
         if let range = noncanonical.range(of: "sora") {
@@ -256,13 +256,13 @@ final class AccountAddressTests: XCTestCase {
 
     func testAccountAddressConstructorIsDomainless() throws {
         XCTAssertNoThrow(
-            try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x22))
+            try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0x22), algorithm: "ed25519")
         )
     }
 
     func testAccountAddressRejectsEmptyPublicKey() {
         XCTAssertThrowsError(
-            try AccountAddress.fromAccount(publicKey: Data())
+            try AccountAddress.fromAccount(publicKey: Data(), algorithm: "ed25519")
         ) { error in
             XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey)
         }
@@ -270,14 +270,14 @@ final class AccountAddressTests: XCTestCase {
 
     func testAccountAddressRejectsInvalidEd25519KeyLength() {
         XCTAssertThrowsError(
-            try AccountAddress.fromAccount(publicKey: Data(repeating: 0x01, count: 31))
+            try AccountAddress.fromAccount(publicKey: Data(repeating: 0x01, count: 31), algorithm: "ed25519")
         ) { error in
             XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey)
         }
     }
 
     func testI105PrefixMismatch() throws {
-        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 1))
+        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 1), algorithm: "ed25519")
         let i105 = try address.toI105(networkPrefix: 5)
         XCTAssertThrowsError(try AccountAddress.parseEncoded(i105, expectedPrefix: 9)) { error in
             guard case let AccountAddressError.unexpectedNetworkPrefix(expected, found) = error else {
@@ -289,7 +289,7 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testInspectI105NetworkPrefixReportsProfileWithoutRewriting() throws {
-        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 1))
+        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 1), algorithm: "ed25519")
         let minamoto = try address.toI105(networkPrefix: 0x02F1)
         let prefix = try AccountAddress.inspectI105NetworkPrefix(minamoto, expectedPrefix: 0x02F1)
         XCTAssertEqual(prefix.sentinel, "sora")
@@ -372,7 +372,7 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testCanonicalIdentityRecognitionDoesNotDependOnSwiftFeatureFlags() {
-        for algorithm in ["ed25519", "secp256k1", "bls_normal", "bls_small", "ml-dsa",
+        for algorithm in ["ed25519", "secp256k1", "bls_normal", "bls_small", "ml-dsa", "ml-dsa-87",
             "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b",
             "gost3410-2012-256-paramset-c", "gost3410-2012-512-paramset-a",
             "gost3410-2012-512-paramset-b", "sm2"] {
@@ -458,17 +458,24 @@ final class AccountAddressTests: XCTestCase {
         }
     }
 
-    func testMlDsaCanonicalIdentityRequiresProtocolSuite65KeyMaterial() throws {
-        let publicKey = Data(repeating: 0xA5, count: 1_952)
-        for algorithm in ["ml-dsa"] {
+    func testMlDsaCanonicalIdentitiesCarryTheirOwnSuiteAndLength() throws {
+        for (algorithm, size, header) in [
+            ("ml-dsa", 1_952, Data([0x02, 0x02, 0x02, 0x07, 0xA0])),
+            ("ml-dsa-87", 2_592, Data([0x02, 0x02, 0x10, 0x0A, 0x20]))
+        ] {
+            let publicKey = Data(repeating: 0xA5, count: size)
             let address = try AccountAddress.fromAccount(
                 publicKey: publicKey,
                 algorithm: algorithm
             )
+            if algorithm == SigningAlgorithm.mlDsa.wireName {
+                XCTAssertEqual(try AccountAddress.fromAccount(publicKey: publicKey).canonicalBytes(), try address.canonicalBytes())
+                XCTAssertEqual(try AccountId.makeI105(publicKey: publicKey), try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix))
+            }
             let canonical = try address.canonicalBytes()
             XCTAssertEqual(
                 Data(canonical.prefix(5)),
-                Data([0x02, 0x02, 0x02, 0x07, 0xA0]),
+                header,
                 algorithm
             )
             XCTAssertEqual(Data(canonical.suffix(publicKey.count)), publicKey, algorithm)
@@ -541,7 +548,7 @@ final class AccountAddressTests: XCTestCase {
 
     func testAccountControllerNoritoUsesAlgorithmTaggedPublicKeyBytes() throws {
         let publicKey = try validEd25519PublicKey(seed: 0x42)
-        let address = try AccountAddress.fromAccount(publicKey: publicKey)
+        let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
         var algorithmAndPayload = Data([SigningAlgorithm.ed25519.noritoDiscriminant])
         algorithmAndPayload.append(publicKey)
 
@@ -610,7 +617,7 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testDisplayFormats() throws {
-        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0xAB))
+        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: 0xAB), algorithm: "ed25519")
         let formats = try address.displayFormats()
 
         XCTAssertEqual(formats.networkPrefix, 753)

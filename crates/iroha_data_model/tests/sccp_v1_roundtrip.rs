@@ -33,9 +33,9 @@ use iroha_data_model::{
         },
         deployment::{SccpCommitteePinV1, SccpDeploymentV1, SccpEvmDeploymentV1},
         escrow::{
-            SCCP_ROUTE_ESCROW_DOMAIN_V1, SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1,
-            SCCP_XOR_ASSET_ID_TEXT, sccp_route_escrow_account_id_v1,
-            sccp_taira_xor_asset_definition_id, sccp_xor_route_escrow_account_id_v1,
+            SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1, SCCP_XOR_ASSET_ID_TEXT,
+            sccp_route_escrow_account_id_v1, sccp_taira_xor_asset_definition_id,
+            sccp_xor_route_escrow_account_id_v1,
         },
         events::{
             SccpBlockCommittedV1, SccpBounceReasonV1, SccpCommitteeGenerationCreatedV1,
@@ -78,8 +78,8 @@ use iroha_data_model::{
         reconciliation::{SccpForgedMintPayloadV1, SccpForgedMintProofV1},
         registry::{
             SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
-            SCCP_ROUTE_ID_TAIRA_TON_XOR_V1, SccpRouteActivationV1, SccpRouteRevisionV1,
-            SccpRouteV1, route_id_for,
+            SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1, SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
+            SccpRouteActivationV1, SccpRouteRevisionV1, SccpRouteV1, route_id_for,
         },
     },
 };
@@ -95,8 +95,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const ETH: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 const BSC: SccpNetworkV1 = SccpNetworkV1::BscMainnet;
 const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
+const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
-const EXTERNAL: [SccpNetworkV1; 3] = [ETH, BSC, TON];
+const EXTERNAL: [SccpNetworkV1; 4] = [ETH, BSC, TON, TON_TEST];
 const ACTIVATIONS: [SccpRouteActivationV1; 5] = [
     SccpRouteActivationV1::Staged,
     SccpRouteActivationV1::Bidirectional,
@@ -929,7 +930,10 @@ fn constants_match_the_spec() {
     assert_eq!(SCCP_SOURCE_PROOF_MAX_BYTES_V1, 8 * 1024 * 1024);
     assert_eq!(SCCP_LC_ADVANCE_MAX_BYTES_V1, 1024 * 1024);
     assert_eq!(SCCP_LC_EVIDENCE_MAX_BYTES_V1, 1024 * 1024);
-    assert_eq!(SCCP_ROUTE_ESCROW_DOMAIN_V1, b"iroha:sccp:v1:route-escrow");
+    assert_eq!(
+        iroha_data_model::account::protocol_domains::SCCP_ROUTE_ESCROW.as_bytes(),
+        b"iroha:sccp:v1:route-escrow"
+    );
     assert_eq!(SCCP_XOR_ASSET_ID_TEXT, "xor");
     assert_eq!(
         SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1,
@@ -938,6 +942,10 @@ fn constants_match_the_spec() {
     assert_eq!(SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1, "taira_eth_xor");
     assert_eq!(SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1, "taira_bsc_xor");
     assert_eq!(SCCP_ROUTE_ID_TAIRA_TON_XOR_V1, "taira_ton_xor");
+    assert_eq!(
+        SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
+        "taira_ton_testnet_xor"
+    );
 }
 
 #[test]
@@ -2047,6 +2055,7 @@ fn escrow_ids_are_deterministic_and_distinct_per_route_and_network_id() {
         SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
+        SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
     ];
     let mut seen = BTreeMap::new();
     for seed in [0x11_u8, 0x12, 0xff] {
@@ -2066,7 +2075,7 @@ fn escrow_ids_are_deterministic_and_distinct_per_route_and_network_id() {
             );
         }
     }
-    assert_eq!(seen.len(), 9);
+    assert_eq!(seen.len(), 3 * routes.len());
     let id = network_id(0x11);
     assert_ne!(
         sccp_route_escrow_account_id_v1(&id, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1, "xor"),

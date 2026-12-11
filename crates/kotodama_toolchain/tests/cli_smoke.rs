@@ -25,33 +25,73 @@ fn koto_build_meta_header_smoke() {
     let bin = env!("CARGO_BIN_EXE_koto");
     let input = example("10_meta_header.ko");
     // Output into Cargo's integration-test scratch directory.
-    let out = build_dir("meta").join("cli_smoke_meta.to");
+    let directory = build_dir("meta");
+    let header = |name: &str, flags: &[&str]| {
+        let out = directory.join(name);
+        let status = Command::new(bin)
+            .arg("build")
+            .arg(input.as_os_str())
+            .arg("--out")
+            .arg(out.as_os_str())
+            .args(flags)
+            .status()
+            .expect("spawn CLI");
+        assert!(status.success(), "CLI did not exit successfully");
+        let bytes = fs::read(&out).expect("read output .to");
+        let parsed = ivm::ProgramMetadata::parse_for_profile(
+            &bytes,
+            ivm::IvmProfileId::declared(&bytes)
+                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        )
+        .expect("parse header");
+        assert_eq!(
+            parsed.metadata.version_minor, 1,
+            "contract artifacts must emit IVM 1.1"
+        );
+        assert!(
+            parsed.contract_interface.is_some(),
+            "compiled contract must embed a CNTR section",
+        );
+        assert_eq!(parsed.metadata.abi_version, 1);
+        parsed.metadata
+    };
+    // The default target is the frozen baseline, whose header always declares its cycle limit.
+    let baseline = header("cli_smoke_meta_baseline.to", &[]);
+    assert_eq!(baseline.mode, 0);
+    assert_eq!(baseline.max_cycles, 1_000_000);
+    // C10's header rules: gas is a non-ZK artifact's only budget, and `max_cycles` is the
+    // trace bound of a ZK artifact.
+    let ordinary = header("cli_smoke_meta.to", &["--host-profile", "iroha.ivm.c10.v1"]);
+    assert_eq!(ordinary.mode, 0);
+    assert_eq!(
+        ordinary.max_cycles, 0,
+        "a non-ZK artifact carries no cycle bound; gas is its only budget"
+    );
+    let zk = header(
+        "cli_smoke_meta_zk.to",
+        &[
+            "--host-profile",
+            "iroha.ivm.c10.v1",
+            "--zk",
+            "--zk-trace-cycles",
+            "2000",
+        ],
+    );
+    assert_eq!(zk.mode, ivm::ivm_mode::ZK);
+    assert_eq!(zk.max_cycles, 2000);
     let status = Command::new(bin)
         .arg("build")
         .arg(input.as_os_str())
         .arg("--out")
-        .arg(out.as_os_str())
-        .arg("--max-cycles")
-        .arg("2000")
+        .arg(directory.join("cli_smoke_meta_rejected.to").as_os_str())
+        .args(["--zk-trace-cycles", "2000"])
         .status()
         .expect("spawn CLI");
-    assert!(status.success(), "CLI did not exit successfully");
-    let bytes = fs::read(&out).expect("read output .to");
-    let parsed = ivm::ProgramMetadata::parse(&bytes).expect("parse header");
-    let meta = parsed.metadata;
     assert_eq!(
-        meta.version_minor, 1,
-        "contract artifacts must emit IVM 1.1"
+        status.code(),
+        Some(2),
+        "a ZK trace bound without --zk is a usage error"
     );
-    assert!(
-        parsed.contract_interface.is_some(),
-        "compiled contract must embed a CNTR section",
-    );
-    assert_eq!(meta.abi_version, 1);
-    assert_eq!(meta.vector_length, 0);
-    assert_eq!(meta.max_cycles, 2000);
-    assert_eq!(meta.mode & ivm::ivm_mode::ZK, 0);
-    assert_eq!(meta.mode & ivm::ivm_mode::VECTOR, 0);
 }
 #[test]
 fn compile_tuple_return_minimal() {
@@ -59,7 +99,12 @@ fn compile_tuple_return_minimal() {
     let code = kotodama_lang::compiler::Compiler::new()
         .compile_source(src)
         .expect("compile tuple return");
-    let parsed = ivm::ProgramMetadata::parse(&code).expect("parse compiled tuple contract");
+    let parsed = ivm::ProgramMetadata::parse_for_profile(
+        &code,
+        ivm::IvmProfileId::declared(&code)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("parse compiled tuple contract");
     assert!(parsed.contract_interface.is_some());
 }
 #[test]
@@ -212,7 +257,9 @@ fn koto(cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
 #[test]
 fn every_subcommand_answers_help_and_the_binary_reports_its_version() {
     let cwd = out_dir();
-    for command in ["check", "build", "test", "fmt", "doc", "explain", "lsp"] {
+    for command in [
+        "check", "verify", "build", "test", "fmt", "doc", "explain", "lsp",
+    ] {
         for flag in ["--help", "-h"] {
             let output = koto(&cwd, &[command, flag]);
             assert!(output.status.success(), "{command} {flag}");
@@ -539,4 +586,182 @@ fn private_witness_builds_warn_and_document_the_host_requirement() {
             "Prover/test host required"
         }));
     }
+}
+
+#[test]
+fn koto_build_named_runtime_profile_smoke() {
+    let bin = env!("CARGO_BIN_EXE_koto");
+    let directory = build_dir("named_runtime_profile");
+    let input = directory.join("obligation.ko");
+    let output = directory.join("obligation.to");
+    fs::write(
+        &input,
+        "seiyaku Obligations { kotoage fn register(bytes request) authorize(anyone) { ledger::runtime::register_obligation(request); } }",
+    )
+    .expect("write profile source");
+    let baseline = Command::new(bin)
+        .arg("build")
+        .arg(&input)
+        .arg("--out")
+        .arg(directory.join("baseline.to"))
+        .output()
+        .expect("baseline build attempt");
+    assert!(
+        !baseline.status.success(),
+        "kernel call requires its named profile"
+    );
+    let named = Command::new(bin)
+        .arg("build")
+        .arg(&input)
+        .args(["--host-profile", "iroha.ivm.runtime_lifecycle.v1", "--out"])
+        .arg(&output)
+        .output()
+        .expect("named profile build");
+    assert!(
+        named.status.success(),
+        "{}",
+        String::from_utf8_lossy(&named.stderr)
+    );
+    let bytes = fs::read(output).expect("named artifact");
+    // C10's own ABI V1 verifier, of the same engine, refuses the named profile's hash.
+    assert!(
+        ivm::verify_contract_artifact_for_profile(&bytes, ivm::IvmProfileId::C10_ABI_V1).is_err()
+    );
+    let admitted = ivm::verify_contract_artifact_with_declared_profile(&bytes)
+        .expect("exact named artifact admission");
+    assert_eq!(
+        admitted.syscall_policy,
+        ivm::SyscallPolicy::AbiV1RuntimeLifecycle
+    );
+    assert_eq!(admitted.metadata.abi_version, 1);
+    assert_eq!(admitted.manifest.abi_hash, Some(admitted.abi_hash));
+}
+
+#[test]
+fn trace_flag_and_subcommand_share_the_selected_baseline_execution() {
+    let source = build_dir("trace_switch").join("trace.ko");
+    fs::write(&source, "seiyaku TraceForms { #[test] fn smoke() { test::assert(true); } #[test] fn second() { test::assert(true); } }").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_koto"))
+            .arg("test")
+            .args(args)
+            .arg(&source)
+            .output()
+            .expect("run the koto test driver")
+    };
+    let human = run(&["--trace"]);
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let report = String::from_utf8(human.stdout).unwrap();
+    assert!(report.contains("trace smoke") && report.contains("trace second"));
+    let options = ["--format", "json", "--filter", "smoke", "--exact"];
+    let named = run(&[&["trace"][..], &options].concat());
+    let flag = run(&[&["--trace"][..], &options].concat());
+    assert!(named.status.success() && flag.status.success());
+    assert_eq!(flag.stdout, named.stdout);
+    let lines = std::str::from_utf8(&flag.stdout).unwrap();
+    assert!(!lines.is_empty());
+    for line in lines.lines() {
+        let step: norito::json::Value = norito::json::from_str(line).unwrap();
+        assert_eq!(
+            step.get("test").and_then(norito::json::Value::as_str),
+            Some("smoke")
+        );
+        assert!(step.get("pc").is_some());
+    }
+    for args in [
+        &["--trace", "--exact"][..],
+        &["--trace", "--format", "junit"],
+        &["coverage", "--trace"],
+        &["--trace", "trace"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn tests_and_traces_execute_the_selected_profile() {
+    let directory = build_dir("trace_profiles");
+    let source = directory.join("Case.ko");
+    fs::write(
+        &source,
+        r#"誓約 Case {
+        view fn answer() authorize(anyone) -> int { 42 }
+        #[test] fn calls_answer() {
+            let value = test::invoke_kotoage(言挙げ: "answer", arguments: {});
+            test::assert_eq(actual: value, expected: 42);
+        }
+    }"#,
+    )
+    .unwrap();
+    for (name, width) in [("abi-v1", 256), ("iroha.ivm.c10.v1", 32)] {
+        let result = Command::new(env!("CARGO_BIN_EXE_koto"))
+            .args(["test", "trace", "--format", "json", "--host-profile", name])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = String::from_utf8(result.stdout).unwrap();
+        let steps = output
+            .lines()
+            .map(|line| norito::json::from_str::<norito::json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            steps
+                .iter()
+                .flat_map(|step| step["changed_registers"].as_array().unwrap())
+                .all(|change| change["register"].as_u64().unwrap() < width),
+            "{name}"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|step| step["function"].as_str() == Some("answer")),
+            "{name}"
+        );
+    }
+    let lifecycle_source = fs::read_to_string(&source).unwrap().replace(
+        "view fn answer",
+        "言挙げ fn register(bytes request) authorize(anyone) { ledger::runtime::register_obligation(request); }
+        view fn answer",
+    );
+    fs::write(&source, lifecycle_source).unwrap();
+    let lifecycle = Command::new(env!("CARGO_BIN_EXE_koto"))
+        .args([
+            "test",
+            "run",
+            "--host-profile",
+            "iroha.ivm.runtime_lifecycle.v1",
+        ])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        lifecycle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lifecycle.stderr)
+    );
+}
+
+#[test]
+fn default_build_refuses_c10_trace_bound_before_writing_output() {
+    let directory = build_dir("refused_baseline_trace_bound");
+    let result = Command::new(env!("CARGO_BIN_EXE_koto"))
+        .args(["build", "--zk", "--zk-trace-cycles", "42", "--out"])
+        .arg(directory.join("never.to"))
+        .arg(example("10_meta_header.ko"))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("abi-v1 uses a cycle ceiling of 1000000")
+    );
+    assert!(!directory.join("never.to").exists());
 }

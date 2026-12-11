@@ -417,6 +417,19 @@ allowance separately accounts for the 1536 MiB root lease, 16 MiB temporary
 filesystem and 64 MiB shared app-data lease: 1552 MiB host-local and 1616 MiB
 total writable storage. These values come from `iroha_config::parameters::defaults::taira`.
 
+When an Inrou application bundle is already cached, the runtime checks its
+length against the cache budget and the current operator-preseed manifests.
+It computes the Iroha artifact hash and the SoraFS BLAKE3 payload digest from
+the same bytes, verifies that the open file and its name still identify the
+original file, and rechecks the matching manifest in the operator's store.
+Taira plans the declared guest-image files with the SoraFS streaming chunker.
+Chunk boundaries restart at each file, while the payload digest covers the
+files in canonical order. The planner checks the exact payload length and
+Taira rechecks the retained directory members before accepting the plan.
+For the guest-image directory, Taira staging and verification compute the
+proof-of-retrievability root incrementally. They keep one pending subtree hash
+per Merkle level and check the directory source after consuming its exact length.
+
 Persisted V1 runtime state is exact rather than migratory. The top-level
 snapshot and every nested mailbox, artifact, lease-volume, apartment, HF-source,
 hosted-HTTP aggregate, and hosted-HTTP replica record reject unknown or missing
@@ -469,10 +482,15 @@ shutdown, and cleanup all use bounded deadlines.
 To qualify a deployment, prepare verified native-ISA Debian guest assets and
 run the ignored privileged smoke on the target Linux/KVM host:
 
-Preparation requires `gpgv` or `gpg` and a trusted Debian keyring selected via
-`--debian-keyring`, `DEBIAN_ARCHIVE_KEYRING`, or an installed Debian archive
-keyring. The detached `SHA512SUMS.sign`, its authenticated archive digest, and
-the repository-pinned SHA512 are all mandatory.
+Preparation requires Python and e2fsprogs. The preparer checks Debian's HTTPS
+`SHA512SUMS` against the repository pin for the selected architecture and
+verifies the SHA-512 of a private archive copy before opening it. It extracts
+the raw disk in one forward pass, leaving full zero chunks as holes, and
+publishes it after checking the tar terminator and reaching the XZ footer.
+Before copying the root partition, it checks the primary GPT header and entry
+array CRC32 values, disk bounds, and partition overlap. The partition copy and
+the working copy used by e2fsprogs also leave all-zero chunks unallocated on
+filesystems that support sparse files.
 
 ```bash
 eval "$(python3 scripts/ci/prepare_inrou_portable_guest_assets.py --print-env)"
@@ -488,6 +506,10 @@ do not select shipping behavior. Shipping enablement comes only from the exact
 PortableVm atomically copies the verified base image into a standalone mutable
 raw root disk. Its authenticated replica-and-base-image binding is persisted
 before the copy, so interruption cannot strand an unbound published root disk.
+On first launch the copy reads the admitted base length and checks for EOF.
+All-zero chunks can occupy holes in the new disk. Its logical length still
+counts in full against the lease. The runtime syncs the validated staging
+file before renaming it into place and then syncs the parent directory.
 The sandbox never needs the host base-image path, and startup never gives root
 `qemu-img` a guest-mutated root image to parse. Every root and non-root lease
 volume is an exact-size persistent raw block device for one replica only; no

@@ -9,6 +9,7 @@ use crate::{
     lexer::{Token, TokenKind},
     semantic::TypedProgram,
     source::{FrontendBudget, MAX_SOURCE_BYTES, SourceFile, SourceId, TextRange},
+    verify::{VerificationOptions, VerificationReport},
 };
 use indexmap::IndexMap;
 use iroha_data_model::{
@@ -412,6 +413,19 @@ impl CompilerSession {
     pub fn new(options: CompilerOptions) -> Self {
         Self { options }
     }
+    /// Exact ABI V1 host profile selected for this session's deployable output.
+    #[must_use]
+    pub const fn host_policy(&self) -> crate::SyscallPolicy {
+        self.options.host_policy
+    }
+    /// Execution profile of this session's deployable output: the selected engine's profile of
+    /// the selected host policy.
+    ///
+    /// # Errors
+    /// The baseline engine implements only the ABI V1 host profile.
+    pub fn target_profile(&self) -> Result<crate::IvmProfileId, String> {
+        self.options.target_profile()
+    }
     /// Enter the exact account-literal network selected by this session.
     ///
     /// Build drivers call this inside worker threads because thread-local
@@ -426,13 +440,33 @@ impl CompilerSession {
             crate::compiler::CompilerMode::Production => 0_u8,
             crate::compiler::CompilerMode::Test => 1_u8,
         };
-        iroha_crypto::Hash::new_from_chunks(&[
-            b"kotodama-compiler-policy-v2\0",
+        let baseline = iroha_crypto::Hash::new_from_chunks(&[
+            b"kotodama-compiler-policy-v3\0",
             &[u8::from(self.options.force_zk)],
-            &self.options.max_cycles.to_le_bytes(),
+            &self.options.zk_trace_cycles.get().to_le_bytes(),
             &self.options.chain_discriminant.to_le_bytes(),
             &[mode],
-        ])
+        ]);
+        let policy = match self.options.host_policy {
+            crate::SyscallPolicy::AbiV1 => baseline,
+            crate::SyscallPolicy::AbiV1RuntimeLifecycle
+            | crate::SyscallPolicy::AbiV1GenericCarrier => iroha_crypto::Hash::new_from_chunks(&[
+                b"kotodama-compiler-named-host-policy-v1\0",
+                baseline.as_ref(),
+                &crate::syscalls::compute_abi_hash(self.options.host_policy),
+            ]),
+        };
+        // The baseline engine emits different bytes for the same source, and its header carries
+        // the cycle ceiling; neither may share a cache entry with a C10 build.
+        match self.options.engine {
+            crate::IvmEngine::C10 => policy,
+            crate::IvmEngine::Baseline => iroha_crypto::Hash::new_from_chunks(&[
+                b"kotodama-compiler-baseline-engine-v1\0",
+                policy.as_ref(),
+                &self.options.baseline_max_cycles.get().to_le_bytes(),
+                &crate::IvmProfileId::BASELINE_ABI_V1.abi_hash(),
+            ]),
+        }
     }
     /// Derive typed-module linker capabilities from this compiler session.
     ///
@@ -987,7 +1021,7 @@ impl CompilerSession {
         }
         crate::semantic::validate_linked_program(&suite_typed, self.options.force_zk)
             .map_err(|error| semantic_error_diagnostic(error, Some(&target.source_name)))?;
-        let suite = self.build_typed_program(suite_typed, Some(&target.source_name))?;
+        let suite = self.build_test_harness(suite_typed, &target.source_name)?;
         let has_runtime_entrypoint = runtime_typed.items.iter().any(|item| {
             let crate::semantic::TypedItem::Function(function) = item;
             function.modifiers.kind != FunctionKind::Private
@@ -995,26 +1029,137 @@ impl CompilerSession {
         let runtime = if has_runtime_entrypoint {
             let mut runtime_options = self.options.clone();
             runtime_options.mode = CompilerMode::Production;
+            // Tests may run while a specification is still being proved; the projection they run
+            // against is never published.
             Some(
                 CompilerSession::new(runtime_options)
-                    .build_typed_program(runtime_typed, Some(&target.source_name))?,
+                    .build_unproved_program(runtime_typed, Some(&target.source_name))?,
             )
         } else {
             None
         };
         Ok(TestCompileOutput { suite, runtime })
     }
+    /// Compile the generic local harness for the selected deployment profile.
+    /// Both test drivers call this from their chain-scoped compiler worker.
+    pub(crate) fn build_test_harness(
+        &self,
+        program: TypedProgram,
+        source_name: &str,
+    ) -> Result<CompileOutput, DiagnosticBundle> {
+        if self.options.target_profile() == Ok(crate::IvmProfileId::C10_RUNTIME_LIFECYCLE) {
+            let mut options = self.options.clone();
+            options.host_policy = crate::SyscallPolicy::AbiV1;
+            return Compiler::new_with_options(options)
+                .compile_lifecycle_test_harness(program, source_name);
+        }
+        self.build_typed_program(program, Some(source_name))
+    }
+
     /// Compile a fully resolved and linked typed-HIR program inside the trusted driver.
     ///
     /// This is the only post-link code-generation entry point. It deliberately accepts no AST, so
-    /// package managers cannot reintroduce source rewriting after module type/effect analysis.
+    /// package managers cannot reintroduce source rewriting after module type/effect analysis. A
+    /// specified program is proved first: an unproved specification never reaches an artifact.
     pub(crate) fn build_typed_program(
+        &self,
+        program: TypedProgram,
+        source_name: Option<&str>,
+    ) -> Result<CompileOutput, DiagnosticBundle> {
+        run_with_compiler_stack(move || {
+            if crate::verify::is_specified(&program) {
+                let report = crate::verify::verify(&program, &VerificationOptions::default());
+                if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
+                    return Err(diagnostics);
+                }
+            }
+            self.build_typed_program_inner(program, source_name)
+        })
+        .map_err(|_| compiler_worker_unavailable_diagnostic(source_name))?
+    }
+    /// Compile a local test projection without discharging its specification.
+    fn build_unproved_program(
         &self,
         program: TypedProgram,
         source_name: Option<&str>,
     ) -> Result<CompileOutput, DiagnosticBundle> {
         run_with_compiler_stack(move || self.build_typed_program_inner(program, source_name))
             .map_err(|_| compiler_worker_unavailable_diagnostic(source_name))?
+    }
+    /// Discharge every obligation of one source without emitting an artifact.
+    ///
+    /// # Errors
+    /// Returns the ordinary front-end diagnostics when the source does not check.
+    pub fn verify(
+        &self,
+        request: CompileRequest<'_>,
+        options: &VerificationOptions,
+    ) -> Result<VerificationReport, DiagnosticBundle> {
+        run_with_compiler_stack(move || {
+            let _chain_discriminant = self.enter_chain_discriminant();
+            let parsed = self.parse_compilation_unit(request)?;
+            let resolved = self.resolve_compilation_unit(parsed)?;
+            let typed = self.type_effect_compilation_unit(resolved)?;
+            self.verify_typed_program(typed, request.source_name, options)
+        })
+        .map_err(|_| compiler_worker_unavailable_diagnostic(request.source_name))?
+    }
+    /// Discharge every obligation of one complete source inventory.
+    ///
+    /// # Errors
+    /// Returns the ordinary front-end diagnostics when the inventory does not check.
+    pub fn verify_source_bundle(
+        &self,
+        request: crate::linker::SourceLinkRequest,
+        options: &VerificationOptions,
+    ) -> Result<VerificationReport, DiagnosticBundle> {
+        run_with_compiler_stack(move || {
+            let _chain_discriminant = self.enter_chain_discriminant();
+            let linked = crate::linker::ModuleBuildGraph::default()
+                .link(request, self.linker_options())
+                .map_err(crate::linker::SourceGraphError::into_diagnostics)?;
+            self.verify_typed_program(linked.program, None, options)
+        })
+        .map_err(|_| compiler_worker_unavailable_diagnostic(None))?
+    }
+    /// Discharge every obligation of a typed program and, when requested, compare the bytecode the
+    /// ordinary pipeline emits for it.
+    pub(crate) fn verify_typed_program(
+        &self,
+        program: TypedProgram,
+        source_name: Option<&str>,
+        options: &VerificationOptions,
+    ) -> Result<VerificationReport, DiagnosticBundle> {
+        let mut report = crate::verify::verify(&program, options);
+        if options.bytecode {
+            let output = self.build_typed_program_inner(program.clone(), source_name)?;
+            crate::verify::validate_bytecode(&program, &output.artifact, options, &mut report);
+        }
+        Ok(report)
+    }
+    /// Verify a seiyaku that another one calls and bind its specification to the code hash of the
+    /// artifact it compiles to, which a call checks before it enters the callee.
+    pub(crate) fn callee_specification(
+        &self,
+        program: TypedProgram,
+        source_name: Option<&str>,
+        options: &VerificationOptions,
+    ) -> Result<crate::verify::CalleeSpecification, DiagnosticBundle> {
+        let options = VerificationOptions {
+            callees: Vec::new(),
+            ..options.clone()
+        };
+        let report = self.verify_typed_program(program.clone(), source_name, &options)?;
+        let output = self.build_typed_program_inner(program.clone(), source_name)?;
+        Ok(crate::verify::CalleeSpecification {
+            name: report.subject.clone(),
+            code_hash: output.report.artifact_hash,
+            program: std::sync::Arc::new(program),
+            proved: report.is_proved(),
+            bytecode: report
+                .bytecode
+                .is_some_and(|coverage| coverage.validated == coverage.total),
+        })
     }
     fn build_typed_program_inner(
         &self,
@@ -1176,6 +1321,7 @@ pub(crate) fn validate_test_module_source(
         let invalid = match item {
             Item::State(_) => Some("durable state declaration"),
             Item::Trigger(_) => Some("trigger declaration"),
+            Item::Invariant(_) => Some("invariant declaration"),
             Item::Function(function)
                 if function.modifiers.kind != crate::ast::FunctionKind::Private =>
             {
@@ -1499,6 +1645,14 @@ impl Default for CompilerSession {
         Self::new(CompilerOptions::default())
     }
 }
+impl CompilerSession {
+    /// A session with the default options and the explicit C10 target
+    /// ([`CompilerOptions::c10`]).
+    #[must_use]
+    pub fn c10() -> Self {
+        Self::new(CompilerOptions::c10())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,7 +1664,7 @@ mod tests {
             source,
             source_name: Some("cfg.ko"),
         };
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         let warnings = session
             .check_with_lint_config(request, &LintConfig::new())
             .expect("warnings do not fail by default");
@@ -1641,7 +1795,7 @@ mod tests {
     }
     #[test]
     fn session_returns_structured_success_and_failure() {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         let output = session
             .build(CompileRequest {
                 source: "seiyaku Demo { view fn ping() authorize(anyone) -> int { return 1; } }",
@@ -1692,7 +1846,7 @@ mod tests {
         );
         let taira = CompilerSession::new(CompilerOptions {
             chain_discriminant: 369,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         });
         taira
             .build(CompileRequest {
@@ -1702,7 +1856,7 @@ mod tests {
             .expect("the exact Taira I105 literal must compile under discriminant 369");
         let sora = CompilerSession::new(CompilerOptions {
             chain_discriminant: 753,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         });
         let diagnostics = sora
             .build(CompileRequest {
@@ -1734,7 +1888,7 @@ mod tests {
     #[test]
     fn contextual_retired_type_words_remain_valid_value_and_entrypoint_names() {
         let source = "seiyaku ValueNames { view fn amount(quantity money) authorize(anyone) -> quantity { let quantity number = money; return number; } }";
-        let output = CompilerSession::default()
+        let output = CompilerSession::c10()
             .build(CompileRequest {
                 source,
                 source_name: Some("value-names.ko"),
@@ -1747,7 +1901,7 @@ mod tests {
             .expect("deployable seiyaku manifest entrypoints");
         assert_eq!(entrypoints.len(), 1);
         assert_eq!(entrypoints[0].name, "amount");
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .check(CompileRequest {
                 source: "module RetiredType { struct Amount { int value; } }",
                 source_name: Some("retired-type.ko"),
@@ -1760,7 +1914,7 @@ mod tests {
     }
     #[test]
     fn retired_type_words_are_rejected_as_source_unit_identities() {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         let contract_diagnostics = session
             .build(CompileRequest {
                 source: "seiyaku Amount { view fn run() authorize(anyone) {} }",
@@ -1793,7 +1947,7 @@ mod tests {
             source: &source,
             source_name: Some("deep.ko"),
         };
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         session
             .check(request)
             .expect("the inclusive frontend nesting boundary must be stack-safe");
@@ -1817,7 +1971,7 @@ mod tests {
             .name("kotodama-direct-compiler-stack-margin".to_owned())
             .stack_size(COMPILER_STACK_BYTES / 2)
             .spawn(|| {
-                let session = CompilerSession::default();
+                let session = CompilerSession::c10();
                 let valid = boundary_contract("0");
                 session
                     .check_inner(CompileRequest {
@@ -1917,7 +2071,7 @@ mod tests {
             .name("kotodama-small-compiler-caller".to_owned())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let session = CompilerSession::default();
+                let session = CompilerSession::c10();
                 session
                     .check(CompileRequest {
                         source: &source,
@@ -1963,7 +2117,7 @@ mod tests {
     #[test]
     fn session_rejects_oversized_input_before_constructing_a_source_database() {
         let source = " ".repeat(MAX_SOURCE_BYTES + 1);
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .build(CompileRequest {
                 source: &source,
                 source_name: Some("oversized.ko"),
@@ -1983,7 +2137,7 @@ mod tests {
     }
     #[test]
     fn session_accepts_aggregate_arguments_beyond_the_retired_register_limit() {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         for source in [
             source_fixture(include_str!("session/fixtures/wide_call.ko")),
             source_fixture(include_str!("session/fixtures/nested_wide_call.ko")),
@@ -2004,7 +2158,7 @@ mod tests {
     }
     #[test]
     fn modules_can_be_checked_but_never_emitted_directly() {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         let request = CompileRequest {
             source: "module Math { fn add(int left, int right) -> int { return left + right; } }",
             source_name: Some("math.ko"),
@@ -2019,7 +2173,7 @@ mod tests {
     }
     #[test]
     fn check_and_build_return_identical_resolution_records_for_contracts_and_modules() {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         for source in [
             source_fixture(include_str!("session/fixtures/broken_contract.ko")),
             source_fixture(include_str!("session/fixtures/broken_module.ko")),
@@ -2074,7 +2228,7 @@ mod tests {
     #[test]
     fn resolution_failures_are_collected_with_stable_source_spans() {
         let source = "seiyaku Broken {\nfn first() -> int { return missing_first; }\nfn second() -> int { return missing_second; }\n}";
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .build(CompileRequest {
                 source,
                 source_name: Some("multi-error.ko"),
@@ -2098,7 +2252,7 @@ mod tests {
                 expected_name
             );
         }
-        let repeated = CompilerSession::default()
+        let repeated = CompilerSession::c10()
             .build(CompileRequest {
                 source,
                 source_name: Some("multi-error.ko"),
@@ -2109,7 +2263,7 @@ mod tests {
     #[test]
     fn compiler_session_preserves_explicit_semantic_code_and_plain_message() {
         let source = "seiyaku Broken { fn missing_context() { let values = []; } }";
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .check(CompileRequest {
                 source,
                 source_name: Some("explicit-semantic-code.ko"),
@@ -2137,7 +2291,7 @@ mod tests {
     fn secret_signature_and_state_rejections_have_exact_type_spans() {
         let session = CompilerSession::new(CompilerOptions {
             force_zk: true,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         });
         for (source, code) in [
             (
@@ -2180,7 +2334,7 @@ mod tests {
     #[test]
     fn v1_retired_and_unsafe_diagnostics_have_exact_ranges_and_safe_fixes() {
         fn reject(source: &str) -> DiagnosticBundle {
-            CompilerSession::default()
+            CompilerSession::c10()
                 .check(CompileRequest {
                     source,
                     source_name: Some("v1-diagnostic.ko"),
@@ -2371,7 +2525,7 @@ mod tests {
     #[test]
     fn parser_recovers_independent_items_into_one_spanned_bundle() {
         let source = "seiyaku Broken {\nfn first() { let int value = ; }\nfn second() { let bool value = ; }\n}";
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .build(CompileRequest {
                 source,
                 source_name: Some("parse-errors.ko"),
@@ -2403,7 +2557,7 @@ mod tests {
     #[test]
     fn parser_spans_cover_the_complete_unexpected_token() {
         let source = "seiyaku Broken {\nfn first() { let int value = ; }\nfn second() { let bool value = ; }\n}";
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .build(CompileRequest {
                 source,
                 source_name: Some("token-spans.ko"),
@@ -2431,7 +2585,7 @@ mod tests {
             ("init", "seiyaku Demo { init() {} }"),
             ("upgrade", "seiyaku Demo { upgrade() {} }"),
         ] {
-            let diagnostics = CompilerSession::default()
+            let diagnostics = CompilerSession::c10()
                 .build(CompileRequest {
                     source,
                     source_name: Some("alias.ko"),
@@ -2448,7 +2602,7 @@ mod tests {
             assert_eq!(span.end.column, start + retired.len(), "{retired}");
         }
         let unicode_source = "seiyaku Demo { fn 利用者() {} }";
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .build(CompileRequest {
                 source: unicode_source,
                 source_name: Some("unicode.ko"),
@@ -2487,7 +2641,7 @@ mod tests {
     #[test]
     fn invalid_escape_reports_the_full_literal_span() {
         let source = r#"module Escape { fn invalid() { let string value = "\q"; } }"#;
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .build(CompileRequest {
                 source,
                 source_name: Some("escape.ko"),
@@ -2504,7 +2658,7 @@ mod tests {
     }
     #[test]
     fn state_initialization_diagnostics_retain_actionable_spans() {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         for (source, code, expected_primary) in [
             (
                 "seiyaku Missing { state int value; view fn read() authorize(anyone) -> int { return value; } }",
@@ -2557,7 +2711,7 @@ mod tests {
             .expect("write source fixture");
         }
         source.push_str("}\n");
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .build(CompileRequest {
                 source: &source,
                 source_name: Some("fanout.ko"),
@@ -2587,10 +2741,10 @@ mod tests {
     }
     #[test]
     fn production_rejects_every_local_test_declaration_with_exact_spans() {
-        let production = CompilerSession::default();
+        let production = CompilerSession::c10();
         let test_mode = CompilerSession::new(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         });
         for (source, expected_span) in [
             (
@@ -2636,7 +2790,7 @@ mod tests {
             source,
             source_name: Some("test-helper.ko"),
         };
-        let production = CompilerSession::default();
+        let production = CompilerSession::c10();
         for diagnostics in [
             production
                 .check(request)
@@ -2655,7 +2809,7 @@ mod tests {
         }
         let test_options = CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         };
         CompilerSession::new(test_options.clone())
             .build(request)
@@ -2677,13 +2831,13 @@ mod tests {
             source_name: "suite.ko".to_owned(),
             source: source.to_owned(),
         };
-        let diagnostics = CompilerSession::default()
+        let diagnostics = CompilerSession::c10()
             .build_test_sources(&target, &[])
             .expect_err("production sessions must not expose the local test build path");
         assert_eq!(diagnostics.diagnostics[0].code, "E_TEST_ONLY_PRODUCTION");
         let outputs = CompilerSession::new(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         })
         .build_test_sources(&target, &[])
         .expect("explicit test-mode suite build");
@@ -2745,7 +2899,7 @@ mod tests {
         };
         let outputs = CompilerSession::new(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         })
         .build_test_sources(&target, &[])
         .expect("valid compiler intrinsics must survive the production projection");
@@ -2795,7 +2949,7 @@ mod tests {
         };
         let outputs = CompilerSession::new(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         })
         .build_test_sources(&target, &[])
         .expect("compile pure unit-test suite");
@@ -2817,7 +2971,7 @@ mod tests {
         };
         let outputs = CompilerSession::new(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         })
         .build_test_sources(&target, &[])
         .expect("lowered list intrinsics must survive runtime projection");
@@ -2834,7 +2988,7 @@ mod tests {
         };
         let outputs = CompilerSession::new(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         })
         .build_test_sources(&target, &[])
         .expect("lowered sum-type intrinsics must survive runtime projection");
@@ -2859,7 +3013,7 @@ mod tests {
         };
         let session = CompilerSession::new(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         });
         let forward = session
             .build_test_sources(&target, &[first.clone(), second.clone()])
@@ -2957,7 +3111,7 @@ mod tests {
         };
         let diagnostics = CompilerSession::new(CompilerOptions {
             mode: CompilerMode::Test,
-            ..CompilerOptions::default()
+            ..CompilerOptions::c10()
         })
         .build_test_sources(&target, &[first, alias])
         .expect_err("normalized aliases must not receive distinct SourceIds");
@@ -2965,7 +3119,7 @@ mod tests {
     }
     #[test]
     fn session_enforces_presence_aware_state_map_reads() {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         for (source, expected_code) in [
             (
                 "seiyaku InvalidIndex { state StateMap<int, int> values; view fn read() authorize(anyone) -> int { return values[1]; } }",
@@ -3012,7 +3166,7 @@ mod tests {
     }
     #[test]
     fn session_rejects_singleton_tuple_types_and_uninitialized_vars() {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         for (source, expected_span) in [
             ("seiyaku Invalid { fn run((int) value) {} }", "(int)"),
             ("seiyaku Invalid { fn run() { var int value; } }", ";"),
@@ -3037,7 +3191,7 @@ mod tests {
     #[test]
     fn session_builds_grouping_real_tuples_and_else_if_chains() {
         let source = concat!(include_str!("session/fixtures/branching.ko"), "        ");
-        let output = CompilerSession::default()
+        let output = CompilerSession::c10()
             .build(CompileRequest {
                 source,
                 source_name: Some("branches.ko"),
@@ -3047,7 +3201,7 @@ mod tests {
     }
     #[test]
     fn concurrent_builds_do_not_share_semantic_declarations() {
-        let session = CompilerSession::default();
+        let session = CompilerSession::c10();
         let sources = [
             (
                 concat!(
@@ -3096,3 +3250,101 @@ mod tests {
 #[cfg(test)]
 #[path = "session/snapshot_clone_tests.rs"]
 mod snapshot_clone_tests;
+
+#[cfg(test)]
+mod named_host_session_tests {
+    use super::*;
+
+    #[test]
+    fn compiler_session_keeps_named_profile_output_and_fingerprint_distinct() {
+        let source = "seiyaku Session { view fn read() authorize(anyone) -> int { 1 } }";
+        // The default session targets the interface profile (the frozen baseline engine).
+        let baseline = CompilerSession::default();
+        let named = CompilerSession::new(CompilerOptions {
+            host_policy: crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+            ..CompilerOptions::c10()
+        });
+        assert_eq!(baseline.host_policy(), crate::SyscallPolicy::AbiV1);
+        assert_eq!(
+            named.host_policy(),
+            crate::SyscallPolicy::AbiV1RuntimeLifecycle
+        );
+        assert_ne!(baseline.policy_fingerprint(), named.policy_fingerprint());
+        for session in [baseline, named] {
+            let output = session
+                .build(CompileRequest {
+                    source,
+                    source_name: Some("profile.ko"),
+                })
+                .unwrap();
+            let admitted = ivm_artifact_admission::verify_contract_artifact_for_policy(
+                &output.artifact,
+                session.host_policy(),
+            )
+            .unwrap();
+            assert_eq!(admitted.manifest.abi_hash, output.manifest.abi_hash);
+            assert_eq!(admitted.syscall_policy, session.host_policy());
+        }
+    }
+
+    #[test]
+    fn baseline_engine_sessions_have_their_own_fingerprint_and_admitted_output() {
+        let source = "seiyaku Session { view fn read() authorize(anyone) -> int { 1 } }";
+        let c10 = CompilerSession::c10();
+        let baseline = CompilerSession::new(CompilerOptions {
+            engine: crate::IvmEngine::Baseline,
+            ..CompilerOptions::c10()
+        });
+        let shorter = CompilerSession::new(CompilerOptions {
+            engine: crate::IvmEngine::Baseline,
+            baseline_max_cycles: std::num::NonZeroU64::new(5_000).unwrap(),
+            ..CompilerOptions::c10()
+        });
+        let c10_with_ceiling = CompilerSession::new(CompilerOptions {
+            baseline_max_cycles: std::num::NonZeroU64::new(5_000).unwrap(),
+            ..CompilerOptions::c10()
+        });
+        assert_ne!(c10.policy_fingerprint(), baseline.policy_fingerprint());
+        assert_ne!(baseline.policy_fingerprint(), shorter.policy_fingerprint());
+        assert_eq!(
+            c10.policy_fingerprint(),
+            c10_with_ceiling.policy_fingerprint(),
+            "a C10 build ignores the baseline ceiling"
+        );
+        assert_eq!(
+            baseline.target_profile(),
+            Ok(crate::IvmProfileId::BASELINE_ABI_V1)
+        );
+        for session in [baseline, shorter] {
+            let output = session
+                .build(CompileRequest {
+                    source,
+                    source_name: Some("baseline.ko"),
+                })
+                .unwrap();
+            let profile = session.target_profile().unwrap();
+            let admitted = ivm_artifact_admission::verify_contract_artifact_for_profile(
+                &output.artifact,
+                profile,
+            )
+            .unwrap();
+            assert_eq!(admitted.profile, profile);
+            assert_eq!(
+                admitted.manifest.abi_hash,
+                Some(iroha_crypto::Hash::prehashed(profile.abi_hash()))
+            );
+            assert_eq!(admitted.manifest.abi_hash, output.manifest.abi_hash);
+            let parsed =
+                crate::metadata::ProgramMetadata::parse_for_profile(&output.artifact, profile)
+                    .unwrap();
+            assert_eq!(
+                parsed.metadata.max_cycles,
+                session.options.baseline_max_cycles.get()
+            );
+            assert!(
+                ivm_artifact_admission::verify_contract_artifact(&output.artifact).is_err(),
+                "the C10 interface profile refuses a baseline artifact"
+            );
+        }
+    }
+}

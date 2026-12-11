@@ -6,6 +6,7 @@
 //! Catalog, gateway acknowledgement, and rollback signatures are verified again by the controller
 //! before any durable transition commits.
 
+use super::authority_auth::{AuthorityRequestRejection, require_controller_authority};
 use super::gateway::{
     GatewayComplianceCheckpointV1, GatewayComplianceController, GatewayComplianceError,
     GatewayComplianceHistoryRecordV1, GatewayComplianceMutationBindingV1,
@@ -79,7 +80,7 @@ async fn handle_get_sorafs_gateway_compliance_feed_inner(
     uri: Uri,
 ) -> Response {
     if let Err(response) =
-        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &[])
+        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &[]).await
     {
         return response;
     }
@@ -120,7 +121,7 @@ async fn handle_get_sorafs_gateway_compliance_status_inner(
     uri: Uri,
 ) -> Response {
     if let Err(response) =
-        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &[])
+        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &[]).await
     {
         return response;
     }
@@ -169,7 +170,7 @@ async fn handle_post_sorafs_gateway_compliance_stage_inner(
     body: Bytes,
 ) -> Response {
     if let Err(response) =
-        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &body)
+        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &body).await
     {
         return response;
     }
@@ -235,7 +236,7 @@ async fn handle_post_sorafs_gateway_compliance_acknowledge_inner(
     body: Bytes,
 ) -> Response {
     if let Err(response) =
-        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &body)
+        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &body).await
     {
         return response;
     }
@@ -312,7 +313,7 @@ async fn handle_post_sorafs_gateway_compliance_promote_inner(
     body: Bytes,
 ) -> Response {
     if let Err(response) =
-        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &body)
+        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &body).await
     {
         return response;
     }
@@ -380,7 +381,7 @@ async fn handle_post_sorafs_gateway_compliance_rollback_inner(
     body: Bytes,
 ) -> Response {
     if let Err(response) =
-        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &body)
+        authorize_gateway_compliance_request(&state, &headers, &method, &uri, &body).await
     {
         return response;
     }
@@ -664,33 +665,20 @@ fn gateway_compliance_unavailable() -> Response {
         "the governed SoraFS gateway compliance controller is not enabled",
     )
 }
-#[expect(
-    clippy::result_large_err,
-    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
-)]
-fn authorize_gateway_compliance_request(
+async fn authorize_gateway_compliance_request(
     state: &SharedAppState,
     headers: &HeaderMap,
     method: &Method,
     uri: &Uri,
     body: &[u8],
 ) -> Result<(), Response> {
-    let authentication_owner =
-        match crate::history_producer::HistoryProducerOwner::authentication_read(state) {
-            Ok(owner) => owner,
-            Err(error) => {
-                return Err(error.into_response());
-            }
-        };
-
-    let verified = match crate::app_auth::verify_canonical_network_request(
-        &state.state,
-        state.state.network_id_ref(),
+    let verified = match crate::authenticate_canonical_account_headers(
+        state,
         headers,
         crate::app_auth::CanonicalRequestParts { method, uri, body },
-        None,
-        authentication_owner.allocation_context(),
-    ) {
+    )
+    .await
+    {
         Ok(Some(verified)) => verified,
         Ok(None) => {
             return Err(gateway_compliance_request_error(
@@ -699,6 +687,11 @@ fn authorize_gateway_compliance_request(
                 "SoraFS gateway compliance control requires X-Iroha canonical request authentication",
             ));
         }
+        Err(
+            error @ crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
+            )),
+        ) => return Err(no_store_response(error.into_response())),
         Err(_) => {
             warn!("SoraFS gateway compliance canonical request authentication rejected");
             return Err(gateway_compliance_request_error(
@@ -709,6 +702,34 @@ fn authorize_gateway_compliance_request(
         }
     };
     let world = state.state.world_view();
+    authorize_gateway_compliance_world(&world, &verified)
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn authorize_gateway_compliance_world(
+    world: &impl WorldReadOnly,
+    verified: &crate::app_auth::VerifiedCanonicalRequest,
+) -> Result<(), Response> {
+    match require_controller_authority(world.runtime_selection(), verified) {
+        Ok(()) => {}
+        Err(AuthorityRequestRejection::UnsupportedSelection) => {
+            return Err(gateway_compliance_request_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unsupported_runtime_selection",
+                "this node cannot evaluate the selected SoraFS authority service",
+            ));
+        }
+        Err(AuthorityRequestRejection::DelegatedSigningKey) => {
+            return Err(gateway_compliance_request_error(
+                StatusCode::FORBIDDEN,
+                "controller_authentication_required",
+                "the selected SoraFS authority requires native account controller or witness authentication",
+            ));
+        }
+    }
     if world
         .account_roles_iter(&verified.account)
         .any(|role| role == &*GATEWAY_COMPLIANCE_OPERATOR_ROLE_ID)
@@ -1250,7 +1271,51 @@ mod tests {
         GatewayComplianceCatalogApprovalV1, GatewayComplianceCatalogPayloadV1,
     };
     #[test]
-    fn gateway_compliance_auth_rejects_foreign_exact_network() {
+    fn gateway_compliance_selected_authority_requires_controller_and_governed_role() {
+        use iroha_core::state::World;
+        use iroha_data_model::{Registrable as _, account::Account};
+
+        let account = iroha_test_samples::ALICE_ID.clone();
+        let signer = iroha_test_samples::ALICE_KEYPAIR.public_key().clone();
+        let mut verified = crate::app_auth::VerifiedCanonicalRequest {
+            account: account.clone(),
+            signer: signer.clone(),
+            verified_signers: vec![signer],
+            offchain_signing_key: true,
+        };
+        for selected in [false, true] {
+            let mut world = World::with([], [Account::new(account.clone()).build(&account)], []);
+            if selected {
+                iroha_core::runtime::activate_additions_for_testing(
+                    &world,
+                    "iroha.sorafs.authority_governance.v1",
+                )
+                .unwrap();
+            }
+            // A native controller signature alone never supplies the governed role.
+            verified.offchain_signing_key = false;
+            assert_eq!(
+                authorize_gateway_compliance_world(&world.view(), &verified)
+                    .unwrap_err()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            world
+                .grant_role_for_tests(account.clone(), GATEWAY_COMPLIANCE_OPERATOR_ROLE_ID.clone());
+            authorize_gateway_compliance_world(&world.view(), &verified)
+                .expect("controller authentication and the stored role pass both checks");
+            verified.offchain_signing_key = true;
+            let delegated = authorize_gateway_compliance_world(&world.view(), &verified);
+            if selected {
+                assert_eq!(delegated.unwrap_err().status(), StatusCode::FORBIDDEN);
+            } else {
+                delegated.expect("the inactive predecessor retains its authentication rules");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_compliance_auth_rejects_foreign_exact_network() {
         let _guard = crate::tests_runtime_handlers::app_auth_test_guard(
             crate::app_auth::CanonicalRequestAuthConfig::default(),
         );
@@ -1263,8 +1328,31 @@ mod tests {
             &method, &uri, body, 0xD2, 0xE2,
         );
         let response = authorize_gateway_compliance_request(&state, &headers, &method, &uri, body)
+            .await
             .expect_err("foreign-network gateway authorization must fail closed");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    #[tokio::test]
+    async fn gateway_compliance_auth_reports_an_exhausted_owner() {
+        let method = Method::POST;
+        let uri = "/v1/sorafs/gateway/compliance/catalog".parse().unwrap();
+        let body = b"{}";
+        let (mut state, headers) =
+            crate::tests_runtime_handlers::foreign_network_signed_app_fixture(
+                &method, &uri, body, 0xD2, 0xE2,
+            );
+        // Even a foreign signature cannot be judged until verification has an owner.
+        std::sync::Arc::get_mut(&mut state)
+            .unwrap()
+            .query_fanout_working_set_bytes = 1;
+        let response = authorize_gateway_compliance_request(&state, &headers, &method, &uri, body)
+            .await
+            .expect_err("canonical verification cannot fit in this owner");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers()[CACHE_CONTROL],
+            "private, no-store, max-age=0"
+        );
     }
     fn signed_catalog() -> GatewayComplianceCatalogV1 {
         let signing_key = SigningKey::from_bytes(&[0x31; 32]);

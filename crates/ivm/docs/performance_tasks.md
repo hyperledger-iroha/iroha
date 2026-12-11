@@ -2,11 +2,13 @@
 
 This document lists potential optimizations that could speed up the IVM
 implementation. Each bullet can be turned into an issue or a future pull
-request.
+request. The vector, hashing, AES and Poseidon functions named below are
+host-side helpers; the baseline engine that ABI V1 selects reaches them through
+its vector and cryptographic opcodes, and the C10 instruction set has none.
 
 ## SIMD and Vector Optimizations
 
-- **Complete vectorized Poseidon** – **done.** `src/poseidon.rs` now uses the SIMD field backends so `POSEIDON2` and `POSEIDON6` are accelerated automatically.
+- **Complete vectorized Poseidon** – **done.** `src/poseidon.rs` now uses the SIMD field backends so the `poseidon2` and `poseidon6` helpers are accelerated automatically.
 
 - **SSE/AVX intrinsics for vector helpers** – **done.** The helper
   functions in `src/vector.rs` now include SSE2 and AVX2 implementations
@@ -41,6 +43,10 @@ request.
   reducing commit time on large memories.
 - **Incremental hashing** – *done.* `commit()` re-hashes only subtrees for
   chunks marked dirty since the last commit.
+- **Lazy Merkle storage** – *done.* Leaf digests and canonical nodes are
+  allocated by the first root or path request, so an ordinary (non-ZK)
+  invocation allocates and hashes none. Funded images reserve the tree's
+  storage from their original pool at that first request.
 - **CPU-accelerated leaf hashing** – *done.* Merkle leaf digests for 32‑byte
   chunks use the VM’s accelerated `sha256_compress` (Metal/CUDA/ARMv8 SHA2/x86
   SHA‑NI/scalar fallback) via a single padded block, speeding up CPU paths and

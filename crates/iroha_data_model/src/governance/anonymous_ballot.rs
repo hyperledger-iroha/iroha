@@ -9,45 +9,75 @@
 //! This module holds the V1 wire types, their pinned canonical encodings, and the public
 //! digests whose formulas need no proof-profile constant:
 //!
-//! - fixed-length values with raw codecs ([`Digest512`], [`CredentialCommitmentV1`],
-//!   [`NullifierV1`], ...) and the exact-length proofs ([`BallotProofBytesV1`],
-//!   [`RegistrationProofBytesV1`]);
-//! - the ballot and its envelope ([`AnonymousBallotV1`], [`AnonymousBallotEnvelopeV1`],
-//!   [`CanonicalAnonymousBallotEnvelopeV1`]), the stamp preimages (with the once-per-scope
-//!   [`EncodedBallotContextV1`]) and the compact corpus entry;
+//! - fixed-length values with raw codecs ([`Digest512`](crate::governance::anonymous_ballot::Digest512), [`CredentialCommitmentV1`](crate::governance::anonymous_ballot::CredentialCommitmentV1),
+//!   [`NullifierV1`](crate::governance::anonymous_ballot::NullifierV1), ...) and the exact-length proofs ([`BallotProofBytesV1`](crate::governance::anonymous_ballot::BallotProofBytesV1),
+//!   [`RegistrationProofBytesV1`](crate::governance::anonymous_ballot::RegistrationProofBytesV1));
+//! - the ballot and its envelope ([`AnonymousBallotV1`](crate::governance::anonymous_ballot::AnonymousBallotV1), [`AnonymousBallotEnvelopeV1`](crate::governance::anonymous_ballot::AnonymousBallotEnvelopeV1),
+//!   [`CanonicalAnonymousBallotEnvelopeV1`](crate::governance::anonymous_ballot::CanonicalAnonymousBallotEnvelopeV1)), the stamp preimages (with the once-per-scope
+//!   [`EncodedBallotContextV1`](crate::governance::anonymous_ballot::EncodedBallotContextV1)) and the compact corpus entry;
 //! - the sealed list, registration mapping, roster preimage and authenticated context;
 //! - the attempt policy frozen at admission from `gov.parliament_lifecycle` and
-//!   `gov.parliament_ballot` ([`FrozenParliamentAttemptPolicyV1`]) and the binding-body
-//!   ballot policies derived from it at the risk lock ([`FrozenBallotPolicyV1`]);
+//!   `gov.parliament_ballot` ([`FrozenParliamentAttemptPolicyV1`](crate::governance::anonymous_ballot::FrozenParliamentAttemptPolicyV1)) and the binding-body
+//!   ballot policies derived from it at the risk lock ([`FrozenBallotPolicyV1`](crate::governance::anonymous_ballot::FrozenBallotPolicyV1));
 //! - the closure record with its checked outcome arithmetic, the committed governance
 //!   block-start outputs with their anchors and the output partition, and the pass's
-//!   height-progress ticket ([`AdvanceToNativeSlotV1`]);
-//! - the qualification record and the release-controlled gate constant.
+//!   height-progress ticket ([`AdvanceToNativeSlotV1`](crate::governance::anonymous_ballot::AdvanceToNativeSlotV1));
+//! - the qualification record and the release-controlled gate constant;
+//! - the anonymous definition family (design §12.3): its identifiers
+//!   ([`anonymous_governance_attempt_id_v1`](crate::governance::anonymous_ballot::anonymous_governance_attempt_id_v1), [`anonymous_body_instance_id_v1`](crate::governance::anonymous_ballot::anonymous_body_instance_id_v1)), its
+//!   attempt-creation and transition payloads ([`CreateAnonymousParliamentAttemptV1`](crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1),
+//!   [`SubmitAnonymousParliamentTransitionV1`](crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1)), the certificate binding of an approved
+//!   ballot ([`AnonymousBallotCertificateBindingV1`](crate::governance::anonymous_ballot::AnonymousBallotCertificateBindingV1)) and the complete certificate with
+//!   its purpose ([`AnonymousGovernanceCertificateV1`](crate::governance::anonymous_ballot::AnonymousGovernanceCertificateV1));
+//! - the purpose of an attempt of the anonymous definition family
+//!   ([`ParliamentBallotPurposeV1`](crate::governance::anonymous_ballot::ParliamentBallotPurposeV1)) and what World keeps for it: the compact credential of
+//!   an accepted assignment and the board of a sealed body
+//!   ([`ParliamentCredentialRecordV1`](crate::governance::anonymous_ballot::ParliamentCredentialRecordV1), [`ParliamentBallotBoardRecordV1`](crate::governance::anonymous_ballot::ParliamentBallotBoardRecordV1)).
 //!
-//! [`framing`] implements `Frame`, SHA3-512 and the pinned `Enc`; [`digests`] implements
+//! [`framing`](crate::governance::anonymous_ballot::framing) implements `Frame`, SHA3-512 and the pinned `Enc`; [`digests`](crate::governance::anonymous_ballot::digests) implements
 //! the formulas of the integration decisions of 2026-10-18. The digests that bind the
 //! construction domain `P16` (`B`, `R`, `scope`, `policy_hash`, `D_reg`, `D_v`) belong to
 //! `iroha_parliament_ballot_proof`, which takes the `Enc` bytes produced here as its
 //! opaque inputs.
 //!
-//! **Nothing here is qualified.** [`PARLIAMENT_BALLOT_QUALIFICATION_V1`] is `None`, so
+//! **Nothing here is qualified.** [`PARLIAMENT_BALLOT_QUALIFICATION_V1`](crate::governance::anonymous_ballot::PARLIAMENT_BALLOT_QUALIFICATION_V1) is `None`, so
 //! binding production use stays disabled until the owner records qualification. Core
 //! wiring (the transaction entrypoint, the rejection reason, block-start outputs and their
 //! partition, chain parameters, the governance block-start pass, state tables and the gate)
 //! is a separate integration phase.
 
 mod ballot;
+mod board_record;
 mod bytes;
 mod candidate_testing;
+mod certificate;
 mod closure;
 mod context;
 pub mod digests;
 pub mod framing;
+mod governance_certificate;
+mod identity;
+mod instruction;
 mod outcome;
 mod output;
 mod policy;
 mod progress;
+mod purpose;
 mod qualification;
+mod registration_input;
+mod runtime_enactment;
+mod runtime_upgrade;
+pub use runtime_enactment::{
+    RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1, RUNTIME_ENACTMENT_RESULT_SERVICE_CLOSURE_V1,
+    RUNTIME_ENACTMENT_RESULT_SERVICE_V1, RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1,
+    RuntimeEnactmentReceiptErrorV1, RuntimeEnactmentReceiptV1, RuntimeEnactmentResultsErrorV1,
+    RuntimeEnactmentResultsV1,
+};
+pub use runtime_upgrade::{
+    AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
+};
+
+pub use self::registration_input::RegisterParliamentCredentialV1;
 
 pub(crate) use self::policy::check_body_size;
 pub use self::{
@@ -55,6 +85,10 @@ pub use self::{
         AdmissionStampV1, AnonymousBallotAuthorizationV1, AnonymousBallotCorpusEntryV1,
         AnonymousBallotEnvelopeV1, AnonymousBallotRejectionV1, AnonymousBallotV1, BallotChoiceV1,
         CanonicalAnonymousBallotEnvelopeV1,
+    },
+    board_record::{
+        BALLOT_BOARD_RECORD_MAX_BYTES_V1, BallotCastingClockV1, ParliamentBallotBoardRecordErrorV1,
+        ParliamentBallotBoardRecordV1, ParliamentCredentialRecordV1, ParliamentCredentialSourceV1,
     },
     bytes::{
         AdmissionNonceV1, BallotAuthorityBindingV1, BallotProofBytesV1, BallotScopeV1,
@@ -66,6 +100,7 @@ pub use self::{
         ParliamentCandidateTestingPolicyV1, authenticate_parliament_candidate_genesis_v1,
         parliament_candidate_testing_from_genesis_v1,
     },
+    certificate::{AnonymousBallotBindingErrorV1, AnonymousBallotCertificateBindingV1},
     closure::{BallotClosureErrorV1, BallotClosureRecordV1},
     context::{
         AnonymousParliamentRosterRootPreimageV1, AnonymousRosterBindingV1,
@@ -75,14 +110,32 @@ pub use self::{
     },
     digests::{AnonymousBallotCorpusErrorV1, EncodedBallotContextV1},
     framing::AnonymousBallotCodecErrorV1,
+    governance_certificate::{
+        AnonymousBodyResultV1, AnonymousGovernanceCertificateErrorV1,
+        AnonymousGovernanceCertificateV1, AnonymousParliamentBodyBindingV1,
+        AnonymousPublicFindingResultV1, AnonymousSealedBodyV1,
+        CheckedAnonymousGovernanceCertificateErrorV1, anonymous_execution_failure_root_v1,
+        anonymous_governance_certificate_id_v1, checked_anonymous_execution_failure_root_v1,
+        checked_anonymous_governance_certificate_id_v1,
+    },
+    identity::{
+        AnonymousGovernanceAttemptV1, anonymous_body_instance_id_v1,
+        anonymous_governance_attempt_id_v1, checked_anonymous_body_instance_id_v1,
+        checked_anonymous_governance_attempt_id_v1,
+    },
+    instruction::{
+        AnonymousClosePhaseEarlyV1, AnonymousParliamentTransitionV1,
+        CreateAnonymousParliamentAttemptV1, SubmitAnonymousParliamentTransitionV1,
+    },
     outcome::{BallotDecisionV1, BallotOutcomeV1, BallotTallyErrorV1, ParliamentDecisionRuleV1},
     output::{
         CASTING_CLOCK_ROW_MAX_BYTES_V1, CastingClockEstablishedV1, CastingOpenedV1,
         GOVERNANCE_START_OUTPUT_BYTES_V1, GOVERNANCE_START_OUTPUT_ROWS_V1,
-        GOVERNANCE_START_ROW_MAX_BYTES_V1, GOVERNANCE_START_ROWS_PER_ITEM_V1,
-        GovernanceBlockStartEventV1, GovernanceBlockStartOutputErrorV1,
-        GovernanceBlockStartOutputV1, GovernanceOutputAnchorV1, LIFECYCLE_RECEIPT_ROW_MAX_BYTES_V1,
-        SealedCredentialListPublishedV1,
+        GOVERNANCE_START_PRELUDE_ROWS_V1, GOVERNANCE_START_ROW_MAX_BYTES_V1,
+        GOVERNANCE_START_ROWS_PER_ITEM_V1, GovernanceBlockStartEventV1,
+        GovernanceBlockStartOutputErrorV1, GovernanceBlockStartOutputV1, GovernanceLifecycleItemV1,
+        GovernanceOutputAnchorV1, LIFECYCLE_RECEIPT_ROW_MAX_BYTES_V1, LifecycleAppliedV1,
+        LifecycleBoardDigestV1, NativeSlotAdvancedV1, SealedCredentialListPublishedV1,
     },
     policy::{
         BallotCapacityCommitmentV1, BodyDecisionModeV1, FrozenBallotPolicyErrorV1,
@@ -90,6 +143,10 @@ pub use self::{
         FrozenParliamentAttemptPolicyV1, FrozenSortitionPolicyV1, RequiredBodyPolicyV1,
     },
     progress::{AdvanceToNativeSlotErrorV1, AdvanceToNativeSlotV1},
+    purpose::{
+        ParliamentBallotPurposeErrorV1, ParliamentBallotPurposeV1, ParliamentNetworkBootstrapV1,
+        TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
+    },
     qualification::{
         BallotQualificationRecordV1, BallotSecurityContractV1, BallotSecurityTupleV1,
         BallotServiceContractV1, PARLIAMENT_BALLOT_QUALIFICATION_V1,
@@ -117,9 +174,29 @@ pub const ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1: usize = 262_144;
 /// reserves per anonymous input. The inner envelope keeps its own
 /// [`ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1`] cap.
 ///
-/// TODO: the Core integration enforces this cap on the `TransactionEntrypoint::AnonymousBallot`
-/// input frame when it adds the entrypoint.
+/// Core checks the complete frame of every `TransactionEntrypoint::AnonymousBallot` input
+/// against this cap when it accepts the entrypoint, at ingress and again in block execution
+/// ([`check_anonymous_ballot_entrypoint_wire_len_v1`]).
 pub const ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1: usize = 263_168;
+
+/// Check the length of one complete canonical anonymous-ballot transaction entrypoint
+/// frame, its per-input framing included, against `E_wire`.
+///
+/// # Errors
+/// [`AnonymousBallotCodecErrorV1::TooLarge`] above
+/// [`ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1`].
+pub const fn check_anonymous_ballot_entrypoint_wire_len_v1(
+    actual: usize,
+) -> Result<(), AnonymousBallotCodecErrorV1> {
+    if actual > ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 {
+        return Err(AnonymousBallotCodecErrorV1::TooLarge {
+            kind: "anonymous-ballot entrypoint wire",
+            actual,
+            max: ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1,
+        });
+    }
+    Ok(())
+}
 
 /// Largest canonical authenticated ballot context, `C_max`, which also bounds the
 /// sealed-list object it contains (design §3.3, integration decision 5).
@@ -392,6 +469,27 @@ mod tests {
         assert_eq!(
             ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 - ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1,
             1_024
+        );
+    }
+
+    #[test]
+    fn the_entrypoint_wire_check_admits_the_cap_and_refuses_one_byte_more() {
+        assert_eq!(
+            check_anonymous_ballot_entrypoint_wire_len_v1(
+                ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1
+            ),
+            Ok(())
+        );
+        assert_eq!(check_anonymous_ballot_entrypoint_wire_len_v1(0), Ok(()));
+        assert_eq!(
+            check_anonymous_ballot_entrypoint_wire_len_v1(
+                ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 + 1
+            ),
+            Err(AnonymousBallotCodecErrorV1::TooLarge {
+                kind: "anonymous-ballot entrypoint wire",
+                actual: 263_169,
+                max: 263_168,
+            })
         );
     }
 

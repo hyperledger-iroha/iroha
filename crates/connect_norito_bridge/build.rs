@@ -2,6 +2,21 @@
 
 fn main() {
     wallet_runtime_trust();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        let source = "src/kagemusha_wallet_ffi/apple_debit_key.m";
+        println!("cargo:rerun-if-changed={source}");
+        let mut apple = cc::Build::new();
+        if std::env::var_os("CARGO_FEATURE_SPARTAN_DEVICE_FIXTURE").is_some() {
+            apple.define("IROHA_SPARTAN_DEVICE_FIXTURE", None);
+        }
+        apple
+            .file(source)
+            .flag("-fobjc-arc")
+            .compile("kagemusha_apple_debit_key");
+        for framework in ["Security", "Foundation", "LocalAuthentication"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
     if matches!(
         std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
         Ok("android")
@@ -16,6 +31,7 @@ fn parse_wallet_runtime_trust(
     let (authority, value) = match (authority, value) {
         (None, None) => return Ok(None),
         (Some("bpng-taira-v7"), Some(value)) => ("BpngTairaV7", value),
+        (Some("boi-taira-v1"), Some(value)) => ("BoiTairaV1", value),
         (Some("cbsi-release-v1"), Some(value)) => ("CbsiReleaseV1", value),
         (Some("application-release-v1"), Some(value)) => ("ApplicationReleaseV1", value),
         _ => return Err("expected an exact application authority and public key pair"),
@@ -78,7 +94,12 @@ mod tests {
             "1".repeat(65),
             format!("{}\n", "1".repeat(64)),
         ] {
-            for authority in ["bpng-taira-v7", "cbsi-release-v1", "application-release-v1"] {
+            for authority in [
+                "bpng-taira-v7",
+                "boi-taira-v1",
+                "cbsi-release-v1",
+                "application-release-v1",
+            ] {
                 assert!(parse_wallet_runtime_trust(Some(authority), Some(&key)).is_err());
             }
         }
@@ -90,6 +111,7 @@ mod tests {
             .collect::<String>();
         for (authority, variant) in [
             ("bpng-taira-v7", "BpngTairaV7"),
+            ("boi-taira-v1", "BoiTairaV1"),
             ("cbsi-release-v1", "CbsiReleaseV1"),
             ("application-release-v1", "ApplicationReleaseV1"),
         ] {
@@ -103,13 +125,21 @@ mod tests {
     fn partial_unknown_or_normalized_authority_never_selects_a_profile() {
         let key = "1".repeat(64);
         assert!(parse_wallet_runtime_trust(None, Some(&key)).is_err());
-        for authority in ["bpng-taira-v7", "cbsi-release-v1", "application-release-v1"] {
+        for authority in [
+            "bpng-taira-v7",
+            "boi-taira-v1",
+            "cbsi-release-v1",
+            "application-release-v1",
+        ] {
             assert!(parse_wallet_runtime_trust(Some(authority), None).is_err());
         }
         for authority in [
             "",
             "bpng",
             "bpng-taira-v6",
+            "boi",
+            "BOI-TAIRA-V1",
+            "boi-taira-v1\n",
             "cbsi",
             "BPNG-TAIRA-V7",
             "bpng-taira-v7\n",

@@ -15,7 +15,7 @@ use crate::execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_e
 use crate::{
     smartcontracts::{
         Execute,
-        isi::domain::isi::{ensure_controller_policy, precheck_register_account},
+        isi::domain::isi::{ensure_account_controller_policy, precheck_register_account},
     },
     state::{StateTransaction, WorldReadOnly},
 };
@@ -127,7 +127,10 @@ pub fn classify_account(
     let registered = world.account(&account).is_ok();
     let reason = if escrow::is_escrow(world, &account) {
         Some(SccpBounceReasonV1::EscrowRecipient)
-    } else if ensure_controller_policy(account.controller(), policy).is_err() {
+    } else if ensure_account_controller_policy(world, &account, policy).is_err() {
+        // TODO(account-id cutover): a multisig or protocol recipient has no controller record,
+        // so this classifies it `InadmissibleController` from then on; replace it in the same
+        // change with the section 7.3 recipient rule (`specs/account_id_commitment.md`).
         Some(SccpBounceReasonV1::InadmissibleController)
     } else if !registered
         && precheck_register_account(
@@ -357,6 +360,40 @@ mod tests {
                 reason: SccpBounceReasonV1::InadmissibleController
             }
         );
+        // A multisig recipient is judged by its controller's members.
+        let member = |seed: u8, algorithm: iroha_crypto::Algorithm| {
+            let pair =
+                iroha_crypto::KeyPair::try_from_seed(vec![seed; 32], algorithm).expect("seed");
+            iroha_data_model::account::MultisigMember::new(pair.public_key().clone(), 1)
+                .expect("member")
+        };
+        let multisig = |members| {
+            AccountId::new_multisig(
+                iroha_data_model::account::MultisigPolicy::new(1, members).expect("policy"),
+            )
+        };
+        let mixed = multisig(vec![
+            member(5, iroha_crypto::Algorithm::Ed25519),
+            member(9, iroha_crypto::Algorithm::Secp256k1),
+        ]);
+        assert_eq!(
+            classify_account(&stx, mixed.clone()).unwrap(),
+            SccpRecipientClassV1::Uncreditable {
+                account: mixed,
+                reason: SccpBounceReasonV1::InadmissibleController
+            }
+        );
+        assert!(!matches!(
+            classify_account(
+                &stx,
+                multisig(vec![member(5, iroha_crypto::Algorithm::Ed25519)])
+            )
+            .unwrap(),
+            SccpRecipientClassV1::Uncreditable {
+                reason: SccpBounceReasonV1::InadmissibleController,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use crate::{
     ast::BinaryOp,
     compiler::{CompilerOptions, numeric_operands::with_publication},
-    encoding, instruction,
+    encoding,
     ir::{DataRefKind, Instr, Temp, WideNumericKind},
     metadata::ProgramMetadata,
     session::{CompileOutput, CompileRequest, CompilerSession},
@@ -24,7 +24,7 @@ fn compile(source: &str, retain_publication: bool) -> CompileOutput {
         // optimization; both sides keep their original exact frame geometry.
         let build = || {
             crate::regalloc::with_conservative_host_operands(|| {
-                CompilerSession::new(CompilerOptions::default())
+                CompilerSession::new(CompilerOptions::c10())
                     .build(CompileRequest {
                         source,
                         source_name: Some("numeric_operands.ko"),
@@ -45,10 +45,7 @@ fn publication_words(output: &CompileOutput) -> usize {
     let start = ProgramMetadata::parse(&output.artifact)
         .unwrap()
         .code_offset;
-    let publication = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-    );
+    let publication = encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV);
     output.artifact[start..]
         .as_chunks::<4>()
         .0

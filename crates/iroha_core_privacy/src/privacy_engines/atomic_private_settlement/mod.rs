@@ -14,7 +14,7 @@ pub mod test_fixtures;
 
 mod facade;
 mod relation;
-mod stark;
+pub(super) mod stark;
 mod wallet;
 
 pub use facade::{
@@ -33,20 +33,24 @@ pub use relation::{
 };
 #[cfg(test)]
 pub use wallet::AtomicPrivateSettlementBootstrapPlanV1;
+#[cfg(test)]
+pub(crate) use wallet::tests::funded_quotient_proof_fixture;
 pub use wallet::{
     ATOMIC_PRIVATE_SETTLEMENT_RESERVATION_MAX_BYTES_V1,
     ATOMIC_PRIVATE_SETTLEMENT_WALLET_BUNDLE_MAX_BYTES_V1,
-    AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementInputSecretV1,
-    AtomicPrivateSettlementPreparationErrorV1, AtomicPrivateSettlementPreparedLegV1,
-    AtomicPrivateSettlementPreparedProofV1, AtomicPrivateSettlementProvisionalBundleV1,
-    AtomicPrivateSettlementProvisionalLegInputV1, AtomicPrivateSettlementReservationInspectionV1,
-    AtomicPrivateSettlementWalletErrorV1, AtomicPrivateSettlementWalletInspectionV1,
+    AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementCapsuleFitErrorV1,
+    AtomicPrivateSettlementInputSecretV1, AtomicPrivateSettlementPreparationErrorV1,
+    AtomicPrivateSettlementPreparedLegV1, AtomicPrivateSettlementPreparedProofV1,
+    AtomicPrivateSettlementProvisionalBundleV1, AtomicPrivateSettlementProvisionalLegInputV1,
+    AtomicPrivateSettlementReservationInspectionV1, AtomicPrivateSettlementWalletErrorV1,
+    AtomicPrivateSettlementWalletInspectionV1, check_atomic_private_settlement_capsule_fit_v1,
     complete_atomic_private_settlement_prepared_leg_v1,
     consume_atomic_private_settlement_wallet_bundle_v1,
     decode_atomic_private_settlement_reservation_v1,
     derive_atomic_private_settlement_input_nullifiers_v1,
     encode_atomic_private_settlement_reservation_v1,
     finalize_atomic_private_settlement_provisional_bundle_v1,
+    inspect_atomic_private_settlement_authorized_leg_v1,
     inspect_atomic_private_settlement_wallet_bundle_v1,
     prepare_atomic_private_settlement_authorization_inputs_v1,
     prepare_atomic_private_settlement_funding_note_v1,

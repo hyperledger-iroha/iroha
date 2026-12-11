@@ -49,7 +49,9 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "parallel-stage1-rayon",
         ),
         "columnar": (),
-        "compression": (),
+        # Indexed signed-wire archives (`wire_archive`, compiled only with
+        # `compression`) train dictionaries through zstd's ZDICT API (#5691).
+        "compression": ("zstd/zdict_builder",),
         "crc-key-hash": (),
         "gpu-compression": ("compression", "dep:gpuzstd_metal"),
         "json": (),
@@ -78,10 +80,10 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "dep:w3f-bls",
             "dep:rand_chacha_03",
         ),
-        "consensus": ("rand", "bls"),
-        "ecc-batch": ("ed25519-dalek/batch",),
+        "consensus": ("rand", "bls", "ed25519-native", "ed25519-dalek/fast"),
+        "ecc-batch": ("ed25519-dalek/batch", "dep:strobe-rs"),
+        "ed25519-native": ("dep:graviola",),
         "gost": (
-            "dep:once_cell",
             "dep:num-bigint",
             "dep:num-traits",
             "dep:streebog",
@@ -89,16 +91,18 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "json": ("norito/json",),
         "node-crypto": ("application", "consensus", "gost", "sm", "rayon"),
-        "pqc": ("dep:soranet_pq",),
-        "rand": (),
+        # The batch API uses wire suites in every build. Only PQC builds enable the backend.
+        "pqc": ("soranet_pq/pqc", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"),
+        # Random key generation includes the backend of the default ML-DSA-65 signer.
+        "rand": ("pqc",),
         "rayon": ("dep:rayon",),
         "sm": (
             "sm-ccm",
             "dep:sm2",
             "dep:sm3",
             "dep:sm4",
-            "dep:rfc6979",
-            "dep:sm4_gcm",
+            "dep:ctr",
+            "dep:ghash",
             "sm-neon",
         ),
         "sm-ccm": (),
@@ -121,9 +125,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "iroha_core": {"default": ("node", "simd"),
  "runtime": ("json", "bls", "zk-ipa-native"),
- "node": ("runtime", "proofs-stark", "app_api", "gost", "sm", "telemetry", "zk-preverify"),
- "proofs-stark": ("zk-stark",),
- "proofs-full": ("proofs-stark", "zk-ipa-native"),
+ "node": ("runtime", "app_api", "gost", "sm", "telemetry", "zk-preverify"),
  "app_api": (),
  "bls": ("iroha_crypto/bls", "iroha_data_model/bls"),
  "expensive-telemetry": ("telemetry", "iroha_telemetry/metric-instrumentation"),
@@ -133,13 +135,10 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
  "telemetry": (),
  "simd": ("iroha_primitives/simd-accel", "iroha_core_privacy/simd"),
  "zk-ipa-native": (),
- "zk-preverify": ("iroha_core_zk/zk-preverify",),
- "zk-stark": ("iroha_core_zk/zk-stark", "iroha_core_privacy/zk-stark")},
+ "zk-preverify": ("iroha_core_zk/zk-preverify",)},
     "iroha_core_zk": {
         "dev-tools": (),
-        "default": ("proofs-stark", "zk-preverify"),
-        "proofs-stark": ("zk-stark",),
-        "zk-stark": ("dep:fastpq_prover",),
+        "default": ("zk-preverify",),
         "zk-preverify": (),
         "test-utils": (),
         "zk-tests": ("test-utils",),
@@ -156,14 +155,11 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "push",
             "telemetry",
             "schema",
-            "proofs-full",
             "ipa-commitment",
             "zk-verify-batch",
             "gost",
             "sm",
         ),
-        "proofs-stark": ("zk-stark",),
-        "proofs-full": ("proofs-stark",),
         "app_api": ("dep:kotodama_lang",),
         "app_api_https": (),
         "app_api_wss": ("dep:tokio-tungstenite",),
@@ -195,7 +191,6 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         "push": ("app_api", "reqwest/form"),
         "schema": ("iroha_schema", "iroha_schema_gen"),
         "transparent_api": ("iroha_data_model/transparent_api",),
-        "zk-stark": ("iroha_core/zk-stark",),
         "zk-verify-batch": ("dep:iroha_zkp_halo2", "app_api"),
     },
     "irohad_lib": {"default": ("daemon", "iroha_core/simd"),
@@ -239,7 +234,10 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         "default": ("tls-rustls-native-roots", "gost", "sm"),
         "gost": ("iroha_crypto/gost", "iroha_data_model/gost"),
         "sm": ("iroha_crypto/sm", "iroha_data_model/sm"),
+        # The direct rustls edge applies the workspace post-quantum key-exchange
+        # preference to reqwest's TLS client.
         "tls-rustls-native-roots": (
+            "dep:rustls",
             "reqwest/rustls",
             "tokio-tungstenite/rustls-tls-native-roots",
             "tungstenite/rustls-tls-native-roots",
@@ -268,6 +266,8 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "dep:time",
             "dep:tokio",
             "dep:tokio-tungstenite",
+            # The workspace post-quantum key-exchange preference for the collector's TLS.
+            "dep:rustls",
             "dep:url",
             "tokio/fs",
             "tokio/io-util",
@@ -312,7 +312,6 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         "full": (
             "model-primitives",
             "dep:halo2curves",
-            "dep:once_cell",
             "dep:fastpq_isi",
             "dep:iroha_fhe",
             "dep:zeroize",
@@ -336,14 +335,13 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "dag-recovery-verify",
             "expensive-telemetry"),
  "external-software-signer-bin": ("daemon",),
- "dev-tools": ("daemon", "zk-stark", "irohad_lib/dev-tools"),
+ "dev-tools": ("daemon", "irohad_lib/dev-tools"),
  "accel-metal": ("fastpq-gpu", "irohad_lib/accel-metal"),
  "accel-cuda": ("fastpq-gpu", "irohad_lib/accel-cuda"),
  "test-network-private-settlement-route-control": ("irohad_lib/test-network-private-settlement-route-control",),
  "test-network-parliament-signers": ("irohad_lib/test-network-parliament-signers",),
  "test-network-disposable-broker": ("daemon", "irohad_lib/test-network-disposable-broker"),
  "fastpq-gpu": ("irohad_lib/fastpq-gpu",),
- "zk-stark": ("irohad_lib/zk-stark",),
  "sm": ("irohad_lib/sm",),
  "gost": ("irohad_lib/gost",),
  "sm-ffi-openssl": ("sm", "irohad_lib/sm-ffi-openssl"),
@@ -361,11 +359,11 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
  "offline-visual-codecs": ("iroha_cli_lib/offline-visual-codecs",),
  "dev-tools": ("cli",),
  "cli_integration_harness": ("iroha_cli_lib/cli_integration_harness",)},
-    "iroha_core_privacy": {"default": ("zk-stark", "simd"),
- "zk-stark": (),
- # SHA3 0.12 dispatches hardware kernels automatically and retains software parity.
- "simd": (),
- "privacy-release-evidence": ("zk-stark", "iroha_data_model/privacy-exact12-conformance"),
+    "iroha_core_privacy": {"default": ("simd",),
+ # SHA3 0.12 dispatches hardware kernels automatically and retains software parity;
+ # `simd` also selects FASTPQ's paired NEON/SSE2 Keccak lanes (scalar elsewhere).
+ "simd": ("fastpq_prover/simd",),
+ "privacy-release-evidence": ("iroha_data_model/privacy-exact12-conformance",),
  "test-utils": ("dep:rand_chacha",)},
     "iroha_core_timed_ovn": {"test-utils": ("dep:rand",), "default": ()},
 }
@@ -441,6 +439,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
         "bench",
         "dev-tools",
         "fault_injection",
+        "identity-probe",
         "mutation-testing",
         "test-fixtures",
         "trybuild-tests",
@@ -455,7 +454,6 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "mutation-testing",
  "privacy-release-evidence",
  "profiling",
- "proofs-full",
  "quic",
  "sm-ffi-openssl",
  "state-commitment-prototypes",
@@ -471,6 +469,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
     ),
     "iroha_torii": (
         "bench",
+        "iso-native-payment-verifier",
         "mutation-testing",
         "profiling",
         "test-fixtures",
@@ -491,8 +490,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "telegram-alerts",
  "test-network-disposable-broker",
  "test-network-parliament-signers",
- "test-network-private-settlement-route-control",
- "zk-stark"),
+ "test-network-private-settlement-route-control"),
     "iroha_cli_lib": ("cli_integration_harness",),
     "iroha": (
         "mutation-testing",
@@ -521,7 +519,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
     "iroha_kagami": ("dev-tools",),
     "iroha_zkp_halo2": ("bench", "schema-structural"),
 
-    "irohad": ("accel-cuda", "accel-metal", "beep", "dev-telemetry", "dev-tools", "external-software-signer-bin", "fastpq-gpu", "profiling-endpoint", "sm-ffi-openssl", "telegram-alerts", "test-network-disposable-broker", "test-network-parliament-signers", "test-network-private-settlement-route-control", "zk-stark"),
+    "irohad": ("accel-cuda", "accel-metal", "beep", "dev-telemetry", "dev-tools", "external-software-signer-bin", "fastpq-gpu", "profiling-endpoint", "sm-ffi-openssl", "telegram-alerts", "test-network-disposable-broker", "test-network-parliament-signers", "test-network-private-settlement-route-control"),
     "iroha_cli": ("cli_integration_harness", "dev-tools"),
     "iroha_core_privacy": ("fastpq-replay-measurement", "privacy-release-evidence", "test-utils"),
     "iroha_core_timed_ovn": ("test-utils",),
@@ -541,6 +539,101 @@ NONSHIPPING_EXPLICIT_OPT_IN_DEPENDENCY_ALLOWLIST: tuple[
     ("xtask", "norito", "bench-internal"),
 )
 
+# A `[features]` entry that forwards a dependency's explicit opt-in
+# (`crate/feature` or `crate?/feature`) selects that opt-in through every
+# non-dev declaration of the dependency whenever the forwarding feature is on.
+# Explicit opt-ins otherwise reach a dependency only through dev-dependency
+# edges, so such a forward through a dependency that any non-dev table
+# declares is refused unless it is a row of one of the two lists below:
+# (consumer package, consumer feature, forwarded member). Both lists hold the
+# forwards present when this rule was introduced, sorted into the two lists by
+# the class of the consumer feature; the rows were recorded, not reviewed one
+# by one, and adding a row to either list is a review decision. Forwards to
+# dependencies declared only in dev-dependency tables need no row.
+#
+# Recorded when the rule was introduced; each forwards from a feature that is
+# itself an explicit opt-in of the consumer (``EXPLICIT_OPT_IN_FEATURES``), so
+# the forwarded opt-in is on only in a build that already opted in. A row
+# whose consumer feature is not such an opt-in is refused.
+EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
+    ("iroha", "test-fixtures", "iroha_data_model/test-fixtures"),
+    ("iroha_cli", "cli_integration_harness", "iroha_cli_lib/cli_integration_harness"),
+    ("iroha_config", "sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"),
+    ("iroha_core", "iroha-core-tests", "iroha_core_privacy/test-utils"),
+    ("iroha_core", "iroha-core-tests", "iroha_core_timed_ovn/test-utils"),
+    ("iroha_core", "iroha-core-tests", "iroha_core_zk/test-utils"),
+    ("iroha_core", "kagemusha-simulator", "iroha_core_zk/kagemusha-simulator"),
+    ("iroha_core", "privacy-release-evidence", "iroha_core_privacy/privacy-release-evidence"),
+    ("iroha_core", "sm-ffi-openssl", "iroha_config/sm-ffi-openssl"),
+    ("iroha_core", "sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"),
+    ("iroha_core", "zk-tests", "iroha_core_zk/zk-tests"),
+    ("iroha_genesis", "sm-ffi-openssl", "iroha_config/sm-ffi-openssl"),
+    ("iroha_genesis", "sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"),
+    ("iroha_torii", "test-fixtures", "iroha_core/iroha-core-tests"),
+    ("iroha_torii", "test-network-private-settlement-route-control", "iroha_core/test-network-private-settlement-evidence"),
+    ("iroha_torii", "zk-proof-tags", "iroha_core/zk-proof-tags"),
+    ("iroha_torii", "zk-tests", "iroha_core/zk-tests"),
+    ("iroha_zkp_halo2", "schema-structural", "norito/schema-structural"),
+    ("irohad", "accel-cuda", "irohad_lib/accel-cuda"),
+    ("irohad", "accel-metal", "irohad_lib/accel-metal"),
+    ("irohad", "beep", "irohad_lib/beep"),
+    ("irohad", "dev-telemetry", "irohad_lib/dev-telemetry"),
+    ("irohad", "dev-tools", "irohad_lib/dev-tools"),
+    ("irohad", "fastpq-gpu", "irohad_lib/fastpq-gpu"),
+    ("irohad", "profiling-endpoint", "irohad_lib/profiling-endpoint"),
+    ("irohad", "sm-ffi-openssl", "irohad_lib/sm-ffi-openssl"),
+    ("irohad", "telegram-alerts", "irohad_lib/telegram-alerts"),
+    ("irohad", "test-network-disposable-broker", "irohad_lib/test-network-disposable-broker"),
+    ("irohad", "test-network-parliament-signers", "irohad_lib/test-network-parliament-signers"),
+    ("irohad", "test-network-private-settlement-route-control", "irohad_lib/test-network-private-settlement-route-control"),
+    ("irohad_lib", "accel-cuda", "iroha_core/cuda"),
+    ("irohad_lib", "accel-cuda", "norito/codec-gpu-cuda"),
+    ("irohad_lib", "accel-metal", "norito/codec-gpu-metal"),
+    ("irohad_lib", "beep", "ivm/beep"),
+    ("irohad_lib", "dev-telemetry", "iroha_telemetry/dev-telemetry"),
+    ("irohad_lib", "fastpq-gpu", "iroha_core/fastpq-gpu"),
+    ("irohad_lib", "profiling-endpoint", "iroha_torii/profiling"),
+    ("irohad_lib", "sm-ffi-openssl", "iroha_config/sm-ffi-openssl"),
+    ("irohad_lib", "sm-ffi-openssl", "iroha_core/sm-ffi-openssl"),
+    ("irohad_lib", "sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"),
+    ("irohad_lib", "sm-ffi-openssl", "iroha_genesis/sm-ffi-openssl"),
+    ("irohad_lib", "telegram-alerts", "iroha_telemetry/telegram"),
+    ("irohad_lib", "test-network-parliament-signers", "iroha_core/test-network-parliament-signers"),
+    ("irohad_lib", "test-network-private-settlement-route-control", "iroha_torii/test-network-private-settlement-route-control"),
+)
+
+# Recorded when the rule was introduced; each forwards from a feature outside
+# the local `default` closure of a consumer that this script does not classify
+# (no ``EXPECTED_FEATURES`` entry), so the script cannot tell whether the
+# forwarding feature ships. When the rule was introduced no workspace package
+# selected any of these consumer features except through a dev-dependency
+# edge or an explicit opt-in. A row whose consumer becomes classified (move it
+# to the list above if its feature is an explicit opt-in) or whose feature
+# becomes reachable from `default` is refused.
+EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS: tuple[tuple[str, str, str], ...] = (
+    ("integration_tests", "atomic-private-settlement-release", "iroha/test-network-private-settlement-evidence"),
+    ("integration_tests", "fault_injection", "iroha_data_model/fault_injection"),
+    ("iroha_musubi_service", "tls-native", "iroha/tls-native"),
+    ("iroha_musubi_service", "tls-native-vendored", "iroha/tls-native-vendored"),
+    ("iroha_musubi_service", "tls-rustls-webpki-roots", "iroha/tls-rustls-webpki-roots"),
+    ("iroha_sccp", "test-fixtures", "iroha_data_model/test-fixtures"),
+    ("iroha_storage_client", "tls-native", "iroha/tls-native"),
+    ("iroha_storage_client", "tls-native-vendored", "iroha/tls-native-vendored"),
+    ("iroha_storage_client", "tls-rustls-webpki-roots", "iroha/tls-rustls-webpki-roots"),
+    ("xtask", "dev-tools", "iroha_torii/test-fixtures"),
+)
+
+# Cargo still reads the deprecated underscore spellings of these tables in
+# manifests of editions before 2024, so they are walked and classified too.
+DEPENDENCY_SECTIONS = (
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+)
+DEV_DEPENDENCY_SECTIONS = frozenset({"dev-dependencies", "dev_dependencies"})
+
 
 def _load_toml(path: Path) -> dict[str, Any]:
     with path.open("rb") as source:
@@ -548,7 +641,7 @@ def _load_toml(path: Path) -> dict[str, Any]:
 
 
 def _dependency_tables(document: dict[str, Any]) -> Iterable[tuple[str, dict[str, Any]]]:
-    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+    for section in DEPENDENCY_SECTIONS:
         table = document.get(section)
         if isinstance(table, dict):
             yield section, table
@@ -559,10 +652,16 @@ def _dependency_tables(document: dict[str, Any]) -> Iterable[tuple[str, dict[str
     for target_name, target in targets.items():
         if not isinstance(target, dict):
             continue
-        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        for section in DEPENDENCY_SECTIONS:
             table = target.get(section)
             if isinstance(table, dict):
                 yield f"target.{target_name}.{section}", table
+
+
+def _is_dev_dependency_section(section: str) -> bool:
+    """Return whether a `_dependency_tables` section names a dev-dependency table."""
+
+    return section.rsplit(".", 1)[-1] in DEV_DEPENDENCY_SECTIONS
 
 
 def cargo_visible_features(document: dict[str, Any]) -> dict[str, tuple[str, ...]]:
@@ -761,7 +860,7 @@ def _non_dev_explicit_opt_in_dependency_selections(
 
     selections: list[tuple[str, str, str, str]] = []
     for section, dependencies in _dependency_tables(document):
-        if section.rsplit(".", 1)[-1] == "dev-dependencies":
+        if _is_dev_dependency_section(section):
             continue
         for dependency, specification in dependencies.items():
             target_package, selected_features = _dependency_target_and_features(
@@ -773,6 +872,82 @@ def _non_dev_explicit_opt_in_dependency_selections(
             for feature in sorted(selected_features & frozenset(opt_ins)):
                 selections.append((section, dependency, target_package, feature))
     return tuple(selections)
+
+
+def _explicit_opt_in_feature_forwards(
+    document: dict[str, Any], workspace_dependencies: dict[str, Any]
+) -> tuple[tuple[str, str, str, str, str], ...]:
+    """Return `[features]` forwards of explicit opt-ins through non-dev dependencies.
+
+    Rows contain the consumer feature, the forwarded member, the local
+    dependency key, the resolved package, and the forwarded opt-in feature.
+    Weak forwards (`crate?/feature`) count: they select the opt-in whenever the
+    optional dependency is on. A dependency key declared only in dev-dependency
+    tables is not a non-dev edge, so forwards to it are not returned.
+    """
+
+    non_dev_packages: dict[str, str] = {}
+    for section, dependencies in _dependency_tables(document):
+        if _is_dev_dependency_section(section):
+            continue
+        for dependency, specification in dependencies.items():
+            non_dev_packages[dependency] = _dependency_target_and_features(
+                dependency, specification, workspace_dependencies
+            )[0]
+
+    raw_features = document.get("features", {})
+    if not isinstance(raw_features, dict):
+        return ()
+    forwards: list[tuple[str, str, str, str, str]] = []
+    for feature, members in raw_features.items():
+        if not isinstance(members, list):
+            continue
+        for member in members:
+            if not isinstance(member, str) or member.startswith("dep:"):
+                continue
+            dependency, separator, dependency_feature = member.partition("/")
+            if not separator:
+                continue
+            dependency = dependency.removesuffix("?")
+            target_package = non_dev_packages.get(dependency)
+            if target_package is None:
+                continue
+            if dependency_feature in EXPLICIT_OPT_IN_FEATURES.get(target_package, ()):
+                forwards.append(
+                    (feature, member, dependency, target_package, dependency_feature)
+                )
+    return tuple(sorted(forwards))
+
+
+def _unclassified_forward_errors(
+    document: dict[str, Any],
+    manifest_path: Path,
+    package_name: str,
+    feature: str,
+    member: str,
+) -> list[str]:
+    """Check that an existing unclassified non-default forward is still that."""
+
+    listed = (
+        f"{manifest_path}: package `{package_name}` feature `{feature}` forwards "
+        f"`{member}` and is listed as an existing unclassified non-default forward"
+    )
+    if package_name in EXPECTED_FEATURES:
+        return [
+            f"{listed}, but this script classifies `{package_name}`; move the row "
+            "to the opt-in-to-opt-in list if the feature is an explicit opt-in, "
+            "otherwise select the opt-in from a dev-dependency edge"
+        ]
+    try:
+        default_closure = local_default_feature_closure(cargo_visible_features(document))
+    except ValueError as error:
+        return [f"{manifest_path}: {error}"]
+    if feature in default_closure:
+        return [
+            f"{listed}, but `{feature}` is reachable from the local `default` of "
+            f"`{package_name}`"
+        ]
+    return []
 
 
 # These are protocol owners even when all optional model features are disabled.
@@ -878,6 +1053,32 @@ def _check_mandatory_core_backends(
     return errors
 
 
+def _check_mandatory_stark_field_dependency(
+    document: dict[str, Any], manifest_path: Path
+) -> list[str]:
+    """Keep the native STARK/FRI verifier's field codec in every build.
+
+    STARK verification is a consensus verifier and has no Cargo feature, so
+    `fastpq_prover` is a mandatory normal dependency of `iroha_core_zk`: an
+    optional row would make the verifier a build option again.
+    """
+
+    dependencies = document.get("dependencies", {})
+    specification = (
+        dependencies.get("fastpq_prover") if isinstance(dependencies, dict) else None
+    )
+    if (
+        not isinstance(specification, dict)
+        or specification.get("optional", False) is not False
+        or specification.get("package", "fastpq_prover") != "fastpq_prover"
+    ):
+        return [
+            f"{manifest_path}: STARK field dependency `fastpq_prover` must be "
+            "a non-optional normal dependency"
+        ]
+    return []
+
+
 def _check_mandatory_daemon_cuda(document: dict[str, Any], manifest_path: Path) -> list[str]:
     """Keep daemon CUDA on the single mandatory Linux/Windows dependency row."""
     scope = 'cfg(any(target_os = "linux", target_os = "windows"))'
@@ -909,17 +1110,7 @@ def _check_expected_features(
     if package_name == "iroha_cli_lib":
         errors.extend(_check_mandatory_cli_runtime_dependencies(document, manifest_path))
     if package_name == "iroha_core_zk":
-        dependencies = document.get("dependencies", {})
-        specification = (
-            dependencies.get("fastpq_prover")
-            if isinstance(dependencies, dict)
-            else None
-        )
-        if not isinstance(specification, dict) or specification.get("optional") is not True:
-            errors.append(
-                f"{manifest_path}: STARK field dependency `fastpq_prover` must be "
-                "an optional normal dependency enabled by `zk-stark`"
-            )
+        errors.extend(_check_mandatory_stark_field_dependency(document, manifest_path))
     try:
         actual_features = cargo_visible_features(document)
     except ValueError as error:
@@ -1024,7 +1215,7 @@ def _check_model_storage_boundary(
         graph[package] = {
             _dependency_target_and_features(name, spec, workspace_dependencies)[0]
             for section, dependencies in _dependency_tables(document)
-            if section.rsplit(".", 1)[-1] != "dev-dependencies"
+            if not _is_dev_dependency_section(section)
             for name, spec in dependencies.items()
         }
     errors: list[str] = []
@@ -1119,6 +1310,29 @@ def check_repository(root: Path) -> list[str]:
             continue
         valid_allowlist.add((consumer, dependency, feature))
 
+    forward_lists = (
+        ("existing opt-in-to-opt-in forward", EXISTING_OPT_IN_TO_OPT_IN_FORWARDS),
+        (
+            "existing unclassified non-default forward",
+            EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS,
+        ),
+    )
+    for label, rows in forward_lists:
+        if tuple(sorted(set(rows))) != rows:
+            errors.append(
+                f"{root_manifest_path}: {label} list must be sorted and contain "
+                "no duplicates"
+            )
+    for consumer, feature, member in sorted(
+        set(EXISTING_OPT_IN_TO_OPT_IN_FORWARDS)
+        & set(EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS)
+    ):
+        errors.append(
+            f"{root_manifest_path}: forward `{consumer}` feature `{feature}` -> "
+            f"`{member}` is in both existing forward lists"
+        )
+    observed_forwards: set[tuple[str, str, str]] = set()
+
     model_boundary_documents: dict[str, dict[str, Any]] = {}
     workspace_package_names: set[str] = set()
     observed_allowlist_entries: set[tuple[str, str, str]] = set()
@@ -1148,6 +1362,45 @@ def check_repository(root: Path) -> list[str]:
                     f"dependency `{dependency_key}`{alias} selects explicit opt-in "
                     f"feature `{feature}` from a non-dev dependency declaration"
                 )
+            for (
+                feature,
+                member,
+                dependency_key,
+                target_package,
+                dependency_feature,
+            ) in _explicit_opt_in_feature_forwards(document, workspace_dependencies):
+                entry = (package_name, feature, member)
+                if entry in EXISTING_OPT_IN_TO_OPT_IN_FORWARDS:
+                    observed_forwards.add(entry)
+                    if feature not in EXPLICIT_OPT_IN_FEATURES.get(package_name, ()):
+                        errors.append(
+                            f"{manifest_path}: package `{package_name}` feature "
+                            f"`{feature}` forwards `{member}` and is listed as an "
+                            "existing opt-in-to-opt-in forward, but "
+                            f"`{feature}` is not an explicit opt-in of "
+                            f"`{package_name}`"
+                        )
+                    continue
+                if entry in EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS:
+                    observed_forwards.add(entry)
+                    errors.extend(
+                        _unclassified_forward_errors(
+                            document, manifest_path, package_name, feature, member
+                        )
+                    )
+                    continue
+                alias = (
+                    ""
+                    if dependency_key == target_package
+                    else f" (package `{target_package}`)"
+                )
+                errors.append(
+                    f"{manifest_path}: package `{package_name}` feature `{feature}` "
+                    f"forwards `{member}`, explicit opt-in feature "
+                    f"`{dependency_feature}` of dependency `{dependency_key}`{alias}, "
+                    "through a non-dev dependency declaration; select it from a "
+                    "dev-dependency edge instead"
+                )
         errors.extend(_check_expected_features(document, manifest_path))
         for section, dependencies in _dependency_tables(document):
             for dependency in sorted(FOUNDATIONAL_DEPENDENCIES & dependencies.keys()):
@@ -1172,6 +1425,16 @@ def check_repository(root: Path) -> list[str]:
             f"allowlist entry `{consumer} -> {dependency}/{feature}` is not selected "
             "by a non-dev workspace dependency declaration"
         )
+
+    for label, rows in forward_lists:
+        for consumer, feature, member in sorted(set(rows) - observed_forwards):
+            if consumer not in workspace_package_names:
+                continue
+            errors.append(
+                f"{root_manifest_path}: stale {label} `{consumer}` feature "
+                f"`{feature}` -> `{member}` is no longer a forward of an explicit "
+                "opt-in through a non-dev dependency declaration"
+            )
 
     return errors
 

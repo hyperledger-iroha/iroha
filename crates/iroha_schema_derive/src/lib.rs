@@ -3,14 +3,12 @@
 // darling-generated code triggers these lints
 #![allow(clippy::needless_continue)]
 #![allow(clippy::option_if_let_else)]
-iroha_derive::define_emitter_ext!();
 mod rename;
 mod trait_bounds;
 use crate::rename::RenameRule;
 use darling::{FromAttributes, FromDeriveInput, FromField, FromMeta, FromVariant, ast::Style};
-use manyhow::{Emitter, Result, ToTokensError, emit, manyhow};
 use proc_macro2::{Span, TokenStream};
-use quote::{ToTokens, quote};
+use quote::quote;
 use syn::parse_quote;
 fn add_bounds_to_all_generic_parameters(generics: &mut syn::Generics, bound: &syn::Path) {
     let generic_type_parameters = generics
@@ -24,29 +22,40 @@ fn add_bounds_to_all_generic_parameters(generics: &mut syn::Generics, bound: &sy
         }
     }
 }
+fn emit_schema_error(errors: &mut TokenStream, message: impl std::fmt::Display) {
+    errors.extend(syn::Error::new(Span::call_site(), message).into_compile_error());
+}
 fn override_where_clause(
-    emitter: &mut Emitter,
+    errors: &mut TokenStream,
     where_clause: Option<&syn::WhereClause>,
     bounds: Option<&String>,
 ) -> Option<syn::WhereClause> {
-    bounds
-        .and_then(|bounds| emitter.handle(syn::parse_str(&format!("where {bounds}"))))
-        .unwrap_or_else(|| where_clause.cloned())
+    if let Some(bounds) = bounds {
+        match syn::parse_str(&format!("where {bounds}")) {
+            Ok(parsed) => return Some(parsed),
+            Err(error) => errors.extend(error.into_compile_error()),
+        }
+    }
+    where_clause.cloned()
 }
 /// Derive `iroha_schema::TypeId`
 ///
 /// Check out `iroha_schema` documentation
-#[manyhow]
 #[proc_macro_derive(TypeId, attributes(type_id))]
-pub fn type_id_derive(input: TokenStream) -> Result<TokenStream> {
-    let mut input = syn::parse2(input)?;
-    Ok(impl_type_id(&mut input))
+pub fn type_id_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let mut input = syn::parse_macro_input!(input as syn::DeriveInput);
+    impl_type_id(&mut input).into()
 }
 fn impl_type_id(input: &mut syn::DeriveInput) -> TokenStream {
     let name = &input.ident;
     // Unlike IntoSchema, `TypeId` bounds are required only on the generic type parameters, as in the standard "dumb" algorithm
     // The schema of the fields are irrelevant here, as we only need the names of the parameters
-    add_bounds_to_all_generic_parameters(&mut input.generics, &parse_quote!(iroha_schema::TypeId));
+    if input.generics.type_params().next().is_some() {
+        add_bounds_to_all_generic_parameters(
+            &mut input.generics,
+            &parse_quote!(iroha_schema::TypeId),
+        );
+    }
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let type_id_body = trait_body(name, &input.generics, true);
     quote! {
@@ -438,65 +447,62 @@ struct CodegenField {
 ///
 /// - If found invalid `transparent` attribute
 /// - If it's impossible to infer the type for transparent attribute
-#[manyhow]
 #[proc_macro_derive(IntoSchema, attributes(schema, codec, norito))]
-pub fn schema_derive(input: TokenStream) -> TokenStream {
-    let original_input = input.clone();
-    let mut emitter = Emitter::new();
-    let Some(input) = emitter.handle(syn::parse2::<syn::DeriveInput>(input)) else {
-        return emitter.finish_token_stream();
+pub fn schema_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let mut declaration = syn::parse_macro_input!(input as syn::DeriveInput);
+    let mut input = match IntoSchemaInput::from_derive_input(&declaration) {
+        Ok(input) => input,
+        Err(error) => return error.write_errors().into(),
     };
-    let Some(mut input) =
-        emitter.handle(darling_result(IntoSchemaInput::from_derive_input(&input)))
-    else {
-        return emitter.finish_token_stream();
-    };
-    // first of all, `IntoSchema` impls are required for all generic type parameters to be able to call `type_name` on them
-    add_bounds_to_all_generic_parameters(
-        &mut input.generics,
-        &parse_quote!(iroha_schema::IntoSchema),
-    );
-    // add trait bounds on field types using the same algorithm that the Norito codec uses
-    trait_bounds::add(
-        &input.ident,
-        &mut input.generics,
-        &input.data,
-        &syn::parse_quote!(iroha_schema::IntoSchema),
-        None,
-        false,
-        &syn::parse_quote!(iroha_schema),
-    );
-    let impl_type_id = impl_type_id(&mut syn::parse2(original_input).unwrap());
+    let mut errors = TokenStream::new();
+    if input.generics.type_params().next().is_some() {
+        let bound = parse_quote!(iroha_schema::IntoSchema);
+        // Type names need bounds on the parameters themselves. Field schemas may
+        // need additional bounds, for example on an associated type.
+        add_bounds_to_all_generic_parameters(&mut input.generics, &bound);
+        trait_bounds::add(
+            &input.ident,
+            &mut input.generics,
+            &input.data,
+            &bound,
+            None,
+            false,
+            &parse_quote!(iroha_schema),
+        );
+    }
+    let impl_type_id = impl_type_id(&mut declaration);
     let impl_schema = match &input.schema_attrs.transparent {
         Transparent::NotTransparent => {
-            impl_into_schema(&mut emitter, &input, input.schema_attrs.bounds.as_ref())
+            impl_into_schema(&mut errors, &input, input.schema_attrs.bounds.as_ref())
         }
         Transparent::Transparent(transparent_type) => {
             let transparent_type = transparent_type
                 .clone()
-                .unwrap_or_else(|| infer_transparent_type(&input.data, &mut emitter));
+                .unwrap_or_else(|| infer_transparent_type(&input.data, &mut errors));
             impl_transparent_into_schema(
-                &mut emitter,
+                &mut errors,
                 &input,
                 &transparent_type,
                 input.schema_attrs.bounds.as_ref(),
             )
         }
     };
-    emitter.finish_token_stream_with(quote! {
+    quote! {
         #impl_type_id
         #impl_schema
-    })
+        #errors
+    }
+    .into()
 }
 fn impl_transparent_into_schema(
-    emitter: &mut Emitter,
+    errors: &mut TokenStream,
     input: &IntoSchemaInput,
     transparent_type: &syn::Type,
     bounds: Option<&String>,
 ) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let name = &input.ident;
-    let where_clause = override_where_clause(emitter, where_clause, bounds);
+    let where_clause = override_where_clause(errors, where_clause, bounds);
     quote! {
         impl #impl_generics iroha_schema::IntoSchema for #name #ty_generics #where_clause {
             fn update_schema_map(map: &mut iroha_schema::MetaMap) {
@@ -516,7 +522,7 @@ fn impl_transparent_into_schema(
     }
 }
 fn impl_into_schema(
-    emitter: &mut Emitter,
+    errors: &mut TokenStream,
     input: &IntoSchemaInput,
     bounds: Option<&String>,
 ) -> TokenStream {
@@ -524,11 +530,11 @@ fn impl_into_schema(
     let type_name_body = trait_body(name, &input.generics, false);
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let discriminants = match &input.data {
-        IntoSchemaData::Enum(variants) => enum_variant_indices(emitter, variants),
+        IntoSchemaData::Enum(variants) => enum_variant_indices(errors, variants),
         IntoSchemaData::Struct(_) => Vec::new(),
     };
     let metadata = metadata(&input.data, &input.norito_attrs, &discriminants);
-    let where_clause = override_where_clause(emitter, where_clause, bounds);
+    let where_clause = override_where_clause(errors, where_clause, bounds);
     let payloads = enum_payload_impls(input, where_clause.as_ref(), &discriminants);
     quote! {
         #payloads
@@ -542,35 +548,26 @@ fn impl_into_schema(
         }
     }
 }
-fn infer_transparent_type(input: &IntoSchemaData, emitter: &mut Emitter) -> syn::Type {
+fn infer_transparent_type(input: &IntoSchemaData, errors: &mut TokenStream) -> syn::Type {
     const TRY_MESSAGE: &str =
         "try to specify it explicitly using #[schema(transparent = \"Type\")]";
+    let mut reject = |reason: &str| {
+        emit_schema_error(errors, format_args!("{reason}, {TRY_MESSAGE}"));
+        parse_quote!(())
+    };
     match input {
         IntoSchemaData::Enum(variants) => {
             if variants.len() != 1 {
-                emit!(
-                    emitter,
-                    "Enums with only one variant support transparent type inference, {}",
-                    TRY_MESSAGE
-                );
-                return parse_quote!(());
+                return reject("Enums with only one variant support transparent type inference");
             }
             let variant = variants.iter().next().unwrap();
             if variant.fields.style != Style::Tuple {
-                emit!(
-                    emitter,
-                    "Only unnamed fields are supported for transparent type inference, {}",
-                    TRY_MESSAGE,
-                );
-                return parse_quote!(());
+                return reject("Only unnamed fields are supported for transparent type inference");
             }
             if variant.fields.len() != 1 {
-                emit!(
-                    emitter,
-                    "Enums with only one unnamed field support transparent type inference, {}",
-                    TRY_MESSAGE,
+                return reject(
+                    "Enums with only one unnamed field support transparent type inference",
                 );
-                return parse_quote!(());
             }
             let field = variant.fields.iter().next().unwrap();
             field.ty.clone()
@@ -581,12 +578,9 @@ fn infer_transparent_type(input: &IntoSchemaData, emitter: &mut Emitter) -> syn:
             ..
         }) => {
             if fields.len() != 1 {
-                emit!(
-                    emitter,
-                    "Structs with only one named field support transparent type inference, {}",
-                    TRY_MESSAGE
+                return reject(
+                    "Structs with only one named field support transparent type inference",
                 );
-                return parse_quote!(());
             }
             let field = fields.iter().next().expect("Checked via `len`");
             field.ty.clone()
@@ -597,26 +591,16 @@ fn infer_transparent_type(input: &IntoSchemaData, emitter: &mut Emitter) -> syn:
             ..
         }) => {
             if fields.len() != 1 {
-                emit!(
-                    emitter,
-                    "Structs with only one unnamed field support transparent type inference, {}",
-                    TRY_MESSAGE
+                return reject(
+                    "Structs with only one unnamed field support transparent type inference",
                 );
-                return parse_quote!(());
             }
             let field = fields.iter().next().expect("Checked via `len`");
             field.ty.clone()
         }
         IntoSchemaData::Struct(IntoSchemaFields {
             style: Style::Unit, ..
-        }) => {
-            emit!(
-                emitter,
-                "Transparent attribute type inference is not supported for unit structs, {}",
-                TRY_MESSAGE
-            );
-            parse_quote!(())
-        }
+        }) => reject("Transparent attribute type inference is not supported for unit structs"),
     }
 }
 /// Body of [`IntoSchema::type_name`] method
@@ -631,7 +615,7 @@ fn trait_body(name: &syn::Ident, generics: &syn::Generics, is_type_id_trait: boo
         .collect::<Vec<_>>();
     let name = syn::LitStr::new(&name.to_string(), Span::call_site());
     if generics.is_empty() {
-        return quote! { format!("{}", #name) };
+        return quote! { ::std::string::String::from(#name) };
     }
     let mut format_str = "{}<".to_owned();
     format_str.push_str(
@@ -677,7 +661,7 @@ fn metadata(
         IntoSchemaData::Struct(IntoSchemaFields {
             style: Style::Unit, ..
         }) => {
-            let expr: syn::Expr = parse_quote! {
+            let expr = quote! {
                 iroha_schema::Metadata::Tuple(
                     iroha_schema::UnnamedFieldsMeta {
                         types: Vec::new()
@@ -695,42 +679,30 @@ fn metadata(
     }
 }
 /// Returns types for which schema should be called and metadata for tuplestruct
-fn metadata_for_tuplestructs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, syn::Expr) {
-    let fields = fields.iter().filter_map(convert_field_to_codegen);
-    let fields_ty = fields.clone().map(|field| field.ty).collect();
-    let types = fields
+fn metadata_for_tuplestructs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, TokenStream) {
+    let types: Vec<_> = fields
+        .iter()
+        .filter_map(convert_field_to_codegen)
         .map(|field| field.ty)
-        .map(|ty| quote! { core::any::TypeId::of::<#ty>()});
-    let expr = parse_quote! {
-        iroha_schema::Metadata::Tuple(
-            iroha_schema::UnnamedFieldsMeta {
-                types: {
-                    let mut types = Vec::new();
-                    #( types.push(#types); )*
-                    types
-                }
-            }
-        )
+        .collect();
+    let expr = quote! {
+        iroha_schema::Metadata::Tuple(iroha_schema::UnnamedFieldsMeta {
+            types: const { &[#(core::any::TypeId::of::<#types>()),*] }.to_vec(),
+        })
     };
-    (fields_ty, expr)
+    (types, expr)
 }
 /// Returns types for which schema should be called and metadata for struct
-fn metadata_for_structs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, syn::Expr) {
-    let fields = fields.iter().filter_map(convert_field_to_codegen);
-    let declarations = fields.clone().map(|field| field_to_declaration(&field));
-    let fields_ty = fields.map(|field| field.ty).collect();
-    let expr = parse_quote! {
-        iroha_schema::Metadata::Struct(
-            iroha_schema::NamedFieldsMeta {
-                declarations: {
-                    let mut declarations = Vec::new();
-                    #( declarations.push(#declarations); )*
-                    declarations
-                }
-            }
-        )
+fn metadata_for_structs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, TokenStream) {
+    let (names, types): (Vec<_>, Vec<_>) = fields
+        .iter()
+        .filter_map(convert_field_to_codegen)
+        .map(|field| (field.ident.expect("named field").to_string(), field.ty))
+        .unzip();
+    let expr = quote! {
+        iroha_schema::Metadata::named_fields(const { &[#((#names, core::any::TypeId::of::<#types>())),*] })
     };
-    (fields_ty, expr)
+    (types, expr)
 }
 /// Takes variant fields and gets its type
 fn variant_field(fields: &IntoSchemaFields, discriminant: u32) -> Option<syn::Type> {
@@ -793,69 +765,37 @@ fn metadata_for_enums(
     norito_attrs: &NoritoContainerAttrs,
     variants: &[IntoSchemaVariant],
     discriminants: &[u32],
-) -> (Vec<syn::Type>, syn::Expr) {
-    let variant_exprs: Vec<_> = variants
+) -> (Vec<syn::Type>, TokenStream) {
+    let mut fields_ty = Vec::new();
+    let variant_exprs = variants
         .iter()
         .zip(discriminants.iter().copied())
         .filter(|(variant, _)| !variant.codec_attrs.skip)
         .map(|(variant, discriminant)| {
-            let name = &variant.ident;
-            let name_str = name.to_string();
-            let tag_value = variant
-                .norito_attrs
-                .rename
-                .clone()
-                .or_else(|| {
-                    norito_attrs
-                        .rename_all
-                        .as_ref()
-                        .map(|rule| rule.apply(&name_str))
-                })
-                .unwrap_or(name_str);
-            let tag_lit = syn::LitStr::new(&tag_value, Span::call_site());
-            let ty = variant_field(&variant.fields, discriminant).map_or_else(
-                || quote! { None },
-                |ty| quote! { Some(core::any::TypeId::of::<#ty>()) },
-            );
-            quote! {
-                iroha_schema::EnumVariant {
-                    tag: String::from(#tag_lit),
-                    discriminant: #discriminant,
-                    ty: #ty,
-                }
-            }
-        })
-        .collect();
-    let fields_ty = variants
-        .iter()
-        .zip(discriminants.iter().copied())
-        .filter(|(variant, _)| !variant.codec_attrs.skip)
-        .filter_map(|(variant, discriminant)| variant_field(&variant.fields, discriminant))
-        .collect::<_>();
-    let expr = parse_quote! {
-        iroha_schema::Metadata::Enum(iroha_schema::EnumMeta {
-            variants: {
-                let mut variants = Vec::new();
-                #( variants.push(#variant_exprs); )*
-                variants
-            }
-        })
+            let name = variant.ident.to_string();
+            let tag = variant.norito_attrs.rename.clone().unwrap_or_else(|| {
+                norito_attrs
+                    .rename_all
+                    .as_ref()
+                    .map(|rule| rule.apply(&name))
+                    .unwrap_or(name)
+            });
+            let ty = if let Some(ty) = variant_field(&variant.fields, discriminant) {
+                let id = quote! { Some(core::any::TypeId::of::<#ty>()) };
+                fields_ty.push(ty);
+                id
+            } else {
+                quote! { None }
+            };
+            quote! { (#tag, #discriminant, #ty) }
+        });
+    let expr = quote! {
+        iroha_schema::Metadata::enum_variants(const { &[#(#variant_exprs),*] })
     };
     (fields_ty, expr)
 }
-/// Generates declaration for field
-fn field_to_declaration(field: &CodegenField) -> TokenStream {
-    let ident = field.ident.as_ref().expect("Field to declaration");
-    let ty = &field.ty;
-    quote! {
-        iroha_schema::Declaration {
-            name: String::from(stringify!(#ident)),
-            ty: core::any::TypeId::of::<#ty>(),
-        }
-    }
-}
 fn explicit_variant_discriminant(
-    emitter: &mut Emitter,
+    errors: &mut TokenStream,
     variant: &IntoSchemaVariant,
 ) -> Option<u32> {
     let expression = variant.discriminant.as_ref()?;
@@ -864,59 +804,56 @@ fn explicit_variant_discriminant(
         ..
     }) = expression
     else {
-        emit!(
-            emitter,
-            "Norito enum discriminants must be integer literals in 0..=u32::MAX"
+        emit_schema_error(
+            errors,
+            "Norito enum discriminants must be integer literals in 0..=u32::MAX",
         );
         return None;
     };
     if let Ok(value) = literal.base10_parse::<u32>() {
         Some(value)
     } else {
-        emit!(
-            emitter,
-            "Norito enum discriminants must be integer literals in 0..=u32::MAX"
+        emit_schema_error(
+            errors,
+            "Norito enum discriminants must be integer literals in 0..=u32::MAX",
         );
         None
     }
 }
 /// Resolve the same canonical `u32` indices used by the Norito codec derives.
-fn enum_variant_indices(emitter: &mut Emitter, variants: &[IntoSchemaVariant]) -> Vec<u32> {
+fn enum_variant_indices(errors: &mut TokenStream, variants: &[IntoSchemaVariant]) -> Vec<u32> {
     let mut next_rust_discriminant = Some(0_u32);
     let mut assigned = std::collections::BTreeMap::<u32, &syn::Ident>::new();
     let mut indices = Vec::with_capacity(variants.len());
     for variant in variants {
         let has_explicit = variant.discriminant.is_some();
-        let explicit = explicit_variant_discriminant(emitter, variant);
+        let explicit = explicit_variant_discriminant(errors, variant);
         let rust_discriminant = if has_explicit {
             explicit.unwrap_or_default()
         } else if let Some(discriminant) = next_rust_discriminant {
             discriminant
         } else {
-            emit!(
-                emitter,
-                "implicit Norito enum discriminant exceeds u32::MAX"
-            );
+            emit_schema_error(errors, "implicit Norito enum discriminant exceeds u32::MAX");
             0
         };
         next_rust_discriminant = rust_discriminant.checked_add(1);
         if let (Some(explicit), Some(codec_index)) = (explicit, variant.codec_attrs.index)
             && explicit != codec_index
         {
-            emit!(
-                emitter,
-                "`#[codec(index = {})]` must match explicit Rust discriminant {}",
-                codec_index,
-                explicit
+            emit_schema_error(
+                errors,
+                format_args!(
+                    "`#[codec(index = {codec_index})]` must match explicit Rust discriminant {explicit}"
+                ),
             );
         }
         let index = variant.codec_attrs.index.unwrap_or(rust_discriminant);
         if let Some(first) = assigned.insert(index, &variant.ident) {
-            emit!(
-                emitter,
-                "duplicate Norito enum index {}; first assigned to variant `{}`",
-                index,
-                first
+            emit_schema_error(
+                errors,
+                format_args!(
+                    "duplicate Norito enum index {index}; first assigned to variant `{first}`"
+                ),
             );
         }
         indices.push(index);
@@ -944,6 +881,55 @@ mod tests {
     use super::*;
     use syn::parse_quote;
     #[test]
+    fn invalid_bound_override_emits_a_diagnostic_and_keeps_original_bounds() {
+        let original: syn::WhereClause = parse_quote!(where T: Clone);
+        let replacement: syn::WhereClause = parse_quote!(where T: Copy);
+        let mut errors = TokenStream::new();
+        for (bounds, expected) in [
+            (None, &original),
+            (Some("T: Copy".to_owned()), &replacement),
+        ] {
+            assert_eq!(
+                override_where_clause(&mut errors, Some(&original), bounds.as_ref()).as_ref(),
+                Some(expected)
+            );
+            assert!(errors.is_empty());
+        }
+        let invalid = "T: [".to_owned();
+        let expected = syn::parse_str::<syn::WhereClause>(&format!("where {invalid}"))
+            .unwrap_err()
+            .into_compile_error();
+        assert_eq!(
+            override_where_clause(&mut errors, Some(&original), Some(&invalid)),
+            Some(original)
+        );
+        assert_eq!(errors.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn multiple_schema_diagnostics_keep_their_order() {
+        let mut errors = TokenStream::new();
+        emit_schema_error(&mut errors, "first");
+        emit_schema_error(&mut errors, format_args!("second {}", 2));
+        let expected = quote! {
+            ::core::compile_error! { "first" }
+            ::core::compile_error! { "second 2" }
+        };
+        assert_eq!(errors.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn concrete_schema_names_use_the_identifier_verbatim() {
+        let declaration: syn::DeriveInput = parse_quote!(
+            struct r#type;
+        );
+        for is_type_id in [false, true] {
+            let body = trait_body(&declaration.ident, &declaration.generics, is_type_id);
+            let call: syn::ExprCall = syn::parse2(body).unwrap();
+            assert_eq!(call.args.first(), Some(&parse_quote!("r#type")));
+        }
+    }
+    #[test]
     fn composite_variant_codegen_uses_the_resolved_discriminant() {
         let declaration = parse_quote! {
             enum Report<T> {
@@ -955,15 +941,15 @@ mod tests {
             }
         };
         let input = IntoSchemaInput::from_derive_input(&declaration).unwrap();
-        let mut emitter = Emitter::new();
-        let generated = impl_into_schema(&mut emitter, &input, None);
+        let mut errors = TokenStream::new();
+        let generated = impl_into_schema(&mut errors, &input, None);
         syn::parse2::<syn::File>(generated.clone()).expect("valid generated implementations");
         let text = generated.to_string();
         assert!(text.contains("EnumPayload < 17u32 >"), "{text}");
         assert!(text.contains("EnumPayload < 1u32 >"), "{text}");
         assert!(!text.contains("EnumPayload < 2u32 >"), "{text}");
         assert!(text.contains("Metadata :: Tuple"), "{text}");
-        assert!(text.contains("Metadata :: Struct"), "{text}");
+        assert!(text.contains("Metadata :: named_fields"), "{text}");
     }
     #[test]
     fn shared_container_flags_are_accepted() {
@@ -1007,8 +993,8 @@ mod tests {
         };
         let generated = |declaration: &syn::DeriveInput| {
             let input = IntoSchemaInput::from_derive_input(declaration).unwrap();
-            let mut emitter = Emitter::new();
-            impl_into_schema(&mut emitter, &input, None).to_string()
+            let mut errors = TokenStream::new();
+            impl_into_schema(&mut errors, &input, None).to_string()
         };
         assert_eq!(generated(&plain), generated(&flagged));
         for (attr, expected) in [
@@ -1192,14 +1178,4 @@ mod tests {
             .expect_err("duplicate required marker must reject");
         assert!(error.to_string().contains("duplicate `required` attribute"));
     }
-}
-#[derive(Debug)]
-struct DarlingErrorWrapper(darling::Error);
-impl ToTokensError for DarlingErrorWrapper {
-    fn to_tokens(&self, tokens: &mut TokenStream) {
-        self.0.clone().write_errors().to_tokens(tokens);
-    }
-}
-fn darling_result<T>(result: darling::Result<T>) -> manyhow::Result<T, DarlingErrorWrapper> {
-    result.map_err(DarlingErrorWrapper)
 }

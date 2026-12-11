@@ -2,7 +2,9 @@
 
 use super::carrier::*;
 use super::prekey::PreKeyDispatchV1;
+use super::spartan_credential::SpartanCredentialProfileV1;
 use crate::kagemusha_wallet_advance_v1::*;
+use crate::kagemusha_wallet_state_v1::NativeProviderV1;
 use iroha_crypto::{Algorithm, Signature};
 use iroha_data_model::{account::AccountId, kagemusha::*};
 mod apple_collection;
@@ -35,6 +37,10 @@ pub struct EnrollmentConfigV1 {
     pub actor: Vec<u8>,
     /// Exact independently approved release-selection original.
     pub release: Vec<u8>,
+    /// Earlier application manifest hashes authenticated by the BOI Model release. A
+    /// provider-retained Client may keep its matching release. An empty list admits only
+    /// the current release, as required for other authorities and the Spartan profile.
+    pub previous_enrollment_releases: Vec<[u8; 32]>,
     /// Independently authenticated session lower bound, in Unix milliseconds.
     pub session_valid_from_ms: u64,
     /// Exclusive session/proof deadline, carried through the immediate key-effect check.
@@ -68,6 +74,10 @@ where
         .map_err(|_| Error::Original("canonical frame"))
 }
 fn authorize(account: &AccountId, message: &[u8; 32], signature: &[u8]) -> Result<(), Error> {
+    // TODO(account-id cutover): verify under the carried account key once it
+    // is bound to `account`, checking class, clear curve `0x01`, key and
+    // binding in the order of `specs/account_id_commitment.md` section 6.5;
+    // an ID no longer yields its key.
     let key = account
         .try_signatory()
         .filter(|key| key.algorithm() == Algorithm::Ed25519)
@@ -134,10 +144,22 @@ pub enum RequestPreparationV1 {
     AccountChallenge([u8; 32]),
 }
 
+/// Initial-credential profile bound by the installed Native owner at construction. It alone
+/// selects the E6 credential verifier for this owner's whole lifetime: credential bytes never
+/// choose it, and neither profile falls back to the other.
+#[derive(Clone)]
+enum CredentialProfile {
+    /// Ledger `ArtifactManifest` installation: the Model credential frame.
+    Model,
+    /// Installed Spartan generation: the exact 596-byte original under admitted parameters.
+    Spartan(SpartanCredentialProfileV1),
+}
+
 /// The sole provider owner for enrollment; construction is a trusted native startup operation.
 pub struct EnrollmentOwnerV1<F: KagemushaWalletFsV1, P> {
-    provider: KagemushaWalletProviderV1<F, P>,
+    provider: NativeProviderV1<F, P>,
     config: EnrollmentConfigV1,
+    credential: CredentialProfile,
     pending: Option<prekey_owner::Pending>,
     selected: Option<(Scope, KagemushaWalletSlotIdV1)>,
     request: Option<RequestBodyV1>,
@@ -157,9 +179,47 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         reason = "return the exact original custody owner on refusal without allocating a replacement"
     )]
     pub fn new(
-        provider: KagemushaWalletProviderV1<F, P>,
+        provider: NativeProviderV1<F, P>,
         config: EnrollmentConfigV1,
-    ) -> Result<Self, (KagemushaWalletProviderV1<F, P>, Error)> {
+    ) -> Result<Self, (NativeProviderV1<F, P>, Error)> {
+        Self::with_profile(provider, config, CredentialProfile::Model)
+    }
+
+    /// Bind existing exclusive custody to an installed Spartan generation. The installed
+    /// owner supplies the parameters it already authenticated from its signed carrier, so
+    /// every E6 of this owner (delivery, retry and recovery) is verified as the exact
+    /// 596-byte Spartan original and never as a Model frame.
+    ///
+    /// # Errors
+    /// Returns the original provider together with an error for every refusal of
+    /// [`Self::new`], or if the profile's signed manifest digest is not the configured
+    /// installation's.
+    #[expect(
+        clippy::result_large_err,
+        reason = "return the exact original custody owner on refusal without allocating a replacement"
+    )]
+    pub fn new_spartan(
+        provider: NativeProviderV1<F, P>,
+        config: EnrollmentConfigV1,
+        profile: SpartanCredentialProfileV1,
+    ) -> Result<Self, (NativeProviderV1<F, P>, Error)> {
+        if *profile.manifest_digest() != config.installation.manifest_digest
+            || !config.previous_enrollment_releases.is_empty()
+        {
+            return Err((provider, Error::Original("installed credential profile")));
+        }
+        Self::with_profile(provider, config, CredentialProfile::Spartan(profile))
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "return the exact original custody owner on refusal without allocating a replacement"
+    )]
+    fn with_profile(
+        provider: NativeProviderV1<F, P>,
+        config: EnrollmentConfigV1,
+        credential: CredentialProfile,
+    ) -> Result<Self, (NativeProviderV1<F, P>, Error)> {
         let checked = (|| {
             original(config.scheme.validate())?;
             config.verify_prekey()?;
@@ -194,6 +254,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         Ok(Self {
             provider,
             config,
+            credential,
             pending: None,
             selected: None,
             request: None,
@@ -203,13 +264,13 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
     }
     /// Test-only access to the actual provider while this enrollment keeps its selection.
     #[cfg(test)]
-    pub(crate) fn test_provider(&mut self) -> &mut KagemushaWalletProviderV1<F, P> {
+    pub(crate) fn test_provider(&mut self) -> &mut NativeProviderV1<F, P> {
         &mut self.provider
     }
 
     /// Release this opaque enrollment owner to the native artifact loader/open path.
     /// No account admission or Bootstrap authority transfers with this method.
-    pub fn into_provider(self) -> KagemushaWalletProviderV1<F, P> {
+    pub fn into_provider(self) -> NativeProviderV1<F, P> {
         self.provider
     }
 
@@ -233,6 +294,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             || config.fi != self.config.fi
             || config.actor != self.config.actor
             || config.release != self.config.release
+            || config.previous_enrollment_releases != self.config.previous_enrollment_releases
             || config.session_valid_from_ms >= config.session_expires_at_ms
         {
             return Err(Error::Original(
@@ -262,13 +324,12 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
     )]
     pub fn try_handoff<T, E>(
         self,
-        load: impl FnOnce(
-            KagemushaWalletProviderV1<F, P>,
-        ) -> Result<T, (KagemushaWalletProviderV1<F, P>, E)>,
+        load: impl FnOnce(NativeProviderV1<F, P>) -> Result<T, (NativeProviderV1<F, P>, E)>,
     ) -> Result<T, (Self, E)> {
         let Self {
             provider,
             config,
+            credential,
             pending,
             selected,
             request,
@@ -281,6 +342,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                 Self {
                     provider,
                     config,
+                    credential,
                     pending,
                     selected,
                     request,
@@ -361,7 +423,8 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
     }
 
     /// Permanently release an Accepted E1 attempt under an issuer-authenticated expiry proof.
-    /// This path is valid only before Slot/E2 selection; ordinary `abandon` remains refusal-safe
+    /// This path is valid only before Slot/E2 selection, including an authorization interrupted
+    /// after its `PreIntent` phase and before its Slot; ordinary `abandon` remains refusal-safe
     /// for every Accepted attempt.
     ///
     /// # Errors
@@ -487,8 +550,21 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             .map_err(|_| Error::Original("pre-key retained permit"))?;
             for slot in self.provider.slots()? {
                 let Some(intent) = self.provider.read_intent_for_enrollment_search(&slot)? else {
+                    // Another scheme's retained pre-intent custody is never this attempt's,
+                    // and its abandoned record is never adopted here.
+                    if self.provider.foreign_enrollment_without_intent(&slot)? {
+                        continue;
+                    }
                     // A durable holder abandonment before E2 legitimately has no intent.
                     if self.provider.is_abandoned_without_marker(&slot)? {
+                        continue;
+                    }
+                    // A surviving key with no file and no Phase or Slot binding, generated
+                    // for another issuer challenge, is no custody of this attempt.
+                    if self.provider.is_key_only_orphan_of_another_challenge(
+                        &slot,
+                        &permit.body.challenge.challenge_digest(),
+                    )? {
                         continue;
                     }
                     return Err(Error::Original("unselected custody intent lost"));
@@ -557,7 +633,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         };
         let (_, slot) = self.selected.as_ref().ok_or(Error::Phase)?;
         let slot = *slot;
-        let key = kagemusha_wallet_provider_digest_v1("enrollment-issuer-result", &request);
+        let key = kagemusha_wallet_enrollment_result_key_v1(&request);
         let retained = self
             .provider
             .with_archive(&slot, |archive| archive.read_record(&key, RESULT_MAX_BYTES))?;
@@ -654,7 +730,9 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         let request = RequestV1::decode(&request_bytes).map_err(Error::Original)?;
         let (_, slot) = self.selected.as_ref().ok_or(Error::Phase)?;
         let slot = *slot;
-        let key = kagemusha_wallet_provider_digest_v1("enrollment-issuer-result", &request_bytes);
+        // The one key of this enrollment's durable winner, shared with account admission's
+        // read-only readback of the same record.
+        let key = kagemusha_wallet_enrollment_result_key_v1(&request_bytes);
         let retained = self
             .provider
             .with_archive(&slot, |archive| archive.read_record(&key, RESULT_MAX_BYTES))?;
@@ -692,13 +770,31 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
     }
 
     fn verify_result(&mut self, request: &RequestV1, result: &ResultV1) -> Result<(), Error> {
-        let credential = result
-            .verify_for(
-                &self.config.scheme,
-                &self.config.enrollment_certificate,
-                request,
-            )
-            .map_err(Error::Original)?;
+        // The profile this owner was constructed with alone selects the credential verifier.
+        // Both profiles run the same shared E5/evidence/enrollment/lease/signer binding.
+        let (fields, model) = match &self.credential {
+            CredentialProfile::Model => {
+                let credential = result
+                    .verify_for(
+                        &self.config.scheme,
+                        &self.config.enrollment_certificate,
+                        request,
+                    )
+                    .map_err(Error::Original)?;
+                (credential.body, Some(credential))
+            }
+            CredentialProfile::Spartan(profile) => (
+                profile
+                    .verify_result(
+                        result,
+                        &self.config.scheme,
+                        &self.config.enrollment_certificate,
+                        request,
+                    )
+                    .map_err(Error::Original)?,
+                None,
+            ),
+        };
         let (scope, slot) = self.selected.as_ref().ok_or(Error::Phase)?;
         let intent = self
             .provider
@@ -709,12 +805,12 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             || !super::credential::evidence_matches_policy(
                 &self.config.policy.platform,
                 intent.key_profile()?,
-                credential.body.evidence_kind,
+                fields.evidence_kind,
             )
             || !(intent.dates.issued_at_ms..intent.dates.expires_at_ms)
-                .contains(&credential.body.issued_at_ms)
+                .contains(&fields.issued_at_ms)
             || !(intent.dates.issued_at_ms..intent.dates.expires_at_ms)
-                .contains(&credential.body.enrollment_evidence.time_ms)
+                .contains(&fields.enrollment_evidence.time_ms)
         {
             return Err(Error::Original(
                 "initial enrollment credential policy/dates",
@@ -736,12 +832,23 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             }
             _ => return Err(Error::Phase),
         };
-        super::credential::verify_initial_credential_marker(
-            &credential,
-            &self.config.scheme,
-            &self.config.enrollment_certificate,
-            &scope.challenge,
-            marker.marker(),
-        )
+        // The marker is the one Native enrollment selected at key generation, for both
+        // profiles. The Model frame additionally re-authenticates against the marker's key.
+        match &model {
+            Some(credential) => super::credential::verify_initial_credential_marker(
+                credential,
+                &self.config.scheme,
+                &self.config.enrollment_certificate,
+                &scope.challenge,
+                marker.marker(),
+            ),
+            None => super::credential::verify_initial_fields_marker(
+                &fields,
+                &self.config.scheme,
+                &self.config.enrollment_certificate,
+                &scope.challenge,
+                marker.marker(),
+            ),
+        }
     }
 }

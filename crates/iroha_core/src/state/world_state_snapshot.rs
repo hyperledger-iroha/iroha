@@ -9,6 +9,13 @@
 
 #[path = "world_state_snapshot/amx_approval.rs"]
 mod amx_approval;
+#[path = "world_state_snapshot/ironwood_replay.rs"]
+mod ironwood_replay;
+#[path = "world_state_snapshot/kagemusha_fee.rs"]
+mod kagemusha_fee;
+#[cfg(feature = "iroha-core-tests")]
+#[path = "world_state_snapshot/lifecycle_fixture.rs"]
+mod lifecycle_fixture;
 #[path = "world_state_snapshot/private_settlement.rs"]
 mod private_settlement;
 #[path = "world_state_snapshot/reserve_account.rs"]
@@ -24,7 +31,7 @@ use crate::{
         AssetDefinitionAliasBindingRecord, State, StateReadOnly, StateView, StateViewError,
         WorldReadOnly, is_stable_state_view_generation,
     },
-    sumeragi::certified_chain::CommittedBlock,
+    sumeragi::certified_chain::{CommittedBlock, CurrentCertifiedCut},
 };
 use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBuffer};
 use iroha_data_model::{
@@ -38,6 +45,9 @@ use iroha_data_model::{
 use iroha_model_base::state_path::StatePath;
 use std::alloc::Layout;
 pub use zk_x509::NativeZkX509StateV1;
+#[path = "world_state_snapshot/retained_provider.rs"]
+mod retained_provider;
+pub use retained_provider::NativeProviderSnapshotV1;
 
 /// A complete World snapshot either retains the original local refusal or rejects its claim.
 #[derive(Debug, thiserror::Error)]
@@ -278,12 +288,12 @@ impl<'a> NativeResourceNamesSnapshotV1<'a> {
     ) -> Result<T, WorldStateSnapshotError> {
         require_cut(&self.view, tip)?;
         if tip.commitment().schedule.current.network_id != *self.view.network_id()
-            || self
-                .snapshot
-                .snapshot
-                .root()
-                .map_err(|error| error.to_string())?
-                != tip.commitment().execution.world_state_root
+            || tip.commitment().execution.world_state_root
+                != self
+                    .snapshot
+                    .snapshot
+                    .root()
+                    .map_err(|error| error.to_string())?
         {
             return Err("World names retained snapshot differs from certified tip".into());
         }
@@ -351,6 +361,34 @@ fn capture(
         .take()
         .ok_or("World snapshot collector is absent")?
         .finish(selection_schema(world.runtime_selection.get())?)
+}
+
+#[cfg(feature = "dev-tools")]
+impl WorldBlock<'_> {
+    /// Inspect a complete uncommitted World for offline execution differentials.
+    /// Both the native accumulator root and snapshot come from this one overlay.
+    /// The borrowed rows retain their allocation charges throughout inspection.
+    /// # Errors
+    /// Canonical projection, bounded snapshot capture or the consumer refuses.
+    pub fn with_execution_snapshot_for_testing<T>(
+        &self,
+        budget: &AllocationBudget,
+        consume: impl FnOnce(&WorldStateSnapshotV1, Hash) -> T,
+    ) -> Result<T, WorldStateSnapshotError> {
+        let accumulator = WorldStateAccumulator::capture(self)?;
+        let root = accumulator.root(self.runtime_selection.get())?;
+        let captured = capture(self, &accumulator, budget)?;
+        Ok(consume(&captured.snapshot, root))
+    }
+}
+
+#[cfg(feature = "dev-tools")]
+impl crate::state::StateBlock<'_> {
+    /// Borrow the original ordered events retained by this execution before publication.
+    /// This read-only fixture accessor cannot change the sealed worker state.
+    pub fn execution_events_for_testing(&self) -> &[iroha_data_model::events::EventBox] {
+        &self.world.external_event_buf
+    }
 }
 
 // Complete reconstruction uses only private native journal preimages. The
@@ -589,12 +627,80 @@ impl StateView<'_> {
     }
 }
 
-fn require_cut(view: &StateView<'_>, tip: &CommittedBlock) -> Result<(), WorldStateSnapshotError> {
+// Private scalar access keeps the original publication/check order for retained
+// receipts and the sealed current-cut reader. It grants no new certificate authority.
+trait SnapshotCut {
+    fn height(&self) -> u64;
+    fn block_hash(&self) -> iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>;
+    fn core_hash(&self) -> iroha_sumeragi::types::Hash32;
+    fn result(&self) -> iroha_sumeragi::types::Hash32;
+    fn block_time_ms(&self) -> u64;
+    fn network(&self) -> iroha_data_model::id::NetworkId;
+    fn world_state_root(&self) -> iroha_data_model::sumeragi_finality::KeyedStateRoot;
+    fn consistent(&self) -> bool;
+}
+impl SnapshotCut for CommittedBlock {
+    fn height(&self) -> u64 {
+        CommittedBlock::height(self)
+    }
+    fn block_hash(&self) -> iroha_crypto::HashOf<iroha_data_model::block::BlockHeader> {
+        CommittedBlock::block_hash(self)
+    }
+    fn core_hash(&self) -> iroha_sumeragi::types::Hash32 {
+        CommittedBlock::core_hash(self)
+    }
+    fn result(&self) -> iroha_sumeragi::types::Hash32 {
+        CommittedBlock::result(self)
+    }
+    fn block_time_ms(&self) -> u64 {
+        CommittedBlock::block_time_ms(self)
+    }
+    fn network(&self) -> iroha_data_model::id::NetworkId {
+        self.commitment().schedule.current.network_id
+    }
+    fn world_state_root(&self) -> iroha_data_model::sumeragi_finality::KeyedStateRoot {
+        self.commitment().execution.world_state_root
+    }
+    fn consistent(&self) -> bool {
+        self.height() >= 2 && self.header().is_some() && self.commitment().height == self.height()
+    }
+}
+impl SnapshotCut for CurrentCertifiedCut {
+    fn height(&self) -> u64 {
+        CurrentCertifiedCut::height(self)
+    }
+    fn block_hash(&self) -> iroha_crypto::HashOf<iroha_data_model::block::BlockHeader> {
+        CurrentCertifiedCut::block_hash(self)
+    }
+    fn core_hash(&self) -> iroha_sumeragi::types::Hash32 {
+        CurrentCertifiedCut::core_hash(self)
+    }
+    fn result(&self) -> iroha_sumeragi::types::Hash32 {
+        CurrentCertifiedCut::result(self)
+    }
+    fn block_time_ms(&self) -> u64 {
+        CurrentCertifiedCut::block_time_ms(self)
+    }
+    fn network(&self) -> iroha_data_model::id::NetworkId {
+        CurrentCertifiedCut::network(self)
+    }
+    fn world_state_root(&self) -> iroha_data_model::sumeragi_finality::KeyedStateRoot {
+        CurrentCertifiedCut::world_state_root(self)
+    }
+    fn consistent(&self) -> bool {
+        self.height() >= 2
+    }
+}
+
+fn require_cut(
+    view: &StateView<'_>,
+    tip: &impl SnapshotCut,
+) -> Result<(), WorldStateSnapshotError> {
     let observed_height = view.native_world_snapshot_height_v1()?;
     let native = view
         .native_execution_tip()
         .ok_or("World snapshot has no original native execution tip")?;
-    if tip.height() < 2 || tip.header().is_none() || tip.commitment().height != tip.height() {
+    if !tip.consistent() {
         return Err("World snapshot requested certified tip is inconsistent".into());
     }
     if observed_height != tip.height() {
@@ -616,7 +722,167 @@ fn require_cut(view: &StateView<'_>, tip: &CommittedBlock) -> Result<(), WorldSt
     Ok(())
 }
 
+/// Derive only the explicitly qualified native storage paths through real catalog changes.
+///
+/// B is the baseline, G game partitions, K account signing keys, and A SoraFS authority.
+/// The endorsed-proposal addition is a required interface predecessor but adds no storage.
+/// Repair changes only the kernel, so its corresponding paths have the same schema. Neither
+/// Ironwood+A nor lifecycle+A is inferred. No subset/powerset of compiled tables is accepted.
+fn native_world_schema_selections_v1() -> Result<
+    Vec<(
+        &'static str,
+        iroha_data_model::runtime::definition::RootSelectionV1,
+    )>,
+    String,
+> {
+    use crate::runtime::catalog::additions::{
+        ACCOUNT_SIGNING_KEYS, ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, SORAFS_AUTHORITY,
+    };
+    use iroha_data_model::runtime::definition::{
+        DefinitionDescriptorV1, DefinitionId, RootSelectionV1,
+    };
+    type Definitions = std::collections::BTreeMap<DefinitionId, DefinitionDescriptorV1>;
+    let catalog = crate::runtime::release_catalog().map_err(|error| error.to_string())?;
+    let published: Definitions = catalog
+        .baseline_definitions
+        .iter()
+        .map(|id| {
+            catalog
+                .definitions
+                .get(id)
+                .cloned()
+                .map(|descriptor| (*id, descriptor))
+                .ok_or_else(|| format!("native baseline definition {id} is missing"))
+        })
+        .collect::<Result<_, _>>()?;
+    // These local values are used only to derive immutable selections. They are never signed,
+    // submitted, scheduled or returned as qualification/approval. Schema S excludes all of them.
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed([0; 32])),
+    );
+    let advance = |current: &RootSelectionV1,
+                   published: &Definitions,
+                   module: &str|
+     -> Result<(RootSelectionV1, Definitions), String> {
+        let change = catalog
+            .activation(module, current, published, network, 1, [0; 32])
+            .map_err(|error| error.to_string())?;
+        let applied = change
+            .apply(current, published)
+            .map_err(|error| error.to_string())?;
+        let mut definitions = published.clone();
+        definitions.extend(applied.published);
+        applied
+            .selection
+            .check_closure(&definitions)
+            .map_err(|error| error.to_string())?;
+        if let Some(id) = catalog.unsupported(&applied.selection) {
+            return Err(format!(
+                "native schema path contains unsupported definition {id}"
+            ));
+        }
+        Ok((applied.selection, definitions))
+    };
+    catalog
+        .baseline
+        .check_closure(&published)
+        .map_err(|error| error.to_string())?;
+    let mut selections = vec![("B", catalog.baseline.clone())];
+    let (authority, _) = advance(&catalog.baseline, &published, SORAFS_AUTHORITY.module)?;
+    selections.push(("B+A", authority));
+    let (mut prefix, mut definitions) = advance(
+        &catalog.baseline,
+        &published,
+        ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
+    )?;
+    // Exact dependency order, not arbitrary combinations of table identities.
+    for (module, plain, authority_name) in [
+        (GAME_PARTITIONS.module, "B+G", "B+G+A"),
+        (ACCOUNT_SIGNING_KEYS.module, "B+G+K", "B+G+K+A"),
+    ] {
+        (prefix, definitions) = advance(&prefix, &definitions, module)?;
+        selections.push((plain, prefix.clone()));
+        let (authority, _) = advance(&prefix, &definitions, SORAFS_AUTHORITY.module)?;
+        selections.push((authority_name, authority));
+    }
+    let ironwood = catalog
+        .ironwood
+        .as_ref()
+        .ok_or("native Ironwood schema is not compiled")?;
+    ironwood
+        .selection
+        .check_closure(&catalog.definitions)
+        .map_err(|error| error.to_string())?;
+    if let Some(id) = catalog.unsupported(&ironwood.selection) {
+        return Err(format!(
+            "native Ironwood schema contains unsupported definition {id}"
+        ));
+    }
+    selections.push(("Ironwood", ironwood.selection.clone()));
+    Ok(selections)
+}
+
 impl State {
+    /// Bind retirement-only typed originals to the complete original certified pre-tail cut.
+    /// This method grants no authority to a caller-edited query view: its State-owned caller
+    /// acquires and retains the view privately, and every census element is checked here.
+    pub(in crate::state) fn authenticate_runtime_retirement_world(
+        &self,
+        view: &crate::state::StateQueryView<'_>,
+        tip: &CommittedBlock,
+    ) -> Result<(), WorldStateSnapshotError> {
+        self.with_native_world_state_snapshot_cut_v1(
+            tip,
+            None,
+            &self.ivm_execution_budget(),
+            |snapshot, _world| {
+                use crate::state::runtime_retirement_cut::original_hash;
+                use mv::storage::StorageReadOnly as _;
+                for (field, hash) in [
+                    (
+                        "world.runtime_selection",
+                        original_hash(view.world().runtime_selection())?,
+                    ),
+                    (
+                        "world.private_dataspaces",
+                        original_hash(view.world().private_dataspaces())?,
+                    ),
+                ] {
+                    require_target(snapshot, field, WorldStateElementKindV1::Cell, None, hash)?;
+                }
+                require_complete_table_count(
+                    snapshot,
+                    "world.runtime_definitions",
+                    view.world().runtime_definitions().iter().count(),
+                )?;
+                for (key, value) in view.world().runtime_definitions().iter() {
+                    require_target(
+                        snapshot,
+                        "world.runtime_definitions",
+                        WorldStateElementKindV1::Table,
+                        Some(original_hash(key)?),
+                        original_hash(value)?,
+                    )?;
+                }
+                require_complete_table_count(
+                    snapshot,
+                    "world.runtime_retirements",
+                    view.world().runtime_retirements().iter().count(),
+                )?;
+                for (key, value) in view.world().runtime_retirements().iter() {
+                    require_target(
+                        snapshot,
+                        "world.runtime_retirements",
+                        WorldStateElementKindV1::Table,
+                        Some(original_hash(key)?),
+                        original_hash(value)?,
+                    )?;
+                }
+                Ok(())
+            },
+        )
+    }
+
     /// Capture one current names cut before doing certificate or attestation work.
     /// The complete World and native pre-tail journal are checked while the short
     /// physical overlay is held. Both original height/generation fences run before
@@ -630,9 +896,34 @@ impl State {
         authority: &'a AccountId,
         budget: &'a AllocationBudget,
     ) -> Result<NativeResourceNamesSnapshotV1<'a>, WorldStateSnapshotError> {
+        let (view, snapshot, _) = self.capture_original_snapshot(None, Some(authority), budget)?;
+        Ok(NativeResourceNamesSnapshotV1 {
+            snapshot,
+            view,
+            state: self,
+            authority,
+            budget,
+        })
+    }
+
+    fn capture_original_snapshot<'a>(
+        &'a self,
+        height: Option<u64>,
+        authority: Option<&AccountId>,
+        budget: &AllocationBudget,
+    ) -> Result<(StateView<'a>, CapturedSnapshot, Hash), WorldStateSnapshotError> {
         let view = self.try_view_once()?;
-        if view.native_world_snapshot_height_v1()? < 2 {
-            return Err("World names snapshot requires a certified successor".into());
+        let observed_height = view.native_world_snapshot_height_v1()?;
+        if let Some(requested_height) = height
+            && requested_height != observed_height
+        {
+            return Err(WorldStateSnapshotError::CutChanged {
+                requested_height,
+                observed_height,
+            });
+        }
+        if observed_height < 2 {
+            return Err("World snapshot requires a certified successor".into());
         }
         let cut = self.native_world_cut.lock().as_ref().cloned()
             .ok_or("World snapshot has no original certified pre-tail capture; restored state requires native replay")?;
@@ -643,7 +934,9 @@ impl State {
                 require_same_names_capture(&view, &self.try_view_once()?)
             }));
         }
-        require_names_read_authority(&view.world, authority)?;
+        if let Some(authority) = authority {
+            require_names_read_authority(&view.world, authority)?;
+        }
         let snapshot = {
             let execution_budget = self.ivm_execution_budget();
             let world = self
@@ -656,18 +949,15 @@ impl State {
             {
                 return Err("World snapshot acquired another complete applied World".into());
             }
-            require_names_read_authority(&world, authority)?;
+            if let Some(authority) = authority {
+                require_names_read_authority(&world, authority)?;
+            }
             let captured = capture(&world, expected, budget)?;
             reconstruct(&captured, &cut, budget)?
         };
         require_same_names_capture(&view, &self.try_view_once()?)?;
-        Ok(NativeResourceNamesSnapshotV1 {
-            snapshot,
-            view,
-            state: self,
-            authority,
-            budget,
-        })
+        // Reconstruction compared the complete original rows to this same immutable cut.
+        Ok((view, snapshot, cut.root))
     }
 
     /// Schema commitment `S` of the baseline selection a World of this release is founded on
@@ -680,6 +970,57 @@ impl State {
     pub fn native_world_schema_hash_v1() -> Result<Hash, String> {
         let catalog = crate::runtime::release_catalog().map_err(|error| error.to_string())?;
         selection_schema(&catalog.baseline)
+    }
+
+    /// Qualified complete-World schemas with the native typed field meanings of this release.
+    /// Readers select from this set using each proof's candidate schema, then authenticate the
+    /// unchanged complete proof against the independently selected block at its own height.
+    /// This supports both sides of activation without trusting a current/latest schema for history.
+    /// Recognition grants no activation authority: game, signing-key and SoraFS changes still
+    /// require their independent governed approval, qualification and activation checks.
+    /// # Errors
+    /// A compiled selection or its commitment profile is invalid.
+    pub fn native_world_schema_hashes_v1() -> Result<Vec<Hash>, String> {
+        // Catalog construction and closure checking happen once, not for every proof read.
+        static SCHEMAS: std::sync::OnceLock<Result<Vec<Hash>, String>> = std::sync::OnceLock::new();
+        SCHEMAS
+            .get_or_init(|| {
+                let mut schemas = native_world_schema_selections_v1()?
+                    .iter()
+                    .map(|(_, selection)| selection_schema(selection))
+                    .collect::<Result<Vec<_>, _>>()?;
+                schemas.sort_unstable();
+                schemas.dedup();
+                Ok(schemas)
+            })
+            .clone()
+    }
+
+    /// Expand a qualified installation anchor only within this release's known native schema
+    /// family. An explicitly qualified foreign registry remains a singleton; it never acquires
+    /// authority to interpret any other schema. Installation metadata itself is unchanged.
+    /// # Errors
+    /// The compiled native schema family cannot be constructed.
+    pub fn native_world_schemas_for_anchor_v1(anchor: Hash) -> Result<Vec<Hash>, String> {
+        let schemas = Self::native_world_schema_hashes_v1()?;
+        Ok(if schemas.contains(&anchor) {
+            schemas
+        } else {
+            vec![anchor]
+        })
+    }
+
+    /// Select a compiled native schema candidate for a typed proof verifier. This does not
+    /// authenticate the candidate: the verifier must still bind its complete snapshot to the
+    /// independently selected certified block and verify every requested typed preimage.
+    /// # Errors
+    /// The candidate schema is not implemented by this release.
+    pub fn select_native_world_schema_v1(candidate: Hash) -> Result<Hash, String> {
+        use iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1 as _;
+        Self::native_world_schema_hashes_v1()?
+            .as_slice()
+            .select_schema(candidate)
+            .map_err(|error| error.to_string())
     }
 
     /// Publish complete current-state evidence and exact provider authority originals.
@@ -699,30 +1040,9 @@ impl State {
         consume: impl FnOnce(ProviderAdmissionSnapshotOriginalsV1<'_>) -> Result<T, String>,
     ) -> Result<T, WorldStateSnapshotError> {
         self.with_native_world_state_snapshot_cut_v1(tip, None, budget, |snapshot, world| {
-            let (council_head, council_predecessor) =
-                admission_originals(snapshot, world, None, budget)?;
-            let (provider_head, provider_predecessor) =
-                admission_originals(snapshot, world, Some(provider), budget)?;
-            let owner = world
-                .provider_owners
-                .get(&provider)
-                .ok_or("World snapshot native provider owner is absent")?;
-            require_target(
-                snapshot,
-                "world.provider_owners",
-                WorldStateElementKindV1::Table,
-                Some(hash_value(&provider)?),
-                hash_value(owner)?,
-            )?;
-            consume(ProviderAdmissionSnapshotOriginalsV1 {
-                world: snapshot,
-                council_head,
-                council_predecessor,
-                provider_head,
-                provider_predecessor,
-                owner,
-                stream_token: stream_token_originals(snapshot, world, provider, budget)?,
-            })
+            consume(retained_provider::admission_rows(
+                snapshot, world, provider, budget,
+            )?)
             .map_err(WorldStateSnapshotError::from)
         })
     }
@@ -745,64 +1065,49 @@ impl State {
         ) -> Result<T, String>,
     ) -> Result<T, WorldStateSnapshotError> {
         self.with_native_world_state_snapshot_cut_v1(tip, None, budget, |snapshot, world| {
-            if provider.as_bytes() == &[0; 32]
-                || crate::sumeragi::lanes::routing::committed_root_scope(world)
-                    != Some(iroha_data_model::block::consensus::SumeragiRootScope::Global)
-            {
-                return Err(
-                    "Custody projection requires a nonzero provider on the global root".into(),
-                );
-            }
-            let owner = world
-                .provider_owners
-                .get(&provider)
-                .ok_or("World snapshot native provider owner is absent")?;
-            require_target(
-                snapshot,
-                "world.provider_owners",
-                WorldStateElementKindV1::Table,
-                Some(hash_value(&provider)?),
-                hash_value(owner)?,
-            )?;
-            let current = stream_token_originals(snapshot, world, provider, budget)?;
-            if current.is_none() {
-                use iroha_data_model::sorafs::stream_token_custody::history::{
-                    head_key, record_key,
-                };
-                // Current typed absence cannot hide a value in the certified pre-tail cut.
-                for key in [head_key(provider), record_key(provider, 1)] {
-                    let target = (
-                        "world.smart_contract_state",
-                        WorldStateElementKindV1::Table,
-                        Some(hash_value(&key)?),
-                    );
-                    if snapshot
-                        .entries
-                        .binary_search_by(|entry| {
-                            (entry.field_id.as_str(), entry.kind, entry.key_hash).cmp(&target)
-                        })
-                        .is_ok()
-                    {
-                        return Err(
-                            "Custody absence differs from the certified original cut".into()
-                        );
-                    }
-                }
-            }
+            let (owner, current) =
+                retained_provider::custody_rows(snapshot, world, provider, budget)?;
             consume(snapshot, owner, current).map_err(WorldStateSnapshotError::from)
         })
     }
 
-    /// Publish the exact original SNS lease bytes at one native certified World cut.
+    /// Exercise the original full-body input in byte and error parity tests only.
+    #[cfg(test)]
+    pub(crate) fn with_sns_lease_snapshot_reference_for_test<T>(
+        &self,
+        tip: &CommittedBlock,
+        selector: &iroha_data_model::sns::NameSelectorV1,
+        budget: &AllocationBudget,
+        consume: impl FnOnce(&WorldStateSnapshotV1, &Vec<u8>) -> Result<T, String>,
+    ) -> Result<T, WorldStateSnapshotError> {
+        self.with_native_sns_lease_publication_v1(tip, selector, budget, consume)
+    }
+
+    /// Publish original SNS bytes using a sealed fully verified current-cut projection.
+    /// The source's complete transaction graphs have already retired.
     ///
     /// This is data publication only. The independent recipient selects its finality decision,
     /// qualified native schema, expected owner and current lease-validity time.
+    /// Obtain the cut through [`crate::sumeragi::certified_chain::read_current_certified_cut`].
     /// # Errors
     /// Private or unbound root, noncanonical selector, absent or tail-modified record, changed
     /// certified cut, unavailable original publication custody, or finite allocation bounds.
-    pub fn with_native_sns_lease_snapshot_v1<T>(
+    pub fn with_native_sns_lease_cut_v1<T>(
         &self,
-        tip: &CommittedBlock,
+        tip: &CurrentCertifiedCut,
+        selector: &iroha_data_model::sns::NameSelectorV1,
+        budget: &AllocationBudget,
+        consume: impl FnOnce(&WorldStateSnapshotV1, &Vec<u8>) -> Result<T, String>,
+    ) -> Result<T, WorldStateSnapshotError> {
+        if tip.root_scope() != iroha_data_model::block::consensus::SumeragiRootScope::Global {
+            return Err("SNS lease projection requires a certified global cut".into());
+        }
+        self.with_native_sns_lease_publication_v1(tip, selector, budget, consume)
+    }
+
+    fn with_native_sns_lease_publication_v1<T>(
+        &self,
+        tip: &impl SnapshotCut,
         selector: &iroha_data_model::sns::NameSelectorV1,
         budget: &AllocationBudget,
         consume: impl FnOnce(&WorldStateSnapshotV1, &Vec<u8>) -> Result<T, String>,
@@ -1063,9 +1368,24 @@ impl State {
         })
     }
 
-    fn with_native_world_state_snapshot_cut_v1<T>(
+    /// Inspect the complete original LtHash World at a certified fixture block.
+    #[cfg(test)]
+    pub(crate) fn with_world_snapshot_for_testing<T>(
         &self,
         tip: &CommittedBlock,
+        consume: impl FnOnce(&WorldStateSnapshotV1, &WorldBlock<'_>) -> T,
+    ) -> Result<T, WorldStateSnapshotError> {
+        self.with_native_world_state_snapshot_cut_v1(
+            tip,
+            None,
+            &self.ivm_execution_budget(),
+            |snapshot, world| Ok(consume(snapshot, world)),
+        )
+    }
+
+    fn with_native_world_state_snapshot_cut_v1<T>(
+        &self,
+        tip: &impl SnapshotCut,
         read_authority: Option<&AccountId>,
         budget: &AllocationBudget,
         consume: impl FnOnce(
@@ -1078,7 +1398,7 @@ impl State {
         if !generation.is_multiple_of(2) {
             return Err(StateViewError::Busy(publication_release).into());
         }
-        if tip.commitment().schedule.current.network_id != *self.network_id_ref() {
+        if tip.network() != *self.network_id_ref() {
             return Err("World snapshot native tip belongs to another network".into());
         }
         #[cfg(test)]
@@ -1098,7 +1418,7 @@ impl State {
             || cut.tip.core_hash() != tip.core_hash()
             || cut.tip.result() != tip.result()
             || cut.tip.creation_time_ms() != tip.block_time_ms()
-            || cut.root != tip.commitment().execution.world_state_root
+            || tip.world_state_root() != cut.root
         {
             // A real commit may publish between the first view and this capture.
             // Only the current original native publication can establish that race.
@@ -1305,7 +1625,7 @@ mod cut_observation_tests {
 
 fn admission_originals<'a>(
     snapshot: &WorldStateSnapshotV1,
-    world: &'a WorldBlock<'_>,
+    world: &'a impl WorldReadOnly,
     subject: Option<iroha_data_model::sorafs::capacity::ProviderId>,
     budget: &AllocationBudget,
 ) -> Result<(&'a Vec<u8>, Option<&'a Vec<u8>>), String> {
@@ -1322,7 +1642,7 @@ fn admission_originals<'a>(
     let read_original = |suffix: AdmissionHistoryPathV1| -> Result<&'a Vec<u8>, String> {
         let key = path(subject, suffix);
         let bytes = world
-            .smart_contract_state
+            .smart_contract_state()
             .get(&key)
             .ok_or("World snapshot native provider admission original is absent")?;
         require_target(
@@ -1346,7 +1666,7 @@ type StreamTokenOriginals<'a> = (&'a Vec<u8>, &'a Vec<u8>);
 
 fn stream_token_originals<'a>(
     snapshot: &WorldStateSnapshotV1,
-    world: &'a WorldBlock<'_>,
+    world: &'a impl WorldReadOnly,
     provider: iroha_data_model::sorafs::capacity::ProviderId,
     budget: &AllocationBudget,
 ) -> Result<Option<StreamTokenOriginals<'a>>, String> {
@@ -1361,7 +1681,7 @@ fn stream_token_originals<'a>(
     };
     let original = |key: StatePath| -> Result<&'a Vec<u8>, String> {
         let bytes = world
-            .smart_contract_state
+            .smart_contract_state()
             .get(&key)
             .ok_or("World snapshot token custody original is absent")?;
         require_target(

@@ -49,7 +49,8 @@ use crate::privacy_engines::{
 };
 use iroha_data_model::privacy::{
     IrohaIvmPrivateNoteStarkStatementV1, PrivacyConsensusLimitsV1,
-    PrivacyNativeConsensusBindingDigestV1, PrivacyNativeConsensusBindingV1, PrivacyProtocolIdV1,
+    PrivacyNativeConsensusBindingDigestV1, PrivacyNativeConsensusBindingV1,
+    PrivacyRuntimeProtocolIdV1,
 };
 use rand::TryRng;
 const TYPE_SHA_ROUND: usize = 0;
@@ -102,6 +103,7 @@ pub const IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1: usize = 8 * 1024 * 1024;
 const PRIVATE_NOTE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
         proof_magic: *b"IPS1",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
         security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -122,7 +124,7 @@ const PRIVATE_NOTE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
 pub const PRIVATE_NOTE_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
     aggregate::AggregateStarkDomainsV1 {
         digest_context: TransparentStarkDigestContextV1::new(
-            PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
             b"ivm-private-note-stark-profile-v1",
         ),
         base_leaf: b"ivm-private-note-stark-base-leaf-v1",
@@ -209,16 +211,26 @@ fn private_note_profile_fixed_columns_with_relation_profile_v1(
 ) -> Result<Vec<Vec<F>>, ProofManagedNoteStarkErrorV1> {
     let fixed = build_private_note_fixed_trace_with_profile_v1(statement, profile)
         .map_err(map_air_error_v1)?;
-    if fixed.rows.len() != PRIVATE_NOTE_TRACE_SIZE_V1 {
+    profile_fixed_columns_from_rows_v1(
+        &fixed.rows,
+        statement.action_digest.as_bytes(),
+        u128::from(statement.execution_epoch).to_be_bytes(),
+    )
+}
+
+/// Compile the fixed policy shared by private-note and private-swap SHA rows.
+pub(in crate::privacy_engines) fn profile_fixed_columns_from_rows_v1(
+    rows: &[PrivateNoteFixedRowV1],
+    action: &[u8; 32],
+    epoch: [u8; 16],
+) -> Result<Vec<Vec<F>>, ProofManagedNoteStarkErrorV1> {
+    if rows.len() != PRIVATE_NOTE_TRACE_SIZE_V1 {
         return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
     }
     let mut columns =
         vec![vec![F::ZERO; PRIVATE_NOTE_TRACE_SIZE_V1]; PRIVATE_NOTE_PROFILE_FIXED_WIDTH_V1];
-    let action = statement.action_digest.as_bytes();
-    let epoch = u128::from(statement.execution_epoch).to_be_bytes();
-    for (row, current) in fixed.rows.iter().enumerate() {
-        let next = fixed
-            .rows
+    for (row, current) in rows.iter().enumerate() {
+        let next = rows
             .get((row + 1).min(PRIVATE_NOTE_TRACE_SIZE_V1 - 1))
             .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
         match current {
@@ -527,7 +539,10 @@ const COPY_WIDTH: usize = PRIVATE_NOTE_COPY_WIDTH_V1;
 const DISTINCT_RIGHT_BITS_OFFSET: usize = SCRATCH_VM_DIFFERENCE_BITS_OFFSET;
 const VM_DIFFERENCE_BITS_OFFSET: usize = SCRATCH_VM_DIFFERENCE_BITS_OFFSET;
 include!("../shared_note_profile_constraints.rs");
-define_note_profile_constraint_residues_v1!(private_note_shared_constraint_residues_v1);
+define_note_profile_constraint_residues_v1!(
+    private_note_shared_constraint_residues_v1,
+    PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1
+);
 
 fn private_note_profile_constraint_residues_inner_v1(
     current: &[F],
@@ -1349,6 +1364,13 @@ mod tests {
             .expect("three-output seam candidate")
             .verify_into_bytes_v1(&adapter)
             .expect("verified three-output seam proof");
+        // Known answer for this fixture and seed, recorded with the dense FFT
+        // and schoolbook extension-field multiplication.
+        assert_eq!(
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&proof)),
+            "636438b8bfdce27b075923c1909de59db620266ecd61c07c9a89f2c0300da4f8",
+            "seeded three-output proof wire changed"
+        );
         verify_proof_managed_note_stark_v1(&adapter, &proof)
             .expect("canonical fixed output memos verify");
 

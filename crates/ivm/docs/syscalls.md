@@ -1,10 +1,11 @@
 //! IVM Syscall Table (ABI v1)
 
 This document lists IVM syscall numbers and their ABI for `abi_version = 1`.
-The host and VM enforce the fixed first-release ABI v1 policy: the set of
-available syscalls is fixed and unknown or disallowed numbers must be rejected
-with `E_SCALL_UNKNOWN` (mapped to `VMError::UnknownSyscall`). The canonical
-policy is centralized in `ivm::syscalls::is_syscall_allowed(policy, number)`.
+The host and VM enforce the execution root's exact selected ABI V1 host profile.
+The baseline and the separately named `iroha.ivm.runtime_lifecycle.v1` profile use
+the same syscall numbers and pointer type IDs. Unknown or disallowed syscall
+numbers are rejected with `E_SCALL_UNKNOWN` (mapped to `VmTrap::UnknownSyscall`).
+The number policy is centralized in `ivm::syscalls::is_syscall_allowed(policy, number)`.
 
 ABI policy
 - V1 (1): allows the canonical ABI surface listed here and in `abi_syscall_list()`; unknown numbers
@@ -19,16 +20,23 @@ ABI policy
   pointer mappings, caps, operation-specific state paths, and CNTR-bound read/write record validation.
   It also binds the generic-program discriminator, reserved transaction metadata,
   and exact sorted list of syscalls unavailable without an authenticated contract identity.
-  Display names and gas prices are not part of this digest.
+  Display names and gas prices are not part of this digest. This is the frozen baseline digest
+  (`ivm::syscalls::compute_abi_hash`, `7531b45d…`). The C10 profile's digest
+  (`compute_c10_abi_hash`), which no root selects yet, also binds the 48-byte program header
+  layout and the instruction-set section: the word layout, the operand format of every admitted
+  opcode, the 32-register file, the ZK privacy-tag join rule and the instruction fault mapping
+  (`Numeric(DivisionByZero)`, `Numeric(RegisterIntegerOverflow)`, `CallDepthExceeded`,
+  `ControlFlowViolation`).
   `ivm::gas::schedule_hash()` commits to the canonical gas schedule and every staged-metering phase
   name/tag independently.
 - Every allowed syscall must have exactly one explicit row in `spec/syscalls.toml`. Documentation
   generation rejects missing, duplicate, or extra rows instead of inventing an ABI signature from
   naming heuristics.
-- First release: ABI v1 is the only supported policy. `abi_version != 1` is rejected at admission,
-  and runtime upgrades must keep `abi_version = 1` without expanding the syscall or pointer‑ABI
-  surface. Tightening the unreleased V1 descriptor changes its hash, not its version; artifacts with
-  any older V1 hash fail closed at admission.
+- First release accepts only `abi_version = 1`. Each named host profile has an exact immutable
+  `abi_hash`; a root admits a contract only under a selected matching profile. The baseline
+  descriptor is unchanged by the separately published runtime lifecycle profile. Ordinary parser
+  entrypoints select the baseline; explicit policy-aware admission selects the named profile.
+  Unknown hashes fail closed without a fallback. A selected descriptor's semantics never change.
 
 Contract error presentation
 - `#[message("...")]` creates a sorted `ContractErrorMessage { error_type, code, message }`
@@ -56,10 +64,10 @@ Admission/host guardrails
 - Admission decodes the instruction stream and rejects `SCALL` numbers outside the ABI surface with
   `ValidationFail::NotPermitted` before execution, so mutated or malformed bytecode never reaches the
   host.
-- Runtime hosts must return `VMError::UnknownSyscall` for disallowed syscall numbers; the executor
+- Runtime hosts must return `VmTrap::UnknownSyscall` for disallowed syscall numbers; the executor
   surfaces the failure during validation so contracts cannot rely on undefined syscalls. Allowed
   syscall numbers that are not meaningful for a specific host return a metered
-  `VMError::NotImplemented` instead.
+  `VmTrap::NotImplemented` instead.
 - The ten extended `0x00FE0001..=0x00FE000A` Kotodama test helpers (fixture actors, seiyaku calls
   and rejection expectations, assertion failure reports, block height and transaction time
   control, and helper call-site records) are not ABI-v1 syscalls and do
@@ -67,7 +75,7 @@ Admission/host guardrails
   only in unreachable local test bodies, and the VM dispatches them only when the private
   test-suite loader capability is present and the host opts in; the runner supplies
   `KotoTestHost`. Production artifact admission, public raw/program/prepared loaders, adjacent
-  `0x00FE` IDs, and permissive custom hosts all fail with `VMError::UnknownSyscall`.
+  `0x00FE` IDs, and permissive custom hosts all fail with `VmTrap::UnknownSyscall`.
 - Reserved-metering host calls compute a deterministic, side-effect-free upper gas quote before
   dispatch, debit it before effects, and reconcile unused reserve afterward. Numeric V1 calls use
   staged metering instead: each phase is debited immediately before its bounded work, and no staged
@@ -77,7 +85,7 @@ Admission/host guardrails
   (including manifest-backed programs), and manifest `abi_hash` enforcement across both metadata and
   WSV manifests to keep the ABI surface deterministic end-to-end.
 
-`SCALL` carries an 8-bit syscall number in bytecode. `SYSTEM` is the extended `SCALLX` form and carries a 24-bit syscall number for ABI V1 calls outside the `SCALL` range. The host receives all syscall numbers as `u32`, and admission checks both encodings before execution. Structured arguments use the pointer‑ABI: canonical Norito TLVs may reside in INPUT, the allocated HEAP prefix, or at an exact loader-validated literal start. Stack, OUTPUT, unallocated HEAP, and arbitrary code offsets are not valid pointer provenance. Scalar values are passed in `r10+`. Return values are `u64` unless noted; pointer results are returned in `r10` and host-produced TLVs prefer INPUT before spilling to allocated HEAP.
+`SCALL` carries an 8-bit syscall number in bytecode. `SYSTEM` is the extended `SCALLX` form and carries a 24-bit syscall number for ABI V1 calls outside the `SCALL` range. Under the C10 profile, `SCALL` carries a 24-bit syscall number in bits 23..0 of its instruction word and there is no other syscall encoding. The host receives all syscall numbers as `u32`, and admission checks every encoding before execution. Structured arguments use the pointer‑ABI: canonical Norito TLVs may reside in INPUT, the allocated HEAP prefix, or at an exact loader-validated literal start. Stack, OUTPUT, unallocated HEAP, and arbitrary code offsets are not valid pointer provenance. Scalar values are passed in `r10+`. Return values are `u64` unless noted; pointer results are returned in `r10` and host-produced TLVs prefer INPUT before spilling to allocated HEAP.
 
 Query syscall (Norito)
 - `0xA1` and extended `0x010000` expect `r10=&NoritoBytes(QueryRequest)` and return `r10=&NoritoBytes(QueryResponse)`. The authority is always the calling contract; embedded authorities are ignored.
@@ -86,7 +94,7 @@ Query syscall (Norito)
 - Gas is `base + per_item + per_byte`, with per-item cost multiplied when sorting is requested and an offset penalty applied for large pagination skips.
 
 Vendor syscall (Norito)
-- `0xA0` expects `r10=&NoritoBytes(InstructionBox)` and a mandatory exact operation tag in `r11`: `1` for `SubmitBallot`, or `2` for `SubmitPrivacyZkX509CertificateV1`. Tag `0`, every other tag, and mismatched instruction types are rejected with `PermissionDenied`. The X509 request contains its public statement with zero request intent digest and an existing signed action attachment reference (slot zero), never copied proof bytes. The authoritative host derives the original signed intent and queues the request. Its `r10` result is a local `PendingAction` ordinal; verification and effects become authoritative only in the final transaction receipt. Hosts without original signed attachment custody refuse tag `2`. In particular a contract cannot execute `RecordSccpMessage` under any tag: an outbound SCCP record executes only from signed transactions, directly or through a multisig proposal that signed approvals execute (`specs/sccp.md` §4.4).
+- Under the baseline profile, `0xA0` expects `r10=&NoritoBytes(InstructionBox)` and a mandatory exact operation tag in `r11`: `1` for `SubmitBallot`, or `2` for `SubmitPrivacyZkX509CertificateV1`. Tag `0`, every other tag, and mismatched instruction types are rejected with `PermissionDenied`. The separately selected runtime lifecycle profile also defines tags `3` and `4` below. The X509 request contains its public statement with zero request intent digest and an existing signed action attachment reference (slot zero), never copied proof bytes. The authoritative host derives the original signed intent and queues the request. Its `r10` result is a local `PendingAction` ordinal; verification and effects become authoritative only in the final transaction receipt. Hosts without original signed attachment custody refuse tag `2`. In particular a contract cannot execute `RecordSccpMessage` under any tag: an outbound SCCP record executes only from signed transactions, directly or through a multisig proposal that signed approvals execute (`specs/sccp.md` §4.4).
 
 Ordering and OUTPUT
 - Syscalls execute in program order. Hosts must apply their side effects in the order received.
@@ -126,6 +134,12 @@ Gas enforcement (CoreHost)
 - Contract administration bridge syscalls charge `G_contract_admin + bytes`.
 - `CALL_CONTRACT` charges `G_call_contract + request bytes + return bytes` in
   the parent VM; child execution gas is consumed by the child VM.
+- A nested call stays within the caller's exact execution profile (engine and named host
+  policy). When the callee's authenticated prepared artifact runs another profile (the frozen
+  baseline and a C10 profile in either direction, or two C10 profiles), `CALL_CONTRACT` refuses
+  it with `PermissionDenied`, projected onto the caller profile's fault, after the boundary charge
+  and before any argument copy, runtime checkout, attachment or child execution. The charge does
+  not depend on whether the callee was already prepared.
 - Native asset escrow bridge syscalls charge `G_escrow + bytes`.
 - Soracloud runtime syscalls charge `G_soracloud + request bytes + response bytes`.
 - ZK verification uses the immutable `ZkGasScheduleV1` snapshot selected when
@@ -453,7 +467,7 @@ Smart‑contract helpers (Norito)
   - Executes the callee in a child VM. The parent escrows the available syscall gas and is charged the fixed request/return overhead plus all gas consumed by child instructions and child syscalls; unused escrow is refunded.
   - Every public callee has an explicit authorization policy and an authenticated permission declaration table. For a `kotoage fn` or `view fn`, `authorize(anyone)` opens invocation and `authorize(Role)` resolves the declared role. An instance role requires an exact address-and-name grant on the calling contract subject. An explicitly imported chain role requires that exact chain token with canonical JSON `null` payload; a typed built-in permission payload cannot satisfy it. Lifecycle hooks require the separate runtime address-and-hook token. Missing permission rejects the syscall with `PermissionDenied`. Invocation authority never supplies the separate permissions needed for ledger effects.
 
-Extended query/sysvar surface (`SYSTEM` / SCALLX)
+Extended query/sysvar surface (numbers above `0xFF`: `SYSTEM` / SCALLX in the baseline)
 - 0x010000 QUERY_EXECUTE_NORITO — Args: `r10=&NoritoBytes(QueryRequest)` → `ptr (&NoritoBytes(QueryResponse))` — Gas: G_scq
 - 0x010001 CORE_QUERY_GET — Args: `r10=CoreQueryEntityTagV1`, `r11=&typed entity id` → `r10=Option<View>` sum handle. The active projection is flattened in declaration order and contains exact typed leaf TLVs.
 - 0x010002 CORE_QUERY_PAGE — Args: `r10=CoreQueryEntityTagV1`, `r11=offset:i64 bits`, `r12=limit:1..=64` → `r10=List<View,64>` handle, `r11=Option<int>` sum handle. Pages preserve canonical ID order and expose a next offset only after a one-item lookahead proves another page exists.
@@ -670,13 +684,13 @@ Soracloud runtime host surface
 - 0xC8 SORACLOUD_READ_CONFIG — Args: `r10=&SoracloudRequest(ReadConfig)` → `r10=&SoracloudResponse(ReadConfig)`. Reads authoritative service config payload bytes for the active revision and is valid from ordinary Soracloud handlers.
 - IDs `0xC5` through `0xC7` are retired holes and must report `UnknownSyscall`; validator execution exposes neither plaintext node-local secrets nor nondeterministic network egress.
 - 0xC9 SORACLOUD_READ_SECRET_ENVELOPE — Args: `r10=&SoracloudRequest(ReadSecretEnvelope)` → `r10=&SoracloudResponse(ReadSecretEnvelope)`. Reads the authoritative committed client-ciphertext secret envelope for the active revision and is valid from ordinary Soracloud handlers.
-- All Soracloud payloads are Norito request/response envelopes carried in the Soracloud pointer-ABI types. Gas: G_soracloud + request bytes + response bytes. Host failures must be deterministic and receipt-stable, and unknown numbers still map to `VMError::UnknownSyscall`.
+- All Soracloud payloads are Norito request/response envelopes carried in the Soracloud pointer-ABI types. Gas: G_soracloud + request bytes + response bytes. Host failures must be deterministic and receipt-stable, and unknown numbers still map to `VmTrap::UnknownSyscall`.
 - Dedicated Soracloud handler execution uses `irohad`'s `SoracloudIvmHost` to
   produce response envelopes and stage deterministic runtime side effects.
   Ordinary contract execution through `CoreHostImpl` is fail-closed for these
   numbers: it validates the `SoracloudRequest` pointer type, schema version,
   syscall operation, and payload variant, then returns metered
-  `VMError::NotImplemented` with `G_soracloud + request bytes` and queues no
+  `VmTrap::NotImplemented` with `G_soracloud + request bytes` and queues no
   ISI. Wrong pointer types or operation/payload mismatches fail during request
   validation.
 
@@ -737,27 +751,98 @@ Notes
 - All calls execute via `CoreHost` and are subject to permission checks and invariants identical to built‑in ISIs.
 - Gas names reference entries in the generated gas table for the active bytecode header version.
 
+## Named runtime lifecycle host profile (ABI V1)
+
+`iroha.ivm.runtime_lifecycle.v1` is a separate immutable host definition, selected
+through `iroha.runtime.contract_lifecycle.v1` after kernel lifecycle storage is
+installed. It retains ABI version `1`, every baseline syscall number and pointer
+ID, and the same independently committed gas schedule. Its descriptor embeds the
+exact baseline descriptor and binds the additional operation tags, record schema
+identities, registration limits and authenticated kernel semantics. The baseline
+`0xA0` signature and generated table remain unchanged.
+
+| `0xA0/r11` | Canonical `r10` payload | Queued result |
+|---|---|---|
+| `3` | `&NoritoBytes(InstructionBox::RegisterContractRuntimeObligationV1)` | `r10=0` |
+| `4` | `&NoritoBytes(InstructionBox::CompleteRuntimeObligationV1)` | `r10=0` |
+
+Tag `3` takes `kind`, exact `terminal_effects` and `expires_ms`; it contains no
+caller-selected contract address or owner. The host authenticates the executing
+contract's active instance, subject and original entrypoint authorization. The
+kernel checks the same identity and exact manifest profile, rejects pending
+lifecycle hooks, and captures the terminal closure under canonical ordinary
+admission. Registered effects run once under the captured execution definitions;
+registration does not preserve an older deployed contract's code. Tag `4` accepts
+only the executing contract subject as `owner` and uses the existing completion
+handler. Original authorization is revalidated when queued effects apply.
+
+Both tags queue typed effects in the ordinary ordered atomic host pipeline. A
+zero return means queuing succeeded; it does not certify execution or settlement.
+They cannot borrow an enclosing completion exemption to create new work. Naked
+signed/native registration, a caller-selected subject, an inactive instance and
+an unknown or mismatched tag are refused. The frozen account-controlled
+registration instruction keeps its existing lifecycle-controller rules.
+
+Named-profile artifacts require deployable `CNTR` metadata. The header,
+`CNTR.abi_hash` and on-chain manifest must carry the same exact selected hash;
+generic programs and local test-harness artifacts cannot select this profile.
+The generated hash table in [`ivm_header.md`](../../../specs/ivm_header.md) lists
+the two distinct definitions. No ABI V2 or node-local policy toggle is introduced.
+
+## Restricted generic carrier profile (ABI v1)
+
+`iroha.ivm.generic_carrier.v1` is a distinct C10 profile for the separately selected
+carrier kernel. It remains unavailable for governed activation until its complete
+execution and physical storage path passes qualification. Existing host definitions
+and ordinary raw, deployed and trigger interfaces retain their original behavior.
+
+The initial contract accepts one original externally signed carrier instruction,
+executed at raw `main` without `CNTR` or debug sections. Methods are public: payload
+fields never establish authenticated caller identity or account permissions. Initial
+`r10` points to the original complete canonical carrier frame as `NoritoBytes`;
+successful `HALT` returns `r10 = 0`. Only `NoritoBytes` pointers are admitted.
+
+| Syscall | Arguments | Result |
+| --- | --- | --- |
+| `STATE_GET` (`0x50`) | `r10`: declared read index; `r11`: canonical bare key TLV | `r10`: complete canonical record TLV, or zero if absent |
+| `STATE_SET` (`0x51`) | `r10`: declared write index; `r11`: key TLV; `r12`: complete record TLV | Zero |
+| `STATE_DEL` (`0x52`) | `r10`: declared write index; `r11`: key TLV | Zero |
+| `INPUT_PUBLISH_TLV` (`0xE0`), `ALLOC` (`0xF0`) | Existing C10 arguments | Existing C10 result |
+
+Each index resolves to the immutable dependency list of the selected implementation.
+A write dependency never grants reads. Reads consult the existing ordered effect queue
+before the original State, but still require a read dependency. Writes remain queued
+until the VM succeeds and the complete group passes original-source, schema, storage
+and effect-limit admission; the existing World transaction owns rollback. The new
+typed group debits one item and `64 + key bytes + value frame bytes` per write against
+the original signed root's limits. VM gas remains chargeable after semantic rejection;
+local resource refusals retain the original unpublished attempt owner. Scans, nested
+calls, native instructions, events, parameters and permission operations are absent.
+
 ## ABI Stability (ABI v1)
 
-This is the first release, so the ABI surface is still allowed to change before
-release cut. The shipped runtime still has exactly one policy, ABI v1, and every
-node enforces that policy unconditionally.
+This is the first release and ABI V1 is the only version. A definition may change
+before any live selection contains it; once selected, its encoding and semantics
+are immutable. Governed upgrades publish distinct definitions and select the
+exact host profile each contract requires.
 
 - `ProgramMetadata.abi_version` must be `1`; other values are rejected at admission.
 - Runtime upgrade manifests must keep `abi_version = 1`; there is no V2 policy yet.
 - ABI goldens (syscall list, ABI hash, pointer type IDs) are pinned to the current
   v1 surface and must be updated in the same change whenever the first-release
   surface intentionally changes.
-- A changed ABI hash is a `contract_redeployment` cutover
+- Replacing the unreleased baseline ABI hash is a `contract_redeployment` cutover
   ([`specs/first_release_history_cutover.md`](../../../specs/first_release_history_cutover.md)).
   Record the new hash under `declared_abi_cutover` in
   `specs/first_release_history_cutover.json` and regenerate, through its own
   generator, every artifact the `abi` surface lists as carrying it;
   `scripts/check_first_release_history.py` fails until the golden, the carriers
-  and the inventory agree. Admission keeps rejecting any other `abi_hash`.
-- Syscall `0xA0` defines two typed operation tags, `1=SubmitBallot` and
-  `2=SubmitPrivacyZkX509CertificateV1`; every
-  other tag is rejected. Contracts cannot record outbound SCCP messages: an
+  and the inventory agree. Publishing a distinct named profile keeps the baseline
+  hash and its artifacts intact; the root must explicitly select the new definition.
+- Under the baseline profile, syscall `0xA0` defines two typed operation tags,
+  `1=SubmitBallot` and `2=SubmitPrivacyZkX509CertificateV1`; every other tag is
+  rejected. The runtime lifecycle profile additionally admits exactly tags `3`
+  and `4` as specified above. Contracts cannot record outbound SCCP messages: an
   encoded `RecordSccpMessage` fails under every tag, and a contract-registered
   trigger or any other opaque execution output that derives `RecordSccpMessage`
   is refused (`specs/sccp.md` §4.4). The argument text of `spec/syscalls.toml`
@@ -788,8 +873,8 @@ node enforces that policy unconditionally.
   default exclusion list: an added, removed or renamed syscall fails the inventory tests until
   it is mapped, and an unfinished syscall relation keeps complete proof coverage open. See
   [`proof_coverage.md`](proof_coverage.md).
-- Any future post-release ABI break must be delivered through a new policy/version
-  with updated tests and docs.
+- Any new host semantics require a separately named immutable profile with updated
+  tests and docs. A different ABI version requires its own explicit protocol definition.
 
 <!-- BEGIN GENERATED SYSCALLS -->
 | Number | Name | Args | Return | Gas |

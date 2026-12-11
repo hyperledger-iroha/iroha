@@ -24,7 +24,7 @@ use iroha_sumeragi::{
 use std::time::Duration;
 
 /// One explicitly synthetic rejection; the fixture certifies results it never executes.
-pub(in crate::kagemusha_wallet_state_v1::native_owner) fn rejected() -> TransactionResultInner {
+pub(crate) fn rejected() -> TransactionResultInner {
     Err(TransactionRejectionReason::LimitCheck(
         TransactionLimitError {
             reason: "synthetic rejection".into(),
@@ -54,6 +54,59 @@ pub(in crate::kagemusha_wallet_state_v1::native_owner) fn signed_action(
         .sign(key.private_key())
 }
 
+/// The canonical wire of one ledger action for `victim`'s account, signed by `attacker` and
+/// carrying `attacker`'s key as its authority witness. The signature verifies under the carried
+/// key, but the witness does not bind the authority (`specs/account_id_commitment.md` section
+/// 5.3, W4), so no original may be read from it.
+pub(in crate::kagemusha_wallet_state_v1::native_owner) fn forged_witness_wire(
+    native: &NativeFinalityFixture,
+    victim: &KeyPair,
+    attacker: &KeyPair,
+    scheme: [u8; 32],
+    action: KagemushaWalletLedgerActionV1,
+) -> Vec<u8> {
+    let mut builder = TransactionBuilder::new(
+        native.network_id(),
+        AccountId::new(victim.public_key().clone()),
+        FeePaymentIntent::authority(vec![], None),
+    );
+    builder.set_creation_time(Duration::from_millis(
+        native.next_header().creation_time_ms - 1,
+    ));
+    let builder = builder.with_instructions([KagemushaWalletLedgerV1::new(scheme, action)]);
+    let signature =
+        iroha_crypto::Signature::try_new(attacker.private_key(), &builder.payload_hash_bytes())
+            .unwrap();
+    // The builder binds the witness it attaches, so the victim's key is attached and then
+    // replaced on the wire: the witness is the wire's last field and an Ed25519 witness ends
+    // in its 32 key bytes.
+    let mut wire = builder
+        .try_build_with_signature(signature, victim.public_key())
+        .unwrap()
+        .encode_wire_v1()
+        .unwrap();
+    let (_, victim_key) = victim.public_key().to_bytes();
+    let (_, attacker_key) = attacker.public_key().to_bytes();
+    let at = wire.len() - victim_key.len();
+    assert_eq!(&wire[at..], victim_key, "the wire ends in the witness key");
+    wire[at..].copy_from_slice(attacker_key);
+    let forged = SignedTransaction::decode_all_versioned(&wire).unwrap();
+    assert_eq!(
+        forged.encode_wire_v1().unwrap(),
+        wire,
+        "the forged wire stays canonical"
+    );
+    assert!(
+        forged
+            .signature()
+            .0
+            .verify(attacker.public_key(), forged.payload())
+            .is_ok(),
+        "the signature verifies under the carried key"
+    );
+    wire
+}
+
 /// The fixture's next block of exactly these signed inputs and synthetic results.
 pub(in crate::kagemusha_wallet_state_v1::native_owner) fn block(
     native: &NativeFinalityFixture,
@@ -70,7 +123,7 @@ pub(in crate::kagemusha_wallet_state_v1::native_owner) fn block(
 }
 
 /// Certify the fixture's next block of exactly these signed inputs and synthetic results.
-pub(in crate::kagemusha_wallet_state_v1::native_owner) fn certify(
+pub(crate) fn certify(
     native: &mut NativeFinalityFixture,
     transactions: &[SignedTransaction],
     results: Vec<TransactionResultInner>,
@@ -118,7 +171,7 @@ pub(in crate::kagemusha_wallet_state_v1::native_owner) fn advance(
 }
 
 /// The exact original Torii serves for one Network input of a certified block.
-pub(in crate::kagemusha_wallet_state_v1::native_owner) fn original(
+pub(crate) fn original(
     block: &VerifiedSumeragiBlock,
     input_index: u32,
 ) -> KagemushaWalletLedgerFinalityV1 {
@@ -490,4 +543,66 @@ fn retained_wire_recomputes_its_entrypoint_and_lost_bytes_are_custody_loss() {
     assert!(matches!(refused, Err(Error::DecodeResource(ref cause))
         if cause.kind() == norito::core::DecodeLocalRefusalKind::EnclosingLimit));
     assert_eq!(signed_original(&wire).unwrap(), signed);
+}
+
+#[test]
+fn bound_single_key_reads_only_a_binding_single_witness() {
+    use iroha_data_model::{
+        account::{MultisigMember, MultisigPolicy},
+        transaction::signed::{MultisigSignature, MultisigSignatures},
+    };
+    let native = NativeFinalityFixture::start("ledger-outcome-bound-key");
+    let key = KeyPair::from_seed(vec![53; 32], Algorithm::Ed25519);
+    let attacker = KeyPair::from_seed(vec![54; 32], Algorithm::Ed25519);
+    let action = || KagemushaWalletLedgerActionV1::Activate(vec![7; 96]);
+    let read = |transaction: &SignedTransaction| {
+        bound_single_key(transaction, "single", "bundle")
+            .map(|(algorithm, key)| (algorithm, key.to_vec()))
+    };
+
+    let honest = signed_action(&native, &key, [6; 32], action(), 0);
+    assert_eq!(
+        read(&honest).unwrap(),
+        (Algorithm::Ed25519, key.public_key().to_bytes().1.to_vec())
+    );
+
+    let forged = SignedTransaction::decode_all_versioned(&forged_witness_wire(
+        &native,
+        &key,
+        &attacker,
+        [6; 32],
+        action(),
+    ))
+    .unwrap();
+    assert!(matches!(read(&forged), Err(Error::Invalid("single"))));
+
+    // A single-key authority with a bundle keeps the refusal it met before the witness.
+    let mut bundled = honest.clone();
+    bundled.set_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
+        0,
+        honest.signature().0.clone(),
+    )]));
+    assert!(matches!(read(&bundled), Err(Error::Invalid("bundle"))));
+
+    // A multisig authority binds its witness but has no single key.
+    let policy = MultisigPolicy::new(
+        1,
+        vec![MultisigMember::new(key.public_key().clone(), 1).unwrap()],
+    )
+    .unwrap();
+    let mut builder = TransactionBuilder::new(
+        native.network_id(),
+        AccountId::new_multisig(policy.clone()),
+        FeePaymentIntent::authority(vec![], None),
+    );
+    builder.set_creation_time(Duration::from_millis(1));
+    let multisig = builder
+        .with_instructions([KagemushaWalletLedgerV1::new([6; 32], action())])
+        .sign_multisig_with_policy(&policy, [key.private_key()]);
+    multisig.verify_signature().unwrap();
+    assert!(matches!(read(&multisig), Err(Error::Invalid("single"))));
+    // Its class alone refuses it: a bundle the section 5.4 checks would refuse changes nothing.
+    let mut emptied = multisig.clone();
+    emptied.set_multisig_signatures(MultisigSignatures::new(Vec::new()));
+    assert!(matches!(read(&emptied), Err(Error::Invalid("single"))));
 }

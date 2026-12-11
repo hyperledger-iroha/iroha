@@ -65,7 +65,7 @@ cargo run -p sorafs_orchestrator --bin sorafs_cli -- \
   --manifest-json-out artifacts/manifest.json \
   --pin-min-replicas=3 \
   --pin-storage-class=warm \
-  --pin-retention-epoch=42
+  --pin-retention-epoch="$SORAFS_RETENTION_EPOCH"
 
 ```
 
@@ -90,6 +90,19 @@ Key behaviours:
 - The manifest builder reads the JSON emitted by `car pack`, applies optional
   pin-policy overrides (`--pin-*` flags), and writes both Norito binary output
   and (optionally) a JSON view for debugging.
+- `iroha app sorafs toolkit pack` requires `--pin-retention-epoch` as an explicit
+  future absolute Unix second and accepts `--pin-min-replicas` (default three).
+  Standalone `manifest build` also accepts both policy fields. Select the prepaid
+  retention deadline explicitly; `86400` is a historical absolute timestamp, not a
+  one-day duration.
+- `toolkit pack` outputs must be distinct files that neither replace the input nor lie
+  inside a directory input. A conflicting command is refused before the input is read.
+- Core builds an automatic replication order when it registers a manifest, or when
+  the council approves it if approval is required. The order's 24-hour ingest
+  deadline must fall before the retention epoch, so Core refuses a retention
+  epoch that is not more than 86 400 seconds after the registration or approval
+  block time. `toolkit pack` refuses a deadline within 24 hours of the current
+  time. Leave enough margin for the time until registration and any approval.
 - The CLI writes a pretty-printed summary to STDOUT and, when `--summary-out`
   is supplied, mirrors the same JSON to disk. Downstream automation can diff the
   summary or extract digests/TLV metadata without parsing the CAR file directly.
@@ -97,13 +110,23 @@ Key behaviours:
   ordered chunk specifications to the non-zero BLAKE3 digest of the complete
   payload. The multi-source orchestrator rejects bare arrays, missing bindings,
   and substituted payloads.
+- `car pack`, `storage prepare`, `proof verify --payload`, `deploy --payload` and
+  `iroha app sorafs toolkit pack` read their source file or directory in bounded
+  streaming passes and never hold the payload in memory. A source may be at most
+  4 GiB; the entry, path, chunk and metadata limits are unchanged. The source must
+  be a direct (unlinked) file or directory that other users cannot modify, and must
+  stay unchanged until the command finishes: each pass refuses added, removed,
+  replaced or modified files. Write outputs outside the source directory. `deploy`
+  reads the source again while it stages chunks, so leave it in place until the
+  publication completes.
 - `manifest submit` recomputes the chunk SHA3 digest when a plan is provided,
   validates alias inputs, and forwards Ed25519 keys via the Norito
   `ExposedPrivateKey` wrapper just like the Torii Rust client.
-- `proof verify` rebuilds the PoR store, reports the deterministic chunk digest,
+- `proof verify` reproduces the PoR root, reports the deterministic chunk digest,
   and surfaces the payload/CAR digests so CI can gate registry submission.
   Supply `--payload=PATH` with the original source directory for multi-file
-  archives. Native bounded acquisition reconstructs the complete file layout;
+  archives. Streaming acquisition reconstructs the complete file layout and
+  compares every CAR byte with the canonical archive without loading either;
   the canonical chunk-fetch envelope alone carries no paths. A supplied
   `--chunk-plan` must match the reconstructed chunks and whole-payload digest.
   Manifest and CAR inputs use retained regular-file reads, bounded respectively

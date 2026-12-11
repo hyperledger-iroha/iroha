@@ -137,6 +137,47 @@ impl Faults for FailPublishedSync {
 }
 
 #[test]
+fn new_height_parent_sync_completes_publication_and_is_retried_on_refusal() {
+    #[derive(Default)]
+    struct RefuseSync(Mutex<Option<PathBuf>>);
+    impl Faults for RefuseSync {
+        fn before(&self, step: FsStep, path: &Path) -> io::Result<()> {
+            if step == FsStep::SyncDir && self.0.lock().as_deref() == Some(path) {
+                return Err(io::Error::other("parent sync refused"));
+            }
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (body, source, budget) = fixture(1025);
+    let faults = Arc::new(RefuseSync::default());
+    let store = FileBodyStore::open_with_faults(
+        root.path(),
+        &source.instance(),
+        Arc::new(BlsCrypto::new()),
+        BodyLimits::default(),
+        budget.clone(),
+        faults.clone(),
+    )
+    .unwrap();
+    *faults.0.lock() = Some(store.dir().to_owned());
+    let path = store.body_path(source.height(), &source.block_hash());
+    for _ in 0..2 {
+        let error = store.put(&source.block_hash(), &body).unwrap_err();
+        assert_eq!(error.to_string(), "parent sync refused");
+        let mut pending = store.pending_write.lock();
+        let original = pending.as_mut().expect("unacknowledged body");
+        let encoded = original.prepared.prepare(&budget).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), encoded);
+    }
+    *faults.0.lock() = None;
+    store.put(&source.block_hash(), &body).unwrap();
+    assert!(store.pending_write.lock().is_none());
+    assert_eq!(restored(&store, &source, &budget), body);
+}
+
+#[test]
 fn publication_refusal_keeps_the_actual_original_owners_and_encoded_pointer() {
     let root = tempfile::tempdir().unwrap();
     let (body, source, budget) = fixture(23572);

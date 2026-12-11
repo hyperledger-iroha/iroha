@@ -176,39 +176,34 @@ fn consume_signed_query_replay_key(
         )?;
         std::io::Write::write_all(writer, payload.network_id.as_bytes())?;
         std::io::Write::write_all(writer, &payload.nonce)?;
-        let public_key = payload
+        // The replay identity is the authority ID's canonical bytes: one
+        // single-key ID per key, so it separates nonces exactly as the key
+        // would, and it needs no key (`specs/account_id_commitment.md`
+        // section 5.5). Admission already refused any other class.
+        if payload.authority.class() != iroha_data_model::account::AccountClass::SingleKey {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "signed-query authority is not single-key",
+            ));
+        }
+        let authority = payload
             .authority
-            .controller()
-            .single_signatory()
-            .ok_or_else(|| {
+            .to_account_address()
+            .and_then(|address| address.canonical_bytes())
+            .map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "signed-query authority is not single-key",
+                    "signed-query authority cannot be encoded",
                 )
             })?;
-        let (algorithm, key_payload) = public_key.try_to_bytes().map_err(|_| {
+        let authority_len = u32::try_from(authority.len()).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "signed-query public key is malformed",
+                "signed-query authority exceeds replay-key framing",
             )
         })?;
-        let algorithm = algorithm.as_static_str().as_bytes();
-        let algorithm_len = u16::try_from(algorithm.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "signed-query algorithm name exceeds replay-key framing",
-            )
-        })?;
-        let key_len = u32::try_from(key_payload.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "signed-query public key exceeds replay-key framing",
-            )
-        })?;
-        std::io::Write::write_all(writer, &algorithm_len.to_be_bytes())?;
-        std::io::Write::write_all(writer, algorithm)?;
-        std::io::Write::write_all(writer, &key_len.to_be_bytes())?;
-        std::io::Write::write_all(writer, key_payload)?;
+        std::io::Write::write_all(writer, &authority_len.to_be_bytes())?;
+        std::io::Write::write_all(writer, &authority)?;
         if let Some(route) = route {
             std::io::Write::write_all(writer, &route.lane_id.as_u32().to_be_bytes())?;
             std::io::Write::write_all(writer, &route.dataspace_id.as_u64().to_be_bytes())?;
@@ -656,6 +651,51 @@ mod signed_query_verification_tests {
         assert!(format!("{error:?}").contains("nonce already used"));
     }
     #[test]
+    fn signed_query_replay_keys_separate_authorities_and_refuse_other_classes() {
+        let first = checked_routing_fixture_keypair(
+            0xe6,
+            Algorithm::Ed25519,
+            "derive first signed-query replay authority fixture key",
+        );
+        let second = checked_routing_fixture_keypair(
+            0xe7,
+            Algorithm::Ed25519,
+            "derive second signed-query replay authority fixture key",
+        );
+        let network_id = network_id(0x4b);
+        let admission = admission_for(network_id);
+        let mut payload = verify_signed_query_request_at(
+            fresh_signed_find_abi_version(&first, network_id, 13),
+            &admission,
+            NOW_MS,
+        )
+        .expect("the first authority consumes its nonce");
+        verify_signed_query_request_at(
+            fresh_signed_find_abi_version(&second, network_id, 13),
+            &admission,
+            NOW_MS,
+        )
+        .expect("the same nonce of another authority is not a replay");
+        payload.authority = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(first.public_key().clone(), 1)
+                        .expect("multisig member"),
+                ],
+            )
+            .expect("multisig policy"),
+        );
+        let error = consume_signed_query_nonce(&payload, &admission)
+            .expect_err("only a single-key authority has a replay identity");
+        assert!(matches!(
+            error,
+            Error::Query(ValidationFail::QueryFailed(
+                QueryExecutionFail::CapacityLimit
+            ))
+        ));
+    }
+    #[test]
     fn fanout_route_replay_keys_are_exact_route_scoped() {
         let signer = checked_routing_fixture_keypair(
             0xe8,
@@ -744,6 +784,11 @@ pub struct OrdinaryQueryExecutionPlan {
     continue_budget: Option<u64>,
 }
 impl OrdinaryQueryExecutionPlan {
+    pub(crate) const fn ordinary_limits(
+        self,
+    ) -> iroha_core::smartcontracts::isi::query::OrdinaryQueryExecutionLimits {
+        self.ordinary_limits
+    }
     pub(crate) fn is_stored_start(self, request: &iroha_data_model::query::QueryRequest) -> bool {
         self.mode == iroha_core::query::snapshot::CursorMode::Stored
             && matches!(request, iroha_data_model::query::QueryRequest::Start(_))
@@ -756,6 +801,8 @@ impl OrdinaryQueryExecutionPlan {
 /// Capture one app-local ordinary policy before any weighted promotion.
 pub fn ordinary_query_execution_plan(
     state: &CoreState,
+    live_query_store: &LiveQueryStoreHandle,
+    authority: &AccountId,
     request: &iroha_data_model::query::QueryRequest,
     opts: &QueryOptions,
     policy: crate::OrdinaryQueryServerPolicy,
@@ -819,10 +866,61 @@ pub fn ordinary_query_execution_plan(
     if singular_execution {
         limits = limits.with_singular_output_limits(policy.singular_output_limits);
     }
+    let ordinary_limits = if matches!(
+        request,
+        iroha_data_model::query::QueryRequest::Start(query)
+            if query.item == iroha_data_model::query::QueryItemKind::AssetEscrowScopeOriginalV1
+    ) {
+        if mode != CursorMode::Ephemeral {
+            return Err(ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Conversion(
+                    "escrow scope admits only an ephemeral complete result".into(),
+                ),
+            )
+            .into());
+        }
+        policy.complete_asset_scope_limits.ok_or_else(|| {
+            ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
+            )
+        })?
+    } else if matches!(
+        request,
+        iroha_data_model::query::QueryRequest::Start(query)
+            if query.item == iroha_data_model::query::QueryItemKind::Trigger
+    ) {
+        policy.trigger_limits.ok_or_else(|| {
+            ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
+            )
+        })?
+    } else if let iroha_data_model::query::QueryRequest::Continue(cursor) = request {
+        if mode != CursorMode::Stored {
+            return Err(ValidationFail::NotPermitted(
+                "cursor continuation requires stored cursor mode".to_owned(),
+            )
+            .into());
+        }
+        // Authenticate the existing cursor before selecting its reservation.
+        // The lookup copies only fixed-size facts; Core rechecks the original
+        // complete policy and archive after the matching lease is acquired.
+        let retained = live_query_store
+            .ordinary_cursor_execution_limits(cursor, authority)
+            .map_err(ValidationFail::QueryFailed)?;
+        if retained != policy.limits && policy.trigger_limits != Some(retained) {
+            return Err(ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Expired,
+            )
+            .into());
+        }
+        retained
+    } else {
+        policy.limits
+    };
     Ok(OrdinaryQueryExecutionPlan {
         mode,
         limits,
-        ordinary_limits: policy.limits,
+        ordinary_limits,
         singular_execution,
         stored_start_budget,
         requested_gas_budget: opts.gas_units,

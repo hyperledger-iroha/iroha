@@ -18,9 +18,9 @@ const deterministicPublicKey = (seedByte) =>
 const ALICE_KEY = deterministicPublicKey(0x11);
 const BOB_KEY = deterministicPublicKey(0x22);
 const CONTROLLER_KEY = deterministicPublicKey(0x44);
-const ALICE_ID = AccountAddress.fromAccount({ publicKey: ALICE_KEY }).toI105();
-const BOB_ID = AccountAddress.fromAccount({ publicKey: BOB_KEY }).toI105();
-const CONTROLLER_ID = AccountAddress.fromAccount({ publicKey: CONTROLLER_KEY,
+const ALICE_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALICE_KEY }).toI105();
+const BOB_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: BOB_KEY }).toI105();
+const CONTROLLER_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: CONTROLLER_KEY,
 }).toI105();
 
 const sampleSpec = () =>

@@ -32,8 +32,8 @@ use iroha_model_base::chain::ChainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_primitives::json::Json;
+use iroha_primitives::nonzero;
 use iroha_test_samples::gen_account_in;
-use nonzero_ext::nonzero;
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
 use tempfile::tempdir;
 const TEST_CHAIN_ID: &str = "00000000-0000-0000-0000-000000000000";
@@ -200,6 +200,7 @@ fn multilane_catalog_sets_up_storage_and_routing() -> Result<()> {
         configured_lane_catalog: lane_catalog.clone(),
         lane_config: lane_config.clone(),
         dataspace_catalog: dataspace_catalog.clone(),
+        configured_dataspace_catalog: dataspace_catalog.clone(),
         routing_policy: LaneRoutingPolicy::default(),
         ..Default::default()
     })?;

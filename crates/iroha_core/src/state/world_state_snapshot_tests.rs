@@ -148,8 +148,8 @@ fn provider_snapshot_publishes_original_current_heads_and_refuses_an_obsolete_cu
             &budget,
             |originals| {
                 assert_eq!(
-                    originals.world.root().unwrap(),
-                    tip.commitment().execution.world_state_root
+                    tip.commitment().execution.world_state_root,
+                    originals.world.root().unwrap()
                 );
                 assert_eq!(
                     originals.world.schema_hash,
@@ -414,8 +414,8 @@ fn snapshot_preserves_original_request_capacity_and_release_before_retry() {
     with_asset_snapshot(state, &tip, &asset, &request, |snapshot, _, _| {
         called.set(true);
         assert_eq!(
-            snapshot.root().unwrap(),
-            tip.commitment().execution.world_state_root
+            tip.commitment().execution.world_state_root,
+            snapshot.root().unwrap()
         );
         Ok(())
     })
@@ -547,8 +547,8 @@ fn snapshot_separates_original_world_pool_from_request_and_response_capacity() {
     let original_bytes = execution.reserved_bytes();
     let (bytes, charge) = with_asset_snapshot(state, &tip, &asset, &budget, |snapshot, _, _| {
         assert_eq!(
-            snapshot.root().unwrap(),
-            tip.commitment().execution.world_state_root
+            tip.commitment().execution.world_state_root,
+            snapshot.root().unwrap()
         );
         assert!(execution.reserved_bytes() > original_bytes);
         assert!(
@@ -657,8 +657,8 @@ fn snapshot_preserves_original_world_capacity_release_and_exact_retry() {
     with_asset_snapshot(state, &tip, &asset, &request, |snapshot, _, _| {
         called.set(true);
         assert_eq!(
-            snapshot.root().unwrap(),
-            tip.commitment().execution.world_state_root
+            tip.commitment().execution.world_state_root,
+            snapshot.root().unwrap()
         );
         Ok(())
     })
@@ -690,8 +690,8 @@ fn certified_world_cut_survives_equivalent_and_refused_manifest_refresh() {
         let assert_proof = || {
             with_asset_snapshot(state, &tip, &asset, &budget, |snapshot, _, _| {
                 assert_eq!(
-                    snapshot.root().unwrap(),
-                    tip.commitment().execution.world_state_root
+                    tip.commitment().execution.world_state_root,
+                    snapshot.root().unwrap()
                 );
                 Ok(())
             })
@@ -772,8 +772,8 @@ fn certified_world_cut_survives_equivalent_and_refused_manifest_refresh() {
         &budget,
         |snapshot, _, _| {
             assert_eq!(
-                snapshot.root().unwrap(),
-                successor.commitment().execution.world_state_root
+                successor.commitment().execution.world_state_root,
+                snapshot.root().unwrap()
             );
             Ok(())
         },
@@ -825,8 +825,8 @@ fn replayed_world_cut_survives_exact_startup_queue_handoff_without_another_block
         state
             .with_native_world_state_snapshot_cut_v1(&tip, None, &budget, |snapshot, _| {
                 assert_eq!(
-                    snapshot.root().unwrap(),
-                    tip.commitment().execution.world_state_root
+                    tip.commitment().execution.world_state_root,
+                    snapshot.root().unwrap()
                 );
                 Ok(())
             })
@@ -919,15 +919,32 @@ fn sns_lease_snapshot_authenticates_native_record_and_refuses_changed_or_unfunde
     let authenticated = verifier
         .verify(&crate::sumeragi::finality::build_proof(&chain.state().view(), 2).unwrap())
         .unwrap();
-    let tip = chain.committed(2);
+    let source_limits = crate::sumeragi::certified_chain::CurrentCutSourceLimits::new(
+        iroha_data_model::sumeragi::finality::NATIVE_FINALITY_MAX_BLOCK_BYTES,
+        iroha_data_model::sumeragi::finality::NATIVE_FINALITY_MAX_JOURNAL_BYTES,
+        3,
+    )
+    .unwrap();
+    let frames = AllocationBudget::new(
+        iroha_data_model::sumeragi::finality::NATIVE_FINALITY_MAX_JOURNAL_BYTES,
+    );
+    let graphs = AllocationBudget::new(240_000_000);
+    let tip = crate::sumeragi::certified_chain::read_current_certified_cut(
+        &chain.state().view(),
+        2,
+        chain.root_scope(),
+        source_limits,
+        &frames,
+        &graphs,
+    )
+    .unwrap();
+    assert_eq!(frames.reserved_bytes(), 0);
+    assert_eq!(graphs.reserved_bytes(), 0);
     let budget = AllocationBudget::new(32 * 1024 * 1024);
     let bytes = chain
         .state()
-        .with_native_sns_lease_snapshot_v1(&tip, &selector, &budget, |world, bytes| {
-            assert_eq!(
-                world.root().unwrap(),
-                tip.commitment().execution.world_state_root
-            );
+        .with_native_sns_lease_cut_v1(&tip, &selector, &budget, |world, bytes| {
+            assert_eq!(tip.world_state_root(), world.root().unwrap());
             norito::encode_canonical(&SnsLeaseProofRefV1::new(world, bytes))
                 .map_err(|e| e.to_string())
         })
@@ -952,15 +969,10 @@ fn sns_lease_snapshot_authenticates_native_record_and_refuses_changed_or_unfunde
     assert!(
         chain
             .state()
-            .with_native_sns_lease_snapshot_v1(
-                &tip,
-                &selector,
-                &AllocationBudget::new(0),
-                |_, _| {
-                    called.set(true);
-                    Ok(())
-                }
-            )
+            .with_native_sns_lease_cut_v1(&tip, &selector, &AllocationBudget::new(0), |_, _| {
+                called.set(true);
+                Ok(())
+            })
             .is_err()
     );
     let missing = iroha_data_model::sns::NameSelectorV1::new(
@@ -971,7 +983,7 @@ fn sns_lease_snapshot_authenticates_native_record_and_refuses_changed_or_unfunde
     assert!(
         chain
             .state()
-            .with_native_sns_lease_snapshot_v1(&tip, &missing, &budget, |_, _| {
+            .with_native_sns_lease_cut_v1(&tip, &missing, &budget, |_, _| {
                 called.set(true);
                 Ok(())
             })
@@ -981,7 +993,7 @@ fn sns_lease_snapshot_authenticates_native_record_and_refuses_changed_or_unfunde
     assert!(
         chain
             .state()
-            .with_native_sns_lease_snapshot_v1(&tip, &selector, &budget, |_, _| {
+            .with_native_sns_lease_cut_v1(&tip, &selector, &budget, |_, _| {
                 called.set(true);
                 Ok(())
             })
@@ -1026,8 +1038,8 @@ fn publisher_authenticates_original_native_cut_and_borrows_exact_targets() {
                 State::native_world_schema_hash_v1().unwrap()
             );
             assert_eq!(
-                snapshot.root().unwrap(),
-                original_tip.commitment().execution.world_state_root
+                original_tip.commitment().execution.world_state_root,
+                snapshot.root().unwrap()
             );
             assert_eq!(definition.id(), &asset);
             assert!(std::ptr::eq(definition, original_definition));
@@ -1466,8 +1478,8 @@ fn names_publisher_requires_actual_native_root_and_complete_exact_cut_originals(
                     State::native_world_schema_hash_v1().unwrap()
                 );
                 assert_eq!(
-                    snapshot.root().unwrap(),
-                    tip.commitment().execution.world_state_root
+                    tip.commitment().execution.world_state_root,
+                    snapshot.root().unwrap()
                 );
                 assert_eq!(tip.block_time_ms(), 2_000);
                 assert_eq!(aliases.len(), 1);
@@ -1601,8 +1613,8 @@ fn retained_names_snapshot_keeps_its_certified_cut_across_real_publication() {
     retained
         .with_native_resource_names_snapshot_v1(&tip, |snapshot, aliases, _, names| {
             assert_eq!(
-                snapshot.root().unwrap(),
-                tip.commitment().execution.world_state_root
+                tip.commitment().execution.world_state_root,
+                snapshot.root().unwrap()
             );
             require_complete_table_count(snapshot, "world.domains", domains)?;
             assert_eq!(aliases.len(), 1);
@@ -1836,8 +1848,8 @@ fn snapshot_uses_generation_of_acquired_view_after_real_paid_h3_publication() {
             |snapshot, _| {
                 called.set(true);
                 assert_eq!(
-                    snapshot.root().unwrap(),
-                    requested.commitment().execution.world_state_root
+                    requested.commitment().execution.world_state_root,
+                    snapshot.root().unwrap()
                 );
                 Ok(())
             },
@@ -1979,4 +1991,399 @@ fn scoped_escrow_zero_requires_native_initialization_at_the_same_certified_world
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_exact() {
+    use crate::runtime::catalog::additions::{ACCOUNT_SIGNING_KEYS, SORAFS_AUTHORITY};
+    use iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1 as _;
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let selections = native_world_schema_selections_v1().unwrap();
+    assert_eq!(
+        catalog.baseline.commitment_profile,
+        iroha_data_model::sumeragi_finality::lthash16_world_profile_v1()
+    );
+    assert_eq!(
+        selection_schema(&catalog.ironwood.as_ref().unwrap().selection).unwrap(),
+        iroha_data_model::sumeragi_finality::ironwood_world_schema_v1()
+    );
+    assert_eq!(
+        selections.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["B", "B+A", "B+G", "B+G+A", "B+G+K", "B+G+K+A", "Ironwood"]
+    );
+    let family = State::native_world_schema_hashes_v1().unwrap();
+    assert_eq!(family.len(), 7);
+    assert!(family.windows(2).all(|pair| pair[0] < pair[1]));
+    for (_, selection) in &selections {
+        selection.check_closure(&catalog.definitions).unwrap();
+        assert!(catalog.unsupported(selection).is_none());
+        let schema = selection_schema(selection).unwrap();
+        assert_eq!(
+            State::select_native_world_schema_v1(schema).unwrap(),
+            schema
+        );
+        assert_eq!(
+            State::native_world_schemas_for_anchor_v1(schema).unwrap(),
+            family
+        );
+    }
+    assert_eq!(
+        selection_schema(&selections[0].1).unwrap(),
+        State::native_world_schema_hash_v1().unwrap()
+    );
+    let foreign = Hash::new(b"unqualified-native-schema-family-test");
+    assert!(State::select_native_world_schema_v1(foreign).is_err());
+    assert_eq!(
+        State::native_world_schemas_for_anchor_v1(foreign).unwrap(),
+        vec![foreign]
+    );
+    // One authority table alone is not a supported native shape.
+    let mut partial = selections[0].1.clone();
+    let authority = catalog
+        .additions
+        .iter()
+        .find(|addition| addition.module == SORAFS_AUTHORITY.module)
+        .unwrap();
+    partial
+        .installed_storage
+        .push(*authority.storage.values().next().unwrap());
+    partial.installed_storage.sort_unstable();
+    assert!(
+        family
+            .as_slice()
+            .select_schema(selection_schema(&partial).unwrap())
+            .is_err()
+    );
+    let published: std::collections::BTreeMap<_, _> = catalog
+        .baseline_definitions
+        .iter()
+        .map(|id| (*id, catalog.definitions[id].clone()))
+        .collect();
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed([0; 32])),
+    );
+    assert!(
+        catalog
+            .activation(
+                ACCOUNT_SIGNING_KEYS.module,
+                &catalog.baseline,
+                &published,
+                network,
+                1,
+                [0; 32]
+            )
+            .is_err()
+    );
+    for unsupported in [
+        &catalog.lifecycle,
+        &catalog.ironwood.as_ref().unwrap().selection,
+    ] {
+        assert!(
+            catalog
+                .activation(
+                    SORAFS_AUTHORITY.module,
+                    unsupported,
+                    &catalog.definitions,
+                    network,
+                    1,
+                    [0; 32]
+                )
+                .is_err()
+        );
+    }
+    // For each supported prefix the repair's actual kernel/interface change retains S,
+    // and its exact authority successor has the same S as the unrepaired counterpart.
+    // Publish only the selected prefix's needed definitions, not the future repair kernel.
+    for (plain, with_authority) in [(0, 1), (2, 3), (4, 5)] {
+        let current = &selections[plain].1;
+        let mut definitions = published.clone();
+        for id in current.active.iter().chain(&current.installed_storage) {
+            definitions.insert(*id, catalog.definitions[id].clone());
+        }
+        let repaired = catalog
+            .sorafs_repair_activation(current, &definitions, network, 1, [0; 32])
+            .unwrap()
+            .apply(current, &definitions)
+            .unwrap();
+        definitions.extend(repaired.published);
+        repaired.selection.check_closure(&definitions).unwrap();
+        assert_eq!(
+            selection_schema(&repaired.selection).unwrap(),
+            selection_schema(current).unwrap()
+        );
+        let after = catalog
+            .activation(
+                SORAFS_AUTHORITY.module,
+                &repaired.selection,
+                &definitions,
+                network,
+                2,
+                [0; 32],
+            )
+            .unwrap()
+            .apply(&repaired.selection, &definitions)
+            .unwrap();
+        definitions.extend(after.published);
+        after.selection.check_closure(&definitions).unwrap();
+        assert_eq!(
+            selection_schema(&after.selection).unwrap(),
+            selection_schema(&selections[with_authority].1).unwrap()
+        );
+    }
+}
+
+/// Prints source literals from native catalog/codec/hash derivation only. Replace the portable
+/// function with this exact output, then run native/portable parity and certified-proof tests.
+#[test]
+#[ignore = "native generator for portable schema literals"]
+fn print_qualified_native_world_schema_family_v1() {
+    let family = State::native_world_schema_hashes_v1().unwrap();
+    assert_eq!(family.len(), 7);
+    println!("pub fn native_world_schema_family_v1() -> Vec<Hash> {{");
+    println!("    vec![");
+    for schema in family {
+        let bytes: &[u8; 32] = schema.as_ref();
+        println!("        Hash::prehashed({bytes:?}),");
+    }
+    println!("    ]");
+    println!("}}");
+}
+
+#[test]
+fn authority_schema_family_verifies_original_certified_cuts_for_each_supported_prefix() {
+    use crate::runtime::catalog::additions::{
+        ACCOUNT_SIGNING_KEYS, ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, SORAFS_AUTHORITY,
+    };
+    use iroha_data_model::sumeragi_finality::{
+        FinalityValidator, SumeragiFinalityVerifier, WorldStateSchemaPolicyV1 as _,
+    };
+    // This component fixture assembles catalog candidates directly, stages an approved record
+    // and signs every validator's support. Real block execution performs activation and
+    // certifies the World root. Local operator qualification refuses unfinished candidates;
+    // this regression tests proof interpretation, not release readiness or Parliament approval.
+    let schedule = |chain: &CertifiedTestChain, module: &str, time_ms: u64| {
+        let change = {
+            let view = chain.state().view();
+            crate::runtime::release_catalog()
+                .unwrap()
+                .activation(
+                    module,
+                    view.world().runtime_selection(),
+                    &crate::runtime::change_set::PublishedDefinitions(
+                        &view.world().runtime_definitions,
+                    ),
+                    chain.network_id(),
+                    chain.height() + 2,
+                    [0x71; 32],
+                )
+                .unwrap()
+        };
+        crate::runtime::ironwood::test_activation::schedule_change(chain, time_ms, change)
+    };
+    let selections = native_world_schema_selections_v1().unwrap();
+    for (prefix, plain, with_authority) in [
+        (Vec::<&str>::new(), 0, 1),
+        (
+            vec![
+                ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
+                GAME_PARTITIONS.module,
+            ],
+            2,
+            3,
+        ),
+        (
+            vec![
+                ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
+                GAME_PARTITIONS.module,
+                ACCOUNT_SIGNING_KEYS.module,
+            ],
+            4,
+            5,
+        ),
+    ] {
+        let (mut chain, asset) = asset_chain();
+        let mut time_ms = 3_000;
+        for module in prefix {
+            let activation = schedule(&chain, module, time_ms);
+            chain.commit_at(time_ms, Vec::new());
+            chain.commit_at(time_ms + 1_000, Vec::new());
+            assert_eq!(chain.height(), activation);
+            time_ms += 2_000;
+        }
+        let validators = chain
+            .validators()
+            .iter()
+            .map(|(peer, pop)| FinalityValidator {
+                public_key: peer.public_key().clone(),
+                proof_of_possession: pop.clone(),
+            })
+            .collect();
+        let mut verifier = SumeragiFinalityVerifier::new(
+            chain.genesis(),
+            chain.state().chain_id_ref().as_ref(),
+            validators,
+        )
+        .unwrap();
+        for height in 1..=chain.height() {
+            verifier
+                .verify(
+                    &crate::sumeragi::finality::build_proof(&chain.state().view(), height).unwrap(),
+                )
+                .unwrap();
+        }
+        let activation = schedule(&chain, SORAFS_AUTHORITY.module, time_ms);
+        let family = State::native_world_schema_hashes_v1().unwrap();
+        let budget = AllocationBudget::new(64 * 1024 * 1024);
+        let mut retained = Vec::new();
+        for expected_height in [activation - 1, activation] {
+            chain.commit_at(time_ms, Vec::new());
+            time_ms += 1_000;
+            assert_eq!(chain.height(), expected_height);
+            let committed = chain.committed(chain.height());
+            let (wire, definition, incarnation) = with_asset_snapshot(
+                chain.state(),
+                &committed,
+                &asset,
+                &budget,
+                |snapshot, definition, incarnation| {
+                    Ok((
+                        norito::encode_canonical(snapshot).map_err(|error| error.to_string())?,
+                        definition.clone(),
+                        incarnation.clone(),
+                    ))
+                },
+            )
+            .unwrap();
+            let snapshot = WorldStateSnapshotV1::decode_bounded_canonical(&wire).unwrap();
+            let block = verifier
+                .verify(
+                    &crate::sumeragi::finality::build_proof(&chain.state().view(), chain.height())
+                        .unwrap(),
+                )
+                .unwrap();
+            family
+                .as_slice()
+                .select_schema(snapshot.schema_hash)
+                .unwrap();
+            let verified = snapshot.authenticate(&block).unwrap();
+            verified
+                .verify_table_value("world.asset_definitions", &asset, &definition)
+                .unwrap();
+            verified
+                .verify_table_value("world.axt_asset_incarnations", &asset, &incarnation)
+                .unwrap();
+            let foreign_asset = AssetDefinitionId::derive_from_components(
+                DomainId::try_new("foreign", "universal").unwrap(),
+                "coin".parse().unwrap(),
+            );
+            assert!(
+                verified
+                    .verify_table_value("world.asset_definitions", &foreign_asset, &definition)
+                    .is_err()
+            );
+            retained.push((snapshot, block));
+        }
+        assert_eq!(
+            retained[0].0.schema_hash,
+            selection_schema(&selections[plain].1).unwrap()
+        );
+        assert_eq!(
+            retained[1].0.schema_hash,
+            selection_schema(&selections[with_authority].1).unwrap()
+        );
+        assert_ne!(retained[0].0.schema_hash, retained[1].0.schema_hash);
+        for (snapshot, block) in &retained {
+            snapshot.authenticate(block).unwrap();
+        }
+        assert!(retained[0].0.authenticate(&retained[1].1).is_err());
+        assert!(retained[1].0.authenticate(&retained[0].1).is_err());
+        let mut relabeled = retained[1].0.clone();
+        relabeled.schema_hash = retained[0].0.schema_hash;
+        assert!(relabeled.authenticate(&retained[1].1).is_err());
+        let mut foreign = retained[1].0.clone();
+        foreign.schema_hash = Hash::new(b"unqualified-certified-schema-candidate");
+        assert!(
+            family
+                .as_slice()
+                .select_schema(foreign.schema_hash)
+                .is_err()
+        );
+        assert!(foreign.authenticate(&retained[1].1).is_err());
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn retained_provider_proofs_survive_unrelated_commits_and_refuse_live_revocation() {
+    use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::{
+        NOW, ProviderAdmissionTestFixtureV1,
+    };
+    let mut fixture = ProviderAdmissionTestFixtureV1::new();
+    fixture.admit();
+    let provider = fixture.provider();
+    let state = std::sync::Arc::clone(fixture.chain().state());
+    let tip = fixture.chain().committed(fixture.chain().height());
+    let budget = AllocationBudget::new(64 * 1024 * 1024);
+    assert!(
+        state
+            .capture_native_provider_snapshot_v1(tip.height() + 1, provider, &budget)
+            .is_err()
+    );
+    let captured = state
+        .capture_native_provider_snapshot_v1(tip.height(), provider, &budget)
+        .unwrap();
+    fixture.commit(|_| {}, true);
+    assert!(
+        state
+            .capture_native_provider_snapshot_v1(tip.height(), provider, &budget)
+            .is_err()
+    );
+    assert!(
+        captured
+            .with_admission(
+                &fixture.chain().committed(fixture.chain().height()),
+                u64::MAX,
+                |_| Ok(())
+            )
+            .is_err()
+    );
+    captured
+        .with_admission(&tip, u64::MAX, |rows| {
+            assert_eq!(
+                tip.commitment().execution.world_state_root,
+                rows.world.root().unwrap()
+            );
+            fixture.commit(|_| {}, true);
+            Ok(())
+        })
+        .unwrap();
+    captured
+        .with_custody(&tip, |world, _, current| {
+            assert_eq!(
+                tip.commitment().execution.world_state_root,
+                world.root().unwrap()
+            );
+            assert!(current.is_none());
+            fixture.commit(|_| {}, true);
+            Ok(())
+        })
+        .unwrap();
+    assert!(captured.with_admission(&tip, NOW, |_| Ok(())).is_err());
+    assert!(
+        captured
+            .with_admission(&tip, u64::MAX, |_| {
+                fixture.revoke();
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(
+        captured
+            .with_admission::<()>(&tip, u64::MAX, |_| {
+                panic!("revocation must precede encoding")
+            })
+            .is_err()
+    );
+    drop(captured);
+    assert_eq!(budget.reserved_bytes(), 0);
 }

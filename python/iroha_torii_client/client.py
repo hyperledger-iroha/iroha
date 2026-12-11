@@ -58,6 +58,7 @@ from .canonical_request_v1 import (
     CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
     CANONICAL_REQUEST_MAX_METHOD_BYTES_V1,
     CANONICAL_REQUEST_MAX_PATH_BYTES_V1,
+    CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1,
     CANONICAL_REQUEST_MAX_QUERY_PAIRS_V1,
     CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1,
     canonical_query_string,
@@ -66,10 +67,16 @@ from .canonical_request_v1 import (
     account_header_value as _canonical_account_header_value,
 )
 from .canonical_request_v1 import (
+    public_key_header_value as canonical_request_public_key_header_value,
+)
+from .canonical_request_v1 import (
     require_account_literal as _require_canonical_account_literal,
 )
 from .canonical_request_v1 import (
     require_nonce as _require_canonical_nonce,
+)
+from .canonical_request_v1 import (
+    require_public_key_bytes as _require_canonical_public_key_bytes,
 )
 from .canonical_request_v1 import (
     require_signature_bytes as _require_canonical_signature_bytes,
@@ -147,7 +154,8 @@ from .client_status_models import (
 )
 from .collection import Collection, CollectionsMixin
 from .election_tally import ElectionTally
-from .errors import error_for_response
+from .errors import ERROR_BODY_PREVIEW_BYTES, error_for_response
+from .errors import _read_preview as _read_error_preview
 from .governance_ballot_client import create_governance_ballot_client_mixin
 from .governance_proposals import GovernanceProposalResult
 from .governance_proposals import _contract_address as _canonical_contract_address
@@ -603,10 +611,6 @@ _SORAFS_ORDERBOOK_LEDGER_EVENT_FIELDS = frozenset(
 )
 
 
-def _parse_i105_sentinel_and_payload(encoded: str) -> Tuple[str, int, str]:
-    return _account_id_codec.parse_i105_sentinel_and_payload(encoded)
-
-
 def _decode_i105_string(encoded: str) -> bytes:
     return _account_id_codec.decode_canonical_i105_account_id(encoded)
 
@@ -647,11 +651,12 @@ def inspect_i105_network_prefix(
 
     This helper intentionally does not convert between network prefixes. Account
     and address prefixes identify separate networks, so callers can inspect or
-    enforce a prefix but must not silently rewrite it.
+    enforce a prefix but must not silently rewrite it. The Rust owner decodes the
+    literal, and the sentinel is the text before the decoded address's payload.
     """
 
-    sentinel, discriminant, _ = _parse_i105_sentinel_and_payload(encoded)
-    _decode_i105_string(encoded)
+    canonical = _decode_i105_string(encoded)
+    sentinel, discriminant = _account_id_codec.split_i105_sentinel(encoded, canonical)
     if (
         expected_chain_discriminant is not None
         and discriminant != int(expected_chain_discriminant)
@@ -703,8 +708,6 @@ __all__ = [
     "PeerTelemetryConfig",
     "PeerTelemetryLocation",
     "PeerTelemetryInfo",
-    "TriggerRecord",
-    "TriggerListPage",
     "LoggerConfig",
     "NetworkConfig",
     "QueueConfig",
@@ -814,6 +817,8 @@ __all__ = [
     "CANONICAL_REQUEST_MAX_METHOD_BYTES_V1",
     "CANONICAL_REQUEST_MAX_PATH_BYTES_V1",
     "CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1",
+    "CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1",
+    "canonical_request_public_key_header_value",
     "canonical_query_string",
     "canonical_request_message",
     "canonical_network_request_signature_message",
@@ -838,6 +843,8 @@ HEADER_ACCOUNT = "X-Iroha-Account"
 HEADER_SIGNATURE = "X-Iroha-Signature"
 HEADER_TIMESTAMP_MS = "X-Iroha-Timestamp-Ms"
 HEADER_NONCE = "X-Iroha-Nonce"
+# Names a single-key signer; not part of the signed message (account_id_commitment.md 6.3).
+HEADER_PUBLIC_KEY = "X-Iroha-Public-Key"
 HEADER_OPERATOR_PUBLIC_KEY = "X-Iroha-Operator-Public-Key"
 HEADER_OPERATOR_TIMESTAMP_MS = "X-Iroha-Operator-Timestamp-Ms"
 HEADER_OPERATOR_NONCE = "X-Iroha-Operator-Nonce"
@@ -1188,13 +1195,22 @@ def canonical_network_request_signature_message(
 
 @dataclass(frozen=True)
 class ToriiCanonicalRequestAuth:
-    """Signer configuration for app-facing Torii endpoints."""
+    """Signer configuration for app-facing Torii endpoints.
+
+    ``signer`` only signs; it may be a remote or hardware signer that cannot name its
+    key. ``public_key`` is the signer's canonical public-key bytes without an algorithm
+    tag; when set, requests also send it in ``X-Iroha-Public-Key``. It is never read
+    from ``account_id``.
+    """
 
     network_id: str
     account_id: str
     signer: Callable[[bytes], Union[bytes, bytearray, memoryview]]
     timestamp_ms: Optional[int] = None
     nonce: Optional[str] = None
+    # TODO(account-id cutover): required for single-key requests once Torii requires
+    # X-Iroha-Public-Key (specs/account_id_commitment.md section 6.3).
+    public_key: Optional[bytes] = None
 
     def __post_init__(self) -> None:
         _offline_hash_literal(self.network_id, "ToriiCanonicalRequestAuth.network_id")
@@ -1213,6 +1229,15 @@ class ToriiCanonicalRequestAuth:
             _require_canonical_nonce(
                 self.nonce,
                 "ToriiCanonicalRequestAuth.nonce",
+            )
+        if self.public_key is not None:
+            object.__setattr__(
+                self,
+                "public_key",
+                _require_canonical_public_key_bytes(
+                    self.public_key,
+                    "ToriiCanonicalRequestAuth.public_key",
+                ),
             )
 
 
@@ -1321,12 +1346,22 @@ def build_canonical_request_headers(
     network_id: str,
     timestamp_ms: Optional[int] = None,
     nonce: Optional[str] = None,
+    public_key: Optional[Union[bytes, bytearray, memoryview]] = None,
 ) -> Dict[str, str]:
-    """Build exact-network headers for the target spelling Requests will send."""
+    """Build exact-network headers for the target spelling Requests will send.
+
+    With ``public_key`` (the signer's canonical key bytes) the headers also carry
+    ``X-Iroha-Public-Key``; the signed message is the same either way.
+    """
 
     account = _require_canonical_account_literal(account_id, "account_id")
     if not callable(signer):
         raise TypeError("signer must be callable")
+    public_key_header = (
+        canonical_request_public_key_header_value(public_key, "public_key")
+        if public_key is not None
+        else None
+    )
     effective_timestamp = _require_u64(
         timestamp_ms if timestamp_ms is not None else int(time.time() * 1000),
         "timestamp_ms",
@@ -1352,12 +1387,15 @@ def build_canonical_request_headers(
         nonce=effective_nonce,
     )
     signature = _require_canonical_signature_bytes(signer(message), "signer")
-    return {
+    headers = {
         HEADER_ACCOUNT: _canonical_account_header_value(account, _decode_canonical_i105_string),
         HEADER_SIGNATURE: base64.b64encode(signature).decode("ascii"),
         HEADER_TIMESTAMP_MS: str(effective_timestamp),
         HEADER_NONCE: effective_nonce,
     }
+    if public_key_header is not None:
+        headers[HEADER_PUBLIC_KEY] = public_key_header
+    return headers
 
 
 def _require_exact_non_empty_string(value: Any, context: str) -> str:
@@ -2011,88 +2049,12 @@ def _multisig_norito_struct(fields: Iterable[bytes]) -> bytes:
     return b"".join(_multisig_norito_field(field) for field in fields)
 
 
-def _multisig_norito_const_vec_bytes(value: bytes) -> bytes:
-    return len(value).to_bytes(8, "little") + b"".join(
-        _multisig_norito_field(bytes((byte,))) for byte in value
-    )
-
-
-_MULTISIG_CURVE_ALGORITHM_TAG = {
-    1: 0,
-    4: 1,
-    3: 2,
-    5: 3,
-    2: 4,
-    10: 5,
-    11: 6,
-    12: 7,
-    13: 8,
-    14: 9,
-    15: 10,
-}
-
-
 def _multisig_account_id_archive(account_id: str) -> bytes:
     canonical = _account_id_codec.decode_canonical_i105_account_id(account_id)
-    controller_tag = canonical[1]
-    cursor = 2
-
-    def public_key_archive(curve: int, public_key: bytes) -> bytes:
-        try:
-            algorithm_tag = _MULTISIG_CURVE_ALGORITHM_TAG[curve]
-        except KeyError as exc:
-            raise RuntimeError("unsupported account controller curve") from exc
-        return _multisig_norito_const_vec_bytes(
-            bytes((algorithm_tag,)) + public_key
-        )
-
-    if controller_tag in (0, 2):
-        curve = canonical[cursor]
-        cursor += 1
-        if controller_tag == 0:
-            key_length = canonical[cursor]
-            cursor += 1
-        else:
-            key_length = int.from_bytes(canonical[cursor : cursor + 2], "big")
-            cursor += 2
-        public_key = canonical[cursor : cursor + key_length]
-        if cursor + key_length != len(canonical):
-            raise RuntimeError("invalid canonical account controller width")
-        return (0).to_bytes(4, "little") + _multisig_norito_field(
-            public_key_archive(curve, public_key)
-        )
-
-    if controller_tag != 1:
-        raise RuntimeError("unsupported account controller tag")
-    version = canonical[cursor]
-    threshold = int.from_bytes(canonical[cursor + 1 : cursor + 3], "big")
-    member_count = int.from_bytes(canonical[cursor + 3 : cursor + 5], "big")
-    cursor += 5
-    members = []
-    for _ in range(member_count):
-        curve = canonical[cursor]
-        weight = int.from_bytes(canonical[cursor + 1 : cursor + 3], "big")
-        key_length = int.from_bytes(canonical[cursor + 3 : cursor + 5], "big")
-        cursor += 5
-        public_key = canonical[cursor : cursor + key_length]
-        cursor += key_length
-        members.append(
-            _multisig_norito_struct(
-                (
-                    public_key_archive(curve, public_key),
-                    weight.to_bytes(2, "little"),
-                )
-            )
-        )
-    if cursor != len(canonical):
-        raise RuntimeError("invalid canonical multisig account width")
-    members_archive = member_count.to_bytes(8, "little") + b"".join(
-        _multisig_norito_field(member) for member in members
-    )
-    policy = _multisig_norito_struct(
-        (bytes((version,)), threshold.to_bytes(2, "little"), members_archive)
-    )
-    return (1).to_bytes(4, "little") + _multisig_norito_field(policy)
+    try:
+        return _account_id_codec.encode_account_id_norito(canonical)
+    except _account_id_codec.AccountIdLayoutError as error:
+        raise RuntimeError(f"invalid canonical account controller: {error}") from error
 
 
 def _multisig_fee_payment_archive(intent: Mapping[str, Any]) -> bytes:
@@ -2498,65 +2460,6 @@ class SubscriptionUsageDraft(AppApiTransactionDraft):
             signing_message_b64=signing_message_b64,
             subscription_id=subscription_id,
         )
-
-
-@dataclass(frozen=True)
-class TriggerRecord:
-    """Trigger definition surfaced by listing/query endpoints."""
-
-    id: str
-    action: Dict[str, Any]
-    metadata: Dict[str, Any]
-    raw: Dict[str, Any]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerRecord":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("trigger record must be an object")
-        trigger_id = payload.get("id")
-        if not isinstance(trigger_id, str) or not trigger_id:
-            raise RuntimeError("trigger record missing `id`")
-        action = payload.get("action")
-        if not isinstance(action, Mapping):
-            raise RuntimeError("trigger record missing `action` object")
-        metadata_value = payload.get("metadata", {})
-        if metadata_value is None:
-            metadata: Dict[str, Any] = {}
-        elif isinstance(metadata_value, Mapping):
-            metadata = dict(metadata_value)
-        else:
-            raise RuntimeError("trigger record `metadata` must be an object when present")
-        return cls(
-            id=trigger_id,
-            action=dict(action),
-            metadata=metadata,
-            raw=dict(payload),
-        )
-
-
-@dataclass(frozen=True)
-class TriggerListPage:
-    """Paginated trigger listing."""
-
-    items: List[TriggerRecord]
-    total: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerListPage":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("trigger listing payload must be an object")
-        items_value = payload.get("items", [])
-        if items_value is None:
-            items_value = []
-        if not isinstance(items_value, list):
-            raise RuntimeError("trigger listing `items` must be a list")
-        total_value = payload.get("total", len(items_value))
-        try:
-            total = int(total_value)
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError("trigger listing `total` must be numeric") from exc
-        items = [TriggerRecord.from_payload(entry) for entry in items_value]
-        return cls(items=items, total=total)
 
 
 @dataclass(frozen=True)
@@ -6227,117 +6130,6 @@ class ToriiClient(
         return ProtectedNamespacesStatus(found=found, namespaces=namespaces)
 
     # ------------------------------------------------------------------
-    # Trigger registry helpers
-    # ------------------------------------------------------------------
-    def list_triggers(
-        self,
-        *,
-        namespace: Optional[str] = None,
-        authority: Optional[str] = None,
-        limit: Optional[int] = None,
-        offset: Optional[int] = None,
-    ) -> TriggerListPage:
-        """List triggers via ``GET /v1/triggers`` applying optional filters."""
-
-        params: Dict[str, Any] = {}
-        namespace_value = self._normalize_optional_string(namespace, "triggers.namespace")
-        if namespace_value is not None:
-            params["namespace"] = namespace_value
-        authority_value = self._normalize_optional_string(authority, "triggers.authority")
-        if authority_value is not None:
-            params["authority"] = authority_value
-        limit_value = self._normalize_optional_int(limit, "triggers.limit")
-        if limit_value is not None:
-            params["limit"] = limit_value
-        offset_value = self._normalize_optional_int(offset, "triggers.offset", allow_zero=True)
-        if offset_value is not None:
-            params["offset"] = offset_value
-        payload = self._get_json_object(
-            "/v1/triggers",
-            params=params or None,
-            context="trigger listing",
-        )
-        return TriggerListPage.from_payload(payload)
-
-    def get_trigger(self, trigger_id: str) -> Optional[TriggerRecord]:
-        """Fetch a trigger definition, returning ``None`` when missing."""
-
-        normalized_id = self._require_non_empty_string(trigger_id, "trigger_id")
-        response = self._request("GET", f"/v1/triggers/{normalized_id}")
-        self._expect_status(response, {200, 404})
-        if response.status_code == 404 or not response.content:
-            return None
-        payload = self._ensure_mapping(response.json(), "trigger lookup")
-        return TriggerRecord.from_payload(payload)
-
-    def register_trigger(self, trigger: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Register or update a trigger via ``POST /v1/triggers``."""
-
-        if not isinstance(trigger, Mapping):
-            raise TypeError("trigger must be a mapping")
-        return self._post_json(
-            "/v1/triggers",
-            dict(trigger),
-            context="trigger registration",
-            expected_status=(200, 201, 202),
-        )
-
-    def delete_trigger(self, trigger_id: str) -> bool:
-        """Delete a trigger by id, returning ``False`` when already absent."""
-
-        response = self._request("DELETE", f"/v1/triggers/{trigger_id}")
-        self._expect_status(response, {200, 202, 204, 404})
-        return response.status_code != 404
-
-    def query_triggers(
-        self,
-        *,
-        filter: Optional[Mapping[str, Any]] = None,
-        sort: Optional[Any] = None,
-        limit: Optional[int] = None,
-        offset: Optional[int] = None,
-        fetch_size: Optional[int] = None,
-        query_name: Optional[str] = None,
-    ) -> TriggerListPage:
-        """Query triggers via ``POST /v1/triggers/query``."""
-
-        payload: Dict[str, Any] = {}
-        if filter is not None:
-            if not isinstance(filter, Mapping):
-                raise TypeError("triggers.query.filter must be a mapping")
-            payload["filter"] = dict(filter)
-        if sort is not None:
-            payload["sort"] = sort
-        limit_value = self._normalize_optional_int(limit, "triggers.query.limit")
-        if limit_value is not None:
-            payload["limit"] = limit_value
-        offset_value = self._normalize_optional_int(
-            offset,
-            "triggers.query.offset",
-            allow_zero=True,
-        )
-        if offset_value is not None:
-            payload["offset"] = offset_value
-        fetch_size_value = self._normalize_optional_int(
-            fetch_size,
-            "triggers.query.fetch_size",
-        )
-        if fetch_size_value is not None:
-            payload["fetch_size"] = fetch_size_value
-        query_name_value = self._normalize_optional_string(
-            query_name,
-            "triggers.query.query_name",
-        )
-        if query_name_value is not None:
-            payload["query_name"] = query_name_value
-        response = self._post_json(
-            "/v1/triggers/query",
-            payload,
-            context="trigger query",
-        )
-        return TriggerListPage.from_payload(response)
-
-    # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
     @staticmethod
@@ -7054,11 +6846,21 @@ class ToriiClient(
         *,
         maximum_body_bytes: Optional[int] = None,
         context: str = "Torii",
+        decode_error_envelope: Optional[
+            Callable[
+                [Optional[str], bytes],
+                Optional[Tuple[str, str, Optional[Mapping[str, Any]]]],
+            ]
+        ] = None,
     ) -> None:
         """Raise the typed :class:`~iroha_torii_client.errors.ToriiError` for unexpected statuses.
 
         ``maximum_body_bytes`` makes the error-body read strict (oversized or
         non-UTF-8 bodies raise ``ValueError``); otherwise a bounded preview is read.
+        A route negotiating Norito receives Torii's error envelope as binary, so
+        it passes ``decode_error_envelope`` to classify those bytes (with the
+        response ``Content-Type``) first; a ``(code, message, details)`` result
+        types the error and ``None`` keeps the handling above.
         """
 
         expected_set = set(expected)
@@ -7066,15 +6868,26 @@ class ToriiClient(
             return
         label = None if context == "Torii" else context
         if maximum_body_bytes is None:
-            raise error_for_response(response, expected=expected_set, context=label)
-        body = _read_bounded_response_body(
-            response, maximum_body_bytes, f"{context} error"
+            if decode_error_envelope is None:
+                raise error_for_response(response, expected=expected_set, context=label)
+            body = _read_error_preview(response, ERROR_BODY_PREVIEW_BYTES)
+        else:
+            body = _read_bounded_response_body(
+                response, maximum_body_bytes, f"{context} error"
+            )
+        envelope = (
+            None
+            if decode_error_envelope is None
+            else decode_error_envelope(response.headers.get("Content-Type"), body)
         )
-        try:
-            body.decode("utf-8", "strict")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"{context} error response body must be strict UTF-8") from exc
-        raise error_for_response(response, expected=expected_set, context=label, body=body)
+        if envelope is None and maximum_body_bytes is not None:
+            try:
+                body.decode("utf-8", "strict")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{context} error response body must be strict UTF-8") from exc
+        raise error_for_response(
+            response, expected=expected_set, context=label, body=body, envelope=envelope
+        )
 
     def _query_collection(
         self,
@@ -7111,6 +6924,16 @@ class ToriiClient(
             allow_retry=canonical_auth is None,
             allow_redirects=False,
         )
+        return self._decode_collection_response(response, context)
+
+    @staticmethod
+    def _decode_collection_response(response: requests.Response, context: str) -> Any:
+        """Decode one collection page response (exact decimals, no floats).
+
+        Any status other than 200 raises the typed
+        :class:`~iroha_torii_client.errors.ToriiError` of Torii's error envelope.
+        """
+
         if response.status_code != 200:
             raise error_for_response(response, expected=(200,), context=context)
         raw = _read_collection_page(response, context)

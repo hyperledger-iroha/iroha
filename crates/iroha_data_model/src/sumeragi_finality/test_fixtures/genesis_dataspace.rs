@@ -110,6 +110,20 @@ impl NexusAmxContextFixture {
     /// Panics if the lanes do not form a valid lane catalog.
     #[must_use]
     pub fn preimage(&self) -> Vec<u8> {
+        self.render(&tag::TAIL)
+    }
+
+    /// Render the same catalog with the retired tail that nodes of a network whose signed
+    /// genesis predates genesis-authored policy commit.
+    ///
+    /// # Panics
+    /// Panics if the lanes do not form a valid lane catalog.
+    #[must_use]
+    pub fn pre_policy_preimage(&self) -> Vec<u8> {
+        self.render(&tag::pre_policy::TAIL)
+    }
+
+    fn render(&self, tail: &[&'static str]) -> Vec<u8> {
         let catalog = LaneCatalog::new(
             NonZeroU32::new(self.lane_count).expect("non-zero fixture lane count"),
             self.lanes.clone(),
@@ -139,7 +153,7 @@ impl NexusAmxContextFixture {
             writer.field(tag::ROUTING_RULE_ACCOUNT, account);
             writer.field(tag::ROUTING_RULE_INSTRUCTION, instruction);
         }
-        for field in tag::TAIL {
+        for &field in tail {
             match field {
                 tag::AUTOSCALE_ENABLED => writer.field(field, &self.autoscale.0),
                 tag::AUTOSCALE_MIN_LANE_ID => writer.field(field, &self.autoscale.1),
@@ -155,22 +169,30 @@ impl NexusAmxContextFixture {
     pub fn context_hash(&self) -> [u8; 32] {
         Hash::new(self.preimage()).into()
     }
+
+    /// The signed context commitment of [`Self::pre_policy_preimage`].
+    #[must_use]
+    pub fn pre_policy_context_hash(&self) -> [u8; 32] {
+        Hash::new(self.pre_policy_preimage()).into()
+    }
 }
 
 /// A valid lane policy whose fixed lanes are the Taira participants, each pinned to the
 /// given committee.
 ///
 /// # Panics
-/// Panics if a committee key cannot produce its proof of possession.
+/// Panics if a committee key cannot produce its proof of possession or the
+/// committee does not contain a valid `3f + 1` number of distinct members.
 #[must_use]
 pub fn taira_fixture_lane_policy(committee: &[KeyPair]) -> SumeragiLanePolicy {
-    let members = committee
+    let mut members = committee
         .iter()
         .map(|key| SumeragiLaneMember {
             peer: PeerId::new(key.public_key().clone()),
             pop: bls_normal_pop_prove(key.private_key()).expect("fixture proof of possession"),
         })
         .collect::<Vec<_>>();
+    members.sort_by(|left, right| left.peer.cmp(&right.peer));
     let mut policy = SumeragiLanePolicy::for_chain(
         SumeragiParameters::default(),
         iroha_sumeragi::availability::recommended_data_availability_layout(),

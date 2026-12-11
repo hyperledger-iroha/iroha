@@ -132,10 +132,41 @@ struct OriginalTuple(String, Vec<u64>);
 enum OriginalTagged {
     Unit,
     Empty(),
+    #[norito(rename = "say\"hi\n")]
+    Escaped,
     One(Vec<u64>),
     Pair(String, Vec<u64>),
-    Named { label: String, values: Vec<u64> },
+    Named {
+        label: String,
+        values: Vec<u64>,
+    },
 }
+#[test]
+fn container_body_runs_only_after_the_opening_delimiter_and_preserves_its_error() {
+    let mut sink = TrackingSink::new(0);
+    let reject = |_: &mut dyn JsonWriteSink| panic!("body ran before its delimiter");
+    sink.depth_limit = Some(INHERITED_DEPTH + 1);
+    assert_eq!(
+        json::write_json_container(&mut sink, '[', ']', reject),
+        Err(BoundedJsonError::Unsupported)
+    );
+    sink.depth_limit = None;
+    assert_eq!(
+        json::write_json_container(&mut sink, '[', ']', reject),
+        Err(BoundedJsonError::BodyTooLarge)
+    );
+    sink.limit = usize::MAX;
+    assert_eq!(
+        json::write_json_container(&mut sink, '[', ']', |out| {
+            out.push('1')?;
+            Err(BoundedJsonError::LengthMismatch)
+        }),
+        Err(BoundedJsonError::LengthMismatch)
+    );
+    assert_eq!(sink.output, "[1");
+    assert_eq!(sink.depth, INHERITED_DEPTH);
+}
+
 #[test]
 fn original_derived_struct_refusal_preserves_inherited_depth() {
     let mut defects = Vec::new();
@@ -181,6 +212,50 @@ fn original_derived_tagged_enum_refusal_preserves_inherited_depth() {
         audit_all_byte_refusals(&value, label, &mut defects);
     }
     assert_no_defects(defects);
+}
+#[test]
+fn null_payload_variants_keep_the_same_output_prefix_on_every_refusal() {
+    #[derive(norito::derive::JsonSerialize)]
+    #[norito(tag = "kind", content = "body")]
+    enum OnlyNull {
+        Unit,
+        Empty(),
+        #[norito(rename = "say\"hi\n")]
+        Escaped,
+    }
+    for (value, mixed, expected) in [
+        (
+            OnlyNull::Unit,
+            OriginalTagged::Unit,
+            r#"{"kind":"Unit","body":null}"#,
+        ),
+        (
+            OnlyNull::Empty(),
+            OriginalTagged::Empty(),
+            r#"{"kind":"Empty","body":null}"#,
+        ),
+        (
+            OnlyNull::Escaped,
+            OriginalTagged::Escaped,
+            r#"{"kind":"say\"hi\n","body":null}"#,
+        ),
+    ] {
+        assert_eq!(json::to_json(&value).unwrap(), expected);
+        for limit in 0..=expected.len() {
+            let mut actual = TrackingSink::new(limit);
+            let mut reference = TrackingSink::new(limit);
+            let result = value.json_serialize_to(&mut actual);
+            assert_eq!(result, mixed.json_serialize_to(&mut reference));
+            assert_eq!(actual.output, reference.output);
+            assert_eq!(actual.depth, INHERITED_DEPTH);
+            if limit == expected.len() {
+                assert_eq!(result, Ok(()));
+                assert_eq!(actual.output, expected);
+            } else {
+                assert_eq!(result, Err(BoundedJsonError::BodyTooLarge));
+            }
+        }
+    }
 }
 #[test]
 fn original_hash_set_refusal_preserves_inherited_depth() {
@@ -259,4 +334,40 @@ fn original_nested_begin_refusal_balances_prior_entered_levels() {
         sink.depth, INHERITED_DEPTH,
         "{ASSERTION}: nested begin refusal"
     );
+}
+
+#[test]
+fn derived_field_prefix_preserves_checked_append_boundaries() {
+    #[derive(norito::derive::JsonSerialize)]
+    struct Pair {
+        #[norito(rename = "é")]
+        first: u8,
+        second: u8,
+    }
+    let pair = Pair {
+        first: 1,
+        second: 2,
+    };
+    assert_eq!(json::to_json(&pair).unwrap(), r#"{"é":1,"second":2}"#);
+    for first in [true, false] {
+        for limit in 0..=6 {
+            let mut sink = TrackingSink::new(limit);
+            let mut reference = TrackingSink::new(limit);
+            let mut flag = first;
+            let expected = (|| {
+                if !first {
+                    reference.push(',')?;
+                }
+                reference.push('"')?;
+                reference.push_str("é")?;
+                reference.push_str("\":")
+            })();
+            assert_eq!(
+                json::write_json_field_prefix(&mut sink, &mut flag, "é"),
+                expected
+            );
+            assert!(!flag);
+            assert_eq!(sink.output, reference.output);
+        }
+    }
 }

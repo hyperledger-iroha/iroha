@@ -55,6 +55,10 @@ fn set_x509_request(
 
 #[test]
 fn x509_host_tag2_queues_original_owner_but_raw_drain_refuses() {
+    // Keep the fixture's retired genesis and deployment generations live while
+    // measuring this pool: concurrent epoch collection must not refund them
+    // between the baseline and the final exact-refund check.
+    let _retirement_pin = crossbeam_epoch::pin();
     let authority = fixture_account("alice");
     let state = contract_test_state(&authority);
     let root = install_contract(
@@ -300,7 +304,7 @@ fn x509_actual_compiled_child_queues_then_failure_restores_business_state_and_cu
         .expect_err("failed child poisons consumed original attachment");
     assert!(matches!(
         error.as_unmetered(),
-        ivm::VMError::PermissionDenied
+        VmErrorRef::Trap(VmTrap::PermissionDenied)
     ));
     assert_eq!(host.nested_contract_call_depth, 0);
     assert!(host.queued.is_empty());

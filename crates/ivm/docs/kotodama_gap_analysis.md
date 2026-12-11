@@ -32,9 +32,9 @@ call or permanently reject a call granted earlier in the same block.
 
 There is no compatibility grammar, source edition, implicit entrypoint,
 source-order dispatch, raw-call sugar, typeless parameter, wildcard import, or
-source `meta` block. ABI v1 is unconditional. Execution capabilities and vector
-metadata are derived by the compiler or supplied through trusted build
-configuration, never selected by seiyaku source.
+source `meta` block. ABI v1 is unconditional. The ZK execution capability, the
+only header mode bit, is derived by the compiler or supplied through trusted
+build configuration, never selected by seiyaku source.
 
 ## Compiler pipeline
 
@@ -146,9 +146,9 @@ canonical Norito record carries the exact nominal kind and complete numeric
 frame. Secret values can flow only into the full-width `crypto::valcom`
 commitment boundary; both operands must be secret. They cannot affect public
 returns, logs, error selection, control flow, state, ledger writes, host
-queries, or seiyaku calls. Scalar Poseidon proof gadgets reject private
-operands; the former truncated commitment, public-key, curve, and pairing
-opcode slots are invalid in ABI V1 and are not source-level capabilities.
+queries, or seiyaku calls. ABI V1 has no cryptographic or field-arithmetic
+opcode, so no register-truncated commitment, public-key, curve, pairing, or
+Poseidon operation is a source-level capability.
 
 `Secret<T>` and `GET_PRIVATE_INPUT` currently execute only in local compiler
 tests and explicitly provisioned prover/test hosts. Ordinary production
@@ -216,7 +216,7 @@ interface, metadata, predecode, and CFG. Warm execution reuses prepared state
 and resets only dirty memory instead of cloning the full VM memory and Merkle
 tree.
 
-`koto check|build|test|fmt|doc|explain|lsp` is the single command surface. The
+`koto check|verify|build|test|fmt|doc|explain|lsp` is the single command surface. The
 Rust compiler library is canonical for `koto`, Musubi, and the Node native bridge. Browsers use a compiler service; there is
 no independent JavaScript or offline browser compiler.
 
@@ -281,9 +281,10 @@ An authenticated second build in the same pipeline must report every source as
 `fresh` and preserve every generated file's modification time, proving that a
 no-op graph performs zero compilation and zero rewrites.
 
-Capture the untouched current baseline and final candidate on the same quiet,
-controlled runner. Use one shared `CARGO_TARGET_DIR`, but separate baseline and
-candidate checkouts. Each checkout runs its own revision-native benchmark
+Capture the untouched baseline and candidate serially on the same GitHub-hosted
+Ubuntu 24.04 VM. Give each checkout its own Cargo target directory so Cargo
+compiles each revision's binaries. Set `CRITERION_HOME` to one shared absolute
+directory for the samples. Each checkout runs its own revision-native benchmark
 source; the candidate harness is never copied into the baseline checkout.
 
 The source-evidenced comparison revision is the reset anchor
@@ -291,24 +292,35 @@ The source-evidenced comparison revision is the reset anchor
 required workload identities. Its original `Cargo.lock` is present and pinned
 by SHA-256
 `0ddb3f3938cf32035371317100674cd1601c3cb41232237f7a7d28b3aeab6222`.
+Rust 1.99.1 diagnoses the original `manyhow::bail!` expansion in
+`iroha_version_derive` and ambiguous import visibility in the original
+`iroha_data_model` re-exports. During baseline compilation, a compiler
+wrapper verifies the revision, package tree and compiler, then reports
+each diagnostic as a warning in the affected crate.
 
 ```console
-# In the base checkout:
+# Set CRITERION_HOME to the same absolute path for both checkouts.
+# In the base checkout with Rust 1.99.1:
+export KOTODAMA_BASELINE_ROOT="$PWD"
+export RUSTC_WRAPPER=/path/to/candidate/scripts/kotodama_baseline_rustc.py
+export CARGO_TARGET_DIR=/path/to/base/build
 cargo bench --locked -p ivm --bench bench_kotodama -- --save-baseline base
 cargo bench --locked -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
-cargo bench --locked -p iroha_core --bench queries -- \
+cargo bench --locked -p iroha_core --features bench,iroha-core-tests --bench queries -- \
   typed_core_query_ --save-baseline base
 
 # Remove only Criterion `new` directories so candidate evidence cannot be reused.
-find "$CARGO_TARGET_DIR/criterion" -type d -name new -prune -exec rm -rf {} +
+find "$CRITERION_HOME" -type d -name new -prune -exec rm -rf {} +
 
 # In the candidate checkout:
+unset KOTODAMA_BASELINE_ROOT RUSTC_WRAPPER
+export CARGO_TARGET_DIR=/path/to/candidate/build
 cargo bench --locked -p ivm --bench bench_kotodama -- --save-baseline candidate
 cargo bench --locked -p iroha_core --bench kotodama_runtime_cache -- --save-baseline candidate
-cargo bench --locked -p iroha_core --bench queries -- \
+cargo bench --locked -p iroha_core --features bench,iroha-core-tests --bench queries -- \
   typed_core_query_ --save-baseline candidate
 python3 scripts/check_kotodama_perf.py \
-  --criterion-dir "$CARGO_TARGET_DIR/criterion" \
+  --criterion-dir "$CRITERION_HOME" \
   --baseline-root /path/to/base/checkout \
   --threshold 0.05
 ```
@@ -317,10 +329,13 @@ The checker fails closed on missing/malformed samples or benchmark coverage
 changes. It extracts and whitespace-normalizes the actual Criterion timed
 closure for all 46 identities, binds each closure to
 the audited baseline SHA-256 inventory, and requires exact base/candidate
-body equality. Shared rounded-Quantity and typed-query loops also bind each
+body equality after two API adaptations. The dirty-reset benchmark returns its
+per-VM template for disposal after timing. The warm-cache checkout uses the
+explicit original maximum heap. Shared rounded-Quantity and typed-query loops also bind each
 name to its mode or family declaration. The typed-query contract separately
 requires exact base/candidate equality for the full-entity `QueryResponse`
-generator and its encoded-byte measurement, so inflating the raw comparator
+generator and its encoded-byte measurement after accounting for the checked
+query constructor and renamed asset-definition query. Inflating the raw comparator
 cannot make the projection-size assertion pass. Its threshold cannot be
 loosened above 5%; a stable release runner may set a tighter threshold with
 `--threshold`.

@@ -128,7 +128,9 @@ pub fn native_continuous_clock_nanos() -> io::Result<u128> {
 /// # Errors
 /// Refuses native-unit conversion overflow. Requires the native Windows 10+ API.
 pub fn native_continuous_clock_nanos() -> io::Result<u128> {
-    #[link(name = "kernel32")]
+    // The Windows SDK exports this console API through OneCore.lib.
+    #[cfg_attr(target_env = "msvc", link(name = "OneCore"))]
+    #[cfg_attr(not(target_env = "msvc"), link(name = "kernel32"))]
     unsafe extern "system" {
         #[link_name = "QueryInterruptTimePrecise"]
         fn query_interrupt_time_precise(value: *mut u64);
@@ -169,8 +171,12 @@ mod tests {
     ))]
     #[test]
     fn actual_native_elapsed_readings_retain_same_process_and_order() {
+        let lower = native_continuous_clock_nanos().unwrap();
         let first = NativeContinuousReading::now().unwrap();
         let second = NativeContinuousReading::now().unwrap();
+        let upper = native_continuous_clock_nanos().unwrap();
+        assert!(lower <= first.nanos);
+        assert!(second.nanos <= upper);
         assert_eq!(second.process, first.process);
         assert!(second.elapsed_since(&first).is_ok());
         assert!(first.elapsed().is_ok());

@@ -237,6 +237,7 @@ impl PreparedDecodeWorkspace {
                 &mut slot,
                 CanonicalDecodeScope::Prepared(&defaults),
                 CanonicalDecodeScope::Prepared(&schema),
+                crate::core::default_encode_flags(),
             )?;
             // Keep the actual value in its slot until the observer retires.
             slot.value().map(|_| ())
@@ -606,7 +607,7 @@ impl PreparedDecodeWorkspace {
                         Some(view) => view.as_bytes(),
                         None => crate::checked_uncompressed_payload::<T>(bytes, &header)?,
                     };
-                    let _flags = DecodeFlagsGuard::enter(header.flags);
+                    let _flags = DecodeFlagsGuard::enter(header.layout_code());
                     let _depth = match root {
                         PreparedRecordRoot::CanonicalField => {
                             check_decode_field_length(
@@ -622,7 +623,7 @@ impl PreparedDecodeWorkspace {
                             PayloadCtxGuard::enter_with_schema_and_flags(
                                 payload,
                                 header.schema,
-                                header.flags,
+                                header.layout_code(),
                             )
                         }
                     };
@@ -661,12 +662,8 @@ fn compare_prepared_frame<T: NoritoSerialize, D: SerializePayload>(
     bytes: &[u8],
     value: &D,
 ) -> Result<(), Error> {
-    let mut exact = ExactSliceWriter::new(bytes);
-    let encoded = encode_frames::write_typed_payload_frame::<T, D, _>(
-        value,
-        &mut exact,
-        default_encode_flags(),
-    );
+    let (encoded, exact) =
+        encode_frames::compare_typed_frame::<T, D>(value, bytes, default_encode_flags());
     if exact.mismatched() {
         return Err(Error::NonCanonicalEncoding);
     }

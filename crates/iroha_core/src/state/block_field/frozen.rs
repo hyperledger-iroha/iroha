@@ -163,6 +163,7 @@ where
             matches!(self.phase, Some(Phase::Frozen(_) | Phase::Reading(_))),
             "complete original frozen field required"
         );
+        self.retire_suspension_cleanup();
         drop(self.retry_cleanup.take());
         drop(std::mem::take(&mut self.freeze_cleanup));
     }
@@ -174,7 +175,7 @@ mod tests;
 
 // Closed typed constructors: only exact original-owner moves are allowed here.
 // The aggregate cannot inject payload callbacks while a field leaves its slot.
-impl<'a, V: Value, C: Send + Sync + 'static> CellField<'a, V, C> {
+impl<'a, V: mv::CellValue, C: Send + Sync + 'static> CellField<'a, V, C> {
     pub(crate) fn install_frozen_publication(
         &mut self,
         target: &'a mv::cell::Cell<V, C>,

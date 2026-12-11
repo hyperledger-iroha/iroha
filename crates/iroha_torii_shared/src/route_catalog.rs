@@ -199,6 +199,10 @@ pub enum AdmissionPolicy {
     /// The exact nested target route admits its own account, validator, operator, signed-body, or
     /// public-read principal before any target effect is performed.
     TargetRoute,
+    /// No principal: the body is admitted only by its own admission stamp and membership proof
+    /// (the anonymous-ballot admission checks), under node-local bounds isolated from ordinary
+    /// transactions. The route reads no account, session, token or caller identity.
+    AnonymousBallotProof,
 }
 impl AdmissionPolicy {
     /// Return the canonical first-release metadata label.
@@ -213,6 +217,7 @@ impl AdmissionPolicy {
             Self::GovernedAuditor => "governed_auditor",
             Self::Operator => "operator",
             Self::TargetRoute => "target_route",
+            Self::AnonymousBallotProof => "anonymous_ballot_proof",
         }
     }
 }
@@ -707,6 +712,9 @@ pub enum CatalogValidationErrorKind {
     NestedAuthenticationRequiresProtocolTargetRoute,
     /// A mutation can never be admitted without an eligible principal.
     PublicMutation,
+    /// Proof-based ballot admission is exactly one bounded, unauthenticated public HTTP `POST`
+    /// mutation; no other shape may claim it.
+    AnonymousBallotProofRequiresUnauthenticatedHttpMutation,
     /// Attacker-amplifiable computation can never be admitted without an eligible principal.
     PublicExpensiveCompute,
     /// Long-lived transports can never be admitted without an eligible principal.
@@ -871,6 +879,18 @@ pub fn validate_catalog(routes: &[RouteDescriptor]) -> Result<(), Vec<CatalogVal
             errors.push(CatalogValidationError {
                 stable_route_id: route_id,
                 kind: CatalogValidationErrorKind::NestedAuthenticationRequiresProtocolTargetRoute,
+            });
+        }
+        if route.admission == AdmissionPolicy::AnonymousBallotProof
+            && (route.authentication != AuthenticationPolicy::Unauthenticated
+                || route.effect != RouteEffect::Mutation
+                || route.surface != ApiSurface::Public
+                || route.method != HttpMethod::Post
+                || route.transport != RouteTransport::Http)
+        {
+            errors.push(CatalogValidationError {
+                stable_route_id: route_id,
+                kind: CatalogValidationErrorKind::AnonymousBallotProofRequiresUnauthenticatedHttpMutation,
             });
         }
         match (route.effect, route.admission) {
@@ -1578,6 +1598,45 @@ pub mod core {
     )
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
+    /// Read exact original values or absence witnesses under the current certified keyed State.
+    pub const LEDGER_STATE_ROWS_POST: RouteDescriptor = RouteDescriptor::new(
+        "ledger.state_rows",
+        HttpMethod::Post,
+        "/v1/ledger/state-proof/{height}",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::AuthenticatedAccount,
+    )
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_private_no_store()
+    .with_cors_options(true);
+    /// Read this validator's consensus-relevant lifecycle activation policy.
+    pub const TRIGGER_LIFECYCLE_ACTIVATION: RouteDescriptor = RouteDescriptor::new(
+        "trigger.lifecycle_activation",
+        HttpMethod::Get,
+        "/v1/triggers/lifecycle-activation",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_cors_options(true);
+    /// Read compact certified runtime-selection branches for a scheduled proof window.
+    pub const TRIGGER_LIFECYCLE_WITNESS: RouteDescriptor = RouteDescriptor::new(
+        "trigger.lifecycle_witness",
+        HttpMethod::Get,
+        "/v1/triggers/lifecycle-witness",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_cors_options(true);
     /// Read the exact canonical executed block wire at one finalized height.
     pub const LEDGER_EXECUTED_BLOCK_WIRE: RouteDescriptor = RouteDescriptor::new(
         "ledger.executed_block_wire",
@@ -1840,6 +1899,9 @@ pub mod core {
         LEDGER_HEADERS,
         LEDGER_STATE_ROOT,
         LEDGER_STATE_PROOF,
+        LEDGER_STATE_ROWS_POST,
+        TRIGGER_LIFECYCLE_WITNESS,
+        TRIGGER_LIFECYCLE_ACTIVATION,
         LEDGER_EXECUTED_BLOCK_WIRE,
         LEDGER_BLOCK_PROOF,
         RESOURCE_NAMES_STATE,
@@ -2106,7 +2168,8 @@ pub mod pipeline {
     )
     .with_authentication(AuthenticationPolicy::OperatorSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK);
-    /// List trigger completion records.
+    /// Page committed trigger completion records, newest first, with the collection
+    /// query controls (`filter`, `select`, `limit`, `cursor`).
     pub const TRIGGER_COMPLETIONS: RouteDescriptor = RouteDescriptor::new(
         "trigger.completion.list",
         HttpMethod::Get,
@@ -2116,6 +2179,7 @@ pub mod pipeline {
         RouteEffect::ExpensiveCompute,
         AdmissionPolicy::Operator,
     )
+    .with_feature_gate(FeatureGate::Feature("app_api"))
     .with_authentication(AuthenticationPolicy::OperatorSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
@@ -2323,6 +2387,13 @@ pub mod data_availability {
         .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
         .with_effect(RouteEffect::Mutation)
         .with_admission(AdmissionPolicy::AuthenticatedAccount);
+    /// Stage authenticated parts and complete the signed DA ingest.
+    pub const INGEST_PARTS: RouteDescriptor =
+        public_post("data_availability.ingest.parts", "/v1/da/ingest/parts")
+            .with_feature_gate(FeatureGate::Feature("app_api"))
+            .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
+            .with_effect(RouteEffect::Mutation)
+            .with_admission(AdmissionPolicy::AuthenticatedAccount);
     /// Read the manifest addressed by a storage ticket.
     pub const MANIFEST: RouteDescriptor = public_get(
         "data_availability.manifest.read",
@@ -2375,6 +2446,7 @@ pub mod data_availability {
     /// Complete data-availability route family.
     pub const ROUTES: &[RouteDescriptor] = &[
         INGEST,
+        INGEST_PARTS,
         MANIFEST,
         PROOF_POLICIES,
         COMMITMENTS,
@@ -2696,12 +2768,35 @@ pub mod sumeragi {
     .with_projections(RouteProjections::SDK);
     /// Read a bounded native game world for untrusted discovery.
     pub const GAME_PARTITION_STATE: RouteDescriptor = public_get(
-        "game_partition.state.read", "/v1/game-partitions/{world}/state",
-    ).with_projections(RouteProjections::SDK);
+        "game_partition.state.read",
+        "/v1/game-partitions/{world}/state",
+    )
+    .with_projections(RouteProjections::SDK);
     /// Read the original certified native game-unit export.
     pub const GAME_PARTITION_EXPORT_PROOF: RouteDescriptor = public_get(
-        "game_partition.export_proof.read", "/v1/game-partitions/{world}/exports/{receipt}/proof",
-    ).with_projections(RouteProjections::SDK);
+        "game_partition.export_proof.read",
+        "/v1/game-partitions/{world}/exports/{receipt}/proof",
+    )
+    .with_projections(RouteProjections::SDK);
+    /// Discover one selected game transfer; this response grants no import or release authority.
+    pub const GAME_PARTITION_TRANSFER_STATE: RouteDescriptor = public_get(
+        "game_partition.transfer.read",
+        "/v1/game-partitions/{world}/transfers/{transfer}/state",
+    )
+    .with_projections(RouteProjections::SDK);
+    /// Read the exact original certified intent, reservation, export, import or cancellation.
+    pub const GAME_PARTITION_TRANSFER_PROOF: RouteDescriptor = public_get(
+        "game_partition.transfer_proof.read",
+        "/v1/game-partitions/{world}/transfers/{transfer}/proof/{kind}",
+    )
+    .with_projections(RouteProjections::SDK);
+    /// Read the off-chain signing key an account registered, so verifiers of its off-chain
+    /// signatures check them against committed state (`specs/account_signing_keys.md`).
+    pub const ACCOUNT_SIGNING_KEY: RouteDescriptor = public_get(
+        "account.signing_key.read",
+        "/v1/accounts/{account_id}/signing-key",
+    )
+    .with_projections(RouteProjections::SDK);
     /// Export the immutable private root registration to its authenticated owner token.
     pub const PRIVATE_ROOT_REGISTRATION: RouteDescriptor = public_get(
         "private_root.registration.read",
@@ -2763,6 +2858,9 @@ pub mod sumeragi {
         PRIVATE_DATASPACE_RECORD_PROOF,
         GAME_PARTITION_STATE,
         GAME_PARTITION_EXPORT_PROOF,
+        GAME_PARTITION_TRANSFER_STATE,
+        GAME_PARTITION_TRANSFER_PROOF,
+        ACCOUNT_SIGNING_KEY,
         SNS_DATASPACE_LEASE,
         PRIVATE_ROOT_REGISTRATION,
         PRIVATE_ROOT_ANCHOR,
@@ -2928,6 +3026,11 @@ pub mod runtime_governance {
         "operator.runtime.upgrade.propose",
         "/v1/runtime/upgrades/propose",
     );
+    /// Draft the runtime change set that activates an addition of this node's release.
+    pub const RUNTIME_UPGRADE_DRAFT: RouteDescriptor = operator_post(
+        "operator.runtime.upgrade.draft",
+        "/v1/runtime/upgrades/draft",
+    );
     /// Draft the Parliament proposal that withdraws a scheduled runtime change set.
     pub const RUNTIME_UPGRADE_CANCEL: RouteDescriptor = operator_post(
         "operator.runtime.upgrade.cancel",
@@ -2945,6 +3048,52 @@ pub mod runtime_governance {
     pub const RUNTIME_CONTAINMENTS: RouteDescriptor = operator_get(
         "operator.runtime.containment.list",
         "/v1/runtime/containments",
+    );
+    /// Draft the runtime change set of one step of a migration of this node's release.
+    pub const RUNTIME_MIGRATION_DRAFT: RouteDescriptor = operator_post(
+        "operator.runtime.migration.draft",
+        "/v1/runtime/migrations/draft",
+    );
+    /// The boundaries of the universal root's history: its checkpoint policy, adoption anchor
+    /// and startup floors, and the checkpoints this node holds.
+    pub const RUNTIME_BOUNDARIES: RouteDescriptor =
+        operator_get("operator.runtime.boundary.list", "/v1/runtime/boundaries");
+    /// Descriptor of the one immutable exported checkpoint package configured on this node.
+    pub const RUNTIME_CHECKPOINT_PACKAGE: RouteDescriptor = operator_get(
+        "operator.runtime.checkpoint.package",
+        "/v1/runtime/checkpoint/package",
+    )
+    .with_private_no_store();
+    /// Metadata of an artifact in that package's closed inventory.
+    pub const RUNTIME_CHECKPOINT_ARTIFACT: RouteDescriptor = operator_post(
+        "operator.runtime.checkpoint.artifact",
+        "/v1/runtime/checkpoint/artifact",
+    )
+    .with_effect(RouteEffect::ReadOnly)
+    .with_private_no_store();
+    /// One bounded exact byte range of an original package artifact.
+    pub const RUNTIME_CHECKPOINT_RANGE: RouteDescriptor = operator_post(
+        "operator.runtime.checkpoint.range",
+        "/v1/runtime/checkpoint/range",
+    )
+    .with_effect(RouteEffect::ReadOnly)
+    .with_private_no_store();
+    /// Revalidate all original source artifacts after delivery.
+    pub const RUNTIME_CHECKPOINT_FINISH: RouteDescriptor = operator_post(
+        "operator.runtime.checkpoint.finish",
+        "/v1/runtime/checkpoint/finish",
+    )
+    .with_effect(RouteEffect::ReadOnly)
+    .with_private_no_store();
+    /// Sign this node's statement of the adoption record it derives from its own store.
+    pub const RUNTIME_BOUNDARY_ANCHOR_ATTEST: RouteDescriptor = operator_post(
+        "operator.runtime.boundary.anchor.attest",
+        "/v1/runtime/boundaries/anchor/attest",
+    );
+    /// Sign this node's statement of a startup floor at a checkpoint it holds.
+    pub const RUNTIME_BOUNDARY_FLOOR_ATTEST: RouteDescriptor = operator_post(
+        "operator.runtime.boundary.floor.attest",
+        "/v1/runtime/boundaries/floor/attest",
     );
     /// Draft a ministry agenda proposal for local signing.
     pub const MINISTRY_AGENDA_DRAFT: RouteDescriptor = app_signed_post(
@@ -2965,6 +3114,21 @@ pub mod runtime_governance {
     pub const GOV_PROPOSE_SCCP: RouteDescriptor = app_signed_post(
         "governance.proposal.sccp_route_governance",
         "/v1/gov/proposals/sccp-route-governance",
+    );
+    /// Read one exact hosted SoraFS authority proposal.
+    pub const GOV_SORAFS_AUTHORITY_PROPOSAL: RouteDescriptor = app_signed_get(
+        "governance.sorafs.authority.proposal.read",
+        "/v1/gov/sorafs/authority/proposals/{id}",
+    );
+    /// Read one exact monotonic SoraFS authority head.
+    pub const GOV_SORAFS_AUTHORITY_HEAD: RouteDescriptor = app_signed_get(
+        "governance.sorafs.authority.head.read",
+        "/v1/gov/sorafs/authority/heads/{id}",
+    );
+    /// Read exact SoraFS lease authorizations and execution receipts.
+    pub const GOV_SORAFS_AUTHORITY_LEASE: RouteDescriptor = app_signed_get(
+        "governance.sorafs.authority.lease.read",
+        "/v1/gov/sorafs/authority/leases/{id}",
     );
     /// Read authenticated governance readiness and policy capabilities.
     pub const GOV_CAPABILITIES: RouteDescriptor =
@@ -2992,6 +3156,68 @@ pub mod runtime_governance {
         "governance.parliament.transition.draft",
         "/v1/gov/parliament/transitions/draft",
     );
+    /// Create one retryable attempt for exact proposal content.
+    pub const GOV_ANONYMOUS_PARLIAMENT_ATTEMPT_DRAFT: RouteDescriptor = app_signed_post(
+        "governance.anonymous_parliament.attempt.draft",
+        "/v1/gov/anonymous-parliament/attempts/draft",
+    );
+    /// Draft an account-signed transition against an existing attempt.
+    pub const GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT: RouteDescriptor = app_signed_post(
+        "governance.anonymous_parliament.transition.draft",
+        "/v1/gov/anonymous-parliament/transitions/draft",
+    );
+    /// Draft a proof-carrying credential registration for a binding seat.
+    pub const GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT: RouteDescriptor = app_signed_post(
+        "governance.anonymous_parliament.credential.draft",
+        "/v1/gov/anonymous-parliament/credentials/draft",
+    );
+    /// Submit one canonical signerless anonymous-ballot envelope.
+    ///
+    /// The route is account- and session-free (`specs/parliament_private_ballot_design.md`
+    /// section 6): the envelope's admission stamp and membership proof alone admit it, under
+    /// the node's isolated ballot ingress bounds. It is separate from the baseline
+    /// `/v1/gov/parliament/*` routes and from ordinary transaction submission.
+    pub const GOV_ANONYMOUS_BALLOT_SUBMIT: RouteDescriptor = RouteDescriptor::new(
+        "governance.anonymous_ballot.submit",
+        HttpMethod::Post,
+        "/v1/gov/anonymous-ballots",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::Mutation,
+        AdmissionPolicy::AnonymousBallotProof,
+    )
+    .with_authentication(AuthenticationPolicy::Unauthenticated)
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_cors_options(true);
+    /// Read the public board of one anonymous-ballot scope: its sealed context, casting
+    /// window and corpus, as canonical Norito bytes. A wallet builds its proof context from
+    /// the whole board and confirms acceptance from the whole corpus; no route answers for
+    /// one credential or one nullifier.
+    pub const GOV_ANONYMOUS_BALLOT_BOARD_READ: RouteDescriptor = RouteDescriptor::new(
+        "governance.anonymous_ballot.board.read",
+        HttpMethod::Get,
+        "/v1/gov/anonymous-ballots/boards/{scope}",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI_AND_SDK);
+    /// Read one attempt of the anonymous Parliament family: its elections, assignments and
+    /// committed schedule, as canonical Norito bytes.
+    pub const GOV_ANONYMOUS_BALLOT_ATTEMPT_READ: RouteDescriptor = RouteDescriptor::new(
+        "governance.anonymous_ballot.attempt.read",
+        HttpMethod::Get,
+        "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI_AND_SDK);
     /// Finality-bound current validation-fee policy proof path.
     pub const VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH: &str =
         "/v1/validation-fee/policy/current/proof";
@@ -3141,20 +3367,38 @@ pub mod runtime_governance {
         NODE_PROJECTION_SHARD_EXPORT,
         RUNTIME_UPGRADES,
         RUNTIME_UPGRADE_PROPOSE,
+        RUNTIME_UPGRADE_DRAFT,
         RUNTIME_UPGRADE_CANCEL,
         RUNTIME_UPGRADE_ATTEST,
         RUNTIME_RELEASE,
         RUNTIME_CONTAINMENTS,
+        RUNTIME_MIGRATION_DRAFT,
+        RUNTIME_BOUNDARIES,
+        RUNTIME_CHECKPOINT_PACKAGE,
+        RUNTIME_CHECKPOINT_ARTIFACT,
+        RUNTIME_CHECKPOINT_RANGE,
+        RUNTIME_CHECKPOINT_FINISH,
+        RUNTIME_BOUNDARY_ANCHOR_ATTEST,
+        RUNTIME_BOUNDARY_FLOOR_ATTEST,
         MINISTRY_AGENDA_DRAFT,
         MINISTRY_AGENDA_GET,
         GOV_PROPOSE_DEPLOY,
         GOV_PROPOSE_SCCP,
+        GOV_SORAFS_AUTHORITY_PROPOSAL,
+        GOV_SORAFS_AUTHORITY_HEAD,
+        GOV_SORAFS_AUTHORITY_LEASE,
         GOV_CAPABILITIES,
         GOV_CITIZEN_DRAFT,
         GOV_PARLIAMENT_ATTEMPT_DRAFT,
         GOV_PARLIAMENT_ATTEMPT_READ,
         GOV_PARLIAMENT_ATTEMPT_PLAN,
         GOV_PARLIAMENT_TRANSITION_DRAFT,
+        GOV_ANONYMOUS_PARLIAMENT_ATTEMPT_DRAFT,
+        GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT,
+        GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT,
+        GOV_ANONYMOUS_BALLOT_SUBMIT,
+        GOV_ANONYMOUS_BALLOT_BOARD_READ,
+        GOV_ANONYMOUS_BALLOT_ATTEMPT_READ,
         VALIDATION_FEE_CURRENT_POLICY_PROOF,
         VALIDATION_FEE_RETAIL_QUOTE,
         VALIDATION_FEE_RETAIL_STATUS,
@@ -3602,7 +3846,7 @@ pub mod sorafs {
             .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
             .with_effect(RouteEffect::ExpensiveCompute)
             .with_admission(AdmissionPolicy::AuthenticatedAccount);
-    /// Return native publication execution evidence to an authorized full-ledger reader.
+    /// Return compact native publication execution evidence to the assertion's own signer.
     pub const PUBLISH_PROOF: RouteDescriptor =
         documented_post("sorafs.publication.proof", "/v1/sorafs/publish/proof")
             .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
@@ -4018,12 +4262,14 @@ pub mod application_api {
     macro_rules! declare_routes {
         ($(
             $(#[doc = $doc:literal])*
-            $name:ident => $factory:ident($id:literal, $path:literal);
+            $name:ident => $factory:ident($id:literal, $path:literal)
+                $(.with_projections($projections:expr))?;
         )+) => {
             $(
                 #[doc = concat!("Descriptor for `", $path, "`.")]
                 $(#[doc = $doc])*
-                pub const $name: RouteDescriptor = $factory($id, $path);
+                pub const $name: RouteDescriptor = $factory($id, $path)
+                    $(.with_projections($projections))?;
             )+
             /// Complete application API route family.
             pub const ROUTES: &[RouteDescriptor] = &[$($name),+];
@@ -4068,6 +4314,10 @@ pub mod application_api {
         CONTRACTS_ROLLUPS_TRADER_ACCOUNT_GET => dataspace_get("application.contracts_rollups_trader_account_get", "/v1/contracts/rollups/trader/account");
         ACCOUNTS_BY_ACCOUNT_ID_ASSETS_GET => dataspace_get("application.accounts_by_account_id_assets_get", "/v1/accounts/{account_id}/assets");
         ACCOUNTS_BY_ACCOUNT_ID_ASSETS_QUERY_POST => dataspace_post("application.accounts_by_account_id_assets_query_post", "/v1/accounts/{account_id}/assets/query");
+        ROLES_GET => dataspace_get("application.roles_get", "/v1/roles");
+        ROLES_QUERY_POST => dataspace_post("application.roles_query_post", "/v1/roles/query");
+        ACCOUNTS_BY_ACCOUNT_ID_ROLES_GET => dataspace_get("application.accounts_by_account_id_roles_get", "/v1/accounts/{account_id}/roles");
+        ACCOUNTS_BY_ACCOUNT_ID_ROLES_QUERY_POST => dataspace_post("application.accounts_by_account_id_roles_query_post", "/v1/accounts/{account_id}/roles/query");
         ACCOUNTS_BY_ACCOUNT_ID_PERMISSIONS_GET => dataspace_get("application.accounts_by_account_id_permissions_get", "/v1/accounts/{account_id}/permissions");
         ACCOUNTS_BY_ACCOUNT_ID_PERMISSIONS_QUERY_POST => dataspace_post("application.accounts_by_account_id_permissions_query_post", "/v1/accounts/{account_id}/permissions/query");
         ACCOUNTS_BY_ACCOUNT_ID_TRANSACTIONS_GET => dataspace_get("application.accounts_by_account_id_transactions_get", "/v1/accounts/{account_id}/transactions");
@@ -4245,9 +4495,9 @@ pub mod application_api {
         EXPLORER_TRANSACTIONS_BY_HASH_PROOF_GET => dataspace_get("application.explorer_transactions_by_hash_proof_get", "/v1/explorer/transactions/{hash}/proof");
         EXPLORER_INSTRUCTIONS_BY_HASH_BY_INDEX_GET => dataspace_get("application.explorer_instructions_by_hash_by_index_get", "/v1/explorer/instructions/{hash}/{index}");
         EXPLORER_INSTRUCTIONS_BY_HASH_BY_INDEX_CONTRACT_VIEW_GET => dataspace_sdk_get("application.explorer_instructions_by_hash_by_index_contract_view_get", "/v1/explorer/instructions/{hash}/{index}/contract-view");
-        KAIGI_CALLS_BY_CALL_ID_GET => app_sdk_get("application.kaigi_calls_by_call_id_get", "/v1/kaigi/calls/{call_id}");
+        KAIGI_CALLS_BY_CALL_ID_GET => app_sdk_get("application.kaigi_calls_by_call_id_get", "/v1/kaigi/calls/{call_id}").with_projections(RouteProjections::OPENAPI_AND_SDK);
         KAIGI_CALLS_BY_CALL_ID_PARTICIPATION_GET => account_private_sdk_get("application.kaigi_calls_by_call_id_participation_get", "/v1/kaigi/calls/{call_id}/participation");
-        KAIGI_CALLS_BY_CALL_ID_SIGNALS_GET => account_compute_sdk_get("application.kaigi_calls_by_call_id_signals_get", "/v1/kaigi/calls/{call_id}/signals");
+        KAIGI_CALLS_BY_CALL_ID_SIGNALS_GET => account_compute_sdk_get("application.kaigi_calls_by_call_id_signals_get", "/v1/kaigi/calls/{call_id}/signals").with_projections(RouteProjections::OPENAPI_AND_SDK);
         KAIGI_CALLS_BY_CALL_ID_EVENTS_GET => app_unprojected_protocol_get("application.kaigi_calls_by_call_id_events_get", "/v1/kaigi/calls/{call_id}/events");
         KAIGI_RELAYS_GET => operator_expensive_get("application.kaigi_relays_get", "/v1/kaigi/relays");
         KAIGI_RELAYS_BY_RELAY_ID_GET => operator_signed_get("application.kaigi_relays_by_relay_id_get", "/v1/kaigi/relays/{relay_id}");
@@ -4393,10 +4643,12 @@ pub mod contracts_and_verification_keys {
         app_unprojected_protocol_get(id, path).with_transport(RouteTransport::WebSocket)
     }
     macro_rules! declare_routes {
-        ($($name:ident => $factory:ident($id:literal, $path:literal);)+) => {
+        ($($name:ident => $factory:ident($id:literal, $path:literal)
+            $(.with_projections($projections:expr))?;)+) => {
             $(
                 #[doc = concat!("Descriptor for `", $path, "`.")]
-                pub const $name: RouteDescriptor = $factory($id, $path);
+                pub const $name: RouteDescriptor = $factory($id, $path)
+                    $(.with_projections($projections))?;
             )+
             /// Complete contract and verification-key route family.
             pub const ROUTES: &[RouteDescriptor] = &[$($name),+];
@@ -4456,11 +4708,11 @@ pub mod contracts_and_verification_keys {
         SORAFS_RESERVE_POLICY_PROOF_GET => app_account_read_sdk_get("contracts.sorafs_reserve_policy_proof_get", "/v1/sorafs/reserve/policy/{height}");
         AMX_DEBIT_APPROVAL_PROOF_POST => app_account_read_post("contracts.amx_debit_approval_proof_post", "/v1/amx/debit-approval/{height}");
         KAGEMUSHA_ENROLLMENT_POST => app_account_mutation_post("contracts.kagemusha_enrollment_post", "/v1/kagemusha/enrollment");
-        KAGEMUSHA_LOAD_ISSUANCE_GET => app_account_read_sdk_get("contracts.kagemusha_load_issuance_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}");
-        KAGEMUSHA_LOAD_FINALITY_GET => app_account_read_sdk_get("contracts.kagemusha_load_finality_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}/finality");
-        KAGEMUSHA_LOAD_EPOCH_GET => app_account_read_sdk_get("contracts.kagemusha_load_epoch_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}/epochs/{boundary}");
-        KAGEMUSHA_LEDGER_FINALITY_GET => app_account_read_sdk_get("contracts.kagemusha_ledger_finality_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/ledger/{entrypoint}/finality");
-        KAGEMUSHA_LEDGER_EPOCH_GET => app_account_read_sdk_get("contracts.kagemusha_ledger_epoch_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/ledger/{entrypoint}/epochs/{boundary}");
+        KAGEMUSHA_LOAD_ISSUANCE_GET => app_account_read_sdk_get("contracts.kagemusha_load_issuance_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}").with_projections(RouteProjections::OPENAPI_AND_SDK);
+        KAGEMUSHA_LOAD_FINALITY_GET => app_account_read_sdk_get("contracts.kagemusha_load_finality_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}/finality").with_projections(RouteProjections::OPENAPI_AND_SDK);
+        KAGEMUSHA_LOAD_EPOCH_GET => app_account_read_sdk_get("contracts.kagemusha_load_epoch_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}/epochs/{boundary}").with_projections(RouteProjections::OPENAPI_AND_SDK);
+        KAGEMUSHA_LEDGER_FINALITY_GET => app_account_read_sdk_get("contracts.kagemusha_ledger_finality_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/ledger/{entrypoint}/finality").with_projections(RouteProjections::OPENAPI_AND_SDK);
+        KAGEMUSHA_LEDGER_EPOCH_GET => app_account_read_sdk_get("contracts.kagemusha_ledger_epoch_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/ledger/{entrypoint}/epochs/{boundary}").with_projections(RouteProjections::OPENAPI_AND_SDK);
         SORAFS_RESERVE_ACCOUNT_PROOF_GET => app_account_read_sdk_get("contracts.sorafs_reserve_account_proof_get", "/v1/sorafs/reserve/providers/{provider_id}/proof/{height}");
         SORAFS_RESERVE_PROVIDERS_GET => app_account_read_sdk_get("contracts.sorafs_reserve_providers_get", "/v1/sorafs/reserve/providers");
         SORAFS_RESERVE_PROVIDERS_BY_PROVIDER_ID_HEX_GET => app_account_read_sdk_get("contracts.sorafs_reserve_providers_by_provider_id_hex_get", "/v1/sorafs/reserve/providers/{provider_id_hex}");

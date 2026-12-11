@@ -109,9 +109,11 @@ use iroha_torii::sorafs::{
     api::StorageManifestResponseDto,
     site::{decode_content_cid, encode_content_cid},
 };
+use ivm::error::{VmDeferral, VmErrorRef, VmTrap};
+use ivm::host::SyscallContext;
 use ivm::{
     CoreHost, IVM, IVMHost, Memory, PointerType, PreparedArgumentRecord, PreparedContract,
-    RuntimeTemplate, VMError, prepare_contract,
+    RuntimeTemplate, VMError,
     syscalls::{
         self as ivm_syscalls, SYSCALL_SORACLOUD_APPEND_JOURNAL,
         SYSCALL_SORACLOUD_EMIT_MAILBOX_MESSAGE, SYSCALL_SORACLOUD_EMIT_STATE_MUTATION,
@@ -549,9 +551,9 @@ fn open_soracloud_regular_file_no_follow(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(i32::from_ne_bytes(
-            rustix::fs::OFlags::NOFOLLOW.bits().to_ne_bytes(),
-        ));
+        // If the name changes to a FIFO after lstat, open must still reach fstat.
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(i32::from_ne_bytes(flags.bits().to_ne_bytes()));
     }
     #[cfg(windows)]
     {
@@ -1705,9 +1707,10 @@ fn open_soracloud_artifact_for_validation(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(i32::from_ne_bytes(
-            rustix::fs::OFlags::NOFOLLOW.bits().to_ne_bytes(),
-        ));
+        // A name replaced by a FIFO after lstat must reach the descriptor's
+        // file-type and fingerprint checks without waiting for a writer.
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(i32::from_ne_bytes(flags.bits().to_ne_bytes()));
     }
     #[cfg(windows)]
     {
@@ -1854,6 +1857,34 @@ fn verify_cached_soracloud_artifact(
     let (_file, fingerprint) =
         open_verified_cached_soracloud_artifact(cache_path, expected_hash, maximum_bytes)?;
     Ok(fingerprint)
+}
+/// Compute both preseed commitments from one observation of the exact payload.
+fn hash_operator_preseed_payload(
+    mut reader: impl io::Read,
+    exact_bytes: u64,
+) -> io::Result<(Hash, [u8; 32])> {
+    let mut payload_hasher = blake3::Hasher::new();
+    let artifact_hash = Hash::new_from_writer(|artifact_hasher| {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut remaining = exact_bytes;
+        while remaining != 0 {
+            let length = remaining.min(buffer.len() as u64) as usize;
+            let chunk = &mut buffer[..length];
+            reader.read_exact(chunk)?;
+            artifact_hasher.write_all(chunk)?;
+            payload_hasher.update(chunk);
+            remaining -= length as u64;
+        }
+        // Probe for EOF without draining a growing cache file.
+        if io::copy(&mut reader.take(1), &mut io::sink())? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "operator-preseed payload grew during hashing",
+            ));
+        }
+        Ok(())
+    })?;
+    Ok((artifact_hash, *payload_hasher.finalize().as_bytes()))
 }
 fn open_verified_cached_soracloud_artifact(
     cache_path: &Path,
@@ -2102,16 +2133,21 @@ impl SoracloudPreparedRuntimeCache {
             ));
         }
         let artifact_bytes = fingerprint.bytes;
-        let prepared =
-            prepare_contract(Arc::<[u8]>::from(artifact.into_boxed_slice())).map_err(|error| {
-                SoracloudRuntimeExecutionError::new(
-                    SoracloudRuntimeExecutionErrorKind::Internal,
-                    format!(
-                        "verify and prepare Soracloud contract artifact {}: {error}",
-                        cache_path.display()
-                    ),
-                )
-            })?;
+        // Soracloud artifacts are ABI V1 contracts: they are prepared under the interface
+        // profile (the frozen baseline engine), as the anchor's unkeyed preparation did.
+        let prepared = ivm::prepare_contract_for_policy(
+            Arc::<[u8]>::from(artifact.into_boxed_slice()),
+            ivm::SyscallPolicy::AbiV1,
+        )
+        .map_err(|error| {
+            SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Internal,
+                format!(
+                    "verify and prepare Soracloud contract artifact {}: {error}",
+                    cache_path.display()
+                ),
+            )
+        })?;
         SoracloudPreparedRuntimeCounters::increment(&self.counters.contract_preparations);
         let mut vm = IVM::try_new(u64::MAX).map_err(|error| {
             SoracloudRuntimeExecutionError::new(
@@ -2766,7 +2802,7 @@ struct SoracloudIvmHost {
 impl SoracloudIvmHost {
     fn ensure_syscall_available(number: u32) -> Result<(), VMError> {
         if ivm_syscalls::is_axt_syscall(number) {
-            return Err(VMError::UnknownSyscall(number));
+            return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
         Ok(())
     }
@@ -2827,7 +2863,7 @@ impl SoracloudIvmHost {
         } else {
             Err(VMError::metered(
                 ivm::gas::G_SORACLOUD,
-                VMError::PermissionDenied,
+                VMError::Trap(VmTrap::PermissionDenied),
             ))
         }
     }
@@ -2847,17 +2883,21 @@ impl SoracloudIvmHost {
     fn metering_allocation_count(&self) -> u64 {
         self.metering_allocations.load(AtomicOrdering::Relaxed)
     }
-    fn quoted_request_payload_len(vm: &IVM, expected: PointerType) -> Result<usize, VMError> {
-        let (actual, request_bytes) = ivm::host::quote_any_tlv_at(vm, vm.register(10))
+    fn quoted_request_payload_len(
+        vm: ivm::host::SyscallQuote<'_>,
+        expected: PointerType,
+    ) -> Result<usize, VMError> {
+        let (actual, request_bytes) = vm
+            .quote_any_tlv_at(vm.public_register(10)?)
             .map_err(|error| VMError::metered(ivm::gas::G_SORACLOUD, error))?;
         let request_gas = ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0);
         if actual != expected {
             return Err(VMError::metered(
                 request_gas,
-                VMError::AbiTypeNotAllowed {
+                VMError::Trap(VmTrap::AbiTypeNotAllowed {
                     abi: vm.abi_version(),
                     type_id: actual as u16,
-                },
+                }),
             ));
         }
         Ok(request_bytes)
@@ -2884,50 +2924,54 @@ impl SoracloudIvmHost {
         };
         soracloud_response_encoded_len_bound(operation, shape)
     }
-    fn state_dependent_gas_quote(vm: &IVM, request_bytes: usize) -> Result<u64, VMError> {
+    fn state_dependent_gas_quote(
+        vm: ivm::host::SyscallQuote<'_>,
+        request_bytes: usize,
+    ) -> Result<u64, VMError> {
         let minimum = ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0);
-        let available = ivm::host::reserve_available_syscall_gas(vm)?;
+        let available = vm.reserve_available_syscall_gas()?;
         if available < minimum {
-            return Err(VMError::metered(available, VMError::OutOfGas));
+            return Err(VMError::metered(available, VMError::Trap(VmTrap::OutOfGas)));
         }
         Ok(available)
     }
     fn preflight_response_shape(
-        vm: &IVM,
+        vm: &dyn SyscallContext,
         request_bytes: usize,
         operation: SoracloudHostOperationV1,
         shape: SoracloudResponseShape<'_>,
     ) -> Result<(), VMError> {
         let request_gas = ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0);
         let response_bytes = soracloud_response_encoded_len_bound(operation, shape)
-            .ok_or_else(|| VMError::metered(request_gas, VMError::NoritoInvalid))?;
+            .ok_or_else(|| VMError::metered(request_gas, VMError::Trap(VmTrap::NoritoInvalid)))?;
         let gas = ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, response_bytes);
-        ivm::host::preflight_reserved_syscall_gas(vm, gas)
+        vm.preflight_reserved_gas(gas)
     }
     fn read_request_payload(
-        vm: &IVM,
+        vm: &dyn SyscallContext,
         expected_operation: SoracloudHostOperationV1,
         syscall: u32,
     ) -> Result<(SoracloudHostRequestPayloadV1, usize), VMError> {
         let tlv = vm
-            .validate_tlv(vm.register(10))
+            .public_register(10)
+            .and_then(|ptr| vm.public_tlv(ptr))
             .map_err(|err| VMError::metered(ivm::gas::G_SORACLOUD, err))?;
         let request_bytes = tlv.payload.len();
         let request_gas = ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0);
         if tlv.type_id != PointerType::SoracloudRequest {
             return Err(VMError::metered(
                 request_gas,
-                VMError::AbiTypeNotAllowed {
-                    abi: vm.abi_version(),
+                VMError::Trap(VmTrap::AbiTypeNotAllowed {
+                    abi: vm.quote().abi_version(),
                     type_id: tlv.type_id_raw(),
-                },
+                }),
             ));
         }
         let envelope = norito::decode_from_bytes::<SoracloudHostRequestEnvelopeV1>(tlv.payload)
-            .map_err(|_| VMError::metered(request_gas, VMError::NoritoInvalid))?;
+            .map_err(|_| VMError::metered(request_gas, VMError::Trap(VmTrap::NoritoInvalid)))?;
         envelope
             .validate()
-            .map_err(|_| VMError::metered(request_gas, VMError::NoritoInvalid))?;
+            .map_err(|_| VMError::metered(request_gas, VMError::Trap(VmTrap::NoritoInvalid)))?;
         if envelope.operation != expected_operation {
             return Err(VMError::metered_not_implemented(request_gas, syscall));
         }
@@ -2942,7 +2986,7 @@ impl SoracloudIvmHost {
     )]
     fn write_response(
         &self,
-        vm: &mut IVM,
+        vm: &mut dyn SyscallContext,
         operation: SoracloudHostOperationV1,
         payload: SoracloudHostResponsePayloadV1,
         request_bytes: usize,
@@ -2955,20 +2999,20 @@ impl SoracloudIvmHost {
         let request_gas = ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0);
         envelope
             .validate()
-            .map_err(|_| VMError::metered(request_gas, VMError::NoritoInvalid))?;
+            .map_err(|_| VMError::metered(request_gas, VMError::Trap(VmTrap::NoritoInvalid)))?;
         let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
         let payload_bytes = norito::to_bytes(&envelope)
-            .map_err(|_| VMError::metered(request_gas, VMError::NoritoInvalid))?;
+            .map_err(|_| VMError::metered(request_gas, VMError::Trap(VmTrap::NoritoInvalid)))?;
         let gas =
             ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, payload_bytes.len());
-        ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
+        vm.preflight_reserved_gas(gas)?;
         let tlv = make_pointer_tlv(PointerType::SoracloudResponse, &payload_bytes);
         #[cfg(test)]
         self.record_metering_allocation();
         let ptr = vm
-            .alloc_host_tlv(&tlv)
+            .alloc_encoded_host_tlv(&tlv)
             .map_err(|err| VMError::metered(gas, err))?;
-        vm.set_register(10, ptr);
+        vm.write_register(10, ptr)?;
         Ok(gas)
     }
     fn binding(&self, binding_name: &Name) -> Result<&SoraStateBindingV1, VMError> {
@@ -2978,7 +3022,7 @@ impl SoracloudIvmHost {
             .state_bindings
             .iter()
             .find(|binding| binding.binding_name == *binding_name)
-            .ok_or(VMError::PermissionDenied)
+            .ok_or(VMError::Trap(VmTrap::PermissionDenied))
     }
     fn state_entry_key(binding_name: &Name, state_key: &str) -> (String, String) {
         (binding_name.to_string(), state_key.to_owned())
@@ -3003,65 +3047,65 @@ impl SoracloudIvmHost {
             .capabilities
             .allow_state_writes
         {
-            return Err(VMError::PermissionDenied);
+            return Err(VMError::Trap(VmTrap::PermissionDenied));
         }
         if request.state_key.trim().is_empty() || !request.state_key.starts_with('/') {
-            return Err(VMError::PermissionDenied);
+            return Err(VMError::Trap(VmTrap::PermissionDenied));
         }
         let binding = self.binding(&request.binding_name)?.clone();
         if !request.state_key.starts_with(&binding.key_prefix) {
-            return Err(VMError::PermissionDenied);
+            return Err(VMError::Trap(VmTrap::PermissionDenied));
         }
         if binding.encryption != request.encryption {
-            return Err(VMError::PermissionDenied);
+            return Err(VMError::Trap(VmTrap::PermissionDenied));
         }
         let binding_name = request.binding_name.to_string();
         let current_size = self.current_entry_size(&request.binding_name, &request.state_key);
         match request.operation {
             SoraStateMutationOperationV1::Upsert => {
                 let Some(payload) = request.payload.as_ref() else {
-                    return Err(VMError::NoritoInvalid);
+                    return Err(VMError::Trap(VmTrap::NoritoInvalid));
                 };
-                let payload_bytes =
-                    u64::try_from(payload.len()).map_err(|_| VMError::NoritoInvalid)?;
+                let payload_bytes = u64::try_from(payload.len())
+                    .map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
                 if payload_bytes == 0 {
-                    return Err(VMError::NoritoInvalid);
+                    return Err(VMError::Trap(VmTrap::NoritoInvalid));
                 }
                 if request
                     .payload_bytes
                     .is_some_and(|declared| declared != payload_bytes)
                 {
-                    return Err(VMError::NoritoInvalid);
+                    return Err(VMError::Trap(VmTrap::NoritoInvalid));
                 }
                 let payload_commitment = Hash::new(payload);
                 if request
                     .payload_commitment
                     .is_some_and(|declared| declared != payload_commitment)
                 {
-                    return Err(VMError::NoritoInvalid);
+                    return Err(VMError::Trap(VmTrap::NoritoInvalid));
                 }
                 if payload_bytes > binding.max_item_bytes.get() {
-                    return Err(VMError::PermissionDenied);
+                    return Err(VMError::Trap(VmTrap::PermissionDenied));
                 }
                 if !matches!(
                     binding.mutability,
                     iroha_data_model::soracloud::SoraStateMutabilityV1::AppendOnly
                         | iroha_data_model::soracloud::SoraStateMutabilityV1::ReadWrite
                 ) {
-                    return Err(VMError::PermissionDenied);
+                    return Err(VMError::Trap(VmTrap::PermissionDenied));
                 }
                 if binding.mutability
                     == iroha_data_model::soracloud::SoraStateMutabilityV1::AppendOnly
                     && current_size > 0
                 {
-                    return Err(VMError::PermissionDenied);
+                    return Err(VMError::Trap(VmTrap::PermissionDenied));
                 }
                 let current_total = self.binding_totals.get(&binding_name).copied().unwrap_or(0);
                 let next_total = current_total
                     .saturating_sub(current_size)
                     .saturating_add(payload_bytes);
                 if next_total > binding.max_total_bytes.get() {
-                    return Err(VMError::PermissionDenied);
+                    return Err(VMError::Trap(VmTrap::PermissionDenied));
                 }
                 self.binding_totals.insert(binding_name.clone(), next_total);
                 self.committed_entries.insert(
@@ -3076,7 +3120,7 @@ impl SoracloudIvmHost {
                         encryption: request.encryption,
                         payload: payload.clone(),
                         payload_bytes: std::num::NonZeroU64::new(payload_bytes)
-                            .ok_or(VMError::NoritoInvalid)?,
+                            .ok_or(VMError::Trap(VmTrap::NoritoInvalid))?,
                         payload_commitment,
                         fhe_public_key_digest: None,
                         fhe_residual_multiple_bound: None,
@@ -3092,12 +3136,12 @@ impl SoracloudIvmHost {
                     || request.payload.is_some()
                     || request.payload_commitment.is_some()
                 {
-                    return Err(VMError::NoritoInvalid);
+                    return Err(VMError::Trap(VmTrap::NoritoInvalid));
                 }
                 if binding.mutability
                     != iroha_data_model::soracloud::SoraStateMutabilityV1::ReadWrite
                 {
-                    return Err(VMError::PermissionDenied);
+                    return Err(VMError::Trap(VmTrap::PermissionDenied));
                 }
                 let current_total = self.binding_totals.get(&binding_name).copied().unwrap_or(0);
                 self.binding_totals.insert(
@@ -3198,10 +3242,10 @@ impl SoracloudIvmHost {
         self.record_metering_query();
         if let Some(config) = self.request.deployment.service_configs.get(key) {
             let bytes = config.value_json.get().as_bytes();
-            if u64::try_from(bytes.len()).map_err(|_| VMError::PermissionDenied)?
+            if u64::try_from(bytes.len()).map_err(|_| VMError::Trap(VmTrap::PermissionDenied))?
                 > SORACLOUD_HOST_VARIABLE_RESPONSE_MAX_BYTES
             {
-                return Err(VMError::PermissionDenied);
+                return Err(VMError::Trap(VmTrap::PermissionDenied));
             }
             return Ok(Some(bytes.to_vec()));
         }
@@ -3219,7 +3263,7 @@ impl SoracloudIvmHost {
         ) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(VMError::PermissionDenied),
+            Err(_) => Err(VMError::Trap(VmTrap::PermissionDenied)),
         }
     }
     fn read_service_config(
@@ -3247,31 +3291,37 @@ impl SoracloudIvmHost {
                 .map(|entry| entry.envelope.clone()),
         }
     }
-    fn read_public_input(&self, vm: &mut IVM) -> Result<u64, VMError> {
-        let ptr = vm.register(10);
+    fn read_public_input(&self, vm: &mut dyn SyscallContext) -> Result<u64, VMError> {
         let tlv = vm
-            .validate_tlv(ptr)
+            .public_register(10)
+            .and_then(|ptr| vm.public_tlv(ptr))
             .map_err(|error| VMError::metered(ivm::gas::G_SORACLOUD, error))?;
         let request_bytes = tlv.payload.len();
         let request_gas = ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0);
         if tlv.type_id != PointerType::Name {
-            return Err(VMError::metered(request_gas, VMError::NoritoInvalid));
+            return Err(VMError::metered(
+                request_gas,
+                VMError::Trap(VmTrap::NoritoInvalid),
+            ));
         }
         let name: Name = norito::decode_from_bytes(tlv.payload)
-            .map_err(|_| VMError::metered(request_gas, VMError::NoritoInvalid))?;
+            .map_err(|_| VMError::metered(request_gas, VMError::Trap(VmTrap::NoritoInvalid)))?;
         #[cfg(test)]
         self.record_metering_query();
         let Some(bytes) = self.public_inputs.get(&name) else {
-            return Err(VMError::metered(request_gas, VMError::PermissionDenied));
+            return Err(VMError::metered(
+                request_gas,
+                VMError::Trap(VmTrap::PermissionDenied),
+            ));
         };
         let gas = ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, bytes.len());
-        ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
+        vm.preflight_reserved_gas(gas)?;
         #[cfg(test)]
         self.record_metering_allocation();
         let dst = vm
-            .alloc_host_tlv(bytes)
+            .alloc_encoded_host_tlv(bytes)
             .map_err(|error| VMError::metered(gas, error))?;
-        vm.set_register(10, dst);
+        vm.write_register(10, dst)?;
         Ok(gas)
     }
     fn into_execution_result(
@@ -3346,7 +3396,11 @@ impl IVMHost for SoracloudIvmHost {
     fn prepared_entrypoint_arguments(&self) -> Option<PreparedArgumentRecord> {
         self.prepared_arguments.clone()
     }
-    fn prepare_syscall(&self, number: u32, vm: &IVM) -> Result<u64, VMError> {
+    fn prepare_syscall(
+        &self,
+        number: u32,
+        vm: ivm::host::SyscallQuote<'_>,
+    ) -> Result<u64, VMError> {
         Self::ensure_syscall_available(number)?;
         if number == ivm_syscalls::SYSCALL_GET_PUBLIC_INPUT {
             let request_bytes = Self::quoted_request_payload_len(vm, PointerType::Name)?;
@@ -3374,7 +3428,11 @@ impl IVMHost for SoracloudIvmHost {
             },
         )
     }
-    fn syscall(&mut self, number: u32, vm: &mut IVM) -> Result<u64, VMError> {
+    fn syscall(
+        &mut self,
+        number: u32,
+        vm: &mut dyn ivm::host::SyscallContext,
+    ) -> Result<u64, VMError> {
         Self::ensure_syscall_available(number)?;
         match number {
             ivm_syscalls::SYSCALL_GET_PUBLIC_INPUT => self.read_public_input(vm),
@@ -3387,7 +3445,7 @@ impl IVMHost for SoracloudIvmHost {
                 let SoracloudHostRequestPayloadV1::ReadCommittedState(request) = payload else {
                     return Err(VMError::metered(
                         ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
+                        VMError::Trap(VmTrap::NoritoInvalid),
                     ));
                 };
                 #[cfg(test)]
@@ -3429,7 +3487,7 @@ impl IVMHost for SoracloudIvmHost {
                 let SoracloudHostRequestPayloadV1::EmitStateMutation(request) = payload else {
                     return Err(VMError::metered(
                         ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
+                        VMError::Trap(VmTrap::NoritoInvalid),
                     ));
                 };
                 Self::preflight_response_shape(
@@ -3460,7 +3518,7 @@ impl IVMHost for SoracloudIvmHost {
                 let SoracloudHostRequestPayloadV1::EmitMailboxMessage(request) = payload else {
                     return Err(VMError::metered(
                         ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
+                        VMError::Trap(VmTrap::NoritoInvalid),
                     ));
                 };
                 Self::preflight_response_shape(
@@ -3493,7 +3551,7 @@ impl IVMHost for SoracloudIvmHost {
                 let SoracloudHostRequestPayloadV1::AppendJournal(request) = payload else {
                     return Err(VMError::metered(
                         ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
+                        VMError::Trap(VmTrap::NoritoInvalid),
                     ));
                 };
                 self.require_mutating_runtime(number).map_err(|err| {
@@ -3531,7 +3589,7 @@ impl IVMHost for SoracloudIvmHost {
                 let SoracloudHostRequestPayloadV1::PublishCheckpoint(request) = payload else {
                     return Err(VMError::metered(
                         ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
+                        VMError::Trap(VmTrap::NoritoInvalid),
                     ));
                 };
                 self.require_mutating_runtime(number).map_err(|err| {
@@ -3566,7 +3624,7 @@ impl IVMHost for SoracloudIvmHost {
                 let SoracloudHostRequestPayloadV1::ReadConfig(request) = payload else {
                     return Err(VMError::metered(
                         ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
+                        VMError::Trap(VmTrap::NoritoInvalid),
                     ));
                 };
                 let response = self
@@ -3601,7 +3659,7 @@ impl IVMHost for SoracloudIvmHost {
                 let SoracloudHostRequestPayloadV1::ReadSecretEnvelope(request) = payload else {
                     return Err(VMError::metered(
                         ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
+                        VMError::Trap(VmTrap::NoritoInvalid),
                     ));
                 };
                 let response = self.read_service_secret_envelope(&request.secret_name);
@@ -3859,7 +3917,7 @@ impl QualifiedOperatorPreseedStore {
         Ok(Self { backend, manifests })
     }
 
-    fn manifest_by_digest(&self, digest: &[u8; 32]) -> eyre::Result<Option<StoredManifest>> {
+    fn manifest_by_digest(&self, digest: &[u8; 32]) -> eyre::Result<Option<Arc<StoredManifest>>> {
         let Some(qualified) = self.manifests.get(digest) else {
             return Ok(None);
         };
@@ -7562,54 +7620,34 @@ Some(runtime_error_summary(&error)),
         let Some(store) = self.operator_preseed_store.as_ref() else {
             return Ok(false);
         };
-        let (mut file, fingerprint) =
-            match open_verified_cached_soracloud_artifact(cache_path, expected_hash, maximum_bytes)
-            {
-                Ok(opened) => opened,
-                Err(_) => return Ok(false),
-            };
-        if !store
-            .manifests
-            .values()
-            .any(|qualified| qualified.content_length == fingerprint.bytes)
+        let Ok((mut file, fingerprint)) = open_soracloud_artifact_for_validation(cache_path) else {
+            return Ok(false);
+        };
+        if fingerprint.bytes > maximum_bytes
+            || !store
+                .manifests
+                .values()
+                .any(|qualified| qualified.content_length == fingerprint.bytes)
         {
             return Ok(false);
         }
-        let mut payload_hasher = blake3::Hasher::new();
-        let mut observed_bytes = 0_u64;
-        let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
-        loop {
-            let read = file.read(&mut buffer).wrap_err_with(|| {
-                format!(
-                    "hash cached Soracloud artifact {} against operator-preseed qualification",
-                    cache_path.display()
-                )
-            })?;
-            if read == 0 {
-                break;
-            }
-            observed_bytes = observed_bytes
-                .checked_add(u64::try_from(read).expect("read length fits u64"))
-                .ok_or_else(|| eyre::eyre!("cached operator-preseed byte count overflow"))?;
-            if observed_bytes > maximum_bytes {
-                eyre::bail!(
-                    "cached Soracloud artifact {} exceeds its configured {}-byte limit while checking operator-preseed qualification",
-                    cache_path.display(),
-                    maximum_bytes
-                );
-            }
-            payload_hasher.update(&buffer[..read]);
+        let Ok((artifact_hash, payload_digest)) =
+            hash_operator_preseed_payload(&mut file, fingerprint.bytes)
+        else {
+            return Ok(false);
+        };
+        if artifact_hash != expected_hash {
+            return Ok(false);
         }
         validate_opened_soracloud_artifact_after_read(
             &file,
             cache_path,
             &fingerprint,
-            observed_bytes,
+            fingerprint.bytes,
         )
         .map_err(|error| eyre::eyre!(error.message))?;
-        let payload_digest = *payload_hasher.finalize().as_bytes();
         for (manifest_digest, qualified) in &store.manifests {
-            if qualified.content_length == observed_bytes
+            if qualified.content_length == fingerprint.bytes
                 && qualified.payload_digest == payload_digest
             {
                 store
@@ -9174,11 +9212,11 @@ fn local_read_request_metadata_tlv_bytes(
     })
 }
 fn public_input_name(name: &str) -> Result<Name, VMError> {
-    Name::from_str(name).map_err(|_| VMError::NoritoInvalid)
+    Name::from_str(name).map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))
 }
 fn public_input_int_tlv(value: u64) -> Result<Vec<u8>, VMError> {
     let ivm::EntrypointValueAtomV1::Pointer(bytes) = soracloud_integer_atom(value)? else {
-        return Err(VMError::DecodeError);
+        return Err(VMError::Trap(VmTrap::DecodeError));
     };
     Ok(bytes)
 }
@@ -9194,9 +9232,10 @@ fn pointer_tlv_payload(tlv_bytes: &[u8]) -> &[u8] {
     ivm::pointer_abi::validate_tlv_bytes(tlv_bytes).map_or(tlv_bytes, |tlv| tlv.payload)
 }
 fn json_value_from_tlv(tlv_bytes: &[u8]) -> Result<norito::json::Value, VMError> {
-    let tlv = ivm::pointer_abi::validate_tlv_bytes(tlv_bytes).map_err(|_| VMError::DecodeError)?;
+    let tlv = ivm::pointer_abi::validate_tlv_bytes(tlv_bytes)
+        .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
     if tlv.type_id != PointerType::Json {
-        return Err(VMError::DecodeError);
+        return Err(VMError::Trap(VmTrap::DecodeError));
     }
     let json = soracloud_codec_attempt(|| norito::decode_canonical::<Json>(tlv.payload))?;
     soracloud_codec_attempt(|| json.try_into_any_norito::<norito::json::Value>())
@@ -9287,19 +9326,22 @@ fn soracloud_codec_attempt<T>(
     operation: impl FnOnce() -> Result<T, norito::Error>,
 ) -> Result<T, VMError> {
     norito::core::classify_decode_attempt(operation).map_err(|error| match error.kind() {
-        norito::core::DecodeAttemptErrorKind::Allocator => {
-            VMError::ExecutionDeferred(ivm::ExecutionDeferral::AllocationUnavailable)
-        }
-        norito::core::DecodeAttemptErrorKind::EnclosingLimit => {
-            VMError::ExecutionDeferred(ivm::ExecutionDeferral::ActiveMemoryCapacity)
-        }
-        norito::core::DecodeAttemptErrorKind::Invalid => VMError::DecodeError,
+        norito::core::DecodeAttemptErrorKind::Allocator => VMError::Deferred(
+            VmDeferral::ExecutionDeferred(ivm::ExecutionDeferral::AllocationUnavailable),
+        ),
+        norito::core::DecodeAttemptErrorKind::EnclosingLimit => VMError::Deferred(
+            VmDeferral::ExecutionDeferred(ivm::ExecutionDeferral::ActiveMemoryCapacity),
+        ),
+        norito::core::DecodeAttemptErrorKind::Invalid => VMError::Trap(VmTrap::DecodeError),
     })
 }
 fn soracloud_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, VMError> {
     let mut copy = Vec::new();
-    copy.try_reserve_exact(bytes.len())
-        .map_err(|_| VMError::ExecutionDeferred(ivm::ExecutionDeferral::AllocationUnavailable))?;
+    copy.try_reserve_exact(bytes.len()).map_err(|_| {
+        VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ivm::ExecutionDeferral::AllocationUnavailable,
+        ))
+    })?;
     copy.extend_from_slice(bytes);
     Ok(copy)
 }
@@ -9309,17 +9351,19 @@ fn soracloud_canonical_frame<T: norito::NoritoSerialize>(
 ) -> Result<Vec<u8>, VMError> {
     let size = soracloud_codec_attempt(|| norito::canonical_frame_len(value))?;
     if size > maximum {
-        return Err(VMError::DecodeError);
+        return Err(VMError::Trap(VmTrap::DecodeError));
     }
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| VMError::ExecutionDeferred(ivm::ExecutionDeferral::AllocationUnavailable))?;
+    bytes.try_reserve_exact(size).map_err(|_| {
+        VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ivm::ExecutionDeferral::AllocationUnavailable,
+        ))
+    })?;
     bytes.resize(size, 0);
     let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
     soracloud_codec_attempt(|| norito::core::write_canonical_to_writer(value, &mut writer))?;
     if writer.position() != size as u64 {
-        return Err(VMError::DecodeError);
+        return Err(VMError::Trap(VmTrap::DecodeError));
     }
     Ok(bytes)
 }
@@ -9350,7 +9394,7 @@ fn soracloud_output_kind(
         Some([EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Blob)]) => {
             Ok(SoracloudOutputKind::Blob)
         }
-        _ => Err(VMError::DecodeError),
+        _ => Err(VMError::Trap(VmTrap::DecodeError)),
     }
 }
 fn soracloud_integer_atom(value: u64) -> Result<ivm::EntrypointValueAtomV1, VMError> {
@@ -9371,28 +9415,30 @@ fn prepare_soracloud_invocation(
 ) -> Result<(Option<PreparedArgumentRecord>, SoracloudOutputKind), VMError> {
     let entrypoint = contract
         .entrypoint_descriptor(entrypoint_name)
-        .ok_or(VMError::PermissionDenied)?;
+        .ok_or(VMError::Trap(VmTrap::PermissionDenied))?;
     let output_kind = soracloud_output_kind(entrypoint.return_schema.as_ref())?;
     vm.select_entrypoint(entrypoint_name)?;
     let Some(schema) = entrypoint.argument_schema.as_ref() else {
         return Ok((None, output_kind));
     };
     if !schema.validate() || schema.fields.len() > 4 {
-        return Err(VMError::DecodeError);
+        return Err(VMError::Trap(VmTrap::DecodeError));
     }
     let mut atoms = Vec::new();
-    atoms
-        .try_reserve_exact(schema.fields.len())
-        .map_err(|_| VMError::ExecutionDeferred(ivm::ExecutionDeferral::AllocationUnavailable))?;
+    atoms.try_reserve_exact(schema.fields.len()).map_err(|_| {
+        VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ivm::ExecutionDeferral::AllocationUnavailable,
+        ))
+    })?;
     for field in &schema.fields {
         let atom = match (field.name.as_str(), field.ty.nodes.as_slice()) {
             ("_request_body", [EntrypointValueTypeNodeV1::Leaf(kind)]) => {
                 let body = ivm::pointer_abi::validate_tlv_bytes(input.body_tlv)
-                    .map_err(|_| VMError::DecodeError)?;
+                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
                 if input.body_tlv.len()
                     > iroha_data_model::smart_contract::entrypoint::MAX_ENTRYPOINT_ARGUMENT_RECORD_BYTES
                 {
-                    return Err(VMError::DecodeError);
+                    return Err(VMError::Trap(VmTrap::DecodeError));
                 }
                 let bytes = match kind {
                     EntrypointValueKindV1::Blob if body.type_id == PointerType::Blob => {
@@ -9404,27 +9450,33 @@ fn prepare_soracloud_invocation(
                     EntrypointValueKindV1::Json if body.type_id == PointerType::Json => {
                         soracloud_copy_bytes(input.body_tlv)?
                     }
-                    _ => return Err(VMError::DecodeError),
+                    _ => return Err(VMError::Trap(VmTrap::DecodeError)),
                 };
                 ivm::EntrypointValueAtomV1::Pointer(bytes)
             }
             ("_request_meta", [EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Json)]) => {
-                let metadata = input.metadata_tlv.ok_or(VMError::DecodeError)?;
+                let metadata = input
+                    .metadata_tlv
+                    .ok_or(VMError::Trap(VmTrap::DecodeError))?;
                 if metadata.len()
                     > iroha_data_model::smart_contract::entrypoint::MAX_ENTRYPOINT_ARGUMENT_RECORD_BYTES
                 {
-                    return Err(VMError::DecodeError);
+                    return Err(VMError::Trap(VmTrap::DecodeError));
                 }
                 ivm::EntrypointValueAtomV1::Pointer(soracloud_copy_bytes(metadata)?)
             }
             (
                 "execution_sequence",
                 [EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int)],
-            ) => soracloud_integer_atom(input.execution_sequence.ok_or(VMError::DecodeError)?)?,
+            ) => soracloud_integer_atom(
+                input
+                    .execution_sequence
+                    .ok_or(VMError::Trap(VmTrap::DecodeError))?,
+            )?,
             ("observed_height", [EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int)]) => {
                 soracloud_integer_atom(input.observed_height)?
             }
-            _ => return Err(VMError::DecodeError),
+            _ => return Err(VMError::Trap(VmTrap::DecodeError)),
         };
         atoms.push(atom);
     }
@@ -9515,7 +9567,7 @@ fn decode_vm_output(
         .map_err(|error| invalid_table(&error))?
         != 1
     {
-        return Err(invalid_table(&VMError::DecodeError));
+        return Err(invalid_table(&VMError::Trap(VmTrap::DecodeError)));
     }
     let response_ptr = vm
         .public_call_result_word(0)
@@ -9524,7 +9576,7 @@ fn decode_vm_output(
         return if response_ptr == 0 {
             Ok((Vec::new(), None))
         } else {
-            Err(invalid_table(&VMError::DecodeError))
+            Err(invalid_table(&VMError::Trap(VmTrap::DecodeError)))
         };
     }
     let tlv = vm.validate_tlv(response_ptr).map_err(|error| {
@@ -11344,61 +11396,79 @@ fn make_pointer_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
 }
 fn vm_error_label(error: &VMError) -> &'static str {
     match error.as_unmetered() {
-        VMError::ExecutionDeferred(_) => "execution_deferred",
-        VMError::AllocationDeferred(_) => "allocation_deferred",
-        VMError::AllocatorDeferred(_) => "allocator_deferred",
-        VMError::DecodeDeferred(_) => "decode_deferred",
-        VMError::VerificationDeferred(_) => "verification_deferred",
-        VMError::OutOfGas => "out_of_gas",
-        VMError::OutOfMemory => "out_of_memory",
-        VMError::MemoryAccessViolation { .. } => "memory_access_violation",
-        VMError::MisalignedAccess { .. } => "misaligned_access",
-        VMError::MemoryOutOfBounds => "memory_out_of_bounds",
-        VMError::DecodeError => "decode_error",
-        VMError::InvalidOpcode(_) => "invalid_opcode",
-        VMError::UnknownSyscall(_) => "unknown_syscall",
-        VMError::HostUnavailable => "host_unavailable",
-        VMError::NotImplemented { .. } => "not_implemented",
-        VMError::SyscallGasQuoteExceeded { .. } => "syscall_gas_quote_exceeded",
-        VMError::SyscallMeteringModeMismatch { .. } => "syscall_metering_mode_mismatch",
-        VMError::GasCostOverflow => "gas_cost_overflow",
-        VMError::SyscallOutOfGas { .. } => "syscall_out_of_gas",
-        VMError::NumericFault(_) => "numeric_fault",
-        VMError::PointerAbiFault(_) => "pointer_abi_fault",
-        VMError::AssertionFailed => "assertion_failed",
-        VMError::ContractAbort { .. } => "contract_abort",
-        VMError::ExceededMaxCycles => "exceeded_max_cycles",
-        VMError::InvalidMetadata => "invalid_metadata",
-        VMError::UnsupportedProgramVersion { .. } => "unsupported_program_version",
-        VMError::UnsupportedProgramFeatureBits { .. } => "unsupported_program_feature_bits",
-        VMError::UnsupportedProgramAbiVersion { .. } => "unsupported_program_abi_version",
-        VMError::ProgramVectorLengthTooLarge { .. } => "program_vector_length_too_large",
-        VMError::ArtifactAbiHashMismatch { .. } => "artifact_abi_hash_mismatch",
-        VMError::GenericSyscallNotAllowed { .. } => "generic_syscall_not_allowed",
-        VMError::InvalidVectorLength { .. } => "invalid_vector_length",
-        VMError::MissingHalt => "missing_halt",
-        VMError::VectorExtensionDisabled => "vector_disabled",
-        VMError::ZkExtensionDisabled => "zk_disabled",
-        VMError::NullifierAlreadyUsed => "nullifier_used",
-        VMError::PermissionDenied => "permission_denied",
-        VMError::PrivacyViolation => "privacy_violation",
-        VMError::ReentrantCall => "reentrant_call",
-        VMError::CallDepthExceeded => "call_depth_exceeded",
-        VMError::RegisterOutOfBounds => "register_out_of_bounds",
-        VMError::NoritoInvalid => "norito_invalid",
-        VMError::AbiTypeNotAllowed { .. } => "abi_type_not_allowed",
-        VMError::HostOutputBudgetExceeded { .. } => "host_output_budget_exceeded",
-        VMError::AmxBudgetExceeded { .. } => "amx_budget_exceeded",
-        VMError::Metered { .. } => unreachable!("as_unmetered peels metered wrappers"),
+        VmErrorRef::Deferred(VmDeferral::ExecutionDeferred(_)) => "execution_deferred",
+        VmErrorRef::Deferred(VmDeferral::AllocationDeferred(_)) => "allocation_deferred",
+        VmErrorRef::Deferred(VmDeferral::AllocatorDeferred(_)) => "allocator_deferred",
+        VmErrorRef::Deferred(VmDeferral::DecodeDeferred(_)) => "decode_deferred",
+        VmErrorRef::Deferred(VmDeferral::VerificationDeferred(_)) => "verification_deferred",
+        VmErrorRef::Trap(VmTrap::OutOfGas) => "out_of_gas",
+        VmErrorRef::Trap(VmTrap::OutOfMemory) => "out_of_memory",
+        VmErrorRef::Trap(VmTrap::MemoryAccessViolation { .. }) => "memory_access_violation",
+        VmErrorRef::Trap(VmTrap::MisalignedAccess { .. }) => "misaligned_access",
+        VmErrorRef::Trap(VmTrap::MemoryOutOfBounds) => "memory_out_of_bounds",
+        VmErrorRef::Trap(VmTrap::DecodeError) => "decode_error",
+        VmErrorRef::Trap(VmTrap::InvalidOpcode(_)) => "invalid_opcode",
+        VmErrorRef::Trap(VmTrap::UnknownSyscall(_)) => "unknown_syscall",
+        VmErrorRef::Deferred(VmDeferral::HostUnavailable) => "host_unavailable",
+        VmErrorRef::Trap(VmTrap::NotImplemented { .. }) => "not_implemented",
+        VmErrorRef::Deferred(VmDeferral::SyscallGasQuoteExceeded { .. }) => {
+            "syscall_gas_quote_exceeded"
+        }
+        VmErrorRef::Deferred(VmDeferral::SyscallMeteringModeMismatch { .. }) => {
+            "syscall_metering_mode_mismatch"
+        }
+        VmErrorRef::Trap(VmTrap::GasCostOverflow) => "gas_cost_overflow",
+        VmErrorRef::Trap(VmTrap::SyscallOutOfGas { .. }) => "syscall_out_of_gas",
+        VmErrorRef::Trap(VmTrap::NumericFault(_)) => "numeric_fault",
+        VmErrorRef::Trap(VmTrap::RegisterIntegerOverflow) => "register_integer_overflow",
+        VmErrorRef::Trap(VmTrap::PointerAbiFault(_)) => "pointer_abi_fault",
+        VmErrorRef::Trap(VmTrap::AssertionFailed) => "assertion_failed",
+        VmErrorRef::Trap(VmTrap::ContractAbort { .. }) => "contract_abort",
+        VmErrorRef::Trap(VmTrap::ExceededMaxCycles) => "exceeded_max_cycles",
+        VmErrorRef::Trap(VmTrap::InvalidMetadata) => "invalid_metadata",
+        VmErrorRef::Trap(VmTrap::UnsupportedProgramVersion { .. }) => "unsupported_program_version",
+        VmErrorRef::Trap(VmTrap::UnsupportedProgramFeatureBits { .. }) => {
+            "unsupported_program_feature_bits"
+        }
+        VmErrorRef::Trap(VmTrap::UnsupportedProgramAbiVersion { .. }) => {
+            "unsupported_program_abi_version"
+        }
+        VmErrorRef::Trap(VmTrap::MissingMaxCycles) => "missing_max_cycles",
+        VmErrorRef::Trap(VmTrap::MaxCyclesWithoutZk { .. }) => "max_cycles_without_zk",
+        VmErrorRef::Trap(VmTrap::ProgramVectorLengthTooLarge { .. }) => {
+            "program_vector_length_too_large"
+        }
+        VmErrorRef::Trap(VmTrap::ArtifactAbiHashMismatch { .. }) => "artifact_abi_hash_mismatch",
+        VmErrorRef::Trap(VmTrap::GenericSyscallNotAllowed { .. }) => "generic_syscall_not_allowed",
+        VmErrorRef::Trap(VmTrap::InvalidVectorLength { .. }) => "invalid_vector_length",
+        VmErrorRef::Trap(VmTrap::MissingHalt) => "missing_halt",
+        VmErrorRef::Trap(VmTrap::VectorExtensionDisabled) => "vector_disabled",
+        VmErrorRef::Trap(VmTrap::ZkExtensionDisabled) => "zk_disabled",
+        VmErrorRef::Trap(VmTrap::NullifierAlreadyUsed) => "nullifier_used",
+        VmErrorRef::Trap(VmTrap::PermissionDenied) => "permission_denied",
+        VmErrorRef::Trap(VmTrap::PrivacyViolation) => "privacy_violation",
+        VmErrorRef::Trap(VmTrap::ReentrantCall) => "reentrant_call",
+        VmErrorRef::Trap(VmTrap::ControlFlowViolation) => "control_flow_violation",
+        VmErrorRef::Trap(VmTrap::CallDepthExceeded) => "call_depth_exceeded",
+        VmErrorRef::Trap(VmTrap::RegisterOutOfBounds) => "register_out_of_bounds",
+        VmErrorRef::Trap(VmTrap::NoritoInvalid) => "norito_invalid",
+        VmErrorRef::Trap(VmTrap::AbiTypeNotAllowed { .. }) => "abi_type_not_allowed",
+        VmErrorRef::Trap(VmTrap::HostOutputBudgetExceeded { .. }) => "host_output_budget_exceeded",
+        VmErrorRef::Trap(VmTrap::AmxBudgetExceeded { .. }) => "amx_budget_exceeded",
+        VmErrorRef::Trap(VmTrap::Metered { .. }) => {
+            unreachable!("as_unmetered peels metered wrappers")
+        }
     }
 }
 fn vm_error_kind(error: &VMError) -> SoracloudRuntimeExecutionErrorKind {
     match error.as_unmetered() {
-        VMError::ExecutionDeferred(_)
-        | VMError::AllocationDeferred(_)
-        | VMError::AllocatorDeferred(_)
-        | VMError::DecodeDeferred(_)
-        | VMError::VerificationDeferred(_) => SoracloudRuntimeExecutionErrorKind::Unavailable,
+        VmErrorRef::Deferred(VmDeferral::ExecutionDeferred(_))
+        | VmErrorRef::Deferred(VmDeferral::AllocationDeferred(_))
+        | VmErrorRef::Deferred(VmDeferral::AllocatorDeferred(_))
+        | VmErrorRef::Deferred(VmDeferral::DecodeDeferred(_))
+        | VmErrorRef::Deferred(VmDeferral::VerificationDeferred(_)) => {
+            SoracloudRuntimeExecutionErrorKind::Unavailable
+        }
         _ => SoracloudRuntimeExecutionErrorKind::Internal,
     }
 }
@@ -11433,12 +11503,12 @@ fn persist_staged_runtime_artifact(
 }
 fn sanitized_relative_material_path(key: &str) -> Result<PathBuf, VMError> {
     if key.trim().is_empty() {
-        return Err(VMError::PermissionDenied);
+        return Err(VMError::Trap(VmTrap::PermissionDenied));
     }
     let mut path = PathBuf::new();
     for component in key.split('/') {
         if component.is_empty() || matches!(component, "." | "..") {
-            return Err(VMError::PermissionDenied);
+            return Err(VMError::Trap(VmTrap::PermissionDenied));
         }
         path.push(storage_path_component(component));
     }
@@ -13547,8 +13617,7 @@ fn admit_inrou_root_custodied_executable_entry_with(
         }
         let component = current.join(part);
         let entry = metadata(&component)?;
-        let mut target = None;
-        if entry.mode & 0o170000 == 0o120000 {
+        let target = if entry.mode & 0o170000 == 0o120000 {
             links = links.checked_add(1)?;
             if links > 40 || entry.uid != 0 || entry.gid != 0 || entry.links != 1 {
                 return None;
@@ -13566,13 +13635,14 @@ fn admit_inrou_root_custodied_executable_entry_with(
             for part in parts.split('/').rev() {
                 pending.push_front(part.to_owned());
             }
-            target = Some(link);
+            Some(link)
         } else {
             if !pending.is_empty() && !trusted_directory(entry) {
                 return None;
             }
-            current = component.clone();
-        }
+            current.clone_from(&component);
+            None
+        };
         observed.push((component, entry, target));
     }
     let resolved = metadata(&current)?;
@@ -15934,6 +16004,38 @@ impl std::fmt::Debug for PreparedInrouRootDisk {
     }
 }
 
+/// Populate a new, empty staging inode with exactly the admitted root image.
+#[cfg(unix)]
+fn copy_inrou_root_disk(
+    source: &mut impl io::Read,
+    staging: &mut fs::File,
+    exact_bytes: u64,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+
+    static ZEROS: [u8; 256 * 1024] = [0; 256 * 1024];
+    let mut buffer = vec![0; ZEROS.len()];
+    let mut offset = 0;
+    while offset < exact_bytes {
+        let length = (exact_bytes - offset).min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..length];
+        source.read_exact(chunk)?;
+        // Unwritten ranges of this exclusive new inode read back as zeros.
+        if chunk != &ZEROS[..length] {
+            staging.write_all_at(chunk, offset)?;
+        }
+        offset += length as u64;
+    }
+    if io::copy(&mut source.take(1), &mut io::sink())? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Inrou base rootfs grew during staging",
+        ));
+    }
+    // Include a trailing hole, even when the complete base image was zero.
+    staging.set_len(exact_bytes)
+}
+
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn ensure_inrou_portable_root_disk(
@@ -15984,22 +16086,13 @@ fn ensure_inrou_portable_root_disk(
     let mut staging = create_unique_inrou_disk_staging_file(&root_volume_dir, "rootfs.ext4")?;
     let staging_path = root_volume_dir.path().join(&staging.name);
     let prepare_result = (|| -> eyre::Result<()> {
-        let copied = io::copy(&mut base_file, &mut staging.file).wrap_err_with(|| {
+        copy_inrou_root_disk(&mut base_file, &mut staging.file, base_size).wrap_err_with(|| {
             format!(
                 "copy immutable Inrou rootfs {} into {}",
                 base_rootfs_image_path.display(),
                 staging_path.display()
             )
         })?;
-        if copied != base_size {
-            eyre::bail!(
-                "Inrou immutable base rootfs changed length while it was copied: expected {base_size} bytes, copied {copied}"
-            );
-        }
-        staging
-            .file
-            .sync_all()
-            .wrap_err_with(|| format!("sync staged root disk {}", staging_path.display()))?;
         let opened_after = base_file.metadata()?;
         let named_after = fs::symlink_metadata(base_rootfs_image_path)?;
         if !same_soracloud_regular_file(&base_metadata, &opened_after)
@@ -17281,38 +17374,75 @@ fn stage_portable_vm_bundle_block_device(
     expected_hash: Hash,
     maximum_bytes: u64,
 ) -> eyre::Result<(PathBuf, u64)> {
-    let mut bundle_bytes =
-        read_and_verify_cached_artifact(bundle_cache_path, expected_hash, maximum_bytes).map_err(
-            |error| {
-                eyre::eyre!(
-                    "verify PortableVm block-device bundle {}: {}",
-                    bundle_cache_path.display(),
-                    error.message
-                )
-            },
-        )?;
-    if bundle_bytes.is_empty() {
+    let (mut source, fingerprint) = open_soracloud_artifact_for_validation(bundle_cache_path)?;
+    let exact_bytes = fingerprint.bytes;
+    if exact_bytes == 0 {
         eyre::bail!("PortableVm bundle block device cannot be empty");
     }
-    let exact_bytes = u64::try_from(bundle_bytes.len())
-        .wrap_err("PortableVm bundle length does not fit into u64")?;
-    let padded_bytes = bundle_bytes
-        .len()
-        .checked_add(INROU_PORTABLE_BLOCK_SECTOR_BYTES - 1)
-        .ok_or_else(|| eyre::eyre!("PortableVm bundle block-device length overflow"))?
-        / INROU_PORTABLE_BLOCK_SECTOR_BYTES
-        * INROU_PORTABLE_BLOCK_SECTOR_BYTES;
-    bundle_bytes.resize(padded_bytes, 0);
+    if exact_bytes > maximum_bytes {
+        eyre::bail!(
+            "PortableVm bundle length {exact_bytes} exceeds the {maximum_bytes}-byte limit"
+        );
+    }
+    let padded_bytes = exact_bytes
+        .checked_next_multiple_of(INROU_PORTABLE_BLOCK_SECTOR_BYTES as u64)
+        .ok_or_else(|| eyre::eyre!("PortableVm bundle block-device length overflow"))?;
     let bundle_path = materialization_dir
         .path()
         .join(INROU_PORTABLE_BUNDLE_BLOCK_MEMBER);
-    write_inrou_bytes_at(
+    write_inrou_atomic_file_at(
         materialization_dir,
         OsStr::new(INROU_PORTABLE_BUNDLE_BLOCK_MEMBER),
-        &bundle_bytes,
         true,
+        |staging| {
+            // Hash precisely the bytes copied to the private staging inode.
+            let actual_hash = Hash::new_from_writer(|hasher| {
+                let mut buffer = vec![0_u8; 64 * 1024];
+                let mut remaining = exact_bytes;
+                while remaining != 0 {
+                    let length = remaining.min(buffer.len() as u64) as usize;
+                    let chunk = &mut buffer[..length];
+                    source.read_exact(chunk)?;
+                    hasher.write_all(chunk)?;
+                    staging.write_all(chunk)?;
+                    remaining -= length as u64;
+                }
+                if source.read(&mut buffer[..1])? != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "PortableVm bundle grew during staging",
+                    ));
+                }
+                Ok(())
+            })?;
+            validate_opened_soracloud_artifact_after_read(
+                &source,
+                bundle_cache_path,
+                &fingerprint,
+                exact_bytes,
+            )
+            .map_err(io::Error::other)?;
+            if actual_hash != expected_hash {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "PortableVm bundle {} failed hash verification: expected {expected_hash}, found {actual_hash}",
+                        bundle_cache_path.display()
+                    ),
+                ));
+            }
+            // Extending this newly created file zero-fills only the final partial sector.
+            staging.set_len(padded_bytes)?;
+            Ok(((), padded_bytes))
+        },
     )
-    .wrap_err_with(|| format!("stage verified bundle block {}", bundle_path.display()))?;
+    .wrap_err_with(|| {
+        format!(
+            "stage PortableVm bundle {} as {}",
+            bundle_cache_path.display(),
+            bundle_path.display()
+        )
+    })?;
     Ok((bundle_path, exact_bytes))
 }
 #[cfg(any(target_os = "linux", test))]

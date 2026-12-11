@@ -73,7 +73,7 @@ def fixture_worker(path):
             header = {key: request[key] for key in ('version', 'protocol', 'request_id', 'invocation_nonce',
                                                    'commit', 'participants')}
             header['request_sha256'] = row['request']['sha256']
-            native_result = {**header, 'mandatory_signed_rs16_da': True,
+            native_result = {**header, 'mandatory_signed_rs16_da_rbc': True,
                 'signed_rs16_da_observations': 1, 'authenticated_private_settlement_route_control': True,
                 'process_inventory': [], 'payload': {'fixture_only': True}}
             terminal_ref = publish(row['output_directory']+'/evidence/benchmark-protocol/rust-result.json',
@@ -200,6 +200,23 @@ class AdapterControls(unittest.TestCase):
         self.observations = OneProcessObservations(process_reader=self.native, listener_reader=None,
                                                    images={'worker': self.image})
         self.events = []
+
+    def test_native_session_uses_its_authenticated_release_build_environment(self):
+        runtime_root = self.root / 'runtime'
+        runtime_root.mkdir(mode=0o700)
+        forged = {'CARGO_BUILD_JOBS': '99', 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '16',
+                  'CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_CODEGEN_UNITS': '8', 'RUSTFLAGS': '-Copt-level=0'}
+        with mock.patch.dict(os.environ, forged), mock.patch.object(adapter, 'NativeWorker') as native:
+            adapter.spawn_native_session(self.prepared, self.start, records=self.records, cwd=ROOT,
+                images={'worker': self.image, 'validator': self.image}, runtime_root=runtime_root,
+                outer_timeout_ms=60000)
+        command, environment = native.call_args.args
+        self.assertIn(adapter.WORKER_TEST, command)
+        self.assertEqual(environment['CARGO_BUILD_JOBS'], str(runner.CARGO_BUILD_JOBS))
+        self.assertEqual(environment['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'], str(runner.CARGO_RELEASE_CODEGEN_UNITS))
+        self.assertEqual(environment['CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_CODEGEN_UNITS'], str(runner.CARGO_RELEASE_CODEGEN_UNITS))
+        self.assertEqual(environment['CARGO_INCREMENTAL'], '0')
+        self.assertNotIn('RUSTFLAGS', environment)
 
     def drive(self, **options):
         config = self.root/'native-fixture-input.json'
@@ -358,7 +375,7 @@ class AdapterControls(unittest.TestCase):
         with self.assertRaises(ValueError): adapter.terminal_envelope(control.canonical(value), request, row['request']['sha256'])
         result = {key: value[key] for key in ('version', 'protocol', 'request_id', 'invocation_nonce',
                                              'request_sha256', 'commit', 'participants')}
-        result.update(mandatory_signed_rs16_da=True, signed_rs16_da_observations=1,
+        result.update(mandatory_signed_rs16_da_rbc=True, signed_rs16_da_observations=1,
                       authenticated_private_settlement_route_control=True, process_inventory=[], payload={})
         value['outcome'] = {'kind': 'succeeded', 'result': result}
         result['version'] = True

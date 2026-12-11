@@ -1,9 +1,8 @@
 //! Core Norito functionality tests.
-use byteorder::{ByteOrder, LittleEndian};
 use iroha_schema::IntoSchema;
 use norito::core::*;
 fn crc64_test(data: &[u8]) -> u64 {
-    let mut digest = crc64fast::Digest::new();
+    let mut digest = Crc64Digest::new();
     digest.write(data);
     digest.sum64()
 }
@@ -64,7 +63,7 @@ fn nonzero_u16_roundtrip() {
     let value = NonZeroU16::new(5u16).unwrap();
     let bytes = to_bytes(&value).unwrap();
     let archived = from_bytes::<NonZeroU16>(&bytes).unwrap();
-    let decoded = <NonZeroU16 as DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
     assert_eq!(value, decoded);
 }
 #[test]
@@ -76,11 +75,100 @@ fn header_serialization() {
     assert_eq!(bytes[5], VERSION_MINOR);
     assert_eq!(&bytes[6..22], &norito::schema::identity::frame_hash::<u8>());
     assert_eq!(bytes[22], 0);
-    let len = LittleEndian::read_u64(&bytes[23..31]);
+    let len = u64::from_le_bytes(bytes[23..31].try_into().unwrap());
     assert_eq!(len, 1);
-    let checksum = LittleEndian::read_u64(&bytes[31..39]);
+    let checksum = u64::from_le_bytes(bytes[31..39].try_into().unwrap());
     assert_eq!(checksum, crc64_test(&bytes[Header::SIZE..]));
 }
+
+#[test]
+fn header_read_rejects_every_truncated_field() {
+    let bytes = to_bytes(&10_u8).unwrap();
+    for end in 0..Header::SIZE {
+        assert!(
+            matches!(Header::read(&bytes[..end]), Err(Error::Io(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof),
+            "truncated header at byte {end}"
+        );
+    }
+}
+
+#[test]
+fn header_read_preserves_early_validation() {
+    // A bad prefix is rejected before asking the reader for the next field.
+    assert!(matches!(
+        Header::read(&b"FAIL"[..]),
+        Err(Error::InvalidMagic)
+    ));
+    let mut bytes = to_bytes(&10_u8).unwrap();
+    bytes[4] = VERSION_MAJOR.wrapping_add(1);
+    assert!(matches!(
+        Header::read(&bytes[..5]),
+        Err(Error::UnsupportedVersion { .. })
+    ));
+    bytes[4] = VERSION_MAJOR;
+    bytes[5] = VERSION_MINOR_DENSE.wrapping_add(1);
+    assert!(matches!(
+        Header::read(&bytes[..6]),
+        Err(Error::UnsupportedMinorVersion { .. })
+    ));
+    bytes[5] = VERSION_MINOR;
+    bytes[22] = u8::MAX;
+    assert!(matches!(
+        Header::read(&bytes[..23]),
+        Err(Error::UnsupportedCompression { found: u8::MAX, .. })
+    ));
+}
+
+struct InterruptedByteReader<'a> {
+    remaining: &'a [u8],
+    interrupt: bool,
+}
+
+impl std::io::Read for InterruptedByteReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.interrupt = !self.interrupt;
+        if self.interrupt {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let end = out.len().min(1);
+        std::io::Read::read(&mut self.remaining, &mut out[..end])
+    }
+}
+
+#[test]
+fn header_read_retries_short_interrupted_reads_and_stops_at_payload() {
+    let mut bytes = to_bytes(&10_u8).unwrap();
+    bytes[23..31].copy_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
+    bytes[31..39].copy_from_slice(&0xfedc_ba98_7654_3210_u64.to_le_bytes());
+    let mut reader = InterruptedByteReader {
+        remaining: &bytes,
+        interrupt: false,
+    };
+    let header = Header::read(&mut reader).unwrap();
+    assert_eq!(header.length, 0x0123_4567_89ab_cdef);
+    assert_eq!(header.checksum, 0xfedc_ba98_7654_3210);
+    assert_eq!(reader.remaining, &bytes[Header::SIZE..]);
+}
+
+#[test]
+fn fixed_length_prefix_preserves_golden_bytes_and_short_write_errors() {
+    let value = 0x0123_4567_89ab_cdef_u64;
+    let expected = [
+        8, 0, 0, 0, 0, 0, 0, 0, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 1,
+    ];
+    let mut out = Vec::new();
+    write_fixed_len_prefixed(&mut Encoder::for_buffer(&mut out), &value).unwrap();
+    assert_eq!(out, expected);
+    for length in 0..expected.len() {
+        let mut short = vec![0; length];
+        let result = write_fixed_len_prefixed(&mut Encoder::new(&mut short.as_mut_slice()), &value);
+        assert!(matches!(result, Err(Error::Io(error))
+            if error.kind() == std::io::ErrorKind::WriteZero));
+        assert_eq!(short, expected[..length]);
+    }
+}
+
 #[test]
 fn checksum_validation() {
     let value: u32 = 5;
@@ -113,8 +201,7 @@ impl<'a> DeserializePayload<'a> for B {
         Self::try_deserialize(archived).expect("decode B")
     }
     fn try_deserialize(archived: &'a Archived<B>) -> Result<Self, Error> {
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
-        let payload = norito::core::payload_range_from_ptr(ptr, core::mem::size_of::<u64>())?;
+        let payload = norito::core::payload_range(archived, core::mem::size_of::<u64>())?;
         let bytes = payload.try_into().map_err(|_| Error::LengthMismatch)?;
         Ok(B(u64::from_le_bytes(bytes)))
     }
@@ -237,7 +324,7 @@ fn triple_roundtrip() {
     let value = (1u8, false, String::from("tri"));
     let bytes = to_bytes(&value).unwrap();
     let archived = from_bytes::<(u8, bool, String)>(&bytes).unwrap();
-    let decoded = <(u8, bool, String) as DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
     assert_eq!(value, decoded);
 }
 #[derive(
@@ -256,7 +343,7 @@ fn derive_struct_variable_roundtrip() {
     };
     let bytes = to_bytes(&value).unwrap();
     let archived = from_bytes::<Mixed>(&bytes).unwrap();
-    let decoded = Mixed::deserialize(archived);
+    let decoded = archived.deserialize();
     assert_eq!(value, decoded);
 }
 #[derive(
@@ -275,7 +362,7 @@ fn derive_enum_custom_index_roundtrip() {
     for v in variants {
         let bytes = to_bytes(&v).unwrap();
         let archived = from_bytes::<Custom>(&bytes).unwrap();
-        let decoded = Custom::deserialize(archived);
+        let decoded = archived.deserialize();
         assert_eq!(v, decoded);
     }
 }
@@ -285,12 +372,12 @@ fn rc_arc_roundtrip() {
     let rc = Rc::new(String::from("rc"));
     let bytes = to_bytes(&rc).unwrap();
     let archived = from_bytes::<Rc<String>>(&bytes).unwrap();
-    let decoded = <Rc<String> as DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
     assert_eq!(rc, decoded);
     let arc = Arc::new(99u64);
     let bytes = to_bytes(&arc).unwrap();
     let archived = from_bytes::<Arc<u64>>(&bytes).unwrap();
-    let decoded = <Arc<u64> as DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
     assert_eq!(arc, decoded);
 }
 #[test]
@@ -299,12 +386,12 @@ fn cell_refcell_roundtrip() {
     let cell = Cell::new(5u32);
     let bytes = to_bytes(&cell).unwrap();
     let archived = from_bytes::<Cell<u32>>(&bytes).unwrap();
-    let decoded = <Cell<u32> as DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
     assert_eq!(cell.get(), decoded.get());
     let refcell = RefCell::new(String::from("inner"));
     let bytes = to_bytes(&refcell).unwrap();
     let archived = from_bytes::<RefCell<String>>(&bytes).unwrap();
-    let decoded = <RefCell<String> as DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
     assert_eq!(*refcell.borrow(), *decoded.borrow());
 }
 #[test]
@@ -313,6 +400,6 @@ fn phantomdata_roundtrip() {
     let phantom: PhantomData<u32> = PhantomData;
     let bytes = to_bytes(&phantom).unwrap();
     let archived = from_bytes::<PhantomData<u32>>(&bytes).unwrap();
-    let decoded = <PhantomData<u32> as DeserializePayload>::deserialize(archived);
+    let decoded = archived.deserialize();
     assert_eq!(phantom, decoded);
 }

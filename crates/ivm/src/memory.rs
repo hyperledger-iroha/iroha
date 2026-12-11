@@ -10,7 +10,9 @@
 //! * **Output** – read/write buffer beginning at `0x0021_0000`.
 //! * **Stack** – starts at `0x0030_0000`; ABI V1 derives a deterministic
 //!   64&nbsp;KiB–4&nbsp;MiB active limit from the invocation gas budget.
+use crate::error::{VmDeferral, VmTrap};
 use crate::{
+    branch_hint::{likely, unlikely},
     byte_merkle_tree::ByteMerkleTree,
     error::{Perm, VMError},
     execution_memory::{ExecutionBuffer, ExecutionMemoryLease, ExecutionMemoryPlan},
@@ -18,13 +20,13 @@ use crate::{
         DiagnosticInitialMemoryState, DiagnosticMemoryAccessKind, DiagnosticMemoryAccessRecorder,
     },
     merkle_utils::compute_memory_leaf_digest,
+    metrics::MemoryCommitPath,
     stack_policy::IvmStackPolicy,
 };
 use iroha_allocation::AllocationBudget;
 use iroha_crypto::{
     CompactMerkleProof, Hash, HashOf, MerkleProof, MerkleTree, MerkleTreeCommitment,
 };
-use likely_stable::{likely, unlikely};
 use parking_lot::Mutex;
 use std::{
     convert::TryInto,
@@ -55,11 +57,11 @@ pub struct AccessRange {
 }
 /// Memory manager for the VM, with fixed regions for code, heap, and stack.
 ///
-/// In accordance with the updated architecture the entire memory image is committed via a Merkle
-/// tree. Writes mark ranges dirty and the [`root`] is recomputed lazily on `commit()` by hashing
-/// only the modified chunks. This avoids re-hashing untouched memory while still enabling inclusion
-/// paths to be produced after a commit. Zero‑knowledge mode can request inclusion paths for any
-/// address.
+/// The entire memory image is committed by a Merkle tree over 32-byte leaves. Writes only mark
+/// leaves pending. Ordinary execution never reads a root, so the leaf digests and canonical nodes
+/// (about three times the image) are allocated by the first [`root`](Self::root) or path request,
+/// which then hashes exactly the pending leaves. Later requests hash only leaves written since.
+/// Zero‑knowledge mode can request inclusion paths for any address.
 pub struct Memory {
     /// Trusted stack/table ownership and actual byte initialization for compiled calls.
     pub(crate) call_frames: crate::call_frame::CallFrameMemory,
@@ -72,13 +74,20 @@ pub struct Memory {
     code_length: u64,
     /// Append-only cursor for the OUTPUT region. Enforces append-only semantics.
     output_cursor: u64,
-    /// Merkle root of the entire memory image. Updated when `commit()` is
-    /// called to batch multiple writes together.
+    /// Merkle root of the entire memory image as of the last commit into
+    /// allocated storage. Meaningless while `tree` is `None`.
     root: HashOf<MerkleTree<[u8; 32]>>,
-    tree: ByteMerkleTree,
-    /// Flag indicating that memory contents have changed since the last commit.
+    /// Leaf digests and canonical nodes, allocated by the first root or path
+    /// request; a funded image admits them from its original pool then. Every
+    /// leaf outside `dirty_chunks` is current.
+    tree: Option<ByteMerkleTree>,
+    /// Flag indicating that a write is pending since the last commit.
     dirty: bool,
-    /// Prepaid bitmap of Merkle leaves modified since the last commit.
+    /// Prepaid bitmap of Merkle leaves whose digests are pending.
+    ///
+    /// Until the storage is allocated nothing commits, so this holds every leaf
+    /// written since the zero image: each leaf outside it still holds zero
+    /// bytes, and the zero tree plus this bitmap determines the root.
     dirty_chunks: DirtyChunks,
     /// Leaf indices modified since the last runtime-template reset.
     ///
@@ -156,6 +165,9 @@ impl DerefMut for MemoryImage {
         }
     }
 }
+/// Bytes committed by one memory Merkle leaf.
+const MERKLE_CHUNK_BYTES: usize = 32;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryGeometry {
     pub(crate) bytes: usize,
@@ -206,7 +218,7 @@ impl Memory {
         recorder: DiagnosticMemoryAccessRecorder,
     ) -> Result<(), VMError> {
         if self.diagnostic_access_recorder.is_some() {
-            return Err(VMError::HostUnavailable);
+            return Err(VMError::Deferred(VmDeferral::HostUnavailable));
         }
         self.diagnostic_access_recorder = Some(recorder);
         Ok(())
@@ -260,9 +272,9 @@ impl Memory {
         let demand = heap_rows
             .checked_add(code_len.max(self.code_length as usize))
             .and_then(|rows| rows.checked_add(output_rows))
-            .ok_or(VMError::ExecutionDeferred(
+            .ok_or(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable,
-            ))?;
+            )))?;
         recorder.ensure_remaining(demand)
     }
 
@@ -283,7 +295,7 @@ impl Memory {
         self.data.try_retain()
             && self.read_log.lock().try_retain()
             && self.write_log.lock().try_retain()
-            && self.tree.try_retain()
+            && self.tree.as_ref().is_none_or(ByteMerkleTree::try_retain)
             && self.dirty_chunks.try_retain()
             && self.modified_chunks.try_retain()
             && self.call_frames.try_retain()
@@ -293,7 +305,9 @@ impl Memory {
         self.data.mark_unmeasured();
         self.read_log.lock().make_active();
         self.write_log.lock().make_active();
-        self.tree.make_active();
+        if let Some(tree) = &self.tree {
+            tree.make_active();
+        }
         self.dirty_chunks.make_active();
         self.modified_chunks.make_active();
         self.call_frames.make_active();
@@ -329,56 +343,104 @@ impl Memory {
     pub fn stack_top(&self) -> u64 {
         Memory::STACK_START + self.stack_limit
     }
-    /// Update only the modified Merkle leaves and recompute the root.
-    fn recompute_dirty(&mut self) {
+    /// Number of Merkle leaves committing to this image.
+    fn merkle_leaf_count(&self) -> usize {
+        self.data.len().div_ceil(MERKLE_CHUNK_BYTES).max(1)
+    }
+    /// Whether a root or path request has allocated the Merkle storage.
+    ///
+    /// Ordinary execution never requests one, so its image carries no leaf
+    /// digests or canonical nodes.
+    #[must_use]
+    pub fn merkle_storage_allocated(&self) -> bool {
+        self.tree.is_some()
+    }
+    /// Rehash only the pending Merkle leaves, drain them and return the new root.
+    fn rehash_pending(
+        tree: &mut ByteMerkleTree,
+        data: &[u8],
+        pending: &mut DirtyChunks,
+    ) -> HashOf<MerkleTree<[u8; 32]>> {
         let started_at = Instant::now();
         // Heuristic: if more than half the leaves are dirty, prefer a full
         // accelerated leaf recompute when available.
-        let total_leaves = self.tree.leaf_count();
-        let large_update = self.dirty_chunks.len() >= total_leaves.div_ceil(2);
-        let dirty_count = self.dirty_chunks.len() as f64;
-        let mut commit_path = "incremental";
-        if large_update && self.tree.recompute_all_leaves_accel(&self.data) {
-            self.root = self.tree.root_hash();
-            self.dirty_chunks.clear();
+        let total_leaves = tree.leaf_count();
+        let dirty_chunks = pending.len();
+        let large_update = dirty_chunks >= total_leaves.div_ceil(2);
+        let commit_path = if large_update && tree.recompute_all_leaves_accel(data) {
+            MemoryCommitPath::Accel
+        } else if large_update {
+            tree.recompute_all_leaves_parallel(data);
+            MemoryCommitPath::FullRebuild
+        } else {
+            tree.update_dirty_leaves_from_bytes(data, pending);
+            MemoryCommitPath::Incremental
+        };
+        let root = tree.root_hash();
+        pending.clear();
+        crate::metrics::record_memory_commit(commit_path, started_at.elapsed(), dirty_chunks);
+        root
+    }
+    /// Allocate the Merkle storage on first use and commit every pending leaf.
+    ///
+    /// The allocation is the zero tree the pending bitmap is relative to. A
+    /// funded image admits it from its original pool here, as its write and read
+    /// logs admit their rows; an image without a pool allocates it locally.
+    ///
+    /// # Errors
+    /// Defers locally when the pool refuses the admission or leaf or node
+    /// storage cannot be allocated. The image and its pending bitmap are
+    /// unchanged, a refused attempt returns everything it had admitted to the
+    /// pool, and the request can be repeated.
+    fn committed_tree(&mut self) -> Result<&ByteMerkleTree, VMError> {
+        let leaves = self.merkle_leaf_count();
+        let tree = match &mut self.tree {
+            Some(tree) => tree,
+            deferred @ None => {
+                let tree = match self.call_frames.allocation_budget() {
+                    Some(budget) => {
+                        let mut credit = ExecutionMemoryLease::reserve(
+                            budget,
+                            ByteMerkleTree::memory_plan(leaves)?,
+                        )
+                        .map_err(|cause| {
+                            VMError::Deferred(VmDeferral::AllocationDeferred(cause))
+                        })?;
+                        ByteMerkleTree::new_funded(leaves, MERKLE_CHUNK_BYTES, &mut credit)?
+                    }
+                    None => ByteMerkleTree::new(leaves, MERKLE_CHUNK_BYTES)?,
+                };
+                // The zero root is current only for an image nothing has written.
+                self.root = tree.root_hash();
+                self.dirty |= !self.dirty_chunks.is_empty();
+                deferred.insert(tree)
+            }
+        };
+        if self.dirty {
+            self.root = Self::rehash_pending(tree, &self.data, &mut self.dirty_chunks);
             self.dirty = false;
-            commit_path = "accel";
-            let metrics = iroha_telemetry::metrics::global_or_default();
-            metrics
-                .ivm_memory_commit_ms
-                .with_label_values(&[commit_path])
-                .observe(started_at.elapsed().as_secs_f64() * 1_000.0);
-            metrics
-                .ivm_memory_commit_dirty_chunks
-                .with_label_values(&[commit_path])
-                .observe(dirty_count);
+        }
+        Ok(tree)
+    }
+    /// Allocate the Merkle storage before an invocation that reads a root every
+    /// cycle, so a later root request reuses it instead of allocating.
+    ///
+    /// # Errors
+    /// Defers locally when leaf or node storage cannot be allocated.
+    pub(crate) fn ensure_merkle_storage(&mut self) -> Result<(), VMError> {
+        self.committed_tree().map(|_| ())
+    }
+    /// Rehash pending leaves into allocated Merkle storage.
+    ///
+    /// Before the first root or path request there is no storage to commit to:
+    /// pending leaves keep accumulating and this is a no-op.
+    pub fn commit(&mut self) {
+        if !self.dirty {
             return;
         }
-        if large_update {
-            self.tree.recompute_all_leaves_parallel(&self.data);
-            commit_path = "full_rebuild";
-        } else {
-            self.tree
-                .update_dirty_leaves_from_bytes(&self.data, &self.dirty_chunks);
-        }
-        self.root = self.tree.root_hash();
-        self.dirty_chunks.clear();
-        self.dirty = false;
-        let metrics = iroha_telemetry::metrics::global_or_default();
-        metrics
-            .ivm_memory_commit_ms
-            .with_label_values(&[commit_path])
-            .observe(started_at.elapsed().as_secs_f64() * 1_000.0);
-        metrics
-            .ivm_memory_commit_dirty_chunks
-            .with_label_values(&[commit_path])
-            .observe(dirty_count);
-    }
-    /// Commit pending writes by hashing only the dirty chunks if the memory has
-    /// been modified since the last commit.
-    pub fn commit(&mut self) {
-        if self.dirty {
-            self.recompute_dirty();
+        if let Some(tree) = self.tree.as_mut() {
+            self.root = Self::rehash_pending(tree, &self.data, &mut self.dirty_chunks);
+            self.dirty = false;
         }
     }
     #[cfg(test)]
@@ -386,9 +448,9 @@ impl Memory {
         self.dirty
     }
     fn merkle_leaf_index(&self, addr: u64) -> Result<usize, VMError> {
-        let addr = usize::try_from(addr).map_err(|_| VMError::MemoryOutOfBounds)?;
+        let addr = usize::try_from(addr).map_err(|_| VMError::Trap(VmTrap::MemoryOutOfBounds))?;
         if addr >= self.data.len() {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         Ok(addr / 32)
     }
@@ -397,27 +459,26 @@ impl Memory {
     /// memory image.
     ///
     /// # Errors
-    /// Returns [`VMError::MemoryOutOfBounds`] unless `addr` names an exact byte in this memory
+    /// Returns [`crate::error::VmTrap::MemoryOutOfBounds`] unless `addr` names an exact byte in this memory
     /// image. In particular, the exclusive end address is not rounded into the final tree leaf.
+    /// Defers locally when the first request cannot allocate the Merkle storage.
     pub fn merkle_path(&mut self, addr: u64) -> Result<Vec<[u8; 32]>, VMError> {
         let index = self.merkle_leaf_index(addr)?;
-        self.commit();
-        self.tree.path(index)
+        self.committed_tree()?.path(index)
     }
     /// Return both the current Merkle root (typed `HashOf<MerkleTree<[u8; 32]>>`)
     /// and the authentication path for the 32-byte chunk containing `addr` in a single operation.
     /// Pending writes are committed first to keep the root/path in sync.
     ///
     /// # Errors
-    /// Returns [`VMError::MemoryOutOfBounds`] unless `addr` names an exact byte in this memory
-    /// image.
+    /// Returns [`crate::error::VmTrap::MemoryOutOfBounds`] unless `addr` names an exact byte in this memory
+    /// image. Defers locally when the first request cannot allocate the Merkle storage.
     pub fn merkle_root_and_path(
         &mut self,
         addr: u64,
     ) -> Result<(HashOf<MerkleTree<[u8; 32]>>, Vec<[u8; 32]>), VMError> {
         let index = self.merkle_leaf_index(addr)?;
-        self.commit();
-        self.tree.root_and_path(index)
+        self.committed_tree()?.root_and_path(index)
     }
     /// Build a compact Merkle proof for the memory chunk containing `addr`.
     ///
@@ -426,15 +487,16 @@ impl Memory {
     /// only to that path fragment and is not a membership commitment.
     ///
     /// # Errors
-    /// Returns [`VMError::MemoryOutOfBounds`] unless `addr` names an exact byte in this memory
-    /// image.
+    /// Returns [`crate::error::VmTrap::MemoryOutOfBounds`] unless `addr` names an exact byte in this memory
+    /// image. Defers locally when the first request cannot allocate the Merkle storage.
     pub fn merkle_compact(
         &mut self,
         addr: u64,
         depth_cap: Option<usize>,
     ) -> Result<(CompactMerkleProof<[u8; 32]>, HashOf<MerkleTree<[u8; 32]>>), VMError> {
         let leaf_index = self.merkle_leaf_index(addr)?;
-        let leaf_index = u32::try_from(leaf_index).map_err(|_| VMError::MemoryOutOfBounds)?;
+        let leaf_index =
+            u32::try_from(leaf_index).map_err(|_| VMError::Trap(VmTrap::MemoryOutOfBounds))?;
         let (full_root, path) = self.merkle_root_and_path(addr)?;
         let mut depth = path.len().min(32);
         if let Some(cap) = depth_cap {
@@ -481,28 +543,25 @@ impl Memory {
     /// This commitment is authoritative only for this in-process [`Memory`]
     /// instance. Protocols transporting a root must authenticate the count
     /// alongside it rather than reconstructing a count from the proof depth.
-    pub fn merkle_commitment(&mut self) -> MerkleTreeCommitment<[u8; 32]> {
-        self.commit();
-        let leaf_count = u64::try_from(self.tree.leaf_count())
+    ///
+    /// # Errors
+    /// Defers locally when the first request cannot allocate the Merkle storage.
+    pub fn merkle_commitment(&mut self) -> Result<MerkleTreeCommitment<[u8; 32]>, VMError> {
+        let leaf_count = u64::try_from(self.committed_tree()?.leaf_count())
             .ok()
             .and_then(NonZeroU64::new)
             .expect("memory tree always has a non-zero leaf count representable as u64");
-        MerkleTreeCommitment::new(self.root, leaf_count)
+        Ok(MerkleTreeCommitment::new(self.root, leaf_count))
     }
-    /// Current typed Merkle root, recomputing pending dirty ranges if needed.
+    /// Return the current Merkle root of memory, hashing every leaf written
+    /// since the last request. The first request allocates the Merkle storage.
     ///
-    /// This helper mirrors [`root`](Self::root) but keeps the method name used by callers that
-    /// sample the root during execution (e.g., step logs). It forces a `commit()` so that in-flight
-    /// writes are reflected in the returned digest.
-    pub fn current_root(&mut self) -> HashOf<MerkleTree<[u8; 32]>> {
-        self.commit();
-        self.root
-    }
-    /// Return the current Merkle root of memory, recomputing it if any writes
-    /// have occurred since the last call.
-    pub fn root(&mut self) -> HashOf<MerkleTree<[u8; 32]>> {
-        self.commit();
-        self.root
+    /// # Errors
+    /// Defers locally when the first request cannot allocate the Merkle storage;
+    /// the image is unchanged and the request can be repeated.
+    pub fn root(&mut self) -> Result<HashOf<MerkleTree<[u8; 32]>>, VMError> {
+        self.committed_tree()?;
+        Ok(self.root)
     }
     fn update_merkle(&mut self, start: usize, len: usize) {
         const CHUNK: usize = 32;
@@ -518,8 +577,8 @@ impl Memory {
             self.dirty_chunks.insert(i);
             self.modified_chunks.insert(i);
         }
-        // Mark the tree as dirty so the root is recomputed lazily on the next
-        // `commit()` or `root()` call.
+        // Mark the leaves pending so the next root request (or a commit into
+        // allocated storage) rehashes them.
         self.dirty = true;
     }
     /// Initialize an empty memory image with the canonical ABI V1 maximum stack.
@@ -537,13 +596,17 @@ impl Memory {
     /// immutable ABI stack policy in `IvmConfig`.
     ///
     /// # Errors
-    /// Returns [`VMError::MemoryOutOfBounds`] when `stack_limit` is outside the
+    /// Returns [`crate::error::VmTrap::MemoryOutOfBounds`] when `stack_limit` is outside the
     /// ABI V1 range, is not exactly aligned, or the resulting memory geometry
     /// is not representable on the host. Local allocation refusal defers execution.
+    /// Only the image and its two leaf bitmaps are allocated here; the Merkle
+    /// storage follows on the first root or path request.
     pub fn new_with_stack_limit(stack_limit: u64) -> Result<Self, VMError> {
         let total_size = Self::image_bytes_for_stack_limit(stack_limit)?;
         let data = crate::cache_memory::OwnedAllocation::try_zeroed(total_size).map_err(|_| {
-            VMError::ExecutionDeferred(crate::error::ExecutionDeferral::AllocationUnavailable)
+            VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable,
+            ))
         })?;
         Self::new_with_image(
             stack_limit,
@@ -559,18 +622,19 @@ impl Memory {
         budget: &AllocationBudget,
     ) -> Result<Self, VMError> {
         let total_size = Self::image_bytes_for_stack_limit(stack_limit)?;
-        let unavailable =
-            || VMError::ExecutionDeferred(crate::error::ExecutionDeferral::AllocationUnavailable);
-        let leaf_count = total_size.div_ceil(32).max(1);
+        let unavailable = || {
+            VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable,
+            ))
+        };
+        let leaf_count = total_size.div_ceil(MERKLE_CHUNK_BYTES).max(1);
         let mut plan = ExecutionMemoryPlan::array::<u8>(total_size).map_err(|_| unavailable())?;
-        plan.include_child(ByteMerkleTree::memory_plan(leaf_count)?)
-            .map_err(|_| unavailable())?;
         for _ in 0..2 {
             plan.include_child(DirtyChunks::memory_plan(leaf_count)?)
-                .map_err(VMError::AllocationDeferred)?;
+                .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
         }
-        let mut lease =
-            ExecutionMemoryLease::reserve(budget, plan).map_err(VMError::AllocationDeferred)?;
+        let mut lease = ExecutionMemoryLease::reserve(budget, plan)
+            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
         let image = ExecutionBuffer::zeroed(total_size, &mut lease).map_err(|_| unavailable())?;
         Self::new_with_image(
             stack_limit,
@@ -585,13 +649,13 @@ impl Memory {
         if !(Self::MIN_STACK_SIZE..=Self::STACK_SIZE).contains(&stack_limit)
             || !stack_limit.is_multiple_of(Self::STACK_ALIGNMENT)
         {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         let total_size = Memory::STACK_START
             .checked_add(stack_limit)
             .and_then(|size| size.checked_add(Memory::STACK_SLOP))
-            .ok_or(VMError::MemoryOutOfBounds)?;
-        usize::try_from(total_size).map_err(|_| VMError::MemoryOutOfBounds)
+            .ok_or(VMError::Trap(VmTrap::MemoryOutOfBounds))?;
+        usize::try_from(total_size).map_err(|_| VMError::Trap(VmTrap::MemoryOutOfBounds))
     }
 
     fn new_with_image(
@@ -601,11 +665,7 @@ impl Memory {
         mut lease: Option<&mut ExecutionMemoryLease>,
         active_budget: Option<&AllocationBudget>,
     ) -> Result<Self, VMError> {
-        let leaf_count = total_size.div_ceil(32).max(1);
-        let tree = match lease.as_deref_mut() {
-            Some(lease) => ByteMerkleTree::new_funded(leaf_count, 32, lease)?,
-            None => ByteMerkleTree::new(leaf_count, 32)?,
-        };
+        let leaf_count = total_size.div_ceil(MERKLE_CHUNK_BYTES).max(1);
         let dirty_chunks = DirtyChunks::new(leaf_count, lease.as_deref_mut())?;
         let modified_chunks = DirtyChunks::new(leaf_count, lease)?;
         let mut mem = Memory {
@@ -622,7 +682,7 @@ impl Memory {
             code_length: 0,
             output_cursor: 0,
             root: HashOf::from_untyped_unchecked(Hash::prehashed([0u8; 32])),
-            tree,
+            tree: None,
             dirty: false,
             dirty_chunks,
             modified_chunks,
@@ -636,20 +696,20 @@ impl Memory {
             ),
             diagnostic_access_recorder: None,
         };
-        // initialize root from zeroed memory
-        mem.root = mem.tree.root_hash();
         mem.activate_cache_accounting();
         Ok(mem)
     }
     /// Preload data into the input region. Used by tests/host before execution.
     pub fn preload_input(&mut self, offset: u64, bytes: &[u8]) -> Result<(), VMError> {
         if offset > Memory::INPUT_SIZE {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         let len = bytes.len() as u64;
-        let end_off = offset.checked_add(len).ok_or(VMError::MemoryOutOfBounds)?;
+        let end_off = offset
+            .checked_add(len)
+            .ok_or(VMError::Trap(VmTrap::MemoryOutOfBounds))?;
         if end_off > Memory::INPUT_SIZE {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         let start = (Memory::INPUT_START + offset) as usize;
         let end = start + bytes.len();
@@ -677,37 +737,40 @@ impl Memory {
         align: u64,
     ) -> Result<u64, VMError> {
         if !align.is_power_of_two() {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         let mask = align - 1;
         let off = cursor
             .checked_add(mask)
             .map(|value| value & !mask)
-            .ok_or(VMError::MemoryOutOfBounds)?;
-        let len = u64::try_from(bytes.len()).map_err(|_| VMError::MemoryOutOfBounds)?;
-        let end = off.checked_add(len).ok_or(VMError::MemoryOutOfBounds)?;
+            .ok_or(VMError::Trap(VmTrap::MemoryOutOfBounds))?;
+        let len =
+            u64::try_from(bytes.len()).map_err(|_| VMError::Trap(VmTrap::MemoryOutOfBounds))?;
+        let end = off
+            .checked_add(len)
+            .ok_or(VMError::Trap(VmTrap::MemoryOutOfBounds))?;
         if end > Memory::INPUT_SIZE {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         self.preload_input(off, bytes)?;
         *cursor = end;
         Memory::INPUT_START
             .checked_add(off)
-            .ok_or(VMError::MemoryOutOfBounds)
+            .ok_or(VMError::Trap(VmTrap::MemoryOutOfBounds))
     }
     #[inline]
     pub fn alloc(&mut self, size: u64) -> Result<u64, VMError> {
         let aligned = size
             .checked_add(7)
             .map(|v| v & !7)
-            .ok_or(VMError::OutOfMemory)?;
+            .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
         if aligned != 0 {
             let new_alloc = self
                 .heap_alloc
                 .checked_add(aligned)
-                .ok_or(VMError::OutOfMemory)?;
+                .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
             if unlikely(new_alloc > self.heap_limit) {
-                return Err(VMError::OutOfMemory);
+                return Err(VMError::Trap(VmTrap::OutOfMemory));
             }
             let addr = Memory::HEAP_START + self.heap_alloc;
             self.heap_alloc = new_alloc;
@@ -721,16 +784,16 @@ impl Memory {
         let aligned = additional
             .checked_add(7)
             .map(|v| v & !7)
-            .ok_or(VMError::OutOfMemory)?;
+            .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
         if aligned == 0 {
             return Ok(self.heap_limit);
         }
         let new_limit = self
             .heap_limit
             .checked_add(aligned)
-            .ok_or(VMError::OutOfMemory)?;
+            .ok_or(VMError::Trap(VmTrap::OutOfMemory))?;
         if unlikely(new_limit > self.heap_max_limit) {
-            return Err(VMError::OutOfMemory);
+            return Err(VMError::Trap(VmTrap::OutOfMemory));
         }
         self.heap_limit = new_limit;
         Ok(self.heap_limit)
@@ -750,7 +813,7 @@ impl Memory {
     /// Override the active heap limit, keeping the already-allocated region valid.
     pub fn set_heap_limit(&mut self, limit: u64) -> Result<(), VMError> {
         if limit < self.heap_alloc || limit > self.heap_max_limit {
-            return Err(VMError::OutOfMemory);
+            return Err(VMError::Trap(VmTrap::OutOfMemory));
         }
         self.heap_limit = limit;
         Ok(())
@@ -761,7 +824,7 @@ impl Memory {
     /// use it to apply deterministic governance limits before guest execution.
     pub fn set_heap_max_limit(&mut self, limit: u64) -> Result<(), VMError> {
         if limit < self.heap_alloc || limit > Memory::HEAP_MAX_SIZE {
-            return Err(VMError::OutOfMemory);
+            return Err(VMError::Trap(VmTrap::OutOfMemory));
         }
         self.heap_max_limit = limit;
         self.heap_limit = self.heap_limit.min(limit);
@@ -805,19 +868,20 @@ impl Memory {
     /// The complete request is validated before any bytes or metadata change.
     ///
     /// # Errors
-    /// Returns [`VMError::MemoryOutOfBounds`] when the program overlaps the
+    /// Returns [`crate::error::VmTrap::MemoryOutOfBounds`] when the program overlaps the
     /// heap boundary or is not representable in the physical memory image.
     pub fn load_code(&mut self, code: &[u8]) -> Result<(), VMError> {
         let len = code.len();
         let code_region_end = usize::try_from(Memory::HEAP_START)
-            .map_err(|_| VMError::MemoryOutOfBounds)?
+            .map_err(|_| VMError::Trap(VmTrap::MemoryOutOfBounds))?
             .min(self.data.len());
         if len > code_region_end {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
-        let old_len = usize::try_from(self.code_length).map_err(|_| VMError::MemoryOutOfBounds)?;
+        let old_len = usize::try_from(self.code_length)
+            .map_err(|_| VMError::Trap(VmTrap::MemoryOutOfBounds))?;
         if old_len > code_region_end {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         let modified_len = len.max(old_len);
         if let Some(recorder) = &self.diagnostic_access_recorder {
@@ -868,16 +932,16 @@ impl Memory {
             if likely(perm.contains(required)) {
                 Ok(())
             } else {
-                Err(VMError::MemoryAccessViolation {
+                Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                     addr: addr as u32,
                     perm: required,
-                })
+                }))
             }
         } else {
-            Err(VMError::MemoryAccessViolation {
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                 addr: addr as u32,
                 perm: required,
-            })
+            }))
         }
     }
     /// Load an 8-bit value from memory.
@@ -886,6 +950,26 @@ impl Memory {
         self.check_perm(addr, 1, Perm::READ)?;
         self.record_read_range(addr, 1, DiagnosticMemoryAccessKind::Read)?;
         Ok(self.data[addr as usize])
+    }
+    /// Read an aligned instruction operand while the interpreter exclusively owns its memory.
+    /// The read set and diagnostic log are admitted together, before a result can leave this call.
+    #[inline]
+    pub(crate) fn load_guest_word<const N: usize>(
+        &mut self,
+        addr: u64,
+        kind: DiagnosticMemoryAccessKind,
+    ) -> Result<[u8; N], VMError> {
+        debug_assert!(matches!(N, 4 | 8 | 16));
+        if unlikely(!addr.is_multiple_of(N as u64)) {
+            return Err(VMError::Trap(VmTrap::MisalignedAccess {
+                addr: addr as u32,
+            }));
+        }
+        self.check_perm(addr, N as u32, Perm::READ)?;
+        self.record_exclusive_read_range(addr, N as u64, kind)?;
+        Ok(self.data[addr as usize..addr as usize + N]
+            .try_into()
+            .expect("range has fixed width"))
     }
     /// Load a 32-bit value (little-endian) from memory.
     #[inline]
@@ -907,7 +991,9 @@ impl Memory {
         kind: DiagnosticMemoryAccessKind,
     ) -> Result<u32, VMError> {
         if unlikely(!addr.is_multiple_of(4)) {
-            return Err(VMError::MisalignedAccess { addr: addr as u32 });
+            return Err(VMError::Trap(VmTrap::MisalignedAccess {
+                addr: addr as u32,
+            }));
         }
         self.check_perm(addr, 4, Perm::READ)?;
         let bytes: [u8; 4] = self.data[addr as usize..addr as usize + 4]
@@ -940,20 +1026,27 @@ impl Memory {
         pc: u64,
         instruction: u32,
     ) -> Result<(), VMError> {
-        let end = pc.checked_add(4).ok_or(VMError::DecodeError)?;
+        let end = pc
+            .checked_add(4)
+            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
         // The prepared-program owner already authenticates the instruction
         // boundary relative to its admitted executable origin. A variable-size
         // contract prefix can place that origin at any physical byte alignment.
         if end > self.code_length {
-            return Err(VMError::DecodeError);
+            return Err(VMError::Trap(VmTrap::DecodeError));
         }
-        let start = usize::try_from(pc).map_err(|_| VMError::DecodeError)?;
+        let start = usize::try_from(pc).map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
         let bytes = self
             .data
-            .get(start..start.checked_add(4).ok_or(VMError::DecodeError)?)
-            .ok_or(VMError::DecodeError)?;
+            .get(
+                start
+                    ..start
+                        .checked_add(4)
+                        .ok_or(VMError::Trap(VmTrap::DecodeError))?,
+            )
+            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
         if bytes != instruction.to_le_bytes() {
-            return Err(VMError::DecodeError);
+            return Err(VMError::Trap(VmTrap::DecodeError));
         }
         recorder.record_read(pc, bytes, DiagnosticMemoryAccessKind::InstructionFetch)
     }
@@ -961,7 +1054,9 @@ impl Memory {
     #[inline]
     pub fn load_u64(&self, addr: u64) -> Result<u64, VMError> {
         if unlikely(!addr.is_multiple_of(8)) {
-            return Err(VMError::MisalignedAccess { addr: addr as u32 });
+            return Err(VMError::Trap(VmTrap::MisalignedAccess {
+                addr: addr as u32,
+            }));
         }
         self.check_perm(addr, 8, Perm::READ)?;
         self.record_read_range(addr, 8, DiagnosticMemoryAccessKind::Read)?;
@@ -978,11 +1073,11 @@ impl Memory {
             .region_perm(address, 8)
             .is_some_and(|perm| perm.contains(Perm::READ))
         {
-            return Err(VMError::MemoryOutOfBounds);
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         let bytes = self.data[address as usize..address as usize + 8]
             .try_into()
-            .map_err(|_| VMError::MemoryOutOfBounds)?;
+            .map_err(|_| VMError::Trap(VmTrap::MemoryOutOfBounds))?;
         self.record_read_range(address, 8, DiagnosticMemoryAccessKind::CallResultRead)?;
         Ok((address, u64::from_le_bytes(bytes)))
     }
@@ -990,7 +1085,9 @@ impl Memory {
     #[inline]
     pub fn load_u128(&self, addr: u64) -> Result<u128, VMError> {
         if unlikely(!addr.is_multiple_of(16)) {
-            return Err(VMError::MisalignedAccess { addr: addr as u32 });
+            return Err(VMError::Trap(VmTrap::MisalignedAccess {
+                addr: addr as u32,
+            }));
         }
         self.check_perm(addr, 16, Perm::READ)?;
         let bytes: [u8; 16] = self.data[addr as usize..addr as usize + 16]
@@ -1002,9 +1099,11 @@ impl Memory {
     /// Copy `out.len()` bytes starting at `addr` into `out`.
     #[inline]
     pub fn load_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), VMError> {
-        let len = u64::try_from(out.len()).map_err(|_| VMError::MemoryAccessViolation {
-            addr: addr as u32,
-            perm: Perm::READ,
+        let len = u64::try_from(out.len()).map_err(|_| {
+            VMError::Trap(VmTrap::MemoryAccessViolation {
+                addr: addr as u32,
+                perm: Perm::READ,
+            })
         })?;
         let (start, end) = self.checked_region_bounds_for(addr, len, Perm::READ)?;
         self.record_read_range(addr, len, DiagnosticMemoryAccessKind::HostRead)?;
@@ -1018,16 +1117,20 @@ impl Memory {
         len: u64,
         required: Perm,
     ) -> Result<(usize, usize), VMError> {
-        let violation = || VMError::MemoryAccessViolation {
-            addr: addr as u32,
-            perm: required,
+        let violation = || {
+            VMError::Trap(VmTrap::MemoryAccessViolation {
+                addr: addr as u32,
+                perm: required,
+            })
         };
         let len_u32 = u32::try_from(len).map_err(|_| violation())?;
         self.check_perm(addr, len_u32, required)?;
         let start = usize::try_from(addr).map_err(|_| violation())?;
-        let len_usize = usize::try_from(len).map_err(|_| VMError::MemoryAccessViolation {
-            addr: addr as u32,
-            perm: required,
+        let len_usize = usize::try_from(len).map_err(|_| {
+            VMError::Trap(VmTrap::MemoryAccessViolation {
+                addr: addr as u32,
+                perm: required,
+            })
         })?;
         let Some(end) = start.checked_add(len_usize) else {
             return Err(violation());
@@ -1059,9 +1162,11 @@ impl Memory {
     /// Copy bytes from `bytes` into memory starting at `addr`.
     #[inline]
     pub fn store_bytes(&mut self, addr: u64, bytes: &[u8]) -> Result<(), VMError> {
-        let len = u64::try_from(bytes.len()).map_err(|_| VMError::MemoryAccessViolation {
-            addr: addr as u32,
-            perm: Perm::WRITE,
+        let len = u64::try_from(bytes.len()).map_err(|_| {
+            VMError::Trap(VmTrap::MemoryAccessViolation {
+                addr: addr as u32,
+                perm: Perm::WRITE,
+            })
         })?;
         let (start, end) = self.checked_region_bounds_for(addr, len, Perm::WRITE)?;
         let output_cursor = self.checked_output_append_cursor(addr, len)?;
@@ -1088,7 +1193,9 @@ impl Memory {
     #[inline]
     pub fn store_u32(&mut self, addr: u64, value: u32) -> Result<(), VMError> {
         if unlikely(!addr.is_multiple_of(4)) {
-            return Err(VMError::MisalignedAccess { addr: addr as u32 });
+            return Err(VMError::Trap(VmTrap::MisalignedAccess {
+                addr: addr as u32,
+            }));
         }
         self.check_perm(addr, 4, Perm::WRITE)?;
         let output_cursor = self.checked_output_append_cursor(addr, 4)?;
@@ -1104,7 +1211,9 @@ impl Memory {
     #[inline]
     pub fn store_u64(&mut self, addr: u64, value: u64) -> Result<(), VMError> {
         if unlikely(!addr.is_multiple_of(8)) {
-            return Err(VMError::MisalignedAccess { addr: addr as u32 });
+            return Err(VMError::Trap(VmTrap::MisalignedAccess {
+                addr: addr as u32,
+            }));
         }
         self.check_perm(addr, 8, Perm::WRITE)?;
         let output_cursor = self.checked_output_append_cursor(addr, 8)?;
@@ -1120,7 +1229,9 @@ impl Memory {
     #[inline]
     pub fn store_u128(&mut self, addr: u64, value: u128) -> Result<(), VMError> {
         if unlikely(!addr.is_multiple_of(16)) {
-            return Err(VMError::MisalignedAccess { addr: addr as u32 });
+            return Err(VMError::Trap(VmTrap::MisalignedAccess {
+                addr: addr as u32,
+            }));
         }
         self.check_perm(addr, 16, Perm::WRITE)?;
         let output_cursor = self.checked_output_append_cursor(addr, 16)?;
@@ -1215,7 +1326,11 @@ impl Memory {
             None => operation(&mut self.write_log.lock()),
         }
     }
-    /// Ranges of memory that have been modified since the last commit.
+    /// Ranges of memory whose Merkle leaves are pending.
+    ///
+    /// With allocated Merkle storage these are the ranges written since the
+    /// last commit; before the first root or path request they are every range
+    /// written since the zero image.
     pub fn dirty_ranges(&self) -> Vec<(usize, usize)> {
         const CHUNK: usize = 32;
         let mut ranges = Vec::new();
@@ -1270,17 +1385,21 @@ impl Memory {
     /// The caller holds exclusive VM access until the clone is complete.
     pub(crate) fn runtime_template_memory_plan(&self) -> Result<ExecutionMemoryPlan, VMError> {
         let mut plan = ExecutionMemoryPlan::array::<u8>(self.data.len())
-            .map_err(VMError::AllocationDeferred)?;
+            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
         plan.include_child(DirtyChunks::memory_plan(self.dirty_chunks.chunks())?)
-            .map_err(VMError::AllocationDeferred)?;
+            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
         plan.include_child(DirtyChunks::memory_plan(self.modified_chunks.chunks())?)
-            .map_err(VMError::AllocationDeferred)?;
+            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
         plan.include_child(self.read_log.lock().memory_plan()?)
-            .map_err(VMError::AllocationDeferred)?;
+            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
         plan.include_child(self.write_log.lock().memory_plan()?)
-            .map_err(VMError::AllocationDeferred)?;
-        plan.include_child(self.tree.runtime_template_memory_plan()?)
-            .map_err(VMError::AllocationDeferred)?;
+            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+        // A copy holds Merkle storage only if this image has allocated its own;
+        // otherwise it admits it, like this image, on its first root request.
+        if let Some(tree) = &self.tree {
+            plan.include_child(ByteMerkleTree::memory_plan(tree.leaf_count())?)
+                .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+        }
         Ok(plan)
     }
 
@@ -1291,8 +1410,11 @@ impl Memory {
         &self,
         mut lease: Option<&mut ExecutionMemoryLease>,
     ) -> Result<Self, VMError> {
-        let unavailable =
-            || VMError::ExecutionDeferred(crate::error::ExecutionDeferral::AllocationUnavailable);
+        let unavailable = || {
+            VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable,
+            ))
+        };
         if !self.call_frames.is_empty() {
             return Err(unavailable());
         }
@@ -1309,6 +1431,11 @@ impl Memory {
         };
         let reads = self.with_read_log(|log| log.try_copy(lease.as_deref_mut()))?;
         let copied_writes = self.with_write_log(|log| log.try_copy(lease.as_deref_mut()))?;
+        let tree = self
+            .tree
+            .as_ref()
+            .map(|tree| tree.try_clone_for_runtime_template(lease.as_deref_mut()))
+            .transpose()?;
         let mut copied = Self {
             // An empty frame stack has no nested owned buffers; retain its
             // scalar completed-result descriptor for exact runtime snapshots.
@@ -1322,9 +1449,7 @@ impl Memory {
             code_length: self.code_length,
             output_cursor: self.output_cursor,
             root: self.root,
-            tree: self
-                .tree
-                .try_clone_for_runtime_template(lease.as_deref_mut())?,
+            tree,
             dirty: self.dirty,
             dirty_chunks: self.dirty_chunks.try_copy(lease.as_deref_mut())?,
             modified_chunks: self.modified_chunks.try_copy(lease)?,
@@ -1344,11 +1469,10 @@ impl Memory {
         template: &Memory,
     ) -> Result<(), MemoryTemplateMismatch> {
         self.ensure_template_geometry(template)?;
-        const CHUNK: usize = 32;
-        let modified_chunks = &self.modified_chunks;
+        const CHUNK: usize = MERKLE_CHUNK_BYTES;
         // Independent leaves commute. Reuse the original bitmap for byte
         // restoration and canonical parent updates without reset scratch.
-        for index in modified_chunks.iter() {
+        for index in self.modified_chunks.iter() {
             let start = index.saturating_mul(CHUNK);
             if start >= self.data.len() {
                 continue;
@@ -1356,18 +1480,39 @@ impl Memory {
             let end = (start + CHUNK).min(self.data.len());
             self.data[start..end].copy_from_slice(&template.data[start..end]);
         }
-        self.tree.reset_leaves_from(&template.tree, modified_chunks);
+        // Equal geometry already owns every bit; the pending bitmap is rewritten
+        // in place without allocating or requesting more execution credit.
+        match (self.tree.as_mut(), template.tree.as_ref()) {
+            (Some(tree), Some(template_tree)) => {
+                // A leaf can be stale where its bytes were just restored or
+                // where it was still pending. The template's digest for it is
+                // current unless the template itself holds it pending.
+                self.dirty_chunks.union_with(&self.modified_chunks);
+                tree.reset_leaves_from(template_tree, &self.dirty_chunks);
+                self.root = template.root;
+                self.dirty = template.dirty;
+                self.dirty_chunks.copy_from(&template.dirty_chunks);
+            }
+            (None, None) => {
+                // Both images pend against the zero tree and now hold equal bytes.
+                self.dirty = template.dirty;
+                self.dirty_chunks.copy_from(&template.dirty_chunks);
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                // Only one image has leaf digests, so the template's pending
+                // bitmap is relative to a different baseline. Keep this image's
+                // own pending leaves and add the restored ones: its storage, or
+                // its zero baseline, stays exact for every other leaf.
+                self.dirty_chunks.union_with(&self.modified_chunks);
+                self.dirty |= !self.dirty_chunks.is_empty();
+            }
+        }
         self.heap_alloc = template.heap_alloc;
         self.heap_limit = template.heap_limit;
         self.heap_max_limit = template.heap_max_limit;
         self.heap_contains_data = template.heap_contains_data;
         self.code_length = template.code_length;
         self.output_cursor = template.output_cursor;
-        self.root = template.root;
-        self.dirty = template.dirty;
-        // Equal geometry already owns every bit; warm reset copies initialized
-        // words without allocating or requesting more execution credit.
-        self.dirty_chunks.copy_from(&template.dirty_chunks);
         self.modified_chunks.clear();
         self.call_frames
             .restore_inactive_from(&template.call_frames);
@@ -1392,8 +1537,8 @@ impl Memory {
             bytes: self.data.len(),
             stack_limit: self.stack_limit,
             heap_max_limit: self.heap_max_limit,
-            merkle_chunk_bytes: self.tree.chunk_size(),
-            merkle_leaves: self.tree.leaf_count(),
+            merkle_chunk_bytes: MERKLE_CHUNK_BYTES,
+            merkle_leaves: self.merkle_leaf_count(),
         }
     }
     fn record_read_range(
@@ -1402,33 +1547,75 @@ impl Memory {
         len: u64,
         kind: DiagnosticMemoryAccessKind,
     ) -> Result<(), VMError> {
-        let unavailable =
-            || VMError::ExecutionDeferred(crate::error::ExecutionDeferral::AllocationUnavailable);
+        self.with_read_log(|reads| {
+            Self::append_read_range(
+                reads,
+                &self.data,
+                self.diagnostic_access_recorder.as_ref(),
+                addr,
+                len,
+                kind,
+            )
+        })
+    }
+
+    /// The interpreter owns the memory exclusively during a guest access. Its read log keeps
+    /// the same original-pool reservation and deferred-refund scope as a shared host read.
+    fn record_exclusive_read_range(
+        &mut self,
+        addr: u64,
+        len: u64,
+        kind: DiagnosticMemoryAccessKind,
+    ) -> Result<(), VMError> {
+        let reads = self.read_log.get_mut();
+        let data = &self.data;
+        let recorder = self.diagnostic_access_recorder.as_ref();
+        let mut append = || Self::append_read_range(reads, data, recorder, addr, len, kind);
+        match self.call_frames.allocation_budget() {
+            Some(budget) => budget.with_deferred_refund_notifications(|_| append()),
+            None => append(),
+        }
+    }
+
+    fn append_read_range(
+        reads: &mut ReadLog,
+        data: &[u8],
+        recorder: Option<&DiagnosticMemoryAccessRecorder>,
+        addr: u64,
+        len: u64,
+        kind: DiagnosticMemoryAccessKind,
+    ) -> Result<(), VMError> {
+        let unavailable = || {
+            VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable,
+            ))
+        };
         #[cfg(test)]
         if REFUSE_NEXT_READ_TRACKING.with(|refuse| refuse.replace(false)) {
             return Err(unavailable());
         }
-        self.with_read_log(|reads| {
-            let replacement = reads.prepare_growth()?;
-            if let Some(recorder) = &self.diagnostic_access_recorder {
-                let start = usize::try_from(addr).map_err(|_| unavailable())?;
-                let len = usize::try_from(len).map_err(|_| unavailable())?;
-                let end = start.checked_add(len).ok_or_else(unavailable)?;
-                let bytes = self.data.get(start..end).ok_or_else(unavailable)?;
-                recorder.record_read(addr, bytes, kind)?;
-            }
-            // Both logs accept the complete access before caller output changes.
-            reads.record_prepared(replacement, AccessRange { addr, len });
-            Ok(())
-        })
+        let replacement = reads.prepare_growth()?;
+        if let Some(recorder) = recorder {
+            let start = usize::try_from(addr).map_err(|_| unavailable())?;
+            let len = usize::try_from(len).map_err(|_| unavailable())?;
+            let end = start.checked_add(len).ok_or_else(unavailable)?;
+            let bytes = data.get(start..end).ok_or_else(unavailable)?;
+            recorder.record_read(addr, bytes, kind)?;
+        }
+        // Both logs accept the complete access before caller output changes.
+        reads.record_prepared(replacement, AccessRange { addr, len });
+        Ok(())
     }
     fn prepare_write_tracking(
         &mut self,
         addr: u64,
         bytes: &[u8],
     ) -> Result<WriteLogEntry, VMError> {
-        let unavailable =
-            || VMError::ExecutionDeferred(crate::error::ExecutionDeferral::AllocationUnavailable);
+        let unavailable = || {
+            VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable,
+            ))
+        };
         let copied = self.with_exclusive_write_log(|log| log.prepare(addr, bytes))?;
         let start = usize::try_from(addr).map_err(|_| unavailable())?;
         let end = start.checked_add(bytes.len()).ok_or_else(unavailable)?;
@@ -1487,10 +1674,10 @@ impl Memory {
             // Relaxed monotonic append: allow forward writes at or beyond the
             // current cursor; disallow rewinding into already-written region.
             if off < self.output_cursor {
-                return Err(VMError::MemoryAccessViolation {
+                return Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                     addr: addr as u32,
                     perm: Perm::WRITE,
-                });
+                }));
             }
             let new_end = off.saturating_add(len);
             return Ok(self.output_cursor.max(new_end));
@@ -1501,6 +1688,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{VmDeferral, VmTrap};
     use crate::merkle_utils::compute_memory_leaf_digest;
     use iroha_crypto::{Hash, HashOf, MerkleProof};
 
@@ -1520,11 +1708,17 @@ mod tests {
         let mut local = Memory::new_with_stack_limit(stack_limit).unwrap();
         funded.store_u8(Memory::STACK_START, 0xa5).unwrap();
         local.store_u8(Memory::STACK_START, 0xa5).unwrap();
-        let leaf_count = funded.tree.leaf_count();
+        let leaf_count = funded.merkle_leaf_count();
         funded.dirty_chunks.extend(0..=leaf_count / 2);
-        funded.commit();
-        local.commit();
-        assert_eq!(funded.current_root(), local.current_root());
+        // The image holds no Merkle storage or credit until the root request
+        // below admits both from its original pool.
+        assert!(!funded.merkle_storage_allocated());
+        assert_eq!(
+            budget.reserved_bytes(),
+            image_bytes + bitmap_bytes + log_bytes
+        );
+        assert_eq!(funded.root().unwrap(), local.root().unwrap());
+        assert!(funded.merkle_storage_allocated());
         assert_eq!(
             budget.reserved_bytes(),
             image_bytes + leaf_bytes + node_bytes + bitmap_bytes + log_bytes
@@ -1540,12 +1734,8 @@ mod tests {
         let frame_backing_bytes = crate::call_frame::frame_backing_bytes_for_test();
         let stack_limit = Memory::MIN_STACK_SIZE;
         let image_bytes = Memory::image_bytes_for_stack_limit(stack_limit).unwrap();
-        let leaf_bytes = image_bytes.div_ceil(32) * 32;
-        let node_bytes =
-            MerkleTree::<[u8; 32]>::repeated_sha256_node_allocation_bytes(image_bytes.div_ceil(32))
-                .unwrap();
         let bitmap_bytes = 2 * image_bytes.div_ceil(32).div_ceil(64) * 8;
-        let base_bytes = image_bytes + leaf_bytes + node_bytes + bitmap_bytes;
+        let base_bytes = image_bytes + bitmap_bytes;
         let budget = AllocationBudget::new(base_bytes);
         let mut memory = Memory::new_with_stack_limit_funded(stack_limit, &budget).unwrap();
         assert_eq!(budget.reserved_bytes(), base_bytes);
@@ -1564,7 +1754,7 @@ mod tests {
         let top = Memory::STACK_START + 128;
         assert!(matches!(
             memory.call_frames.prepare_root(top, &callable, tables, top),
-            Err(VMError::AllocationDeferred(_))
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
         ));
         assert_eq!(budget.reserved_bytes(), base_bytes);
         budget.set_limit_bytes(base_bytes + frame_backing_bytes + 17);
@@ -1591,17 +1781,9 @@ mod tests {
             .runtime_template_memory_plan()
             .unwrap()
             .requested_bytes();
-        let bitmap_bytes = 2 * source.tree.leaf_count().div_ceil(64) * 8;
-        assert_eq!(
-            fixed_bytes,
-            source.data.len()
-                + source
-                    .tree
-                    .runtime_template_memory_plan()
-                    .unwrap()
-                    .requested_bytes()
-                + bitmap_bytes
-        );
+        let bitmap_bytes = 2 * source.merkle_leaf_count().div_ceil(64) * 8;
+        // A copy of an image without Merkle storage plans none.
+        assert_eq!(fixed_bytes, source.data.len() + bitmap_bytes);
         for entries in [0, 1, 3, 4, 7, 8, 14, 15, 28, 29, 63, 64, 65, 127, 128] {
             source.dirty_chunks.clear();
             source.modified_chunks.clear();
@@ -1639,35 +1821,59 @@ mod tests {
         let bitmap_bytes = 2 * leaf_count.div_ceil(64) * 8;
         let node_bytes =
             MerkleTree::<[u8; 32]>::repeated_sha256_node_allocation_bytes(leaf_count).unwrap();
-        let total_bytes = image_bytes + leaf_count * 32 + node_bytes + bitmap_bytes;
-        let budget = AllocationBudget::new(total_bytes - 1);
+        // The constructor admits the image and both bitmaps, not Merkle storage.
+        let fixed_bytes = image_bytes + bitmap_bytes;
+        let tree_bytes = leaf_count * 32 + node_bytes;
+        let budget = AllocationBudget::new(fixed_bytes - 1);
         assert!(matches!(
             Memory::new_with_stack_limit_funded(stack_limit, &budget),
-            Err(VMError::AllocationDeferred(_))
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
         ));
         assert_eq!(budget.reserved_bytes(), 0);
-        budget.set_limit_bytes(total_bytes);
+        budget.set_limit_bytes(fixed_bytes);
         let mut memory = Memory::new_with_stack_limit_funded(stack_limit, &budget).unwrap();
+        assert_eq!(budget.reserved_bytes(), fixed_bytes);
         budget.set_limit_bytes(0);
         let dirty_words = memory.dirty_chunks.words().as_ptr();
         let modified_words = memory.modified_chunks.words().as_ptr();
         memory.preload_input(0, &[0xa5; 129]).unwrap();
         assert!(matches!(
             memory.store_u64(Memory::STACK_START, 0x1234),
-            Err(VMError::AllocationDeferred(_))
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
         ));
         let log_bytes = 4 * std::mem::size_of::<WriteLogEntry>() + 8;
-        budget.set_limit_bytes(total_bytes + log_bytes);
+        budget.set_limit_bytes(fixed_bytes + log_bytes);
         memory.store_u64(Memory::STACK_START, 0x1234).unwrap();
+        // The first root request admits the Merkle storage from the same pool:
+        // one byte short defers it without touching the pending bitmap.
+        budget.set_limit_bytes(fixed_bytes + log_bytes + tree_bytes - 1);
+        let pending = memory.dirty_chunks.len();
+        assert!(matches!(
+            memory.root(),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(
+                iroha_allocation::AllocationRefusal::Capacity { .. }
+            )))
+        ));
+        assert!(!memory.merkle_storage_allocated());
+        assert_eq!(memory.dirty_chunks.len(), pending);
+        assert_eq!(budget.reserved_bytes(), fixed_bytes + log_bytes);
+        budget.set_limit_bytes(fixed_bytes + log_bytes + tree_bytes);
+        memory.root().unwrap();
         budget.set_limit_bytes(0);
-        memory.commit();
+        assert!(memory.dirty_chunks.is_empty());
         assert_eq!(memory.dirty_chunks.words().as_ptr(), dirty_words);
         assert_eq!(memory.modified_chunks.words().as_ptr(), modified_words);
-        assert_eq!(budget.reserved_bytes(), total_bytes + log_bytes);
+        assert_eq!(
+            budget.reserved_bytes(),
+            fixed_bytes + log_bytes + tree_bytes
+        );
         let owner = std::sync::Arc::new(memory);
         let borrower = std::sync::Arc::clone(&owner);
         drop(owner);
-        assert_eq!(budget.reserved_bytes(), total_bytes + log_bytes);
+        assert_eq!(
+            budget.reserved_bytes(),
+            fixed_bytes + log_bytes + tree_bytes
+        );
         drop(borrower);
         assert_eq!(budget.reserved_bytes(), 0);
     }
@@ -1714,21 +1920,21 @@ mod tests {
                 .unwrap();
         }
         let before = memory.try_write_log_snapshot().unwrap();
-        let root = memory.root();
+        let root = memory.root().unwrap();
         crate::cache_memory::refuse_next_owned_vec_growth_for_test();
         assert!(matches!(
             memory.store_u8(Memory::OUTPUT_START + 4, 9),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
-        assert_eq!(memory.current_root(), root);
+        assert_eq!(memory.root().unwrap(), root);
         assert_eq!(memory.output_used_len(), 4);
         assert_eq!(memory.read_output_used(), &[0, 1, 2, 3]);
         assert_eq!(memory.try_write_log_snapshot().unwrap(), before);
         crate::cache_memory::refuse_next_owned_allocation_for_test();
         assert!(memory.store_u8(Memory::OUTPUT_START + 4, 9).is_err());
-        assert_eq!(memory.current_root(), root);
+        assert_eq!(memory.root().unwrap(), root);
         assert_eq!(memory.output_used_len(), 4);
         assert_eq!(memory.try_write_log_snapshot().unwrap(), before);
         memory.store_u8(Memory::OUTPUT_START + 4, 9).unwrap();
@@ -1749,17 +1955,17 @@ mod tests {
     #[test]
     fn guest_store_tracking_refusal_preserves_memory_cursor_and_log() {
         let mut memory = Memory::new();
-        let initial_root = memory.current_root();
+        let initial_root = memory.root().unwrap();
         let mut next = Memory::OUTPUT_START;
         crate::cache_memory::refuse_next_owned_allocation_for_test();
         assert!(matches!(
             memory.store_u8(next, 0x5a),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(memory.output_used_len(), 0);
-        assert_eq!(memory.current_root(), initial_root);
+        assert_eq!(memory.root().unwrap(), initial_root);
         assert!(
             memory
                 .try_write_log_snapshot()
@@ -1772,9 +1978,9 @@ mod tests {
         crate::cache_memory::refuse_next_owned_allocation_for_test();
         assert!(matches!(
             memory.store_bytes(next, &[0xa5, 0xc3, 0x7e]),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(memory.output_used_len(), 1);
         assert_eq!(memory.read_output_used(), &[0x5a]);
@@ -1791,9 +1997,9 @@ mod tests {
         crate::cache_memory::refuse_next_owned_allocation_for_test();
         assert!(matches!(
             memory.store_u32(next, 0x1234_5678),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(memory.output_used_len(), 4);
         memory.store_u32(next, 0x1234_5678).unwrap();
@@ -1802,9 +2008,9 @@ mod tests {
         crate::cache_memory::refuse_next_owned_allocation_for_test();
         assert!(matches!(
             memory.store_u64(next, 0x0102_0304_0506_0708),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(memory.output_used_len(), 8);
         memory.store_u64(next, 0x0102_0304_0506_0708).unwrap();
@@ -1813,9 +2019,9 @@ mod tests {
         crate::cache_memory::refuse_next_owned_allocation_for_test();
         assert!(matches!(
             memory.store_u128(next, 0x1020_3040_5060_7080_90a0_b0c0_d0e0_f000),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(memory.output_used_len(), 16);
         memory
@@ -1838,20 +2044,59 @@ mod tests {
         crate::cache_memory::refuse_next_owned_allocation_for_test();
         assert!(matches!(
             memory.store_u8(Memory::OUTPUT_START, 8),
-            Err(VMError::MemoryAccessViolation {
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                 perm: Perm::WRITE,
                 ..
-            })
+            }))
         ));
         assert_eq!(memory.output_used_len(), 1);
         assert_eq!(memory.read_output_used(), &[7]);
         assert!(matches!(
             memory.store_u8(Memory::OUTPUT_START + 1, 8),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(memory.output_used_len(), 1);
+    }
+
+    #[test]
+    fn exclusive_guest_load_tracks_the_exact_range_and_retries_a_local_refusal() {
+        let mut memory = Memory::new();
+        let addr = Memory::STACK_START;
+        memory.store_u128(addr, 0x10000000000000007).unwrap();
+        REFUSE_NEXT_READ_TRACKING.with(|v| v.set(true));
+        assert!(matches!(
+            memory.load_guest_word::<8>(addr + 1, DiagnosticMemoryAccessKind::Read),
+            Err(VMError::Trap(VmTrap::MisalignedAccess { .. }))
+        ));
+        assert!(matches!(
+            memory.load_guest_word::<8>(addr, DiagnosticMemoryAccessKind::Read),
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable
+            )))
+        ));
+        assert!(memory.try_read_log_snapshot().unwrap().is_empty());
+        assert_eq!(
+            u64::from_le_bytes(
+                memory
+                    .load_guest_word(addr, DiagnosticMemoryAccessKind::Read)
+                    .unwrap()
+            ),
+            7
+        );
+        assert_eq!(
+            u128::from_le_bytes(
+                memory
+                    .load_guest_word(addr, DiagnosticMemoryAccessKind::Read)
+                    .unwrap()
+            ),
+            0x10000000000000007
+        );
+        assert_eq!(
+            &*memory.try_read_log_snapshot().unwrap(),
+            &[AccessRange { addr, len: 8 }, AccessRange { addr, len: 16 }]
+        );
     }
 
     #[test]
@@ -1869,9 +2114,9 @@ mod tests {
             REFUSE_NEXT_READ_TRACKING.set(true);
             assert!(matches!(
                 read(&memory),
-                Err(VMError::ExecutionDeferred(
+                Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                     crate::error::ExecutionDeferral::AllocationUnavailable
-                ))
+                )))
             ));
             assert!(
                 memory
@@ -1885,9 +2130,9 @@ mod tests {
         REFUSE_NEXT_READ_TRACKING.set(true);
         assert!(matches!(
             memory.load_bytes(address, &mut output),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(output, [0xa5, 0xc3]);
         assert!(
@@ -1900,16 +2145,16 @@ mod tests {
         REFUSE_NEXT_READ_TRACKING.set(true);
         assert!(matches!(
             memory.load_u8(0),
-            Err(VMError::MemoryAccessViolation {
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                 perm: Perm::READ,
                 ..
-            })
+            }))
         ));
         assert!(matches!(
             memory.load_u8(address),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert!(
             memory
@@ -1947,13 +2192,13 @@ mod tests {
         assert!(memory.read_log.lock().capacity() > 0);
         assert!(memory.prepare_for_cache());
         assert!(memory.write_log.lock().is_empty());
-        let before_root = memory.current_root();
+        let before_root = memory.root().unwrap();
         crate::cache_memory::refuse_next_owned_vec_growth_for_test();
         assert!(matches!(
             memory.load_u8(address),
-            Err(VMError::ExecutionDeferred(
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable
-            ))
+            )))
         ));
         assert_eq!(
             memory
@@ -1961,7 +2206,7 @@ mod tests {
                 .expect("allocate read-log snapshot"),
             before
         );
-        assert_eq!(memory.current_root(), before_root);
+        assert_eq!(memory.root().unwrap(), before_root);
         memory.load_u8(address).unwrap();
         assert_eq!(
             memory
@@ -1999,7 +2244,7 @@ mod tests {
             (copied.load_u64(Memory::STACK_START)).expect("expected successful fixture result"),
             0x1234_5678
         );
-        assert_eq!(copied.root(), source.root());
+        assert_eq!(copied.root().unwrap(), source.root().unwrap());
     }
 
     #[test]
@@ -2018,7 +2263,7 @@ mod tests {
             .expect("store output");
         worker.grow_heap(64).expect("grow heap");
         assert!(!worker.modified_chunks.is_empty());
-        let _ = worker.root();
+        let _ = worker.root().unwrap();
         assert!(worker.dirty_chunks.is_empty());
         assert!(
             !worker.modified_chunks.is_empty(),
@@ -2039,7 +2284,7 @@ mod tests {
         let mut base_clone = base
             .try_clone_for_runtime_template(None)
             .expect("bounded test memory copy");
-        assert_eq!(worker_clone.root(), base_clone.root());
+        assert_eq!(worker_clone.root().unwrap(), base_clone.root().unwrap());
     }
     #[test]
     fn warm_reset_does_not_copy_unmodified_memory_chunks() {
@@ -2076,7 +2321,7 @@ mod tests {
         let short = [0x11, 0x22, 0x33, 0x44];
         let mut historical = Memory::new();
         historical.load_code(&[0xA5; 65]).unwrap();
-        historical.commit();
+        historical.root().unwrap();
         historical.load_code(&short).unwrap();
 
         let mut fresh = Memory::new();
@@ -2088,13 +2333,13 @@ mod tests {
                 .iter()
                 .all(|byte| *byte == 0)
         );
-        assert_eq!(historical.current_root(), fresh.current_root());
+        assert_eq!(historical.root().unwrap(), fresh.root().unwrap());
 
         let mut overlaid = Memory::new();
         overlaid.load_code(&[0x5A; 65]).unwrap();
         overlaid.overlay_code(&fresh).unwrap();
         assert!(overlaid.data[short.len()..65].iter().all(|byte| *byte == 0));
-        assert_eq!(overlaid.current_root(), fresh.current_root());
+        assert_eq!(overlaid.root().unwrap(), fresh.root().unwrap());
     }
     #[test]
     fn code_load_enforces_the_exact_code_region_and_is_atomic() {
@@ -2102,10 +2347,10 @@ mod tests {
         assert_eq!(memory.code_len(), 0);
         assert!(matches!(
             memory.load_u8(0),
-            Err(VMError::MemoryAccessViolation {
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                 perm: Perm::READ,
                 ..
-            })
+            }))
         ));
 
         let boundary = usize::try_from(Memory::HEAP_START).unwrap();
@@ -2122,7 +2367,7 @@ mod tests {
         let invalid = vec![0x5A; boundary + 1];
         assert!(matches!(
             memory.load_code(&invalid),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
         assert_eq!(memory.code_len(), Memory::HEAP_START);
         assert_eq!(
@@ -2163,7 +2408,7 @@ mod tests {
         assert_eq!(memory.heap_max_limit(), pristine.heap_max_limit());
         assert_eq!(memory.data[Memory::HEAP_START as usize], 0);
         assert_eq!(memory.data[later_address as usize], 0);
-        assert_eq!(memory.current_root(), pristine.current_root());
+        assert_eq!(memory.root().unwrap(), pristine.root().unwrap());
         assert_eq!(
             (memory.alloc(8)).expect("expected successful fixture result"),
             Memory::HEAP_START
@@ -2245,7 +2490,7 @@ mod tests {
             (worker.load_u8(Memory::HEAP_START)).expect("expected successful fixture result"),
             0xB6
         );
-        worker.commit();
+        worker.root().unwrap();
         assert!(worker.dirty_chunks.is_empty());
         assert!(!template.dirty_chunks.is_empty());
         let dirty_words = worker.dirty_chunks.words().as_ptr();
@@ -2266,7 +2511,7 @@ mod tests {
                 total_bytes + row_bytes + read_bytes
             );
         }
-        assert_eq!(worker.root(), template.root());
+        assert_eq!(worker.root().unwrap(), template.root().unwrap());
         drop(worker);
         assert_eq!(budget.reserved_bytes(), 0);
     }
@@ -2287,20 +2532,23 @@ mod tests {
             ]
         );
         assert_eq!(memory.dirty_chunks.len(), 6);
+        // Nothing commits before the first root request allocates the storage.
         memory.commit();
+        assert_eq!(memory.dirty_chunks.len(), 6);
+        memory.root().unwrap();
         assert!(memory.dirty_ranges().is_empty());
         assert_eq!(memory.modified_chunks.len(), 6);
     }
     #[test]
     fn commit_small_dirty_set_uses_incremental_merkle_update() {
         let mut mem = Memory::new();
-        let baseline = mem.root();
+        let baseline = mem.root().unwrap();
         let (_, updates_before) = crate::byte_merkle_tree::merkle_update_counters();
         mem.store_u8(Memory::HEAP_START, 0xAA)
             .expect("store in heap");
         mem.store_u8(Memory::HEAP_START + 1, 0x55)
             .expect("store in same chunk");
-        let updated = mem.root();
+        let updated = mem.root().unwrap();
         assert_ne!(updated, baseline, "memory root should change after writes");
         let (_, updates_after) = crate::byte_merkle_tree::merkle_update_counters();
         assert!(
@@ -2329,7 +2577,7 @@ mod tests {
             code_length: 0,
             output_cursor: 0,
             root,
-            tree,
+            tree: Some(tree),
             dirty: false,
             dirty_chunks: DirtyChunks::new(8, None).unwrap(),
             modified_chunks: DirtyChunks::new(8, None).unwrap(),
@@ -2345,7 +2593,7 @@ mod tests {
         mem.data[96..128].fill(0x22);
         mem.dirty_chunks.extend([0, 1, 2, 3]);
         mem.dirty = true;
-        let updated = mem.root();
+        let updated = mem.root().unwrap();
         let expected = MerkleTree::<[u8; 32]>::from_byte_chunks(&mem.data, 32)
             .expect("canonical tree")
             .root()
@@ -2372,7 +2620,7 @@ mod tests {
             code_length: 0,
             output_cursor: 0,
             root,
-            tree,
+            tree: Some(tree),
             dirty: false,
             dirty_chunks: DirtyChunks::new(8, None).unwrap(),
             modified_chunks: DirtyChunks::new(8, None).unwrap(),
@@ -2394,15 +2642,15 @@ mod tests {
         incremental.data[96..128].fill(0x22);
         incremental.dirty_chunks.extend([2, 3]);
         incremental.dirty = true;
-        let incremental_root = incremental.root();
+        let incremental_root = incremental.root().unwrap();
         rebuilt.data[0..32].fill(0xAA);
         rebuilt.data[32..64].fill(0x55);
         rebuilt.data[64..96].fill(0x11);
         rebuilt.data[96..128].fill(0x22);
         rebuilt.dirty_chunks.extend([0, 1, 2, 3]);
         rebuilt.dirty = true;
-        let rebuilt_root = rebuilt.root();
-        assert_eq!(rebuilt.tree.leaf_count(), 8);
+        let rebuilt_root = rebuilt.root().unwrap();
+        assert_eq!(rebuilt.tree.as_ref().unwrap().leaf_count(), 8);
         assert_eq!(rebuilt_root, incremental_root);
     }
     #[test]
@@ -2411,12 +2659,12 @@ mod tests {
         // Offset equal to INPUT_SIZE should be rejected even for empty writes.
         assert!(matches!(
             mem.preload_input(Memory::INPUT_SIZE, &[1]),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
         // Writing past the end should also fail.
         assert!(matches!(
             mem.preload_input(Memory::INPUT_SIZE - 1, &[1, 2]),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
     }
     /// VM stage of the resource contract (`specs/zk_resource_contract.json`, groups
@@ -2439,11 +2687,11 @@ mod tests {
         over.push(0xA5);
         assert!(matches!(
             mem.preload_input(0, &over),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
         assert!(matches!(
             mem.preload_input(1, &window),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
         // The heap holds exactly HEAP_MAX_SIZE bytes.
         let mut mem = Memory::new();
@@ -2451,19 +2699,25 @@ mod tests {
             (mem.alloc(Memory::HEAP_MAX_SIZE)).expect("expected successful fixture result"),
             Memory::HEAP_START
         );
-        assert!(matches!(mem.alloc(1), Err(VMError::OutOfMemory)));
-        assert!(matches!(mem.grow_heap(1), Err(VMError::OutOfMemory)));
+        assert!(matches!(
+            mem.alloc(1),
+            Err(VMError::Trap(VmTrap::OutOfMemory))
+        ));
+        assert!(matches!(
+            mem.grow_heap(1),
+            Err(VMError::Trap(VmTrap::OutOfMemory))
+        ));
         let mut mem = Memory::new();
         assert!(matches!(
             mem.alloc(Memory::HEAP_MAX_SIZE + 1),
-            Err(VMError::OutOfMemory)
+            Err(VMError::Trap(VmTrap::OutOfMemory))
         ));
         // A governed heap limit below the ABI maximum is enforced the same way and cannot
         // be raised above the ABI maximum or grown past by the guest.
         let mut mem = Memory::new();
         assert!(matches!(
             mem.set_heap_max_limit(Memory::HEAP_MAX_SIZE + 1),
-            Err(VMError::OutOfMemory)
+            Err(VMError::Trap(VmTrap::OutOfMemory))
         ));
         mem.set_heap_max_limit(Memory::HEAP_MAX_SIZE)
             .expect("the ABI maximum itself");
@@ -2472,8 +2726,14 @@ mod tests {
             (mem.alloc(4_096)).expect("expected successful fixture result"),
             Memory::HEAP_START
         );
-        assert!(matches!(mem.alloc(8), Err(VMError::OutOfMemory)));
-        assert!(matches!(mem.grow_heap(8), Err(VMError::OutOfMemory)));
+        assert!(matches!(
+            mem.alloc(8),
+            Err(VMError::Trap(VmTrap::OutOfMemory))
+        ));
+        assert!(matches!(
+            mem.grow_heap(8),
+            Err(VMError::Trap(VmTrap::OutOfMemory))
+        ));
         // No guest region, nor all of them together, holds a 9,437,184-byte proof: large
         // proofs reach a contract only through host-held attachment handles (I.2).
         const {
@@ -2489,13 +2749,13 @@ mod tests {
     #[test]
     fn input_write_aligned_rejects_invalid_alignment_and_overflow() {
         let mut mem = Memory::new();
-        let baseline = mem.current_root();
+        let baseline = mem.root().unwrap();
 
         for align in [0, 3] {
             let mut cursor = 1;
             assert!(matches!(
                 mem.input_write_aligned(&mut cursor, &[0xA5], align),
-                Err(VMError::MemoryOutOfBounds)
+                Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
             ));
             assert_eq!(cursor, 1, "failed allocation must preserve the cursor");
         }
@@ -2503,15 +2763,22 @@ mod tests {
         let mut cursor = u64::MAX;
         assert!(matches!(
             mem.input_write_aligned(&mut cursor, &[0xA5], 8),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
         assert_eq!(cursor, u64::MAX);
-        assert_eq!(mem.current_root(), baseline, "failed writes must be atomic");
+        assert_eq!(
+            mem.root().unwrap(),
+            baseline,
+            "failed writes must be atomic"
+        );
     }
     #[test]
     fn alloc_rejects_overflow_sizes() {
         let mut mem = Memory::new();
-        assert!(matches!(mem.alloc(u64::MAX), Err(VMError::OutOfMemory)));
+        assert!(matches!(
+            mem.alloc(u64::MAX),
+            Err(VMError::Trap(VmTrap::OutOfMemory))
+        ));
         // Heap cursor should remain unchanged after failure.
         assert_eq!(mem.heap_alloc, 0);
         let small = mem.alloc(16).expect("small allocation succeeds");
@@ -2528,8 +2795,14 @@ mod tests {
             (mem.alloc(64)).expect("expected successful fixture result"),
             Memory::HEAP_START
         );
-        assert!(matches!(mem.grow_heap(8), Err(VMError::OutOfMemory)));
-        assert!(matches!(mem.alloc(1), Err(VMError::OutOfMemory)));
+        assert!(matches!(
+            mem.grow_heap(8),
+            Err(VMError::Trap(VmTrap::OutOfMemory))
+        ));
+        assert!(matches!(
+            mem.alloc(1),
+            Err(VMError::Trap(VmTrap::OutOfMemory))
+        ));
     }
     #[test]
     fn grow_heap_rejects_overflow() {
@@ -2537,7 +2810,10 @@ mod tests {
         mem.set_heap_limit(Memory::HEAP_MAX_SIZE - 64)
             .expect("lower heap limit before bounded grow");
         let original_limit = mem.heap_limit();
-        assert!(matches!(mem.grow_heap(u64::MAX), Err(VMError::OutOfMemory)));
+        assert!(matches!(
+            mem.grow_heap(u64::MAX),
+            Err(VMError::Trap(VmTrap::OutOfMemory))
+        ));
         assert_eq!(mem.heap_limit(), original_limit);
         // Growing within bounds still works.
         mem.grow_heap(32).expect("bounded grow succeeds");
@@ -2550,7 +2826,10 @@ mod tests {
         mem.store_u128(base, 0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEF)
             .expect("initial append succeeds");
         let err = mem.store_u128(base, 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEF);
-        assert!(matches!(err, Err(VMError::MemoryAccessViolation { .. })));
+        assert!(matches!(
+            err,
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation { .. }))
+        ));
         mem.store_u128(base + 16, 0x1111_2222_3333_4444_5555_6666_7777_8888)
             .expect("append at cursor succeeds");
     }
@@ -2560,10 +2839,10 @@ mod tests {
         let err = mem.load_region(Memory::HEAP_START, u64::from(u32::MAX) + 1);
         assert!(matches!(
             err,
-            Err(VMError::MemoryAccessViolation {
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                 perm: Perm::READ,
                 ..
-            })
+            }))
         ));
     }
     #[test]
@@ -2573,17 +2852,17 @@ mod tests {
         let mut output = [0_u8; 2];
         assert!(matches!(
             mem.load_bytes(final_heap_byte, &mut output),
-            Err(VMError::MemoryAccessViolation {
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                 perm: Perm::READ,
                 ..
-            })
+            }))
         ));
         assert!(matches!(
             mem.store_bytes(final_heap_byte, &[1, 2]),
-            Err(VMError::MemoryAccessViolation {
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                 perm: Perm::WRITE,
                 ..
-            })
+            }))
         ));
     }
     #[test]
@@ -2621,17 +2900,17 @@ mod tests {
         let err = mem.store_u8(mem.stack_top(), 1);
         assert!(matches!(
             err,
-            Err(VMError::MemoryAccessViolation {
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                 perm: Perm::WRITE,
                 ..
-            })
+            }))
         ));
     }
     #[test]
     fn explicit_unaligned_stack_limit_is_rejected() {
         assert!(matches!(
             Memory::new_with_stack_limit(0x60a04),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
     }
     #[test]
@@ -2648,19 +2927,19 @@ mod tests {
 
         assert!(matches!(
             Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE - 1),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
         assert!(matches!(
             Memory::new_with_stack_limit(0),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
         assert!(matches!(
             Memory::new_with_stack_limit(Memory::STACK_SIZE + 1),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
         assert!(matches!(
             Memory::new_with_stack_limit(u64::MAX),
-            Err(VMError::MemoryOutOfBounds)
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
         ));
     }
     #[test]
@@ -2674,30 +2953,30 @@ mod tests {
         for invalid in [memory.stack_top(), u64::MAX] {
             assert!(matches!(
                 memory.merkle_path(invalid),
-                Err(VMError::MemoryOutOfBounds)
+                Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
             ));
             assert!(matches!(
                 memory.merkle_root_and_path(invalid),
-                Err(VMError::MemoryOutOfBounds)
+                Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
             ));
             assert!(matches!(
                 memory.merkle_compact(invalid, None),
-                Err(VMError::MemoryOutOfBounds)
+                Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
             ));
         }
     }
     #[test]
-    fn current_root_recomputes_dirty_state() {
+    fn root_recomputes_dirty_state() {
         let mut mem = Memory::new();
-        let baseline = mem.current_root();
+        let baseline = mem.root().unwrap();
         let addr = Memory::HEAP_START;
         mem.store_u64(addr, 0xCAFEBABE_DEADBEEF).unwrap();
         mem.store_u32(addr + 32, 0xA5A5_5A5A).unwrap();
         let mut clone = mem
             .try_clone_for_runtime_template(None)
             .expect("bounded test memory copy");
-        let expected = clone.root();
-        let observed = mem.current_root();
+        let expected = clone.root().unwrap();
+        let observed = mem.root().unwrap();
         assert_ne!(observed, baseline);
         assert_eq!(observed, expected);
         assert!(mem.dirty_ranges().is_empty());
@@ -2711,9 +2990,9 @@ mod tests {
             .try_clone_for_runtime_template(None)
             .expect("bounded test memory copy");
         let path = mem.merkle_path(addr).unwrap();
-        let root = mem.current_root();
+        let root = mem.root().unwrap();
         let expected_path = reference.merkle_path(addr).unwrap();
-        let expected_root = reference.current_root();
+        let expected_root = reference.root().unwrap();
         assert_eq!(root, expected_root);
         assert_eq!(path, expected_path);
     }
@@ -2777,5 +3056,267 @@ mod tests {
                 .unwrap_or([0u8; 32]);
             assert_eq!(sib_bytes, expected_path[i]);
         }
+    }
+
+    /// Reference root of an image: the canonical tree over all of its bytes.
+    fn canonical_root(memory: &Memory) -> HashOf<MerkleTree<[u8; 32]>> {
+        MerkleTree::<[u8; 32]>::from_byte_chunks(&memory.data, 32)
+            .expect("canonical tree")
+            .root()
+            .expect("root")
+    }
+
+    #[test]
+    fn merkle_storage_is_allocated_by_the_first_root_request() {
+        let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        assert!(!memory.merkle_storage_allocated());
+        memory.load_code(&[0x13; 96]).unwrap();
+        memory.preload_input(8, &[0xa5; 40]).unwrap();
+        memory
+            .store_u64(Memory::HEAP_START + 64, 0x0102_0304_0506_0708)
+            .unwrap();
+        assert_eq!(
+            memory.load_u64(Memory::HEAP_START + 64).unwrap(),
+            0x0102_0304_0506_0708
+        );
+        memory
+            .store_u8(Memory::STACK_START + Memory::MIN_STACK_SIZE - 1, 0x7e)
+            .unwrap();
+        // Writes, reads and commits never allocate leaf digests or nodes.
+        memory.commit();
+        assert!(!memory.merkle_storage_allocated());
+        assert!(memory.dirty_for_testing());
+        // Three code leaves, two input leaves, one heap leaf and one stack leaf.
+        assert_eq!(memory.dirty_chunks.len(), 7);
+        let root = memory.root().unwrap();
+        assert!(memory.merkle_storage_allocated());
+        assert!(!memory.dirty_for_testing() && memory.dirty_chunks.is_empty());
+        assert_eq!(root, canonical_root(&memory));
+        // Later requests commit only the leaves written since.
+        memory.store_u8(Memory::HEAP_START, 1).unwrap();
+        assert_eq!(memory.dirty_chunks.len(), 1);
+        memory.commit();
+        assert!(memory.dirty_chunks.is_empty());
+        assert_eq!(memory.root().unwrap(), canonical_root(&memory));
+        let commitment = memory.merkle_commitment().unwrap();
+        assert_eq!(commitment.root(), &canonical_root(&memory));
+        assert_eq!(
+            commitment.leaf_count().get(),
+            memory.merkle_leaf_count() as u64
+        );
+    }
+
+    #[test]
+    fn untouched_image_root_is_the_zero_tree_root() {
+        let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        let root = memory.root().unwrap();
+        assert_eq!(root, canonical_root(&memory));
+        assert!(!memory.dirty_for_testing());
+        assert_eq!(memory.root().unwrap(), root);
+    }
+
+    #[test]
+    fn deferred_and_incrementally_committed_images_agree_on_roots_and_paths() {
+        let mut deferred = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        let mut eager = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        // The eager image allocates before any write and commits after each one.
+        eager.root().unwrap();
+        let writes = [
+            (Memory::HEAP_START, 0x11_u8),
+            (Memory::HEAP_START + 31, 0x22),
+            (Memory::HEAP_START + 32, 0x33),
+            (Memory::HEAP_START + 64 * 32, 0x44),
+            (Memory::OUTPUT_START + 5, 0x55),
+            (Memory::STACK_START + Memory::MIN_STACK_SIZE - 32, 0x66),
+        ];
+        for (address, value) in writes {
+            deferred.store_u8(address, value).unwrap();
+            eager.store_u8(address, value).unwrap();
+            eager.root().unwrap();
+            deferred.commit();
+        }
+        // A leaf written back to zero stays pending and hashes to the zero leaf.
+        deferred.store_u8(Memory::HEAP_START + 64 * 32, 0).unwrap();
+        eager.store_u8(Memory::HEAP_START + 64 * 32, 0).unwrap();
+        for memory in [&mut deferred, &mut eager] {
+            memory.load_code(&[0x5a; 70]).unwrap();
+            memory.load_code(&[0xa5; 3]).unwrap();
+            memory.preload_input(0, &[9; 33]).unwrap();
+        }
+        assert!(!deferred.merkle_storage_allocated());
+        let root = deferred.root().unwrap();
+        assert_eq!(root, eager.root().unwrap());
+        assert_eq!(root, canonical_root(&deferred));
+        for (address, _) in writes {
+            assert_eq!(
+                deferred.merkle_root_and_path(address).unwrap(),
+                eager.merkle_root_and_path(address).unwrap()
+            );
+            let (deferred_proof, deferred_root) =
+                deferred.merkle_compact(address, Some(9)).unwrap();
+            let (eager_proof, eager_root) = eager.merkle_compact(address, Some(9)).unwrap();
+            assert_eq!(deferred_root, eager_root);
+            assert_eq!(deferred_proof.dirs(), eager_proof.dirs());
+            assert_eq!(deferred_proof.siblings(), eager_proof.siblings());
+        }
+    }
+
+    #[test]
+    fn first_path_request_allocates_and_commits_like_a_root_request() {
+        let mut by_path = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        let mut by_root = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        let address = Memory::HEAP_START + 96;
+        for memory in [&mut by_path, &mut by_root] {
+            memory.store_u64(address, 0xfeed_face_dead_beef).unwrap();
+        }
+        let root = by_root.root().unwrap();
+        let path = by_path.merkle_path(address).unwrap();
+        assert!(by_path.merkle_storage_allocated());
+        assert!(by_path.dirty_chunks.is_empty());
+        assert_eq!(by_root.merkle_root_and_path(address).unwrap(), (root, path));
+        // An out-of-range address is refused before anything is allocated.
+        let mut untouched = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        let end = untouched.data.len() as u64;
+        assert!(matches!(
+            untouched.merkle_path(end),
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
+        ));
+        assert!(!untouched.merkle_storage_allocated());
+    }
+
+    #[test]
+    fn refused_merkle_allocation_defers_without_changing_the_image_and_can_be_retried() {
+        let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        memory.store_u8(Memory::HEAP_START, 0x5a).unwrap();
+        let pending = memory.dirty_chunks.try_copy(None).unwrap();
+        crate::cache_memory::refuse_next_owned_allocation_for_test();
+        assert!(matches!(
+            memory.root(),
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable
+            )))
+        ));
+        assert!(!memory.merkle_storage_allocated());
+        assert!(memory.dirty_for_testing());
+        assert_eq!(memory.dirty_chunks, pending);
+        assert_eq!(memory.load_u8(Memory::HEAP_START).unwrap(), 0x5a);
+        assert_eq!(memory.root().unwrap(), canonical_root(&memory));
+        assert!(memory.merkle_storage_allocated());
+    }
+
+    #[test]
+    fn funded_image_admits_merkle_storage_from_its_pool_and_returns_a_refused_admission() {
+        let stack_limit = Memory::MIN_STACK_SIZE;
+        let budget = AllocationBudget::new(usize::MAX);
+        let mut memory = Memory::new_with_stack_limit_funded(stack_limit, &budget).unwrap();
+        memory.preload_input(0, &[0x3c; 9]).unwrap();
+        let template = memory.try_clone_for_runtime_template(None).unwrap();
+        let tree_bytes = ByteMerkleTree::memory_plan(memory.merkle_leaf_count())
+            .unwrap()
+            .requested_bytes();
+        let reserved = budget.reserved_bytes();
+        // The leaves are admitted and built before the nodes are refused; the
+        // refused attempt returns its whole admission to the pool.
+        crate::byte_merkle_tree::refuse_next_node_allocation_for_test();
+        assert!(matches!(
+            memory.root(),
+            Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable
+            )))
+        ));
+        assert!(!memory.merkle_storage_allocated());
+        assert_eq!(memory.dirty_chunks.len(), 1);
+        assert_eq!(budget.reserved_bytes(), reserved);
+        // A pool one byte short refuses the admission itself, with its release
+        // observation, and changes nothing either.
+        budget.set_limit_bytes(reserved + tree_bytes - 1);
+        assert!(matches!(
+            memory.root(),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(
+                iroha_allocation::AllocationRefusal::Capacity { .. }
+            )))
+        ));
+        assert!(matches!(
+            memory.merkle_path(Memory::INPUT_START),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
+        ));
+        assert!(!memory.merkle_storage_allocated());
+        assert_eq!(memory.dirty_chunks.len(), 1);
+        assert_eq!(budget.reserved_bytes(), reserved);
+        // The refused image is still a reusable runtime: after a warm reset the
+        // same request admits, allocates and returns the template's root.
+        budget.set_limit_bytes(usize::MAX);
+        memory.store_u8(Memory::HEAP_START, 7).unwrap();
+        memory.reset_from_template(&template).unwrap();
+        let before_root = budget.reserved_bytes();
+        let mut local = Memory::new_with_stack_limit(stack_limit).unwrap();
+        local.preload_input(0, &[0x3c; 9]).unwrap();
+        assert_eq!(memory.root().unwrap(), local.root().unwrap());
+        assert!(memory.merkle_storage_allocated());
+        assert_eq!(budget.reserved_bytes(), before_root + tree_bytes);
+        drop(template);
+        drop(memory);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn copy_plans_merkle_storage_only_when_its_source_has_allocated_it() {
+        let budget = AllocationBudget::new(usize::MAX);
+        let mut source =
+            Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap();
+        source.preload_input(1, &[0xc3; 40]).unwrap();
+        let tree_plan = ByteMerkleTree::memory_plan(source.merkle_leaf_count()).unwrap();
+        let source_bytes = budget.reserved_bytes();
+        // A copy of an image without Merkle storage plans and holds none.
+        let plan = source.runtime_template_memory_plan().unwrap();
+        let mut lease = ExecutionMemoryLease::reserve(&budget, plan).unwrap();
+        let mut copy = source
+            .try_clone_for_runtime_template(Some(&mut lease))
+            .unwrap();
+        assert_eq!(lease.remaining_bytes(), 0);
+        drop(lease);
+        assert!(!copy.merkle_storage_allocated());
+        assert_eq!(
+            budget.reserved_bytes(),
+            source_bytes + plan.requested_bytes()
+        );
+        // Each image admits its own storage from the shared pool on request.
+        assert_eq!(copy.root().unwrap(), source.root().unwrap());
+        assert!(copy.merkle_storage_allocated() && source.merkle_storage_allocated());
+        assert_eq!(
+            budget.reserved_bytes(),
+            source_bytes + plan.requested_bytes() + 2 * tree_plan.requested_bytes()
+        );
+        // A copy of the allocated image plans and copies its storage.
+        let allocated_plan = copy.runtime_template_memory_plan().unwrap();
+        assert_eq!(
+            allocated_plan.requested_bytes(),
+            plan.requested_bytes() + tree_plan.requested_bytes()
+        );
+        let mut lease = ExecutionMemoryLease::reserve(&budget, allocated_plan).unwrap();
+        let mut second = copy
+            .try_clone_for_runtime_template(Some(&mut lease))
+            .unwrap();
+        assert_eq!(lease.remaining_bytes(), 0);
+        drop(lease);
+        assert!(second.merkle_storage_allocated());
+        budget.set_limit_bytes(0);
+        assert_eq!(second.root().unwrap(), source.root().unwrap());
+        // An unfunded copy of the deferred funded image still belongs to its
+        // pool: it holds no storage and admits it there on its first request.
+        budget.set_limit_bytes(usize::MAX);
+        let mut fresh =
+            Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap();
+        fresh.preload_input(1, &[0xc3; 40]).unwrap();
+        let mut unfunded = fresh.try_clone_for_runtime_template(None).unwrap();
+        assert!(!unfunded.merkle_storage_allocated());
+        let reserved = budget.reserved_bytes();
+        assert_eq!(unfunded.root().unwrap(), source.root().unwrap());
+        assert_eq!(
+            budget.reserved_bytes(),
+            reserved + tree_plan.requested_bytes()
+        );
+        drop((unfunded, fresh, second, copy, source));
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }

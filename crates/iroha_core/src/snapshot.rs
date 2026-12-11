@@ -1,5 +1,4 @@
 //! This module contains [`State`] snapshot actor service.
-#[cfg(test)]
 use crate::state::StateBlock;
 #[cfg(feature = "telemetry")]
 use crate::telemetry::StateTelemetry;
@@ -44,8 +43,15 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+pub(crate) mod checkpoint_capture;
+pub use checkpoint_capture::CheckpointDeferral;
+mod checkpoint_pending;
+pub(crate) mod checkpoint_store;
+pub mod checkpoints;
 mod errors;
 mod startup_recovery;
+/// Transfer retained checkpoint bytes with body-independent certified history.
+pub mod transfer;
 pub use startup_recovery::StartupRecovery;
 pub(crate) use startup_recovery::{StartupRecoveryPublisher, channel as startup_recovery_channel};
 
@@ -56,6 +62,7 @@ use errors::TryWriteError;
 mod state_snapshot_decode_error_tests {
     use super::*;
     use crate::state::deserialize::StateRestoreError;
+    use ivm_abi::error::VmDeferral;
 
     #[test]
     fn snapshot_reader_preserves_local_resource_errors_and_format_errors() {
@@ -64,11 +71,9 @@ mod state_snapshot_decode_error_tests {
             TryReadError::Serialization(json::Error::InvalidUtf8)
         ));
         assert!(matches!(
-            TryReadError::from(StateRestoreError::VmInitialization(
-                ivm::VMError::ExecutionDeferred(
-                    ivm::error::ExecutionDeferral::AllocationUnavailable
-                )
-            )),
+            TryReadError::from(StateRestoreError::VmInitialization(ivm::VMError::Deferred(
+                VmDeferral::ExecutionDeferred(ivm::error::ExecutionDeferral::AllocationUnavailable)
+            ))),
             TryReadError::StateVmInitialization(_)
         ));
         assert!(matches!(
@@ -104,6 +109,12 @@ pub(crate) enum SnapshotCaptureError {
     /// A stable runtime/World projection is malformed.
     #[error("invalid State snapshot runtime projection: {0}")]
     Runtime(#[source] Box<crate::state::LaneLifecycleError>),
+    /// The World cannot be written through its runtime selection.
+    #[error("cannot write the World through its runtime selection: {0}")]
+    Selection(String),
+    /// Checked checkpoint serialization refused its byte cap or allocation.
+    #[error("bounded checkpoint serialization failed: {0}")]
+    BoundedEncoding(norito::json::BoundedJsonError),
     /// Canonical snapshot encoding or projection was rejected.
     #[error("invalid canonical State snapshot encoding: {0}")]
     #[cfg(test)]
@@ -128,6 +139,10 @@ impl From<SnapshotCaptureError> for crate::state::MergeLedgerCommitError {
             SnapshotCaptureError::Runtime(error) => {
                 Self::StateView(crate::state::StateViewError::Runtime(*error))
             }
+            error @ (SnapshotCaptureError::Selection(_)
+            | SnapshotCaptureError::BoundedEncoding(_)) => {
+                Self::ExecutionStatePublication(error.to_string())
+            }
             #[cfg(test)]
             error @ SnapshotCaptureError::Encoding(_) => {
                 Self::ExecutionStatePublication(error.to_string())
@@ -145,6 +160,14 @@ impl From<SnapshotCaptureError> for crate::state::storage_transactions::Transact
                     crate::execution_attempt::ExecutionAttemptError::Deferred(reason),
                 ),
             )) => Self::ExecutionDeferred(reason),
+            SnapshotCaptureError::BoundedEncoding(
+                norito::json::BoundedJsonError::AllocationFailed,
+            ) => {
+                Self::ExecutionDeferred(ivm::error::ExecutionDeferral::AllocationUnavailable.into())
+            }
+            SnapshotCaptureError::BoundedEncoding(norito::json::BoundedJsonError::BodyTooLarge) => {
+                Self::ExecutionDeferred(ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into())
+            }
             SnapshotCaptureError::Runtime(error) => match *error {
                 crate::state::LaneLifecycleError::NposPolicy(
                     crate::execution_attempt::ExecutionAttemptError::Deferred(reason),
@@ -155,6 +178,7 @@ impl From<SnapshotCaptureError> for crate::state::storage_transactions::Transact
         }
     }
 }
+#[derive(Clone)]
 struct CapturedSnapshotIdentity {
     serialized_hash: Hash,
     native_tip: Option<crate::state::NativeExecutionTip>,
@@ -186,6 +210,25 @@ pub(crate) struct CapturedStateSnapshot {
     identity: CapturedSnapshotIdentity,
 }
 impl CapturedStateSnapshot {
+    /// Capture the exact finalized publication overlay, before any later block can replace it.
+    /// The caller owns the publication fence and has completed every deterministic tail write.
+    pub(crate) fn capture_finalized(
+        state: &StateBlock<'_>,
+        maximum: usize,
+    ) -> Result<Self, SnapshotCaptureError> {
+        let json = checkpoint_capture::encoding::finalized(state, maximum)?;
+        let identity = CapturedSnapshotIdentity {
+            serialized_hash: Hash::new(json.as_bytes()),
+            native_tip: *state.native_execution_tip.get(),
+            native_tip_undo: *state.native_execution_tip.original_undo(),
+            chain_id: state.chain_id.clone(),
+            network_id: state.network_id,
+            height: state.block_hashes().len(),
+            tip: state.block_hashes().last().copied(),
+            sccp_policy_hash: crate::state::sccp_genesis_policy_hash_v1(),
+        };
+        Ok(Self { json, identity })
+    }
     /// Capture once; a concurrent publication returns a typed retryable refusal.
     #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn capture(state: &State) -> Result<Self, SnapshotCaptureError> {
@@ -228,7 +271,7 @@ impl CapturedStateSnapshot {
         // TODO: Bound the serializer's allocation while preserving the exact JSON
         // encoding. The existing writer resource limits run after this allocation.
         let mut json = String::new();
-        serialize_state_snapshot(state, &view, &mut json);
+        serialize_state_snapshot(state, &view, &mut json)?;
         after_serialization();
         let after = state.state_view_generation();
         if generation != after || !after.is_multiple_of(2) {
@@ -285,7 +328,76 @@ fn serialize_runtime_predecessor(undo: &Option<SnapshotNexusRuntime>, out: &mut 
     mv::json::json_serialize_undo(undo, out);
 }
 
-fn serialize_state_snapshot(state: &State, view: &crate::state::StateView<'_>, out: &mut String) {
+/// Write `world` as the snapshot's `world` member: every top-level member, less those whose
+/// storage `selection` does not install, and every member of a nested owner, less those whose
+/// storage it does not install (`specs/live_runtime_upgrades.md` §5.5).
+///
+/// # Errors
+/// The uninstalled members cannot be resolved, or the written World or a nested owner with an
+/// uninstalled member is not one JSON object.
+fn serialize_world_through_selection(
+    world: &impl JsonSerialize,
+    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+    out: &mut String,
+) -> Result<(), SnapshotCaptureError> {
+    let omitted = crate::runtime::uninstalled_world_members(selection)
+        .map_err(SnapshotCaptureError::Selection)?;
+    if omitted.is_empty() {
+        world.json_serialize(out);
+        return Ok(());
+    }
+    let mut full = String::new();
+    world.json_serialize(&mut full);
+    write_object_without_members(&full, &omitted.members, out, &|key, raw, out| {
+        let nested = omitted.nested_in(key);
+        if nested.is_empty() {
+            out.push_str(raw);
+            Ok(())
+        } else {
+            write_object_without_members(raw, nested, out, &|_, raw, out| {
+                out.push_str(raw);
+                Ok(())
+            })
+        }
+    })
+}
+
+/// Write the JSON object `object` without its members named in `omitted`, each remaining value
+/// through `write_value`.
+///
+/// # Errors
+/// `object` is not exactly one JSON object, or `write_value` fails.
+fn write_object_without_members(
+    object: &str,
+    omitted: &[&'static str],
+    out: &mut String,
+    write_value: &dyn Fn(&str, &str, &mut String) -> Result<(), SnapshotCaptureError>,
+) -> Result<(), SnapshotCaptureError> {
+    let members = crate::state::deserialize::json_object_members(object)
+        .map_err(|error| SnapshotCaptureError::Selection(error.to_string()))?;
+    out.push('{');
+    let mut first = true;
+    for (key, raw) in members {
+        if omitted.contains(&key) {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        json::write_json_string(key, out);
+        out.push(':');
+        write_value(key, raw, out)?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn serialize_state_snapshot(
+    state: &State,
+    view: &crate::state::StateView<'_>,
+    out: &mut String,
+) -> Result<(), SnapshotCaptureError> {
     let block_hashes = &view.block_hashes;
     out.push('{');
     json::write_json_string("chain_id", out);
@@ -298,7 +410,11 @@ fn serialize_state_snapshot(state: &State, view: &crate::state::StateView<'_>, o
     out.push(',');
     json::write_json_string("world", out);
     out.push(':');
-    state.world.json_serialize(out);
+    serialize_world_through_selection(
+        &state.world,
+        crate::state::WorldReadOnly::runtime_selection(&view.world),
+        out,
+    )?;
     out.push(',');
     json::write_json_string("nexus_runtime", out);
     out.push(':');
@@ -356,6 +472,7 @@ fn serialize_state_snapshot(state: &State, view: &crate::state::StateView<'_>, o
     out.push(':');
     state.prev_commit_topology.json_serialize(out);
     out.push('}');
+    Ok(())
 }
 #[cfg(test)]
 fn serialize_staged_state_snapshot(state: &StateBlock<'_>, out: &mut String) {
@@ -372,7 +489,12 @@ fn serialize_staged_state_snapshot(state: &StateBlock<'_>, out: &mut String) {
     out.push(',');
     json::write_json_string("world", out);
     out.push(':');
-    world.json_serialize(out);
+    serialize_world_through_selection(
+        world,
+        crate::state::WorldReadOnly::runtime_selection(world),
+        out,
+    )
+    .expect("a staged World is written through its runtime selection");
     out.push(',');
     json::write_json_string("nexus_runtime", out);
     out.push(':');
@@ -447,9 +569,9 @@ const SNAPSHOT_FAST_MANIFEST_FILE_NAME: &str = "snapshot.fast.norito";
 /// Name of the Merkle metadata accompanying the snapshot file.
 const SNAPSHOT_MERKLE_FILE_NAME: &str = "snapshot.merkle.json";
 /// Directory containing immutable, digest-named complete generations.
-const SNAPSHOT_GENERATIONS_DIR_NAME: &str = "generations";
+pub(crate) const SNAPSHOT_GENERATIONS_DIR_NAME: &str = "generations";
 /// Atomically replaced canonical pointer to one immutable generation.
-const SNAPSHOT_CURRENT_FILE_NAME: &str = "current";
+pub(crate) const SNAPSHOT_CURRENT_FILE_NAME: &str = "current";
 const SNAPSHOT_DIGEST_MAX_BYTES: u64 = 65;
 const SNAPSHOT_CURRENT_MAX_BYTES: u64 = SNAPSHOT_DIGEST_MAX_BYTES;
 const SNAPSHOT_SIGNATURE_MAX_BYTES: u64 = 16 * 1024;
@@ -874,6 +996,8 @@ pub struct SnapshotMaker {
     read_buffer_budget: AllocationBudget,
     /// Original commit-evidence refusal retained until a snapshot is successfully published.
     commit_evidence_refusal: Option<crate::execution_attempt::ExecutionDeferred>,
+    /// Checkpoints of the root's committed policy (`checkpoint_store`).
+    checkpoints: checkpoint_store::MakerCheckpoints,
 }
 impl SnapshotMaker {
     /// Start supervised storage maintenance after successful startup recovery.
@@ -896,12 +1020,11 @@ impl SnapshotMaker {
                 },
                 move |startup_recovery, shutdown_signal| async move {
                     if let Some(mut maker) = snapshot_maker {
-                        Self::run_snapshot_loop(
-                            maker.create_every,
-                            startup_recovery,
-                            shutdown_signal,
-                            || maker.create_snapshot(),
-                        )
+                        let poll = maker.create_every.min(checkpoint_store::CHECKPOINT_POLL);
+                        let shutting_down = shutdown_signal.clone();
+                        Self::run_snapshot_loop(poll, startup_recovery, shutdown_signal, || {
+                            maker.tick(shutting_down.is_sent());
+                        })
                         .await;
                     } else {
                         let mut startup_recovery = startup_recovery;
@@ -1018,6 +1141,9 @@ impl SnapshotMaker {
     /// snapshot; all writer generation-validation reads share that finite pool.
     /// The first tick publishes the recovered state even when no new block has
     /// arrived: constructing a writer does not establish an existing publication.
+    /// Construct before native startup replay: its synchronous owner pumps mandatory
+    /// checkpoint images through the bounded queue. The same maker then reaches the live
+    /// maintenance child, whose rolling writes and retention wait for successful recovery.
     /// Might return [`None`] if the configuration is not suitable for _making_ snapshots.
     pub fn from_config(
         config: &Config,
@@ -1026,6 +1152,12 @@ impl SnapshotMaker {
         read_buffer_budget: AllocationBudget,
     ) -> Option<Self> {
         if let Mode::ReadWrite = config.mode {
+            let mut checkpoints = checkpoint_store::MakerCheckpoints::default();
+            checkpoints.receiver = Some(
+                state
+                    .runtime_checkpoint_capture
+                    .arm(config.max_payload_bytes),
+            );
             Some(Self {
                 state,
                 create_every: config.create_every_ms.get(),
@@ -1037,9 +1169,17 @@ impl SnapshotMaker {
                 resource_policy: config.resources,
                 read_buffer_budget,
                 commit_evidence_refusal: None,
+                checkpoints,
             })
         } else {
             None
+        }
+    }
+}
+impl Drop for SnapshotMaker {
+    fn drop(&mut self) {
+        if self.checkpoints.receiver.is_some() {
+            self.state.runtime_checkpoint_capture.stop();
         }
     }
 }
@@ -1465,8 +1605,10 @@ fn verify_signature_hex(
     let signature = match algorithm {
         Algorithm::Ed25519 => iroha_crypto::ed25519_parse_signature(&signature_bytes)
             .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?,
-        Algorithm::MlDsa => iroha_crypto::mldsa65_parse_signature(&signature_bytes)
-            .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?,
+        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
+            iroha_crypto::mldsa_parse_signature(suite, &signature_bytes)
+                .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?
+        }
         _ => Signature::try_from_bytes(&signature_bytes)
             .map_err(|_| TryReadError::SignatureMalformed(signature_hex.to_owned()))?,
     };
@@ -1530,12 +1672,20 @@ struct SnapshotGenerationBytes {
     fast_manifest: Vec<u8>,
     merkle: Vec<u8>,
 }
+/// Explicit immutable storage locations; never inferred from payload layouts or aliases.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SnapshotLocation {
+    Generation(String),
+    Checkpoint { name: String, digest: String },
+    PendingCheckpoint { name: String, digest: String },
+}
 struct BoundSnapshotGeneration {
     store_dir: PathBuf,
     store_dir_identity: StableSnapshotFileIdentity,
     generations_dir: PathBuf,
     generations_dir_identity: StableSnapshotFileIdentity,
-    pointer: BoundSnapshotFile,
+    pointer: Option<BoundSnapshotFile>,
+    checkpoint_identity: Option<(u64, u64)>,
     snapshot_directory: PathBuf,
     snapshot_identity: StableSnapshotFileIdentity,
     payload: BoundSnapshotFile,
@@ -1635,8 +1785,9 @@ fn bind_current_snapshot_generation_emergency_fast(
 ) -> Result<BoundSnapshotGeneration, TryReadError> {
     bind_snapshot_generation_with_mode(store_dir, payload_limit, merkle_chunk_size, true, None)
 }
-/// Bind the generation the current pointer names, or the explicitly `named` older generation.
-/// The pointer stays bound either way, so a concurrent publication is detected.
+/// Bind the current generation or an explicitly named immutable generation.
+/// Strict recovery can name a durable checkpoint before the first rolling pointer exists;
+/// the pointer's observed presence or absence remains bound against concurrent publication.
 fn bind_snapshot_generation_with_mode(
     store_dir: &Path,
     payload_limit: u64,
@@ -1644,21 +1795,73 @@ fn bind_snapshot_generation_with_mode(
     emergency_fast: bool,
     named: Option<&str>,
 ) -> Result<BoundSnapshotGeneration, TryReadError> {
+    let location = named.map(|name| SnapshotLocation::Generation(name.to_owned()));
+    bind_snapshot_location_with_mode(
+        store_dir,
+        payload_limit,
+        merkle_chunk_size,
+        emergency_fast,
+        location.as_ref(),
+    )
+}
+
+fn bind_snapshot_location_with_mode(
+    store_dir: &Path,
+    payload_limit: u64,
+    merkle_chunk_size: NonZeroUsize,
+    emergency_fast: bool,
+    location: Option<&SnapshotLocation>,
+) -> Result<BoundSnapshotGeneration, TryReadError> {
     let store_dir_identity = direct_snapshot_directory_identity(store_dir)?;
     let pointer_path = store_dir.join(SNAPSHOT_CURRENT_FILE_NAME);
-    let Some((pointer, pointer_bytes)) =
-        bind_snapshot_file(&pointer_path, SNAPSHOT_CURRENT_MAX_BYTES)?
-    else {
-        // An owned snapshot root exists before its first publication (including
-        // after a public reset). Without a committed pointer there is no snapshot;
-        // the writer has not necessarily created the generations directory yet.
-        return Err(TryReadError::NotFound);
+    let bound_pointer = bind_snapshot_file(&pointer_path, SNAPSHOT_CURRENT_MAX_BYTES)?;
+    let (pointer, pointer_bytes, current) = match bound_pointer {
+        Some((pointer, bytes)) => {
+            let current = parse_snapshot_current_pointer(&bytes, &pointer_path)?;
+            (Some(pointer), Some(bytes), Some(current))
+        }
+        None if location.is_some() && !emergency_fast => (None, None, None),
+        None => return Err(TryReadError::NotFound),
     };
-    let generations_dir = store_dir.join(SNAPSHOT_GENERATIONS_DIR_NAME);
+    let selected = location
+        .cloned()
+        .unwrap_or_else(|| SnapshotLocation::Generation(current.expect("current generation")));
+    let (generations_dir, entry_name, digest_hex, checkpoint_identity) = match selected {
+        SnapshotLocation::Generation(digest) => (
+            store_dir.join(SNAPSHOT_GENERATIONS_DIR_NAME),
+            digest.clone(),
+            digest,
+            None,
+        ),
+        SnapshotLocation::Checkpoint { name, digest }
+        | SnapshotLocation::PendingCheckpoint { name, digest } => {
+            let pending = matches!(location, Some(SnapshotLocation::PendingCheckpoint { .. }));
+            let identity = checkpoint_store::parse_entry_name(&name).ok_or_else(|| {
+                TryReadError::SnapshotGenerationInvalid {
+                    path: store_dir.to_path_buf(),
+                    reason: "checkpoint name is not canonical".to_owned(),
+                }
+            })?;
+            (
+                if pending {
+                    store_dir.join(checkpoint_pending::DIRECTORY)
+                } else {
+                    checkpoint_store::checkpoints_dir(store_dir)
+                },
+                name,
+                digest,
+                Some(identity),
+            )
+        }
+    };
     let generations_dir_identity = direct_snapshot_directory_identity(&generations_dir)?;
-    let current = parse_snapshot_current_pointer(&pointer_bytes, &pointer_path)?;
-    let digest_hex = named.map_or(current, str::to_owned);
-    let snapshot_directory = generations_dir.join(&digest_hex);
+    if !canonical_snapshot_digest_name(&digest_hex) {
+        return Err(TryReadError::SnapshotGenerationInvalid {
+            path: generations_dir,
+            reason: "generation name is not a canonical SHA-256 digest".to_owned(),
+        });
+    }
+    let snapshot_directory = generations_dir.join(entry_name);
     let snapshot_identity = direct_snapshot_directory_identity(&snapshot_directory)?;
     if !snapshot_generation_has_exact_artifact_inventory(&snapshot_directory)? {
         return Err(TryReadError::SnapshotGenerationInvalid {
@@ -1682,13 +1885,13 @@ fn bind_snapshot_generation_with_mode(
         &snapshot_directory.join(SNAPSHOT_DIGEST_FILE_NAME),
         SNAPSHOT_DIGEST_MAX_BYTES,
     )?;
-    if named.is_none() && digest_bytes != pointer_bytes {
+    if location.is_none() && Some(digest_bytes.as_slice()) != pointer_bytes.as_deref() {
         return Err(TryReadError::SnapshotGenerationInvalid {
             path: digest.path.clone(),
             reason: "generation digest differs from the canonical current pointer".to_owned(),
         });
     }
-    if named.is_some() && digest_bytes != format!("{digest_hex}\n").as_bytes() {
+    if location.is_some() && digest_bytes != format!("{digest_hex}\n").as_bytes() {
         return Err(TryReadError::SnapshotGenerationInvalid {
             path: digest.path.clone(),
             reason: "generation digest differs from its generation name".to_owned(),
@@ -1725,6 +1928,7 @@ fn bind_snapshot_generation_with_mode(
         generations_dir,
         generations_dir_identity,
         pointer,
+        checkpoint_identity,
         snapshot_directory,
         snapshot_identity,
         payload: payload.clone(),
@@ -1738,8 +1942,19 @@ fn bind_snapshot_generation_with_mode(
     })
 }
 impl BoundSnapshotGeneration {
+    fn verify_pointer_unchanged(&self) -> Result<(), TryReadError> {
+        if let Some(pointer) = &self.pointer {
+            return verify_bound_snapshot_file(pointer);
+        }
+        let path = self.store_dir.join(SNAPSHOT_CURRENT_FILE_NAME);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(TryReadError::IO(error, path)),
+            Ok(_) => Err(TryReadError::SnapshotBindingChanged(path)),
+        }
+    }
     fn verify_selection_unchanged(&self) -> Result<(), TryReadError> {
-        verify_bound_snapshot_file(&self.pointer)?;
+        self.verify_pointer_unchanged()?;
         self.verify_generation_unchanged()
     }
     fn verify_generation_unchanged(&self) -> Result<(), TryReadError> {
@@ -1762,7 +1977,7 @@ impl BoundSnapshotGeneration {
     }
 
     fn verify_emergency_fast_selection_unchanged(&self) -> Result<(), TryReadError> {
-        verify_bound_snapshot_file(&self.pointer)?;
+        self.verify_pointer_unchanged()?;
         if direct_snapshot_directory_identity(&self.store_dir)? != self.store_dir_identity
             || direct_snapshot_directory_identity(&self.generations_dir)?
                 != self.generations_dir_identity
@@ -1819,6 +2034,13 @@ struct SnapshotJsonBudgetScanner<'a> {
 enum SnapshotJsonContext {
     Root,
     World,
+    ByteStorage(SnapshotByteValue),
+    ByteEntries(SnapshotByteValue),
+    ByteUndoEntries(SnapshotByteValue),
+    BytePresentUndo(SnapshotByteValue),
+    ByteArray,
+    Byte,
+    ContentChunk,
     ElectionsStorage,
     ElectionEntries,
     ElectionUndoEntries,
@@ -1828,6 +2050,21 @@ enum SnapshotJsonContext {
     ElectionAcceptedBallot,
     ElectionDigest,
     Other,
+}
+/// Only these typed World values contain discounted byte arrays. Never infer a
+/// byte vector from its contents: arbitrary JSON arrays can own expensive nodes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SnapshotByteValue {
+    Raw,
+    ContentChunk,
+}
+impl SnapshotByteValue {
+    fn context(self) -> SnapshotJsonContext {
+        match self {
+            Self::Raw => SnapshotJsonContext::ByteArray,
+            Self::ContentChunk => SnapshotJsonContext::ContentChunk,
+        }
+    }
 }
 impl<'a> SnapshotJsonBudgetScanner<'a> {
     fn new(input: &'a str, policy: SnapshotResourcePolicy) -> Self {
@@ -1872,6 +2109,15 @@ impl<'a> SnapshotJsonBudgetScanner<'a> {
             )));
         }
         let token = self.peek();
+        if context == SnapshotJsonContext::Byte {
+            return self.parse_byte();
+        }
+        if (context == SnapshotJsonContext::ByteArray && token != Some(b'['))
+            || (matches!(context, SnapshotJsonContext::BytePresentUndo(_))
+                && !matches!(token, Some(b'{' | b'n')))
+        {
+            return Err(TryReadError::NonCanonicalSnapshotPayload);
+        }
         if (context == SnapshotJsonContext::ElectionPresentUndo
             && !matches!(token, Some(b'{' | b'n')))
             || (context == SnapshotJsonContext::ElectionAcceptedBallots && token != Some(b'['))
@@ -1910,7 +2156,8 @@ impl<'a> SnapshotJsonBudgetScanner<'a> {
     ) -> Result<(), TryReadError> {
         self.consume_byte(b'{')?;
         let exact_ballot_entry = context == SnapshotJsonContext::ElectionAcceptedBallot;
-        let exact_present_undo = context == SnapshotJsonContext::ElectionPresentUndo;
+        let exact_present_undo = context == SnapshotJsonContext::ElectionPresentUndo
+            || matches!(context, SnapshotJsonContext::BytePresentUndo(_));
         let mut present_undo_fields = 0_u8;
         let mut ballot_entry_fields = 0_u8;
         if self.peek() == Some(b'}') {
@@ -1953,6 +2200,25 @@ impl<'a> SnapshotJsonBudgetScanner<'a> {
             let value_start = self.cursor;
             let child_context = match (context, key.raw) {
                 (SnapshotJsonContext::Root, "world") => SnapshotJsonContext::World,
+                (
+                    SnapshotJsonContext::World,
+                    "contract_code" | "contract_code_upload_chunks" | "smart_contract_state",
+                ) => SnapshotJsonContext::ByteStorage(SnapshotByteValue::Raw),
+                (SnapshotJsonContext::World, "content_chunks") => {
+                    SnapshotJsonContext::ByteStorage(SnapshotByteValue::ContentChunk)
+                }
+                (SnapshotJsonContext::ByteStorage(value), "blocks") => {
+                    SnapshotJsonContext::ByteEntries(value)
+                }
+                (SnapshotJsonContext::ByteStorage(value), "revert") => {
+                    SnapshotJsonContext::ByteUndoEntries(value)
+                }
+                (SnapshotJsonContext::ByteEntries(value), _)
+                | (SnapshotJsonContext::BytePresentUndo(value), "value") => value.context(),
+                (SnapshotJsonContext::ByteUndoEntries(value), _) => {
+                    SnapshotJsonContext::BytePresentUndo(value)
+                }
+                (SnapshotJsonContext::ContentChunk, "data") => SnapshotJsonContext::ByteArray,
                 (SnapshotJsonContext::World, "elections") => SnapshotJsonContext::ElectionsStorage,
                 (SnapshotJsonContext::ElectionsStorage, "blocks") => {
                     SnapshotJsonContext::ElectionEntries
@@ -2021,6 +2287,7 @@ impl<'a> SnapshotJsonBudgetScanner<'a> {
             _ => None,
         };
         let child_context = match context {
+            SnapshotJsonContext::ByteArray => SnapshotJsonContext::Byte,
             SnapshotJsonContext::ElectionAcceptedBallots => {
                 SnapshotJsonContext::ElectionAcceptedBallot
             }
@@ -2044,7 +2311,15 @@ impl<'a> SnapshotJsonBudgetScanner<'a> {
                     self.policy.max_blob_bytes
                 )));
             }
-            self.charge_item()?;
+            if context == SnapshotJsonContext::ByteArray {
+                // Vec<u8> is decoded directly with an exact preflight reservation,
+                // without a Value per byte. Allow three bytes for each payload byte
+                // (backing plus conservative copy/growth headroom). The surrounding
+                // field/entry still pays the ordinary collection-node charge.
+                self.charge_transient(3)?;
+            } else {
+                self.charge_item()?;
+            }
             self.parse_value(depth.saturating_add(1), false, child_context)?;
             match self.peek() {
                 Some(b',') => self.cursor += 1,
@@ -2171,6 +2446,24 @@ impl<'a> SnapshotJsonBudgetScanner<'a> {
             }
         }
     }
+    fn parse_byte(&mut self) -> Result<(), TryReadError> {
+        let start = self.cursor;
+        let mut value = 0_u16;
+        while let Some(digit @ b'0'..=b'9') = self.peek() {
+            // At most three digits; rejecting here also bounds arithmetic and work.
+            if self.cursor - start == 3
+                || (self.cursor > start && self.input.as_bytes()[start] == b'0')
+            {
+                return Err(TryReadError::NonCanonicalSnapshotPayload);
+            }
+            value = value * 10 + u16::from(digit - b'0');
+            self.cursor += 1;
+        }
+        if self.cursor == start || value > u16::from(u8::MAX) {
+            return Err(TryReadError::NonCanonicalSnapshotPayload);
+        }
+        Ok(())
+    }
     fn parse_number(&mut self) -> Result<(), TryReadError> {
         let start = self.cursor;
         let mut parser = json::Parser::new_at(self.input, start);
@@ -2215,6 +2508,11 @@ impl<'a> SnapshotJsonBudgetScanner<'a> {
             return Ok(());
         }
         let additional = bytes - self.largest_typed_field_bytes;
+        // Typed canonical comparison builds one field-sized String. Include
+        // geometric capacity and the old allocation during its final growth.
+        let additional = additional.checked_mul(3).ok_or_else(|| {
+            TryReadError::SnapshotResourceLimit("snapshot typed field budget overflowed".to_owned())
+        })?;
         self.charge_transient(additional)?;
         self.largest_typed_field_bytes = bytes;
         Ok(())
@@ -2815,72 +3113,162 @@ fn require_certified_successor(
 
 /// Signed generations of this chain whose World the next Kura block certifies, newest first.
 struct RestorableGenerations {
-    /// Eligible generation names: this chain and network, and an empty State or a committed
+    /// Eligible typed locations: this chain and network, and an empty State or a committed
     /// height below the Kura tip.
-    names: Vec<String>,
-    /// Signed height of the current generation when it is not eligible: the snapshot at the
-    /// Kura tip, or one above it after Kura lost its tail.
+    names: Vec<SnapshotLocation>,
+    /// Signed height of the current generation when ineligible, or the newest unpointed
+    /// generation when no rolling pointer exists: at the Kura tip or above a lost tail.
     current_height: Option<u64>,
 }
 
 /// Select restore candidates from each generation's bounded signed recovery manifest, without
 /// reading any payload; the bundle reader then binds and authenticates a candidate in full.
-/// `None` means no snapshot was ever published. Unreadable, unsigned or foreign older
-/// generations are skipped, never repaired or removed.
+/// The first checkpoint may be durable before any rolling pointer. `None` means no signed
+/// generation of this chain was found. Unreadable, unsigned or foreign older generations
+/// are skipped, never repaired or removed.
+///
+/// A generation below `history_boundary` is not a candidate: blocks at or below the boundary
+/// are never re-executed, so no State below it can catch up
+/// (`specs/live_runtime_upgrades.md` §7.3, §13).
 fn restorable_snapshot_generations(
     store_dir: &Path,
     block_count: usize,
+    history_boundary: u64,
     verification_key: &PublicKey,
     expected_chain_id: &ChainId,
     expected_network_id: NetworkId,
 ) -> Result<Option<RestorableGenerations>, TryReadError> {
+    let store_identity = direct_snapshot_directory_identity(store_dir)?;
     let pointer_path = store_dir.join(SNAPSHOT_CURRENT_FILE_NAME);
-    let Some((_, pointer_bytes)) = bind_snapshot_file(&pointer_path, SNAPSHOT_CURRENT_MAX_BYTES)?
-    else {
-        return Ok(None);
-    };
-    let current = parse_snapshot_current_pointer(&pointer_bytes, &pointer_path)?;
-    let generations_dir = store_dir.join(SNAPSHOT_GENERATIONS_DIR_NAME);
-    let entries = std::fs::read_dir(&generations_dir)
-        .map_err(|error| TryReadError::IO(error, generations_dir.clone()))?;
+    let pointer = bind_snapshot_file(&pointer_path, SNAPSHOT_CURRENT_MAX_BYTES)?;
+    let current = pointer
+        .as_ref()
+        .map(|(_, bytes)| parse_snapshot_current_pointer(bytes, &pointer_path))
+        .transpose()?;
     let mut eligible = Vec::new();
     let mut current_height = None;
     let mut current_settled = false;
-    for (scanned, entry) in entries.enumerate() {
-        if scanned == SNAPSHOT_GENERATION_GC_MAX_ENTRIES {
-            return Err(TryReadError::SnapshotGenerationInvalid {
-                path: generations_dir,
-                reason: "generation entry count exceeds the hard scan bound".to_owned(),
-            });
-        }
-        let entry = entry.map_err(|error| TryReadError::IO(error, generations_dir.clone()))?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
+    let mut signed_generation_found = false;
+    let mut scanned = 0;
+    let mut containers = Vec::new();
+    // Pending slots are a distinct bounded spool, never aliases for retained authority.
+    checkpoint_pending::entries(store_dir)
+        .map_err(|error| TryReadError::IO(error, store_dir.join(checkpoint_pending::DIRECTORY)))?;
+    for (checkpoints, pending, directory) in [
+        (false, false, store_dir.join(SNAPSHOT_GENERATIONS_DIR_NAME)),
+        (true, false, checkpoint_store::checkpoints_dir(store_dir)),
+        (true, true, store_dir.join(checkpoint_pending::DIRECTORY)),
+    ] {
+        let identity = match direct_snapshot_directory_identity(&directory) {
+            Ok(identity) => identity,
+            Err(TryReadError::IO(error, _))
+                if (checkpoints || current.is_none())
+                    && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
         };
-        if !canonical_snapshot_digest_name(&name) {
-            continue;
+        let entries = std::fs::read_dir(&directory)
+            .map_err(|error| TryReadError::IO(error, directory.clone()))?;
+        for entry in entries {
+            if scanned == SNAPSHOT_GENERATION_GC_MAX_ENTRIES {
+                return Err(TryReadError::SnapshotGenerationInvalid {
+                    path: directory,
+                    reason: "snapshot candidate entry count exceeds the hard scan bound".to_owned(),
+                });
+            }
+            scanned += 1;
+            let entry = entry.map_err(|error| TryReadError::IO(error, directory.clone()))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let checkpoint_height = checkpoints
+                .then(|| checkpoint_store::parse_entry_name(&name))
+                .flatten();
+            if (checkpoints && checkpoint_height.is_none())
+                || (!checkpoints && !canonical_snapshot_digest_name(&name))
+                || direct_snapshot_directory_identity(&entry.path()).is_err()
+            {
+                continue;
+            }
+            let Some(manifest) = signed_generation_manifest(&entry.path(), verification_key) else {
+                if pending {
+                    return Err(TryReadError::SnapshotGenerationInvalid {
+                        path: entry.path(),
+                        reason: "pending checkpoint signed manifest is invalid".to_owned(),
+                    });
+                }
+                continue;
+            };
+            if manifest.chain_id != *expected_chain_id
+                || manifest.network_id != expected_network_id
+                || checkpoint_height.is_some_and(|(height, _)| height != manifest.committed_height)
+            {
+                continue;
+            }
+            let location = if checkpoints {
+                let path = entry.path().join(SNAPSHOT_DIGEST_FILE_NAME);
+                let Ok((_, bytes)) = bind_required_snapshot_file(&path, SNAPSHOT_DIGEST_MAX_BYTES)
+                else {
+                    continue;
+                };
+                let Ok(digest) = parse_snapshot_current_pointer(&bytes, &path) else {
+                    continue;
+                };
+                if pending {
+                    SnapshotLocation::PendingCheckpoint {
+                        name: name.clone(),
+                        digest,
+                    }
+                } else {
+                    SnapshotLocation::Checkpoint {
+                        name: name.clone(),
+                        digest,
+                    }
+                }
+            } else {
+                SnapshotLocation::Generation(name.clone())
+            };
+            signed_generation_found = true;
+            let height = manifest.committed_height;
+            let is_current = !checkpoints && current.as_ref() == Some(&name);
+            current_settled |= is_current;
+            if height < history_boundary {
+                continue;
+            }
+            // Empty State needs no certificate; a positive height needs its successor.
+            if height == 0 || u64::try_from(block_count).is_ok_and(|count| height < count) {
+                eligible.push((height, is_current, location));
+            } else if is_current || current.is_none() {
+                current_height = current_height.max(Some(height));
+            }
         }
-        let Some(manifest) = signed_generation_manifest(&entry.path(), verification_key) else {
-            continue;
-        };
-        if manifest.chain_id != *expected_chain_id || manifest.network_id != expected_network_id {
-            continue;
+        containers.push((directory, identity));
+    }
+    if direct_snapshot_directory_identity(store_dir)? != store_identity {
+        return Err(TryReadError::SnapshotBindingChanged(
+            store_dir.to_path_buf(),
+        ));
+    }
+    for (directory, identity) in containers {
+        if direct_snapshot_directory_identity(&directory)? != identity {
+            return Err(TryReadError::SnapshotBindingChanged(directory));
         }
-        let height = manifest.committed_height;
-        let is_current = name == current;
-        current_settled |= is_current;
-        // An empty State needs no certificate; a positive height needs its successor in Kura.
-        if height == 0 || u64::try_from(block_count).is_ok_and(|count| height < count) {
-            eligible.push((height, is_current, name));
-        } else if is_current {
-            current_height = Some(height);
-        }
+    }
+    if let Some((pointer, _)) = &pointer {
+        verify_bound_snapshot_file(pointer)?;
+    }
+    if current.is_none() && !signed_generation_found {
+        return Ok(None);
     }
     // Newest first; at an equal height the current generation, then by name.
     eligible.sort_unstable_by(|left, right| right.cmp(left));
     // A current generation that no signed manifest of this chain settles (missing, unsigned,
     // unreadable or foreign) is read first, so restore reports exactly why it is unusable.
-    let unsettled = (!current_settled).then_some(current);
+    let unsettled = current
+        .filter(|_| !current_settled)
+        .map(SnapshotLocation::Generation);
     Ok(Some(RestorableGenerations {
         names: unsettled
             .into_iter()
@@ -2918,11 +3306,18 @@ fn signed_generation_manifest(
     Some(decoded)
 }
 
+#[derive(Clone, Copy)]
+enum SnapshotRestorePurpose {
+    Startup,
+    CheckpointReconciliation,
+}
+
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 fn try_read_snapshot_bundle<F>(
     execution_budget: &AllocationBudget,
     generation: &BoundSnapshotGeneration,
+    purpose: SnapshotRestorePurpose,
     kura: &Arc<Kura>,
     lane_manifests: &LaneManifestRegistryHandle,
     configured_nexus: &iroha_config::parameters::actual::Nexus,
@@ -2946,6 +3341,15 @@ where
         .join(SNAPSHOT_FAST_MANIFEST_FILE_NAME);
     let fast_manifest =
         decode_emergency_fast_manifest(&generation.bytes.fast_manifest, &manifest_path)?;
+    if generation
+        .checkpoint_identity
+        .is_some_and(|(height, _)| height != fast_manifest.committed_height)
+    {
+        return Err(TryReadError::SnapshotGenerationInvalid {
+            path: generation.snapshot_directory.clone(),
+            reason: "signed checkpoint height differs from its directory".to_owned(),
+        });
+    }
     if fast_manifest.payload_len != generation.payload.len {
         return Err(TryReadError::SnapshotGenerationInvalid {
             path: manifest_path,
@@ -3099,8 +3503,16 @@ where
         #[cfg(feature = "telemetry")]
         telemetry,
     };
-    let decoded_state =
-        seed.into_state_from_json_str_with_configured_nexus(input, configured_nexus.clone());
+    let decoded_state = match purpose {
+        SnapshotRestorePurpose::Startup => {
+            seed.into_state_from_json_str_with_configured_nexus(input, configured_nexus.clone())
+        }
+        SnapshotRestorePurpose::CheckpointReconciliation => seed
+            .into_state_from_json_str_with_configured_nexus_without_durable_recovery(
+                input,
+                configured_nexus.clone(),
+            ),
+    };
     let mut state = decoded_state.map_err(|err| {
         iroha_logger::warn!(
             ?err,
@@ -3120,6 +3532,14 @@ where
             "snapshot height exceeds the canonical u64 height domain".to_owned(),
         )
     })?;
+    if let Some(boundary) = kura.history_boundary()
+        && snapshot_height_u64 < boundary.height
+    {
+        return Err(TryReadError::InvalidSnapshotBoundary(format!(
+            "snapshot height {snapshot_height_u64} is below durable runtime history boundary {}",
+            boundary.height,
+        )));
+    }
     if fast_manifest.chain_id != *state.chain_id_ref()
         || fast_manifest.network_id != *state.network_id_ref()
         || fast_manifest.committed_height != snapshot_height_u64
@@ -3157,6 +3577,17 @@ where
     generation.verify_selection_unchanged()?;
     let hash_reconcile_started_at = Instant::now();
     reconcile_snapshot_hash_height_with_kura(&snapshot_hashes, block_count, kura)?;
+    if let Some((height, committed_ms)) = generation.checkpoint_identity {
+        let native_tip = *state.view().native_execution_tip.get();
+        if !native_tip
+            .is_some_and(|tip| tip.height() == height && tip.creation_time_ms() == committed_ms)
+        {
+            return Err(TryReadError::SnapshotGenerationInvalid {
+                path: generation.snapshot_directory.clone(),
+                reason: "checkpoint directory differs from the restored native tip".to_owned(),
+            });
+        }
+    }
     iroha_logger::info!(
         snapshot_height,
         kura_height = block_count,
@@ -3224,7 +3655,8 @@ pub fn try_read_snapshot(
 /// The caller supplies the original execution pool before State exists; restore
 /// and its subsequent runtime caches retain that exact owner.
 ///
-/// Signatures are required unconditionally. A positive-height World requires original replay.
+/// Signatures are required unconditionally. A positive-height snapshot requires a certified
+/// complete-State root; World-only snapshots require original replay instead.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_pass_by_value)]
@@ -3233,8 +3665,9 @@ pub fn try_read_snapshot(
 /// Returns a typed error for missing or unreadable artifacts, changed file
 /// bindings, invalid canonical payload/signature/Merkle or chain identity,
 /// inconsistent State/Kura history, or failed State/ZK initialization. Positive
-/// height requires original execution replay; local allocation and execution
-/// refusals retain their original categories.
+/// height without a complete-State commitment requires original execution replay. Keyed
+/// snapshots remain claims until node preparation authenticates their complete State;
+/// local allocation and execution refusals retain their original categories.
 pub fn try_read_snapshot_with_limits(
     execution_budget: &AllocationBudget,
     store_dir: impl AsRef<Path>,
@@ -3327,6 +3760,7 @@ where
             let outcome = try_read_snapshot_bundle(
                 execution_budget,
                 &generation,
+                SnapshotRestorePurpose::Startup,
                 kura,
                 lane_manifests,
                 configured_nexus,
@@ -3349,6 +3783,8 @@ where
         let Some(restorable) = restorable_snapshot_generations(
             store_dir,
             block_count,
+            kura.history_boundary()
+                .map_or(0, |checkpoint| checkpoint.height),
             verification_key,
             expected_chain_id,
             *expected_network_id,
@@ -3369,18 +3805,19 @@ where
         }
         let live_query_store = live_query_store_lazy();
         let mut first_failure = None;
-        for name in &restorable.names {
-            let read = bind_snapshot_generation_with_mode(
+        for location in &restorable.names {
+            let read = bind_snapshot_location_with_mode(
                 store_dir,
                 payload_limit,
                 merkle_chunk_size,
                 false,
-                Some(name),
+                Some(location),
             )
             .and_then(|generation| {
                 let outcome = try_read_snapshot_bundle(
                     execution_budget,
                     &generation,
+                    SnapshotRestorePurpose::Startup,
                     kura,
                     lane_manifests,
                     configured_nexus,
@@ -3405,7 +3842,7 @@ where
                 Err(error) if error.halts_restore() => return Err(error),
                 Err(error) => {
                     iroha_logger::warn!(
-                        generation = %name,
+                        ?location,
                         %error,
                         "Skipping an unusable snapshot generation"
                     );
@@ -3414,6 +3851,14 @@ where
             }
         }
         Err(first_failure.unwrap_or_else(|| {
+            if let Some(boundary) = kura.history_boundary()
+                && restorable.current_height.is_none_or(|height| height < boundary.height)
+            {
+                return TryReadError::InvalidSnapshotBoundary(format!(
+                    "no authenticated snapshot is available at or above durable runtime history boundary {}",
+                    boundary.height,
+                ));
+            }
             restorable.current_height.map_or_else(
                 || TryReadError::SnapshotGenerationInvalid {
                     path: store_dir.join(SNAPSHOT_GENERATIONS_DIR_NAME),
@@ -4665,6 +5110,7 @@ fn try_write_snapshot_with_limit_and_policy(
                     &(captured.json.into_bytes()),
                     captured.identity,
                     read_buffer_budget,
+                    true,
                 )
             })
         })
@@ -4702,6 +5148,7 @@ fn try_write_snapshot_payload_with_limit(
             snapshot_bytes,
             captured.identity,
             read_buffer_budget,
+            true,
         )
         .map(|_| ())
     })
@@ -4718,6 +5165,7 @@ fn try_write_snapshot_payload_with_limit_locked(
     snapshot_bytes: &[u8],
     identity: CapturedSnapshotIdentity,
     read_buffer_budget: &AllocationBudget,
+    publish_current: bool,
 ) -> Result<CapturedSnapshotIdentity, TryWriteError> {
     identity.validate_bytes(snapshot_bytes)?;
     ensure_snapshot_identity_is_backed_by_kura(state, &identity)?;
@@ -4819,15 +5267,17 @@ fn try_write_snapshot_payload_with_limit_locked(
         merkle_limit,
         signing_key.public_key(),
     )?;
-    publish_snapshot_current_pointer(
-        store_dir,
-        directory_identity,
-        &generation,
-        max_payload_bytes,
-        merkle_chunk_size,
-        signing_key.public_key(),
-        read_buffer_budget,
-    )?;
+    if publish_current {
+        publish_snapshot_current_pointer(
+            store_dir,
+            directory_identity,
+            &generation,
+            max_payload_bytes,
+            merkle_chunk_size,
+            signing_key.public_key(),
+            read_buffer_budget,
+        )?;
+    }
     // TODO(S6/S9): native execution-owned checkpoint compaction must authenticate
     // the close frontier and retained replay roots. Durable snapshot publication
     // alone does not authorize physical lane storage deletion.
@@ -4835,7 +5285,7 @@ fn try_write_snapshot_payload_with_limit_locked(
 }
 
 #[cfg(test)]
-fn try_write_snapshot(
+pub(crate) fn try_write_snapshot(
     state: &State,
     store_dir: impl AsRef<Path>,
     signing_key: &KeyPair,
@@ -4892,6 +5342,47 @@ fn ensure_snapshot_commit_evidence(
             "snapshot height/hash differs from its original native execution".into(),
         ));
     }
+    if state.kura().checkpoint_prefix_height() == Some(checkpoint.height) {
+        let portable = state
+            .kura()
+            .walk_checkpoint_prefix(
+                &identity.chain_id,
+                identity.network_id,
+                &checkpoint.block_hashes,
+                &mut |_| Ok(()),
+            )
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Rejected(original) => {
+                    failure(original.to_string())
+                }
+                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                    TryWriteError::CommitEvidenceResourceDeferred {
+                        height: checkpoint.height,
+                        reason,
+                    }
+                }
+            })?
+            .ok_or_else(|| failure("original portable checkpoint disappeared".into()))?;
+        let original = portable.checkpoint();
+        if (
+            original.header().hash(),
+            original.core_hash(),
+            original.result(),
+            original.root_scope(),
+        ) != (
+            tip.iroha_hash(),
+            tip.core_hash(),
+            tip.result(),
+            tip.root_scope(),
+        ) {
+            return Err(failure(
+                "portable certificate differs from captured execution".into(),
+            ));
+        }
+        // A local snapshot signature remains byte custody; complete State authentication and
+        // actual H+1 replay are still mandatory before a joining node becomes ready.
+        return Ok(());
+    }
     let attempt_failure = |error: crate::execution_attempt::ExecutionAttemptError<
         crate::sumeragi::certified_chain::ChainReadError,
     >| match error {
@@ -4927,11 +5418,10 @@ fn ensure_snapshot_commit_evidence(
         ));
     }
     // The signed bytes are a local cache of one original State generation; a local signature
-    // authenticates bytes, not execution. R binds the complete World state (the successor's
-    // parent World state root), but no accelerated restore checks a snapshot against it yet,
-    // so original replay reproduces the complete World before consensus starts. TODO(S9):
-    // accelerated restore verifies the World against that certified root; publication here
-    // authorizes nothing.
+    // authenticates bytes, not execution. Under the keyed profile, node preparation must
+    // rebuild the complete selected State and match the successor's certified parent root.
+    // A World-only commitment cannot authorize a nonempty restored State, which must be
+    // reconstructed by original certified replay. Snapshot publication authorizes neither.
     Ok(())
 }
 
@@ -5375,7 +5865,7 @@ fn merkle_err_to_try_read(err: SnapshotMerkleError, path: &Path) -> TryReadError
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use iroha_model_base::topology::LaneId;
 
     /// Exhaustive conversion preserves the original read classification and encoding text.
@@ -5514,9 +6004,11 @@ mod tests {
     }
 
     include!("snapshot/support_policy_tests.rs");
+    include!("snapshot/byte_accounting_tests.rs");
     include!("snapshot/write_roundtrip_tests.rs");
     include!("snapshot/reconciliation_generation_tests.rs");
     include!("snapshot/read_buffer_custody_tests.rs");
+    include!("snapshot/transfer_tests.rs");
 }
 
 #[cfg(test)]
@@ -5642,5 +6134,199 @@ mod native_snapshot_publication_tests {
             ensure_snapshot_commit_evidence(chain.state(), &checkpoint, &captured.identity)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod world_through_selection_tests {
+    use super::*;
+    use crate::runtime::catalog::{
+        additions::test_additions::{CELL, LOG, TABLE},
+        test_catalog,
+    };
+
+    /// The World member of the profile-owned generic carrier backing. It belongs to no native
+    /// addition, and every baseline leaves it uninstalled until a change set installs the
+    /// generic profile.
+    fn generic_backing() -> &'static str {
+        crate::runtime::catalog::generic_carriers::STORAGE_OWNER
+            .strip_prefix("world.")
+            .expect("the generic backing is a World field")
+    }
+
+    #[test]
+    fn a_snapshot_leaves_out_the_world_members_its_selection_does_not_install() {
+        let names = |json: &str| -> Vec<String> {
+            crate::state::deserialize::json_object_members(json)
+                .expect("a World object")
+                .into_iter()
+                .map(|(key, _)| key.to_owned())
+                .collect()
+        };
+        let world = crate::state::World::default();
+        let mut full = String::new();
+        world.json_serialize(&mut full);
+        let mut written = String::new();
+        serialize_world_through_selection(
+            &world,
+            world.runtime_selection.view().get(),
+            &mut written,
+        )
+        .expect("write the baseline World");
+        let mut release_added: Vec<String> = crate::runtime::release_catalog()
+            .expect("release catalog")
+            .additions
+            .iter()
+            .flat_map(|addition| addition.storage.keys())
+            .map(|field| field.trim_start_matches("world.").to_owned())
+            .collect();
+        release_added.push(generic_backing().to_owned());
+        assert_eq!(
+            names(&written),
+            names(&full)
+                .into_iter()
+                .filter(|key| !release_added.contains(key))
+                .collect::<Vec<_>>(),
+            "the baseline installs every member but those this release's additions add"
+        );
+
+        test_catalog::with_additions(&[LOG], || {
+            let world = crate::state::World::default();
+            let mut full = String::new();
+            world.json_serialize(&mut full);
+            let mut written = String::new();
+            serialize_world_through_selection(
+                &world,
+                world.runtime_selection.view().get(),
+                &mut written,
+            )
+            .expect("write a World before its addition activates");
+            let added: Vec<&str> = [TABLE, CELL]
+                .iter()
+                .map(|field| field.strip_prefix("world.").expect("World field"))
+                .collect();
+            let expected: Vec<String> = names(&full)
+                .into_iter()
+                .filter(|key| !added.contains(&key.as_str()) && key != generic_backing())
+                .collect();
+            assert_eq!(
+                names(&written),
+                expected,
+                "every other member keeps its canonical order"
+            );
+        });
+    }
+
+    #[test]
+    fn a_snapshot_leaves_out_the_nested_members_its_selection_does_not_install() {
+        use crate::runtime::catalog::additions::test_additions::{NESTED, NESTED_MEMBER};
+        let members = |json: &str| -> Vec<(String, String)> {
+            crate::state::deserialize::json_object_members(json)
+                .expect("one object")
+                .into_iter()
+                .map(|(key, raw)| (key.to_owned(), raw.to_owned()))
+                .collect()
+        };
+        test_catalog::with_additions(&[NESTED], || {
+            let world = crate::state::World::default();
+            let mut full = String::new();
+            world.json_serialize(&mut full);
+            let mut written = String::new();
+            serialize_world_through_selection(
+                &world,
+                world.runtime_selection.view().get(),
+                &mut written,
+            )
+            .expect("write a World before its nested addition activates");
+            // The uninstalled generic carrier backing stays out at the top level as well.
+            let full: Vec<(String, String)> = members(&full)
+                .into_iter()
+                .filter(|(key, _)| key != generic_backing())
+                .collect();
+            let written = members(&written);
+            assert_eq!(
+                written.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+                full.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+                "every other top-level member stays, in canonical order"
+            );
+            for ((key, before), (_, after)) in full.iter().zip(&written) {
+                if key != "triggers" {
+                    assert_eq!(before, after, "{key} is written unchanged");
+                    continue;
+                }
+                let expected: Vec<(String, String)> = members(before)
+                    .into_iter()
+                    .filter(|(child, _)| child != NESTED_MEMBER)
+                    .collect();
+                assert_eq!(
+                    members(after),
+                    expected,
+                    "the trigger set keeps every member but the uninstalled one, in order"
+                );
+                let mut typed = String::new();
+                world
+                    .triggers
+                    .write_json_through_selection(&[NESTED_MEMBER], &mut typed);
+                assert_eq!(
+                    &typed, after,
+                    "the reader's canonical form is what the writer leaves"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn sorafs_authority_snapshot_members_require_selected_storage() {
+        let world = crate::state::World::default();
+        let added = [
+            "sorafs_authority_proposals",
+            "sorafs_authority_heads",
+            "sorafs_authority_leases",
+        ];
+        let mut before = String::new();
+        serialize_world_through_selection(
+            &world,
+            world.runtime_selection.view().get(),
+            &mut before,
+        )
+        .unwrap();
+        let members = crate::state::deserialize::json_object_members(&before).unwrap();
+        for field in added {
+            assert!(members.iter().all(|(name, _)| *name != field));
+        }
+        // Component installation uses the actual immutable change set. It is
+        // neither a governance certificate nor a network activation fixture.
+        let mut block = world.block();
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed([0x71; 32])),
+        );
+        let published =
+            crate::runtime::change_set::PublishedDefinitions(&block.runtime_definitions);
+        let change = catalog
+            .activation(
+                crate::runtime::catalog::additions::SORAFS_AUTHORITY.module,
+                block.runtime_selection.get(),
+                &published,
+                network,
+                1,
+                [0x71; 32],
+            )
+            .unwrap();
+        let applied = change
+            .apply(block.runtime_selection.get(), &published)
+            .unwrap();
+        for (id, descriptor) in applied.published {
+            block.runtime_definitions.insert(id, descriptor);
+        }
+        *block.runtime_selection.get_mut() = applied.selection;
+        block.commit();
+        let mut after = String::new();
+        serialize_world_through_selection(&world, world.runtime_selection.view().get(), &mut after)
+            .unwrap();
+        let members = crate::state::deserialize::json_object_members(&after).unwrap();
+        for field in added {
+            assert_eq!(members.iter().filter(|(name, _)| *name == field).count(), 1);
+        }
     }
 }

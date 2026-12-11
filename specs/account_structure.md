@@ -3,6 +3,11 @@
 **Status:** Accepted (ADDR-1)  
 **Audience:** Data model, Torii, Nexus, Wallet, Governance teams
 
+> **Approved replacement.** [Account ID commitments](account_id_commitment.md)
+> (owner decision 2026-12-09) replaces the embedded-controller identity of
+> sections 2.3 to 2.7 and the guidance of section 5 at its cutover, together
+> with a Taira fresh genesis. Until then this document describes the code.
+
 ## Summary
 
 This document describes the shipping account-addressing stack implemented in
@@ -223,6 +228,7 @@ All key bytes are encoded exactly as returned by `PublicKey::to_bytes`; decoders
 | `0x0D` | GOST R 34.10‑2012 (512, set A) | `gost` | Canonical identity exists in every build; cryptographic operations require the GOST implementation. |
 | `0x0E` | GOST R 34.10‑2012 (512, set B) | `gost` | Canonical identity exists in every build; cryptographic operations require the GOST implementation. |
 | `0x0F` | SM2 | `sm` | DistID length (u16 BE) + DistID bytes + 65‑byte SEC1 uncompressed SM2 key; canonical identity exists in every build; cryptographic operations require the SM implementation. |
+| `0x10` | ML-DSA-87 | `pqc` | FIPS 204 public key (2,592 bytes) and signature (4,627 bytes). |
 
 Slots `0x06–0x09` remain unassigned for additional curves; introducing a new
 algorithm requires matching data-model, SDK, host, fixture, and test coverage
@@ -237,13 +243,15 @@ The canonical registry (including a machine-readable JSON export) lives under
 Tooling SHOULD consume that dataset directly so curve identifiers remain
 consistent across SDKs and operator workflows.
 
-- **SDK gating:** SDKs default to Ed25519-only validation/encoding. Swift exposes
-  compile-time flags (`IROHASWIFT_ENABLE_MLDSA`, `IROHASWIFT_ENABLE_GOST`,
-  `IROHASWIFT_ENABLE_SM`); the Java/Android SDK requires
-  `AccountAddress.configureCurveSupport(...)`; the JavaScript SDK uses
-  `configureCurveSupport({ allowMlDsa: true, allowGost: true, allowSm2: true })`.
-  secp256k1 support is available but not enabled by default in the JS/Android
-  SDKs; callers must opt in explicitly when emitting non‑Ed25519 controllers.
+- **SDK defaults:** SDKs generate and sign with ML-DSA-65 by default (Rust
+  `Algorithm::default()`, Kotlin `SigningAlgorithm.DEFAULT`, Swift, Python and
+  JavaScript). The Swift package defines `IROHASWIFT_ENABLE_MLDSA`,
+  `IROHASWIFT_ENABLE_SECP256K1`, `IROHASWIFT_ENABLE_BLS`, `IROHASWIFT_ENABLE_GOST`
+  and `IROHASWIFT_ENABLE_SM` in its default build settings; the Kotlin and
+  JavaScript SDKs have no curve-support switch. Only the retiring
+  `java/iroha_android` duplicate still has `AccountAddress.configureCurveSupport(...)`
+  with an Ed25519-only default
+  ([consolidation inventory](jvm_consolidation_inventory.md)).
 - **Host admission:** `Register<Account>` and other ordinary controller consumers
   require every signatory algorithm to belong to the original committed
   `CryptoAdmissionPolicyV1`. Permitted curves follow the canonical algorithm-to-curve
@@ -307,7 +315,8 @@ Key implementation details:
 - **Canonical ML-DSA-65 single-key layout**
   `0x02 | 0x02 | 0x02 | 0x07A0 | key_bytes`, where the first `0x02` is the
   single-key header, the second is the extended controller tag, the third is
-  the ML-DSA curve id, and `0x07A0` is the big-endian 1,952-byte key length.
+  the ML-DSA-65 curve id, and `0x07A0` is the big-endian 1,952-byte key length.
+  ML-DSA-87 uses `0x02 | 0x02 | 0x10 | 0x0A20 | key_bytes` with 2,592 key bytes.
 
 The fixture bundle in `fixtures/account/address_vectors.json` publishes I105
 outputs plus non-canonical vectors used to assert rejection on public

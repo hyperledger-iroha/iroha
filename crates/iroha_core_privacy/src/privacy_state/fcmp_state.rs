@@ -37,12 +37,12 @@ fn fcmp_root_from_native_v1(
 /// The complete typed root, active `(O, I, C)` branch, and every mixed-radix
 /// level are durable. Restore validates the native frontier and independently
 /// rebuilds it from the complete position-bound output registry.
-#[derive(norito::NoritoSchema)]
+#[derive(norito::NoritoSchema, iroha_schema::IntoSchema)]
 #[norito_schema(name = "iroha_core::privacy_state::PrivacyFcmpAccumulatorStateV1")]
 #[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize, Encode, Decode)]
 #[norito(deny_unknown_fields)]
 pub struct PrivacyFcmpAccumulatorStateV1 {
-    namespace: PrivacyNamespaceV1,
+    namespace: PrivacyRuntimeNamespaceV1,
     bootstrap_digest: PrivacyProofManagedPoolBootstrapDigestV1,
     epoch: u64,
     root: PrivacyFcmpTreeRootV1,

@@ -1938,3 +1938,145 @@ fn authored_doc_comments_preserve_text_and_declaration_attachment() {
         "First **paragraph**.\n\nSecond paragraph."
     );
 }
+
+#[test]
+fn specification_clauses_take_one_line_each_and_the_body_brace_its_own() {
+    let source = r#"seiyaku Savings{permission Operator;error enum E{Bad=1}state StateMap<AccountId,quantity> balances;state quantity total;
+invariant  backed ( sum(balances)==total , ) ;
+hajimari()ensures(total==0){total=0;}
+#[verified] kotoage fn deposit(AccountId owner,quantity amount)authorize(Operator)requires(amount>0,E::Bad,)ensures(total==old(total)+amount){total=total+amount;}
+fn pure(int a)->int
+
+requires(a>0)
+
+ensures(result==a)
+
+{for i in range(3)invariant(i>=0)invariant(forall(int x,int y:implies(x==y,y==x))){prove(i<3,);}a}
+fn empty()requires(true){}
+}"#;
+    assert_eq!(
+        assert_stable("clauses.ko", source).expect("clauses parse"),
+        r#"seiyaku Savings {
+    permission Operator;
+    error enum E {
+        Bad = 1,
+    }
+
+    state StateMap<AccountId, quantity> balances;
+    state quantity total;
+    invariant backed(sum(balances) == total);
+    hajimari()
+        ensures(total == 0)
+    {
+        total = 0;
+    }
+
+    #[verified]
+    kotoage fn deposit(AccountId owner, quantity amount) authorize(Operator)
+        requires(amount > 0, E::Bad)
+        ensures(total == old(total) + amount)
+    {
+        total = total + amount;
+    }
+
+    fn pure(int a) -> int
+        requires(a > 0)
+        ensures(result == a)
+    {
+        for i in range(3)
+            invariant(i >= 0)
+            invariant(forall(int x, int y: implies(x == y, y == x)))
+        {
+            prove(i < 3);
+        }
+        a
+    }
+
+    fn empty()
+        requires(true)
+    {}
+}
+"#
+    );
+}
+
+#[test]
+fn long_clauses_break_inside_their_parentheses() {
+    let source = r#"seiyaku Long { error enum E { Bad = 1 }
+view fn held(AccountId first_owner, AccountId second_owner, AccountId third_owner) authorize(anyone) -> quantity requires(first_owner != second_owner && second_owner != third_owner && first_owner != third_owner, E::Bad) ensures(forall(AccountId owner: implies(owner != first_owner && owner != second_owner, owner == owner || owner != third_owner))) { prove(first_owner != second_owner && second_owner != third_owner && first_owner != third_owner && true); 1 } }"#;
+    assert_eq!(
+        assert_stable("long-clauses.ko", source).expect("long clauses parse"),
+        r#"seiyaku Long {
+    error enum E {
+        Bad = 1,
+    }
+
+    view fn held(
+        AccountId first_owner,
+        AccountId second_owner,
+        AccountId third_owner,
+    ) authorize(anyone) -> quantity
+        requires(
+            first_owner != second_owner
+                && second_owner != third_owner
+                && first_owner != third_owner,
+            E::Bad,
+        )
+        ensures(
+            forall(AccountId owner: implies(
+                owner != first_owner && owner != second_owner,
+                owner == owner || owner != third_owner,
+            )),
+        )
+    {
+        prove(
+            first_owner != second_owner
+                && second_owner != third_owner
+                && first_owner != third_owner
+                && true,
+        );
+        1
+    }
+}
+"#
+    );
+}
+
+#[test]
+fn comments_stay_with_their_clause() {
+    let source = r#"seiyaku Notes {
+    // unit invariant
+    invariant positive(total >= 0); // always
+    state int total;
+    fn f(int a) -> int // signature
+        // first
+        requires(a > 0) // why
+        /* second */ requires(a > 1 /* inner */)
+
+        // third
+        ensures(result == a)
+        // before the body
+    {
+        for i in range(2) // header
+            // holds
+            invariant(i >= 0)
+        {
+            // step
+            prove(i >= 0); // proved
+        }
+        a
+    }
+}
+"#;
+    let formatted = assert_stable("clause-comments.ko", source).expect("comments parse");
+    for line in [
+        "    invariant positive(total >= 0); // always",
+        "        // first\n        requires(a > 0) // why\n",
+        "        requires(a > 1 /* inner */)",
+        "        // third\n        ensures(result == a)\n        // before the body\n    {\n",
+        "            // holds\n            invariant(i >= 0)\n        {\n",
+        "            prove(i >= 0); // proved\n",
+    ] {
+        assert!(formatted.contains(line), "{line:?} in\n{formatted}");
+    }
+}

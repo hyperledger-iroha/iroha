@@ -21,6 +21,18 @@ pub fn leaf_count_at(world: &(impl WorldReadOnly + ?Sized), height: u64) -> usiz
     store::block_leaves::range(world, (height, 0)..=(height, u32::MAX)).count()
 }
 
+/// Whether the block already holds the maximum number of distinct leaves.
+pub(super) fn block_at_capacity(world: &(impl WorldReadOnly + ?Sized), height: u64) -> bool {
+    let mut entries = store::block_leaves::range(world, (height, 0)..=(height, u32::MAX));
+    let Some(((_, last_index), _)) = entries.next_back() else {
+        return false;
+    };
+    // A largest index below 511 leaves fewer than 512 possible keys. At or above
+    // that boundary, count the remaining entries so sparse rows retain their exact meaning.
+    let remaining = MAX_LEAVES_PER_BLOCK - 1;
+    *last_index >= remaining && entries.take(remaining as usize).count() == remaining as usize
+}
+
 /// Return the leaves recorded at `height` in `commitment_index` order.
 #[must_use]
 pub fn leaves_at(world: &(impl WorldReadOnly + ?Sized), height: u64) -> Vec<SccpLeafRefV1> {
@@ -124,6 +136,52 @@ mod tests {
             "{error}"
         );
         assert_eq!(leaf_count_at(&*stx.world, 9), 512);
+    }
+
+    #[test]
+    fn capacity_follows_the_selected_height_and_transaction() {
+        let state = blank_state();
+        let mut block = state.block(header(9));
+        let last = MAX_LEAVES_PER_BLOCK - 1;
+        {
+            let mut stx = block.transaction();
+            assert!(!block_at_capacity(&*stx.world, 9));
+            for index in 0..last {
+                store::block_leaves::insert(&mut stx, (9, index), transfer(index)).unwrap();
+            }
+            store::block_leaves::insert(&mut stx, (10, last), transfer(last)).unwrap();
+            assert!(!block_at_capacity(&*stx.world, 9));
+            stx.apply();
+        }
+        {
+            let mut stx = block.transaction();
+            assert_eq!(allocate_leaf(&mut stx, transfer(last)), Ok(last));
+            assert!(block_at_capacity(&*stx.world, 9));
+            assert!(!block_at_capacity(&*stx.world, 8));
+            assert!(!block_at_capacity(&*stx.world, 10));
+        }
+        let stx = block.transaction();
+        assert!(!block_at_capacity(&*stx.world, 9));
+    }
+
+    #[test]
+    fn capacity_counts_even_when_the_largest_index_is_out_of_bounds() {
+        let state = blank_state();
+        let mut block = state.block(header(9));
+        let mut stx = block.transaction();
+        // Model malformed restored data outside the typed insertion guard.
+        assert!(
+            stx.world
+                .sccp_block_leaves
+                .insert((9, u32::MAX), transfer(0))
+                .is_none()
+        );
+        assert!(!block_at_capacity(&*stx.world, 9));
+        for index in 0..MAX_LEAVES_PER_BLOCK - 1 {
+            store::block_leaves::insert(&mut stx, (9, index), transfer(index)).unwrap();
+        }
+        assert_eq!(leaf_count_at(&*stx.world, 9), MAX_LEAVES_PER_BLOCK as usize);
+        assert!(block_at_capacity(&*stx.world, 9));
     }
 
     #[test]

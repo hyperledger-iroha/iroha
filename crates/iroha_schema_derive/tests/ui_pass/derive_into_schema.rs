@@ -1,3 +1,4 @@
+//! Exercise the schema derives on concrete and generic types.
 use iroha_schema::IntoSchema;
 #[derive(IntoSchema)]
 pub struct Foo1<T> {
@@ -45,4 +46,22 @@ pub struct WithRequiredJsonOption {
     #[norito(required)]
     value: Option<u32>,
 }
-pub fn main() {}
+#[derive(iroha_schema::TypeId)]
+struct Marker<T>(std::marker::PhantomData<T>);
+
+#[derive(IntoSchema)]
+struct Buffer<'a, const N: usize>
+where
+    'a: 'static,
+{
+    _bytes: [u8; N],
+    #[codec(skip)]
+    _lifetime: core::marker::PhantomData<&'a ()>,
+}
+
+pub fn main() {
+    assert_eq!(<Marker<u8> as iroha_schema::TypeId>::id(), "Marker<u8>");
+    let schema = Buffer::<'static, 3>::schema();
+    assert!(schema.contains_key::<Buffer<'static, 3>>());
+    assert!(schema.contains_key::<[u8; 3]>());
+}

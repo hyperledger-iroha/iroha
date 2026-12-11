@@ -9,6 +9,7 @@ enum Fault {
     None,
     Operational,
     Unavailable,
+    UnsupportedInputLength,
     Disabled,
     InvalidLength,
 }
@@ -50,6 +51,7 @@ pub(super) fn intercept(operation: Operation) -> Option<OpenSslSmError> {
                     OpenSslSmError::Sm4CcmNotImplemented
                 }
             }),
+            Fault::UnsupportedInputLength => Some(OpenSslSmError::UnsupportedInputLength),
             Fault::Disabled => Some(OpenSslSmError::PreviewDisabled),
             Fault::InvalidLength => Some(OpenSslSmError::InvalidKeyLength(15)),
         }
@@ -274,7 +276,7 @@ fn ccm_malformed_nonce_and_tag_lengths_reject_before_backend_dispatch() {
 
 #[cfg(feature = "sm-ccm")]
 #[test]
-fn ccm_unrepresentable_payload_is_canonical_input_error_not_backend_quarantine() {
+fn ccm_unrepresentable_payload_rejects_before_backend_dispatch() {
     let _guard = Guard::new();
     let key = Sm4Key::new([0xa8; 16]);
     let nonce = [0x8a; 13];
@@ -283,7 +285,7 @@ fn ccm_unrepresentable_payload_is_canonical_input_error_not_backend_quarantine()
     assert!(expected.is_err());
     Guard::set(true, Fault::Operational);
     assert_eq!(key.encrypt_ccm(&nonce, b"aad", &payload, 16), expected);
-    assert_eq!(Guard::counts(Operation::CcmEncrypt), (1, 1));
+    assert_eq!(Guard::counts(Operation::CcmEncrypt), (0, 0));
     assert!(Guard::healthy(Operation::CcmEncrypt));
 }
 
@@ -293,7 +295,11 @@ fn unavailable_or_concurrently_disabled_provider_falls_back_without_quarantine()
     let key = Sm4Key::new([0xb9; 16]);
     let nonce = [0x9b; 12];
     let expected = key.encrypt_gcm(&nonce, b"aad", b"message");
-    for fault in [Fault::Unavailable, Fault::Disabled] {
+    for fault in [
+        Fault::Unavailable,
+        Fault::UnsupportedInputLength,
+        Fault::Disabled,
+    ] {
         Guard::set(true, fault);
         assert_eq!(key.encrypt_gcm(&nonce, b"aad", b"message"), expected);
         assert_eq!(Guard::counts(Operation::GcmEncrypt), (1, 1));

@@ -1,6 +1,5 @@
 //! Contains trigger-related types that are specialized for core-specific needs.
 use crate::smartcontracts::triggers::set::ExecutableRef;
-use derive_more::Constructor;
 use iroha_crypto::HashOf;
 use iroha_data_model::{
     account::AccountId,
@@ -263,12 +262,18 @@ where
     }
 }
 /// Same as [`iroha_data_model::trigger::Trigger`] but generic over the filter type
-#[derive(Constructor)]
 pub struct SpecializedTrigger<F> {
     /// Unique identifier of the [`Trigger`].
     pub id: TriggerId,
     /// Action to be performed when the trigger matches.
     pub action: SpecializedAction<F>,
+}
+impl<F> SpecializedTrigger<F> {
+    /// Construct a trigger from its identifier and specialized action.
+    #[inline]
+    pub const fn new(id: TriggerId, action: SpecializedAction<F>) -> Self {
+        Self { id, action }
+    }
 }
 macro_rules! impl_try_from_box {
     ($($variant:ident => $filter_type:ty),+ $(,)?) => {
@@ -315,6 +320,8 @@ impl_try_from_box! {
 /// a reference to a pre-loaded executable.
 #[derive(Clone, Debug)]
 pub struct LoadedAction<F> {
+    /// Derived immutable executable binding, excluded from all persistent projections.
+    pub(super) lifecycle_executable_digest: Option<iroha_crypto::Hash>,
     /// Reference to the pre-loaded executable.
     pub(super) executable: ExecutableRef,
     /// How many times this trigger may fire.
@@ -331,6 +338,13 @@ pub struct LoadedAction<F> {
     pub metadata: Metadata,
 }
 impl<F> LoadedAction<F> {
+    #[cfg(test)]
+    pub(super) fn replace_executable_for_testing(&mut self, executable: ExecutableRef) {
+        self.lifecycle_executable_digest =
+            super::set::invocation_identity::inline_executable_digest(&executable);
+        self.executable = executable;
+    }
+
     pub(super) fn extract_blob_hash(&self) -> Option<HashOf<IvmBytecode>> {
         match self.executable {
             ExecutableRef::Ivm(blob_hash) => Some(blob_hash),
@@ -345,6 +359,7 @@ impl<F> LoadedAction<F> {
 #[norito_schema(
     name = "iroha_core::smartcontracts::isi::triggers::specialized::TimeTriggerRetryState"
 )]
+#[derive(iroha_schema::IntoSchema)]
 pub struct TimeTriggerRetryState {
     /// Number of automatic retries already consumed.
     pub retries_used: u32,
@@ -360,6 +375,12 @@ impl json::JsonSerialize for TimeTriggerRetryState {
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         json::JsonSerialize::json_serialize(&encoded, out);
     }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        json::write_frame_base64_json_to(self, out)
+    }
 }
 #[cfg(feature = "json")]
 impl json::JsonDeserialize for TimeTriggerRetryState {
@@ -371,7 +392,8 @@ impl json::JsonDeserialize for TimeTriggerRetryState {
             .map_err(|err| json::Error::Message(err.to_string()))?;
         let archived = norito::from_bytes::<TimeTriggerRetryState>(&bytes)
             .map_err(|err| json::Error::Message(err.to_string()))?;
-        norito::core::DeserializePayload::try_deserialize(archived)
+        archived
+            .try_deserialize()
             .map_err(|err| json::Error::Message(err.to_string()))
     }
 }
@@ -380,6 +402,30 @@ impl<F> json::FastJsonWrite for LoadedAction<F>
 where
     F: json::JsonSerialize,
 {
+    fn write_json_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.push('{')?;
+        let mut first = true;
+        macro_rules! field { ($($name:ident),*) => {$(
+            if !first { out.push(',')?; }
+            first = false;
+            out.push_str(concat!("\"", stringify!($name), "\":"))?;
+            JsonSerializeTrait::json_serialize_to(&self.$name, out)?;
+        )*}; }
+        field!(
+            executable,
+            repeats,
+            authority,
+            filter,
+            retry_policy,
+            retry_state,
+            metadata
+        );
+        let _ = first;
+        out.push('}')
+    }
     fn write_json(&self, out: &mut String) {
         out.push('{');
         let mut first = true;
@@ -458,6 +504,9 @@ where
             trace!(%key, "ignoring unknown loaded trigger action field");
         }
         Ok(Self {
+            lifecycle_executable_digest: super::set::invocation_identity::inline_executable_digest(
+                &executable,
+            ),
             executable,
             repeats,
             authority,
@@ -511,6 +560,7 @@ impl<F: EventFilter + Into<EventFilterBox> + Clone> LoadedActionTrait for Loaded
     }
     fn into_boxed(self) -> LoadedAction<EventFilterBox> {
         let Self {
+            lifecycle_executable_digest,
             executable,
             repeats,
             authority,
@@ -520,6 +570,7 @@ impl<F: EventFilter + Into<EventFilterBox> + Clone> LoadedActionTrait for Loaded
             metadata,
         } = self;
         LoadedAction {
+            lifecycle_executable_digest,
             executable,
             repeats,
             authority,
@@ -533,6 +584,41 @@ impl<F: EventFilter + Into<EventFilterBox> + Clone> LoadedActionTrait for Loaded
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trigger_constructor_is_const_and_moves_an_unconstrained_filter() {
+        const fn construct<F>(
+            id: TriggerId,
+            action: SpecializedAction<F>,
+        ) -> SpecializedTrigger<F> {
+            SpecializedTrigger::new(id, action)
+        }
+
+        // This filter intentionally implements neither Clone nor EventFilter.
+        struct Filter(Box<str>);
+        let filter = Filter("owned filter".into());
+        let original_filter = filter.0.as_ptr();
+        let id: TriggerId = "constructor_trigger".parse().expect("valid trigger");
+        let action = SpecializedAction {
+            executable: Vec::<InstructionBox>::new().into(),
+            repeats: Repeats::Exactly(0),
+            authority: iroha_test_samples::ALICE_ID.clone(),
+            filter,
+            retry_policy: None,
+            metadata: Metadata::default(),
+        };
+        let trigger = construct(id.clone(), action);
+        assert_eq!(trigger.id, id);
+        assert_eq!(trigger.action.filter.0.as_ptr(), original_filter);
+        assert_eq!(&*trigger.action.filter.0, "owned filter");
+        assert_eq!(trigger.action.repeats, Repeats::Exactly(0));
+        assert_eq!(trigger.action.authority, *iroha_test_samples::ALICE_ID);
+        assert_eq!(trigger.action.retry_policy, None);
+        assert_eq!(trigger.action.metadata, Metadata::default());
+        assert_eq!(
+            trigger.action.executable,
+            Vec::<InstructionBox>::new().into()
+        );
+    }
     #[cfg(feature = "json")]
     use iroha_crypto::{Algorithm, KeyPair};
     #[cfg(feature = "json")]
@@ -545,14 +631,17 @@ mod tests {
     use iroha_primitives::const_vec::ConstVec;
     #[cfg(feature = "json")]
     use std::num::{NonZeroU32, NonZeroU64};
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     #[cfg(feature = "json")]
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("specialized trigger fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("specialized trigger fixture key generation should succeed")
     }
     #[cfg(feature = "json")]
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[cfg(feature = "json")]
     #[test]
@@ -567,6 +656,14 @@ mod tests {
             "iroha_core::smartcontracts::isi::triggers::specialized::TimeTriggerRetryState",
         );
         let json = norito::json::to_json(&state).expect("retry state JSON");
+        assert_eq!(
+            norito::json::to_json_bounded(&state, json.len()).unwrap(),
+            json
+        );
+        assert_eq!(
+            norito::json::to_json_bounded(&state, json.len() - 1),
+            Err(norito::json::BoundedJsonError::BodyTooLarge)
+        );
         let encoded: String = norito::json::from_json(&json).expect("base64 JSON field");
         let frame = base64::engine::general_purpose::STANDARD
             .decode(encoded)
@@ -703,6 +800,8 @@ mod tests {
         let instructions = ConstVec::from(vec![instruction]);
         let executable = ExecutableRef::Instructions(instructions.clone());
         let action = LoadedAction {
+            lifecycle_executable_digest:
+                super::super::set::invocation_identity::inline_executable_digest(&executable),
             executable,
             repeats: Repeats::Exactly(3),
             authority: AccountId::new(checked_keypair().public_key().clone()),
@@ -714,6 +813,12 @@ mod tests {
         let json = norito::json::to_json(&action).expect("serialize LoadedAction");
         let reparsed: LoadedAction<DataEventFilter> =
             norito::json::from_json(&json).expect("deserialize LoadedAction");
+        assert_eq!(
+            reparsed.lifecycle_executable_digest,
+            action.lifecycle_executable_digest
+        );
+        assert!(reparsed.lifecycle_executable_digest.is_some());
+        assert!(!json.contains("lifecycle_executable_digest"));
         assert_eq!(reparsed.repeats, action.repeats);
         assert_eq!(
             reparsed.authority.subject_id(),

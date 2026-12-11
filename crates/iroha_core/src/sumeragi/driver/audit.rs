@@ -7,6 +7,9 @@
 //! - `sumeragi record durable` (DEBUG), logged by the persistence worker once the record is
 //!   durable, before any effect it covers leaves the node (§7.4, §12.3 O2): O-SIGN. Enable it
 //!   with the log filter `iroha_core::sumeragi::driver::audit=debug`.
+//! - At DEBUG, `sumeragi certified block queued` marks a post-barrier CommitQC and
+//!   `sumeragi block worker completed` records monotonic service time and outcome for
+//!   each execution, preparation, durable append and publication attempt.
 //!
 //! The fields are stable; hashes and keys are lowercase hex. `signed` lists what the record
 //! says its key signed at `height` (`-` when nothing), comma-separated:
@@ -22,8 +25,96 @@
 //! node is covered by a logged record of the same or a later state of its key (§7.4 O-PBS).
 
 use core::fmt;
+use std::time::Instant;
 
-use iroha_sumeragi::{availability::AvailableBody, message::Qc, safety::SafetyRecord};
+use iroha_sumeragi::{
+    api::ExecOutcome, availability::AvailableBody, message::Qc, safety::SafetyRecord, types::Hash32,
+};
+
+use super::{
+    exec::{ExecDone, ExecOp},
+    traits::PublicationError,
+};
+
+/// Core has released this certificate through its durability barrier to the apply queue.
+pub(super) fn commit_queued(qc: &Qc) {
+    iroha_logger::debug!(
+        instance = %qc.instance, height = qc.height, view = qc.view, block = %qc.block_hash, result = %qc.result,
+        "sumeragi certified block queued"
+    );
+}
+
+/// Time the original worker call only when per-block audit logging is enabled.
+pub(super) struct WorkerTiming {
+    phase: &'static str,
+    instance: Hash32,
+    height: u64,
+    block: Hash32,
+    certified: bool,
+    started: Instant,
+}
+
+impl WorkerTiming {
+    pub(super) fn start(op: &ExecOp) -> Option<Self> {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return None;
+        }
+        let (phase, body, block, certified) = match op {
+            ExecOp::Execute {
+                block,
+                block_hash,
+                certified,
+            } => ("execute", block.as_ref(), *block_hash, *certified),
+            ExecOp::Prepare(commit) => ("prepare", &commit.block, commit.qc.block_hash, true),
+            ExecOp::Append(commit) => ("append", &commit.block, commit.qc.block_hash, true),
+            ExecOp::Commit(commit) => ("publish", &commit.block, commit.qc.block_hash, true),
+            _ => return None,
+        };
+        Some(Self {
+            phase,
+            instance: body.header().instance,
+            height: body.header().height,
+            block,
+            certified,
+            started: Instant::now(),
+        })
+    }
+
+    pub(super) fn finish(self, done: &ExecDone) {
+        let elapsed = self.started.elapsed();
+        let outcome =
+            match done {
+                ExecDone::Executed(Ok(Some(ExecOutcome::Valid { .. })))
+                | ExecDone::Prepared(Ok(Some(_)))
+                | ExecDone::Appended { durable: true, .. }
+                | ExecDone::Committed(Ok(_)) => "ok",
+                ExecDone::Executed(Ok(None)) => "missing_parent",
+                ExecDone::Executed(Ok(Some(ExecOutcome::Invalid)))
+                | ExecDone::Prepared(Ok(None)) => "invalid",
+                ExecDone::Executed(Ok(Some(ExecOutcome::Failed(_)))) => "failed",
+                ExecDone::Executed(Ok(Some(ExecOutcome::Cancelled))) => "cancelled",
+                ExecDone::Executed(Err(error))
+                | ExecDone::Prepared(Err(error))
+                | ExecDone::Committed(Err(error)) => match error {
+                    PublicationError::Retryable(_) => "retry",
+                    PublicationError::Deferred(_) => "deferred",
+                    PublicationError::RecoveryRequired(_)
+                    | PublicationError::RecoveryRefusal(_) => "recovery_required",
+                },
+                ExecDone::Appended {
+                    deferred: Some(_), ..
+                } => "deferred",
+                ExecDone::Appended { .. } => "retry",
+                _ => return,
+            };
+        iroha_logger::debug!(
+            instance = %self.instance, height = self.height, block = %self.block,
+            phase = %self.phase, certified = self.certified, outcome = %outcome,
+            elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            "sumeragi block worker completed"
+        );
+    }
+}
 
 /// Log that `record` is durable. Called by the persistence worker right after the write.
 pub(super) fn record_durable(record: &SafetyRecord) {
@@ -158,17 +249,17 @@ mod tests {
     impl Capture {
         /// Run `f` with this subscriber and return the audit lines it logged.
         fn lines(f: impl FnOnce()) -> Vec<Line> {
+            Self::matching(f, |line| {
+                line.message == "sumeragi record durable"
+                    || line.message == "sumeragi block applied"
+            })
+        }
+
+        fn matching(f: impl FnOnce(), keep: impl Fn(&Line) -> bool) -> Vec<Line> {
             let capture = Self::default();
             tracing::subscriber::with_default(capture.clone(), f);
             let lines = capture.0.lock().unwrap_or_else(PoisonError::into_inner);
-            lines
-                .iter()
-                .filter(|line| {
-                    line.message == "sumeragi record durable"
-                        || line.message == "sumeragi block applied"
-                })
-                .cloned()
-                .collect()
+            lines.iter().filter(|line| keep(line)).cloned().collect()
         }
     }
 
@@ -304,6 +395,92 @@ mod tests {
         let lines = Capture::lines(|| record_durable(&record));
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].field("signed").unwrap().contains("prepare:"));
+    }
+
+    #[test]
+    fn worker_timings_cover_one_candidates_execution_append_retry_and_publication() {
+        let parent = Hash32([0xa0; 32]);
+        let result = Hash32([0xa1; 32]);
+        let config = HeightConfig {
+            epoch: Box::new(TEST_EPOCH),
+            committee: Committee::new(vec![PublicKey::new(vec![1; 32]).unwrap()]).unwrap(),
+            params: ChainParams::default(),
+        };
+        let mut executor = FakeExecutor::new(parent, result, config);
+        let blocks = FakeBlocks::default();
+        let body = block(1, parent, result, &[9, 9]);
+        let qc = commit_qc(&body, Hash32([0xe1; 32]));
+        let commit = Arc::new(Commit {
+            block: body.clone(),
+            qc: qc.clone(),
+        });
+        let lines = Capture::matching(
+            || {
+                let _ = run_exec(
+                    &mut executor,
+                    &blocks,
+                    ExecOp::Execute {
+                        block: Arc::new(body),
+                        block_hash: qc.block_hash,
+                        certified: false,
+                    },
+                );
+                commit_queued(&qc);
+                let _ = run_exec(&mut executor, &blocks, ExecOp::Prepare(Arc::clone(&commit)));
+                blocks.fail_next(1);
+                let _ = run_exec(&mut executor, &blocks, ExecOp::Append(Arc::clone(&commit)));
+                let _ = run_exec(&mut executor, &blocks, ExecOp::Append(Arc::clone(&commit)));
+                let _ = run_exec(&mut executor, &blocks, ExecOp::Commit(commit));
+                let _ = run_exec(
+                    &mut executor,
+                    &blocks,
+                    ExecOp::Discard {
+                        height: 1,
+                        keep: Vec::new(),
+                    },
+                );
+            },
+            |line| {
+                line.message == "sumeragi block worker completed"
+                    || line.message == "sumeragi certified block queued"
+            },
+        );
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert_eq!(lines[1].message, "sumeragi certified block queued");
+        for line in &lines {
+            assert_eq!(line.level, "DEBUG");
+            assert_eq!(
+                line.field("instance"),
+                Some(qc.instance.to_string().as_str())
+            );
+            assert_eq!(line.field("height"), Some("1"));
+            assert_eq!(
+                line.field("block"),
+                Some(qc.block_hash.to_string().as_str())
+            );
+        }
+        let phases: Vec<_> = lines
+            .iter()
+            .filter_map(|line| {
+                let phase = line.field("phase")?;
+                assert!(line.field("elapsed_us").unwrap().parse::<u64>().is_ok());
+                Some((
+                    phase,
+                    line.field("outcome").unwrap(),
+                    line.field("certified").unwrap(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                ("execute", "ok", "false"),
+                ("prepare", "ok", "true"),
+                ("append", "retry", "true"),
+                ("append", "ok", "true"),
+                ("publish", "ok", "true"),
+            ]
+        );
     }
 
     #[test]

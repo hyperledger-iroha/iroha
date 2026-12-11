@@ -9,11 +9,52 @@ individual files directly from Torii.
 - **Publish**: submit `PublishContentBundle` with a tar archive, optional expiry
   height, and an optional manifest. The bundle ID is the blake2b hash of the
   tarball. Tar entries must be regular files; names are normalised UTF-8 paths.
-  Size/path/file-count caps come from `content` config (`max_bundle_bytes`,
-  `max_files`, `max_path_len`, `max_retention_blocks`, `chunk_size_bytes`).
+  Size/path/file-count caps, the retention window, the chunk size, the cache
+  defaults and the default stripe layout are protocol constants of this
+  release until a governed change set activates the committed parameter
+  `content_policy_v1` (`iroha_core::runtime::committed_policy`); a root that
+  recognizes it applies the value its predecessor block committed. Who may publish is the executor's admission decision: the Initial
+  executor admits `PublishContentBundle` in genesis, and after genesis only
+  through the governed `CanPublishContentBundle` permission (see
+  **Publishers**); an installed executor enforces its own permission. The
+  `[content]` node configuration holds gateway resources only.
   Manifests include the Norito-index hash, dataspace/lane, cache policy
   (`max_age_seconds`, `immutable`), auth mode (`public` / `role:<role>` /
   `sponsor:<uaid>`), retention policy placeholder, and MIME overrides.
+- **Publishers**: under the Initial executor, publishing after genesis is a
+  release addition after the frozen baseline. The release publishes one
+  Permission definition, `CanPublishContentBundle`
+  (`iroha_core::runtime::content_publish_permission`), and nothing else; a
+  governed change set drafted under `iroha.permission.content_publish.v1`
+  activates it. A root that has not activated it admits `PublishContentBundle`
+  and `RetireContentBundle` in genesis only, exactly as the baseline does. On a
+  root that has activated it:
+  - the permission is a direct account grant of the exact unit token, the
+    deleted publisher allow-list one entry per account; no role carries it,
+    and Core refuses to put it in a role for every executor;
+  - an account holding it may publish while no restriction of any kind names
+    the definition;
+  - only a `CanSetParameters` holder grants or revokes it; a holder cannot
+    delegate it and may renounce its own grant;
+  - any restriction (`live_runtime_upgrades.md` §7.1) stops publishing and new
+    grants, while revocation, renunciation and retirement continue;
+  - the creator of a bundle may retire it after genesis;
+  - revoking a direct grant an account holds and retiring a bundle published
+    after genesis stay executable. Under closed admission or completion-only
+    on either instruction they run as completion work; a change set that would
+    leave `iroha.revoke` unbound or disabled lapses while a direct grant
+    remains, and one that would do so to `RetireContentBundle` lapses while a
+    bundle published after genesis remains. Grants and bundles hold no custody
+    and pin no completion closure, so rebinding either instruction, changing
+    the kernel or a profile, and replacing the executor do not wait for them.
+    The executor still checks the issuer, holder or bundle creator's authority;
+  - a change set that activates the definition lapses while any account or
+    role holds a permission of that name;
+  - a change set that retires the definition lapses while any account or role
+    holds it, or while any bundle published after genesis remains, expired
+    ones included: retiring returns `RetireContentBundle` to genesis-only, and
+    nothing prunes expired bundles. Governance keeps the definition restricted
+    until both clear.
 - **Deduping**: tar payloads are chunked (default 64 KiB) and stored once per
   hash with reference counts; retiring a bundle decrements and prunes chunks.
 - **Serve**: Torii exposes `GET /v1/content/{bundle}/{path}`. Responses stream
@@ -38,9 +79,11 @@ individual files directly from Torii.
   admits the configured file count and final padded tar size before retaining
   each source, and builds into one exact-capacity archive buffer; symlinks and
   other non-regular inputs fail closed.
-- **Config**: cache/auth knobs live under `content.*` in `iroha_config`
-  (`default_cache_max_age_secs`, `max_cache_max_age_secs`, `immutable_bundles`,
-  `default_auth_mode`) and are enforced at publish time.
+- **Cache and auth defaults**: the default and maximum cache lifetime and the
+  immutable-bundle default are enforced at publish time, from the same source as
+  the size caps. A
+  publish that supplies no manifest gets the `public` auth mode; a publisher
+  that wants gated reads states the mode in its manifest.
 - **SLO + limits**: `content.max_requests_per_second` / `request_burst` and
   `content.max_egress_bytes_per_second` / `egress_burst_bytes` cap read-side
   throughput; Torii enforces both before serving bytes and exports
@@ -62,5 +105,9 @@ Key references:
 
 - Data model: `crates/iroha_data_model/src/content.rs`
 - Execution: `crates/iroha_core/src/smartcontracts/isi/content.rs`
+- Publishing permission: `crates/iroha_core/src/runtime/content_publish_permission.rs`
+  (definition, recognition, draft) and
+  `crates/iroha_core/src/executor_initial_permission_authority.rs` (Initial
+  admission, grants and revocations)
 - Torii handler: `crates/iroha_torii/src/content.rs`
 - CLI helper: `crates/iroha_cli/src/content.rs`

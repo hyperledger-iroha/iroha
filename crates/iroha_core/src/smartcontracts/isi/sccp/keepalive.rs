@@ -1,7 +1,8 @@
 //! Shared progress carriers for committed scheduled Time outputs and SCCP due work.
 //!
-//! Heartbeat eligibility always borrows the original parent. Parliament due-work is an
-//! explicit unavailable dependency until its owner provides the G1–G3 iterator and receipt.
+//! Heartbeat eligibility always borrows the original parent. Parliament's terms come from
+//! their owner: its due predicate on a committed World (`parliament_iface::governance_due`),
+//! or `governance_due_applied` of the pass a block actually ran.
 
 use super::eligibility::{Current, EligibilityRead};
 use crate::state::{StateTransaction, WorldReadOnly};
@@ -13,7 +14,8 @@ use iroha_data_model::{
     transaction::{Executable, TransactionEntrypoint, TransactionPayload},
 };
 
-/// The external Parliament due-work observation has not been supplied.
+/// The Parliament due-work observation could not be made: the root selection or the
+/// Parliament tables cannot be read as a due set. Never an empty due set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("Parliament G1–G3 due-work observation is unavailable")]
 pub struct DueWorkUnavailable;
@@ -79,10 +81,7 @@ pub fn valid_shape(payload: &TransactionPayload) -> bool {
         return is_standalone(&payload.instructions);
     }
     is_standalone(&payload.instructions)
-        && payload
-            .authority
-            .try_signatory()
-            .is_some_and(|key| key.algorithm() == Algorithm::Ed25519)
+        && payload.authority.single_key_algorithm() == Ok(Algorithm::Ed25519)
         && payload.fee_payment.sponsor_program().is_none()
         && payload.fee_payment.charge_limits().is_empty()
         && payload.fee_payment.gas_limit().is_none()
@@ -102,12 +101,15 @@ pub(crate) fn heartbeat_due(source: &(impl EligibilityRead + ?Sized), time_ms: u
             .is_some_and(|due| time_ms >= due || cfg!(all(test, sumeragi_core_mutation = "HC312")))
 }
 
-/// Observe the shared due predicate against an original parent.
+/// Observe the shared due predicate against an original parent. `governance` supplies
+/// Parliament's terms and is asked only when no SCCP or scheduled term holds: the due
+/// predicate of a committed World, or `governance_due_applied` of the block's own pass (K2).
 pub(crate) fn due_from(
     source: &(impl EligibilityRead + ?Sized),
     committed_time_ms: Option<u64>,
     next_height: u64,
     time_ms: u64,
+    governance: impl FnOnce() -> Result<bool, DueWorkUnavailable>,
 ) -> Result<bool, DueWorkUnavailable> {
     if (source.fast_pause_due() && !cfg!(all(test, sumeragi_core_mutation = "HC313")))
         || heartbeat_due(source, time_ms)
@@ -120,19 +122,56 @@ pub(crate) fn due_from(
     {
         return Ok(true);
     }
-    super::parliament_iface::governance_due(next_height, time_ms)
+    governance()
 }
 
 /// Read shared admission/proposer due work from one committed World observation.
 /// # Errors
 /// Preserves unavailable Parliament work instead of treating it as an empty due set.
 pub fn due(
-    world: &(impl WorldReadOnly + ?Sized),
+    world: &impl WorldReadOnly,
     committed_time_ms: Option<u64>,
     next_height: u64,
     time_ms: u64,
 ) -> Result<bool, DueWorkUnavailable> {
-    due_from(&Current(world), committed_time_ms, next_height, time_ms)
+    due_from(
+        &Current(world),
+        committed_time_ms,
+        next_height,
+        time_ms,
+        || super::parliament_iface::governance_due(world, committed_time_ms, next_height, time_ms),
+    )
+}
+
+/// [`due`] on a committed World its caller has already authenticated as the global chain's.
+///
+/// The governance pass of a block runs Parliament's items on the root scope authenticated
+/// for that execution (`specs/sccp.md` §4.7.2), so an executor that holds that scope asks
+/// Parliament on that root directly. The committed scope metadata is not decoded again: the
+/// observation charges the caller's decode budget nothing for it, and a refused scope read
+/// cannot be taken for a root without Parliament work.
+/// # Errors
+/// As [`due`].
+pub(crate) fn due_on_global_root(
+    world: &impl WorldReadOnly,
+    committed_time_ms: Option<u64>,
+    next_height: u64,
+    time_ms: u64,
+) -> Result<bool, DueWorkUnavailable> {
+    due_from(
+        &Current(world),
+        committed_time_ms,
+        next_height,
+        time_ms,
+        || {
+            super::parliament_iface::governance_due_on_global_root(
+                world,
+                committed_time_ms,
+                next_height,
+                time_ms,
+            )
+        },
+    )
 }
 
 /// Original current SCCP heartbeat deadline, when repeated degraded heights permit it.
@@ -163,8 +202,23 @@ pub fn next_scheduled_at_ms(
     committed_time_ms.and_then(|since| Current(world).scheduled_progress_at_ms(since, next_height))
 }
 
-/// Earliest independently known progress deadline, even after degraded heartbeats stop.
-/// Parliament work remains unavailable until its authoritative iterator is supplied.
+/// Parliament's next-governance-progress time on the committed parent `world` for the
+/// candidate block at `next_height` (design §9): the least block time at which Parliament's
+/// terms of [`due`] hold, `Some(0)` for work due at any time, or `None` while only a pulse or
+/// a transaction can make Parliament work due. The keeper staggers it by `rank · 1 000 ms`.
+/// # Errors
+/// Preserves unavailable Parliament work instead of treating it as no deadline.
+pub fn next_governance_at_ms(
+    world: &impl WorldReadOnly,
+    committed_time_ms: Option<u64>,
+    next_height: u64,
+) -> Result<Option<u64>, DueWorkUnavailable> {
+    super::parliament_iface::next_governance_progress_at_ms(world, committed_time_ms, next_height)
+}
+
+/// Earliest independently known SCCP or scheduled progress deadline, even after degraded
+/// heartbeats stop. Parliament's deadline is [`next_governance_at_ms`], kept apart because its
+/// observation can be unavailable, as [`due`] asks Parliament only after these terms.
 #[must_use]
 pub fn next_progress_at_ms(
     world: &(impl WorldReadOnly + ?Sized),
@@ -187,7 +241,7 @@ pub fn next_progress_at_ms(
     reason = "SCCP refusal retains the original execution or validation owner without allocating during rejection"
 )]
 pub fn admit(
-    world: &(impl WorldReadOnly + ?Sized),
+    world: &impl WorldReadOnly,
     payload: &TransactionPayload,
     committed_time_ms: Option<u64>,
     next_height: u64,
@@ -242,7 +296,7 @@ pub(crate) fn check_count(count: usize) -> Result<(), &'static str> {
 /// # Errors
 /// Returns the original unavailable dependency if stale work cannot yet be classified.
 pub fn stale_due_work(
-    world: &(impl WorldReadOnly + ?Sized),
+    world: &impl WorldReadOnly,
     committed_time_ms: Option<u64>,
     next_height: u64,
     time_ms: u64,
@@ -263,17 +317,44 @@ pub(crate) struct ProgressClock {
 }
 
 impl ProgressClock {
+    /// Observe the committed parent `world`, whose root scope [`due`] reads from its
+    /// committed metadata.
     pub(crate) fn capture(
-        world: &(impl WorldReadOnly + ?Sized),
+        world: &impl WorldReadOnly,
         committed_time_ms: Option<u64>,
         next_height: u64,
         time_ms: u64,
+    ) -> Result<Self, DueWorkUnavailable> {
+        Self::observe(world, time_ms, || {
+            due(world, committed_time_ms, next_height, time_ms)
+        })
+    }
+
+    /// [`Self::capture`] for an executor that already authenticated `world` as the global
+    /// chain's committed parent ([`due_on_global_root`]): its pre-validation reads decode the
+    /// committed root scope once, in routing, where a refusal keeps its typed owner.
+    pub(crate) fn capture_on_global_root(
+        world: &impl WorldReadOnly,
+        committed_time_ms: Option<u64>,
+        next_height: u64,
+        time_ms: u64,
+    ) -> Result<Self, DueWorkUnavailable> {
+        Self::observe(world, time_ms, || {
+            due_on_global_root(world, committed_time_ms, next_height, time_ms)
+        })
+    }
+
+    /// Read the committed clock parameters of `world`, then make its due `observation`.
+    fn observe(
+        world: &impl WorldReadOnly,
+        time_ms: u64,
+        observation: impl FnOnce() -> Result<bool, DueWorkUnavailable>,
     ) -> Result<Self, DueWorkUnavailable> {
         let clock = clock_parameters(world).map_err(|_| DueWorkUnavailable)?;
         Ok(Self {
             time_ms,
             maximum_lag_ms: clock.due_work_max_lag_ms,
-            due: due(world, committed_time_ms, next_height, time_ms),
+            due: observation(),
         })
     }
 

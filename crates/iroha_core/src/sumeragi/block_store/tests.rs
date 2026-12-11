@@ -555,6 +555,54 @@ fn staging_preserves_original_identity_across_lookup_and_clear() {
     assert!(f.store.staging().get(&f.qc.block_hash).is_none());
     assert_eq!(first.block_hash, f.qc.block_hash);
 }
+
+#[test]
+fn append_measurement_requires_success_and_the_original_staged_allocation() {
+    let f = fixture();
+    let staging = f.store.staging();
+    let original = StagedBlock {
+        block_hash: f.qc.block_hash,
+        executed: f.executed.clone(),
+    };
+    let independent = StagedBlock {
+        block_hash: original.block_hash,
+        executed: SharedSignedBlock::reserve(&f.store.execution_budget)
+            .unwrap()
+            .initialize(f.executed.as_ref().clone()),
+    };
+    assert_eq!(original.executed, independent.executed);
+    let identity = original.executed.executed_block_wire_identity().unwrap();
+    staging.stage(original.clone());
+    assert!(staging.appended_identity(&original).is_none());
+    f.store.kura.fail_next_store_for_tests();
+    assert!(f.store.append(&f.body, &f.qc).is_err());
+    assert!(staging.appended_identity(&original).is_none());
+    f.store.append(&f.body, &f.qc).unwrap();
+    let receipt = staging.appended_identity(&original).unwrap();
+    let (source, wire) = receipt.measurement();
+    assert!(SharedSignedBlock::ptr_eq(source, &original.executed));
+    assert_eq!(wire, identity);
+    assert!(staging.appended_identity(&independent).is_none());
+    {
+        let _busy = staging.slot.lock();
+        assert!(staging.appended_identity(&original).is_none());
+        staging.record_append(&original, identity);
+    }
+
+    // Replacing the slot between a writer's lookup and its successful I/O
+    // must not grant the replacement the original graph's measurement.
+    staging.stage(independent.clone());
+    staging.record_append(&original, identity);
+    assert!(staging.appended_identity(&original).is_none());
+    assert!(staging.appended_identity(&independent).is_none());
+    // Committed readback checks the stored source and complete QC afresh.
+    // It did not validate the replacement, even when their bytes are identical.
+    f.store.append(&f.body, &f.qc).unwrap();
+    assert!(staging.appended_identity(&independent).is_none());
+    staging.clear();
+    staging.record_append(&original, identity);
+    assert!(staging.appended_identity(&original).is_none());
+}
 #[test]
 fn real_valid_future_certificate_cannot_skip_a_height_and_reopening_keeps_original_chain() {
     let f = fixture();

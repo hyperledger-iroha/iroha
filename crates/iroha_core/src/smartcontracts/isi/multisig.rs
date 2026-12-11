@@ -25,7 +25,7 @@ use crate::{
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     NetworkId, ValidationFail,
-    account::{AccountId, MultisigMember, MultisigPolicy},
+    account::{AccountClass, AccountController, AccountId, MultisigMember, MultisigPolicy},
     isi::{
         AddSignatory, InstructionBox, RemoveSignatory, SetAccountQuorum,
         error::{InstructionExecutionError, InvalidParameterError},
@@ -401,6 +401,36 @@ pub fn multisig_approval_outcome_state_key(
     ))
     .expect("multisig approval outcome path must be valid")
 }
+/// Match only the two canonical immutable effect keys of this exact multisig account.
+pub(crate) fn is_multisig_effect_key(path: &StatePath, account: &AccountId) -> bool {
+    let mut segments = path.as_ref().split('/');
+    let (Some(MULTISIG), Some(family), Some(entrypoint), Some(_), Some(proposal), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    let (Ok(hash), Ok(proposal)) = (
+        entrypoint.parse::<Hash>(),
+        proposal.parse::<MultisigProposalId>(),
+    ) else {
+        return false;
+    };
+    let expected = match family {
+        MULTISIG_APPROVAL_OUTCOME_STATE => {
+            multisig_approval_outcome_state_key(*hash.as_ref(), account, &proposal)
+        }
+        MULTISIG_PROPOSAL_TERMINAL_EXECUTION_STATE => {
+            multisig_proposal_terminal_execution_state_key(*hash.as_ref(), account, &proposal)
+        }
+        _ => return false,
+    };
+    path == &expected
+}
 fn account_role_suffix(account: &AccountId) -> String {
     const MAX_CANONICAL_SUFFIX_LEN: usize = 128;
     if let Ok(canonical_suffix) = account.canonical_i105()
@@ -428,10 +458,10 @@ fn rekey_multisig_account(
     spec: &MultisigSpec,
 ) -> Result<AccountId, InstructionExecutionError> {
     ensure_signatories_are_single(spec).map_err(map_validation_fail)?;
-    let policy = multisig_policy_from_spec(spec)?;
-    let updated_account = AccountId::new_multisig(policy);
+    let controller = AccountController::multisig(multisig_policy_from_spec(spec)?);
+    let updated_account = controller.account_id();
     ensure_controller_policy(
-        updated_account.controller(),
+        &controller,
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {
@@ -481,6 +511,7 @@ fn rekey_account_id(
     new_account: &AccountId,
     home_domain: Option<&iroha_model_base::domain::DomainId>,
 ) -> Result<(), InstructionExecutionError> {
+    super::sorafs_authority::guard_account_removal(&state_transaction.world, old_account)?;
     // A controller change cannot silently create a new retail identity or
     // discard an existing issuer attestation. A future owner-governed rekey
     // instruction must preserve the exact identity and DAY usage atomically.
@@ -766,6 +797,12 @@ fn rekey_account_id(
             authority: old_account.clone(),
         }
         .into();
+    let (c10_rekeys, c10_grantees) =
+        crate::smartcontracts::isi::triggers::isi::preflight_c10_rekey(
+            state_transaction,
+            old_account,
+            new_account,
+        )?;
     let global_trigger_permission_grantees = state_transaction
         .world
         .triggers
@@ -776,6 +813,7 @@ fn rekey_account_id(
             )
         })?
         .into_iter()
+        .chain(c10_grantees)
         .filter_map(|(current_grantee, migrated_grantee)| {
             state_transaction
                 .world
@@ -799,6 +837,12 @@ fn rekey_account_id(
                 format!("cannot apply preflighted data-trigger account rekey: {error}").into(),
             )
         })?;
+    crate::smartcontracts::isi::triggers::isi::apply_c10_rekey(
+        state_transaction,
+        c10_rekeys,
+        old_account,
+        new_account,
+    )?;
     // A controller change ends the lifecycle of the old controller-derived AccountId. Remove
     // permissions whose payload targets that identifier before it becomes absent; otherwise an
     // aliasless rekey followed by re-registration of the old ID would reactivate stale direct or
@@ -1032,16 +1076,9 @@ pub(crate) fn replace_account_controller(
     // this same atomic instruction batch (as regulated recovery also does).
     require_no_outstanding_proposals(state_transaction, old_account)
         .map_err(map_validation_fail)?;
-    let new_account = match new_controller {
-        iroha_data_model::account::AccountController::Single(signatory) => {
-            AccountId::new(signatory)
-        }
-        iroha_data_model::account::AccountController::Multisig(policy) => {
-            AccountId::new_multisig(policy)
-        }
-    };
+    let new_account = new_controller.account_id();
     ensure_controller_policy(
-        new_account.controller(),
+        &new_controller,
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {
@@ -1064,7 +1101,7 @@ pub(crate) fn replace_account_controller(
     }
     let previous_state = load_multisig_account_state_optional(state_transaction, old_account)
         .map_err(map_validation_fail)?;
-    if old_account.multisig_policy().is_some() && previous_state.is_none() {
+    if old_account.class() == AccountClass::Multisig && previous_state.is_none() {
         return Err(InstructionExecutionError::InvariantViolation(
             format!(
                 "multisig account `{old_account}` is missing its canonical native account state"
@@ -1087,7 +1124,7 @@ pub(crate) fn replace_account_controller(
             .smart_contract_state
             .remove(multisig_account_state_key(old_account));
     }
-    let next_state = if let Some(policy) = new_account.multisig_policy() {
+    let next_state = if let AccountController::Multisig(policy) = &new_controller {
         Some(
             multisig_state_from_policy(
                 state_transaction,
@@ -1667,6 +1704,24 @@ fn execute_register(
         uaid,
     } = instruction;
     validate_registration(state_transaction, &multisig_account_id, &spec)?;
+    let derived_only = crate::runtime::multisig_registration::selected(
+        state_transaction.world.runtime_selection.get(),
+    );
+    if derived_only {
+        // The anchor is an identity nobody has to control, and the rekey below would move
+        // everything recorded under it: only the identity the specification derives may be named.
+        let derived = AccountId::new_multisig(
+            multisig_policy_from_spec(&spec).map_err(ValidationFail::InstructionFailed)?,
+        );
+        if derived != multisig_account_id {
+            return Err(ValidationFail::NotPermitted(
+                crate::runtime::multisig_registration::foreign_anchor(
+                    &multisig_account_id,
+                    &derived,
+                ),
+            ));
+        }
+    }
     if account_exists(state_transaction, &multisig_account_id)? {
         let expected_account = AccountId::new_multisig(
             multisig_policy_from_spec(&spec).map_err(ValidationFail::InstructionFailed)?,
@@ -1706,6 +1761,14 @@ fn execute_register(
         {
             return Err(ValidationFail::NotPermitted(format!(
                 "multisig account `{multisig_account_id}` already exists with a different signatory policy"
+            )));
+        }
+        if derived_only
+            && previous_state.spec.transaction_ttl_ms != spec.transaction_ttl_ms
+            && authority.subject_id() != multisig_account_id.subject_id()
+        {
+            return Err(ValidationFail::NotPermitted(format!(
+                "multisig account `{multisig_account_id}` already exists with a different transaction TTL, which only the account itself may change"
             )));
         }
         let next_state = MultisigAccountState::new(multisig_account_id.clone(), home_domain, spec);
@@ -1760,6 +1823,34 @@ fn execute_propose(
     authority: &AccountId,
     instruction: &MultisigPropose,
 ) -> Result<(), ValidationFail> {
+    execute_propose_with_consent(state_transaction, authority, instruction, false)
+}
+
+/// The distinct signed opt-in uses the ordinary proposal authority and occurrence checks.
+pub(crate) fn execute_propose_current(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    instruction: &MultisigPropose,
+) -> Result<(), ValidationFail> {
+    crate::runtime::deferred_consent::require_enabled(state_transaction)
+        .map_err(ValidationFail::InstructionFailed)?;
+    execute_propose_with_consent(state_transaction, authority, instruction, true)
+}
+
+fn execute_propose_with_consent(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    instruction: &MultisigPropose,
+    current_bindings: bool,
+) -> Result<(), ValidationFail> {
+    crate::runtime::ironwood::admission::instructions(
+        &instruction.instructions,
+        state_transaction.world.runtime_selection.get(),
+    )
+    .map_err(|error| {
+        state_transaction
+            .attempt_error_to_validation_fail(error.map_rejection(ValidationFail::NotPermitted))
+    })?;
     let account = resolve_signatory_account(state_transaction, &instruction.account)?;
     if account != instruction.account {
         return Err(ValidationFail::NotPermitted(
@@ -1827,7 +1918,24 @@ fn execute_propose(
         expires_at_ms,
         approvals: BTreeSet::from([authority.clone()]),
     };
-    store_multisig_proposal_state(state_transaction, &state)
+    let consent = crate::runtime::deferred_consent::prepare_multisig(
+        state_transaction,
+        &state.multisig_account_id,
+        &state.instructions,
+        current_bindings,
+    )
+    .map_err(ValidationFail::InstructionFailed)?;
+    store_multisig_proposal_state(state_transaction, &state)?;
+    if let Some(consent) = consent {
+        state_transaction.world.runtime_deferred_consents.insert(
+            crate::runtime::deferred_consent::multisig_key(
+                &state.multisig_account_id,
+                state.proposal_id.as_bytes(),
+            ),
+            consent,
+        );
+    }
+    Ok(())
 }
 fn execute_approve(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1874,6 +1982,13 @@ fn execute_approve(
             MultisigApprovalOutcomeStatusV1::NotExecuted,
         );
     }
+    let expectation = crate::runtime::deferred_consent::check_multisig(
+        state_transaction,
+        &account,
+        proposal.proposal_id.as_bytes(),
+        &proposal.instructions,
+    )
+    .map_err(ValidationFail::InstructionFailed)?;
     upsert_subject_approval(&mut proposal.approvals, authority.clone());
     if approved_weight_by_subject(&spec, &proposal.approvals) < u32::from(spec.quorum.get()) {
         store_multisig_proposal_state(state_transaction, &proposal)?;
@@ -1898,26 +2013,30 @@ fn execute_approve(
         &execution_id,
     )?;
     let executor = state_transaction.world.executor.clone();
-    let result = (|| {
-        maybe_store_terminal_proposal_state(
-            state_transaction,
-            &proposal,
-            MultisigProposalTerminalStatus::Finalized,
-            &instruction.account,
-        )?;
-        prune_down(state_transaction, &account, &instruction.proposal_id);
-        for inner in &proposal.instructions {
-            executor.execute_instruction(state_transaction, &account, inner)?;
-        }
-        store_multisig_approval_outcome(
-            state_transaction,
-            &instruction.account,
-            &account,
-            &instruction.proposal_id,
-            &instruction.instructions_hash,
-            MultisigApprovalOutcomeStatusV1::Executed,
-        )
-    })();
+    let result = crate::runtime::deferred_consent::with_scope(
+        state_transaction,
+        expectation,
+        |state_transaction| {
+            maybe_store_terminal_proposal_state(
+                state_transaction,
+                &proposal,
+                MultisigProposalTerminalStatus::Finalized,
+                &instruction.account,
+            )?;
+            prune_down(state_transaction, &account, &instruction.proposal_id);
+            for inner in &proposal.instructions {
+                executor.execute_instruction(state_transaction, &account, inner)?;
+            }
+            store_multisig_approval_outcome(
+                state_transaction,
+                &instruction.account,
+                &account,
+                &instruction.proposal_id,
+                &instruction.instructions_hash,
+                MultisigApprovalOutcomeStatusV1::Executed,
+            )
+        },
+    );
     finish_multisig_deferred_execution(
         &mut state_transaction.multisig_deferred_execution_stack,
         &execution_id,
@@ -1953,7 +2072,7 @@ fn execute_cancel(
     // occurrence cannot itself be canceled; inspect before expiry traversal or writes.
     for inner in &target.instructions {
         if matches!(
-            proposal_instruction_attempt(inner)
+            proposal_instruction_attempt(inner, state_transaction.world.runtime_selection.get())
                 .map_err(|error| retain_multisig_read_attempt(state_transaction, error))?,
             Some(MultisigInstructionBox::Cancel(_))
         ) {
@@ -2060,9 +2179,11 @@ fn prune_expired_with_guard(
             return Ok(());
         }
         for instruction in &proposal_state.instructions {
-            if let Some(MultisigInstructionBox::Approve(approve)) =
-                proposal_instruction_attempt(instruction)
-                    .map_err(|error| retain_multisig_read_attempt(state_transaction, error))?
+            if let Some(MultisigInstructionBox::Approve(approve)) = proposal_instruction_attempt(
+                instruction,
+                state_transaction.world.runtime_selection.get(),
+            )
+            .map_err(|error| retain_multisig_read_attempt(state_transaction, error))?
             {
                 prune_expired_with_guard(
                     state_transaction,
@@ -2091,6 +2212,10 @@ fn prune_down(
     account: &AccountId,
     proposal_id: &MultisigProposalId,
 ) {
+    crate::runtime::deferred_consent::remove(
+        state_transaction,
+        crate::runtime::deferred_consent::multisig_key(account, proposal_id.as_bytes()),
+    );
     state_transaction
         .world
         .smart_contract_state
@@ -2123,7 +2248,7 @@ fn ensure_quorum_reachable(spec: &MultisigSpec) -> Result<(), ValidationFail> {
 }
 fn ensure_signatories_are_single(spec: &MultisigSpec) -> Result<(), ValidationFail> {
     for account in spec.signatories.keys() {
-        if account.controller().single_signatory().is_none() {
+        if account.class() != AccountClass::SingleKey {
             return Err(ValidationFail::NotPermitted(format!(
                 "multisig signatory `{account}` must be a single-key account"
             )));
@@ -2855,6 +2980,11 @@ pub(crate) fn validate_persisted_proposals<W: WorldReadOnly>(
             break;
         }
         let proposal = decode_proposal_state_at_key(key, bytes)?;
+        crate::runtime::ironwood::admission::instructions(
+            &proposal.instructions,
+            world.runtime_selection(),
+        )
+        .map_err(|error| error.map_rejection(ValidationFail::NotPermitted))?;
         if expected_network.is_some_and(|network| *network != proposal.network_id) {
             return Err(invalid_proposal_binding().into());
         }
@@ -2871,6 +3001,11 @@ pub(crate) fn validate_persisted_proposals<W: WorldReadOnly>(
         })
         .map_err(multisig_decode_attempt)?;
         validate_terminal_occurrence(&terminal)?;
+        crate::runtime::ironwood::admission::instructions(
+            &terminal.proposal.instructions,
+            world.runtime_selection(),
+        )
+        .map_err(|error| error.map_rejection(ValidationFail::NotPermitted))?;
         if expected_network.is_some_and(|network| *network != terminal.proposal.network_id)
             || *key
                 != multisig_proposal_terminal_state_key(
@@ -2886,8 +3021,9 @@ pub(crate) fn validate_persisted_proposals<W: WorldReadOnly>(
 
 fn proposal_instruction_attempt(
     instruction: &InstructionBox,
+    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
 ) -> Result<Option<MultisigInstructionBox>, Attempt<ValidationFail>> {
-    match MultisigInstructionBox::try_from(instruction) {
+    match crate::runtime::ironwood::admission::multisig_instruction(instruction, selection) {
         Ok(instruction) => Ok(Some(instruction)),
         Err(error) => match multisig_instruction_decode_attempt(error, |value| {
             multisig_state_decode_error(&value)
@@ -3069,6 +3205,7 @@ fn map_validation_fail(err: ValidationFail) -> InstructionExecutionError {
 mod tests {
     mod cancellation;
     mod proposal_attempt;
+    mod registration;
     mod sccp_record;
     use super::*;
     use crate::{
@@ -3124,8 +3261,8 @@ mod tests {
     use iroha_model_base::chain::ChainId;
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::topology::{DataSpaceId, LaneId};
+    use iroha_primitives::nonzero;
     use mv::storage::StorageReadOnly;
-    use nonzero_ext::nonzero;
     use std::{
         collections::{BTreeMap, BTreeSet},
         num::{NonZeroU16, NonZeroU64},
@@ -3144,11 +3281,15 @@ mod tests {
     ) -> MultisigProposalId {
         MultisigProposalId::derive(network, account, &test_nonce(hash))
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but not
+    /// the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("multisig ISI fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("multisig ISI fixture key generation should succeed")
     }
     include!("multisig/core_execution_tests.rs");
     include!("multisig/tests/occurrence.rs");
+    include!("multisig/tests/deferred_consent.rs");
     fn runtime_state(
         world: World,
         chain_id: ChainId,
@@ -3280,6 +3421,7 @@ mod tests {
         };
     }
     include!("multisig/parliament_rekey_tests.rs");
+    include!("multisig/tests/contract_call_arguments.rs");
     fn spec(signatories: BTreeMap<AccountId, u8>, quorum: u16) -> MultisigSpec {
         MultisigSpec {
             signatories,
@@ -3846,7 +3988,7 @@ mod tests {
         let registered_multisig_id = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         let account = tx
@@ -5080,7 +5222,8 @@ mod tests {
         use iroha_data_model::asset::{Asset, AssetBalanceScope};
         use iroha_model_base::topology::LaneId;
 
-        let old = new_account_id(&checked_keypair());
+        let old_key = checked_keypair();
+        let old = new_account_id(&old_key);
         let new_key = checked_keypair();
         let new = new_account_id(&new_key);
         let other = new_account_id(&checked_keypair());
@@ -5157,7 +5300,7 @@ mod tests {
             &old,
             &mut tx,
             &old,
-            AccountController::Single(old.expect_single_signatory().clone()),
+            AccountController::Single(old_key.public_key().clone()),
         )
         .unwrap_err();
         assert!(matches!(
@@ -5333,9 +5476,7 @@ mod tests {
             iroha_data_model::nexus::PublicLaneValidatorRecord {
                 lane_id: valid_lane,
                 validator: old_account.clone(),
-                peer_id: iroha_model_base::peer::PeerId::from(
-                    old_account.expect_single_signatory().clone(),
-                ),
+                peer_id: iroha_model_base::peer::PeerId::from(old_key.public_key().clone()),
                 stake_account: old_account.clone(),
                 total_stake: iroha_primitives::numeric::Quantity::from(1_u32),
                 self_stake: iroha_primitives::numeric::Quantity::from(1_u32),
@@ -5351,9 +5492,7 @@ mod tests {
             iroha_data_model::nexus::PublicLaneValidatorRecord {
                 lane_id: malformed_lane,
                 validator: old_account.clone(),
-                peer_id: iroha_model_base::peer::PeerId::from(
-                    old_account.expect_single_signatory().clone(),
-                ),
+                peer_id: iroha_model_base::peer::PeerId::from(old_key.public_key().clone()),
                 stake_account: old_account.clone(),
                 total_stake: iroha_primitives::numeric::Quantity::from(2_u32),
                 self_stake: iroha_primitives::numeric::Quantity::from(2_u32),
@@ -5672,8 +5811,8 @@ mod tests {
     #[test]
     fn rekey_rejects_privacy_reserve_before_moving_account_or_asset() {
         use iroha_data_model::privacy::{
-            PrivacyNamespaceScopeV1, PrivacyNamespaceV1, PrivacyOrchardPoolBootstrapDigestV1,
-            PrivacyPoolIdV1, PrivacyPoolNamespaceV1, PrivacyProtocolIdV1,
+            PrivacyNamespaceScopeV1, PrivacyOrchardPoolBootstrapDigestV1, PrivacyPoolIdV1,
+            PrivacyPoolNamespaceV1, PrivacyRuntimeNamespaceV1, PrivacyRuntimeProtocolIdV1,
         };
 
         tx!(
@@ -5709,8 +5848,8 @@ mod tests {
         tx.world.assets.insert(old_asset_id.clone(), value);
         tx.world.track_asset_holder(&old_asset_id);
         let owner = crate::privacy_state::PrivacyPublicReserveOwnerV1::Orchard {
-            namespace: PrivacyNamespaceV1::new(
-                PrivacyProtocolIdV1::OrchardHalo2ActionsV1,
+            namespace: PrivacyRuntimeNamespaceV1::new(
+                PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1,
                 PrivacyNamespaceScopeV1::Pool(PrivacyPoolNamespaceV1 {
                     pool_id: PrivacyPoolIdV1::new([0xD7; 32]),
                 }),
@@ -5766,7 +5905,7 @@ mod tests {
             .next()
             .expect("signatory exists");
         assert_eq!(register.home_domain.as_ref(), Some(&source_domain));
-        assert_eq!(signer_in_spec.controller(), signer.controller());
+        assert_eq!(signer_in_spec, &signer);
     }
     #[test]
     fn multisig_register_uaid_rekeys_index_and_rejects_identity_changes_or_adoption() {
@@ -6039,7 +6178,7 @@ mod tests {
         let registered_multisig_id = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         assert_eq!(
@@ -6431,7 +6570,7 @@ mod tests {
         let multisig_id = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         let (program, manifest) =
@@ -7186,7 +7325,7 @@ seiyaku TriggerDispatch { permission Admin;
         let registered_multisig_id = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         let stored_spec = multisig_spec(&tx, &registered_multisig_id).expect("stored spec");
@@ -7292,7 +7431,7 @@ seiyaku TriggerDispatch { permission Admin;
         let multisig_account = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         let instructions: Vec<InstructionBox> = Vec::new();

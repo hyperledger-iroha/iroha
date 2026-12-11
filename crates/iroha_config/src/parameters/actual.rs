@@ -1,6 +1,7 @@
 //! "Actual" layer of Iroha configuration parameters. It contains strongly-typed validated
 //! structures in a way that is efficient for Iroha internally.
 use error_stack::{Report, ResultExt};
+mod runtime_checkpoint;
 use iroha_config_base::{WithOrigin, read::ConfigReader, toml::TomlSource, util::Bytes};
 use iroha_crypto::{
     Algorithm, Hash, HashOf, KeyPair, PrivateKey, PublicKey, RamLfeSecret,
@@ -55,6 +56,7 @@ use iroha_primitives::{
     numeric::{Numeric, Quantity, XorQuantity},
     unique_vec::UniqueVec,
 };
+pub use runtime_checkpoint::ToriiRuntimeCheckpoint;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -68,6 +70,8 @@ use std::{
 mod actual_soranet_handshake_debug;
 mod amx_relay;
 pub use amx_relay::{AmxRelay, AmxRelayRoute};
+mod legacy_genesis;
+pub use legacy_genesis::{LegacyGenesisCryptoV1, LegacyGenesisStakingV1, LegacyGenesisV1};
 mod kagemusha_enrollment;
 pub use kagemusha_enrollment::{
     KagemushaEnrollmentIssuer, KagemushaEnrollmentProvider, KagemushaEnrollmentWorker,
@@ -385,8 +389,8 @@ impl DataDir {
 ///
 /// `iroha3d` loads this signer from [`NodeSecretFile::RuntimeSigner`] (`irohad::node_secrets`)
 /// and admits a configured `soracloud_runtime.submission.signer` only when it carries exactly
-/// [`handle_v1`], [`REVISION_V1`] and [`policy_digest_v1`]. Deployment renderers emit the same
-/// values, so they live here rather than in the daemon.
+/// [`handle_v1`](node_runtime_signer::handle_v1), [`REVISION_V1`](node_runtime_signer::REVISION_V1)
+/// and [`policy_digest_v1`](node_runtime_signer::policy_digest_v1). Deployment renderers emit the same values.
 pub mod node_runtime_signer {
     use iroha_crypto::{Algorithm, Hash, PublicKey};
 
@@ -1913,7 +1917,7 @@ impl_default!(SoranetHandshake => {
             client_capabilities: WithOrigin::inline(DEFAULT_CLIENT_CAPABILITIES.to_vec()),
             relay_capabilities: WithOrigin::inline(DEFAULT_RELAY_CAPABILITIES.to_vec()),
             trust_gossip: true,
-            kem_id: 1,
+            kem_id: soranet_pq::MlKemSuite::DEFAULT.kem_id(),
             sig_id: 1,
             resume_hash: None,
             pow: SoranetPow::default(),
@@ -2824,9 +2828,9 @@ impl_default!(Governance => {
 #[derive(Debug, Clone, Copy)]
 #[allow(clippy::struct_field_names)]
 pub struct Concurrency {
-    /// Minimum scheduler worker threads (0 = auto/physical cores)
+    /// Minimum scheduler worker threads (0 = available parallelism)
     pub scheduler_min_threads: usize,
-    /// Maximum scheduler worker threads (0 = auto/physical cores)
+    /// Maximum scheduler worker threads (0 = available parallelism)
     pub scheduler_max_threads: usize,
     /// Global Rayon thread pool size (0 = auto/physical cores)
     pub rayon_global_threads: usize,
@@ -3001,6 +3005,39 @@ pub struct Queue {
     pub expired_cull_interval: Duration,
     /// Maximum number of entries scanned per expired-transaction sweep.
     pub expired_cull_batch: NonZeroUsize,
+    /// Node-local bounds of the partition of signerless anonymous ballots.
+    pub anonymous_ballots: QueueAnonymousBallots,
+}
+/// Node-local bounds of the queue's partition of signerless anonymous ballots
+/// (`[queue.anonymous_ballots]`).
+///
+/// They are back-pressure of this node alone: they refuse or delay a submission and never
+/// decide whether a ballot is valid or what a block may carry. The partition's count and
+/// byte budget are separate from the ordinary queue's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueAnonymousBallots {
+    /// Most verified ballots kept resident.
+    pub pending_limit: NonZeroUsize,
+    /// Estimated retained memory budget of the resident ballots in bytes.
+    pub max_retained_bytes: NonZeroU64,
+    /// Most ballot proofs verified at once.
+    pub verifier_concurrency: NonZeroUsize,
+    /// Ballot proof verifications started per second, over every local source.
+    pub verification_rate_per_sec: NonZeroU32,
+    /// Ballot proof verifications started in one burst.
+    pub verification_burst: NonZeroU32,
+}
+impl Default for QueueAnonymousBallots {
+    fn default() -> Self {
+        Self {
+            pending_limit: super::defaults::queue::ANONYMOUS_BALLOT_PENDING_LIMIT,
+            max_retained_bytes: super::defaults::queue::ANONYMOUS_BALLOT_MAX_RETAINED_BYTES,
+            verifier_concurrency: super::defaults::queue::ANONYMOUS_BALLOT_VERIFIER_CONCURRENCY,
+            verification_rate_per_sec:
+                super::defaults::queue::ANONYMOUS_BALLOT_VERIFICATION_RATE_PER_SEC,
+            verification_burst: super::defaults::queue::ANONYMOUS_BALLOT_VERIFICATION_BURST,
+        }
+    }
 }
 /// Validator activation and capacity configuration for public lanes.
 /// Monetary staking terms belong exclusively to the original committed policy.
@@ -3044,21 +3081,6 @@ pub struct NexusHfSharedLeases {
 impl_default!(NexusHfSharedLeases => {
         Self {
             drain_grace: Duration::from_millis(defaults::nexus::hf_shared_leases::DRAIN_GRACE_MS),
-        }
-});
-/// Encrypted uploaded-model registry quota policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NexusUploadedModels {
-    /// Maximum plaintext bytes admitted for one uploaded model.
-    pub max_plaintext_bytes_per_model: u64,
-    /// Maximum encrypted chunk count admitted for one uploaded model.
-    pub max_chunk_count_per_model: u32,
-}
-impl_default!(NexusUploadedModels => {
-        Self {
-            max_plaintext_bytes_per_model:
-                defaults::nexus::uploaded_models::MAX_PLAINTEXT_BYTES_PER_MODEL,
-            max_chunk_count_per_model: defaults::nexus::uploaded_models::MAX_CHUNK_COUNT_PER_MODEL,
         }
 });
 /// Committee and quorum settings for protected-domain endorsements.
@@ -3120,6 +3142,19 @@ pub struct NexusAtomicPrivateSettlement {
     pub sidecar_max_records: NonZeroU32,
     /// Maximum canonical bytes retained by one local sidecar store.
     pub sidecar_max_total_bytes: NonZeroU64,
+    /// Maximum sidecar records one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
+    pub sidecar_max_unbound_records_per_sponsor: NonZeroU32,
+    /// Maximum canonical sidecar bytes one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
+    pub sidecar_max_unbound_bytes_per_sponsor: NonZeroU64,
+    /// Maximum private-settlement requests of one class doing blocking work at once.
+    ///
+    /// Sponsor-account, operator-key and unauthenticated status and receipt
+    /// requests each get this many permits.
+    pub max_inflight_requests: NonZeroU32,
+    /// Maximum private-settlement requests one account may have in flight at once.
+    pub max_inflight_requests_per_account: NonZeroU32,
 }
 impl_default!(NexusAtomicPrivateSettlement => {
         Self {
@@ -3131,6 +3166,22 @@ impl_default!(NexusAtomicPrivateSettlement => {
                 defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES,
             )
             .expect("private-settlement sidecar byte bound must be non-zero"),
+            sidecar_max_unbound_records_per_sponsor: NonZeroU32::new(
+                defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR,
+            )
+            .expect("private-settlement sponsor record quota must be non-zero"),
+            sidecar_max_unbound_bytes_per_sponsor: NonZeroU64::new(
+                defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+            )
+            .expect("private-settlement sponsor byte quota must be non-zero"),
+            max_inflight_requests: NonZeroU32::new(
+                defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS,
+            )
+            .expect("private-settlement in-flight bound must be non-zero"),
+            max_inflight_requests_per_account: NonZeroU32::new(
+                defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
+            )
+            .expect("private-settlement per-account in-flight bound must be non-zero"),
         }
 });
 /// Storage component participating in Nexus disk budgeting.
@@ -3345,8 +3396,6 @@ pub struct Nexus {
     pub fees: iroha_data_model::block::consensus::RootFeePolicy,
     /// Shared Hugging Face lease policy.
     pub hf_shared_leases: NexusHfSharedLeases,
-    /// Uploaded-model registry quota policy.
-    pub uploaded_models: NexusUploadedModels,
     /// Domain endorsement controls.
     pub endorsement: NexusEndorsement,
     /// AXT execution and expiry configuration.
@@ -3388,6 +3437,9 @@ pub struct Nexus {
     pub commit: Commit,
     /// Data-availability sampling configuration.
     pub da: Da,
+    /// Configured terms of a signed genesis that predates genesis-authored policy; see
+    /// [`LegacyGenesisV1`]. `None` on every network whose genesis signs its policies.
+    pub legacy_genesis: Option<LegacyGenesisV1>,
 }
 impl_default!(#[allow(clippy::derivable_impls)] Nexus => {
         Self {
@@ -3395,7 +3447,6 @@ impl_default!(#[allow(clippy::derivable_impls)] Nexus => {
             staking: NexusStaking::default(),
             fees: defaults::nexus::fees::genesis_policy(),
             hf_shared_leases: NexusHfSharedLeases::default(),
-            uploaded_models: NexusUploadedModels::default(),
             endorsement: NexusEndorsement::default(),
             axt: NexusAxt::default(),
             atomic_private_settlement: NexusAtomicPrivateSettlement::default(),
@@ -3413,6 +3464,7 @@ impl_default!(#[allow(clippy::derivable_impls)] Nexus => {
             autoscale: Autoscale::default(),
             commit: Commit::default(),
             da: Da::default(),
+            legacy_genesis: None,
         }
 });
 impl Nexus {
@@ -3664,6 +3716,39 @@ impl NexusConsensusAtomicPrivateSettlementV1 {
         }
     }
 }
+/// Immutable quota slots of the original V1 signed commitments: the uploaded-model ceilings and
+/// the two DA ingest ceilings of the Nexus consensus-policy preimage, which the Nexus/AMX context
+/// also carries.
+///
+/// These values identify the canonical first-release baseline; they are not admission settings.
+/// The quotas a chain applies are its committed `nexus_quota_policy_v1`
+/// ([`iroha_data_model::nexus_quota_policy::NexusQuotaPolicyV1`]), or that policy's protocol
+/// default on a root that does not recognize it; no node setting supplies them. Every
+/// first-release network signed these values, so the slots keep the bytes of every signed
+/// genesis, and a governed change of a quota changes no signed commitment.
+///
+/// The borrowed Nexus authority encoder writes these same values, so both encodings of the
+/// consensus preimage stay byte-identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NexusConsensusQuotaSlotsV1 {
+    /// Slot `uploaded_models.max_plaintext_bytes_per_model`.
+    pub max_plaintext_bytes_per_model: u64,
+    /// Slot `uploaded_models.max_chunk_count_per_model`.
+    pub max_chunk_count_per_model: u32,
+    /// Slot `da.ingest_quota_max_count_per_account`.
+    pub ingest_quota_max_count_per_account: u64,
+    /// Slot `da.ingest_quota_max_bytes_per_account`.
+    pub ingest_quota_max_bytes_per_account: u64,
+}
+impl NexusConsensusQuotaSlotsV1 {
+    /// Exact signed V1 values, independent of the committed quota policy and of configuration.
+    pub const FROZEN: Self = Self {
+        max_plaintext_bytes_per_model: 68_719_476_736,
+        max_chunk_count_per_model: 16_384,
+        ingest_quota_max_count_per_account: 1_024,
+        ingest_quota_max_bytes_per_account: 68_719_476_736,
+    };
+}
 #[derive(Encode)]
 struct NexusConsensusGovernanceV1 {
     default_module: Option<String>,
@@ -3859,6 +3944,8 @@ pub fn nexus_consensus_policy_preimage_with_runtime_policies(
     if nexus.compliance.enabled && compliance_policy_digest.is_none() {
         return Err(NexusConsensusPolicyDigestError::MissingCompliancePolicyDigest);
     }
+    // The quota slots keep their signed V1 values; quotas are committed policy.
+    let quotas = NexusConsensusQuotaSlotsV1::FROZEN;
     let rules = nexus
         .routing_policy
         .rules
@@ -3937,8 +4024,8 @@ pub fn nexus_consensus_policy_preimage_with_runtime_policies(
             drain_grace: nexus.hf_shared_leases.drain_grace.into(),
         },
         uploaded_models: NexusConsensusUploadedModelsV1 {
-            max_plaintext_bytes_per_model: nexus.uploaded_models.max_plaintext_bytes_per_model,
-            max_chunk_count_per_model: nexus.uploaded_models.max_chunk_count_per_model,
+            max_plaintext_bytes_per_model: quotas.max_plaintext_bytes_per_model,
+            max_chunk_count_per_model: quotas.max_chunk_count_per_model,
         },
         endorsement: NexusConsensusEndorsementV1 {
             committee_keys: endorsement_committee_keys,
@@ -4000,8 +4087,8 @@ pub fn nexus_consensus_policy_preimage_with_runtime_policies(
             threshold_base: nexus.da.threshold_base.get(),
             per_attester_shards: nexus.da.per_attester_shards.get(),
             ingest_quota_window_blocks: nexus.da.ingest_quota_window_blocks.get(),
-            ingest_quota_max_count_per_account: nexus.da.ingest_quota_max_count_per_account.get(),
-            ingest_quota_max_bytes_per_account: nexus.da.ingest_quota_max_bytes_per_account.get(),
+            ingest_quota_max_count_per_account: quotas.ingest_quota_max_count_per_account,
+            ingest_quota_max_bytes_per_account: quotas.ingest_quota_max_bytes_per_account,
             audit_sample_size: nexus.da.audit.sample_size.get(),
             audit_window_count: nexus.da.audit.window_count.get(),
             audit_interval: nexus.da.audit.interval.into(),
@@ -4015,6 +4102,13 @@ pub fn nexus_consensus_policy_preimage_with_runtime_policies(
             )?,
         },
     };
+    if let Some(legacy) = nexus.legacy_genesis.as_ref() {
+        return Ok(legacy_genesis::nexus_policy_preimage(
+            preimage,
+            legacy,
+            original_fees.unwrap_or(&nexus.fees),
+        ));
+    }
     Ok(preimage.encode())
 }
 #[derive(Encode)]
@@ -4053,6 +4147,14 @@ impl ExecutionPolicyFieldsV1 {
             "governance.runtime_upgrade_provenance.signature_threshold",
             &0_u64,
         );
+    }
+
+    /// Bind the quarantine lane's per-transaction budget under its signed V1 slot name.
+    /// The budget is now a gas cap, but every genesis signed before that rename, Taira's
+    /// included, binds it as `pipeline.quarantine_tx_max_cycles`; the value keeps its u64
+    /// encoding, so the same budget yields the same digest.
+    fn push_frozen_quarantine_tx_budget_v1(&mut self, budget: u64) {
+        self.push("pipeline.quarantine_tx_max_cycles", &budget);
     }
 }
 fn execution_policy_usize(value: usize) -> u64 {
@@ -4100,6 +4202,7 @@ pub fn execution_policy_digest_v1(
     settlement: &Settlement,
     nexus_policy_digest: [u8; 32],
     zk_policy_digest: [u8; 32],
+    legacy_crypto: Option<&LegacyGenesisCryptoV1>,
 ) -> [u8; 32] {
     const DOMAIN: &[u8] = b"iroha:execution-policy:v1\0";
     const VERSION: u16 = 1;
@@ -4163,10 +4266,7 @@ pub fn execution_policy_digest_v1(
         "pipeline.quarantine_max_txs_per_block",
         &execution_policy_usize(pipeline.quarantine_max_txs_per_block),
     );
-    policy.push(
-        "pipeline.quarantine_tx_max_cycles",
-        &pipeline.quarantine_tx_max_cycles,
-    );
+    policy.push_frozen_quarantine_tx_budget_v1(pipeline.quarantine_tx_max_gas);
     policy.push(
         "pipeline.query_max_fetch_size",
         &pipeline.query_max_fetch_size,
@@ -4194,6 +4294,10 @@ pub fn execution_policy_digest_v1(
     policy.push("pipeline.amx_per_syscall_ns", &pipeline.amx_per_syscall_ns);
     // Ordinary crypto admission belongs exclusively to committed Parameters.
     // Local generation defaults and implementation selection carry no execution authority.
+    // A pre-policy genesis instead bound its configured crypto terms at this position.
+    if let Some(crypto) = legacy_crypto {
+        legacy_genesis::push_execution_crypto(&mut policy, crypto);
+    }
     // Oracle state transitions, economics, governance, and binding admission.
     policy.push(
         "oracle.history_depth",
@@ -4646,10 +4750,9 @@ pub fn execution_policy_digest_v1(
         &content.max_retention_blocks,
     );
     policy.push("content.chunk_size_bytes", &content.chunk_size_bytes);
-    policy.push(
-        "content.publish_allow_accounts",
-        &execution_policy_canonical_set(content.publish_allow_accounts.iter()),
-    );
+    // Fixed V1 term: no setting holds a publisher list, and the preimage keeps
+    // the canonical empty set every default chain signed.
+    policy.push("content.publish_allow_accounts", &Vec::<Vec<u8>>::new());
     policy.push(
         "content.default_cache_max_age_secs",
         &content.default_cache_max_age_secs,
@@ -4659,7 +4762,8 @@ pub fn execution_policy_digest_v1(
         &content.max_cache_max_age_secs,
     );
     policy.push("content.immutable_bundles", &content.immutable_bundles);
-    policy.push("content.default_auth_mode", &content.default_auth_mode);
+    // Fixed V1 term: a bundle manifest that names no mode is public.
+    policy.push("content.default_auth_mode", &ContentAuthMode::Public);
     policy.push("content.stripe_layout", &content.stripe_layout);
     policy.push(
         "settlement.router.twap_window",
@@ -5167,11 +5271,10 @@ pub struct Da {
     /// Number of shards each attester must verify per slot.
     pub per_attester_shards: NonZeroU16,
     /// Number of consecutive block heights in one deterministic ingest quota window.
+    ///
+    /// The count and byte ceilings of a window are committed policy
+    /// (`nexus_quota_policy_v1`), not node configuration.
     pub ingest_quota_window_blocks: NonZeroU64,
-    /// Maximum accepted DA ingests per account in one quota window.
-    pub ingest_quota_max_count_per_account: NonZeroU64,
-    /// Maximum canonical DA payload bytes per account in one quota window.
-    pub ingest_quota_max_bytes_per_account: NonZeroU64,
     /// Rolling audit configuration.
     pub audit: DaAudit,
     /// Recovery deadline configuration.
@@ -5197,14 +5300,6 @@ impl_default!(Da => {
                 defaults::nexus::da::INGEST_QUOTA_WINDOW_BLOCKS,
             )
             .expect("default ingest quota window > 0"),
-            ingest_quota_max_count_per_account: NonZeroU64::new(
-                defaults::nexus::da::INGEST_QUOTA_MAX_COUNT_PER_ACCOUNT,
-            )
-            .expect("default ingest quota count > 0"),
-            ingest_quota_max_bytes_per_account: NonZeroU64::new(
-                defaults::nexus::da::INGEST_QUOTA_MAX_BYTES_PER_ACCOUNT,
-            )
-            .expect("default ingest quota bytes > 0"),
             audit: DaAudit::default(),
             recovery: DaRecovery::default(),
             rotation: DaRotation::default(),
@@ -5420,7 +5515,7 @@ pub struct Pipeline {
     pub ivm_execution_max_bytes: usize,
     /// Original State capture work policy, independent of allocation and committed validity.
     pub state_capture: StateCapture,
-    /// Rayon worker cap for prover/trace verification (0 = physical cores).
+    /// Rayon worker cap for prover/trace verification (0 = available parallelism).
     pub ivm_prover_threads: usize,
     /// Maximum instructions allowed per overlay (0 = unlimited).
     pub overlay_max_instructions: usize,
@@ -5430,7 +5525,7 @@ pub struct Pipeline {
     pub overlay_chunk_instructions: usize,
     /// Committed pipeline fee projection; node configuration cannot set it.
     pub gas: Gas,
-    /// Mandatory admission-time ceiling for `ProgramMetadata.max_cycles`.
+    /// Mandatory admission-time ceiling for the ZK trace bound `ProgramMetadata.max_cycles`.
     pub ivm_max_cycles_upper_bound: NonZeroU64,
     /// Maximum decoded Kotodama instructions accepted during admission (0 = unlimited).
     pub ivm_max_decoded_instructions: u64,
@@ -5438,8 +5533,8 @@ pub struct Pipeline {
     pub ivm_max_decoded_bytes: u64,
     /// Maximum transactions processed by the quarantine lane per block (0 = disabled).
     pub quarantine_max_txs_per_block: usize,
-    /// Per-transaction cycle cap for quarantine lane (0 = unlimited).
-    pub quarantine_tx_max_cycles: u64,
+    /// Per-transaction gas cap for the quarantine lane (0 = no cap).
+    pub quarantine_tx_max_gas: u64,
     /// Default cursor mode for server-facing query endpoints.
     pub query_default_cursor_mode: QueryCursorMode,
     /// Maximum fetch size for iterable queries executed inside the IVM.
@@ -5487,7 +5582,7 @@ impl_default!(Pipeline => {
             ivm_max_decoded_instructions: defaults::pipeline::IVM_MAX_DECODED_INSTRUCTIONS,
             ivm_max_decoded_bytes: defaults::pipeline::IVM_MAX_DECODED_BYTES,
             quarantine_max_txs_per_block: defaults::pipeline::QUARANTINE_MAX_TXS_PER_BLOCK,
-            quarantine_tx_max_cycles: defaults::pipeline::QUARANTINE_TX_MAX_CYCLES,
+            quarantine_tx_max_gas: defaults::pipeline::QUARANTINE_TX_MAX_GAS,
             query_default_cursor_mode: QueryCursorMode::Ephemeral,
             query_max_fetch_size: defaults::pipeline::QUERY_MAX_FETCH_SIZE,
             query_stored_min_gas_units: defaults::pipeline::QUERY_STORED_MIN_GAS_UNITS,
@@ -5612,16 +5707,26 @@ pub fn sumeragi_nexus_amx_context_preimage(
         tag::STAKING_RESTRICTED_VALIDATOR_MODE,
         &restricted_validator_mode,
     );
-    preimage.field(
-        tag::STAKING_MAX_VALIDATORS,
-        &nexus.staking.max_validators.get(),
-    );
-    // The exact caller-owned original policy is encoded once as a typed option.
-    // No node-local fee defaults, account rendering or monetary mirror is consulted.
-    preimage.field(
-        tag::ROOT_FEE_POLICY,
-        &original_fees.map(norito::core::PayloadRef),
-    );
+    if let Some(legacy) = nexus.legacy_genesis.as_ref() {
+        // A pre-policy genesis committed its configured staking terms and each fee term.
+        legacy_genesis::write_amx_staking_and_fees(
+            &mut preimage,
+            nexus,
+            legacy,
+            original_fees.unwrap_or(&nexus.fees),
+        );
+    } else {
+        preimage.field(
+            tag::STAKING_MAX_VALIDATORS,
+            &nexus.staking.max_validators.get(),
+        );
+        // The exact caller-owned original policy is encoded once as a typed option.
+        // No node-local fee defaults, account rendering or monetary mirror is consulted.
+        preimage.field(
+            tag::ROOT_FEE_POLICY,
+            &original_fees.map(norito::core::PayloadRef),
+        );
+    }
     preimage.field(
         tag::DATASPACE_FEE_SPONSOR_PROGRAM_IDS,
         &nexus.dataspace_fee_sponsor_program_ids,
@@ -5707,13 +5812,15 @@ pub fn sumeragi_nexus_amx_context_preimage(
         tag::DA_INGEST_QUOTA_WINDOW_BLOCKS,
         &da.ingest_quota_window_blocks.get(),
     );
+    // The quota ceilings keep their signed V1 values; quotas are committed policy.
+    let quotas = NexusConsensusQuotaSlotsV1::FROZEN;
     preimage.field(
         tag::DA_INGEST_QUOTA_MAX_COUNT_PER_ACCOUNT,
-        &da.ingest_quota_max_count_per_account.get(),
+        &quotas.ingest_quota_max_count_per_account,
     );
     preimage.field(
         tag::DA_INGEST_QUOTA_MAX_BYTES_PER_ACCOUNT,
-        &da.ingest_quota_max_bytes_per_account.get(),
+        &quotas.ingest_quota_max_bytes_per_account,
     );
     preimage.field(tag::DA_AUDIT_SAMPLE_SIZE, &da.audit.sample_size.get());
     preimage.field(tag::DA_AUDIT_WINDOW_COUNT, &da.audit.window_count.get());
@@ -5952,8 +6059,6 @@ pub struct Content {
     pub max_retention_blocks: u64,
     /// Chunk size (bytes) used during ingestion.
     pub chunk_size_bytes: u32,
-    /// Optional allow-list of accounts permitted to publish bundles.
-    pub publish_allow_accounts: Vec<iroha_data_model::account::AccountId>,
     /// Rate/bandwidth limits for the content gateway.
     pub limits: ContentLimits,
     /// Default Cache-Control max-age (seconds) applied to bundles.
@@ -5962,8 +6067,6 @@ pub struct Content {
     pub max_cache_max_age_secs: u32,
     /// Whether bundles are immutable by default.
     pub immutable_bundles: bool,
-    /// Default read auth mode for bundles that omit an override.
-    pub default_auth_mode: ContentAuthMode,
     /// Service-level objectives for the content gateway.
     pub slo: ContentSlo,
     /// Proof-of-work guard configuration for content fetches.
@@ -6141,7 +6244,7 @@ pub struct Gas {
 impl Default for Gas {
     fn default() -> Self {
         Self {
-            tech_account_id: defaults::pipeline::GAS_TECH_ACCOUNT_ID.to_owned(),
+            tech_account_id: defaults::pipeline::gas_tech_account(),
             accepted_assets: Vec::new(),
             units_per_gas: Vec::new(),
         }
@@ -6304,7 +6407,7 @@ impl_default!(Queue => {
             max_retained_bytes: defaults::queue::MAX_RETAINED_BYTES,
             expired_cull_interval: defaults::queue::EXPIRED_CULL_INTERVAL,
             expired_cull_batch: defaults::queue::EXPIRED_CULL_BATCH,
-
+            anonymous_ballots: QueueAnonymousBallots::default(),
         }
 });
 /// Node role in consensus participation.
@@ -6670,6 +6773,13 @@ pub struct TransactionGossiper {
     /// Dataspace-aware targeting options.
     pub dataspace: DataspaceGossip,
 }
+
+impl TransactionGossiper {
+    /// Data availability relay polling keeps its 100 ms floor on fast transaction networks.
+    pub fn da_relay_period(&self) -> Duration {
+        self.gossip_period.max(super::MIN_TIMER_INTERVAL)
+    }
+}
 /// Proof endpoint DoS/backpressure policy.
 #[derive(Debug, Clone, Copy)]
 pub struct ProofApi {
@@ -6903,6 +7013,8 @@ pub struct Torii {
     pub max_content_len: Bytes,
     /// Base directory for Torii persistence (attachments, webhooks, DA queues).
     pub data_dir: PathBuf,
+    /// Optional immutable exported checkpoint provider and its finite local resources.
+    pub runtime_checkpoint: ToriiRuntimeCheckpoint,
     /// Optional key pair used to sign transaction submission receipts.
     pub receipt_signer: Option<KeyPair>,
     /// Optional per-authority query rate (tokens/sec). None disables limiting.
@@ -6919,7 +7031,7 @@ pub struct Torii {
     pub query_fanout_max_retained_bytes: Bytes,
     /// Maximum complete working set for one query, independent of aggregate capacity.
     pub query_fanout_max_working_set_bytes: Bytes,
-    /// Maximum initial full-native-finality working set within the same shared fanout pool.
+    /// Maximum initial native-finality/anchor working set within the same shared fanout pool.
     pub finality_max_working_set_bytes: Bytes,
     /// Bytes retained by this node's authenticated SCCP history-node cache.
     pub sccp_history_cache_max_bytes: Bytes,
@@ -7066,6 +7178,8 @@ pub struct Torii {
     pub iso_bridge: IsoBridge,
     /// Transaction-ingress compute and HTTP batch limits.
     pub transaction_ingress: TransactionIngress,
+    /// Isolated ingress bounds of signerless anonymous-ballot submissions.
+    pub anonymous_ballot_ingress: AnonymousBallotIngress,
     /// Data-availability ingest configuration.
     pub da_ingest: DaIngest,
     /// `SoraFS` discovery cache configuration.
@@ -7124,6 +7238,7 @@ impl fmt::Debug for Torii {
             .field("address", &self.address)
             .field("max_content_len", &self.max_content_len)
             .field("data_dir", &self.data_dir)
+            .field("runtime_checkpoint", &self.runtime_checkpoint)
             .field(
                 "receipt_signer",
                 &RedactedSecret::present(self.receipt_signer.is_some()),
@@ -7828,6 +7943,35 @@ impl_default!(TransactionIngress => {
                 super::defaults::torii::VERIFIED_SOURCE_BODY_READ_TIMEOUT,
         }
 });
+/// Torii's isolated ingress of signerless anonymous-ballot submissions
+/// (`[torii.anonymous_ballot_ingress]`).
+///
+/// The route is account- and session-free, so every bound is global: no token, address,
+/// scope or nullifier keys it. The bounds are local back-pressure; the ballot's own admission
+/// stamp and proof decide whether the queue keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnonymousBallotIngress {
+    /// Maximum number of concurrent ingress jobs (body read, decode, admission, proof).
+    pub max_concurrent_compute_jobs: NonZeroUsize,
+    /// Largest accepted submission body in bytes.
+    pub max_body_bytes: NonZeroUsize,
+    /// Submissions admitted per second over all callers together.
+    pub submissions_per_sec: NonZeroU32,
+    /// Submissions admitted in one burst over all callers together.
+    pub submission_burst: NonZeroU32,
+}
+impl Default for AnonymousBallotIngress {
+    fn default() -> Self {
+        Self {
+            max_concurrent_compute_jobs:
+                super::defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS,
+            max_body_bytes: super::defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES,
+            submissions_per_sec:
+                super::defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSIONS_PER_SEC,
+            submission_burst: super::defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSION_BURST,
+        }
+    }
+}
 /// Data-availability ingest configuration.
 #[derive(Clone)]
 #[allow(clippy::struct_field_names)]
@@ -7845,6 +7989,8 @@ pub struct DaIngest {
     pub replay_cache_store_dir: PathBuf,
     /// Directory where canonical DA manifests are queued for `SoraFS` orchestration.
     pub manifest_store_dir: PathBuf,
+    /// Hard per-spool DA source reservation limit, including retained shards and write headroom.
+    pub source_storage_budget_bytes: NonZeroU64,
     /// Maximum number of concurrent CPU-intensive DA ingest jobs.
     pub max_concurrent_compute_jobs: NonZeroUsize,
     /// Maximum number of DA spool batches queued for async disk persistence.
@@ -7880,6 +8026,10 @@ impl fmt::Debug for DaIngest {
             )
             .field("replay_cache_store_dir", &self.replay_cache_store_dir)
             .field("manifest_store_dir", &self.manifest_store_dir)
+            .field(
+                "source_storage_budget_bytes",
+                &self.source_storage_budget_bytes,
+            )
             .field(
                 "max_concurrent_compute_jobs",
                 &self.max_concurrent_compute_jobs,
@@ -7938,6 +8088,7 @@ impl_default!(DaIngest => {
             replay_cache_max_sequence_lag: super::defaults::torii::DA_REPLAY_CACHE_MAX_SEQUENCE_LAG,
             replay_cache_store_dir: super::defaults::torii::da_replay_cache_store_dir(),
             manifest_store_dir: super::defaults::torii::da_manifest_store_dir(),
+            source_storage_budget_bytes: super::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES,
             max_concurrent_compute_jobs: super::defaults::torii::DA_MAX_CONCURRENT_COMPUTE_JOBS,
             spool_queue_capacity: super::defaults::torii::DA_SPOOL_QUEUE_CAPACITY,
             spool_batch_max: super::defaults::torii::DA_SPOOL_BATCH_MAX,
@@ -10638,7 +10789,7 @@ impl_default!(DiagnosticTrace => {
 /// Native STARK/FRI verification settings.
 #[derive(Debug, Clone, Copy)]
 pub struct Stark {
-    /// Enable native STARK verification (requires `zk-stark` build feature).
+    /// Enable native STARK verification.
     pub enabled: bool,
     /// Maximum accepted outer STARK `OpenVerifyEnvelope` length (bytes).
     pub max_envelope_bytes: usize,
@@ -10793,7 +10944,7 @@ pub struct Nts {
     pub per_peer_buffer: usize,
     /// Enable EMA smoothing of network offset.
     pub smoothing_enabled: bool,
-    /// EMA alpha in [0,1]; higher means more responsive.
+    /// EMA alpha in the inclusive range from 0 to 1. Higher values respond faster.
     pub smoothing_alpha: f64,
     /// Maximum allowed adjustment per minute (ms) when smoothing.
     pub max_adjust_ms_per_min: u64,

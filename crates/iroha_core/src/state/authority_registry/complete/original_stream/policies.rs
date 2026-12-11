@@ -28,22 +28,18 @@ pub(super) fn append(
     let runtime = &fields.canonical_runtime;
     let parameters = &fields.world.parameters;
     let mode = parameters.mode();
-    let (current_runtime, before_runtime) =
-        runtime.frozen_values().ok_or(CaptureError::NotFrozen)?;
-    let (current_parameters, before_parameters) =
-        parameters.frozen_values().ok_or(CaptureError::NotFrozen)?;
-    if !runtime.belongs_to(&fields.state_ref.canonical_runtime)
-        || runtime.mode() != mode
-        || runtime.retained_read_matches_current(&fields.state_ref.canonical_runtime) != Some(true)
-    {
-        return Err(CaptureError::Changed("state.canonical_runtime"));
-    }
-    if !parameters.belongs_to(&fields.state_ref.world.parameters)
-        || parameters.retained_read_matches_current(&fields.state_ref.world.parameters)
-            != Some(true)
-    {
-        return Err(CaptureError::Changed("world.parameters"));
-    }
+    let (current_runtime, before_runtime) = output.cell_values(
+        "state.canonical_runtime",
+        runtime,
+        &fields.state_ref.canonical_runtime,
+        mode,
+    )?;
+    let (current_parameters, before_parameters) = output.cell_values(
+        "world.parameters",
+        parameters,
+        &fields.state_ref.world.parameters,
+        mode,
+    )?;
     if current_parameters.root_fees().is_none()
         || (fields._curr_block.height().get() > 1 && before_parameters.root_fees().is_none())
     {
@@ -82,15 +78,64 @@ pub(super) fn append(
     }
     immutable!("state.oracle", oracle_policy::borrowed(&fields.oracle));
     immutable!("state.gov", governance_policy::borrowed(&fields.gov));
-    immutable!(
-        "state.settlement",
-        settlement_policy::borrowed(&fields.settlement)
-    );
-    immutable!(
-        "state.content",
-        content_policy::BorrowedContentPolicy::new(&fields.content, output.budget())
-            .map_err(order)?
-    );
+    // The router inputs and the content limits are committed policy of a root that
+    // recognizes them (`runtime::committed_policy`): each side encodes the effective value
+    // of its own parameters and selection versions over the installed constants, so a root
+    // that recognizes neither keeps the constant bytes.
+    let selection = &fields.world.runtime_selection;
+    let (current_selection, before_selection) = output.cell_values(
+        "world.runtime_selection",
+        selection,
+        &fields.state_ref.world.runtime_selection,
+        selection.mode(),
+    )?;
+    let committed_touched = parameters_touched || selection.touched_value().is_some();
+    if !output.skip_cell_projection("state.settlement", source(), committed_touched)? {
+        let current = crate::runtime::committed_policy::effective_settlement(
+            &fields.state_ref.settlement,
+            current_selection,
+            current_parameters,
+        );
+        let before = crate::runtime::committed_policy::effective_settlement(
+            &fields.state_ref.settlement,
+            before_selection,
+            before_parameters,
+        );
+        let (current, before) = (
+            settlement_policy::borrowed(&current),
+            settlement_policy::borrowed(&before),
+        );
+        output.projected_cell(
+            "state.settlement",
+            source(),
+            committed_touched,
+            |writer| bare(&current, writer),
+            |writer| bare(&before, writer),
+        )?;
+    }
+    if !output.skip_cell_projection("state.content", source(), committed_touched)? {
+        let current = crate::runtime::committed_policy::effective_content(
+            &fields.state_ref.content,
+            current_selection,
+            current_parameters,
+        );
+        let before = crate::runtime::committed_policy::effective_content(
+            &fields.state_ref.content,
+            before_selection,
+            before_parameters,
+        );
+        let (current, before) = (
+            content_policy::borrowed(&current),
+            content_policy::borrowed(&before),
+        );
+        output.projected_cell(
+            "state.content",
+            source(),
+            committed_touched,
+            |writer| bare(&current, writer),
+            |writer| bare(&before, writer),
+        )?;
+    }
 
     if !output.skip_cell_projection("state.pipeline", source(), parameters_touched)? {
         let current = pipeline_policy::BorrowedPipelinePolicy::new(

@@ -35,7 +35,8 @@
 //! [`iroha_data_model::sumeragi_finality`]; this module produces those canonical values from
 //! Core's execution witnesses and retained schedule without defining a parallel wire layout.
 
-use iroha_crypto::{Hash, HashOf, MerkleTree, MerkleTreeCommitment};
+use crate::state::VerifiedExecutionOutput;
+use iroha_crypto::{HashOf, MerkleTree, MerkleTreeCommitment};
 use iroha_data_model::{
     block::{SignedBlock, consensus::ExecWitness},
     events::EventBox,
@@ -52,9 +53,9 @@ use norito::NoritoDeserialize;
 use norito::NoritoSerialize;
 use thiserror::Error;
 
-use super::schedule::NativeExecutionInputs;
 #[cfg(test)]
 use super::schedule::ScheduleOutcome;
+use super::schedule::{CompletedExecution, CompletedResult};
 use crate::exec_witness::{
     roots::{parent_state_from_witness, witness_pairs},
     smt::compute_post_state_root,
@@ -74,9 +75,9 @@ pub use iroha_data_model::sumeragi_finality::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorldStateTransition {
     /// Complete World state root the block executed on (the empty World for genesis).
-    pub parent_world_state_root: Hash,
+    pub parent_world_state_root: iroha_data_model::sumeragi_finality::KeyedStateRoot,
     /// Complete World state root after the block's execution.
-    pub world_state_root: Hash,
+    pub world_state_root: iroha_data_model::sumeragi_finality::KeyedStateRoot,
     /// Merkle root and count of the events the execution emitted, in emission order.
     pub event_commitment: Option<MerkleTreeCommitment<EventBox>>,
 }
@@ -109,21 +110,51 @@ pub fn execution_commitment(
     executed: &SignedBlock,
     transition: &WorldStateTransition,
 ) -> Result<ExecutionCommitment, CommitmentError> {
+    build_execution_commitment(witness, CommitmentSource::Standalone(executed), transition)
+}
+
+/// Use only the measurement bound to this very borrow by State's complete seal check.
+pub(crate) fn sealed_execution_commitment(
+    witness: &ExecWitness,
+    verified: &VerifiedExecutionOutput<'_>,
+    transition: &WorldStateTransition,
+) -> Result<ExecutionCommitment, CommitmentError> {
+    build_execution_commitment(witness, CommitmentSource::Sealed(verified), transition)
+}
+
+enum CommitmentSource<'a> {
+    Standalone(&'a SignedBlock),
+    Sealed(&'a VerifiedExecutionOutput<'a>),
+}
+
+fn build_execution_commitment(
+    witness: &ExecWitness,
+    source: CommitmentSource<'_>,
+    transition: &WorldStateTransition,
+) -> Result<ExecutionCommitment, CommitmentError> {
+    let (executed, measured) = match source {
+        CommitmentSource::Standalone(block) => (block, None),
+        CommitmentSource::Sealed(verified) => (verified.block(), verified.reusable_wire_identity()),
+    };
     if !executed.has_results() {
         return Err(CommitmentError::MissingResult);
     }
     if executed.commit_certificate().is_some() {
         return Err(CommitmentError::CertifiedBlock);
     }
-    executed
-        .validate_output_merkle_cache()
-        .map_err(|error| CommitmentError::InvalidOutputs(error.to_string()))?;
-    // The certificate was refused above, so this complete stored-frame identity is exactly
-    // the result-bearing wire R authenticates. Stream its original graph instead of creating
-    // uncharged payload and frame buffers solely to count and hash their bytes.
-    let (executed_block_wire_len, executed_block_wire_hash) = executed
-        .canonical_wire_identity()
-        .map_err(|error| CommitmentError::Encoding(error.to_string()))?;
+    // State validated every output leaf and cached node on this immutable borrow
+    // before measuring the seal. Standalone and metered calls take the full path.
+    let (executed_block_wire_len, executed_block_wire_hash) = match measured {
+        Some(identity) => identity,
+        None => {
+            executed
+                .validate_output_merkle_cache()
+                .map_err(|error| CommitmentError::InvalidOutputs(error.to_string()))?;
+            executed
+                .canonical_wire_identity()
+                .map_err(|error| CommitmentError::Encoding(error.to_string()))?
+        }
+    };
     if executed_block_wire_len == 0 || executed_block_wire_len > MAX_EXECUTED_BLOCK_WIRE_BYTES {
         return Err(CommitmentError::WireLength(executed_block_wire_len));
     }
@@ -153,7 +184,7 @@ pub fn execution_commitment(
 
 /// The certified result of an executed block and its original sealed finality header.
 /// `scope` comes from the authenticated execution context, never from X or untrusted bytes.
-/// The caller obtains X from `StateBlock::sealed_sccp_finality_header` on the same overlay.
+/// State binds X to the verified immutable attachment on the same overlay.
 /// The returned owner retains the original execution inputs. Encode only after storing this
 /// owner beside the original overlay, so resource refusal retries encoding without execution.
 ///
@@ -162,21 +193,22 @@ pub fn execution_commitment(
 #[allow(unsafe_code)]
 pub(crate) fn execution_result(
     witness: &mut crate::state::CapturedExecWitness,
-    executed: &SignedBlock,
+    verified: VerifiedExecutionOutput<'_>,
     transition: &WorldStateTransition,
-    inputs: RetainedPayload<NativeExecutionInputs>,
+    inputs: CompletedExecution,
     native_lanes: NativeLaneStateProof,
-    header: SccpFinalityHeaderV1,
     scope: CertifiedResultScope,
-) -> Result<RetainedPayload<CertifiedResultV1>, CertifiedResultError> {
+) -> Result<CompletedResult, CertifiedResultError> {
+    let executed = verified.block();
+    let header = verified.header();
     let height = executed.header().height().get();
-    let execution = witness.prepare_native_execution(executed, transition)?;
+    let execution = witness.prepare_native_execution(&verified, transition)?;
     // SAFETY: only the two original canonical fields move, without clone, growth, sharing or
     // extraction. The new height, slim execution commitment and fixed context proof contain
     // no owned allocations; the original sealed X is an inline fixed-size array.
     // The original allocation ledger follows the whole R owner through publication and drop.
     let commitment = unsafe {
-        inputs.map_payload(|inputs| {
+        inputs.map_result(|inputs| {
             CertifiedResultV1::from_parts_unvalidated(
                 header,
                 ExecutionResultCommitment {
@@ -381,7 +413,7 @@ mod tests {
             schedule::{ChainParamsRecord, ScheduledConfig, ScheduledSlot},
         },
     };
-    use iroha_crypto::{Algorithm, KeyPair, PublicKey, bls_normal_pop_prove};
+    use iroha_crypto::{Algorithm, Hash, KeyPair, PublicKey, bls_normal_pop_prove};
     use iroha_data_model::{
         NetworkId,
         block::{BlockHeader, consensus::ExecKv},
@@ -399,8 +431,8 @@ mod tests {
 
     fn transition() -> WorldStateTransition {
         WorldStateTransition {
-            parent_world_state_root: Hash::new(b"parent world"),
-            world_state_root: Hash::new(b"world"),
+            parent_world_state_root: Hash::new(b"parent world").into(),
+            world_state_root: Hash::new(b"world").into(),
             event_commitment: None,
         }
     }
@@ -1169,13 +1201,15 @@ mod tests {
                     .expect("complete signed DA policy body"),
             );
 
-            // The independently materialized full canonical wire is the comparison oracle,
-            // and its actual physical census demonstrates the scratch this producer retires.
+            // The oracle owns a complete frame. Its buffer can fit in one allocation.
             let mut materialized = None;
             let materialized_allocations = allocations_during(|| {
                 materialized = Some(block.encode_wire().expect("complete canonical wire"));
             });
-            assert!(materialized_allocations >= 2);
+            assert!(
+                materialized_allocations > 0,
+                "the oracle must own its frame"
+            );
             let wire = materialized.unwrap();
             let wire_pointer = wire.as_ptr();
             let expected = (wire.len() as u64, Hash::new(&wire));
@@ -1514,11 +1548,11 @@ mod tests {
         assert_eq!(bound.event_commitment, None);
         for changed in [
             WorldStateTransition {
-                parent_world_state_root: Hash::new(b"other parent world"),
+                parent_world_state_root: Hash::new(b"other parent world").into(),
                 ..base
             },
             WorldStateTransition {
-                world_state_root: Hash::new(b"other world"),
+                world_state_root: Hash::new(b"other world").into(),
                 ..base
             },
         ] {

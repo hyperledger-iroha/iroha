@@ -49,6 +49,8 @@ pub mod alias;
 pub mod alias_setup;
 /// Asset definitions, instances, and utilities.
 pub mod asset;
+mod base58;
+mod bech32;
 mod inline_fields;
 pub use asset::{AssetDefinitionId, AssetId};
 /// Block-level data structures and helpers.
@@ -67,6 +69,8 @@ pub mod confidential;
 pub mod consensus;
 /// Static content hosting records.
 pub mod content;
+/// Committed content-bundle limits: the typed chain parameter, its protocol default and validation.
+pub mod content_policy;
 /// Accumulated exact-value contract-state commitments and inclusion proofs.
 pub mod contract_state_proof;
 /// Data availability ingest, manifest, and governance types.
@@ -111,6 +115,8 @@ pub mod identifier;
 pub mod ipfs;
 /// Instruction-set interface (ISI) data types.
 pub mod isi;
+/// Public result families of the C10 IVM profile (`iroha.runtime.ivm_c10.v1`).
+pub mod ivm_c10;
 mod json_helpers;
 
 mod json_key_codec;
@@ -135,6 +141,8 @@ pub mod ministry;
 pub mod musubi;
 /// Nexus-lane scaffolding and identifiers.
 pub mod nexus;
+/// Committed uploaded-model and DA ingest quotas: the typed chain parameter, its protocol default and validation.
+pub mod nexus_quota_policy;
 /// Non-fungible token structures and specs.
 pub mod nft;
 /// Native NFT custody and exact-price sale records.
@@ -175,6 +183,9 @@ pub mod role;
 pub mod runtime;
 /// Real-world asset lot structures and controls.
 pub mod rwa;
+mod scalar_policy_record;
+/// Committed settlement router policy: the typed chain parameter, its protocol default and validation.
+pub mod settlement_router_policy;
 /// Smart contract descriptors and execution metadata.
 pub mod smart_contract;
 /// Sora Name Service registrar data structures.
@@ -411,3 +422,6 @@ mod checked_snapshot_leaf_cleanup_tests;
 
 #[cfg(test)]
 mod checked_container_refusal_controls;
+
+#[cfg(test)]
+mod bounded_json_key_tests;

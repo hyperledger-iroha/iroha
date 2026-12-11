@@ -47,6 +47,12 @@ the expiry and the Send time span (B7, B8, §3.3). The owner decision of 2026-10
 replaces B6: the account blacklist is local-only (§3.3). The data model, shared vectors and Kotlin/Swift consumers implement this layout.
 Proof-relation integration and qualification remain separate G3 work; §7 records open items.
 
+**Issuer-certified key tables (owner decision 2026-11-12).** The credential carries
+`key_table_commitment`, the commitment to its payment key's comb tables (§3.1), and
+every lineage proof takes it as a public input (§3.2). The data model, vectors and
+SDKs do not implement it yet: it changes the credential format, so it ships with the
+Path 2 wallet generation.
+
 Notation: `‖` is concatenation; `LE16`…`LE128` are little-endian unsigned
 integers; every name without a width is a raw 32-byte digest, identifier, nonce or
 σ-field value, and all-zero means "none"; `key` is a 65-byte uncompressed SEC1 P-256
@@ -115,13 +121,13 @@ chunk boundaries, and every value (§5).
   (96-byte body), an artifact digest that no relation recomputes. A signature confers only
   its signer role's authority; decoding or validating grants no monetary authority.
 
-Signed bodies (16; the transcript of each is in the section named, and the `-body`
+Signed bodies (15; the transcript of each is in the section named, and the `-body`
 SHA-256 roles do not exist):
 
 | Signed body | Signing domain `d` | Transcript bytes | Signer | Object digest |
 |---|---|---:|---|---|
 | certificate (§3.1) | `kgwcert1` | 108 | scheme root | `P(kgwocrt1, ·)` |
-| credential (§3.1) | `kgwcred1` | 468 | Enrollment | `P(kgwocrd1, ·)` |
+| credential (§3.1) | `kgwcred1` | 532 | Enrollment | `P(kgwocrd1, ·)` |
 | renewal challenge (§3.1) | `kgwrnch1` | 130 | payment key | none |
 | renewal key binding (§3.1) | `kgwrnkb1` | 163 | payment key | none |
 | artifact manifest (§3.1) | `kgwartf1` | 290 | Artifact | `H("artifact-manifest", m ‖ sig)` |
@@ -303,7 +309,8 @@ is the body's fields in the order shown.
 | Issuer-retained evidence (E6, frame only) | `IssuerEvidenceV1`: Android `{certificates: [der]}`; Apple `{attestation, key_binding_assertion}` | Issuer-to-wallet exchange only. The issuer returns, byte for byte, the E5 originals it verified; the credential's evidence digest is recomputed from them before delivery and again at the wallet's E6 intake. It adds no issuer-acquired item. The Android arm changes at the proposal §9.1 cutover. |
 | Evidence record (inline, 56) | `digest ‖ LE64 time_ms ‖ LE32 facts ‖ LE32 os_patch_level ‖ LE32 vendor_patch_level ‖ LE32 boot_patch_level` | Fact bits below; `digest` nonzero. |
 | Regulatory policy (inline, 12) | `LE32 permitted_controls ‖ LE64 time_anchor_max_response_ms` | Controls: bit 0 QUOTAS, 1 ATTESTATION_LEASE; others zero. `time_anchor_max_response_ms > 0` iff bit 0 or bit 1. The policy is fixed for the incarnation; with bit 0 every quota window a wallet installs is longer than `time_anchor_max_response_ms` (B8, §3.3). |
-| Credential (signed under `kgwcred1`) | `LE16 version ‖ scheme_id ‖ asset_digest ‖ wallet_id ‖ account_digest ‖ payment_key(key) ‖ provider_contract ‖ tag evidence_kind ‖ enrollment_evidence(56) ‖ fresh_evidence(56) ‖ app_policy ‖ regulatory_policy(12) ‖ enrollment_id ‖ LE64 issued_at_ms ‖ LE32 renewal_sequence ‖ LE64 lease_expires_at_ms ‖ issuer_certificate` | Enrollment-role signer. Nonzero bindings; V1 provider contract even without a scheme; `wallet_id` recomputes. Renewal 0 requires `fresh_evidence = enrollment_evidence`; later renewals require `fresh.time_ms ≥ enrollment.time_ms`. `lease_expires_at_ms ≠ 0` iff the lease is permitted. A replacement changes only `fresh_evidence`, `issued_at_ms`, `lease_expires_at_ms` and `issuer_certificate`, and `renewal_sequence` is the predecessor's plus one. |
+| Key-table commitment (inline, 64) | `x(C) ‖ y(C)`: the affine coordinates of a Vesta (Eq) point `C`, each 32 bytes, little-endian and canonical (below the Vesta base-field modulus); in circuit, their four 128-bit halves `x_lo, x_hi, y_lo, y_hi` | Commits to the comb tables of the payment key `Q` (proposal R10, §3.2). The bases are `B_k = 2^(16k) Q` for `k < 16`; table `t ∈ {0, 1}` has the 256 entries `T_t[e] = Σ_(j<8) (2 bit_j(e) − 1) · B_(8t+j)`, none of them the identity. Table row `r = 256t + e` (`r < 512`) holds seven σ-field cells: `r`, then the 88-bit limbs `x mod 2^88`, `⌊x / 2^88⌋ mod 2^88` and `⌊x / 2^176⌋` of the entry's affine x, then the same of its y. `C = Σ_(c<7) Σ_(r<512) cell_c(r) · G_(512c + r)` without blinding, where `G_j` is the j-th Vesta commitment generator of the scheme's relation, pinned by its artifact set (the research construction derives `G_j` by `hash_to_curve` under `kagemusha-zks-spike/gens` over `LE64(j)`). `C` is on Vesta and is not the identity. It depends only on `Q` and the relation, so every credential of an incarnation carries the same value. Computing it takes about 780 P-256 point operations and one 3,584-term Vesta MSM. |
+| Credential (signed under `kgwcred1`) | `LE16 version ‖ scheme_id ‖ asset_digest ‖ wallet_id ‖ account_digest ‖ payment_key(key) ‖ key_table_commitment(64) ‖ provider_contract ‖ tag evidence_kind ‖ enrollment_evidence(56) ‖ fresh_evidence(56) ‖ app_policy ‖ regulatory_policy(12) ‖ enrollment_id ‖ LE64 issued_at_ms ‖ LE32 renewal_sequence ‖ LE64 lease_expires_at_ms ‖ issuer_certificate` | Enrollment-role signer. Nonzero bindings; V1 provider contract even without a scheme; `wallet_id` recomputes. `key_table_commitment` recomputes from `payment_key` under the scheme's relation (the Key-table commitment row): the issuer computes it before signing and checks it again before delivery, and the wallet recomputes it at E6 intake and rejects a credential whose value differs. Renewal 0 requires `fresh_evidence = enrollment_evidence`; later renewals require `fresh.time_ms ≥ enrollment.time_ms`. `lease_expires_at_ms ≠ 0` iff the lease is permitted. A replacement changes only `fresh_evidence`, `issued_at_ms`, `lease_expires_at_ms` and `issuer_certificate`, and `renewal_sequence` is the predecessor's plus one. |
 | Renewal transcripts | renewal challenge and `renewal-assertion`: `LE16 1 ‖ scheme_id ‖ wallet_id ‖ credential_digest ‖ challenge`; renewal key binding: `LE16 1 ‖ scheme_id ‖ wallet_id ‖ challenge ‖ new_attested_key` | The payment key signs the renewal challenge under `kgwrnch1` (possession) and, on Android, the key binding under `kgwrnkb1` (§1). The App Attest renewal assertion's client data is `H("renewal-assertion", ·)`. |
 | Renewal request (frame only) | `{version, scheme_id, wallet_id, credential_digest, challenge, possession_signature, evidence}` | Evidence: Android 1 `{new_attested_key, key_binding_signature, chain: [{der}]}` or Apple 2 `{assertion}` within the §2 bounds, on the credential's platform. Issuer verification of the chain or assertion is TODO(G5). |
 | Artifact manifest (signed under `kgwartf1`) | `LE16 version ‖ network_id ‖ relation_id ‖ eq_protocol_digest ‖ ep_protocol_digest ‖ native_profile_digest ‖ verifying_key_set_digest ‖ artifact_inventory_digest ‖ provider_contract ‖ signer_certificate` | Artifact-role signer. Bindings nonzero; `relation_id` recomputes from the five bindings; network, relation and provider contract equal the scheme's. |
@@ -568,6 +575,7 @@ object-digest domains are in §1, and the others are:
 | `kgwcset1` | certificate-set digest (§3.1) | `kgwcsts1` | credit-status digest (`P_bytes`) |
 | `kgwpkg_1` | package digest | `kgwcrdd1` | credited digest (`P_bytes`) |
 | `kgwnull1` | unload nullifier | `kgwopid1` | `operation_id` |
+| `kgwpcrd1` | prior-credential leaf (§3.3) | `kgwpcrn1` | prior-credential node (§3.3) |
 
 **Indexed map trees.** The consumed-credit, pending-outgoing, load/redeem
 recovery and fee-claim maps and the lineage-level credit-digest tree
@@ -632,8 +640,9 @@ natively.
 capsule. Its frame is `{version, core, rest}`.
 
 - The *core* holds every field a step proof reads, changes or carries. Frame and
-  element order (29 elements): `lifecycle` (Active 1, Retiring 2), `scheme_id` (2),
-  `asset_digest` (2), `wallet_id` (2), `credential_digest`, `balance`,
+  element order (30 elements): `lifecycle` (Active 1, Retiring 2), `scheme_id` (2),
+  `asset_digest` (2), `wallet_id` (2), `credential_digest`, `prior_credential_root`,
+  `balance`,
   `burned_total`, `sequence`, `next_send`, `next_load`, `next_redeem` (`u128` each),
   `send_chain`, `recv_chain`, `consumed_credit_root`, `pending_outgoing_root`,
   `load_redeem_recovery_root`, `fee_claim_root`, `quota_usage_root`, `LE32
@@ -654,7 +663,8 @@ capsule. Its frame is `{version, core, rest}`.
   `P(kgwcore1, core elements ‖ P(kgwrest1, rest elements))`. Its transcript is the
   32-byte encoding; all-zero is only the Bootstrap predecessor.
 - Rules: nonzero identities; the four indexed map roots of the core, the quota-usage
-  array root and `state_nonce` are nonzero canonical values;
+  array root, the prior-credential array root and `state_nonce` are nonzero canonical
+  values;
   chains and the quota-windows root are canonical (zero is the empty chain
   or "none held"); the regulatory policy reassembled from the core and rest is valid and
   `enabled_controls` ⊆ its permitted controls. A scheme policy or quota share
@@ -665,7 +675,8 @@ capsule. Its frame is `{version, core, rest}`.
   windows (§3.3); `lease_expires_at_ms ≠ 0` iff the lease is permitted. Bootstrap state
   has zero balance, `burned_total`, ordinals, sequence and chains, the empty-tree root for
   every indexed map, the all-padding quota-usage array
-  root, and zero policy fields except the credential's regulatory policy and lease.
+  root, the all-padding prior-credential array root, and zero policy fields except the
+  credential's regulatory policy and lease.
 - The spendable value is `balance − burned_total` with the lineage-adjusted
   `burned_total` of the Ω recorded for the head, whose `head` must equal the state's
   computed commitment (§§3.2, 6.1 of the proposal); Send and Unload pre-checks use it.
@@ -763,6 +774,10 @@ carries no Payment digest. `ArchiveSent` uses the Credited digest, a `P_bytes` v
   payment_key(key) ‖ tag lifecycle ‖ LE64 policy_epoch ‖ LE32 enabled_controls ‖
   LE128 burned_total ‖ pending_outgoing_root ‖ credit_digest_root`; identities
   nonzero, the head and both roots nonzero canonical values, defined control bits only.
+  The proof also takes the wallet's `key_table_commitment` (§3.1) as a public input
+  that the frame does not carry and the credential digest binds: a verifier supplies
+  it from the credential it verifies for Ω's wallet, whose `payment_key` must be Ω's
+  (proposal §3.2).
   The Ω bytes are that transcript followed by the proof, so `proof_digest` and the
   Payment digest bind every exposed value; `lineage_digest = P_bytes(kgwlin_1, Ω bytes)`
   identifies byte-identical reuse. A head has at most one recorded Ω, carried unchanged
@@ -852,6 +867,17 @@ RegulatoryPolicy-role key except the time anchor (TimeAnchor role). Each body's
   0, 0, 0])`; nodes are `P(kgwqusn1, [left, right])`, and the root is the core's
   `quota_usage_root`. A charge rewrites only its own slot's `used`; every other slot is
   unchanged. An opening is the leaf's four elements, its slot and exactly 6
+  siblings, height 0 first. The vectors pin the padding leaf and the all-padding root.
+- **Prior-credential array** (credential continuity, proposal §3.2). A depth-16 Poseidon
+  tree over 65,536 slots indexed by `renewal_sequence`: slot `i` holds
+  `P(kgwpcrd1, [credential_digest])` for the wallet credential with renewal sequence `i`
+  that a RefreshCredential replaced, and every other slot holds the padding leaf
+  `P(kgwpcrd1, [0])`; nodes are `P(kgwpcrn1, [left, right])`, and the root is the core's
+  `prior_credential_root`. RefreshCredential writes exactly the replaced credential's
+  slot, which must hold the padding leaf, and refuses a replaced credential whose
+  `renewal_sequence` is 65,536 or more. Λ_recv opens the slot at the quoted receiver
+  credential's `renewal_sequence` when that credential's digest differs from the core's
+  `credential_digest`. An opening is the leaf's element, its slot and exactly 16
   siblings, height 0 first. The vectors pin the padding leaf and the all-padding root.
 - **Time.** The local anchored time `{anchor, boot_id, LE64 request_monotonic_ms,
   LE64 receive_monotonic_ms}` gives, at monotonic reading `m` in the same boot,
@@ -1154,15 +1180,15 @@ The message bound was 10,000 bytes until the reset after r12. On 2026-10-19 the 
 ## 5. Vectors
 
 `fixtures/kagemusha/wallet_v1_vectors.json` holds the prefix and digest rule, one
-digest vector per SHA-256 role (21: body, preimage, digest), 17 signature vectors, each
+digest vector per SHA-256 role (21: body, preimage, digest), 16 signature vectors, each
 with its transcript, signing domain and 32-byte message `m`, and their high-S twins
 (`codec_ok` false, `verify_ok` true), the low-S boundary scalars (`s = floor(n/2)`
-accepted; `floor(n/2) + 1`, `r` or `s` zero or `n` rejected), nine envelope vectors
+accepted; `floor(n/2) + 1`, `r` or `s` zero or `n` rejected), seven envelope vectors
 (header fields, padding, CRC, canonical bytes, `kgm1:` text and bound), the frame
 identities and caps, pinned object frames, the enum tag table, and:
 
-- `field_encodings`: the modulus, the element, Poseidon and packing rules, the 59
-  Poseidon domains (33 general domains, 16 signing domains and 10 object-digest domains), the element lists
+- `field_encodings`: the modulus, the element, Poseidon and packing rules, the 58
+  Poseidon domains (33 general domains, 15 signing domains and 10 object-digest domains), the element lists
   of every map value and the credit-digest value, a `send_chain` append from the empty
   chain and a `recv_chain` append with their chain values, a Send and a Receive
   statement with their σ digests, a Receive successor state's core and rest elements,
@@ -1183,6 +1209,9 @@ identities and caps, pinned object frames, the enum tag table, and:
   leaf, node and root over entries whose unsigned byte order differs
   from their limb order, the quota-window leaf, empty slot, node and root, and the
   verifying-key allowlist transcript and digest.
+- `key_tables`: for two fixed payment keys, the 512 table entries, the 3,584 cells in
+  commitment order and `key_table_commitment` as 64 bytes and as four 128-bit limbs,
+  with the first and last of the 3,584 generators; the credential vectors carry it.
 
 The vectors are self-consistent: the vectored relation identity and artifact
 manifest bind the computed `verifying_key_set_digest` of the vectored allowlist, so that
@@ -1199,7 +1228,7 @@ byte for byte; `IROHA_UPDATE_KAGEMUSHA_WALLET_VECTORS=1` rewrites it (test-only)
 The Kotlin (`KagemushaWalletVectorsV1Test`) and Swift (`KagemushaWalletVectorsV1Tests`)
 consumers recompute all 21 SHA-256 role digests, including the NEW policy identities,
 with every retired role rejected, and mirror
-the 16 signing domains with their transcript lengths, verify every signature vector over
+the 15 signing domains with their transcript lengths, verify every signature vector over
 its pinned 32-byte message `m` after the low-S rule (and reject it over the transcript),
 validate envelope headers and per-kind bounds, and round-trip `kgm1:` text. They
 re-derive the element lists (statements, state core and rest with the named
@@ -1216,8 +1245,8 @@ byte-linking tests of `src/bytes` for the packing, every large-input digest and 
 signing message) reproduce them natively and in circuit.
 
 **Canonical third-set coverage.** The vectors carry 21 SHA-256 role
-vectors (the consumers reject retired roles), 59 Poseidon domains (33 general,
-16 signing and 10 signed-object domains), every object, certificate-set, package, operation and
+vectors (the consumers reject retired roles), 58 Poseidon domains (33 general,
+15 signing and 10 signed-object domains), every object, certificate-set, package, operation and
 nullifier digest as a `P` vector, the 26-element statement and the 24-element
 `credit_id`, the 29-element core and 6-element rest with their named
 positions, the new map-value element counts, and the quota-usage padding leaf and

@@ -1,8 +1,11 @@
 //! Governance helpers (app API convenience). Build/submit governance transactions.
+mod anonymous_ballot;
+mod anonymous_parliament;
 mod audit;
 mod deploy;
 pub mod parliament;
 mod shared;
+mod sorafs_authority;
 mod vote;
 use crate::{Run, RunContext};
 pub use audit::AuditDeployArgs;
@@ -43,6 +46,15 @@ pub enum Command {
     /// Attempt-based private SORA Parliament helpers.
     #[command(subcommand)]
     Parliament(ParliamentCommand),
+    /// Anonymous Parliament ballots: credential-free submission and public board/attempt reads.
+    #[command(subcommand)]
+    AnonymousBallot(anonymous_ballot::AnonymousBallotCommand),
+    /// Drive an anonymous SORA Parliament runtime-upgrade attempt.
+    #[command(subcommand)]
+    AnonymousParliament(anonymous_parliament::Command),
+    /// Exact Parliament-voted SoraFS operating-authority drafts and reads.
+    #[command(subcommand)]
+    SorafsAuthority(sorafs_authority::Command),
 }
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
@@ -56,6 +68,9 @@ impl Run for Command {
             Command::Tally(cmd) => cmd.run(context),
             Command::Protected(cmd) => cmd.run(context),
             Command::Parliament(cmd) => cmd.run(context),
+            Command::AnonymousBallot(cmd) => cmd.run(context),
+            Command::AnonymousParliament(cmd) => cmd.run(context),
+            Command::SorafsAuthority(cmd) => cmd.run(context),
         }
     }
 }

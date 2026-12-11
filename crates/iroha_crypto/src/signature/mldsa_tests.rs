@@ -1,7 +1,10 @@
 //! Envelope, error-ordering, and borrowed-material controls for ML-DSA.
 
 use super::*;
-use crate::{Algorithm, PublicKey, PublicKeyCompact, PublicKeyMaterial, Signature};
+use crate::{
+    Algorithm, ML_DSA_65_PUBLIC_KEY_BYTES, PublicKey, PublicKeyCompact, PublicKeyMaterial,
+    Signature,
+};
 
 #[test]
 fn key_rejection_preserves_exact_diagnostics_and_precedence() {
@@ -13,11 +16,11 @@ fn key_rejection_preserves_exact_diagnostics_and_precedence() {
         ML_DSA_65_PUBLIC_KEY_BYTES + 1,
     ] {
         assert_eq!(
-            validate_public_key(&bytes[..length]),
+            validate_public_key(Parameters::Dsa65, &bytes[..length]),
             Err(KeyRejection::Length)
         );
         assert_eq!(
-            verify(&bytes[..length], &[], b""),
+            verify(Parameters::Dsa65, &bytes[..length], &[], b""),
             Err(Rejection::Key(KeyRejection::Length))
         );
         let malformed = PublicKey(PublicKeyCompact::new(Algorithm::MlDsa, &bytes[..length]));
@@ -29,9 +32,12 @@ fn key_rejection_preserves_exact_diagnostics_and_precedence() {
         );
     }
     let zero = [0; ML_DSA_65_PUBLIC_KEY_BYTES];
-    assert_eq!(validate_public_key(&zero), Err(KeyRejection::AllZero));
     assert_eq!(
-        verify(&zero, &[], b""),
+        validate_public_key(Parameters::Dsa65, &zero),
+        Err(KeyRejection::AllZero)
+    );
+    assert_eq!(
+        verify(Parameters::Dsa65, &zero, &[], b""),
         Err(Rejection::Key(KeyRejection::AllZero))
     );
     assert_eq!(
@@ -48,16 +54,16 @@ fn key_rejection_preserves_exact_diagnostics_and_precedence() {
 fn canonical_mldsa_material_borrows_original_bytes_and_never_enters_cache() {
     let bytes = [0x51; ML_DSA_65_PUBLIC_KEY_BYTES];
     let material = crate::parse_public_key_material(Algorithm::MlDsa, &bytes).unwrap();
-    let PublicKeyMaterial::MlDsa(borrowed) = material else {
+    let PublicKeyMaterial::MlDsa(Parameters::Dsa65, borrowed) = material else {
         panic!("ML-DSA must remain borrowed")
     };
     assert!(core::ptr::eq(borrowed.as_ptr(), bytes.as_ptr()));
-    let key = PublicKeyMaterial::MlDsa(borrowed).into_public_key();
+    let key = PublicKeyMaterial::MlDsa(Parameters::Dsa65, borrowed).into_public_key();
     assert_eq!(key.to_bytes(), (Algorithm::MlDsa, bytes.as_slice()));
     super::super::PUBLIC_KEY_FULL_CACHE.with(|cache| cache.borrow_mut().clear());
     for _ in 0..3 {
         let parsed = super::super::public_key_material_cached(&key).unwrap();
-        let PublicKeyMaterial::MlDsa(borrowed) = parsed else {
+        let PublicKeyMaterial::MlDsa(Parameters::Dsa65, borrowed) = parsed else {
             panic!("ML-DSA must remain borrowed")
         };
         assert!(core::ptr::eq(borrowed.as_ptr(), key.to_bytes().1.as_ptr()));
@@ -97,9 +103,17 @@ fn signature_geometry_and_batch_errors_remain_deterministic() {
     for signature in [&[][..], &[0x51][..], &[0; 3309][..], &[0x51; 3310][..]] {
         #[cfg(feature = "pqc")]
         {
-            assert_eq!(verify(&key, signature, b""), Err(Rejection::Signature));
             assert_eq!(
-                crate::pqc_verify_batch_deterministic(&[b""], &[signature], &[&key], [0; 32]),
+                verify(Parameters::Dsa65, &key, signature, b""),
+                Err(Rejection::Signature)
+            );
+            assert_eq!(
+                crate::pqc_verify_batch_deterministic(
+                    crate::MlDsaSuite::MlDsa65,
+                    &[b""],
+                    &[signature],
+                    &[&key]
+                ),
                 Err(Error::BadSignature)
             );
         }
@@ -110,21 +124,162 @@ fn signature_geometry_and_batch_errors_remain_deterministic() {
                 operation: CryptoOperation::VerifySignature,
             };
             assert_eq!(
-                verify(&key, signature, b""),
+                verify(Parameters::Dsa65, &key, signature, b""),
                 Err(Rejection::UnsupportedImplementation(original))
             );
             assert_eq!(
-                crate::pqc_verify_batch_deterministic(&[b""], &[signature], &[&key], [0; 32]),
+                crate::pqc_verify_batch_deterministic(
+                    crate::MlDsaSuite::MlDsa65,
+                    &[b""],
+                    &[signature],
+                    &[&key]
+                ),
                 Err(Error::UnsupportedImplementation(original))
             );
         }
     }
     assert!(matches!(
-        crate::pqc_verify_batch_deterministic(&[], &[], &[], [0; 32]),
+        crate::pqc_verify_batch_deterministic(crate::MlDsaSuite::MlDsa65, &[], &[], &[]),
         Err(Error::BadSignature)
     ));
     assert!(matches!(
-        crate::pqc_verify_batch_deterministic(&[b""], &[], &[&key], [0; 32]),
+        crate::pqc_verify_batch_deterministic(crate::MlDsaSuite::MlDsa65, &[b""], &[], &[&key]),
         Err(Error::BadSignature)
     ));
+}
+
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn batch_unavailable_reports_the_selected_suite_after_key_admission() {
+    use crate::{MlDsaSuite, pqc_verify_aggregate, pqc_verify_batch_deterministic};
+    for (suite, expected) in [
+        (
+            MlDsaSuite::MlDsa44,
+            Error::UnsupportedMlDsaSuite(MlDsaSuite::MlDsa44),
+        ),
+        (
+            MlDsaSuite::MlDsa65,
+            Error::UnsupportedImplementation(UnsupportedImplementation {
+                algorithm: Algorithm::MlDsa,
+                operation: CryptoOperation::VerifySignature,
+            }),
+        ),
+        (
+            MlDsaSuite::MlDsa87,
+            Error::UnsupportedImplementation(UnsupportedImplementation {
+                algorithm: Algorithm::MlDsa87,
+                operation: CryptoOperation::VerifySignature,
+            }),
+        ),
+    ] {
+        let key = vec![1; suite.public_key_len()];
+        let zeros = vec![0; key.len()];
+        for verify in [pqc_verify_batch_deterministic, pqc_verify_aggregate] {
+            for invalid in [&zeros[..], &key[..key.len() - 1]] {
+                assert_eq!(
+                    verify(suite, &[b""], &[b""], &[invalid]),
+                    Err(Error::BadSignature)
+                );
+            }
+            assert_eq!(
+                verify(suite, &[b""], &[b""], &[&key]).unwrap_err(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn mldsa87_framing_and_rejections_are_suite_specific() {
+    use crate::{
+        ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES, mldsa65_parse_signature,
+        mldsa87_parse_signature, mldsa87_validate_signature_encoding,
+    };
+    let bytes = [1; ML_DSA_87_SIGNATURE_BYTES];
+    assert_eq!(
+        crate::test_allocations::without_allocations(|| mldsa87_validate_signature_encoding(
+            &bytes
+        )),
+        Ok(())
+    );
+    assert_eq!(mldsa87_parse_signature(&bytes).unwrap().payload(), &bytes);
+    assert_eq!(mldsa65_parse_signature(&bytes), Err(Error::BadSignature));
+    assert_eq!(
+        mldsa87_parse_signature(&bytes[..crate::ML_DSA_65_SIGNATURE_BYTES]),
+        Err(Error::BadSignature)
+    );
+    assert!(matches!(
+        mldsa87_parse_signature(&[0; 32]),
+        Err(Error::Parse(_))
+    ));
+    assert_eq!(
+        validate_public_key(Parameters::Dsa87, &[0; ML_DSA_87_PUBLIC_KEY_BYTES]),
+        Err(KeyRejection::AllZero)
+    );
+    assert_eq!(
+        verify(
+            Parameters::Dsa87,
+            &[0; ML_DSA_65_PUBLIC_KEY_BYTES],
+            &[],
+            &[]
+        ),
+        Err(Rejection::Key(KeyRejection::Length))
+    );
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn mldsa87_key_and_signature_roundtrip_through_the_protocol() {
+    use crate::{ExposedPrivateKey, KeyPair, PrivateKey};
+    let algorithm = Algorithm::MlDsa87;
+    let seed = vec![0x39; 32];
+    let pair = KeyPair::try_from_seed(seed.clone(), algorithm).unwrap();
+    let other = KeyPair::try_from_seed(seed.clone(), Algorithm::MlDsa).unwrap();
+    let replay = KeyPair::try_from_seed(seed, algorithm).unwrap();
+    assert_eq!(pair.public_key(), replay.public_key());
+    assert_eq!(replay.private_key(), pair.private_key());
+    let public = pair.public_key();
+    let (id, bytes) = public.try_to_bytes().unwrap();
+    assert_eq!(id, algorithm);
+    assert_eq!(bytes.len(), crate::ML_DSA_87_PUBLIC_KEY_BYTES);
+    assert!(PublicKey::from_bytes(Algorithm::MlDsa, bytes).is_err());
+    assert!(public.to_string().starts_with("9224a014"));
+    assert_eq!(public.to_string().parse::<PublicKey>().unwrap(), *public);
+    let norito = norito::encode_canonical(public).unwrap();
+    assert_eq!(
+        norito::decode_canonical::<PublicKey>(&norito).unwrap(),
+        *public
+    );
+    let json = norito::json::to_json(public).unwrap();
+    assert_eq!(norito::json::from_str::<PublicKey>(&json).unwrap(), *public);
+    let secret = pair.private_key();
+    let (id, mut sk) = secret.to_bytes();
+    assert_eq!(id, algorithm);
+    assert_eq!(sk.len(), crate::ML_DSA_87_SECRET_KEY_BYTES);
+    assert!(PrivateKey::from_bytes(Algorithm::MlDsa, &sk).is_err());
+    assert_eq!(PublicKey::from_private_key(secret).unwrap(), *public);
+    let exposed = ExposedPrivateKey(secret.clone()).to_string();
+    assert!(exposed.starts_with("9926a026"));
+    assert_eq!(exposed.parse::<ExposedPrivateKey>().unwrap().0, *secret);
+    sk[128] = 0xff;
+    assert!(PrivateKey::from_bytes(algorithm, &sk).is_err());
+    let message = b"suite-bound verification";
+    let context = b"iroha.crypto.test";
+    let signature = Signature::try_new_with_context(secret, context, message).unwrap();
+    assert_eq!(signature.payload().len(), crate::ML_DSA_87_SIGNATURE_BYTES);
+    signature
+        .verify_with_context(public, context, message)
+        .unwrap();
+    assert!(
+        signature
+            .verify_with_context(public, b"changed", message)
+            .is_err()
+    );
+    assert!(
+        signature
+            .verify_with_context(other.public_key(), context, message)
+            .is_err()
+    );
+    assert!(signature.verify(public, message).is_err());
+    assert!(Signature::try_new_with_context(secret, &[0; 256], message).is_err());
 }

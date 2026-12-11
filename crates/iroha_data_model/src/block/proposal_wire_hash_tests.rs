@@ -166,7 +166,9 @@ fn comparison_transaction(key: &KeyPair) -> crate::transaction::SignedTransactio
     // the original authority and signed payload for the wire-identity check.
     let signature =
         iroha_crypto::Signature::try_new(key.private_key(), &builder.payload_hash_bytes()).unwrap();
-    builder.build_with_signature(signature)
+    builder
+        .try_build_with_signature(signature, authority_key.public_key())
+        .unwrap()
 }
 
 fn complete_comparison_proposal() -> SignedBlock {
@@ -207,7 +209,7 @@ fn complete_comparison_proposal() -> SignedBlock {
         lane_id: LaneId::new(7),
         dataspace_id: DataSpaceId::new(2),
         alias: "comparison lane".into(),
-        proof_scheme: DaProofScheme::MerkleSha256,
+        proof_scheme: DaProofScheme::SorafsPorBlake3,
     }]));
     proposal.payload.da_pin_intents =
         Some(DaPinIntentBundle::new(vec![super::tests::test_pin_intent(
@@ -327,8 +329,13 @@ fn checked_resultless_comparison_binds_signatures_and_all_seven_payload_fields()
             ));
         }),
         ("DA pin intents", |block| {
-            block.payload.da_pin_intents.as_mut().unwrap().intents[0].alias =
-                Some("changed".into());
+            let original = block.payload.da_pin_intents.as_ref().unwrap();
+            let mut intents = original.intents().to_vec();
+            intents[0].alias = Some("changed".into());
+            block.payload.da_pin_intents = Some(DaPinIntentBundle::from_untrusted_parts(
+                original.version(),
+                intents,
+            ));
         }),
         ("NPoS effects", |block| {
             block
@@ -436,7 +443,18 @@ fn checked_resultless_comparison_rejects_archive_cap_in_isolated_process() {
         larger.checked_resultless_proposal_eq(&small).is_err(),
         "count the original input before comparing fields"
     );
+    let exact = small.encode_wire().unwrap();
     norito::core::set_max_archive_len(u64::try_from(small_len - 1).unwrap());
+    for supplied in [&exact[..], &exact[..1]] {
+        for result in [
+            small.matches_original_proposal_wire(supplied),
+            small.matches_resultless_proposal_wire(supplied),
+        ] {
+            assert!(
+                matches!(result, Err(NoritoFrameError::ArchiveLengthExceeded { length, limit }) if length == small_len as u64 && limit == (small_len - 1) as u64)
+            );
+        }
+    }
     assert!(
         matches!(small.checked_resultless_proposal_eq(&small), Err(NoritoFrameError::ArchiveLengthExceeded { length, limit }) if length == small_len as u64 && limit == (small_len - 1) as u64)
     );
@@ -501,11 +519,15 @@ fn checked_resultless_comparison_binds_registration_metadata_beyond_entity_ident
     let signature =
         iroha_crypto::Signature::try_new(key.private_key(), &first_builder.payload_hash_bytes())
             .unwrap();
-    let first_transaction = first_builder.build_with_signature(signature.clone());
+    let first_transaction = first_builder
+        .try_build_with_signature(signature.clone(), key.public_key())
+        .unwrap();
     // Keep authorization identical to isolate payload equality. The changed
     // instruction is deliberately not re-signed: this is a codec adversary,
     // not evidence that the changed transaction would pass admission.
-    let second_transaction = build(second_instruction).build_with_signature(signature);
+    let second_transaction = build(second_instruction)
+        .try_build_with_signature(signature, key.public_key())
+        .unwrap();
     assert!(first_transaction.verify_signature().is_ok());
     assert!(second_transaction.verify_signature().is_err());
     assert_eq!(
@@ -530,10 +552,16 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
     use crate::da::ingest::{DaPinScopeAuthorizationV1, DaPinScopeV1};
 
     let original = complete_comparison_proposal();
-    let pin = &original.payload.da_pin_intents.as_ref().unwrap().intents[0];
+    let bundle = original.payload.da_pin_intents.as_ref().unwrap();
+    let pin = &bundle.intents()[0];
     let key = KeyPair::try_from_seed(vec![0xDE; 32], Algorithm::Ed25519).unwrap();
+    // The fixture's pin scope signs the digest of a default (zero) paired commitment.
+    let commitment = crate::da::types::BlobDigest::default();
     assert!(pin.authorization.has_valid_canonical_signatures());
-    assert!(pin.pin_scope_authorization.has_valid_canonical_signatures());
+    assert!(
+        pin.pin_scope_authorization
+            .has_valid_canonical_signatures(&commitment)
+    );
 
     let mut changed_request = pin.clone();
     changed_request.authorization.request_content_hash = Hash::new(b"changed pin request");
@@ -549,6 +577,7 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
             pin.manifest_hash,
             pin.alias.clone(),
         ),
+        &commitment,
         &key,
     )
     .unwrap();
@@ -560,7 +589,7 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
     assert!(
         changed_request
             .pin_scope_authorization
-            .has_valid_canonical_signatures()
+            .has_valid_canonical_signatures(&commitment)
     );
 
     // The witness-only variants deliberately sign another message. Neither
@@ -579,7 +608,7 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
     assert!(
         !changed_scope_witness
             .pin_scope_authorization
-            .has_valid_canonical_signatures()
+            .has_valid_canonical_signatures(&commitment)
     );
 
     for (name, changed_pin) in [
@@ -607,7 +636,12 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
             "outer pin identity is unchanged for {name}",
         );
         let mut changed = original.clone();
-        changed.payload.da_pin_intents.as_mut().unwrap().intents[0] = changed_pin;
+        let mut intents = bundle.intents().to_vec();
+        intents[0] = changed_pin;
+        changed.payload.da_pin_intents = Some(DaPinIntentBundle::from_untrusted_parts(
+            bundle.version(),
+            intents,
+        ));
         assert_eq!(
             original.checked_raw_resultless_payload_len().unwrap(),
             changed.checked_raw_resultless_payload_len().unwrap(),
@@ -739,6 +773,97 @@ fn current_beacon_pulse_is_bound_by_header_payload_and_canonical_wire() {
 }
 
 #[test]
+fn exact_proposal_comparison_uses_the_verified_length_only_after_a_complete_match() {
+    let block = complete_comparison_proposal();
+    let wire = block.encode_wire().unwrap();
+    let projection = proposal::Proposal::new(&block).unwrap();
+    assert!(
+        SignedBlock::matches_proposal_wire(&projection, &wire, || panic!(
+            "an exact match already measured the payload"
+        ))
+        .unwrap()
+    );
+    let mut changed = wire.clone();
+    for pos in [0, 1, norito::core::Header::SIZE, wire.len() - 1] {
+        changed[pos] ^= 1;
+        let result = SignedBlock::matches_proposal_wire(&projection, &changed, || {
+            Err(NoritoFrameError::LengthMismatch)
+        });
+        assert!(matches!(result, Err(NoritoFrameError::LengthMismatch)));
+        assert!(!block.matches_original_proposal_wire(&changed).unwrap());
+        changed[pos] ^= 1;
+    }
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+    let result = with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        },
+        || {
+            SignedBlock::matches_proposal_wire(&projection, &wire, || {
+                Err(NoritoFrameError::LengthMismatch)
+            })
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(norito::core::BoundedEncodeWorkError::Codec(
+            NoritoFrameError::LengthMismatch
+        ))
+    ));
+}
+
+#[test]
+fn exact_proposal_comparison_keeps_its_verdicts_metered_and_unmetered() {
+    let block = complete_comparison_proposal();
+    let wire = block.encode_wire().unwrap();
+    let mut wires = vec![wire.clone()];
+    for pos in [
+        1,
+        1 + norito::core::Header::SIZE,
+        wire.len() / 2,
+        wire.len() - 1,
+    ] {
+        let mut changed = wire.clone();
+        changed[pos] ^= 1;
+        wires.push(changed);
+    }
+    wires.push(wire[..wire.len() - 1].to_vec());
+    let mut longer = wire.clone();
+    longer.push(0);
+    wires.push(longer);
+    let verdicts = || {
+        wires
+            .iter()
+            .map(|supplied| {
+                (
+                    block
+                        .matches_original_proposal_wire(supplied)
+                        .map_err(|error| error.to_string()),
+                    block
+                        .matches_resultless_proposal_wire(supplied)
+                        .map_err(|error| error.to_string()),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // An exact frame matches without the counting preflight; any other frame differs.
+    let unmetered = verdicts();
+    assert_eq!(unmetered[0], (Ok(true), Ok(true)));
+    for verdict in &unmetered[1..] {
+        assert_eq!(*verdict, (Ok(false), Ok(false)));
+    }
+    // A codec meter runs the preflight and the comparison writer; the verdicts are the same.
+    let metered = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        verdicts,
+    );
+    assert_eq!(metered, unmetered);
+}
+
+#[test]
 fn proposal_writer_propagates_partial_destination_refusal_and_retries_exactly() {
     struct RefuseAfter {
         accepted: Vec<u8>,
@@ -776,6 +901,48 @@ fn proposal_writer_propagates_partial_destination_refusal_and_retries_exactly() 
         writer.remaining = expected.len();
         block.write_resultless_proposal_wire(&mut writer).unwrap();
         assert_eq!(writer.accepted, expected);
+    }
+}
+
+#[test]
+fn proposal_writer_preserves_original_meter_and_destination_prefix() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let block = complete_comparison_proposal();
+    let run = |original: bool, operations| {
+        let mut bytes = Vec::new();
+        let mut budget = EncodeWorkBudget::new(usize::MAX, operations);
+        let result = with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(
+                EncodeWorkLimits {
+                    max_frame_bytes: 1 << 20,
+                    max_byte_visits: usize::MAX,
+                    max_operations: operations,
+                    max_depth: 256,
+                },
+                || {
+                    if original {
+                        let projection = proposal::Proposal::new(&block)?;
+                        projection.checked_payload_len()?;
+                        bytes.push(SignedBlock::WIRE_VERSION);
+                        norito::core::write_canonical_to_writer(&projection, &mut bytes)
+                    } else {
+                        block.write_resultless_proposal_wire(&mut bytes)
+                    }
+                },
+            )
+        })
+        .unwrap();
+        (
+            format!("{result:?}"),
+            bytes,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    for limit in [1, 64, usize::MAX] {
+        assert_eq!(run(false, limit), run(true, limit));
     }
 }
 
@@ -822,6 +989,13 @@ fn merged_execution_projects_exact_original_signed_proposal_in_every_borrowed_op
     let (original, mut expanded) = merged_projection_fixture();
     expanded.result = Some(BlockResult::default());
     let expected = original.encode_wire().unwrap();
+    assert!(expanded.matches_original_proposal_wire(&expected).unwrap());
+    assert!(
+        !expanded
+            .matches_original_proposal_wire(&expanded.encode_wire().unwrap())
+            .unwrap()
+    );
+    assert!(!expanded.matches_original_proposal_wire(&[]).unwrap());
     assert_ne!(expanded.header(), original.header());
     assert_eq!(
         original.canonical_resultless_header().unwrap(),
@@ -960,6 +1134,7 @@ fn merged_projection_rejects_impossible_suffix_before_writing() {
         }
         let mut destination = vec![0xa5];
         assert!(malformed.canonical_resultless_header().is_err());
+        assert!(malformed.matches_original_proposal_wire(&[]).is_err());
         assert!(malformed.resultless_proposal_wire_len().is_err());
         assert!(
             malformed

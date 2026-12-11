@@ -14,19 +14,11 @@ use base64::Engine;
 #[cfg(feature = "connect")]
 use futures_util::{SinkExt, StreamExt as _};
 #[cfg(feature = "connect")]
-use iroha_crypto::kex::X25519Sha256;
-#[cfg(feature = "connect")]
-use iroha_crypto::{KeyGenOption, kex::KeyExchangeScheme as _};
-#[cfg(feature = "connect")]
 use iroha_data_model::{NetworkId, account::AccountId};
 #[cfg(feature = "connect")]
 use iroha_torii_shared::connect as proto;
 #[cfg(feature = "connect")]
 use iroha_torii_shared::connect_sdk as sdk;
-#[cfg(feature = "connect")]
-use norito::codec::DecodeAll as _;
-#[cfg(feature = "connect")]
-use norito::codec::Encode as _;
 #[cfg(feature = "connect")]
 use norito::derive::JsonDeserialize;
 #[cfg(feature = "connect")]
@@ -84,9 +76,8 @@ async fn run_connect_app() -> anyhow::Result<()> {
         anyhow::bail!("unexpected trailing argument `{other}`");
     }
     let client = Client::new();
-    let x = X25519Sha256::new();
-    let (app_pk, app_secret_key) = x.try_keypair(KeyGenOption::Random)?;
-    let app_pk_bytes: [u8; 32] = *app_pk.as_bytes();
+    let keypair = sdk::mlkem_keypair()?;
+    let app_pk_bytes = sdk::mlkem_public_key(keypair.secret_key())?;
     let mut nonce = [0u8; 16];
     rand::rngs::SysRng.try_fill_bytes(&mut nonce)?;
     if nonce.iter().all(|byte| *byte == 0) {
@@ -145,7 +136,10 @@ async fn run_connect_app() -> anyhow::Result<()> {
             permissions: None,
         }),
     };
-    ws.send(Message::Binary(Bytes::from(open.encode()))).await?;
+    ws.send(Message::Binary(Bytes::from(
+        proto::encode_connect_frame_bare(&open)?,
+    )))
+    .await?;
     let approval = ws
         .next()
         .await
@@ -153,8 +147,8 @@ async fn run_connect_app() -> anyhow::Result<()> {
     let Message::Binary(approval) = approval else {
         anyhow::bail!("expected a binary wallet approval frame");
     };
-    let mut approval_cursor = approval.as_ref();
-    let approval_frame = proto::ConnectFrameV1::decode_all(&mut approval_cursor)?;
+    let approval_cursor = approval.as_ref();
+    let approval_frame = proto::decode_connect_frame_bare(approval_cursor)?;
     if approval_frame.sid != sid_arr
         || approval_frame.dir != proto::Dir::WalletToApp
         || approval_frame.seq != 1
@@ -162,7 +156,7 @@ async fn run_connect_app() -> anyhow::Result<()> {
         anyhow::bail!("wallet approval substituted the session, direction, or sequence");
     }
     let proto::FrameKind::Control(proto::ConnectControlV1::Approve {
-        wallet_pk,
+        wallet_ct,
         account_id,
         permissions,
         proof,
@@ -172,6 +166,10 @@ async fn run_connect_app() -> anyhow::Result<()> {
         anyhow::bail!("expected the one-shot wallet Approve control");
     };
     let account = AccountId::parse_encoded(&account_id)?;
+    // TODO(account-id cutover): take the key from the Approve frame's
+    // `account_public_key` and check `account.bind_signer_key(&key)` after the
+    // single-key class check (`specs/account_id_commitment.md` section 6.4);
+    // an ID no longer yields its key.
     let signatory = account
         .try_signatory()
         .ok_or_else(|| anyhow::anyhow!("Connect demo requires a single-key account"))?;
@@ -181,7 +179,7 @@ async fn run_connect_app() -> anyhow::Result<()> {
         &constraints,
         &sid_arr,
         &app_pk_bytes,
-        &wallet_pk,
+        &wallet_ct,
         &account_id,
         permissions.as_ref(),
         proof.as_ref(),
@@ -189,14 +187,12 @@ async fn run_connect_app() -> anyhow::Result<()> {
         &sig_wallet,
     )
     .map_err(anyhow::Error::msg)?;
-    let wallet_pk_bytes: [u8; 32] = wallet_pk;
     let (k_app, k_wallet) =
-        sdk::x25519_derive_keys(&app_secret_key.to_bytes(), &wallet_pk_bytes, &sid_arr)
-            .expect("x25519 derive keys");
+        sdk::mlkem_decapsulate_keys(keypair.secret_key(), &wallet_ct, &sid_arr)?;
     send_app_action(&mut ws, &k_app, &sid_arr, action.as_str()).await?;
     if let Some(Ok(Message::Binary(bin))) = ws.next().await {
-        let mut cursor = bin.as_ref();
-        if let Ok(frame) = proto::ConnectFrameV1::decode_all(&mut cursor)
+        let cursor = bin.as_ref();
+        if let Ok(frame) = proto::decode_connect_frame_bare(cursor)
             && let Ok(env) = sdk::open_envelope_current(&k_wallet, &frame)
         {
             log_app_response(&env);
@@ -223,7 +219,7 @@ async fn request_session(
     client: &Client,
     node: &str,
     network_id: NetworkId,
-    app_pk: &[u8; 32],
+    app_pk: &proto::AppPublicKey,
     nonce: &[u8; 16],
 ) -> anyhow::Result<SessionResp> {
     let url = format!("{node}/v1/connect/session");
@@ -261,8 +257,10 @@ async fn send_app_action(
                 tx_bytes: b"...".to_vec(),
             };
             let frame = sdk::seal_envelope_current(k_app, sid, proto::Dir::AppToWallet, 2, payload);
-            ws.send(Message::Binary(Bytes::from(frame.encode())))
-                .await?;
+            ws.send(Message::Binary(Bytes::from(
+                proto::encode_connect_frame_bare(&frame)?,
+            )))
+            .await?;
             println!("app: sent SignRequestTx");
         }
         "reject" => {
@@ -275,7 +273,10 @@ async fn send_app_action(
                 "UNAUTHORIZED".into(),
                 "app rejected".into(),
             );
-            ws.send(Message::Binary(Bytes::from(rej.encode()))).await?;
+            ws.send(Message::Binary(Bytes::from(
+                proto::encode_connect_frame_bare(&rej)?,
+            )))
+            .await?;
             println!("app: sent encrypted Reject");
         }
         "close" => {
@@ -289,8 +290,10 @@ async fn send_app_action(
                 "done".into(),
                 false,
             );
-            ws.send(Message::Binary(Bytes::from(close.encode())))
-                .await?;
+            ws.send(Message::Binary(Bytes::from(
+                proto::encode_connect_frame_bare(&close)?,
+            )))
+            .await?;
             println!("app: sent encrypted Close");
         }
         other => {
@@ -299,8 +302,10 @@ async fn send_app_action(
                 tx_bytes: b"...".to_vec(),
             };
             let frame = sdk::seal_envelope_current(k_app, sid, proto::Dir::AppToWallet, 2, payload);
-            ws.send(Message::Binary(Bytes::from(frame.encode())))
-                .await?;
+            ws.send(Message::Binary(Bytes::from(
+                proto::encode_connect_frame_bare(&frame)?,
+            )))
+            .await?;
         }
     }
     Ok(())

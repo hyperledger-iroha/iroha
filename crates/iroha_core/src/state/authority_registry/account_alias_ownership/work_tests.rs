@@ -3,7 +3,7 @@
 use super::{test_support::*, *};
 use iroha_data_model::account::{AccountAliasDomain, MultisigMember, MultisigPolicy};
 use iroha_model_base::topology::DataSpaceId;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 use std::{cell::Cell, collections::BTreeMap};
 
@@ -150,8 +150,8 @@ fn full_alias_bytes_options_dataspaces_and_controller_members_are_funded() {
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),
@@ -164,7 +164,7 @@ fn full_alias_bytes_options_dataspaces_and_controller_members_are_funded() {
         without_allocations(|| equal(&multi, &*ALICE_ID, &mut Work(84 + 34))),
         Ok(false)
     );
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let discarded = AccountId::new(key);
     assert_eq!(

@@ -1,3 +1,4 @@
+use ivm_abi::error::{VmErrorRef, VmTrap};
 /// IVM integration helpers.
 ///
 /// This module currently only exposes a runtime cache used by other
@@ -5,6 +6,12 @@
 pub mod cache;
 /// Host adapter for IVM. See module docs for design and current limitations.
 pub mod host;
+/// Effective restrictions for separately selected named contract host profiles.
+pub(crate) mod host_profile;
+/// Resolution of the execution profile of an artifact, contract or invocation.
+pub(crate) mod profile;
+/// Projection of internal VM failures onto the wire error types, keyed by engine.
+pub(crate) mod projection;
 /// Exact, privacy-safe public return decoding.
 pub mod return_value;
 use crate::state::WorldReadOnly;
@@ -12,9 +19,8 @@ use iroha_crypto::Hash;
 use iroha_data_model::{
     ValidationFail,
     executor::{
-        ArtifactAbiHashMismatchInfo, ContractRejection, IvmAdmissionError,
-        ManifestAbiHashMismatchInfo, ManifestCodeHashMismatchInfo, MaxCyclesExceedsFuelInfo,
-        MaxCyclesExceedsUpperBoundInfo,
+        ContractRejection, IvmAdmissionError, ManifestAbiHashMismatchInfo,
+        ManifestCodeHashMismatchInfo, MaxCyclesExceedsUpperBoundInfo,
     },
     smart_contract::manifest::ContractManifest,
 };
@@ -22,40 +28,17 @@ use iroha_model_base::metadata::Metadata;
 use mv::storage::StorageReadOnly;
 use std::{collections::BTreeSet, num::NonZeroU64};
 /// Convert deterministic program preparation failures into public admission errors.
+///
+/// The projection belongs to the engine that raised the failure
+/// ([`projection::admission_error`]). This entry point has no profile context and applies the
+/// engine of the first-release interface profile.
+// TODO: Callers that hold a resolved profile pass its engine to `projection::admission_error`.
 #[must_use]
 pub(crate) fn admission_reason_from_vm_error(error: ivm::VMError) -> IvmAdmissionError {
-    match error {
-        ivm::VMError::UnsupportedProgramVersion { major, minor } => {
-            IvmAdmissionError::UnsupportedVersion(
-                iroha_data_model::executor::UnsupportedVersionInfo { major, minor },
-            )
-        }
-        ivm::VMError::UnsupportedProgramFeatureBits { bits } => {
-            IvmAdmissionError::UnsupportedFeatureBits(bits)
-        }
-        ivm::VMError::UnsupportedProgramAbiVersion { version } => {
-            IvmAdmissionError::UnsupportedAbiVersion(version)
-        }
-        ivm::VMError::ProgramVectorLengthTooLarge {
-            vector_length,
-            max_allowed,
-        } => IvmAdmissionError::VectorLengthTooLarge(
-            iroha_data_model::executor::VectorLengthTooLargeInfo {
-                vector_length,
-                max_allowed,
-            },
-        ),
-        ivm::VMError::ArtifactAbiHashMismatch { expected, actual } => {
-            IvmAdmissionError::ArtifactAbiHashMismatch(ArtifactAbiHashMismatchInfo {
-                expected: Hash::prehashed(expected),
-                actual: Hash::prehashed(actual),
-            })
-        }
-        ivm::VMError::GenericSyscallNotAllowed { syscall } => {
-            IvmAdmissionError::GenericSyscallNotAllowed(syscall)
-        }
-        other => IvmAdmissionError::BytecodeDecodingFailed(other.to_string()),
-    }
+    projection::admission_error(
+        profile::ResolvedIvmProfile::interface_default().engine(),
+        error,
+    )
 }
 /// Convert deterministic program preparation failures into public admission errors.
 #[must_use]
@@ -111,7 +94,9 @@ pub(crate) fn validate_generic_execution_context(
             "private roots require address-bound contract execution".into(),
         ));
     }
-    if world.contract_manifests().get(&artifact_id).is_some() {
+    if world.contract_manifests().get(&artifact_id).is_some()
+        || world.c10_contract_manifests().get(&artifact_id).is_some()
+    {
         return Err(ValidationFail::NotPermitted(
             "generic IVM program hash is bound to a contract manifest in live state".to_owned(),
         ));
@@ -153,9 +138,19 @@ pub(crate) fn validate_manifest_hashes(
     actual_code_hash: Hash,
     actual_abi_hash: Hash,
 ) -> Result<(), IvmAdmissionError> {
-    let expected_code_hash = manifest
-        .code_hash
-        .ok_or(IvmAdmissionError::ManifestCodeHashMissing)?;
+    validate_manifest_hash_fields(
+        (manifest.code_hash, manifest.abi_hash),
+        actual_code_hash,
+        actual_abi_hash,
+    )
+}
+
+pub(crate) fn validate_manifest_hash_fields(
+    (code, abi): (Option<Hash>, Option<Hash>),
+    actual_code_hash: Hash,
+    actual_abi_hash: Hash,
+) -> Result<(), IvmAdmissionError> {
+    let expected_code_hash = code.ok_or(IvmAdmissionError::ManifestCodeHashMissing)?;
     if expected_code_hash != actual_code_hash {
         return Err(IvmAdmissionError::ManifestCodeHashMismatch(
             ManifestCodeHashMismatchInfo {
@@ -164,9 +159,7 @@ pub(crate) fn validate_manifest_hashes(
             },
         ));
     }
-    let expected_abi_hash = manifest
-        .abi_hash
-        .ok_or(IvmAdmissionError::ManifestAbiHashMissing)?;
+    let expected_abi_hash = abi.ok_or(IvmAdmissionError::ManifestAbiHashMissing)?;
     if expected_abi_hash != actual_abi_hash {
         return Err(IvmAdmissionError::ManifestAbiHashMismatch(
             ManifestAbiHashMismatchInfo {
@@ -177,15 +170,23 @@ pub(crate) fn validate_manifest_hashes(
     }
     Ok(())
 }
-/// Validate and return an artifact's positive cycle limit under node policy.
+/// Validate the ZK trace bound an artifact declares against node policy.
 ///
-/// This is shared by executable admission and every path that persists an IVM
-/// artifact, so zero cannot mean "unlimited" and an artifact cannot be stored
-/// for later execution with a header above the configured ceiling.
-pub(crate) fn validate_cycle_ceiling(
+/// Gas is the only execution budget and the caller supplies it; the header field `max_cycles` is
+/// the trace bound of a ZK-mode artifact alone. Header admission already requires it to be
+/// non-zero exactly for ZK headers ([`validate_header_policy`] repeats that rule). This check
+/// bounds a ZK artifact's trace by the committed `pipeline.ivm_max_cycles_upper_bound`, and every
+/// path that executes or persists an artifact shares it, so an artifact cannot be stored for later
+/// execution with a trace bound above the ceiling. A non-ZK artifact has no cycle check.
+///
+/// [`validate_header_policy`]: crate::pipeline::overlay::validate_header_policy
+pub(crate) fn validate_zk_trace_bound(
     meta: &ivm::ProgramMetadata,
     upper_bound: NonZeroU64,
-) -> Result<NonZeroU64, IvmAdmissionError> {
+) -> Result<(), IvmAdmissionError> {
+    if meta.mode & ivm::ivm_mode::ZK == 0 {
+        return Ok(());
+    }
     let cycles = NonZeroU64::new(meta.max_cycles).ok_or(IvmAdmissionError::MissingMaxCycles)?;
     if cycles > upper_bound {
         return Err(IvmAdmissionError::MaxCyclesExceedsUpperBound(
@@ -195,57 +196,68 @@ pub(crate) fn validate_cycle_ceiling(
             },
         ));
     }
-    Ok(cycles)
+    Ok(())
 }
-/// Validate an artifact cycle budget against both governance fuel and node policy.
+/// Validate the cycle limit a header declares against the committed ceiling, under the rules of
+/// the engine that admitted it.
 ///
-/// The governance limit is checked first to preserve transaction-admission error
-/// precedence when both limits are exceeded.
-pub(crate) fn validate_cycle_limits(
+/// Every path that persists an artifact for later execution shares this check, so an artifact
+/// cannot be stored with a limit above the ceiling.
+///
+/// - Baseline: every artifact declares a positive `max_cycles` within the ceiling (the anchor
+///   Core's `validate_cycle_ceiling`).
+/// - C10: only a ZK artifact's trace bound is checked ([`validate_zk_trace_bound`]).
+///
+/// # Errors
+/// The first violated rule of that engine.
+pub(crate) fn validate_cycle_ceiling_for(
+    engine: ivm::IvmEngine,
+    meta: &ivm::ProgramMetadata,
+    upper_bound: NonZeroU64,
+) -> Result<(), IvmAdmissionError> {
+    match engine {
+        ivm::IvmEngine::Baseline => {
+            ivm_abi::baseline::validate_cycle_ceiling(meta, upper_bound).map(drop)
+        }
+        ivm::IvmEngine::C10 => validate_zk_trace_bound(meta, upper_bound),
+    }
+}
+/// The header-derived cycle budget of an execution, under the rules of the engine that admitted
+/// the program.
+///
+/// - Baseline: the anchor Core's `validate_cycle_limits`, governance `fuel` before the ceiling;
+///   the budget is the header's `max_cycles`. It bounds the run's cycles and, through
+///   [`gas_limit_for_cycles`], its gas where the anchor applied that bound.
+/// - C10: gas, supplied by the caller, is the only budget. Only a ZK trace bound is checked and
+///   no cycle budget results.
+///
+/// # Errors
+/// The first violated rule of that engine.
+pub(crate) fn execution_cycle_budget_for(
+    engine: ivm::IvmEngine,
     meta: &ivm::ProgramMetadata,
     upper_bound: NonZeroU64,
     fuel: NonZeroU64,
-) -> Result<NonZeroU64, IvmAdmissionError> {
-    let cycles = NonZeroU64::new(meta.max_cycles).ok_or(IvmAdmissionError::MissingMaxCycles)?;
-    if cycles > fuel {
-        return Err(IvmAdmissionError::MaxCyclesExceedsFuel(
-            MaxCyclesExceedsFuelInfo {
-                max_cycles: cycles.get(),
-                fuel_limit: fuel.get(),
-            },
-        ));
+) -> Result<Option<NonZeroU64>, IvmAdmissionError> {
+    match engine {
+        ivm::IvmEngine::Baseline => {
+            ivm_abi::baseline::validate_cycle_limits(meta, upper_bound, fuel).map(Some)
+        }
+        ivm::IvmEngine::C10 => validate_zk_trace_bound(meta, upper_bound).map(|()| None),
     }
-    if cycles > upper_bound {
-        return Err(IvmAdmissionError::MaxCyclesExceedsUpperBound(
-            MaxCyclesExceedsUpperBoundInfo {
-                max_cycles: cycles.get(),
-                upper_bound: upper_bound.get(),
-            },
-        ));
-    }
-    Ok(cycles)
 }
-/// Compute a conservative gas limit for a given cycle budget.
+/// Gas limit a baseline cycle budget grants: the cycles times the baseline's worst-case
+/// instruction cost (the anchor Core's conversion).
 ///
-/// The interpreter pads traces to exactly `max_cycles` when cycle limits are enabled, charging one
-/// unit of gas per padded cycle in addition to the per‑instruction gas schedule. To ensure padding
-/// cannot exhaust gas after executing costlier instructions, use the worst-case instruction cost as
-/// the multiplier. V1 requires a positive cycle limit, represented by [`NonZeroU64`], so this
-/// helper cannot manufacture an unbounded budget.
+/// The baseline interpreter pads traces to exactly `max_cycles` when cycle limits apply, charging
+/// one unit of gas per padded cycle in addition to the per-instruction schedule, so the worst-case
+/// instruction cost is the multiplier. A positive budget is a [`NonZeroU64`], so this never
+/// manufactures an unbounded limit.
 #[must_use]
 pub fn gas_limit_for_cycles(cycles: NonZeroU64) -> u64 {
     cycles
         .get()
-        .saturating_mul(ivm::gas::max_instruction_cost())
-}
-/// Convenience helper to derive a gas limit from program metadata.
-///
-/// # Errors
-/// Returns [`IvmAdmissionError::MissingMaxCycles`] when the artifact encodes
-/// the forbidden zero cycle limit.
-pub fn gas_limit_for_meta(meta: &ivm::ProgramMetadata) -> Result<u64, IvmAdmissionError> {
-    let cycles = NonZeroU64::new(meta.max_cycles).ok_or(IvmAdmissionError::MissingMaxCycles)?;
-    Ok(gas_limit_for_cycles(cycles))
+        .saturating_mul(ivm::gas::baseline::max_instruction_cost())
 }
 /// Classify an original VM failure before rendering completed semantic rejection context.
 ///
@@ -256,11 +268,13 @@ pub fn map_vm_error_with_context_to_validation(
     vm: &ivm::IVM,
     error: ivm::VMError,
 ) -> crate::execution_attempt::ExecutionAttemptError<ValidationFail> {
+    // The engine of the VM that ran owns both projections of its failure.
+    let engine = vm.engine();
     let fault = vm.execution_fault(
         &error,
         iroha_data_model::executor::fault::IvmFaultPositionV1::ReturnValidation,
     );
-    if error.fault_kind().is_some() && fault.is_none() {
+    if engine.fault_kind(&error).is_some() && fault.is_none() {
         return crate::execution_attempt::ExecutionAttemptError::Deferred(
             ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
         );
@@ -269,19 +283,22 @@ pub fn map_vm_error_with_context_to_validation(
         // The declared rejection already owns its authenticated strings. Remove
         // metering wrappers only for that variant so all other displays retain
         // their original error context.
-        let error = if matches!(error.as_unmetered(), ivm::VMError::ContractAbort { .. }) {
+        let error = if matches!(
+            error.as_unmetered(),
+            VmErrorRef::Trap(VmTrap::ContractAbort { .. })
+        ) {
             error.into_unmetered()
         } else {
             error
         };
-        if let ivm::VMError::ContractAbort {
+        if let ivm::VMError::Trap(VmTrap::ContractAbort {
             contract,
             name,
             error_type,
             schema_hash,
             code,
             message,
-        } = error
+        }) = error
         {
             // Transfer the original completed output without cloning its backing.
             return ValidationFail::ContractRejected(ContractRejection {
@@ -294,7 +311,12 @@ pub fn map_vm_error_with_context_to_validation(
             });
         }
         fault.map_or_else(
-            || program_admission_error(error.into_unmetered()),
+            || {
+                ValidationFail::IvmAdmission(projection::admission_error(
+                    engine,
+                    error.into_unmetered(),
+                ))
+            },
             ValidationFail::IvmFault,
         )
     })
@@ -309,6 +331,7 @@ mod tests {
     use iroha_model_base::metadata::Metadata;
     use iroha_model_base::name::Name;
     use iroha_primitives::json::Json;
+    use ivm_abi::error::VmTrap;
     fn manifest_with_hashes(code_hash: Option<Hash>, abi_hash: Option<Hash>) -> ContractManifest {
         ContractManifest {
             events: Vec::new(),
@@ -459,72 +482,136 @@ mod tests {
         );
     }
     #[test]
-    fn gas_limit_for_cycles_scales_by_max_instruction_cost() {
-        let cost = ivm::gas::max_instruction_cost();
-        assert_eq!(gas_limit_for_cycles(NonZeroU64::new(1).unwrap()), cost);
+    fn header_cycle_bound_errors_map_to_their_admission_reasons() {
+        // C10 header rules are projected by the C10 engine; the restored baseline enum carries
+        // the trace bound without ZK mode by its text.
+        let c10 = |error| projection::admission_error(ivm::IvmEngine::C10, error);
         assert_eq!(
-            gas_limit_for_cycles(NonZeroU64::new(2).unwrap()),
-            cost.saturating_mul(2)
+            c10(ivm::VMError::Trap(VmTrap::MissingMaxCycles)),
+            IvmAdmissionError::MissingMaxCycles
         );
-    }
-    #[test]
-    fn gas_limit_for_meta_rejects_zero_cycle_budget() {
-        let zero = ivm::ProgramMetadata {
-            version_major: 1,
-            version_minor: 1,
-            mode: 0,
-            vector_length: 0,
-            max_cycles: 0,
-            abi_version: 1,
-        };
         assert!(matches!(
-            gas_limit_for_meta(&zero),
-            Err(IvmAdmissionError::MissingMaxCycles)
+            c10(ivm::VMError::Trap(VmTrap::MaxCyclesWithoutZk { max_cycles: 7 })),
+            IvmAdmissionError::BytecodeDecodingFailed(message) if message.contains('7')
         ));
-        let positive = ivm::ProgramMetadata {
-            max_cycles: 2,
-            ..zero
-        };
-        assert_eq!(
-            gas_limit_for_meta(&positive).unwrap(),
-            ivm::gas::max_instruction_cost().saturating_mul(2)
-        );
+        let zk_without_bound = ivm::ProgramMetadata {
+            mode: ivm::ivm_mode::ZK,
+            ..ivm::ProgramMetadata::default()
+        }
+        .encode();
+        let error = crate::ivm_test_support::parse_declared(&zk_without_bound)
+            .expect_err("a ZK header requires a trace bound");
+        assert_eq!(c10(error), IvmAdmissionError::MissingMaxCycles);
+        let bound_without_zk = ivm::ProgramMetadata {
+            max_cycles: 9,
+            ..ivm::ProgramMetadata::default()
+        }
+        .encode();
+        let error = crate::ivm_test_support::parse_declared(&bound_without_zk)
+            .expect_err("a non-ZK header declares no trace bound");
+        assert!(matches!(
+            c10(error),
+            IvmAdmissionError::BytecodeDecodingFailed(message) if message.contains("trace bound 9")
+        ));
     }
     #[test]
-    fn cycle_ceiling_validation_rejects_zero_and_over_bound() {
+    fn baseline_cycle_rules_are_the_anchor_rules() {
+        use iroha_data_model::executor::MaxCyclesExceedsFuelInfo;
+        let engine = ivm::IvmEngine::Baseline;
         let upper_bound = NonZeroU64::new(42).expect("test ceiling is non-zero");
+        let fuel = NonZeroU64::new(40).expect("test fuel is non-zero");
+        let mut metadata = ivm::ProgramMetadata::default();
+        // A baseline header without a cycle limit is refused whatever its mode.
+        assert_eq!(
+            validate_cycle_ceiling_for(engine, &metadata, upper_bound),
+            Err(IvmAdmissionError::MissingMaxCycles)
+        );
+        assert_eq!(
+            execution_cycle_budget_for(engine, &metadata, upper_bound, fuel),
+            Err(IvmAdmissionError::MissingMaxCycles)
+        );
+        metadata.max_cycles = 40;
+        assert_eq!(
+            execution_cycle_budget_for(engine, &metadata, upper_bound, fuel),
+            Ok(NonZeroU64::new(40))
+        );
+        assert_eq!(
+            validate_cycle_ceiling_for(engine, &metadata, upper_bound),
+            Ok(())
+        );
+        // Fuel is checked before the ceiling.
+        metadata.max_cycles = 43;
+        assert_eq!(
+            execution_cycle_budget_for(engine, &metadata, upper_bound, fuel),
+            Err(IvmAdmissionError::MaxCyclesExceedsFuel(
+                MaxCyclesExceedsFuelInfo {
+                    max_cycles: 43,
+                    fuel_limit: 40,
+                }
+            ))
+        );
+        assert!(matches!(
+            validate_cycle_ceiling_for(engine, &metadata, upper_bound),
+            Err(IvmAdmissionError::MaxCyclesExceedsUpperBound(info))
+                if info.max_cycles == 43 && info.upper_bound == 42
+        ));
+        // C10 has no cycle budget for a non-ZK program.
+        assert_eq!(
+            execution_cycle_budget_for(
+                ivm::IvmEngine::C10,
+                &ivm::ProgramMetadata::default(),
+                upper_bound,
+                fuel
+            ),
+            Ok(None)
+        );
+        let cost = ivm::gas::baseline::max_instruction_cost();
+        assert_eq!(cost, 5_000);
+        assert_eq!(gas_limit_for_cycles(NonZeroU64::new(2).unwrap()), 2 * cost);
+        assert_eq!(gas_limit_for_cycles(NonZeroU64::MAX), u64::MAX);
+    }
+    #[test]
+    fn zk_trace_bound_validation_applies_only_to_zk_artifacts() {
+        let upper_bound = NonZeroU64::new(42).expect("test ceiling is non-zero");
+        // A non-ZK artifact has no cycle check: gas is its only budget.
+        assert_eq!(
+            validate_zk_trace_bound(&ivm::ProgramMetadata::default(), upper_bound),
+            Ok(())
+        );
         let mut metadata = ivm::ProgramMetadata {
+            mode: ivm::ivm_mode::ZK,
             max_cycles: 0,
             ..ivm::ProgramMetadata::default()
         };
         assert!(matches!(
-            validate_cycle_ceiling(&metadata, upper_bound),
+            validate_zk_trace_bound(&metadata, upper_bound),
             Err(IvmAdmissionError::MissingMaxCycles)
         ));
         metadata.max_cycles = 42;
-        assert_eq!(
-            validate_cycle_ceiling(&metadata, upper_bound),
-            Ok(upper_bound)
-        );
+        assert_eq!(validate_zk_trace_bound(&metadata, upper_bound), Ok(()));
         metadata.max_cycles = 43;
         assert!(matches!(
-            validate_cycle_ceiling(&metadata, upper_bound),
+            validate_zk_trace_bound(&metadata, upper_bound),
             Err(IvmAdmissionError::MaxCyclesExceedsUpperBound(info))
                 if info.max_cycles == 43 && info.upper_bound == 42
         ));
     }
     #[test]
     fn compiler_and_node_release_cycle_defaults_match() {
-        let compiler_default = kotodama_lang::compiler::CompilerOptions::default().max_cycles;
+        // A default (baseline) build's cycle limit and a C10 ZK build's trace bound both fit the
+        // default admission ceiling.
+        let options = kotodama_lang::compiler::CompilerOptions::default();
+        assert_eq!(options.engine, ivm::IvmEngine::Baseline);
         let node_default = iroha_config::parameters::defaults::pipeline::IVM_MAX_CYCLES_UPPER_BOUND;
-        assert_eq!(compiler_default, node_default.get());
-        assert_eq!(compiler_default, 1_000_000);
+        assert_eq!(options.baseline_max_cycles, node_default);
+        assert_eq!(options.zk_trace_cycles, node_default);
+        assert_eq!(node_default.get(), 1_000_000);
     }
     #[test]
     fn vm_error_maps_to_not_permitted() {
         let vm = ivm::IVM::try_new(100).unwrap();
         let err = crate::execution_attempt::expect_completed_rejection(
-            map_vm_error_with_context_to_validation(&vm, ivm::VMError::OutOfGas),
+            map_vm_error_with_context_to_validation(&vm, ivm::VMError::Trap(VmTrap::OutOfGas)),
         );
         assert!(
             matches!(err, ValidationFail::IvmFault(fault) if fault.kind == iroha_data_model::executor::fault::IvmFaultKindV1::OutOfGas)
@@ -548,8 +635,11 @@ mod tests {
             )
             .expect("compile contract rejection fixture");
         let mut vm = ivm::IVM::new(u64::MAX);
-        vm.load_program(&artifact)
-            .expect("load contract rejection fixture");
+        vm.load_program_for_profile(
+            &artifact,
+            crate::ivm_test_support::declared_profile(&artifact),
+        )
+        .expect("load contract rejection fixture");
         let entry_pc = vm
             .contract_interface()
             .expect("embedded contract interface")
@@ -558,7 +648,9 @@ mod tests {
             .find(|entrypoint| entrypoint.name == "reject")
             .expect("reject entrypoint")
             .entry_pc;
-        let prefix = ivm::ProgramMetadata::parse(&artifact).unwrap().prefix_len() as u64;
+        let prefix = crate::ivm_test_support::parse_declared(&artifact)
+            .unwrap()
+            .prefix_len() as u64;
         vm.set_program_counter(prefix + entry_pc)
             .expect("select reject entrypoint");
         let error = vm.run().expect_err("declared require must abort");
@@ -569,14 +661,14 @@ mod tests {
             .iter()
             .find(|descriptor| descriptor.variant(18).is_some())
             .expect("declared error");
-        let ivm::VMError::ContractAbort {
+        let ivm::VMError::Trap(VmTrap::ContractAbort {
             contract,
             name,
             error_type,
             schema_hash,
             code,
             message,
-        } = &error
+        }) = &error
         else {
             panic!("declared require must retain its exact contract rejection: {error:?}");
         };
@@ -600,4 +692,35 @@ mod tests {
             })
         );
     }
+}
+
+/// Select only the exact profile advertised by the artifact and active in this root.
+/// This is a profile choice, not header admission: the explicit parser still authenticates every
+/// header field in its original order. Unselected/unknown hashes retain baseline rejection.
+///
+/// `profile::resolve_artifact` decides; this accessor returns the compiled identity of its
+/// result, engine included. Readers outside Core (Torii) parse, verify and prepare stored
+/// artifacts under this profile. A named policy alone does not name a profile: C10's own ABI V1
+/// surface and the frozen baseline share `SyscallPolicy::AbiV1`.
+#[must_use]
+pub fn artifact_profile(world: &impl WorldReadOnly, bytes: &[u8]) -> ivm::IvmProfileId {
+    profile::resolve_artifact(world, bytes).id()
+}
+/// Preserve baseline hash acceptance and admit only an exact compiled named profile selected
+/// by this root. Runtime execution still enforces the effective restrictions at its block height.
+#[must_use]
+pub fn known_selected_abi(world: &impl WorldReadOnly, hash: &[u8; 32]) -> bool {
+    profile::resolve_abi_hash(world, hash).is_some()
+}
+/// Verify an original contract under its root's selection using the original State pool.
+pub(crate) fn verify_contract_in_world(
+    world: &impl WorldReadOnly,
+    bytes: &[u8],
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<ivm::VerifiedContractArtifact, ivm::ContractArtifactError> {
+    ivm::verify_contract_artifact_with_memory_budget_for_profile(
+        bytes,
+        budget,
+        profile::resolve_artifact(world, bytes).id(),
+    )
 }

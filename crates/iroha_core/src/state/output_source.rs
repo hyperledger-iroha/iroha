@@ -33,13 +33,6 @@ impl<'source> ExecutionSource<'source> {
                 .expect("immutable source count and indexed projection agree")
         })
     }
-
-    pub(super) fn input_root(&self) -> Option<Hash> {
-        MerkleTree::root_from_typed_leaves(
-            self.network_entrypoints().map(TransactionEntrypoint::hash),
-        )
-        .map(Hash::from)
-    }
 }
 
 impl ExecutionInputs for ExecutionSource<'_> {

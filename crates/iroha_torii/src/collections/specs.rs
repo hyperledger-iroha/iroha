@@ -117,6 +117,16 @@ const fn json(name: &'static str) -> FieldSpec {
     }
 }
 
+/// Field names of a collection whose rows are one text field and one JSON field
+/// held as canonical text ([`super::CanonicalRow`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CanonicalFields {
+    /// The text field; it carries [`FieldType::String`].
+    pub(crate) text: &'static str,
+    /// The field holding canonical JSON.
+    pub(crate) json: &'static str,
+}
+
 /// A collection's query surface.
 #[derive(Debug)]
 pub struct CollectionSpec {
@@ -417,6 +427,12 @@ pub static ACCOUNT_PERMISSIONS: CollectionSpec = CollectionSpec {
     ordered: false,
 };
 
+/// Source layout of [`ACCOUNT_PERMISSIONS`] rows.
+pub(crate) const ACCOUNT_PERMISSION_FIELDS: CanonicalFields = CanonicalFields {
+    text: "name",
+    json: "payload",
+};
+
 /// `/v1/subscriptions/plans`
 pub static SUBSCRIPTION_PLANS: CollectionSpec = CollectionSpec {
     id: "subscription_plans",
@@ -651,8 +667,56 @@ pub static ASSET_MOVEMENTS: CollectionSpec = CollectionSpec {
     ordered: false,
 };
 
+/// `/v1/roles`: exact stored permissions, restricted to whole-ledger readers.
+pub static ROLES: CollectionSpec = CollectionSpec {
+    id: "roles",
+    tag: 21,
+    fields: &[text("id"), json("permissions")],
+    metadata: false,
+    default_sort: &[("id", Order::Asc)],
+    identity: &["id"],
+    positioned: 0,
+    ordered: true,
+};
+
+/// `/v1/accounts/{account_id}/roles`: exact role assignments for one account.
+pub static ACCOUNT_ROLES: CollectionSpec = CollectionSpec {
+    id: "account_roles",
+    tag: 22,
+    fields: &[text("id")],
+    metadata: false,
+    default_sort: &[("id", Order::Asc)],
+    identity: &["id"],
+    positioned: 0,
+    ordered: true,
+};
+
+/// `/v1/triggers/completed`: trigger completions persisted in committed execution
+/// outputs, newest first. One row per completion, positioned by its block, the
+/// output's place in that block and the completion's place in that output.
+pub static TRIGGER_COMPLETIONS: CollectionSpec = CollectionSpec {
+    id: "trigger_completions",
+    tag: 23,
+    fields: &[
+        number("block_height"),
+        number("output_index"),
+        number("completion_index"),
+        text("trigger_id"),
+        text("trigger_execution_hash"),
+        number("entrypoint_index"),
+        number("step_index"),
+        text("outcome"),
+        text("message"),
+    ],
+    metadata: false,
+    default_sort: &[],
+    identity: &["block_height", "output_index", "completion_index"],
+    positioned: 3,
+    ordered: false,
+};
+
 /// Every collection, in cursor-tag order.
-pub const ALL: [&CollectionSpec; 20] = [
+pub const ALL: [&CollectionSpec; 23] = [
     &DOMAINS,
     &ACCOUNTS,
     &ASSET_DEFINITIONS,
@@ -673,6 +737,9 @@ pub const ALL: [&CollectionSpec; 20] = [
     &BONDS,
     &BOND_ENTITLEMENTS,
     &ASSET_MOVEMENTS,
+    &ROLES,
+    &ACCOUNT_ROLES,
+    &TRIGGER_COMPLETIONS,
 ];
 
 #[cfg(test)]
@@ -730,6 +797,19 @@ mod tests {
     }
 
     #[test]
+    fn account_permission_fields_are_the_declared_text_and_json_fields() {
+        let name = ACCOUNT_PERMISSIONS
+            .field(ACCOUNT_PERMISSION_FIELDS.text)
+            .expect("text field");
+        assert_eq!(name.ty, FieldType::String);
+        let payload = ACCOUNT_PERMISSIONS
+            .field(ACCOUNT_PERMISSION_FIELDS.json)
+            .expect("JSON field");
+        assert_eq!(payload.ty, FieldType::Json);
+        assert_eq!(ACCOUNT_PERMISSIONS.fields.len(), 2);
+    }
+
+    #[test]
     fn asset_definition_direct_home_is_exact_text() {
         let field = ASSET_DEFINITIONS
             .field("owning_dataspace")
@@ -749,6 +829,29 @@ mod tests {
         assert!(!aliases.list && !aliases.sortable);
         assert!(ACCOUNTS.field("aliases.alias").is_none());
         assert!(DOMAINS.field("aliases").is_none());
+    }
+
+    #[test]
+    fn trigger_completions_are_positioned_by_block_output_and_completion() {
+        let spec = &TRIGGER_COMPLETIONS;
+        assert_eq!(spec.positioned, 3);
+        assert_eq!(
+            spec.identity,
+            &["block_height", "output_index", "completion_index"]
+        );
+        for name in ["trigger_id", "trigger_execution_hash", "outcome", "message"] {
+            let field = spec.field(name).expect(name);
+            assert_eq!(field.ty, FieldType::String, "{name}");
+            assert!(!field.account && !field.list, "{name}");
+        }
+        for name in ["entrypoint_index", "step_index"] {
+            assert_eq!(spec.field(name).expect(name).ty, FieldType::Number);
+        }
+        // The retired request controls are not row fields.
+        for retired in ["id", "entrypoint_hash", "source", "completion"] {
+            assert!(spec.field(retired).is_none(), "{retired}");
+        }
+        assert!(!spec.metadata && !spec.ordered);
     }
 
     #[test]

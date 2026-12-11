@@ -1,3 +1,4 @@
+export { AnonymousBallotClientV1, AnonymousBallotRefusal } from "./anonymousBallot.js";
 /**
  * Entry point for the Iroha JavaScript SDK.
  *
@@ -347,6 +348,10 @@ export {
   hashSignedTransaction,
   hashSignedTransactionPayload,
   decodeSignedTransaction,
+  decodeTransactionPayloadJson,
+  encodeTransactionPayloadJson,
+  encodeSignedTransaction,
+  signTransactionPayload,
   encodeContractArgumentRecord,
   hashInstructionBatch,
   resignSignedTransaction,

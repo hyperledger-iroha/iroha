@@ -14,18 +14,23 @@ use norito::{
 pub use small_string::SmallStr;
 pub use small_vector::SmallVec;
 pub use smallvec::{Array, smallvec};
-use std::{format, string::String, vec::Vec};
+use std::{string::String, vec::Vec};
 /// The go-to size for `SmallVec`. When in doubt, use this.
 pub const SMALL_SIZE: usize = 8_usize;
 mod small_string {
     use super::*;
-    #[derive(Debug, derive_more::Display, Clone, PartialEq, Eq, IntoSchema)]
+    #[derive(Debug, Clone, PartialEq, Eq, IntoSchema)]
     /// Immutable string that stores short values inline using [`ConstString`].
     #[schema(transparent = "String")]
     #[repr(transparent)]
     #[derive(norito::NoritoSchema)]
     #[norito_schema(name = "iroha_primitives::small::small_string::SmallStr")]
     pub struct SmallStr(ConstString);
+    impl fmt::Display for SmallStr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&self.0, f)
+        }
+    }
     impl SmallStr {
         #[must_use]
         #[inline]
@@ -459,10 +464,9 @@ mod tests {
             // isolates the string allocation from the framing/scratch allocation budget.
             let archived =
                 ncore::archived_from_slice::<SmallStr>(&payload).expect("archive storage");
-            let _payload = ncore::PayloadCtxGuard::enter(archived.bytes());
             let (decoded, usage) =
                 ncore::with_decode_limits_measured(smallstr_decode_limits(sample.len()), || {
-                    <SmallStr as DeserializePayload>::try_deserialize(archived.archived())
+                    archived.try_deserialize()
                 });
             assert_eq!(
                 decoded.expect("exact retained-byte budget").as_ref(),
@@ -471,7 +475,7 @@ mod tests {
             assert_eq!(usage.total_allocated_bytes(), sample.len());
             let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ncore::with_decode_limits(smallstr_decode_limits(sample.len() - 1), || {
-                    <SmallStr as DeserializePayload>::try_deserialize(archived.archived())
+                    archived.try_deserialize()
                 })
             }));
             assert!(matches!(
@@ -679,9 +683,10 @@ mod tests {
         let value: SmallVec<[u32; 4]> = SmallVec(smallvec![1, 2, 3]);
         let bytes = to_bytes(&value).expect("encode SmallVec");
         let archived = norito::core::from_bytes::<SmallVec<[u32; 4]>>(&bytes).expect("archive");
-        let _payload_ctx = ncore::PayloadCtxGuard::enter_with_len(&[], 0);
-        let decoded =
-            <SmallVec<[u32; 4]> as DeserializePayload>::try_deserialize(archived).expect("decode");
+        let decoded = ncore::with_payload_ctx(&[], || {
+            <SmallVec<[u32; 4]> as DeserializePayload>::try_deserialize(archived.archived())
+        })
+        .expect("decode");
         assert!(decoded.is_empty());
     }
     #[test]
@@ -933,10 +938,17 @@ mod small_vector {
         A::Item: SerializePayload,
     {
         fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), ncore::Error> {
-            use ncore::WriteBytesExt;
-            writer.write_u64::<ncore::LittleEndian>(
-                u64::try_from(self.0.len()).map_err(|_| ncore::Error::LengthMismatch)?,
-            )?;
+            let count = u64::try_from(self.0.len()).map_err(|_| ncore::Error::LengthMismatch)?;
+            if ncore::dense_layout_active() {
+                // Dense: a varint count and varint element prefixes. A small
+                // vector keeps its per-element framing in every layout.
+                ncore::write_seq_len(writer, count)?;
+                for item in &self.0 {
+                    ncore::write_len_prefixed(writer, item)?;
+                }
+                return Ok(());
+            }
+            writer.write_all(&count.to_le_bytes())?;
             for item in &self.0 {
                 ncore::write_fixed_len_prefixed(writer, item)?;
             }
@@ -962,9 +974,8 @@ mod small_vector {
             {
                 return Ok(Self::new());
             }
-            let ptr = core::ptr::from_ref(archived).cast::<u8>();
             let ctx_len = ncore::payload_ctx().map(|(_, len)| len);
-            let bytes_full = ncore::payload_slice_from_ptr(ptr)?;
+            let bytes_full = ncore::payload_slice(archived)?;
             let bytes = ctx_len
                 .and_then(|len| bytes_full.get(..len))
                 .unwrap_or(bytes_full);
@@ -977,17 +988,34 @@ mod small_vector {
         A::Item: ncore::DecodeFromSlice<'a>,
     {
         fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), ncore::Error> {
-            let (len, mut offset) = <u64 as ncore::DecodeFromSlice>::decode_from_slice(bytes)?;
-            let len = usize::try_from(len).map_err(|_| ncore::Error::LengthMismatch)?;
+            // Dense counts and element prefixes are varints; minor-0 layouts
+            // keep this type's fixed-width `u64` count and element prefixes.
+            let dense = ncore::dense_layout_active();
+            let (len, mut offset) = if dense {
+                ncore::read_seq_len_slice(bytes)?
+            } else {
+                let (len, used) = <u64 as ncore::DecodeFromSlice>::decode_from_slice(bytes)?;
+                (
+                    usize::try_from(len).map_err(|_| ncore::Error::LengthMismatch)?,
+                    used,
+                )
+            };
             let mut out = smallvec::SmallVec::<A>::with_capacity(len);
             for _ in 0..len {
-                let (elem_len, used_len) =
-                    <u64 as ncore::DecodeFromSlice>::decode_from_slice(&bytes[offset..])?;
+                let tail = bytes.get(offset..).ok_or(ncore::Error::LengthMismatch)?;
+                let (elem_len, used_len) = if dense {
+                    ncore::read_len_from_slice(tail)?
+                } else {
+                    let (elem_len, used) =
+                        <u64 as ncore::DecodeFromSlice>::decode_from_slice(tail)?;
+                    (
+                        usize::try_from(elem_len).map_err(|_| ncore::Error::LengthMismatch)?,
+                        used,
+                    )
+                };
                 offset = offset
                     .checked_add(used_len)
                     .ok_or(ncore::Error::LengthMismatch)?;
-                let elem_len =
-                    usize::try_from(elem_len).map_err(|_| ncore::Error::LengthMismatch)?;
                 if elem_len == 0 {
                     if ncore::archived_payload_size::<A::Item>() != 0 {
                         return Err(ncore::Error::LengthMismatch);

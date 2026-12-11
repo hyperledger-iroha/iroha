@@ -1,19 +1,21 @@
 //! Original private scalar/branch reads, tags, writes, comparisons and shifts.
-//! Total NOT/NEG reuse the ALU; signed MIN/MAX select full original words.
+//! A two-register destination joins both source tags (`tag(rs1) OR tag(rs2)`);
+//! unary and immediate forms inherit the left tag. CMOV conditions, branch,
+//! division and ABS operands stay public. Total NOT/NEG reuse the ALU; signed
+//! MIN/MAX select full original words.
 //! Four multiply variants reuse the exact full-width product/correction bank.
 //! Successful DIV/DIVU/REM/REMU reuse that product, the remainder comparison and
 //! the original shift workspace; their native trap-sensitive operands are public.
 //! `DIV_CEIL` adds the exact signed same-sign/nonzero correction in the shared
 //! MEAN result workspace, with its own twelve-gas/twelve-cycle original ports.
-//! GETGAS reads the original post-debit control word and always writes a public tag.
 //! Successful ABS reuses the original subtraction and zero-test cells; its
 //! native public-operand and signed-overflow traps remain mandatory.
 //! Total ISQRT reuses the full-width product/remainder bank with an exact
 //! 32-bit floor root, preserving its source tag and six-gas/six-cycle ports.
 //! Signed GCD uses exact normalized products and bounded Bezout in the existing
-//! digit workspace, retaining both tags and twelve-gas/twelve-cycle ports.
+//! digit workspace, joining both tags with twelve-gas/twelve-cycle ports.
 //! Signed MEAN shares the original 65-bit ADD arithmetic and truncates toward
-//! zero, preserving both operand tags and the original two-gas/three-cycle ports.
+//! zero, joining both operand tags with the original two-gas/three-cycle ports.
 //!
 //! This bank consumes the enclosing dispatcher's private canonical fetch cells
 //! and its sole original packet array. It has no independent instruction list,
@@ -109,10 +111,6 @@ pub(super) fn is_rotate(instruction: u32) -> bool {
     matches!(shift_kind(instruction), Some(3 | 4))
 }
 
-fn is_getgas(instruction: u32) -> bool {
-    wide::opcode(instruction) == wide::system::GETGAS
-}
-
 pub(super) fn is_square_root(instruction: u32) -> bool {
     wide::opcode(instruction) == wide::arithmetic::ISQRT
 }
@@ -125,18 +123,11 @@ fn is_absolute(instruction: u32) -> bool {
     wide::opcode(instruction) == wide::arithmetic::ABS
 }
 
-fn reads_left(instruction: u32) -> bool {
-    !is_getgas(instruction)
-}
-
 fn right_immediate(instruction: u32) -> Option<u64> {
     match wide::opcode(instruction) {
-        // GETGAS has no register sources. Its result is linked directly to the
-        // original gas-debit port; unused arithmetic workspaces stay canonical.
         // Unary instructions never read the encoded rs2 byte. NEG routes the
         // original rs1 packet into the right arithmetic operand separately.
-        wide::system::GETGAS
-        | wide::arithmetic::NEG
+        wide::arithmetic::NEG
         | wide::arithmetic::ABS
         | wide::arithmetic::POPCNT
         | wide::arithmetic::CLZ
@@ -144,7 +135,7 @@ fn right_immediate(instruction: u32) -> Option<u64> {
         | wide::arithmetic::ISQRT => return Some(0),
         wide::arithmetic::NOT => return Some(u64::MAX),
         wide::arithmetic::CMOVI => {
-            return Some(i64::cast_unsigned(i64::from(wide::imm8(instruction))));
+            return Some(i64::cast_unsigned(i64::from(wide::imm14(instruction))));
         }
         _ => {}
     }
@@ -152,7 +143,7 @@ fn right_immediate(instruction: u32) -> Option<u64> {
         wide::opcode(instruction),
         wide::arithmetic::ROTL_IMM | wide::arithmetic::ROTR_IMM
     ) {
-        Some(u64::from(i8::cast_unsigned(wide::imm8(instruction))))
+        Some(u64::from(wide::rotate_amount(instruction)))
     } else {
         immediate_operand(instruction)
     }
@@ -239,8 +230,7 @@ pub(super) fn is_gcd(instruction: u32) -> bool {
 }
 
 pub(super) fn is_supported(instruction: u32) -> bool {
-    is_getgas(instruction)
-        || is_gcd(instruction)
+    is_gcd(instruction)
         || is_square_root(instruction)
         || is_mean(instruction)
         || is_absolute(instruction)
@@ -301,7 +291,8 @@ pub(super) fn append_residues(
             F::ZERO
         }
     });
-    let register_left = select(&|w| reads_left(w));
+    // Every supported scalar and branch instruction reads its left register.
+    let register_left = select(&|_| true);
     let division_selected = select(&|w| is_division(w));
     let ceiling_selected = select(&|w| is_division_ceiling(w));
     let absolute_selected = select(&|w| is_absolute(w));
@@ -323,13 +314,7 @@ pub(super) fn append_residues(
     for (slot, index, enabled, write) in [
         (
             SCALAR_LEFT,
-            weighted(&|w| {
-                if reads_left(w) {
-                    F(left_register(w) as u64)
-                } else {
-                    F::ZERO
-                }
-            }),
+            weighted(&|w| F(left_register(w) as u64)),
             register_left,
             F::ZERO,
         ),
@@ -396,15 +381,10 @@ pub(super) fn append_residues(
                 .sub(negating.mul(left)),
         );
     }
-    // A ZK binary register instruction rejects differently tagged operands,
-    // even when its destination is r0. Constants and unary operations inherit rs1's tag.
-    out.push(
-        register_right
-            .sub(register_move.mul(move_taken))
-            .mul(p[SCALAR_LEFT][BEFORE_TAG].sub(p[SCALAR_RIGHT][BEFORE_TAG])),
-    );
-    // CMOV may copy a secret-tagged value, but its condition must be public,
-    // including a false condition or rd0. CMOVI writes a public immediate.
+    // Differently tagged register operands do not trap: the destination joins
+    // both tags below. CMOV may copy a secret-tagged value, but its condition
+    // must be public, including a false condition or rd0. CMOVI writes a public
+    // immediate.
     out.push(move_selected.mul(p[SCALAR_LEFT][BEFORE_TAG]));
     // Conditional branches are forbidden on either private-tagged operand,
     // including equal tags and r0 aliases; their execution path stays private
@@ -627,7 +607,7 @@ pub(super) fn append_residues(
             signed: division_signed,
             ceiling: ceiling_selected,
             out_of_gas: F::ZERO,
-            assertion_failed: F::ZERO,
+            numeric_fault: F::ZERO,
         },
     );
     // Original source and pre-debit gas digits own the exact floor equation.
@@ -648,7 +628,6 @@ pub(super) fn append_residues(
     let ceiling_destination = select(&|w| is_division_ceiling(w) && has_destination(w));
     let shift_destination = select(&|w| shift_kind(w).is_some() && has_destination(w));
     let alu_destination = select(&|w| is_alu(w) && wide::rd(w) != 0);
-    let gas_destination = select(&|w| is_getgas(w) && has_destination(w));
     let absolute_destination = select(&|w| is_absolute(w) && has_destination(w));
     let mean_destination = select(&|w| is_mean(w) && has_destination(w));
     let minimum_destination =
@@ -709,10 +688,6 @@ pub(super) fn append_residues(
                         F::ZERO
                     }
                 }))
-                // The same original port is range-constrained and debited by
-                // the dispatcher, and retained in its mandatory history join.
-                // Do not accept a second supplied gas value or the pre-debit word.
-                .sub(gas_destination.mul(p[GAS_DEBIT][AFTER + limb]))
                 .sub(multiplied)
                 .sub(square_destination.mul(shifts[division::QUOTIENT + limb]))
                 .sub(gcd_destination.mul(gcd::limb(&row[SCALAR..], gcd::RESULT, limb)))
@@ -758,12 +733,20 @@ pub(super) fn append_residues(
     let moved_tag = select(&|w| wide::opcode(w) == wide::arithmetic::CMOV && has_destination(w))
         .mul(move_taken)
         .mul(p[SCALAR_RIGHT][BEFORE_TAG]);
-    // GETGAS has a disabled (zero) left packet, so its output tag is public
-    // regardless of the overwritten register's old tag or unused encoding bytes.
+    // Every ordinary destination inherits the original left read's tag; a
+    // two-register form joins the right read's tag as Boolean OR
+    // (`l + r - l*r`), which is exact on the Boolean packet tags. Immediate
+    // and unary right operands are not register reads and never join. A taken
+    // CMOV copies its source tag and CMOVI writes a public immediate.
+    let left_tag = p[SCALAR_LEFT][BEFORE_TAG];
+    let right_tag = p[SCALAR_RIGHT][BEFORE_TAG];
+    let joined_destination =
+        select(&|w| !is_conditional_move(w) && has_destination(w) && right_immediate(w).is_none());
     out.push(
         p[SCALAR_DESTINATION][AFTER_TAG]
             .mul(F::ONE.sub(load))
-            .sub(ordinary_destination.mul(p[SCALAR_LEFT][BEFORE_TAG]))
+            .sub(ordinary_destination.mul(left_tag))
+            .sub(joined_destination.mul(right_tag.sub(left_tag.mul(right_tag))))
             .sub(moved_tag),
     );
 }

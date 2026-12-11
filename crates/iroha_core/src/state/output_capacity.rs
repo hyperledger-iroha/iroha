@@ -15,13 +15,40 @@ use iroha_data_model::{
         BlockHeader, SignedBlock,
         output_budget::{ExecutionOutputBudget, ExecutionOutputTerminalCeilings},
     },
-    events::EventFilterBox,
+    events::TriggeringEventType,
     isi::error::{InstructionExecutionError, InvalidParameterError},
     parameter::{BlockParameter, ExecutionOutputPolicyV1, Parameter},
     transaction::signed::TransactionEntrypoint,
-    trigger::Trigger,
+    trigger::TriggerId,
 };
 use mv::storage::StorageReadOnly;
+
+/// Validate the whole proposal now. Read its network root at the caller's
+/// original comparison point so a short-circuited check charges no extra work.
+fn checked_proposal_input_root(
+    block: &SignedBlock,
+) -> Result<impl FnOnce() -> Option<Hash> + '_, String> {
+    block.validate_proposal_commitments()?;
+    Ok(move || {
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return MerkleTree::root_from_typed_leaves(
+                block.network_entrypoints().map(TransactionEntrypoint::hash),
+            )
+            .map(Hash::from);
+        }
+        // Proposal validation checked this root against the same immutable
+        // external entrypoint slice that supplies every network input.
+        block.header().merkle_root().map(Hash::from)
+    })
+}
+
+fn registered_count(
+    baseline: usize,
+    c10: &impl StorageReadOnly<TriggerId, TriggeringEventType>,
+    category: TriggeringEventType,
+) -> usize {
+    baseline.saturating_add(c10.iter().filter(|(_, kind)| **kind == category).count())
+}
 
 /// Immutable logical capacity observed after this constructor's start effects.
 pub(super) struct FrozenExecutionOutputCapacity {
@@ -32,6 +59,8 @@ pub(super) struct FrozenExecutionOutputCapacity {
     // public metadata writes cannot forge that reserved lifecycle field.
     pipeline_candidates: u32,
     terminals: ExecutionOutputTerminalCeilings,
+    lifecycle: bool,
+    lifecycle_selection: Option<iroha_data_model::runtime::definition::SelectionId>,
 }
 
 /// Sole retained terminal plan for the authenticated input projection.
@@ -131,7 +160,13 @@ mod attempt;
 #[path = "output_producer.rs"]
 mod producer;
 pub use attempt::ExecutionOutputAttemptError;
+pub(crate) use producer::VerifiedExecutionOutput;
 pub use producer::{ExecutionOutputSealError, ExecutionOutputSealMetadata};
+pub use producer::{
+    SorafsRepairRehearsalReport, SorafsRepairWorldChange, TairaActivationRehearsalReport,
+    TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
+    TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
+};
 
 impl StateBlock<'_> {
     /// Capture once; an invalid restored policy is retained as an explicit refusal.
@@ -147,20 +182,50 @@ impl StateBlock<'_> {
             policy.validate()?;
             let time_invocations = parameters.max_time_trigger_invocations().get();
             policy.validate_time_invocations(time_invocations)?;
-            let pipeline_candidates = u32::try_from(self.world.triggers.pipeline_triggers().len())
-                .map_err(|_| "Pipeline registry count exceeds u32")?;
-            let time_registered = u32::try_from(self.world.triggers.time_triggers().len())
-                .map_err(|_| "Time registry count exceeds u32")?;
+            let pipeline_candidates = u32::try_from(registered_count(
+                self.world.triggers.pipeline_triggers().len(),
+                &self.world.c10_trigger_candidates,
+                TriggeringEventType::Pipeline,
+            ))
+            .map_err(|_| "Pipeline registry count exceeds u32")?;
+            let time_registered = u32::try_from(registered_count(
+                self.world.triggers.time_triggers().len(),
+                &self.world.c10_trigger_candidates,
+                TriggeringEventType::Time,
+            ))
+            .map_err(|_| "Time registry count exceeds u32")?;
             if pipeline_candidates > policy.max_pipeline_triggers
                 || time_registered > policy.max_time_triggers
             {
                 return Err("trigger registry exceeds agreed execution capacity".into());
             }
+            let lifecycle =
+                crate::runtime::trigger_lifecycle_enabled(self.world.runtime_selection.get())
+                    .map_err(|error| error.to_string())?;
             Ok(FrozenExecutionOutputCapacity {
                 policy,
                 time_invocations,
                 pipeline_candidates,
-                terminals: ExecutionOutputTerminalCeilings::derive()?,
+                terminals: ExecutionOutputTerminalCeilings::derive_for_profiles(
+                    lifecycle,
+                    crate::smartcontracts::ivm::profile::resolve_selected(
+                        &self.world,
+                        ivm::IvmProfileId::C10_ABI_V1,
+                    )
+                    .is_some(),
+                )?,
+                lifecycle,
+                lifecycle_selection: if lifecycle {
+                    Some(
+                        self.world
+                            .runtime_selection
+                            .get()
+                            .id()
+                            .map_err(|error| error.to_string())?,
+                    )
+                } else {
+                    None
+                },
             })
         })());
     }
@@ -171,6 +236,18 @@ impl StateBlock<'_> {
             .ok_or_else(|| "execution requires captured carrier output capacity".to_owned())?
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// Semantics frozen from the committed selection at the beginning of this block.
+    pub(super) fn lifecycle_output_enabled(&self) -> Result<bool, String> {
+        Ok(self.frozen_output_capacity()?.lifecycle)
+    }
+
+    /// Exact committed selection frozen before roots execute; absent for predecessor output.
+    pub(super) fn lifecycle_execution_selection(
+        &self,
+    ) -> Result<Option<iroha_data_model::runtime::definition::SelectionId>, String> {
+        Ok(self.frozen_output_capacity()?.lifecycle_selection)
     }
 
     /// Frozen row ceiling for transaction-owned callback capture.
@@ -200,14 +277,10 @@ impl StateBlock<'_> {
         if block.header() != self._curr_block {
             return Err("ordinary output plan differs from its applying source".into());
         }
-        block.validate_proposal_commitments()?;
+        let checked_root = checked_proposal_input_root(block)?;
         let count = u32::try_from(block.network_entrypoint_count())
             .map_err(|_| "Network input count exceeds u32")?;
-        let root = MerkleTree::root_from_typed_leaves(
-            block.network_entrypoints().map(TransactionEntrypoint::hash),
-        )
-        .map(Hash::from);
-        self.reserve_execution_outputs(count, root)
+        self.reserve_execution_outputs(count, checked_root())
     }
 
     #[cfg(test)]
@@ -299,11 +372,19 @@ impl StateTransaction<'_, '_> {
                 current.fastpq_source().validate(*next).map_err(invalid)?;
                 next.validate_time_invocations(current.max_time_trigger_invocations().get())
                     .map_err(invalid)?;
-                if u32::try_from(self.world.triggers.pipeline_triggers().len())
-                    .map_err(|_| invalid("Pipeline registry exceeds protocol index width"))?
+                if u32::try_from(registered_count(
+                    self.world.triggers.pipeline_triggers().len(),
+                    &self.world.c10_trigger_candidates,
+                    TriggeringEventType::Pipeline,
+                ))
+                .map_err(|_| invalid("Pipeline registry exceeds protocol index width"))?
                     > next.max_pipeline_triggers
-                    || u32::try_from(self.world.triggers.time_triggers().len())
-                        .map_err(|_| invalid("Time registry exceeds protocol index width"))?
+                    || u32::try_from(registered_count(
+                        self.world.triggers.time_triggers().len(),
+                        &self.world.c10_trigger_candidates,
+                        TriggeringEventType::Time,
+                    ))
+                    .map_err(|_| invalid("Time registry exceeds protocol index width"))?
                         > next.max_time_triggers
                 {
                     return Err(invalid(
@@ -329,22 +410,32 @@ impl StateTransaction<'_, '_> {
     /// Rejects an invalid committed policy or a registry already at its agreed cap.
     pub(crate) fn validate_execution_output_registration(
         &self,
-        trigger: &Trigger,
+        id: &TriggerId,
+        kind: TriggeringEventType,
     ) -> Result<(), InstructionExecutionError> {
         let policy = self.world.parameters.get().block().execution_output();
         policy.validate().map_err(invalid)?;
-        if self.world.triggers.ids().get(trigger.id()).is_some() {
+        if self.world.triggers.ids().get(id).is_some() || self.world.c10_triggers.get(id).is_some()
+        {
             return Ok(());
         }
-        let full = match trigger.action().filter() {
-            EventFilterBox::Pipeline(_) => {
-                u32::try_from(self.world.triggers.pipeline_triggers().len())
-                    .map_err(|_| invalid("Pipeline registry exceeds protocol index width"))?
+        let full = match kind {
+            TriggeringEventType::Pipeline => {
+                u32::try_from(registered_count(
+                    self.world.triggers.pipeline_triggers().len(),
+                    &self.world.c10_trigger_candidates,
+                    TriggeringEventType::Pipeline,
+                ))
+                .map_err(|_| invalid("Pipeline registry exceeds protocol index width"))?
                     >= policy.max_pipeline_triggers
             }
-            EventFilterBox::Time(_) => {
-                u32::try_from(self.world.triggers.time_triggers().len())
-                    .map_err(|_| invalid("Time registry exceeds protocol index width"))?
+            TriggeringEventType::Time => {
+                u32::try_from(registered_count(
+                    self.world.triggers.time_triggers().len(),
+                    &self.world.c10_trigger_candidates,
+                    TriggeringEventType::Time,
+                ))
+                .map_err(|_| invalid("Time registry exceeds protocol index width"))?
                     >= policy.max_time_triggers
             }
             _ => false,

@@ -1,6 +1,5 @@
 //! CLI utility for comparing Android vs Rust telemetry schema definitions.
 use anyhow::{Context, Result, anyhow};
-use chrono::Utc;
 use clap::{Parser, ValueEnum};
 use norito::{
     derive::{JsonDeserialize, JsonSerialize},
@@ -15,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Diff Android vs Rust telemetry schemas", long_about = None)]
 struct Args {
@@ -216,8 +216,10 @@ fn main() -> Result<()> {
     let outcome = diff_schemas(&android_schema, &rust_schema);
     let recommendations =
         build_recommendations(&outcome.intentional_differences, &outcome.field_mismatches);
+    // Retain one clock sample for both outputs; metrics need no timestamp parsing.
+    let run_timestamp = OffsetDateTime::now_utc().unix_timestamp();
     let report = DiffReport {
-        generated_at_utc: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        generated_at_utc: format_run_timestamp(run_timestamp)?,
         tool_version: format!("telemetry_schema_diff {}", env!("CARGO_PKG_VERSION")),
         android_commit: android_origin.commit.clone(),
         rust_commit: rust_origin.commit.clone(),
@@ -245,7 +247,7 @@ fn main() -> Result<()> {
         write_policy_summary(&report, policy_out)?;
     }
     if let Some(metrics_out) = args.metrics_out.as_ref() {
-        write_metrics(&report, metrics_out)?;
+        write_metrics(&report, metrics_out, run_timestamp)?;
     }
     if let Some(markdown_out) = args.markdown_out.as_ref() {
         write_markdown_summary(&report, markdown_out)?;
@@ -339,11 +341,12 @@ fn diff_schemas(android: &TelemetrySchema, rust: &TelemetrySchema) -> DiffOutcom
     let mut android_only = Vec::new();
     let mut rust_only = Vec::new();
     let mut mismatches = Vec::new();
-    let mut rust_signals: BTreeMap<String, &Signal> =
-        rust.signals.iter().map(|s| (signal_key(s), s)).collect();
+    let mut rust_signals = BTreeMap::new();
+    for signal in &rust.signals {
+        rust_signals.insert(canonical_signal_name(signal), signal);
+    }
     for a_signal in &android.signals {
-        let key = signal_key(a_signal);
-        if let Some(r_signal) = rust_signals.remove(&key) {
+        if let Some(r_signal) = rust_signals.remove(canonical_signal_name(a_signal)) {
             summary.signals_compared += 1;
             let (mut signal_intentional, mut signal_mismatches) = diff_signal(a_signal, r_signal);
             if signal_intentional.is_empty() && signal_mismatches.is_empty() {
@@ -395,16 +398,17 @@ fn diff_signal<'a>(
 ) -> (Vec<IntentionalDifference>, Vec<FieldMismatch>) {
     let mut intentional = Vec::new();
     let mut mismatches = Vec::new();
-    let mut rust_fields: BTreeMap<String, &Field> =
-        rust.fields.iter().map(|f| (field_key(f), f)).collect();
-    let canonical_signal = canonical_signal_name(android).to_string();
+    let mut rust_fields = BTreeMap::new();
+    for field in &rust.fields {
+        rust_fields.insert(canonical_field_name(field), field);
+    }
+    let canonical_signal = canonical_signal_name(android);
     for a_field in &android.fields {
-        let key = field_key(a_field);
-        match rust_fields.remove(&key) {
+        match rust_fields.remove(canonical_field_name(a_field)) {
             Some(r_field) => {
                 if !field_matches(a_field, r_field) {
                     if let Some(reason) =
-                        policy::allow_representation_difference(&canonical_signal, a_field, r_field)
+                        policy::allow_representation_difference(canonical_signal, a_field, r_field)
                     {
                         intentional.push(IntentionalDifference {
                             signal: android.name.clone(),
@@ -450,7 +454,7 @@ fn diff_signal<'a>(
         }
     }
     for (_, r_field) in rust_fields {
-        if let Some(reason) = policy::allow_rust_only_field(&canonical_signal, r_field) {
+        if let Some(reason) = policy::allow_rust_only_field(canonical_signal, r_field) {
             intentional.push(IntentionalDifference {
                 signal: android.name.clone(),
                 field: field_display_name(r_field),
@@ -476,12 +480,6 @@ fn is_intentional(field: &Field) -> bool {
         field.parity.as_deref(),
         Some("intentional_difference" | "android_only")
     )
-}
-fn signal_key(signal: &Signal) -> String {
-    canonical_signal_name(signal).to_string()
-}
-fn field_key(field: &Field) -> String {
-    canonical_field_name(field).to_string()
 }
 fn field_display_name(field: &Field) -> String {
     field
@@ -771,14 +769,13 @@ fn write_policy_summary(report: &DiffReport, path: &Path) -> Result<()> {
         .with_context(|| format!("finalising policy summary {}", path.display()))?;
     Ok(())
 }
-fn write_metrics(report: &DiffReport, path: &Path) -> Result<()> {
+fn write_metrics(report: &DiffReport, path: &Path, run_timestamp: i64) -> Result<()> {
     let android_origin = origin_label(
         report.android_commit.as_ref(),
         report.android_config.as_ref(),
     );
     let rust_origin = origin_label(report.rust_commit.as_ref(), report.rust_config.as_ref());
     let status = metrics_status(report);
-    let run_timestamp = parse_run_timestamp(&report.generated_at_utc)?;
     let origin_labels = [
         ("android_origin", android_origin.as_str()),
         ("rust_origin", rust_origin.as_str()),
@@ -822,7 +819,7 @@ fn write_metrics(report: &DiffReport, path: &Path) -> Result<()> {
         (
             "telemetry_schema_diff_last_run_timestamp_seconds",
             "Unix timestamp for the schema diff run.",
-            run_timestamp,
+            i64_to_f64(run_timestamp),
         ),
     ];
     let mut buf = String::new();
@@ -855,11 +852,11 @@ fn metrics_status(report: &DiffReport) -> &'static str {
         "ok"
     }
 }
-fn parse_run_timestamp(generated_at_utc: &str) -> Result<f64> {
-    let timestamp = chrono::DateTime::parse_from_rfc3339(generated_at_utc)
-        .with_context(|| format!("parsing generated_at_utc {generated_at_utc} for metrics output"))?
-        .timestamp();
-    Ok(i64_to_f64(timestamp))
+fn format_run_timestamp(unix_seconds: i64) -> Result<String> {
+    OffsetDateTime::from_unix_timestamp(unix_seconds)
+        .context("report generation timestamp is outside the supported range")?
+        .format(&Rfc3339)
+        .context("formatting report generation timestamp as UTC seconds")
 }
 fn metric_value(count: usize) -> f64 {
     u64_to_f64(u64::try_from(count).expect("usize must fit into u64 for metrics conversion"))
@@ -884,26 +881,36 @@ fn append_metric(
     if labels.is_empty() {
         writeln!(buf, "{metric} {value}").map_err(|err| anyhow!(err))?;
     } else {
-        let mut label_parts = Vec::with_capacity(labels.len());
-        for (key, value) in labels {
-            label_parts.push(format!(r#"{}="{}""#, key, escape_label_value(value)));
+        buf.push_str(metric);
+        buf.push('{');
+        for (index, (key, label)) in labels.iter().enumerate() {
+            if index != 0 {
+                buf.push(',');
+            }
+            buf.push_str(key);
+            buf.push_str("=\"");
+            append_escaped_label_value(buf, label);
+            buf.push('"');
         }
-        writeln!(buf, "{metric}{{{}}} {value}", label_parts.join(","))
-            .map_err(|err| anyhow!(err))?;
+        writeln!(buf, "}} {value}").map_err(|err| anyhow!(err))?;
     }
     Ok(())
 }
-fn escape_label_value(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '"' => escaped.push_str("\\\""),
-            _ => escaped.push(ch),
-        }
+fn append_escaped_label_value(buf: &mut String, value: &str) {
+    let mut start = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        let escaped = match byte {
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'"' => "\\\"",
+            _ => continue,
+        };
+        // Escapes are ASCII, so each copied run starts and ends on a UTF-8 boundary.
+        buf.push_str(&value[start..index]);
+        buf.push_str(escaped);
+        start = index + 1;
     }
-    escaped
+    buf.push_str(&value[start..]);
 }
 fn origin_label(commit: Option<&String>, config: Option<&String>) -> String {
     commit
@@ -1229,6 +1236,41 @@ mod policy {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    const REPORT_TIMESTAMP: i64 = 1_771_891_200;
+
+    #[test]
+    fn report_timestamps_are_utc_seconds_with_exact_calendar_boundaries() {
+        for (unix_seconds, expected) in [
+            (-62_167_219_200, "0000-01-01T00:00:00Z"),
+            (-1, "1969-12-31T23:59:59Z"),
+            (0, "1970-01-01T00:00:00Z"),
+            (951_827_696, "2000-02-29T12:34:56Z"),
+            (REPORT_TIMESTAMP, "2026-02-24T00:00:00Z"),
+            (253_402_300_799, "9999-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(
+                format_run_timestamp(unix_seconds).expect("valid UTC timestamp"),
+                expected
+            );
+        }
+        for out_of_range in [i64::MIN, -62_167_219_201, 253_402_300_800, i64::MAX] {
+            assert!(format_run_timestamp(out_of_range).is_err());
+        }
+    }
+
+    #[test]
+    fn report_clock_sample_floors_fractional_seconds_before_the_epoch() {
+        for (nanoseconds, expected_seconds, expected_text) in [
+            (-1, -1, "1969-12-31T23:59:59Z"),
+            (999_999_999, 0, "1970-01-01T00:00:00Z"),
+        ] {
+            let sampled =
+                OffsetDateTime::from_unix_timestamp_nanos(nanoseconds).expect("valid sampled time");
+            let seconds = sampled.unix_timestamp();
+            assert_eq!(seconds, expected_seconds);
+            assert_eq!(format_run_timestamp(seconds).unwrap(), expected_text);
+        }
+    }
     fn schema_from_signals(signals: Vec<Signal>) -> TelemetrySchema {
         TelemetrySchema {
             version: Some("test".to_string()),
@@ -1449,6 +1491,44 @@ mod tests {
         assert!(outcome.rust_only_signals.is_empty());
         assert!(outcome.field_mismatches.is_empty());
         assert!(outcome.policy_violations.is_empty());
+    }
+    #[test]
+    fn duplicate_canonical_keys_select_last_value_and_sort_unmatched_entries() {
+        let android = schema_from_signals(vec![signal("shared", vec![field("value", "u64")])]);
+        let rust = schema_from_signals(vec![
+            signal("zzz", vec![]),
+            signal("shared", vec![]),
+            Signal {
+                canonical_name: Some("shared".into()),
+                ..signal(
+                    "rust_shared",
+                    vec![
+                        field("z", "u64"),
+                        field("value", "string"),
+                        field("a", "u64"),
+                        Field {
+                            canonical_name: Some("value".into()),
+                            ..field("rust_value", "u64")
+                        },
+                    ],
+                )
+            },
+            signal("aaa", vec![]),
+        ]);
+        let outcome = diff_schemas(&android, &rust);
+        assert_eq!(outcome.summary.signals_compared, 1);
+        let rust_only: Vec<_> = outcome
+            .rust_only_signals
+            .iter()
+            .map(|entry| entry.signal.as_str())
+            .collect();
+        assert_eq!(rust_only, ["aaa", "zzz"]);
+        let mismatched: Vec<_> = outcome
+            .field_mismatches
+            .iter()
+            .map(|entry| entry.field.as_str())
+            .collect();
+        assert_eq!(mismatched, ["a", "z"]);
     }
     #[test]
     fn intentional_difference_reported() {
@@ -1926,13 +2006,60 @@ mod tests {
         assert_eq!(escaped, r"a\|b<br>c<br>d");
     }
     #[test]
+    fn metric_without_labels_appends_exact_text() {
+        let mut buf = String::from("previous metric\n");
+        append_metric(&mut buf, "sample_total", "Sample total.", &[], 12.5)
+            .expect("metric renders");
+        assert_eq!(
+            buf,
+            "previous metric\n# HELP sample_total Sample total.\n# TYPE sample_total gauge\nsample_total 12.5\n"
+        );
+    }
+    #[test]
+    fn metric_labels_preserve_order_empty_values_and_exact_escaping() {
+        let mut buf = String::new();
+        append_metric(
+            &mut buf,
+            "sample_total",
+            "Sample total.",
+            &[
+                ("second", ""),
+                ("first", "quote\"\\\n\r\t雪🦀"),
+                ("second", "tail"),
+            ],
+            -2.5,
+        )
+        .expect("metric renders");
+        assert_eq!(
+            buf,
+            concat!(
+                "# HELP sample_total Sample total.\n# TYPE sample_total gauge\n",
+                "sample_total{second=\"\",first=\"quote\\\"\\\\\\n\r\t雪🦀\",second=\"tail\"} -2.5\n"
+            )
+        );
+    }
+    #[test]
+    fn metric_label_escaping_appends_utf8_and_preserves_other_control_characters() {
+        for (value, expected) in [
+            ("", ""),
+            ("plain\r\t\0雪🦀\u{2028}", "plain\r\t\0雪🦀\u{2028}"),
+            ("\\\n\"", r#"\\\n\""#),
+            ("雪\"🦀\\次\n", "雪\\\"🦀\\\\次\\n"),
+        ] {
+            let mut buf = String::from("prefix[");
+            append_escaped_label_value(&mut buf, value);
+            buf.push(']');
+            assert_eq!(buf, format!("prefix[{expected}]"));
+        }
+    }
+    #[test]
     fn metrics_file_contains_counts() {
         let mut report = report_with_origins();
         report.summary.signals_compared = 4;
         report.summary.parity_matches = 3;
         report.summary.android_only_signals = 1;
         let path = temp_metrics_path("metrics-ok");
-        write_metrics(&report, &path).expect("write metrics");
+        write_metrics(&report, &path, REPORT_TIMESTAMP).expect("write metrics");
         let contents = std::fs::read_to_string(&path).expect("read metrics file");
         assert!(
             contents.contains("telemetry_schema_diff_signals_compared"),
@@ -1942,6 +2069,9 @@ mod tests {
             contents.contains(r#"status="ok""#),
             "status label should be ok when there are no violations",
         );
+        assert!(contents.contains(
+            r#"telemetry_schema_diff_last_run_timestamp_seconds{android_origin="android-commit",rust_origin="rust-commit"} 1771891200"#
+        ));
         let _ = std::fs::remove_file(&path);
     }
     #[test]
@@ -1949,7 +2079,7 @@ mod tests {
         let mut report = report_with_origins();
         report.policy_violations.push("missing status".into());
         let path = temp_metrics_path("metrics-policy");
-        write_metrics(&report, &path).expect("write metrics");
+        write_metrics(&report, &path, REPORT_TIMESTAMP).expect("write metrics");
         let contents = std::fs::read_to_string(&path).expect("read metrics file");
         assert!(
             contents.contains(r#"status="policy_violation""#),
@@ -1971,7 +2101,7 @@ mod tests {
             difference: "representation drift".into(),
         });
         let path = temp_metrics_path("metrics-policy-priority");
-        write_metrics(&report, &path).expect("write metrics");
+        write_metrics(&report, &path, REPORT_TIMESTAMP).expect("write metrics");
         let contents = std::fs::read_to_string(&path).expect("read metrics file");
         assert!(
             contents.contains(r#"status="policy_violation""#),
@@ -1994,7 +2124,7 @@ mod tests {
             difference: "data_type mismatch".into(),
         });
         let path = temp_metrics_path("metrics-field-mismatch");
-        write_metrics(&report, &path).expect("write metrics");
+        write_metrics(&report, &path, REPORT_TIMESTAMP).expect("write metrics");
         let contents = std::fs::read_to_string(&path).expect("read metrics file");
         assert!(
             contents.contains(r#"status="field_mismatch""#),

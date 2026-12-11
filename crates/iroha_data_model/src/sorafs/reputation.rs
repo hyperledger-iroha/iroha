@@ -545,10 +545,8 @@ impl ReputationJournalAuthorityPolicyV1 {
         self.stream_token_delivery
             .validate()
             .map_err(|_| ReputationJournalValidationError::InvalidStreamTokenDelivery)?;
-        if self
-            .token_recorder_authority
-            .try_signatory()
-            .is_none_or(|key| key.algorithm() != iroha_crypto::Algorithm::Ed25519)
+        if self.token_recorder_authority.single_key_algorithm()
+            != Ok(iroha_crypto::Algorithm::Ed25519)
         {
             return Err(ReputationJournalValidationError::InvalidStreamTokenDelivery);
         }
@@ -3156,6 +3154,34 @@ mod tests {
             stream_token_delivery:
                 crate::sorafs::reputation::stream_token_delivery::StreamTokenReputationDeliveryTemplateV1::default(),
             max_source_age_ms: 24 * 60 * 60 * 1_000,
+        }
+    }
+    #[test]
+    fn authority_policy_requires_a_single_key_ed25519_token_recorder() {
+        use crate::account::{MultisigMember, MultisigPolicy};
+        policy().validate().expect("an Ed25519 token recorder");
+        let mut secp256k1 = policy();
+        secp256k1.token_recorder_authority = AccountId::new(
+            KeyPair::try_from_seed(vec![3; 32], Algorithm::Secp256k1)
+                .expect("deterministic secp256k1 seed")
+                .public_key()
+                .clone(),
+        );
+        let member = KeyPair::try_from_seed(vec![3; 32], Algorithm::Ed25519)
+            .expect("nonzero deterministic Ed25519 seed");
+        let mut multisig = policy();
+        multisig.token_recorder_authority = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        for refused in [secp256k1, multisig] {
+            assert_eq!(
+                refused.validate(),
+                Err(ReputationJournalValidationError::InvalidStreamTokenDelivery)
+            );
         }
     }
     #[test]

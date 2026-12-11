@@ -373,8 +373,8 @@ mod tests {
     };
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::metadata::Metadata;
+    use iroha_primitives::nonzero;
     use iroha_test_samples::ALICE_ID;
-    use nonzero_ext::nonzero;
     use std::collections::BTreeSet;
     fn test_state() -> State {
         let kura = crate::kura::Kura::blank_kura_for_testing();
@@ -394,15 +394,21 @@ mod tests {
         parameters.commit();
         State::new_for_testing(world, kura, query)
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("Space Directory fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("Space Directory fixture key generation should succeed")
     }
     fn checked_account_id() -> AccountId {
         AccountId::new(checked_keypair().public_key().clone())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
     }
     fn grant_manifest_permission(world: &mut World, authority: &AccountId, dataspace: DataSpaceId) {
         let mut permissions = Permissions::new();

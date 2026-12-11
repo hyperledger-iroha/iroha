@@ -29,7 +29,7 @@ FOREIGN_NETWORK_ID = NetworkId.from_bytes(bytes([0xA7]) * 32)
 CANONICAL_AUTH_PUBLIC_KEY = Ed25519KeyPair.from_private_key(bytes([0x11]) * 32).public_key
 CANONICAL_AUTH = ToriiCanonicalRequestAuth(
     network_id=NETWORK_ID.literal,
-    account_id=AccountAddress.from_account(public_key=CANONICAL_AUTH_PUBLIC_KEY).to_i105(0x02F1),
+    account_id=AccountAddress.from_account(algorithm="ed25519", public_key=CANONICAL_AUTH_PUBLIC_KEY).to_i105(0x02F1),
     signer=lambda _message: bytes([0x44]) * 64,
     timestamp_ms=4_102_444_801_000,
     nonce="privacy-capability-test",

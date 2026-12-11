@@ -3,7 +3,8 @@ fn pop_broker_sources_never_export_recipient_private_keys() {
     let broker = include_str!("../runtime_provider_broker.rs");
     let protocol = include_str!("protocol_primitives.rs");
     let recipient_client = include_str!("pop_recipient_client.rs");
-    let joined = [broker, protocol, recipient_client].join("\n");
+    let dispatch = include_str!("protocol/platform/operation_dispatch/pop.rs");
+    let joined = [broker, protocol, recipient_client, dispatch].join("\n");
     for forbidden in [
         "PopCredentialRuntimeSecretsV1",
         "PopRuntimeResolveResultWireV1",
@@ -1498,31 +1499,36 @@ fn broker_server_rejects_excess_persistent_session_without_queueing() {
     let mut sessions = (0..MAX_BROKER_SESSIONS_V1)
         .map(|_| connect_test_server_session(&policy))
         .collect::<Vec<_>>();
-    let mut excess = connect_verified(&policy).expect("connect excess local peer");
-    // `connect_verified` already applies the fixed broker I/O
-    // timeout. Reapplying `SO_RCVTIMEO` after the server has won
-    // the immediate-close race returns `EINVAL` on macOS, which is
-    // itself compatible with the expected rejection.
-    let request = make_handshake_request(
-        "server-test-chain",
-        server_test_network_id(),
-        vec![signer_binding_for_server()],
-        [0xC7; 32],
-    )
-    .expect("build excess handshake");
-    let frame = encode_frame(
-        FRAME_KIND_HANDSHAKE_REQUEST_V1,
-        &request,
-        MAX_HANDSHAKE_FRAME_BYTES_V1,
-    )
-    .expect("encode excess handshake");
-    let outcome = write_length_prefixed(&mut excess, &frame, MAX_HANDSHAKE_FRAME_BYTES_V1)
-        .and_then(|()| read_length_prefixed(&mut excess, MAX_HANDSHAKE_FRAME_BYTES_V1).map(drop));
-    assert!(
-        outcome.is_err(),
-        "the excess session must be closed rather than queued"
-    );
-    drop(excess);
+    // `connect_verified` reads peer credentials and applies the fixed broker I/O timeout after
+    // connecting. When the server has already won the immediate-close race, that setup returns
+    // `EINVAL` on macOS and reports `Unavailable`, which is itself the expected rejection.
+    match connect_verified(&policy) {
+        Ok(mut excess) => {
+            let request = make_handshake_request(
+                "server-test-chain",
+                server_test_network_id(),
+                vec![signer_binding_for_server()],
+                [0xC7; 32],
+            )
+            .expect("build excess handshake");
+            let frame = encode_frame(
+                FRAME_KIND_HANDSHAKE_REQUEST_V1,
+                &request,
+                MAX_HANDSHAKE_FRAME_BYTES_V1,
+            )
+            .expect("encode excess handshake");
+            let outcome = write_length_prefixed(&mut excess, &frame, MAX_HANDSHAKE_FRAME_BYTES_V1)
+                .and_then(|()| {
+                    read_length_prefixed(&mut excess, MAX_HANDSHAKE_FRAME_BYTES_V1).map(drop)
+                });
+            assert!(
+                outcome.is_err(),
+                "the excess session must be closed rather than queued"
+            );
+        }
+        Err(BrokerError::Unavailable) => {}
+        Err(error) => panic!("connect excess local peer: {error:?}"),
+    }
     drop(sessions.pop());
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let replacement = loop {

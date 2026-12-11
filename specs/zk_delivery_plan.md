@@ -584,6 +584,12 @@ Deliverable: Implement and cost the genuine exact modular RNS-BGV starting candi
 
 Acceptance: Compare F257 sparse-slot representation with a measured alternative/batching modulus, including equality exponentiation, broadcasts/key switching, scalar-subalgebra input proof, masking and unused-output zeroing. Use independent arithmetic/decryption vectors. No depth-16/+10 heuristic, exact-lift BFV, plaintext fallback or unmeasured flooding constants establish security. Verify secret erasure on success, error and unwind. Derive and measure physical noise/work bounds for the proved normalizing lowering under one fixed public schedule per class profile padded to the class maximum; logical rank bounds ciphertext multiplication depth, not physical noise, and instruction-by-instruction evaluation of the existing candidates does not hold the maximum shape.
 
+The C.3 production parameter screen requires 128 classical bits under both
+BDGL16 and ADPS16 across the ciphertext and switching-key exposures. Review
+the exact parameters against MATZOV as well. The q4 affine proposal, coverage
+limits and construction assumptions are recorded in the
+[parameter decision](ram_lfe_encryption_replacement.md#rns-bgv-starting-candidate).
+
 ### C.4 Threshold key and share protocol
 
 Deliverable: Implement explicit participant threshold, key generation, epoch custody and verifiable decryption shares.
@@ -867,6 +873,35 @@ Deliverable: Choose and freeze the tree/hash and semantic root schema from G.2; 
 
 Acceptance: Final measurements use the frozen selection. Differential dual-root calculation is test-only; no retained LtHash/old-root compatibility branch. Cover crash/publication boundaries, genesis replay, mutation of every table and randomized four-validator root agreement.
 
+G.2 measured the earlier 215-table, 58-cell registry descriptor
+(`6e9f994ca2abab729b501c98b8531aa2d9313724214862661272c5abd04816b8`).
+The registry now contains 278 canonical fields. The candidate checker detects this
+drift. Historical prototype timings and circuit projections therefore do not qualify
+the current schema.
+
+The governed native profile now identifies the ordered binary radix tree and its raw
+BLAKE3-256 digest. Native execution and publication issue different versions of that
+same tree when deterministic tail writes change State. Strict restart replays original
+frames and cold-checks the terminal published State against the replayed version;
+the original native result authenticates the execution version. The K1–K12 contract
+suite exercises the selected construction, including complete ranges. Crash-boundary
+qualification, per-table mutations, four-validator agreement, F.4 configuration
+closure and checkpoint-floor retirement remain open.
+
+`cargo bench -p iroha_data_model --bench keyed_state` measures the commitment
+primitive using identical 32-byte keys and values and nine-run medians. In an optimized
+local run at 16,384 rows, LtHash and the keyed profile took 31.2 ms and 14.1 ms for
+cold construction, 7.12 µs and 4.68 µs for a single update, and 5.33 µs and 3.75 µs
+for a deletion. A five-key read took 49.1 ms to build, check and encode the complete
+World snapshot and 75.8 µs to produce and encode the five openings. The encoded
+snapshot was 1,441,876 bytes before adding the target originals. The five individually
+encoded witnesses plus raw keys, table names and values used 7,218 bytes, excluding
+the HTTP envelope. Checking decoded evidence took 34.4 ms for the complete root and
+13.3 µs for the five keyed statements. The keyed tree retained 7,814,968 charged
+bytes beside the original State. The baseline accumulator has 2 KiB of lanes plus
+its metadata. These measurements exclude State row acquisition, consensus, Torii
+admission, transport and finality verification.
+
 ### G.4 Carried historical witnesses and committed bounds
 
 Deliverable: Use committed root history, anchor ages and witness/work caps; validate carried witnesses and result openings solely against transaction bytes and current replicated State.
@@ -1058,6 +1093,19 @@ Acceptance: Test all private action/asset boundaries, nullifier/range/ownership 
 Deliverable: Complete the full settlement flow with in-relation authorization, balanced effects, source/custody binding, unlinkability, chosen encryption and native/SDK final-result recovery. Ship operation-v1 with genuine maximum proofs, direct witness/constraint mutations, all supported SDKs, four-peer effects and current-genesis restart/replay.
 
 Acceptance: Distinguish the settlement hybrid audit wrap from note encryption. Test participant/amount/source substitutions, atomic failure, durability/replay and native four-peer recovery; measure actual proof-through-settlement latency and retain current targets without treating local elapsed time as consensus validity.
+
+The APZ1 profile binds four randomized quotient blocks with stride 18,294 and
+138 quartic-field mask coefficients per internal boundary. Its native proof
+wire remains 2,527,280 bytes. The single-proof classical programmable-oracle
+argument and the remaining review and qualification work are recorded in
+[the private-note proof profile](private_settlement.md#private-note-proof-profile).
+
+Open work for the other two note profiles is to rotate IPS1 and PQS1 to a
+masked decomposition and verify their quotient openings. Their adapters in
+`crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs` and
+`crates/iroha_core_privacy/src/privacy_engines/pq_masp/stark.rs` still select
+the unmasked adjacent split in `privacy_engines/proof_managed_note_stark.rs`.
+The quotient-opening confidentiality finding remains open for both.
 
 ### F.5 Canonical crypto primitives and dependency replacement
 

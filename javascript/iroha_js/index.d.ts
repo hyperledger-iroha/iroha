@@ -1,4 +1,9 @@
+export { AnonymousBallotClientV1, AnonymousBallotRefusal } from "./anonymous-ballot.js";
+import type { KagemushaWalletLoadSelectionV1, KagemushaWalletLedgerSelectionV1, KagemushaWalletEpochSelectionV1, KagemushaWalletReadOptionsV1, KagemushaWalletOriginalV1 } from "./kagemusha-wallet-read.js";
+export type * from "./kagemusha-wallet-read.js";
 import type { Buffer } from "buffer";
+import type { SccpCapabilitiesV1, SccpRouteV1, SccpRecentMessagesV1, SccpPublicReadOptionsV1, SccpRecentMessagesOptionsV1 } from "./sccp-read.js";
+export type * from "./sccp-read.js";
 import type { BrowserFeePayment } from "./transaction-codec.js";
 import { OperatorSigningContext } from "./operator-request.js";
 import type { RepoAgreementLifecycleFields } from "./repo-agreement.js";
@@ -6,6 +11,7 @@ import type { ToriiBlockMerkleCommitment, ToriiBlockMerkleProof, ToriiBlockProof
 import type { ToriiExplorerTransactionProof } from "./dist/explorerTransactionProofTypes.js";
 import type { BufferEncoding } from "./dist/nodeBufferTypes.js";
 import type {
+  ToriiBrowserExplorerAsset,
   ToriiBrowserExplorerAssetDefinition,
   ToriiBrowserExplorerBlock,
   ToriiBrowserExplorerInstruction,
@@ -13,6 +19,7 @@ import type {
   ToriiBrowserExplorerTransactionDetail,
 } from "./dist/toriiBrowserExplorerTypes.js";
 export type {
+  ToriiBrowserExplorerAsset,
   ToriiBrowserExplorerAssetDefinition,
   ToriiBrowserExplorerBlock,
   ToriiBrowserExplorerInstruction,
@@ -89,6 +96,8 @@ export const CRYPTO_ALGORITHMS: Readonly<{
   ED25519: "ed25519";
   SECP256K1: "secp256k1";
   ML_DSA: "ml-dsa";
+  ML_DSA_87: "ml-dsa-87";
+  AIGIS_SIG2_SM3: "aigis-sig2-sm3";
   BLS_NORMAL: "bls_normal";
   BLS_SMALL: "bls_small";
   GOST_2012_256_A: "gost3410-2012-256-paramset-a";
@@ -1084,13 +1093,6 @@ export interface IterableListOptions extends PermissionedIterableOptions {
   signal?: AbortSignal;
 }
 
-export interface IterableQueryOptions extends IterableListOptions {
-  fetch_size?: NumericLike;
-  queryName?: string;
-  query_name?: string;
-  select?: ReadonlyArray<string | Record<string, unknown>>;
-}
-
 export interface PaginationIteratorOptions extends IterableListOptions {
   pageSize?: NumericLike;
   maxItems?: NumericLike;
@@ -1132,24 +1134,6 @@ export interface ToriiRepoAgreement extends RepoAgreementLifecycleFields {
   initiatedTimestampMs: number;
   lastMarginCheckTimestampMs: number;
   governance: RepoGovernanceDto;
-}
-
-export interface TriggerListOptions {
-  namespace?: string;
-  authority?: string;
-  limit?: NumericLike;
-  offset?: NumericLike;
-  signal?: AbortSignal;
-}
-
-export interface TriggerIteratorOptions extends TriggerListOptions {
-  pageSize?: NumericLike;
-  maxItems?: NumericLike;
-}
-
-export interface TriggerQueryIteratorOptions extends IterableQueryOptions {
-  pageSize?: NumericLike;
-  maxItems?: NumericLike;
 }
 
 export type SubscriptionStatus =
@@ -4731,7 +4715,7 @@ export interface ParliamentAutomaticExecutionOutcomeLayoutV1 {
   readonly jsonTag: "Enacted" | "Superseded" | "ExecutionFailed";
   readonly jsonPayloadRequired: boolean;
   readonly eventKind: "MarkEnacted" | "MarkSuperseded" | "MarkExecutionFailed";
-  readonly eventKindIndex: 10 | 11 | 12;
+  readonly eventKindIndex: 17 | 18 | 19;
 }
 
 export type ParliamentNoResultKindTagV1 =
@@ -5158,32 +5142,6 @@ export interface ToriiGovernanceBallotResponse
   tx_instructions: readonly [ToriiGovernanceProposalInstructionDraftV1];
 }
 
-export interface ToriiTriggerUpsertRequest {
-  id: string;
-  action: JsonValue | string;
-  metadata?: JsonValue | null;
-}
-
-export interface ToriiTriggerMutationResponse {
-  ok: boolean;
-  trigger_id: string | null;
-  tx_instructions: ReadonlyArray<ToriiGovernanceDraftInstruction>;
-  accepted?: boolean;
-  message?: string;
-}
-
-export interface ToriiTriggerRecord {
-  id: string;
-  action: JsonValue;
-  metadata: JsonValue;
-  raw: JsonValue;
-}
-
-export interface ToriiTriggerListPage {
-  items: ReadonlyArray<ToriiTriggerRecord>;
-  total: number;
-}
-
 export interface ToriiStatusPayload {
   observed_at_ms: number;
   peers: number;
@@ -5453,9 +5411,14 @@ export interface ToriiConfigurationTransportNoritoRpc {
   canaryAllowlistSize: number;
 }
 
-/** The SORA Parliament proposal instruction Torii drafts for local signing. */
+/**
+ * The SORA Parliament proposal instruction Torii drafts for local signing: the baseline proposal,
+ * or the release addition's endorsed proposal when the request carried endorsements.
+ */
 export interface ToriiRuntimeUpgradeInstruction {
-  wire_id: "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal";
+  wire_id:
+    | "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal"
+    | "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal";
   /** Canonical framed instruction bytes, lowercase hex. */
   payload_hex: string;
 }
@@ -7844,8 +7807,8 @@ export interface DaIngestRequestInput {
   /** Canonical I105 account whose consensus DA quota is charged. */
   owner: string;
   laneId?: number;
-  epoch?: number;
-  sequence?: number;
+  epoch?: number | bigint;
+  sequence?: number | bigint;
   blobClass?:
     | "TaikaiSegment"
     | "NexusLaneSidecar"
@@ -7865,13 +7828,15 @@ export interface DaIngestRequestInput {
       | { scheme: "Custom"; value: number };
   };
   retentionPolicy?: {
-    hotRetentionSecs?: number;
-    coldRetentionSecs?: number;
+    hotRetentionSecs?: number | bigint;
+    coldRetentionSecs?: number | bigint;
     requiredReplicas?: number;
     storageClass?: "Hot" | "Warm" | "Cold";
     governanceTag?: string;
   };
   metadata?: Record<string, DaIngestMetadataMapValue> | DaIngestMetadataEntry[];
+  /** Exact encoded bytes when compression is selected; payload always contains canonical uncompressed bytes. */
+  compressedPayload?: ArrayBufferView | ArrayBuffer | Buffer;
   compression?: "Identity" | "Gzip" | "Deflate" | "Zstd";
   noritoManifest?: ArrayBufferView | ArrayBuffer | Buffer | string;
   clientBlobId?: ArrayBufferView | ArrayBuffer | Buffer | string;
@@ -7879,6 +7844,9 @@ export interface DaIngestRequestInput {
   privateKey?: ArrayBufferView | ArrayBuffer | Buffer | string;
   privateKeyHex?: string;
   signatureHex?: string;
+  /** External witness over the verified, receipt-bound pin scope for a follow-up submission. */
+  pinScopeSignatureHex?: string;
+  canonicalAuth?: CanonicalRequestAuth;
   artifactDir?: string;
   noSubmit?: boolean;
   dryRun?: boolean;
@@ -7903,7 +7871,7 @@ export interface DaIngestReceipt {
   client_blob_id_hex: string;
   client_blob_id_bytes: Buffer;
   lane_id: number;
-  epoch: number;
+  epoch: number | bigint;
   blob_hash_hex: string;
   blob_hash_bytes: Buffer;
   chunk_root_hex: string;
@@ -7913,9 +7881,16 @@ export interface DaIngestReceipt {
   storage_ticket_hex: string;
   storage_ticket_bytes: Buffer;
   stripe_layout: DaStripeLayout;
+  retention_policy: {
+    hot_retention_secs: number | bigint;
+    cold_retention_secs: number | bigint;
+    required_replicas: number;
+    storage_class: "Hot" | "Warm" | "Cold";
+    governance_tag: string;
+  };
   pdp_commitment_b64: string | null;
   pdp_commitment_bytes: Buffer | null;
-  queued_at_unix: number;
+  queued_at_unix: number | bigint;
   operator_signature_hex: string;
   rent_quote: DaRentQuote;
 }
@@ -7932,13 +7907,29 @@ export interface DaIngestArtifacts {
 export interface DaIngestArtifactPaths {
   requestJsonPath: string | null;
   receiptJsonPath: string | null;
+  responseJsonPath: string | null;
   responseHeadersPath: string | null;
 }
 
 export interface DaIngestSubmitResponse {
-  status: string;
+  status: "prepared" | "pending_pin_authorization" | "accepted";
   duplicate: boolean;
+  /** Exact JSON response for independent operator-signature and complete commitment verification. */
+  responseBytes: Uint8Array | null;
   receipt: DaIngestReceipt | null;
+  /** Torii's proposed scope. A pending scope requires independent approval before signing. */
+  pinScope: {
+    network_id: string;
+    owner: string;
+    request_authorization_digest: [number[]];
+    lane_id: number;
+    epoch: number | bigint;
+    sequence: number | bigint;
+    storage_ticket: [number[]];
+    manifest_hash: [number[]];
+    commitment_digest: [number[]];
+    alias: string | null;
+  } | null;
   artifacts: DaIngestArtifacts;
   pdpCommitmentHeader: string | null;
   artifactPaths: DaIngestArtifactPaths | null;
@@ -9245,18 +9236,88 @@ export interface SubmitTransactionAndWaitOptions
 // Errors shared by every Torii client
 // ---------------------------------------------------------------------------
 
-/** `details` of Torii's `{"code", "message", "details"}` error envelope. */
+/**
+ * Unsigned integer from a decoded error envelope: a `number` when it is a safe
+ * integer, a `bigint` otherwise.
+ */
+export type ToriiErrorDetailsUnsigned = number | bigint;
+
+/** `details.queue` of a transaction queue rejection. */
+export interface ToriiQueueErrorSnapshot {
+  /** `healthy` or `saturated`. */
+  readonly state: string;
+  readonly queued: ToriiErrorDetailsUnsigned;
+  readonly capacity: ToriiErrorDetailsUnsigned;
+  readonly saturated: boolean;
+}
+
+/** `details.axt` of a validation failure under AXT policy. */
+export interface ToriiAxtErrorDetails {
+  readonly code?: string;
+  readonly reason?: string;
+  readonly snapshot_version?: ToriiErrorDetailsUnsigned;
+  readonly dataspace?: ToriiErrorDetailsUnsigned;
+  readonly lane?: number;
+  readonly active_handle_era?: ToriiErrorDetailsUnsigned;
+  readonly next_handle_counter?: ToriiErrorDetailsUnsigned;
+}
+
+/** `details.fee` of a fee-payment rejection. */
+export interface ToriiFeeErrorDetails {
+  /** Stable snake-case fee rejection code. */
+  readonly code: string;
+  /** Whether retrying unchanged after a state or capacity change can succeed. */
+  readonly retryable: boolean;
+  readonly program_id?: string;
+  readonly program_revision?: ToriiErrorDetailsUnsigned;
+  readonly asset_definition_id?: string;
+  readonly required?: string;
+  readonly available?: string;
+  readonly rule_id?: string;
+  readonly observation_height?: ToriiErrorDetailsUnsigned;
+  readonly remediation?: string;
+}
+
+/**
+ * `details` of Torii's `{"code", "message", "details"}` error envelope. Absent
+ * fields are omitted. A canonical Norito or JSON envelope is decoded exactly
+ * when its details carry only the typed fields below (besides `ivm_fault`).
+ */
 export interface ToriiErrorDetails {
   /** Canonical deterministic runtime fault when the HTTP error arose from IVM execution. */
   readonly ivm_fault?: IvmFaultV1 | null;
+  /** Public surface layer that produced the error (`cli`, `torii`, `mcp`, ...). */
+  readonly layer?: string;
+  /** ISO-20022-style or Torii-local rejection code, such as `PRTRY:QUEUE_FULL`. */
+  readonly reject_code?: string;
+  /** Queue pressure when Torii's transaction queue rejected a submission. */
+  readonly queue?: ToriiQueueErrorSnapshot;
+  /** Suggested retry delay in seconds; Torii sets it on every HTTP 429 and 503. */
+  readonly retry_after_seconds?: ToriiErrorDetailsUnsigned;
+  /** Endpoint associated with throttling or version failures. */
+  readonly endpoint?: string;
   /** The request control at fault (`filter`, `sort`, `select`, ...). */
   readonly field?: string;
   /** The data field at fault, when there is one. */
   readonly actual?: string;
   /** The accepted fields, as a comma-separated string. */
   readonly expected?: string;
+  /** Network profile involved in the error. */
+  readonly profile?: string;
+  /** I105 chain discriminant involved in the error. */
+  readonly chain_discriminant?: number;
+  /** Canonical transaction-entrypoint hash involved in an admission failure. */
+  readonly entrypoint_hash?: string;
+  /** Signed transaction hash involved in a finality or status failure. */
+  readonly tx_hash?: string;
+  /** Last observed transaction status when a finality wait failed. */
+  readonly last_status?: string;
   /** A suggested fix, such as the closest field name. */
   readonly hint?: string;
+  /** AXT rejection metadata. */
+  readonly axt?: ToriiAxtErrorDetails;
+  /** Fee-payment rejection metadata. */
+  readonly fee?: ToriiFeeErrorDetails;
   readonly [key: string]: unknown;
 }
 
@@ -9325,7 +9386,8 @@ export declare class FilterSyntaxError extends ListQueryError {
 /**
  * A non-success HTTP response. `code`, `errorMessage` and `details` come from
  * Torii's `{"code", "message", "details"}` error envelope; `rejectCode` from
- * `x-iroha-reject-code` (which also becomes `code` when present).
+ * `x-iroha-reject-code` or `details.reject_code` (which also becomes `code`
+ * when present). Routes that negotiate Norito decode the binary envelope too.
  */
 export declare class ToriiHttpError extends ToriiError {
   constructor(details: {
@@ -9333,6 +9395,7 @@ export declare class ToriiHttpError extends ToriiError {
     statusText?: string | null;
     expected?: ReadonlyArray<number>;
     code?: string | null;
+    envelopeCode?: string | null;
     rejectCode?: string | null;
     errorMessage?: string | null;
     bodyText?: string | null;
@@ -9342,6 +9405,8 @@ export declare class ToriiHttpError extends ToriiError {
   readonly status: number;
   readonly statusText: string | null;
   readonly expected: ReadonlyArray<number>;
+  /** The envelope's own `code` (such as `queue_full`), even when `code` is the reject code. */
+  readonly envelopeCode: string | null;
   readonly rejectCode: string | null;
   /** The envelope `message`, or a compact rendering of the body. */
   readonly errorMessage: string | null;
@@ -10311,7 +10376,7 @@ export declare class ToriiBrowserClient {
   readonly explorerAccounts: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
   readonly explorerDomains: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
   readonly explorerAssetDefinitions: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
-  readonly explorerAssets: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
+  readonly explorerAssets: ToriiHistoryCollection<ToriiBrowserExplorerAsset, ToriiBrowserCollectionRequestOptions>;
   readonly explorerNfts: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
   readonly explorerRwas: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
   readonly explorerBlocks: ToriiHistoryCollection<ToriiJsonObject, ToriiBrowserCollectionRequestOptions>;
@@ -10355,6 +10420,8 @@ export declare class ToriiBrowserClient {
   /** Public capability advert (`GET /v1/node/capabilities`); no credentials are sent. */
   getNodeCapabilities(options?: { signal?: AbortSignal }): Promise<ToriiBrowserNodeCapabilities>;
   getAccountCapabilities(options?: { signal?: AbortSignal }): Promise<AccountCapabilitiesV1>;
+  /** Public native SCCP metadata; no credentials, proof verification or write authority. */
+  getSccpCapabilitiesV1(options?: SccpPublicReadOptionsV1): Promise<SccpCapabilitiesV1>;
   /** Every native bond record (`GET /v1/bonds`). */
   listBonds(options?: BondRecordPageOptions): Promise<BondRecordPage>;
   /** One native bond record (`GET /v1/bonds/{bond_id}`); null when the bond is not registered. */
@@ -10380,14 +10447,19 @@ export declare class ToriiBrowserClient {
     accountId: string,
     options?: Record<string, unknown>,
   ): Promise<unknown>;
+  /** Share-ready QR for the exact canonical I105 account ID. */
+  getExplorerAccountQr(
+    accountId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ToriiExplorerAccountQrSnapshot>;
   getExplorerDomain(
     domainId: string,
     options?: Record<string, unknown>,
   ): Promise<unknown>;
   getExplorerAsset(
     assetId: string,
-    options?: Record<string, unknown>,
-  ): Promise<unknown>;
+    options?: { signal?: AbortSignal },
+  ): Promise<ToriiBrowserExplorerAsset>;
   /** List effective direct and role-inherited permissions for an account. */
   streamContractEvents<T = ToriiContractEventItem>(
     options?: ToriiBrowserContractEventStreamOptions,
@@ -10603,6 +10675,17 @@ export interface ValidationFeePolicyProofCatchUpV1
 }
 
 export declare class ToriiClient {
+  /** Bounded, unverified original bytes. Requires independent native verification before trust. */
+  getKagemushaWalletLoadIssuanceOriginalV1(selection: KagemushaWalletLoadSelectionV1, options: KagemushaWalletReadOptionsV1): Promise<KagemushaWalletOriginalV1<KagemushaWalletLoadSelectionV1>>;
+  /** Bounded, unverified original bytes. Requires independent native verification before trust. */
+  getKagemushaWalletLoadFinalityOriginalV1(selection: KagemushaWalletLoadSelectionV1, options: KagemushaWalletReadOptionsV1): Promise<KagemushaWalletOriginalV1<KagemushaWalletLoadSelectionV1>>;
+  /** Bounded, unverified original bytes. Requires independent native verification before trust. */
+  getKagemushaWalletLoadEpochOriginalV1(selection: KagemushaWalletEpochSelectionV1<KagemushaWalletLoadSelectionV1>, options: KagemushaWalletReadOptionsV1): Promise<KagemushaWalletOriginalV1<KagemushaWalletEpochSelectionV1<KagemushaWalletLoadSelectionV1>>>;
+  /** Bounded, unverified original bytes. Requires independent native verification before trust. */
+  getKagemushaWalletLedgerFinalityOriginalV1(selection: KagemushaWalletLedgerSelectionV1, options: KagemushaWalletReadOptionsV1): Promise<KagemushaWalletOriginalV1<KagemushaWalletLedgerSelectionV1>>;
+  /** Bounded, unverified original bytes. Requires independent native verification before trust. */
+  getKagemushaWalletLedgerEpochOriginalV1(selection: KagemushaWalletEpochSelectionV1<KagemushaWalletLedgerSelectionV1>, options: KagemushaWalletReadOptionsV1): Promise<KagemushaWalletOriginalV1<KagemushaWalletEpochSelectionV1<KagemushaWalletLedgerSelectionV1>>>;
+
   constructor(baseUrl: string, options?: ToriiClientOptions);
   /** Domains (`POST /v1/domains/query`). */
   readonly domains: ToriiCollection<ToriiDomainRow, ToriiCollectionRequestOptions>;
@@ -10731,6 +10814,10 @@ export declare class ToriiClient {
   listIdentifierPolicies(options?: {
     signal?: AbortSignal;
   }): Promise<IdentifierPolicyListResponse>;
+  /** Public native SCCP metadata; no credentials, proof verification or write authority. */
+  getSccpCapabilitiesV1(options?: SccpPublicReadOptionsV1): Promise<SccpCapabilitiesV1>;
+  getSccpRegistryV1(options?: SccpPublicReadOptionsV1): Promise<SccpRouteV1[]>;
+  listSccpRecentMessagesV1(options?: SccpRecentMessagesOptionsV1): Promise<SccpRecentMessagesV1>;
   /** Every native bond record (`GET /v1/bonds`): terms, schedule, lifecycle and servicing state. */
   listBonds(options?: BondRecordPageOptions): Promise<BondRecordPage>;
   /** One native bond record (`GET /v1/bonds/{bond_id}`); null when the bond is not registered. */
@@ -11483,34 +11570,6 @@ export declare class ToriiClient {
     contractAddress: string,
     options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth },
   ): Promise<ToriiGovernanceContractResponse>;
-  listTriggers(options?: TriggerListOptions): Promise<ToriiTriggerListPage>;
-  iterateTriggers(
-    options?: TriggerIteratorOptions,
-  ): AsyncGenerator<ToriiTriggerRecord, void, unknown>;
-  getTrigger(
-    triggerId: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<ToriiTriggerRecord | null>;
-  registerTrigger(
-    trigger: ToriiTriggerUpsertRequest,
-    options?: { signal?: AbortSignal },
-  ): Promise<Record<string, unknown> | null>;
-  registerTriggerTyped(
-    trigger: ToriiTriggerUpsertRequest,
-    options?: { signal?: AbortSignal },
-  ): Promise<ToriiTriggerMutationResponse | null>;
-  deleteTrigger(
-    triggerId: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<Record<string, unknown> | null>;
-  deleteTriggerTyped(
-    triggerId: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<ToriiTriggerMutationResponse | null>;
-  queryTriggers(options?: IterableQueryOptions): Promise<ToriiTriggerListPage>;
-  iterateTriggersQuery(
-    options?: TriggerQueryIteratorOptions,
-  ): AsyncGenerator<ToriiTriggerRecord, void, unknown>;
   createSubscriptionPlan(
     request: SubscriptionPlanCreateRequest,
     options: RequiredCanonicalRequestOptions,
@@ -11591,7 +11650,14 @@ export declare class NoritoRpcClient {
 
 export declare class NoritoRpcError extends Error {
   readonly status: number;
+  /** Lossy text rendering of the error body. */
   readonly body: string;
+  /** Code of Torii's canonical error envelope, or `null` for any other body. */
+  readonly code: string | null;
+  /** Exact message of Torii's canonical error envelope, or `null` for any other body. */
+  readonly errorMessage: string | null;
+  /** Decoded details of Torii's canonical error envelope, or `null` when absent. */
+  readonly details: ToriiErrorDetails | null;
 }
 
 export function supportedCryptoAlgorithms(): CryptoAlgorithm[];
@@ -11802,6 +11868,8 @@ export function sm2FixtureFromSeed(
   message: ArrayBufferView | ArrayBuffer | Buffer | string,
 ): Sm2Fixture;
 
+/** Explicit bare value layout; frames select it from their header minor. */
+export type NoritoWireLayout = "current" | "dense";
 /** Exact compact-length AccountId value encoding for typed policy codecs. */
 export function encodeAccountIdNoritoValue(
   value: string,
@@ -11842,6 +11910,7 @@ export function decodeCancelAssetLockV1(
 export function noritoEncodeInstruction(
   instruction: object | string | ArrayBufferView | ArrayBuffer | Buffer,
   networkPrefix: number,
+  options?: NoritoLayoutOptions,
 ): Buffer;
 export function noritoDecodeBlockProofs(
   bytes: ArrayBufferView | ArrayBuffer | Buffer,
@@ -11859,15 +11928,17 @@ export function verifyBlockProofs(
   proofs: ToriiBlockProofs,
   trustedAnchor: ToriiBlockProofTrustedAnchor,
 ): ToriiBlockProofVerification;
-/** Encode a canonical compact `InstructionBox` archive for a transaction. */
+/** Encode a canonical layout-selected `InstructionBox` archive for a transaction. */
 export function noritoEncodeInstructionBoxArchive(
   instruction: object | string | ArrayBufferView | ArrayBuffer | Buffer,
   networkPrefix: number,
+  options?: NoritoLayoutOptions,
 ): Buffer;
-/** Decode one exact canonical compact `InstructionBox` transaction archive. */
+/** Decode one exact canonical layout-selected `InstructionBox` transaction archive. */
 export function noritoDecodeInstructionBoxArchive(
   bytes: ArrayBufferView | ArrayBuffer | Buffer,
   networkPrefix: number,
+  options?: NoritoLayoutOptions,
 ): unknown;
 /** Encode the exact current Rust manifest-provenance signing frame. */
 export function noritoEncodeContractManifestSignaturePayload(
@@ -12034,12 +12105,14 @@ export interface NoritoFrameValidationOptions {
   expectedSchemaHash?: ArrayBufferView | ArrayBuffer | Buffer;
   expectedTypeName?: string;
   expectedPaddingLength?: number;
+  expectedLayout?: NoritoWireLayout;
   requireNonEmptyPayload?: boolean;
 }
 export interface ValidatedNoritoFrame {
   payload: Buffer;
   schemaHash: Buffer;
   flags: number;
+  layout: NoritoWireLayout;
 }
 /** Validate one canonical, uncompressed Norito v1 frame without decoding its payload. */
 export function validateNoritoFrame(
@@ -12049,7 +12122,7 @@ export function validateNoritoFrame(
 export function noritoDecodeInstruction(
   bytes: ArrayBufferView | ArrayBuffer | Buffer,
   networkPrefix: number,
-  options?: { parseJson?: boolean },
+  options?: NoritoLayoutOptions & { parseJson?: boolean },
 ): JsonValue;
 export interface SubscriptionTriggerActionSummary {
   version: 1;
@@ -12171,19 +12244,63 @@ export function buildHandleRefreshRequest(
   overrides?: Partial<AxtHandleRefreshHint>,
 ): AxtHandleRefreshHint;
 
+/** Exact layout selection. Bare archives have no header; current is the default. */
+export interface NoritoLayoutOptions { layout?: NoritoWireLayout; }
+/** Typed payload archive format; defaults to bare. */
+export interface TransactionPayloadCodecOptions extends NoritoLayoutOptions {
+  format?: "bare" | "framed";
+}
+/** Dense has no versioned wire mapping. Current signed APIs default to versioned. */
+export type SignedTransactionCodecOptions =
+  | { layout?: "current"; format?: "versioned" | "bare" | "framed" }
+  | { layout: "dense"; format: "bare" | "framed" };
+
+/** Decode to lossless canonical native model JSON text. */
+export function decodeTransactionPayloadJson(
+  payloadBytes: Buffer | ArrayBuffer | ArrayBufferView,
+  networkPrefix: number,
+  options?: TransactionPayloadCodecOptions,
+): string;
+/** Encode lossless canonical native model JSON text. */
+export function encodeTransactionPayloadJson(
+  json: string,
+  networkPrefix: number,
+  options?: TransactionPayloadCodecOptions,
+): Buffer;
+/** Encode native signed model JSON text; this does not authenticate its signature. */
+export function encodeSignedTransaction(
+  json: string,
+  networkPrefix: number,
+  options?: SignedTransactionCodecOptions,
+): Buffer;
+/** Sign a payload with its single-key authority’s private key, preserving the pinned network and selected format. */
+export function signTransactionPayload(
+  networkId: NetworkId,
+  payloadBytes: Buffer | ArrayBuffer | ArrayBufferView,
+  privateKey: Buffer | ArrayBuffer | ArrayBufferView,
+  networkPrefix: number,
+  options?: TransactionPayloadCodecOptions,
+): Buffer;
+
 export function hashSignedTransaction(
-  signedTransaction: VersionedSignedTransactionV1,
-  options?: { encoding?: BufferEncoding | "buffer" },
+  signedTransaction: Buffer | ArrayBuffer | ArrayBufferView,
+  options?: SignedTransactionCodecOptions & { encoding?: BufferEncoding | "buffer" },
 ): string | Buffer;
 
 export function hashSignedTransactionPayload(
-  signedTransaction: VersionedSignedTransactionV1,
-  options?: { encoding?: BufferEncoding | "buffer" },
+  signedTransaction: Buffer | ArrayBuffer | ArrayBufferView,
+  options?: SignedTransactionCodecOptions & { encoding?: BufferEncoding | "buffer" },
 ): string | Buffer;
 
 export function decodeSignedTransaction(
-  signedTransaction: VersionedSignedTransactionV1,
+  signedTransaction: Buffer | ArrayBuffer | ArrayBufferView,
   networkPrefix: number,
+  options: SignedTransactionCodecOptions & { parseJson: false },
+): string;
+export function decodeSignedTransaction(
+  signedTransaction: Buffer | ArrayBuffer | ArrayBufferView,
+  networkPrefix: number,
+  options?: SignedTransactionCodecOptions & { parseJson?: true },
 ): Record<string, unknown>;
 
 export function encodeContractArgumentRecord(
@@ -12198,10 +12315,12 @@ export function hashInstructionBatch(
   options?: { encoding?: BufferEncoding | "buffer" },
 ): string | Buffer;
 
+/** Re-sign a transaction with its single-key authority’s private key. */
 export function resignSignedTransaction(
   networkId: NetworkId,
-  signedTransaction: VersionedSignedTransactionV1,
+  signedTransaction: Buffer | ArrayBuffer | ArrayBufferView,
   privateKey: ArrayBufferView | ArrayBuffer | Buffer,
+  options?: SignedTransactionCodecOptions,
 ): Buffer;
 
 /** Convert the ergonomic fee intent into the native signer's exact Norito JSON. */
@@ -12211,22 +12330,27 @@ export function feePaymentIntentToNoritoJson(
 
 export function buildTransaction(
   input: TransactionAssemblyInput,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 
 export function buildExecutableBatchTransaction(
   input: ExecutableBatchTransactionAssemblyInput,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 
 export function buildTransactionPayload(
   input: TransactionPayloadDraftInput,
+  options?: NoritoLayoutOptions,
 ): TransactionPayloadDraftResult;
 
 export function buildExecutableBatchTransactionPayload(
   input: ExecutableBatchTransactionPayloadDraftInput,
+  options?: NoritoLayoutOptions,
 ): TransactionPayloadDraftResult;
 
 export function signQuotedTransactionPayload(
   input: QuotedTransactionPayloadSigningInput,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 
 export function quoteAndSignTransaction(
@@ -12249,14 +12373,15 @@ export function quoteAndSignTransaction(
 >;
 
 /**
- * Exact 32 bytes an external wallet Ed25519-signs for one canonical payload
+ * Exact 32 bytes an external wallet signs for one canonical payload
  * (`HashOf<TransactionPayload>`).
  */
 export function transactionPayloadSigningHash(
   payloadBytes: Buffer | ArrayBuffer | ArrayBufferView,
+  options?: TransactionPayloadCodecOptions,
 ): Buffer;
 
-/** Attach an external Ed25519 signature to exact canonical payload bytes. */
+/** Attach an external account signature to bare payload bytes; options select signed output framing. */
 export function finalizeSignedTransaction(input: {
   networkId: NetworkId;
   payloadBytes: Buffer | ArrayBuffer | ArrayBufferView;
@@ -12265,7 +12390,7 @@ export function finalizeSignedTransaction(input: {
   /** Raw 32-byte Ed25519 public key controlling `authority`. */
   publicKey: Buffer | ArrayBuffer | ArrayBufferView;
   authority: string;
-}): SignedTransactionResult;
+}, options?: SignedTransactionCodecOptions): SignedTransactionResult;
 
 /**
  * Convert a fee quote's signed intent into the ergonomic `feePayment` shape,
@@ -12327,6 +12452,7 @@ export function buildRegisterPinManifestTransaction(
 
 export function buildRegisterDomainTransaction(
   input: RegisterDomainInput,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 
 /**
@@ -12335,12 +12461,15 @@ export function buildRegisterDomainTransaction(
  */
 export function buildIvmProvedTransaction(
   input: IvmProvedTransactionAssemblyInput,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildIvmProvedTransactionPayload(
   input: IvmProvedTransactionPayloadDraftInput,
+  options?: NoritoLayoutOptions,
 ): IvmProvedTransactionPayloadDraftResult;
 export function signQuotedIvmProvedTransactionPayload(
   input: QuotedIvmProvedTransactionPayloadSigningInput,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 
 export const VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH: "/v1/validation-fee/policy/current/proof";
@@ -12369,6 +12498,7 @@ export function verifyValidationFeeCurrentPolicyProofV1(
 
 export function buildMintAssetTransaction(
   input: MintAssetInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 /**
  * Build and sign a transaction containing a single `Burn::Asset` instruction.
@@ -12376,6 +12506,7 @@ export function buildMintAssetTransaction(
  */
 export function buildBurnAssetTransaction(
   input: BurnAssetInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 /**
  * Build and sign a transaction containing a single `Burn::TriggerRepetitions`
@@ -12383,60 +12514,79 @@ export function buildBurnAssetTransaction(
  */
 export function buildBurnTriggerTransaction(
   input: BurnTriggerInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildMintTriggerTransaction(
   input: MintTriggerInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildTransferAssetTransaction(
   input: TransferAssetInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRegisterMultisigTransaction(
   input: RegisterMultisigTransactionInput,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildTransferAssetDefinitionTransaction(
   input: TransferAssetDefinitionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildTransferDomainTransaction(
   input: TransferDomainInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildTransferNftTransaction(
   input: TransferNftInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRegisterRwaTransaction(
   input: RegisterRwaInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildTransferRwaTransaction(
   input: TransferRwaInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildMergeRwasTransaction(
   input: MergeRwasInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRedeemRwaTransaction(
   input: RedeemRwaInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildFreezeRwaTransaction(
   input: FreezeRwaInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildUnfreezeRwaTransaction(
   input: UnfreezeRwaInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildHoldRwaTransaction(
   input: HoldRwaInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildReleaseRwaTransaction(
   input: ReleaseRwaInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildForceTransferRwaTransaction(
   input: ForceTransferRwaInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildSetRwaControlsTransaction(
   input: SetRwaControlsInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildSetRwaKeyValueTransaction(
   input: SetRwaKeyValueInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRemoveRwaKeyValueTransaction(
   input: RemoveRwaKeyValueInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 /**
  * Compose a mint followed by one or more transfers. Provide either `transfer`
@@ -12445,6 +12595,7 @@ export function buildRemoveRwaKeyValueTransaction(
  */
 export function buildMintAndTransferTransaction(
   input: MintAndTransferInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 /**
  * Register a domain and optionally perform follow-up mints in the same
@@ -12452,6 +12603,7 @@ export function buildMintAndTransferTransaction(
  */
 export function buildRegisterDomainAndMintTransaction(
   input: RegisterDomainAndMintInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 /**
  * Register an account and enqueue one or more asset transfers. Each transfer
@@ -12459,6 +12611,7 @@ export function buildRegisterDomainAndMintTransaction(
  */
 export function buildRegisterAccountAndTransferTransaction(
   input: RegisterAccountAndTransferInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 /**
  * Register an asset definition and optionally mint initial supply. When both
@@ -12467,6 +12620,7 @@ export function buildRegisterAccountAndTransferTransaction(
  */
 export function buildRegisterAssetDefinitionAndMintTransaction(
   input: RegisterAssetDefinitionAndMintInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 /**
  * Register an asset definition, mint supply, and optionally fan-out transfers.
@@ -12475,6 +12629,7 @@ export function buildRegisterAssetDefinitionAndMintTransaction(
  */
 export function buildRegisterAssetDefinitionMintAndTransferTransaction(
   input: RegisterAssetDefinitionMintAndTransferInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 
 export interface TimeTriggerActionOptions {
@@ -12502,69 +12657,91 @@ export function buildPrecommitTriggerAction(
 
 export function buildCreateKaigiTransaction(
   input: CreateKaigiTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildJoinKaigiTransaction(
   input: JoinKaigiTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildLeaveKaigiTransaction(
   input: LeaveKaigiTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildEndKaigiTransaction(
   input: EndKaigiTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRecordKaigiUsageTransaction(
   input: RecordKaigiUsageTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildSetKaigiRelayManifestTransaction(
   input: SetKaigiRelayManifestTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRegisterKaigiRelayTransaction(
   input: RegisterKaigiRelayTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildUnregisterKaigiRelayTransaction(
   input: UnregisterKaigiRelayTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildReportKaigiRelayHealthTransaction(
   input: ReportKaigiRelayHealthTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRegisterSmartContractCodeTransaction(
   input: RegisterSmartContractCodeTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRegisterSmartContractBytesTransaction(
   input: RegisterSmartContractBytesTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRemoveSmartContractBytesTransaction(
   input: RemoveSmartContractBytesTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildProposeDeployContractTransaction(
   input: ProposeDeployContractTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildCastZkBallotTransaction(
   input: CastZkBallotTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildCastPlainBallotTransaction(
   input: CastPlainBallotTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildUpdatePlainConvictionTransaction(
   input: UpdatePlainConvictionTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildRegisterZkAssetTransaction(
   input: RegisterZkAssetTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildScheduleConfidentialPolicyTransitionTransaction(
   input: ScheduleConfidentialPolicyTransitionTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildCancelConfidentialPolicyTransitionTransaction(
   input: CancelConfidentialPolicyTransitionTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildCreateElectionTransaction(
   input: CreateElectionTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildSubmitBallotTransaction(
   input: SubmitBallotTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function buildFinalizeElectionTransaction(
   input: FinalizeElectionTransactionInput & FeePaymentRequired,
+  options?: SignedTransactionCodecOptions,
 ): SignedTransactionResult;
 export function submitSignedTransaction(
   client: ToriiClient,
@@ -14633,14 +14810,16 @@ export * from "./nexus-app.js";
 export * from "./transaction-codec.js";
 export * from "./smart-contract-deployment.js";
 
-/** Exact independently reviewed target and canonical native argument record. */
+/**
+ * Exact independently reviewed target and call payload. The trigger callback takes
+ * its arguments from the firing event, so the payload is the only argument source.
+ */
 export interface CanonicalMultisigContractCallInput {
   multisig_account_id: string;
   contract_address: string;
   contract_alias: string;
   entrypoint: string;
   payload: Record<string, unknown>;
-  arguments_hex: string | null;
   code_hash_hex: string;
   /** Positive creation_time_ms of the exact frozen native Propose attempt. */
   creation_time_ms: number;

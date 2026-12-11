@@ -10,7 +10,7 @@ import { blake2b256 } from "../src/blake2b.js";
 import { NetworkId } from "../src/networkId.js";
 
 const BASE_URL = "https://localhost:8080";
-const SAMPLE_ACCOUNT_ID = AccountAddress.fromAccount({ publicKey: Buffer.from(
+const SAMPLE_ACCOUNT_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: Buffer.from(
     "EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245",
     "hex",
   ),

@@ -1,6 +1,6 @@
 //! HTTP gateway integration for the multi-source orchestrator.
 //!
-//! This module bridges the generic scheduling logic in [`multi_fetch`] with the
+//! This module bridges the generic scheduling logic in [`crate::multi_fetch`] with the
 //! chunk-range endpoints served by Torii gateways. Callers provide the manifest
 //! context together with per-provider connection details (base URL + stream
 //! token) and receive a ready-to-use set of [`FetchProvider`] definitions plus
@@ -112,12 +112,35 @@ pub(crate) trait HttpEngine: Send + Sync {
 #[derive(Debug)]
 pub(crate) enum HttpError {
     Transport(reqwest::Error),
-    Body(reqwest::Error),
+    Body {
+        status: StatusCode,
+        source: reqwest::Error,
+    },
     ResponseTooLarge {
+        status: StatusCode,
         limit: usize,
     },
     #[cfg(test)]
     TestEngine(String),
+}
+impl HttpError {
+    fn into_chunk_error(self, provider: String) -> GatewayFetchError {
+        match self {
+            Self::Transport(source) => GatewayFetchError::Request { provider, source },
+            Self::Body { status, source } => GatewayFetchError::RequestBody {
+                provider,
+                status,
+                source,
+            },
+            Self::ResponseTooLarge { status, limit } => GatewayFetchError::ResponseTooLarge {
+                provider,
+                status,
+                limit,
+            },
+            #[cfg(test)]
+            Self::TestEngine(message) => GatewayFetchError::TestEngine { provider, message },
+        }
+    }
 }
 struct ReqwestEngine {
     client: Client,
@@ -142,6 +165,7 @@ impl HttpEngine for ReqwestEngine {
                 .is_some_and(|length| length > max_response_bytes as u64)
             {
                 return Err(HttpError::ResponseTooLarge {
+                    status,
                     limit: max_response_bytes,
                 });
             }
@@ -151,15 +175,21 @@ impl HttpEngine for ReqwestEngine {
                 .unwrap_or(0)
                 .min(max_response_bytes);
             let mut body = Vec::with_capacity(initial_capacity);
-            while let Some(chunk) = response.chunk().await.map_err(HttpError::Body)? {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|source| HttpError::Body { status, source })?
+            {
                 let next_len =
                     body.len()
                         .checked_add(chunk.len())
                         .ok_or(HttpError::ResponseTooLarge {
+                            status,
                             limit: max_response_bytes,
                         })?;
                 if next_len > max_response_bytes {
                     return Err(HttpError::ResponseTooLarge {
+                        status,
                         limit: max_response_bytes,
                     });
                 }
@@ -556,7 +586,7 @@ impl GatewayFetcher {
     pub async fn fetch(&self, request: FetchRequest) -> Result<ChunkResponse, GatewayFetchError> {
         self.inner.fetch(request).await
     }
-    /// Expose the fetcher as a closure compatible with [`fetch_plan_parallel`].
+    /// Expose the fetcher as a closure compatible with [`crate::multi_fetch::fetch_plan_parallel`].
     pub fn as_closure(
         &self,
     ) -> impl Fn(FetchRequest) -> GatewayFetchFuture + Send + Sync + Clone + 'static {
@@ -678,25 +708,7 @@ impl GatewayFetcherInner {
                 max_response_bytes,
             })
             .await
-            .map_err(|error| match error {
-                HttpError::Transport(source) => GatewayFetchError::Request {
-                    provider: provider_alias.clone(),
-                    source,
-                },
-                HttpError::Body(source) => GatewayFetchError::RequestBody {
-                    provider: provider_alias.clone(),
-                    source,
-                },
-                HttpError::ResponseTooLarge { limit } => GatewayFetchError::ResponseTooLarge {
-                    provider: provider_alias.clone(),
-                    limit,
-                },
-                #[cfg(test)]
-                HttpError::TestEngine(message) => GatewayFetchError::TestEngine {
-                    provider: provider_alias.clone(),
-                    message,
-                },
-            })?;
+            .map_err(|error| error.into_chunk_error(provider_alias.clone()))?;
         if !response.status.is_success() {
             if response.status == StatusCode::TOO_MANY_REQUESTS {
                 return Err(GatewayFetchError::RateLimited {
@@ -789,8 +801,8 @@ impl GatewayFetcherInner {
                 Err(err) => {
                     let error = match err {
                         HttpError::Transport(source) => format!("request failed: {source}"),
-                        HttpError::Body(source) => format!("body read failed: {source}"),
-                        HttpError::ResponseTooLarge { limit } => {
+                        HttpError::Body { source, .. } => format!("body read failed: {source}"),
+                        HttpError::ResponseTooLarge { limit, .. } => {
                             format!("response exceeded {limit}-byte limit")
                         }
                         #[cfg(test)]
@@ -1980,11 +1992,18 @@ pub enum GatewayFetchError {
     #[error("failed to read response from provider `{provider}`: {source}")]
     RequestBody {
         provider: String,
+        /// HTTP status received before the body read failed.
+        status: StatusCode,
         #[source]
         source: reqwest::Error,
     },
     #[error("provider `{provider}` response exceeds the {limit}-byte safety limit")]
-    ResponseTooLarge { provider: String, limit: usize },
+    ResponseTooLarge {
+        provider: String,
+        /// HTTP status received before the response exceeded the cap.
+        status: StatusCode,
+        limit: usize,
+    },
     #[error(
         "provider `{provider}` blocked request (status={status}, code={code}, source={decision_source}, catalog_digest_hex={catalog_digest_hex})",
         status = .evidence.observed_status,

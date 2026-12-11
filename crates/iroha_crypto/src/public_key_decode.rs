@@ -21,7 +21,17 @@ pub fn validate(algorithm: Algorithm, payload: &[u8]) -> Result<(), Error> {
             signature::secp256k1::EcdsaSecp256k1Sha256::validate_public_key_for_decode(payload)
                 .is_ok()
         }
-        Algorithm::MlDsa => signature::mldsa::validate_public_key(payload).is_ok(),
+        Algorithm::AigisSig2Sm3 => {
+            super::public_key_structural_envelope_reason(algorithm, payload).is_ok()
+        }
+        Algorithm::MlDsa => {
+            signature::mldsa::validate_public_key(signature::mldsa::Parameters::Dsa65, payload)
+                .is_ok()
+        }
+        Algorithm::MlDsa87 => {
+            signature::mldsa::validate_public_key(signature::mldsa::Parameters::Dsa87, payload)
+                .is_ok()
+        }
         #[cfg(feature = "gost")]
         Algorithm::Gost3410_2012_256ParamSetA
         | Algorithm::Gost3410_2012_256ParamSetB
@@ -171,8 +181,7 @@ impl<'de> DeserializePayload<'de> for PublicKeyCompact {
         Self::try_deserialize(archived).expect("PublicKeyCompact decode")
     }
     fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> Result<Self, Error> {
-        let bytes =
-            norito::core::payload_slice_from_ptr(core::ptr::from_ref(archived).cast::<u8>())?;
+        let bytes = norito::core::payload_slice(archived)?;
         decode_compact(bytes, true).map(|(key, _)| key)
     }
 }

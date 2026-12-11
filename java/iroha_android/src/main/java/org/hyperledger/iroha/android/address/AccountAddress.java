@@ -16,6 +16,7 @@ public final class AccountAddress {
   public static final int DEFAULT_I105_DISCRIMINANT = 753;
 
   private static final int I105_DISCRIMINANT_MAX = 0xFFFF;
+  private static final int MAX_I105_NUMERIC_SENTINEL_DIGITS = 5;
   private static final int I105_CHECKSUM_LEN = 6;
   private static final int BECH32M_CONST = 0x2bc830a3;
   private static final int HEADER_VERSION_V1 = 0;
@@ -256,9 +257,9 @@ public final class AccountAddress {
 
   public static AccountAddress fromI105(final String encoded, final Integer expectedDiscriminant)
       throws AccountAddressException {
-    final byte[] canonical = decodeI105(encoded, expectedDiscriminant);
-    final AccountAddress address = fromCanonicalBytes(canonical);
-    ensureCanonicalI105Literal(encoded.trim(), address);
+    final I105Decoded decoded = decodeI105(encoded, expectedDiscriminant, false);
+    final AccountAddress address = fromCanonicalBytes(decoded.canonical);
+    ensureCanonicalI105Literal(encoded.trim(), decoded.discriminant, address);
     return address;
   }
 
@@ -281,17 +282,24 @@ public final class AccountAddress {
     return fromI105(trimmed, expectedPrefix);
   }
 
+  /**
+   * Returns the chain discriminant an I105 literal carries: the named sentinel's, or the one
+   * numeric sentinel under which the literal decodes, or {@code null} when there is none.
+   */
   public static Integer detectI105Discriminant(final String input) {
     if (input == null) {
       return null;
     }
-    final I105SentinelPayload parsed;
+    final String literal = input.trim();
+    final Integer named = namedI105Discriminant(literal);
+    if (named != null) {
+      return named;
+    }
     try {
-      parsed = parseI105SentinelAndPayload(input.trim());
+      return decodeI105WithEmbeddedDiscriminant(literal, true).discriminant;
     } catch (final AccountAddressException ignored) {
       return null;
     }
-    return parsed == null ? null : parsed.discriminant;
   }
 
   /**
@@ -315,10 +323,11 @@ public final class AccountAddress {
           AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
           "canonical hex account addresses are not accepted; use canonical I105 form");
     }
-    final byte[] canonical = decodeI105(trimmed, expectedPrefix);
+    final I105Decoded decoded = decodeI105(trimmed, expectedPrefix, true);
+    final byte[] canonical = decoded.canonical;
     parseCanonical(canonical, true);
     final AccountAddress address = new AccountAddress(canonical);
-    ensureCanonicalI105Literal(trimmed, address);
+    ensureCanonicalI105Literal(trimmed, decoded.discriminant, address);
     return address;
   }
 
@@ -994,27 +1003,151 @@ public final class AccountAddress {
     return sb.toString();
   }
 
-  private static byte[] decodeI105(final String encoded, final Integer expectedDiscriminant)
+  /**
+   * Decodes an I105 literal as Rust's {@code decode_i105_literal} ({@code
+   * account/address/decode.rs}) does: a literal that decodes under its own sentinel must carry
+   * {@code expectedDiscriminant}, and a literal that does not decode is diagnosed under the
+   * expected sentinel when it starts with it (the payload's own decode error replaces the first
+   * diagnosis).
+   */
+  private static I105Decoded decodeI105(
+      final String encoded, final Integer expectedDiscriminant, final boolean ignoreCurveSupport)
       throws AccountAddressException {
-    final I105SentinelPayload parsed = parseI105SentinelAndPayload(encoded);
-    if (parsed == null) {
-      throw new AccountAddressException(
-          AccountAddressErrorCode.MISSING_I105_SENTINEL,
-          "i105 address is missing the expected chain-discriminant sentinel");
+    final Integer expected =
+        expectedDiscriminant == null
+            ? null
+            : Integer.valueOf(
+                normalizeI105Discriminant(
+                    expectedDiscriminant.intValue(), "expected i105 discriminant"));
+    final I105Decoded decoded;
+    try {
+      decoded = decodeI105WithEmbeddedDiscriminant(encoded, ignoreCurveSupport);
+    } catch (final AccountAddressException error) {
+      if (expected != null) {
+        final String sentinel = i105SentinelForDiscriminant(expected.intValue());
+        if (encoded.startsWith(sentinel)) {
+          decodeI105Payload(encoded.substring(sentinel.length()));
+        }
+      }
+      throw error;
     }
-    if (expectedDiscriminant != null) {
-      final int normalizedExpected =
-          normalizeI105Discriminant(expectedDiscriminant.intValue(), "expected i105 discriminant");
-      if (parsed.discriminant != normalizedExpected) {
+    if (expected != null && decoded.discriminant != expected.intValue()) {
+      throw new AccountAddressException(
+          AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX,
+          "unexpected i105 discriminant: expected " + expected + ", found " + decoded.discriminant);
+    }
+    return decoded;
+  }
+
+  /**
+   * Decodes an I105 literal under the sentinel it carries, as Rust's {@code
+   * decode_i105_literal_with_embedded_discriminant} does. The payload alphabet starts with the
+   * digits 1 to 9, so a numeric sentinel's digits can run into the payload: every canonical
+   * reading of one to five digits is tried (shortest first), each is checksummed, parsed and
+   * re-encoded, and exactly one may spell the literal. Without one, the error is the first parse
+   * or spelling error, else the first payload error, else a missing sentinel.
+   */
+  private static I105Decoded decodeI105WithEmbeddedDiscriminant(
+      final String encoded, final boolean ignoreCurveSupport) throws AccountAddressException {
+    final Integer named = namedI105Discriminant(encoded);
+    if (named != null) {
+      final String sentinel = i105SentinelForDiscriminant(named.intValue());
+      return new I105Decoded(
+          named.intValue(), decodeI105Payload(encoded.substring(sentinel.length())));
+    }
+    if (!encoded.startsWith(I105_SENTINEL_NUMERIC_PREFIX)) {
+      throw missingI105Sentinel();
+    }
+    final String rest = encoded.substring(I105_SENTINEL_NUMERIC_PREFIX.length());
+    I105Decoded decoded = null;
+    AccountAddressException payloadError = null;
+    AccountAddressException structuralError = null;
+    for (int digits = 1; digits <= MAX_I105_NUMERIC_SENTINEL_DIGITS; digits++) {
+      final Integer discriminant = numericI105SentinelCandidate(rest, digits);
+      if (discriminant == null) {
+        continue;
+      }
+      final byte[] canonical;
+      try {
+        canonical = decodeI105Payload(rest.substring(digits));
+      } catch (final AccountAddressException error) {
+        if (payloadError == null) {
+          payloadError = error;
+        }
+        continue;
+      }
+      try {
+        final byte[] parsed = Arrays.copyOf(canonical, canonical.length);
+        parseCanonical(parsed, ignoreCurveSupport);
+        ensureCanonicalI105Literal(encoded, discriminant.intValue(), new AccountAddress(parsed));
+      } catch (final AccountAddressException error) {
+        if (structuralError == null) {
+          structuralError = error;
+        }
+        continue;
+      }
+      if (decoded != null) {
         throw new AccountAddressException(
-            AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX,
-            "unexpected i105 discriminant: expected "
-                + normalizedExpected
-                + ", found "
-                + parsed.discriminant);
+            AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+            "i105 literal decodes under more than one numeric sentinel");
+      }
+      decoded = new I105Decoded(discriminant.intValue(), canonical);
+    }
+    if (decoded != null) {
+      return decoded;
+    }
+    if (structuralError != null) {
+      throw structuralError;
+    }
+    if (payloadError != null) {
+      throw payloadError;
+    }
+    throw missingI105Sentinel();
+  }
+
+  /**
+   * The discriminant of a canonical numeric sentinel of {@code digits} decimal digits at the start
+   * of {@code rest}, as Rust's {@code numeric_i105_sentinel_candidate} reads it: at most {@code
+   * u16}, no leading zero, and not a named chain spelled as a number.
+   */
+  private static Integer numericI105SentinelCandidate(final String rest, final int digits) {
+    if (rest.length() < digits) {
+      return null;
+    }
+    for (int index = 0; index < digits; index++) {
+      final char symbol = rest.charAt(index);
+      if (symbol < '0' || symbol > '9') {
+        return null;
       }
     }
-    return decodeI105Payload(parsed.payload);
+    final String text = rest.substring(0, digits);
+    final int discriminant = Integer.parseInt(text);
+    if (discriminant > I105_DISCRIMINANT_MAX) {
+      return null;
+    }
+    if (!i105SentinelForDiscriminant(discriminant).equals(I105_SENTINEL_NUMERIC_PREFIX + text)) {
+      return null;
+    }
+    return Integer.valueOf(discriminant);
+  }
+
+  private static Integer namedI105Discriminant(final String encoded) {
+    if (encoded.startsWith(I105_SENTINEL_SORA)) {
+      return Integer.valueOf(DEFAULT_I105_DISCRIMINANT);
+    }
+    if (encoded.startsWith(I105_SENTINEL_TEST)) {
+      return Integer.valueOf(0x0171);
+    }
+    if (encoded.startsWith(I105_SENTINEL_DEV)) {
+      return Integer.valueOf(0x0000);
+    }
+    return null;
+  }
+
+  private static AccountAddressException missingI105Sentinel() {
+    return new AccountAddressException(
+        AccountAddressErrorCode.MISSING_I105_SENTINEL,
+        "i105 address is missing the expected chain-discriminant sentinel");
   }
 
   private static byte[] decodeI105Payload(final String payload) throws AccountAddressException {
@@ -1080,56 +1213,6 @@ public final class AccountAddress {
       default:
         return I105_SENTINEL_NUMERIC_PREFIX + discriminant;
     }
-  }
-
-  private static I105SentinelPayload parseI105SentinelAndPayload(final String encoded)
-      throws AccountAddressException {
-    if (encoded.startsWith(I105_SENTINEL_SORA)) {
-      return new I105SentinelPayload(
-          DEFAULT_I105_DISCRIMINANT,
-          encoded.substring(I105_SENTINEL_SORA.length()));
-    }
-    if (encoded.startsWith(I105_SENTINEL_TEST)) {
-      return new I105SentinelPayload(0x0171, encoded.substring(I105_SENTINEL_TEST.length()));
-    }
-    if (encoded.startsWith(I105_SENTINEL_DEV)) {
-      return new I105SentinelPayload(0x0000, encoded.substring(I105_SENTINEL_DEV.length()));
-    }
-    if (!encoded.startsWith(I105_SENTINEL_NUMERIC_PREFIX)) {
-      return null;
-    }
-    final String tail = encoded.substring(I105_SENTINEL_NUMERIC_PREFIX.length());
-    final StringBuilder digits = new StringBuilder();
-    int index = 0;
-    while (index < tail.length()) {
-      final Character asciiDigit = toAsciiDigit(tail.charAt(index));
-      if (asciiDigit == null) {
-        break;
-      }
-      digits.append(asciiDigit.charValue());
-      index++;
-    }
-    if (digits.length() == 0) {
-      return null;
-    }
-    final int discriminant;
-    try {
-      discriminant = Integer.parseInt(digits.toString());
-    } catch (final NumberFormatException ex) {
-      throw new AccountAddressException(
-          AccountAddressErrorCode.INVALID_I105_PREFIX,
-          "invalid i105 discriminant sentinel: " + encoded);
-    }
-    return new I105SentinelPayload(
-        normalizeI105Discriminant(discriminant, "i105 discriminant"),
-        tail.substring(index));
-  }
-
-  private static Character toAsciiDigit(final char value) {
-    if (value >= '0' && value <= '9') {
-      return value;
-    }
-    return null;
   }
 
   private static int[] encodeBaseN(final byte[] input, final int base) throws AccountAddressException {
@@ -1299,23 +1382,20 @@ public final class AccountAddress {
     return bech32mChecksum(convertToBase32(canonical));
   }
 
-  private static final class I105SentinelPayload {
+  private static final class I105Decoded {
     private final int discriminant;
-    private final String payload;
+    private final byte[] canonical;
 
-    private I105SentinelPayload(final int discriminant, final String payload) {
+    private I105Decoded(final int discriminant, final byte[] canonical) {
       this.discriminant = discriminant;
-      this.payload = payload;
+      this.canonical = canonical;
     }
   }
 
   private static void ensureCanonicalI105Literal(
-      final String literal, final AccountAddress address) throws AccountAddressException {
-    final Integer discriminant = detectI105Discriminant(literal);
-    if (discriminant == null) {
-      return;
-    }
-    final String canonical = address.toI105(discriminant.intValue());
+      final String literal, final int discriminant, final AccountAddress address)
+      throws AccountAddressException {
+    final String canonical = address.toI105(discriminant);
     if (!canonical.equals(literal)) {
       throw new AccountAddressException(
           AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,

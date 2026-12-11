@@ -5,7 +5,7 @@ use crate::{
     blocking,
     client::{
         WireFormatPreference,
-        capability_test_support::AsyncOnlyTransport,
+        capability_test_support::{AsyncOnlyTransport, multisig_member_context},
         evidence_http_tests::{base_url, client_with_base_url},
     },
     http::{Response as HttpResponse, TransportRequest},
@@ -236,6 +236,16 @@ async fn rejects_invalid_request_and_witness_before_transport() {
         builder
             .build()
             .unwrap()
+            .account_client()
+            .unwrap()
+            .kagemusha()
+            .enrollment(&request(Action::PreKey))
+            .await,
+        Err(Error::InvalidRequest { operation: OP, .. })
+    ));
+    // A multisig member key is not the account's own single key.
+    assert!(matches!(
+        multisig_member_context(&client)
             .account_client()
             .unwrap()
             .kagemusha()

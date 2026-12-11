@@ -1,6 +1,6 @@
 //! Taira-shaped local-node fail-closed coverage for the disabled ZK-ACE
 //! privacy-transfer candidate.
-#![cfg(feature = "zk-stark")]
+#![cfg(feature = "stark-network-tests")]
 use eyre::{Result, WrapErr as _, ensure, eyre};
 use integration_tests::sandbox;
 use iroha::{
@@ -9,9 +9,10 @@ use iroha::{
         asset::AssetBalanceScope,
         prelude::{AssetDefinitionId, QueryBuilderExt},
         privacy::{
-            PRIVACY_ZK_ACE_POLICY_INITIAL_EPOCH_V1, PrivacyCompiledProfileResultV1,
+            PRIVACY_ZK_ACE_POLICY_INITIAL_EPOCH_V1, PrivacyCapabilityReadinessV1,
+            PrivacyCapabilityUnavailableReasonV1, PrivacyCompiledProfileResultV1,
             PrivacyCompiledProfileUnavailableReasonV1, PrivacyPolicyDigestV1, PrivacyPolicyIdV1,
-            PrivacyProtocolIdV1, PrivacyZkAcePolicyLifecycleV1, PrivacyZkAcePolicyRecordV1,
+            PrivacyRuntimeProtocolIdV1, PrivacyZkAcePolicyLifecycleV1, PrivacyZkAcePolicyRecordV1,
         },
         query::block::prelude::FindBlocks,
         transaction::FeePaymentIntent,
@@ -35,25 +36,10 @@ use zk_ace_prover::{
 };
 
 const TEST_NAME: &str = "zk_ace_privacy_transfer_fails_closed_taira_localnet";
-const PROTOCOL: PrivacyProtocolIdV1 = PrivacyProtocolIdV1::ZkAcePqAuthorizationV1;
+const PROTOCOL: PrivacyRuntimeProtocolIdV1 = PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1;
 
 fn no_fee() -> FeePaymentIntent {
     FeePaymentIntent::authority(Vec::new(), None)
-}
-
-fn require_test_network_feature(feature: &str) -> Result<()> {
-    let enabled = std::env::var("TEST_NETWORK_IROHAD_FEATURES")
-        .ok()
-        .is_some_and(|value| {
-            value
-                .split([',', ' ', '\t', '\n'])
-                .any(|item| item.trim() == feature)
-        });
-    ensure!(
-        enabled,
-        "{TEST_NAME}: TEST_NETWORK_IROHAD_FEATURES must include `{feature}`"
-    );
-    Ok(())
 }
 
 fn asset_definition_id() -> AssetDefinitionId {
@@ -106,7 +92,6 @@ fn policy(witness: &ZkAcePrivacyWitnessV1) -> PrivacyZkAcePolicyRecordV1 {
 
 #[test]
 fn zk_ace_privacy_transfer_fails_closed_taira_localnet() -> Result<()> {
-    require_test_network_feature("zk-stark")?;
     init_instruction_registry();
 
     ensure!(
@@ -151,10 +136,21 @@ fn zk_ace_privacy_transfer_fails_closed_taira_localnet() -> Result<()> {
         "network exposed an unexpected ZK-ACE compiled profile: {:?}",
         row.compiled_profile
     );
+    // Capabilities expose actual implementation readiness, not a separate activation
+    // record. An unavailable engine must remain unusable under ordinary resource policy.
     ensure!(
-        row.policy.is_none(),
-        "unavailable ZK-ACE unexpectedly has a committed policy: {:?}",
-        row.policy
+        row.readiness
+            == PrivacyCapabilityReadinessV1::Unavailable(
+                PrivacyCapabilityUnavailableReasonV1::CompiledProfile(
+                    PrivacyCompiledProfileUnavailableReasonV1::EngineUnavailable,
+                ),
+            ),
+        "unavailable ZK-ACE has unexpected network readiness: {:?}",
+        row.readiness
+    );
+    ensure!(
+        !row.is_network_available() && row.effective_protocol_limits_v1().is_none(),
+        "unavailable ZK-ACE unexpectedly admits network use or effective limits"
     );
 
     let witness = witness(0x11);

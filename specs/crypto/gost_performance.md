@@ -12,12 +12,21 @@ make gost-dudect                    # run the constant-time timing guard
 ./scripts/update_gost_baseline.sh   # bench + rebaseline helper
 ```
 
-Behind the scenes both targets call `scripts/gost_bench.sh`, which:
+The `scripts/gost_bench.sh` script runs the combined benchmark in three steps.
 
-1. Executes `cargo bench -p iroha_crypto --bench gost_sign --features gost -- --noplot`.
+1. Executes `cargo bench -p iroha_crypto --bench gost_sign --features gost -- sign_verify/sign_verify/ --noplot`.
 2. Runs `gost_perf_check` against `target/criterion`, verifying medians against the
    checked-in baseline (`crates/iroha_crypto/benches/gost_perf_baseline.json`).
 3. Injects the Markdown summary into `$GITHUB_STEP_SUMMARY` when available.
+
+The same harness can time signing and verification separately. The verification case reuses a signature prepared before the timed loop. To measure all five GOST curves for one operation, run either command.
+
+```bash
+cargo bench -p iroha_crypto --bench gost_sign --features gost -- 'sign_verify/sign/gost' --noplot
+cargo bench -p iroha_crypto --bench gost_sign --features gost -- 'sign_verify/verify/gost' --noplot
+```
+
+Use `sign_verify/verify/gost512` as the Criterion filter to time the two 512-bit sets separately. For comparisons of the signed-digit scan, reuse the same public keys, messages and signatures on both revisions. Digit weights vary with the input. Include valid keys equal to the generator and its negative when measuring stack use, since they exercise the tangent and inverse-point cases.
 
 To refresh the baseline after approving a regression/improvement, run:
 

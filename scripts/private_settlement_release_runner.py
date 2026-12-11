@@ -133,7 +133,7 @@ COMMON_RESPONSE_FIELDS = {
     "configuration_sha256",
     "participants",
     "passed",
-    "mandatory_signed_rs16_da",
+    "mandatory_signed_rs16_da_rbc",
     "signed_rs16_da_observations",
     "authenticated_private_settlement_route_control",
     "process_inventory",
@@ -165,15 +165,198 @@ LEAKAGE_ARTIFACT_FIELDS = {
     "source_count",
 }
 LEAKAGE_BLOCK_WIRE_MAGIC_V1 = b"APSBLK1\0"
-LEAKAGE_ARTIFACT_FRAME_DOMAIN_V1 = b"iroha:aps-leakage-artifact:v1\0"
-LEAKAGE_RESTRICTED_SOURCE_DOMAIN_V1 = b"APSRAW1\0"
+LEAKAGE_ARTIFACT_FRAME_DOMAIN_V2 = b"iroha:aps-leakage-artifact:v2\0"
+LEAKAGE_RESTRICTED_SOURCE_DOMAIN_V2 = b"APSRAW2\0"
+LEAKAGE_STORAGE_INVENTORY_VERSION = 2
+# Public digest frame kind of each validator storage group.
+LEAKAGE_STORAGE_GROUP_KINDS: Mapping[str, str] = {
+    "kura_artifact": "kura",
+    "merge_artifact": "merge",
+    "snapshot_artifact": "snapshot",
+}
+# The harness's declared validator storage components (`LEAKAGE_STORAGE_COMPONENTS_V2`):
+# id, storage root, path pattern, archive group, class and requirement. Patterns use the
+# tokens {hex64} (64 lowercase hex digits), {chunkhex} (one to three lowercase hex digits,
+# the tiered writer's `MANIFEST_CHUNK_MAX_DIGITS`), {dec20} (20 digits of a u64), {dec} (a
+# u64 in canonical decimal) and {segment} (one of LEAKAGE_TIERED_SEGMENT_DIRS); `@file`
+# names a file root itself and `@file<suffix>` its companion. Each validator's storage
+# inventory is replayed against this table.
+LEAKAGE_STORAGE_COMPONENTS: tuple[tuple[str, str, str, str, str, str], ...] = (
+    ("kura_store_lock", "kura", ".kura.lock", "kura_artifact", "marker", "optional"),
+    ("canonical_block_data", "kura", "blocks/canonical/blocks.data", "merge_artifact", "content", "exported"),
+    ("canonical_block_index", "kura", "blocks/canonical/blocks.index", "merge_artifact", "content", "present"),
+    ("canonical_block_hashes", "kura", "blocks/canonical/blocks.hashes", "merge_artifact", "content", "present"),
+    ("canonical_block_count", "kura", "blocks/canonical/blocks.count.norito", "merge_artifact", "content", "present"),
+    ("canonical_da_block", "kura", "blocks/canonical/da_blocks/{dec20}.norito", "merge_artifact", "content", "optional"),
+    ("lane_block_data", "kura", "blocks/instances/{hex64}/blocks.data", "merge_artifact", "content", "present"),
+    ("lane_block_index", "kura", "blocks/instances/{hex64}/blocks.index", "merge_artifact", "content", "present"),
+    ("lane_block_hashes", "kura", "blocks/instances/{hex64}/blocks.hashes", "merge_artifact", "content", "present"),
+    ("lane_block_count", "kura", "blocks/instances/{hex64}/blocks.count.norito", "merge_artifact", "content", "present"),
+    ("lane_block_incarnation", "kura", "blocks/instances/{hex64}/.lane-incarnation.norito", "merge_artifact", "content", "present"),
+    ("lane_da_block", "kura", "blocks/instances/{hex64}/da_blocks/{dec20}.norito", "merge_artifact", "content", "optional"),
+    ("lane_frame", "kura", "lanes/{hex64}/{dec20}.frame", "merge_artifact", "content", "exported"),
+    ("lane_frame_custody_lock", "kura", "lanes/{hex64}/.custody.lock", "merge_artifact", "marker", "optional"),
+    ("da_shard_cursor_journal", "kura", "da-shard-cursors.norito", "kura_artifact", "content", "present"),
+    ("lane_geometry_journal", "kura", "lane_geometry_journal.norito", "kura_artifact", "content", "present"),
+    ("query_index_status", "kura", "query-index-status.norito", "kura_artifact", "content", "present"),
+    ("native_context", "kura", "native-contexts/{dec20}-{hex64}.nrt", "kura_artifact", "content", "exported"),
+    ("native_context_piece", "kura", "native-contexts/piece-{hex64}.ncs", "kura_artifact", "content", "optional"),
+    ("fastpq_artifact", "kura", "fastpq_artifacts_v1/{dec20}-{hex64}.fqs", "kura_artifact", "content", "optional"),
+    ("private_settlement_sidecar_record", "kura", "private-settlement-sidecars-v1/{hex64}.aps1", "kura_artifact", "content", "committee_exported"),
+    ("private_settlement_sidecar_inventory", "kura", "private-settlement-sidecars-v1/.inventory/{dec}", "kura_artifact", "content", "optional"),
+    ("private_settlement_sidecar_inventory_size", "kura", "private-settlement-sidecars-v1/.inventory-size", "kura_artifact", "content", "present"),
+    ("private_settlement_sidecar_writer_lock", "kura", "private-settlement-sidecars-v1/.staging/.writer.lock", "kura_artifact", "marker", "optional"),
+    ("snapshot_current_pointer", "snapshot", "current", "snapshot_artifact", "content", "exported"),
+    ("snapshot_generation", "snapshot", "generations/{hex64}/snapshot.data", "snapshot_artifact", "content", "exported"),
+    ("snapshot_generation", "snapshot", "generations/{hex64}/snapshot.sha256", "snapshot_artifact", "content", "exported"),
+    ("snapshot_generation", "snapshot", "generations/{hex64}/snapshot.sig", "snapshot_artifact", "content", "exported"),
+    ("snapshot_generation", "snapshot", "generations/{hex64}/snapshot.fast.norito", "snapshot_artifact", "content", "exported"),
+    ("snapshot_generation", "snapshot", "generations/{hex64}/snapshot.merkle.json", "snapshot_artifact", "content", "exported"),
+    ("snapshot_checkpoint", "snapshot", "checkpoints/{dec}-{dec}/snapshot.data", "snapshot_artifact", "content", "optional"),
+    ("snapshot_checkpoint", "snapshot", "checkpoints/{dec}-{dec}/snapshot.sha256", "snapshot_artifact", "content", "optional"),
+    ("snapshot_checkpoint", "snapshot", "checkpoints/{dec}-{dec}/snapshot.sig", "snapshot_artifact", "content", "optional"),
+    ("snapshot_checkpoint", "snapshot", "checkpoints/{dec}-{dec}/snapshot.fast.norito", "snapshot_artifact", "content", "optional"),
+    ("snapshot_checkpoint", "snapshot", "checkpoints/{dec}-{dec}/snapshot.merkle.json", "snapshot_artifact", "content", "optional"),
+    ("tiered_state_cold_manifest", "tiered_state_cold", "{dec20}/manifest.json", "kura_artifact", "content", "present"),
+    ("tiered_state_cold_manifest_chunk", "tiered_state_cold", "{dec20}/manifest/{chunkhex}.json", "kura_artifact", "content", "optional"),
+    ("tiered_state_cold_payload", "tiered_state_cold", "{dec20}/{segment}/{dec}-{hex64}.bin", "kura_artifact", "content", "optional"),
+    ("sccp_keeper_key", "sccp_keeper_key", "keeper.key", "kura_artifact", "secret", "optional"),
+    ("soracloud_runtime_snapshot", "soracloud_runtime", "runtime_snapshot.json", "kura_artifact", "content", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "pdp-provider/pdp-provider-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "potr-receipts/potr-receipts-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "proof-outcome-forwarder/proof-outcome-forwarder-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "repair-transaction-forwarder/repair-transaction-forwarder-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "orderbook-transaction-forwarder/orderbook-transaction-forwarder-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "reserve-transaction-forwarder/reserve-transaction-forwarder-state.lock", "kura_artifact", "marker", "optional"),
+    ("sorafs_service_state_lock", "sorafs_storage", "appeal-finance-transaction-forwarder/appeal-finance-transaction-forwarder-state.lock", "kura_artifact", "marker", "optional"),
+    ("soranet_ticket_revocations", "soranet_ticket_revocations", "@file", "kura_artifact", "content", "optional"),
+    ("soranet_ticket_revocations_lock", "soranet_ticket_revocations", "@file.lock", "kura_artifact", "marker", "optional"),
+    ("da_replay_cursor_journal", "da_replay_cache", "replay_cursors.journal", "kura_artifact", "content", "present"),
+    ("sumeragi_record_store_id", "sumeragi_records", "store_id", "kura_artifact", "content", "present"),
+    ("sumeragi_safety_record", "sumeragi_records", "{hex64}/{hex64}.record", "kura_artifact", "content", "exported"),
+    ("sumeragi_installation_log", "sumeragi_installation_log", "@file", "kura_artifact", "content", "exported"),
+    ("sumeragi_body_custody_lock", "sumeragi_bodies", "bodies/{hex64}/.custody.lock", "kura_artifact", "marker", "present"),
+    ("sumeragi_body", "sumeragi_bodies", "bodies/{hex64}/{dec20}/{hex64}", "kura_artifact", "content", "optional"),
+)
+# The harness's storage roots (`LEAKAGE_STORAGE_ROOT_IDS_V2`): id, configuration key and kind.
+LEAKAGE_STORAGE_ROOTS: tuple[tuple[str, str, str], ...] = (
+    ("kura", "kura.store_dir", "directory"),
+    ("snapshot", "snapshot.store_dir", "directory"),
+    ("tiered_state_cold", "tiered_state.cold_store_root", "directory"),
+    ("tiered_state_da", "tiered_state.da_store_root", "directory"),
+    ("streaming_sessions", "streaming.session_store_dir", "directory"),
+    ("soracloud_runtime", "soracloud_runtime.state_dir", "directory"),
+    ("soranet_ticket_revocations", "network.soranet_handshake.pow.revocation_store_path", "file"),
+    ("torii_data", "torii.data_dir", "directory"),
+    ("da_replay_cache", "torii.da_ingest.replay_cache_store_dir", "directory"),
+    ("da_manifests", "torii.da_ingest.manifest_store_dir", "directory"),
+    ("sorafs_storage", "sorafs.storage.data_dir", "directory"),
+    ("sorafs_por", "sorafs.por.state_dir", "directory"),
+    ("sorafs_pop_issuer", "sorafs.storage.pop_credentials.issuer_state_dir", "directory"),
+    ("sorafs_pop_wallet", "sorafs.storage.pop_credentials.wallet_state_dir", "directory"),
+    ("sorafs_moderation_checkpoint", "sorafs.storage.moderation_orchestrator.checkpoint_path", "file"),
+    ("sorafs_evidence_viewer_checkpoint", "sorafs.storage.evidence_viewer.checkpoint_path", "file"),
+    ("sorafs_reputation", "sorafs.storage.reputation_runtime.state_dir", "directory"),
+    ("sorafs_reserve_transparency", "sorafs.storage.reserve_transparency_runtime.state_dir", "directory"),
+    ("sorafs_hedging_billing", "sorafs.storage.hedging_billing_runtime.state_dir", "directory"),
+    ("bootle_lantern_issuer", "torii.privacy_bootle_lantern_issuer.state_dir", "directory"),
+    ("sumeragi_records", "sumeragi.records_dir", "directory"),
+    ("sumeragi_installation_log", "sumeragi.installation_log", "file"),
+    ("sumeragi_bodies", "derived:<kura.store_dir>-sumeragi-bodies", "directory"),
+    ("sccp_keeper_key", "sccp.keeper.key_dir", "directory"),
+)
+# The harness's tiered-state segment directories (`LEAKAGE_TIERED_SEGMENT_DIRS`, the tiered
+# writer's `tiered_segment_table!`).
+LEAKAGE_TIERED_SEGMENT_DIRS: tuple[str, ...] = (
+    "domains",
+    "accounts",
+    "account_rekey_records",
+    "account_recovery_policies",
+    "account_recovery_requests",
+    "asset_definitions",
+    "asset_definition_alias_bindings",
+    "assets",
+    "asset_metadata",
+    "axt_policies",
+    "axt_handle_counters",
+    "axt_asset_incarnations",
+    "asset_definition_direct_homes",
+    "axt_replay_ledger",
+    "axt_spend_nonce_ledger",
+    "axt_source_transfer_replay_ledger",
+    "axt_handle_budget_ledger",
+    "nfts",
+    "rwas",
+    "roles",
+    "account_permissions",
+    "account_roles",
+    "tx_sequences",
+    "verifying_keys",
+    "runtime_change_sets",
+    "privacy_protocol_policies",
+    "privacy_pgc_accounts",
+    "privacy_pgc_pool_invariants",
+    "privacy_nullifiers",
+    "privacy_commitments",
+    "privacy_roots",
+    "privacy_root_heads",
+    "kagemusha_wallet_ledger",
+    "private_settlement_governance",
+    "private_settlement_pools",
+    "private_settlement_roots",
+    "private_settlement_nullifiers",
+    "private_settlement_outputs",
+    "private_settlement_staged_locks",
+    "private_settlement_receipts",
+    "private_settlement_aborts",
+    "proofs",
+    "proof_tags",
+    "proofs_by_tag",
+    "contract_manifests",
+    "contract_code",
+    "contract_code_uploads",
+    "contract_code_upload_chunks",
+    "contract_instances",
+    "contract_subject_bindings",
+    "contract_alias_bindings",
+    "smart_contract_state",
+    "zk_assets",
+    "elections",
+    "ministry_agenda_proposals",
+    "governance_proposals",
+    "governance_referenda",
+    "governance_locks",
+    "governance_slashes",
+    "parliament_attempts",
+    "tle_key_sessions",
+    "tle_key_session_rosters",
+    "tle_key_session_lifecycles",
+    "tle_active_key_session",
+    "timed_ovn_evidence",
+    "validator_committee_transitions",
+    "global_beacon_dkg",
+    "global_beacon_key_sessions",
+    "global_beacon_active_session",
+    "global_beacon_latest_pulse",
+    "global_beacon_pulses",
+)
+LEAKAGE_SNAPSHOT_GENERATION_FILES = frozenset(
+    {
+        "snapshot.data",
+        "snapshot.fast.norito",
+        "snapshot.merkle.json",
+        "snapshot.sha256",
+        "snapshot.sig",
+    }
+)
+LEAKAGE_STORAGE_ARCHIVE_PATH = re.compile(r"([a-z_]{1,64})/peer-([0-9]{3})/([0-9]{6})")
 
 # The reviewed real-process harness lives at
-# ``scripts/private_settlement_real_process_harness.py`` and implements genuine
-# N=2,3,4,8,16 private/transparent-control benchmarks and the authenticated
-# real-process recovery campaign and N=3 secret-only leakage differential under
-# this contract. Leakage remains fail-closed when tcpdump, any source artifact,
-# or any independently replayed packet/message/record count channel is unavailable.
+# ``scripts/private_settlement_real_process_harness.py``. The one-shot driver
+# runs fault and single-variant leakage jobs under this contract. Benchmark jobs
+# use a retained session; the leakage audit compares variants. Leakage remains
+# fail-closed when tcpdump, any source artifact, or any independently replayed
+# packet/message/record count channel is unavailable.
 HARNESS_CONTRACT: Mapping[str, Any] = {
     "version": VERSION,
     "invocation_arguments": [
@@ -644,7 +827,9 @@ def build_configuration(
             "quorum": QUORUM,
         },
         "consensus": {
-            "mandatory_signed_rs16_da": True,
+            # Each value is signed into both Global and participant lane genesis.
+            "block_cadence_ms": {"benchmark": 1000, "fault": 4000, "leakage": 4000},
+            "mandatory_signed_rs16_da_rbc": True,
             "minimum_signed_rs16_da_observations_per_run": (
                 minimum_signed_rs16_da_observations(participants)
             ),
@@ -1107,7 +1292,7 @@ def create_plan(
                     "participants": participants,
                     "validators_per_dataspace": VALIDATORS_PER_DATASPACE,
                     "quorum": QUORUM,
-                    "mandatory_signed_rs16_da": True,
+                    "mandatory_signed_rs16_da_rbc": True,
                     **binding,
                 }
             )
@@ -1399,7 +1584,7 @@ def load_plan(path: Path) -> tuple[dict[str, Any], Path]:
                 "participants",
                 "validators_per_dataspace",
                 "quorum",
-                "mandatory_signed_rs16_da",
+                "mandatory_signed_rs16_da_rbc",
                 "path",
                 "sha256",
                 "bytes",
@@ -1410,7 +1595,7 @@ def load_plan(path: Path) -> tuple[dict[str, Any], Path]:
             record["participants"] not in PARTICIPANTS
             or record["validators_per_dataspace"] != VALIDATORS_PER_DATASPACE
             or record["quorum"] != QUORUM
-            or record["mandatory_signed_rs16_da"] is not True
+            or record["mandatory_signed_rs16_da_rbc"] is not True
         ):
             raise RunnerError(f"configuration[{index}] weakens the release topology")
         config_path = regular_file_under(
@@ -1567,8 +1752,8 @@ def validate_common_response(
         raise RunnerError("harness response does not bind the frozen request")
     require_true(record["passed"], "harness response.passed")
     require_true(
-        record["mandatory_signed_rs16_da"],
-        "harness response.mandatory_signed_rs16_da",
+        record["mandatory_signed_rs16_da_rbc"],
+        "harness response.mandatory_signed_rs16_da_rbc",
     )
     observations = bounded_integer(
         record["signed_rs16_da_observations"],
@@ -3428,7 +3613,7 @@ def materialize_fault_response(
         "run": run,
         "validators_per_dataspace": VALIDATORS_PER_DATASPACE,
         "quorum": QUORUM,
-        "mandatory_signed_rs16_da": True,
+        "mandatory_signed_rs16_da_rbc": True,
         "authenticated_private_settlement_route_control": True,
         "committee_validator_restarts": payload[
             "committee_validator_restarts"
@@ -3516,19 +3701,458 @@ def _derive_leakage_block_count(path: Path) -> int:
     return count
 
 
+def _leakage_storage_component_group(component: str) -> str | None:
+    """Archive group of one declared storage component, or None if undeclared."""
+
+    for candidate, _root, _pattern, group, _class, _requirement in LEAKAGE_STORAGE_COMPONENTS:
+        if candidate == component:
+            return group
+    return None
+
+
+def _leakage_storage_kind_group(kind: str) -> str:
+    for group, candidate in LEAKAGE_STORAGE_GROUP_KINDS.items():
+        if candidate == kind:
+            return group
+    raise RunnerError(f"unknown leakage storage frame kind {kind}")
+
+
+def _leakage_storage_archive_component(relative_path: str, surface: str) -> str:
+    """Component id of one archived storage file at `<component>/peer-<idx>/<ordinal>`."""
+
+    match = LEAKAGE_STORAGE_ARCHIVE_PATH.fullmatch(relative_path)
+    if match is None or _leakage_storage_component_group(match.group(1)) != surface:
+        raise RunnerError(
+            f"restricted {surface} source path is not a declared storage component path"
+        )
+    return match.group(1)
+
+
+U64_MAX = (1 << 64) - 1
+
+
+class _LeakageStoragePattern:
+    """One declared storage path pattern whose tokens hold only their writers' values."""
+
+    _TOKENS = {
+        "{hex64}": "[0-9a-f]{64}",
+        "{chunkhex}": "[0-9a-f]{1,3}",
+        "{dec20}": "[0-9]{20}",
+        "{dec}": "(?:0|[1-9][0-9]*)",
+        "{segment}": "(?:"
+        + "|".join(re.escape(name) for name in LEAKAGE_TIERED_SEGMENT_DIRS)
+        + ")",
+    }
+
+    def __init__(self, pattern: str) -> None:
+        self.numeric_groups: list[int] = []
+        self.digest_groups: list[int] = []
+        if pattern.startswith("@"):
+            self.expression = re.compile(re.escape(pattern))
+            return
+        expression = []
+        group = 0
+        for part in re.split(r"(\{[a-z0-9]+\})", pattern):
+            if part.startswith("{"):
+                if part not in self._TOKENS:
+                    raise RunnerError(f"storage pattern {pattern} has an unknown token")
+                group += 1
+                if part in ("{dec20}", "{dec}"):
+                    self.numeric_groups.append(group)
+                if part == "{hex64}":
+                    self.digest_groups.append(group)
+                expression.append(f"({self._TOKENS[part]})")
+            else:
+                expression.append(re.escape(part))
+        self.expression = re.compile("".join(expression))
+
+    def slots(self, path: str) -> tuple[str, tuple[str, ...]] | None:
+        """The path's skeleton and digest-slot values, or None if it does not match.
+
+        The skeleton keeps every literal part and every non-digest token's value; each
+        `{hex64}` slot becomes the placeholder `{hex64}` and its value is returned in order.
+        """
+
+        match = self.expression.fullmatch(path)
+        if match is None or any(
+            int(match.group(group)) > U64_MAX for group in self.numeric_groups
+        ):
+            return None
+        skeleton: list[str] = []
+        cursor = 0
+        for group in self.digest_groups:
+            start, end = match.span(group)
+            skeleton.extend((path[cursor:start], "{hex64}"))
+            cursor = end
+        skeleton.append(path[cursor:])
+        return "".join(skeleton), tuple(match.group(group) for group in self.digest_groups)
+
+    def fullmatch(self, path: str) -> bool:
+        return self.slots(path) is not None
+
+
+def _leakage_storage_pattern_regex(pattern: str) -> _LeakageStoragePattern:
+    """Matcher of one declared storage path pattern."""
+
+    return _LeakageStoragePattern(pattern)
+
+
+_LEAKAGE_STORAGE_PATTERNS_BY_ROOT: dict[str, list[tuple[str, _LeakageStoragePattern]]] = {}
+
+
+def leakage_storage_path_slots(
+    root: str, component: str, path: str
+) -> tuple[str, tuple[str, ...]] | None:
+    """Skeleton and digest-slot values of a path that classifies as exactly `component`.
+
+    Shared with the paired inventory-structure check
+    (`private_settlement_leakage_audit.storage_inventory_structure`), which compares the
+    writer-defined `{hex64}` slots only up to a consistent renaming. Returns None unless
+    exactly one declared pattern of `root` matches and it belongs to `component`.
+    """
+
+    if not _LEAKAGE_STORAGE_PATTERNS_BY_ROOT:
+        for candidate, candidate_root, pattern, *_rest in LEAKAGE_STORAGE_COMPONENTS:
+            _LEAKAGE_STORAGE_PATTERNS_BY_ROOT.setdefault(candidate_root, []).append(
+                (candidate, _leakage_storage_pattern_regex(pattern))
+            )
+    matches = [
+        (candidate, slots)
+        for candidate, expression in _LEAKAGE_STORAGE_PATTERNS_BY_ROOT.get(root, [])
+        if (slots := expression.slots(path)) is not None
+    ]
+    if len(matches) != 1 or matches[0][0] != component:
+        return None
+    return matches[0][1]
+
+
+def _leakage_tiered_payload_order_holds(path: str) -> bool:
+    """A reused cold payload keeps its writing snapshot's name, never a later one."""
+
+    snapshot, _segment, name = path.split("/")
+    return int(name.split("-", 1)[0]) <= int(snapshot)
+
+
+def _leakage_storage_root_path_canonical(path: str) -> bool:
+    """A displayed root path: relative to the daemon directory, or absolute, lexically normal."""
+
+    parts = path[1:].split("/") if path.startswith("/") else path.split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def _leakage_storage_file_companions(root_id: str) -> tuple[str, ...]:
+    """Companion suffixes a file root's declared components name, such as `.lock`."""
+
+    return tuple(
+        pattern[len("@file") :]
+        for _component, root, pattern, *_rest in LEAKAGE_STORAGE_COMPONENTS
+        if root == root_id and pattern.startswith("@file") and pattern != "@file"
+    )
+
+
+def _leakage_storage_owner(
+    roots: Sequence[tuple[str, str, str | None]], peer_path: str
+) -> tuple[str, str] | None:
+    """The harness's owner rule: a file root or companion, else the deepest directory root."""
+
+    for root_id, kind, path in roots:
+        if kind != "file" or path is None:
+            continue
+        if peer_path == path:
+            return root_id, "@file"
+        for suffix in _leakage_storage_file_companions(root_id):
+            if peer_path == path + suffix:
+                return root_id, f"@file{suffix}"
+    owners = [
+        (len(path.split("/")), root_id, path)
+        for root_id, kind, path in roots
+        if kind == "directory" and path is not None and peer_path.startswith(path + "/")
+    ]
+    if not owners:
+        return None
+    _depth, root_id, path = max(owners)
+    return root_id, peer_path[len(path) + 1 :]
+
+
+def _leakage_storage_peer_path(kind: str, root_path: str, path: str) -> str | None:
+    """The daemon-relative path of one file from its recorded root, kind and name."""
+
+    if kind == "file":
+        return root_path + path[len("@file") :] if path.startswith("@file") else None
+    return f"{root_path}/{path}"
+
+
+def _validate_leakage_storage_inventories(
+    archive: Path,
+    groups: Mapping[str, Mapping[str, Any]],
+    participants: int,
+    expected_peers: int,
+) -> dict[str, int]:
+    """Replay every validator's storage inventory against the declared components.
+
+    Each listed file must match exactly the component it names below a present root;
+    its disposition follows from its size and class; every mandatory component must be
+    present (or exported); the snapshot pointer must name a complete generation; and the
+    exported files of all validators must be exactly the retained storage-group rows,
+    byte for byte.
+    """
+
+    rows = groups["storage_inventory"]["rows"]
+    if expected_peers != (participants + 1) * VALIDATORS_PER_DATASPACE or [
+        row["relative_path"] for row in rows
+    ] != [f"peer-{index:03}.json" for index in range(expected_peers)]:
+        raise RunnerError("restricted storage inventory does not cover every validator")
+    committee = set(range(VALIDATORS_PER_DATASPACE, expected_peers))
+    components: dict[str, tuple[str, str, str]] = {}
+    patterns: list[tuple[str, str, _LeakageStoragePattern]] = []
+    for component, root, pattern, group, klass, requirement in LEAKAGE_STORAGE_COMPONENTS:
+        if components.setdefault(component, (group, klass, requirement)) != (
+            group,
+            klass,
+            requirement,
+        ):
+            raise RunnerError(f"storage component {component} is declared inconsistently")
+        patterns.append((component, root, _leakage_storage_pattern_regex(pattern)))
+    snapshot_rows = {
+        row["relative_path"]: row for row in groups["snapshot_artifact"]["rows"]
+    }
+    exported: dict[tuple[str, str], tuple[int, str]] = {}
+    totals = {"files": 0, "exported": 0, "empty": 0, "withheld_secret": 0}
+    for peer_index, row in enumerate(rows):
+        label = f"storage inventory peer {peer_index}"
+        try:
+            text = _read_restricted_archive_row(archive, row).decode("utf-8")
+        except UnicodeError as error:
+            raise RunnerError(f"{label} is not UTF-8") from error
+        document = exact_fields(
+            strict_json_loads(text, label),
+            {
+                "version",
+                "peer_index",
+                "participant_committee_member",
+                "roots",
+                "files",
+                "components",
+            },
+            label,
+        )
+        if (
+            bounded_integer(document["version"], 1, 1_000, f"{label}.version")
+            != LEAKAGE_STORAGE_INVENTORY_VERSION
+        ):
+            raise RunnerError(f"{label} has an unsupported version")
+        if bounded_integer(
+            document["peer_index"], 0, expected_peers - 1, f"{label}.peer_index"
+        ) != peer_index or document["participant_committee_member"] is not (
+            peer_index in committee
+        ):
+            raise RunnerError(f"{label} names the wrong validator or committee membership")
+        roots = document["roots"]
+        if not isinstance(roots, list) or len(roots) != len(LEAKAGE_STORAGE_ROOTS):
+            raise RunnerError(f"{label} does not list every storage root")
+        present_roots: set[str] = set()
+        root_paths: list[tuple[str, str, str | None]] = []
+        for (root_id, config_key, kind), item in zip(LEAKAGE_STORAGE_ROOTS, roots):
+            root = exact_fields(
+                item, {"id", "config_key", "kind", "path", "present"}, f"{label}.roots"
+            )
+            path = root["path"]
+            if (
+                (root["id"], root["config_key"], root["kind"]) != (root_id, config_key, kind)
+                or not isinstance(root["present"], bool)
+                or (
+                    path is not None
+                    and (
+                        not isinstance(path, str)
+                        or not path
+                        or not _leakage_storage_root_path_canonical(path)
+                    )
+                )
+                or (root["present"] and path is None)
+            ):
+                raise RunnerError(f"{label} storage root {root_id} is not canonical")
+            if root["present"]:
+                present_roots.add(root_id)
+            root_paths.append((root_id, kind, path))
+        resolved = [path for _root_id, _kind, path in root_paths if path is not None]
+        if len(set(resolved)) != len(resolved):
+            raise RunnerError(f"{label} storage roots resolve to the same path")
+        root_entries = {root_id: (kind, path) for root_id, kind, path in root_paths}
+        files = document["files"]
+        if not isinstance(files, list) or not files or len(files) > MAX_OBSERVATION_COUNT:
+            raise RunnerError(f"{label} file list is empty or outside its bound")
+        seen: set[tuple[str, str]] = set()
+        ordinals: dict[str, int] = {}
+        counts = {component: [0, 0] for component in components}
+        generations: dict[str, set[str]] = {}
+        pointer_path: str | None = None
+        previous_order: tuple[str, ...] | None = None
+        for file_index, item in enumerate(files):
+            file_label = f"{label}.files[{file_index}]"
+            file = exact_fields(
+                item,
+                {
+                    "root",
+                    "path",
+                    "peer_path",
+                    "component",
+                    "group",
+                    "class",
+                    "disposition",
+                    "bytes",
+                    "sha256",
+                    "archive_path",
+                },
+                file_label,
+            )
+            component = file["component"]
+            if component not in components or not isinstance(file["path"], str):
+                raise RunnerError(f"{file_label} names an undeclared storage component")
+            group, klass, _requirement = components[component]
+            matches = [
+                candidate
+                for candidate, root, expression in patterns
+                if root == file["root"] and expression.fullmatch(file["path"])
+            ]
+            if matches != [component] or (
+                component == "tiered_state_cold_payload"
+                and not _leakage_tiered_payload_order_holds(file["path"])
+            ):
+                raise RunnerError(f"{file_label} path does not classify as {component}")
+            if file["root"] not in present_roots:
+                raise RunnerError(f"{file_label} lies below an absent storage root")
+            if (file["group"], file["class"]) != (group, klass) or not (
+                isinstance(file["peer_path"], str) and file["peer_path"]
+            ):
+                raise RunnerError(f"{file_label} misstates its component")
+            root_kind, root_path = root_entries[file["root"]]
+            if (
+                root_path is None
+                or file["peer_path"] != _leakage_storage_peer_path(root_kind, root_path, file["path"])
+                or _leakage_storage_owner(root_paths, file["peer_path"])
+                != (file["root"], file["path"])
+            ):
+                raise RunnerError(f"{file_label} peer path does not follow from its root")
+            identity = (file["root"], file["path"])
+            if identity in seen:
+                raise RunnerError(f"{file_label} is listed twice")
+            seen.add(identity)
+            order = tuple(file["peer_path"].split("/"))
+            if previous_order is not None and order <= previous_order:
+                raise RunnerError(f"{file_label} is out of canonical path order")
+            previous_order = order
+            size = bounded_integer(
+                file["bytes"], 0, leakage_audit.DEFAULT_MAX_FILE_BYTES, f"{file_label}.bytes"
+            )
+            counts[component][0] += 1
+            if size == 0:
+                disposition = "empty"
+            elif klass == "secret":
+                disposition = "withheld_secret"
+            else:
+                disposition = "exported"
+            if file["disposition"] != disposition:
+                raise RunnerError(f"{file_label} has a false disposition")
+            totals["files"] += 1
+            totals[disposition] += 1
+            if disposition == "exported":
+                ordinal = ordinals.get(component, 0)
+                ordinals[component] = ordinal + 1
+                archive_path = f"{component}/peer-{peer_index:03}/{ordinal:06}"
+                if (
+                    file["archive_path"] != archive_path
+                    or not isinstance(file["sha256"], str)
+                    or SHA256.fullmatch(file["sha256"]) is None
+                ):
+                    raise RunnerError(f"{file_label} has a false archive binding")
+                exported[(group, archive_path)] = (size, file["sha256"])
+                counts[component][1] += 1
+            elif file["archive_path"] is not None or file["sha256"] is not None:
+                raise RunnerError(f"{file_label} binds an empty or secret file")
+            if component == "snapshot_generation":
+                if size == 0:
+                    raise RunnerError(f"{file_label} is an empty snapshot artifact")
+                _generations, generation, name = file["path"].split("/")
+                generations.setdefault(generation, set()).add(name)
+            if component == "snapshot_current_pointer" and disposition == "exported":
+                pointer_path = file["archive_path"]
+        component_rows = document["components"]
+        if not isinstance(component_rows, list) or len(component_rows) != len(components):
+            raise RunnerError(f"{label} does not list every storage component")
+        for component, item in zip(components, component_rows):
+            group, klass, requirement = components[component]
+            files_count, exported_count = counts[component]
+            entry = exact_fields(
+                item,
+                {"id", "group", "class", "requirement", "files", "exported"},
+                f"{label}.components",
+            )
+            if any(
+                isinstance(entry[count], bool) or not isinstance(entry[count], int)
+                for count in ("files", "exported")
+            ) or entry != {
+                "id": component,
+                "group": group,
+                "class": klass,
+                "requirement": requirement,
+                "files": files_count,
+                "exported": exported_count,
+            }:
+                raise RunnerError(f"{label} component {component} summary is false")
+            satisfied = {
+                "optional": True,
+                "present": files_count > 0,
+                "exported": exported_count > 0,
+                "committee_exported": peer_index not in committee or exported_count > 0,
+            }[requirement]
+            if not satisfied:
+                raise RunnerError(
+                    f"{label} lacks the mandatory storage component {component}"
+                )
+        if (
+            not generations
+            or any(names != LEAKAGE_SNAPSHOT_GENERATION_FILES for names in generations.values())
+            or pointer_path is None
+            or pointer_path not in snapshot_rows
+        ):
+            raise RunnerError(f"{label} snapshot store is incomplete")
+        try:
+            pointer = _read_restricted_archive_row(archive, snapshot_rows[pointer_path]).decode(
+                "ascii"
+            )
+        except UnicodeError as error:
+            raise RunnerError(f"{label} snapshot pointer is not ASCII") from error
+        if (
+            not pointer.endswith("\n")
+            or SHA256.fullmatch(pointer[:-1]) is None
+            or pointer[:-1] not in generations
+        ):
+            raise RunnerError(f"{label} snapshot pointer names no retained generation")
+    retained = {
+        (surface, row["relative_path"]): (row["source_bytes"], row["source_sha256"])
+        for surface in LEAKAGE_STORAGE_GROUP_KINDS
+        for row in groups[surface]["rows"]
+    }
+    if retained != exported:
+        raise RunnerError(
+            "restricted storage groups differ from the validators' storage inventories"
+        )
+    return totals
+
+
 def _validate_leakage_digest_derivative(
     path: Path, expected_kind: str
 ) -> tuple[int, int, list[dict[str, Any]]]:
-    """Validate a Kura/merge/checkpoint artifact contains digests, never raw bytes."""
+    """Validate a storage group's public frame holds component ids and digests only."""
 
     descriptor, metadata = _open_regular_nofollow(path)
     try:
         with os.fdopen(descriptor, "rb") as stream:
             if _read_exact_stream(
                 stream,
-                len(LEAKAGE_ARTIFACT_FRAME_DOMAIN_V1),
+                len(LEAKAGE_ARTIFACT_FRAME_DOMAIN_V2),
                 "leakage digest derivative",
-            ) != LEAKAGE_ARTIFACT_FRAME_DOMAIN_V1:
+            ) != LEAKAGE_ARTIFACT_FRAME_DOMAIN_V2:
                 raise RunnerError("leakage digest derivative has the wrong domain")
             kind_length = struct.unpack(
                 "<H", _read_exact_stream(stream, 2, "leakage derivative kind length")
@@ -3555,6 +4179,32 @@ def _validate_leakage_digest_derivative(
                     "<I",
                     _read_exact_stream(stream, 4, f"leakage derivative[{index}] ordinal"),
                 )[0]
+                component_length = struct.unpack(
+                    "<H",
+                    _read_exact_stream(
+                        stream, 2, f"leakage derivative[{index}] component length"
+                    ),
+                )[0]
+                if component_length == 0 or component_length > 64:
+                    raise RunnerError(
+                        "leakage digest derivative component is outside its bound"
+                    )
+                try:
+                    component = _read_exact_stream(
+                        stream,
+                        component_length,
+                        f"leakage derivative[{index}] component",
+                    ).decode("ascii")
+                except UnicodeError as error:
+                    raise RunnerError(
+                        "leakage digest derivative component is not ASCII"
+                    ) from error
+                if _leakage_storage_component_group(component) != _leakage_storage_kind_group(
+                    expected_kind
+                ):
+                    raise RunnerError(
+                        "leakage digest derivative row names a component outside its group"
+                    )
                 path_digest = _read_exact_stream(
                     stream, 32, f"leakage derivative[{index}] path digest"
                 )
@@ -3577,6 +4227,7 @@ def _validate_leakage_digest_derivative(
                     raise RunnerError("leakage derivative source total exceeds its bound")
                 rows.append(
                     {
+                        "component": component,
                         "path_sha256": path_digest.hex(),
                         "source_bytes": source_bytes,
                         "source_sha256": source_digest.hex(),
@@ -3609,9 +4260,9 @@ def _validate_restricted_leakage_source_archive(
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
             if _read_exact_stream(
                 stream,
-                len(LEAKAGE_RESTRICTED_SOURCE_DOMAIN_V1),
+                len(LEAKAGE_RESTRICTED_SOURCE_DOMAIN_V2),
                 "restricted leakage source domain",
-            ) != LEAKAGE_RESTRICTED_SOURCE_DOMAIN_V1:
+            ) != LEAKAGE_RESTRICTED_SOURCE_DOMAIN_V2:
                 raise RunnerError("restricted leakage source archive has the wrong domain")
             count = struct.unpack(
                 "<I", _read_exact_stream(stream, 4, "restricted source count")
@@ -4326,14 +4977,151 @@ def derive_leakage_nonpacket_counts(evidence_dir: Path) -> dict[str, int]:
     }
 
 
-def _validate_retained_nonpacket_source_rows(
-    evidence_dir: Path,
-    archive: Path,
-    groups: Mapping[str, Mapping[str, Any]],
-) -> None:
-    """Bind every public source-digest row to exact retained source bytes."""
+LEAKAGE_CARRIER_SHAPE_VERSION = 2
+LEAKAGE_CARRIER_SHAPE_FIELDS = (
+    "version",
+    "block_transaction_count",
+    "carrier_transaction_ordinal",
+    "transaction_encoded_bytes",
+    "instruction_encoded_bytes",
+    "bundle",
+)
+LEAKAGE_CARRIER_SHAPE_LEG_FIELDS = (
+    "delta_encoded_bytes",
+    "nullifier_slots",
+    "output_commitment_slots",
+    "encrypted_output_encoded_bytes",
+    "prepare_encoded_bytes",
+    "commit_encoded_bytes",
+    "prepare_signers",
+    "commit_signers",
+)
 
+
+def validate_leakage_carrier_shape_record(raw: bytes, participants: int) -> dict[str, Any]:
+    """Validate one restricted carrier-shape record's exact typed layout and return it.
+
+    Shared with the paired structure check (`private_settlement_leakage_audit`), so a
+    stand-alone pair comparison applies exactly this layout to each side.
+    """
+
+    label = "carrier shape"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError as error:
+        raise RunnerError(f"{label} is not UTF-8") from error
+    document = exact_fields(
+        strict_json_loads(text, label), set(LEAKAGE_CARRIER_SHAPE_FIELDS), label
+    )
+    if bounded_integer(document["version"], 1, 1_000, f"{label}.version") != (
+        LEAKAGE_CARRIER_SHAPE_VERSION
+    ):
+        raise RunnerError(f"{label} has an unsupported version")
+    bound = leakage_audit.DEFAULT_MAX_FILE_BYTES
+    transactions = bounded_integer(
+        document["block_transaction_count"], 1, MAX_OBSERVATION_COUNT, f"{label}.block_transaction_count"
+    )
+    # The carrier's position among the block's external entrypoints, which are the
+    # transactions of the public block wire in order.
+    bounded_integer(
+        document["carrier_transaction_ordinal"],
+        0,
+        transactions - 1,
+        f"{label}.carrier_transaction_ordinal",
+    )
+    bounded_integer(document["transaction_encoded_bytes"], 1, bound, f"{label}.transaction_encoded_bytes")
+    instructions = document["instruction_encoded_bytes"]
+    if not isinstance(instructions, list) or len(instructions) != 1:
+        raise RunnerError(f"{label} must describe exactly the one carrier instruction")
+    bounded_integer(instructions[0], 1, bound, f"{label}.instruction_encoded_bytes[0]")
+    bundle = exact_fields(
+        document["bundle"],
+        {"encoded_bytes", "manifest_encoded_bytes", "authority_catalog_encoded_bytes", "legs"},
+        f"{label}.bundle",
+    )
+    for field in ("encoded_bytes", "manifest_encoded_bytes", "authority_catalog_encoded_bytes"):
+        bounded_integer(bundle[field], 1, bound, f"{label}.bundle.{field}")
+    legs = bundle["legs"]
+    if not isinstance(legs, list) or len(legs) != participants:
+        raise RunnerError(f"{label} does not describe every participant leg")
+    for index, item in enumerate(legs):
+        leg_label = f"{label}.bundle.legs[{index}]"
+        leg = exact_fields(item, set(LEAKAGE_CARRIER_SHAPE_LEG_FIELDS), leg_label)
+        for field in (
+            "delta_encoded_bytes",
+            "prepare_encoded_bytes",
+            "commit_encoded_bytes",
+        ):
+            bounded_integer(leg[field], 1, bound, f"{leg_label}.{field}")
+        for field in ("nullifier_slots", "output_commitment_slots"):
+            bounded_integer(leg[field], 0, MAX_OBSERVATION_COUNT, f"{leg_label}.{field}")
+        for field in ("prepare_signers", "commit_signers"):
+            bounded_integer(leg[field], 1, 4, f"{leg_label}.{field}")
+        outputs = leg["encrypted_output_encoded_bytes"]
+        if not isinstance(outputs, list) or len(outputs) != leg["output_commitment_slots"]:
+            raise RunnerError(f"{leg_label} encrypted outputs do not follow its output slots")
+        for position, size in enumerate(outputs):
+            bounded_integer(size, 1, bound, f"{leg_label}.encrypted_output_encoded_bytes[{position}]")
+    return document
+
+
+def _validate_leakage_carrier_shape(
+    archive: Path, rows: Sequence[Mapping[str, Any]], participants: int
+) -> dict[str, Any]:
+    """Validate the restricted carrier-shape record (decision 2(i)) and return it."""
+
+    if [row["relative_path"] for row in rows] != ["carrier-shape.json"]:
+        raise RunnerError("restricted carrier shape path is non-canonical")
+    return validate_leakage_carrier_shape_record(
+        _read_restricted_archive_row(archive, rows[0]), participants
+    )
+
+
+def validate_leakage_structure_side(evidence_dir: Path) -> dict[str, Any]:
+    """Validate one side's inputs to the paired structure checks; return its carrier record.
+
+    Shared with `private_settlement_leakage_audit.compare_paired_structure`, which reports
+    no paired check before both sides pass: the retained archive must replay, hold the one
+    canonical carrier-shape record, the one retained carrier block that the public block
+    wire equals, and every validator's storage inventory, and each inventory must replay
+    against the declared components and the retained storage rows.
+    """
+
+    archive = regular_file_under(
+        evidence_dir,
+        PurePosixPath(SURFACE_FILES["restricted_audit_source"]),
+        "restricted leakage source archive",
+    )
+    groups = _validate_restricted_leakage_source_archive(archive)
+    required = {
+        "storage_inventory",
+        "carrier_shape",
+        "block_wire_capture",
+        *LEAKAGE_STORAGE_GROUP_KINDS,
+    }
+    if not required <= set(groups):
+        raise RunnerError(
+            "restricted leakage source archive lacks a structure source: "
+            + ", ".join(sorted(required - set(groups)))
+        )
+    _validate_retained_block_wire(evidence_dir, groups)
     peer_count = (PRIMARY_PARTICIPANTS + 1) * VALIDATORS_PER_DATASPACE
+    carrier = _validate_leakage_carrier_shape(
+        archive, groups["carrier_shape"]["rows"], PRIMARY_PARTICIPANTS
+    )
+    _validate_leakage_storage_inventories(archive, groups, PRIMARY_PARTICIPANTS, peer_count)
+    return carrier
+
+
+def _validate_retained_block_wire(
+    evidence_dir: Path, groups: Mapping[str, Mapping[str, Any]]
+) -> None:
+    """Bind the public block wire to the one canonical retained carrier block row.
+
+    The replayed archive row carries its source length and SHA-256; the public copy must
+    equal both, so neither a different retained row nor a stale public copy passes.
+    """
+
     block_path = regular_file_under(
         evidence_dir,
         PurePosixPath(SURFACE_FILES["block_wire_capture"]),
@@ -4348,6 +5136,17 @@ def _validate_retained_nonpacket_source_rows(
         or block_rows[0]["source_bytes"] != block_binding["bytes"]
     ):
         raise RunnerError("public block-wire artifact differs from its retained raw source")
+
+
+def _validate_retained_nonpacket_source_rows(
+    evidence_dir: Path,
+    archive: Path,
+    groups: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Bind every public source-digest row to exact retained source bytes."""
+
+    peer_count = (PRIMARY_PARTICIPANTS + 1) * VALIDATORS_PER_DATASPACE
+    _validate_retained_block_wire(evidence_dir, groups)
     specifications = {
         "event_capture": (
             "leakage events",
@@ -4678,11 +5477,7 @@ def validate_leakage_response(
             or row["source_count"] != 1
         ):
             raise RunnerError("retained raw packet capture has a false provenance binding")
-        derivative_kind = {
-            "kura_artifact": "kura",
-            "merge_artifact": "merge",
-            "snapshot_artifact": "snapshot",
-        }.get(surface)
+        derivative_kind = LEAKAGE_STORAGE_GROUP_KINDS.get(surface)
         if derivative_kind is not None:
             source_count, source_bytes, rows = _validate_leakage_digest_derivative(
                 source, derivative_kind
@@ -4715,8 +5510,9 @@ def validate_leakage_response(
         "snapshot_artifact",
         "telemetry_capture",
         "coordinator_log",
-        "confidential_da",
+        "storage_inventory",
         "atomicity_observation",
+        "carrier_shape",
     }
     if set(restricted_groups) != required_restricted_groups:
         raise RunnerError("restricted leakage source archive has an incomplete source inventory")
@@ -4751,6 +5547,17 @@ def validate_leakage_response(
     )
     if replayed_atomicity_checks != payload["continuous_atomicity_checks"]:
         raise RunnerError("atomicity check count is not backed by retained observations")
+    _validate_leakage_storage_inventories(
+        restricted_source,
+        restricted_groups,
+        PRIMARY_PARTICIPANTS,
+        peer_count,
+    )
+    _validate_leakage_carrier_shape(
+        restricted_source,
+        restricted_groups["carrier_shape"]["rows"],
+        PRIMARY_PARTICIPANTS,
+    )
     _validate_retained_nonpacket_source_rows(
         evidence_dir, restricted_source, restricted_groups
     )
@@ -4773,6 +5580,9 @@ def validate_leakage_response(
         raw_rows = restricted_groups[surface]["rows"]
         expected_rows = [
             {
+                "component": _leakage_storage_archive_component(
+                    row["relative_path"], surface
+                ),
                 "path_sha256": hashlib.sha256(
                     row["relative_path"].encode("utf-8")
                 ).hexdigest(),
@@ -5065,7 +5875,7 @@ def build_request(
         "validators_per_dataspace": VALIDATORS_PER_DATASPACE,
         "global_validators": GLOBAL_VALIDATORS,
         "quorum": QUORUM,
-        "mandatory_signed_rs16_da": True,
+        "mandatory_signed_rs16_da_rbc": True,
         "minimum_signed_rs16_da_observations": (
             minimum_signed_rs16_da_observations(job["participants"])
         ),
@@ -5731,7 +6541,7 @@ def validate_smoke_prerequisite(
 
     try:
         campaign = smoke_campaign.validate_campaign(
-            campaign_root, expected_commit=commit
+            campaign_root, expected_commit=commit, kind="registered_release_smoke"
         )
         if smoke_campaign.source_seal(source_root.resolve(strict=True), commit) != campaign["source"]:
             raise RunnerError("execution source differs from the signed smoke source")

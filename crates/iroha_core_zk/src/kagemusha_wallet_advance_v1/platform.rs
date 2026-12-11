@@ -548,6 +548,64 @@ pub trait KagemushaWalletPlatformV1: Send + Sync {
         slot: &KagemushaWalletSlotIdV1,
     ) -> KagemushaWalletProbeV1<KagemushaDevicePublicKeyV1>;
 
+    /// The generation request that the existing payment key of `slot` durably records with the
+    /// key itself: the issuer challenge digest and profile it was generated for. Apple keeps
+    /// both in the key item's label, where they outlive every application file. `None` means
+    /// that no binding is known: no key, a key that records none, or an adapter that does not
+    /// know the question. It is never a statement that the key belongs to another challenge.
+    /// This read never creates, signs with, replaces or deletes a key.
+    ///
+    /// # Errors
+    /// Returns unavailable when the key store gives no answer.
+    fn key_generation_binding(
+        &self,
+        _slot: &KagemushaWalletSlotIdV1,
+    ) -> Result<Option<KagemushaWalletKeyGenerationRequestV1>, KagemushaWalletUnavailableV1> {
+        Ok(None)
+    }
+
+    /// Read the separate local user-presence key from the platform's own protected namespace.
+    /// The adapter must authenticate a nonexportable, hardware-generated P-256 key whose
+    /// signing ACL requires strong biometric or device-credential authentication. This
+    /// read cannot create or replace the key, prompt, or select the wallet's payment key.
+    ///
+    /// # Errors
+    /// Returns unavailable if the key, hardware backing, ACL or scope cannot be established.
+    fn debit_confirmation_key(
+        &self,
+        _slot: &KagemushaWalletSlotIdV1,
+    ) -> Result<KagemushaDevicePublicKeyV1, KagemushaWalletUnavailableV1> {
+        Err(KagemushaWalletUnavailableV1::Platform(0))
+    }
+
+    /// Create a new user-presence Secure Enclave key at a fresh Native-owned tag, or probe it.
+    /// The create operation must return the public point of its own new key, never an old key.
+    /// A probe never creates and cannot replace a missing pinned key.
+    ///
+    /// # Errors
+    /// Returns unavailable if the platform cannot complete the requested hardware operation.
+    #[cfg(any(target_os = "ios", test))]
+    fn apple_debit_confirmation_key(
+        &self,
+        _slot: &KagemushaWalletSlotIdV1,
+        _tag: &[u8; 32],
+        _create: bool,
+    ) -> Result<KagemushaDevicePublicKeyV1, KagemushaWalletUnavailableV1> {
+        Err(KagemushaWalletUnavailableV1::KeyUnusable)
+    }
+
+    /// Verify that the Android SDK returned the exact per-use CryptoObject signature for
+    /// its active local review. This supplements the independent OS key and signature checks.
+    #[cfg(target_os = "android")]
+    fn debit_confirmation_origin(
+        &self,
+        _slot: &KagemushaWalletSlotIdV1,
+        _message: &[u8; 32],
+        _der: &[u8],
+    ) -> Result<(), KagemushaWalletUnavailableV1> {
+        Err(KagemushaWalletUnavailableV1::KeyUnusable)
+    }
+
     /// Leaf-first original DER attestation chain for the actual existing payment key.
     /// This is bounded evidence DATA; no certificate or vendor verdict is inferred.
     fn key_attestation_chain(
@@ -696,6 +754,128 @@ pub trait KagemushaWalletPlatformV1: Send + Sync {
     /// Apple adapters answer with `os_proc_available_memory()`. No answer never refuses.
     fn available_memory(&self) -> Option<u64> {
         crate::kagemusha_wallet_capacity_v1::kagemusha_wallet_native_available_memory_v1()
+    }
+}
+
+// Sharing platform callbacks never shares the exclusive journal/filesystem owner.
+impl<P: KagemushaWalletPlatformV1> KagemushaWalletPlatformV1 for std::sync::Arc<P> {
+    fn key_enumerate(&self) -> Result<Vec<KagemushaWalletSlotIdV1>, KagemushaWalletUnavailableV1> {
+        (**self).key_enumerate()
+    }
+    fn key_probe(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+    ) -> KagemushaWalletProbeV1<KagemushaDevicePublicKeyV1> {
+        (**self).key_probe(s)
+    }
+    fn key_generation_binding(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+    ) -> Result<Option<KagemushaWalletKeyGenerationRequestV1>, KagemushaWalletUnavailableV1> {
+        (**self).key_generation_binding(s)
+    }
+    fn debit_confirmation_key(
+        &self,
+        slot: &KagemushaWalletSlotIdV1,
+    ) -> Result<KagemushaDevicePublicKeyV1, KagemushaWalletUnavailableV1> {
+        (**self).debit_confirmation_key(slot)
+    }
+    #[cfg(any(target_os = "ios", test))]
+    fn apple_debit_confirmation_key(
+        &self,
+        slot: &KagemushaWalletSlotIdV1,
+        tag: &[u8; 32],
+        create: bool,
+    ) -> Result<KagemushaDevicePublicKeyV1, KagemushaWalletUnavailableV1> {
+        (**self).apple_debit_confirmation_key(slot, tag, create)
+    }
+    #[cfg(target_os = "android")]
+    fn debit_confirmation_origin(
+        &self,
+        slot: &KagemushaWalletSlotIdV1,
+        message: &[u8; 32],
+        der: &[u8],
+    ) -> Result<(), KagemushaWalletUnavailableV1> {
+        (**self).debit_confirmation_origin(slot, message, der)
+    }
+    fn key_attestation_chain(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+    ) -> KagemushaWalletProbeV1<Vec<Vec<u8>>> {
+        (**self).key_attestation_chain(s)
+    }
+    fn key_generate(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+        r: &KagemushaWalletKeyGenerationRequestV1,
+    ) -> KagemushaWalletKeyGenerationV1 {
+        (**self).key_generate(s, r)
+    }
+    fn key_recover_generation_reply(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+        r: &KagemushaWalletKeyGenerationRequestV1,
+    ) -> Result<Option<KagemushaDevicePublicKeyV1>, KagemushaWalletUnavailableV1> {
+        (**self).key_recover_generation_reply(s, r)
+    }
+    fn key_generation_policy(
+        &self,
+    ) -> Result<KagemushaWalletKeyGenerationPolicyV1, KagemushaWalletUnavailableV1> {
+        (**self).key_generation_policy()
+    }
+    fn key_generate_fresh(
+        &self,
+        g: KagemushaWalletFreshGenerationV1<'_>,
+    ) -> KagemushaWalletKeyGenerationV1 {
+        (**self).key_generate_fresh(g)
+    }
+    fn key_sign(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+        m: KagemushaWalletSignMessageV1<'_>,
+    ) -> Result<KagemushaWalletPlatformSignatureV1, KagemushaWalletUnavailableV1> {
+        (**self).key_sign(s, m)
+    }
+    fn key_delete(&self, s: &KagemushaWalletSlotIdV1) -> KagemushaWalletRemoveOutcomeV1 {
+        (**self).key_delete(s)
+    }
+    fn anchor_policy(&self) -> KagemushaWalletAnchorPolicyV1 {
+        (**self).anchor_policy()
+    }
+    fn anchor_create(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+        v: &[u8],
+    ) -> KagemushaWalletPublishOutcomeV1 {
+        (**self).anchor_create(s, v)
+    }
+    fn anchor_read(&self, s: &KagemushaWalletSlotIdV1) -> KagemushaWalletProbeV1<Vec<u8>> {
+        (**self).anchor_read(s)
+    }
+    fn anchor_update(
+        &self,
+        s: &KagemushaWalletSlotIdV1,
+        v: &[u8],
+    ) -> KagemushaWalletPublishOutcomeV1 {
+        (**self).anchor_update(s, v)
+    }
+    fn storage_state(&self) -> Result<(), KagemushaWalletUnavailableV1> {
+        (**self).storage_state()
+    }
+    fn boot_id(&self) -> Result<[u8; 32], KagemushaWalletUnavailableV1> {
+        (**self).boot_id()
+    }
+    fn monotonic_ms(&self) -> Result<u64, KagemushaWalletUnavailableV1> {
+        (**self).monotonic_ms()
+    }
+    #[cfg(test)]
+    fn live_enrollment_clock_for_test(
+        &self,
+    ) -> Option<Result<([u8; 32], u128), KagemushaWalletUnavailableV1>> {
+        (**self).live_enrollment_clock_for_test()
+    }
+    fn available_memory(&self) -> Option<u64> {
+        (**self).available_memory()
     }
 }
 
@@ -880,8 +1060,8 @@ where
 ///
 /// # Errors
 ///
-/// `DomainNotPermitted` for any other signing domain, including receipts; otherwise as
-/// [`kagemusha_wallet_sign_receipt_body_v1`].
+/// Returns [`KagemushaWalletSignErrorV1::DomainNotPermitted`] for other domains, including
+/// receipts. Signing errors report an invalid transcript, unavailable custody, or unusable key.
 pub fn kagemusha_wallet_sign_domain_v1<P: KagemushaWalletPlatformV1 + ?Sized>(
     platform: &P,
     slot: &KagemushaWalletSlotIdV1,

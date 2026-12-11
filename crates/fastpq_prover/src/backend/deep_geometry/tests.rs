@@ -148,13 +148,15 @@ fn complete_ood_identity_uses_both_quotient_halves_and_full_extension_points() {
     let query_row = (0..COMMITTED_COLUMN_COUNT)
         .map(|index| index as u64 + 5)
         .collect::<Vec<_>>();
+    let checked = checked.for_challenge(dense(79)).unwrap();
+    let independently_prepared = independently_prepared.for_challenge(dense(79)).unwrap();
     for point in [7, 73, GOLDILOCKS_MODULUS - 1] {
         assert_eq!(
             checked
-                .base_value_at(point, &query_row, &fixture.quotient, dense(79))
+                .base_value_at(point, &query_row, &fixture.quotient)
                 .unwrap(),
             independently_prepared
-                .base_value_at(point, &query_row, &fixture.quotient, dense(79))
+                .base_value_at(point, &query_row, &fixture.quotient)
                 .unwrap()
         );
     }

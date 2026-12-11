@@ -1,0 +1,251 @@
+//! Signing, context binding and artifact custody of the one Parliament bootstrap certificate,
+//! over the change set the node drafts from Taira's last certified selection.
+
+use std::collections::BTreeMap;
+
+use super::*;
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+use iroha_data_model::runtime::{
+    definition::{DefinitionDescriptorV1, DefinitionId, RootSelectionV1},
+    lifecycle::{RestrictionKindV1, SelectionTransitionV1},
+    taira_read_scope::SCOPED_SUCCESSOR,
+};
+use tempfile::TempDir;
+
+struct Fixture {
+    directory: TempDir,
+    context: ContextArgs,
+    roster: Vec<PeerId>,
+    keys: Vec<KeyPair>,
+    now_ms: u64,
+}
+
+fn network(seed: u8) -> NetworkId {
+    NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([seed; 32])))
+}
+
+#[test]
+fn runtime_proposer_requires_a_taira_i105_literal() {
+    let key = KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519);
+    let account = AccountId::new(key.public_key().clone());
+    let taira = account
+        .to_i105_for_discriminant(iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT)
+        .unwrap();
+    assert_eq!(parse_runtime_proposer(&taira).unwrap(), account);
+    assert!(parse_runtime_proposer(&account.to_i105_for_discriminant(0x02f1).unwrap()).is_err());
+    assert!(parse_runtime_proposer("proposer@taira").is_err());
+}
+
+/// Reconstruct Taira's scoped-read successor (release R's keyed cutover, then the certified
+/// scoped-read permission) from the release definitions, with everything it published.
+fn scoped_taira() -> (
+    RootSelectionV1,
+    BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) {
+    use iroha_core::runtime::{
+        ironwood::{taira_repaired_chain, taira_time_ironwood_change_set},
+        keyed_state::next_change_set,
+        state_scope_permission,
+    };
+    let network = network(1);
+    let (repaired, mut published) = taira_repaired_chain(network).unwrap();
+    let activated = taira_time_ironwood_change_set(network, 2, [1; 32], &repaired, &published)
+        .unwrap()
+        .apply(&repaired, &published)
+        .unwrap();
+    published.extend(activated.published);
+    let catalog = iroha_core::runtime::release_catalog().unwrap();
+    let adoption = next_change_set(network, &catalog.baseline, &published, 3, [1; 32]).unwrap();
+    let [SelectionTransitionV1::SetKernel(kernel)] = adoption.transitions.as_slice() else {
+        panic!("expected R's kernel")
+    };
+    let mut predecessor = activated.selection;
+    predecessor.kernel = *kernel;
+    for descriptor in adoption.publish {
+        published.insert(descriptor.id().unwrap(), descriptor);
+    }
+    let keyed = next_change_set(network, &predecessor, &published, 4, [1; 32])
+        .unwrap()
+        .apply(&predecessor, &published)
+        .unwrap();
+    published.extend(keyed.published);
+    let scoped =
+        state_scope_permission::activation(&keyed.selection, &published, network, 5, [1; 32])
+            .unwrap()
+            .apply(&keyed.selection, &published)
+            .unwrap();
+    published.extend(scoped.published);
+    assert_eq!(scoped.selection.id().unwrap(), SCOPED_SUCCESSOR);
+    (scoped.selection, published)
+}
+
+fn fixture() -> Fixture {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut keys = (1..=4)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal))
+        .collect::<Vec<_>>();
+    keys.sort_by_key(|key| {
+        iroha_core::sumeragi::schedule::consensus_key(&PeerId::new(key.public_key().clone()))
+            .expect("native consensus key")
+    });
+    let roster = keys
+        .iter()
+        .map(|key| PeerId::new(key.public_key().clone()))
+        .collect::<Vec<_>>();
+    let roster_bytes = norito::json::to_vec(&roster).expect("roster JSON");
+    let roster_path = directory.path().join("roster.json");
+    write_new(&roster_path, &roster_bytes).expect("roster file");
+    let (selection, published) = scoped_taira();
+    let change_set = iroha_core::runtime::release_catalog()
+        .unwrap()
+        .activation(
+            "iroha.governance.parliament.anonymous.v1",
+            &selection,
+            &published,
+            network(1),
+            100,
+            [0x27; 32],
+        )
+        .expect("the family's activation over Taira's selection");
+    let change_set_bytes = norito::json::to_vec(&change_set).expect("change set JSON");
+    let change_set_path = directory.path().join("change-set.json");
+    write_new(&change_set_path, &change_set_bytes).expect("change set file");
+    let now_ms = 1_000_000;
+    let context = ContextArgs {
+        chain_id: ChainId::from("fc56984b-2be7-431d-840e-21514d1883f0"),
+        network_id: network(1),
+        operation_id_hex: [0x43; 32],
+        notice_blocks: 64,
+        notice_ms: 0,
+        notice_approval_cushion_ms: 0,
+        expires_at_unix_ms: now_ms + 3_600_000,
+        authorization_digest_hex: TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
+        release_digest_hex: [0x44; 32],
+        source_closure_digest_hex: [0x45; 32],
+        runtime_proposer: AccountId::new(
+            KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        ),
+        change_set_json: change_set_path,
+        change_set_blake3_hex: *blake3::hash(&change_set_bytes).as_bytes(),
+        roster: roster_path,
+        roster_blake3_hex: *blake3::hash(&roster_bytes).as_bytes(),
+    };
+    Fixture {
+        directory,
+        context,
+        roster,
+        keys,
+        now_ms,
+    }
+}
+
+fn shares(
+    fixture: &Fixture,
+    draft: &TairaParliamentBootstrapPlanV1,
+) -> Vec<ParliamentBootstrapSignatureShare> {
+    (0..4)
+        .map(|index| {
+            sign(
+                draft,
+                &fixture.roster,
+                index,
+                fixture.keys[usize::from(index)].private_key(),
+            )
+            .expect("share")
+        })
+        .collect()
+}
+
+#[test]
+fn the_draft_over_taira_activates_the_family_and_closes_timed_ovn_admission() {
+    let fixture = fixture();
+    let draft = prepare(&fixture.context, &fixture.roster, fixture.now_ms).expect("draft");
+    assert_eq!(draft.change_set.predecessor, SCOPED_SUCCESSOR);
+    let closed = draft
+        .change_set
+        .transitions
+        .iter()
+        .filter(|transition| {
+            matches!(
+                transition,
+                SelectionTransitionV1::Restrict {
+                    restriction: RestrictionKindV1::AdmissionClosed,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(closed, 2);
+}
+
+#[test]
+fn the_certificate_requires_all_four_and_the_named_authorization() {
+    let fixture = fixture();
+    let draft = prepare(&fixture.context, &fixture.roster, fixture.now_ms).expect("draft");
+    let shares = shares(&fixture, &draft);
+    let certificate = assemble(
+        draft.clone(),
+        vec![
+            shares[2].clone(),
+            shares[0].clone(),
+            shares[3].clone(),
+            shares[1].clone(),
+        ],
+    )
+    .expect("all four seats");
+    certificate.verify().expect("verifies");
+    assert!(assemble(draft.clone(), shares[..3].to_vec()).is_err());
+    let mut repeated = shares.clone();
+    repeated[3] = repeated[0].clone();
+    assert!(assemble(draft.clone(), repeated).is_err());
+    // A key outside its seat cannot sign it.
+    assert!(sign(&draft, &fixture.roster, 0, fixture.keys[1].private_key()).is_err());
+    // Another owner authorization never prepares.
+    let mut other = fixture.context.clone();
+    other.authorization_digest_hex = [0x46; 32];
+    assert!(prepare(&other, &fixture.roster, fixture.now_ms).is_err());
+    // An expired plan never prepares.
+    assert!(
+        prepare(
+            &fixture.context,
+            &fixture.roster,
+            fixture.context.expires_at_unix_ms
+        )
+        .is_err()
+    );
+    // The assembled instruction is the sole schedule of a transaction.
+    let instruction = InstructionBox::from(ScheduleTairaParliamentBootstrapV1 { certificate });
+    assert_eq!(
+        iroha_data_model::isi::instruction_wire_id(&instruction),
+        Some(ScheduleTairaParliamentBootstrapV1::WIRE_ID)
+    );
+}
+
+#[test]
+fn signing_refuses_a_draft_that_differs_from_its_pins() {
+    let fixture = fixture();
+    let draft = prepare(&fixture.context, &fixture.roster, fixture.now_ms).expect("draft");
+    let bytes = draft.to_bytes().expect("encode draft");
+    let path = fixture.directory.path().join("draft.to");
+    write_new(&path, &bytes).expect("draft file");
+    let args = DraftArgs {
+        context: fixture.context.clone(),
+        draft: path.clone(),
+        draft_blake3_hex: *blake3::hash(&bytes).as_bytes(),
+    };
+    args.load(fixture.now_ms).expect("pinned draft");
+    let mut proposer = fixture.context.clone();
+    proposer.runtime_proposer = AccountId::new(
+        KeyPair::from_seed(vec![8; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    );
+    let changed = DraftArgs {
+        context: proposer,
+        draft: path,
+        draft_blake3_hex: *blake3::hash(&bytes).as_bytes(),
+    };
+    assert!(changed.load(fixture.now_ms).is_err());
+}

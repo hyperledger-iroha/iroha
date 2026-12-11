@@ -79,7 +79,7 @@ fn install_wrapper_fixture(
     let sbd = fee_asset();
     let xor = xor_asset();
     let expected_output: Quantity = if production_pool {
-        "9.960039960".parse().unwrap()
+        "9.960034988".parse().unwrap()
     } else {
         Quantity::from(20u64)
     };
@@ -101,7 +101,7 @@ seiyaku FullFillPool { permission SwapQuotePublic;
 }
 "#.replace("@@SBD@@", &sbd.to_string()).replace("@@XOR@@", &xor.to_string());
     let pool_source = if production_pool {
-        include_str!("fixtures/dlmm_pool.ko").to_owned()
+        super::runtime_dlmm_tests::production_pool_source()
     } else {
         pool_source
     };
@@ -157,7 +157,7 @@ seiyaku FullFillPool { permission SwapQuotePublic;
                 (output.artifact, output.report)
             },
         );
-        let metadata = ivm::ProgramMetadata::parse(&code).unwrap();
+        let metadata = crate::ivm_test_support::parse_declared(&code).unwrap();
         let literal_bytes = metadata
             .literal_section
             .map_or(0, |section| section.code_offset - section.start);
@@ -180,7 +180,7 @@ seiyaku FullFillPool { permission SwapQuotePublic;
                 function.function_name, function.bytecode_bytes, function.frame_bytes,
             );
         }
-        let verified = ivm::verify_contract_artifact(&code).unwrap();
+        let verified = ivm::verify_contract_artifact_with_declared_profile(&code).unwrap();
         let hash = crate::smartcontracts::code::register_code_bytes(
             deployer,
             DataSpaceId::UNIVERSAL,
@@ -359,8 +359,10 @@ fn preview_wrapper_effects(
         contract_alias: None,
         entrypoint: "autonomous_validation_fee_tick".to_owned(),
     };
-    let prepared =
-        ivm::prepare_contract(std::sync::Arc::<[u8]>::from(wrapper_code.clone())).unwrap();
+    let prepared = crate::ivm_test_support::prepare_declared(std::sync::Arc::<[u8]>::from(
+        wrapper_code.clone(),
+    ))
+    .unwrap();
     let mut host = CoreHostImpl::new(wrapper.subject_id());
     host.set_query_state(stx);
     host.set_durable_state_snapshot_from_world(&stx.world);
@@ -380,7 +382,11 @@ fn preview_wrapper_effects(
         },
     )));
     let mut vm = ivm::IVM::new(preview_vm_gas_limit);
-    vm.load_program(&wrapper_code).unwrap();
+    vm.load_program_for_profile(
+        &wrapper_code,
+        crate::ivm_test_support::declared_profile(&wrapper_code),
+    )
+    .unwrap();
     vm.set_program_counter(prepared.entrypoint_pc(&context.entrypoint).unwrap())
         .unwrap();
     vm.run_with_host(&mut host)
@@ -487,6 +493,20 @@ fn prepare_wrapper_callback(
 
 #[test]
 fn compiled_fee_wrapper_preserves_nested_pool_authorities_and_actual_output() {
+    // The wrapper calls the pool contract, which pays through reward custody. These nested
+    // IVM frames exceed the default 2 MiB test-thread stack in debug builds, so the case runs
+    // on a dedicated thread, like the other nested-contract fee tests.
+    let worker = std::thread::Builder::new()
+        .name("fee-wrapper-nested-pool".to_owned())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(nested_pool_authorities_and_actual_output_case)
+        .expect("spawn the nested-contract test thread");
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn nested_pool_authorities_and_actual_output_case() {
     for production_pool in [false, true] {
         with_wrapper_block(|block, deployer| {
             let fixture = install_wrapper_fixture(block, deployer, production_pool);

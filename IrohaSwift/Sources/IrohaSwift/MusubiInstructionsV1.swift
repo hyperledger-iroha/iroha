@@ -1665,7 +1665,7 @@ private func musubiValidateControllerApprovalsV1(
     }
     let prefix = try AccountAddress.inspectI105NetworkPrefix(account).chainDiscriminant
     let address = try AccountAddress.fromI105(account, expectedPrefix: prefix)
-    if let single = address.singleControllerInfo() {
+    if let single = AccountIdCodec.singleKey(of: address) {
         guard approvals.count == 1,
               approvals[0].algorithm == single.algorithm,
               approvals[0].publicKeyPayload == [UInt8](single.publicKey) else {
@@ -1728,7 +1728,7 @@ private struct MusubiNormalizedAccountV1 {
 private func musubiNormalizedAccountV1(_ canonicalOwner: String) throws -> MusubiNormalizedAccountV1 {
     let prefix = try AccountAddress.inspectI105NetworkPrefix(canonicalOwner).chainDiscriminant
     let address = try AccountAddress.fromI105(canonicalOwner, expectedPrefix: prefix)
-    if let single = address.singleControllerInfo() {
+    if let single = AccountIdCodec.singleKey(of: address) {
         return MusubiNormalizedAccountV1(
             payload: try CanonicalNorito.encodeCompactAccountId(canonicalOwner),
             orderKey: .single(MusubiPublicKeyOrderKeyV1(
@@ -1814,6 +1814,8 @@ private func musubiAlgorithmOrderV1(_ algorithm: String) throws -> UInt8 {
     case "bls_normal": return 2
     case "bls_small": return 3
     case "mldsa", "ml-dsa": return 4
+    case "ml-dsa-87": return 11
+    case "aigis-sig2-sm3": return 12
     case "gost3410-2012-256-paramset-a": return 5
     case "gost3410-2012-256-paramset-b": return 6
     case "gost3410-2012-256-paramset-c": return 7
@@ -1834,6 +1836,8 @@ private func musubiAlgorithmStaticNameV1(_ algorithm: String) throws -> String {
     case "bls_normal": return "bls_normal"
     case "bls_small": return "bls_small"
     case "mldsa", "ml-dsa": return "ml-dsa"
+    case "ml-dsa-87": return "ml-dsa-87"
+    case "aigis-sig2-sm3": return "aigis-sig2-sm3"
     case "gost3410-2012-256-paramset-a": return "gost3410-2012-256-paramset-a"
     case "gost3410-2012-256-paramset-b": return "gost3410-2012-256-paramset-b"
     case "gost3410-2012-256-paramset-c": return "gost3410-2012-256-paramset-c"

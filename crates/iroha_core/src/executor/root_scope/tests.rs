@@ -5,6 +5,7 @@ mod amx_roles;
 mod contract_permissions;
 mod decode_refusal;
 mod role_removal;
+mod runtime_history;
 
 use super::*;
 use crate::{

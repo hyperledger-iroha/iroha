@@ -25,6 +25,8 @@ private const val I105_SENTINEL_SORA = "sora"
 private const val I105_SENTINEL_TEST = "test"
 private const val I105_SENTINEL_DEV = "dev"
 private const val I105_SENTINEL_NUMERIC_PREFIX = "n"
+/** Decimal digits of the longest numeric sentinel (`n65535`). */
+private const val MAX_I105_NUMERIC_SENTINEL_DIGITS = 5
 private val BASE58_ALPHABET =
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".map { it.toString() }.toTypedArray()
 private val IROHA_POEM_KANA_HALFWIDTH = arrayOf(
@@ -35,7 +37,7 @@ private val IROHA_POEM_KANA_HALFWIDTH = arrayOf(
 private val I105_ALPHABET = BASE58_ALPHABET + IROHA_POEM_KANA_HALFWIDTH
 
 
-private fun lookupI105Digit(symbol: String): Int? {
+internal fun lookupI105Digit(symbol: String): Int? {
     val canonicalIndex = I105_ALPHABET.indexOf(symbol)
     if (canonicalIndex >= 0) {
         return canonicalIndex
@@ -252,9 +254,9 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
         @Throws(AccountAddressException::class)
         fun fromI105(encoded: String, expectedDiscriminant: Int?): AccountAddress {
             requireExactAccountLiteral(encoded)
-            val canonical = decodeI105(encoded, expectedDiscriminant)
-            val address = fromCanonicalBytes(canonical)
-            ensureCanonicalI105Literal(encoded, address)
+            val decoded = decodeI105(encoded, expectedDiscriminant)
+            val address = decoded.address ?: fromCanonicalBytes(decoded.canonical)
+            ensureCanonicalI105Literal(encoded, decoded.discriminant, address)
             return address
         }
 
@@ -283,16 +285,33 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
             return fromI105(trimmed, expectedPrefix)
         }
 
+        /**
+         * The chain discriminant of an I105 literal: a named sentinel's, or the numeric
+         * sentinel under which the literal decodes. A numeric sentinel's digits can run into the
+         * payload (`n52…` may be chain 5 with a payload starting with `2`), so such a literal is
+         * decoded as Rust decodes it. Returns `null` when there is no such reading.
+         */
         @JvmStatic
-        fun detectI105Discriminant(input: String): Int? =
-            parseI105SentinelAndPayload(input.trim())?.first
+        fun detectI105Discriminant(input: String): Int? {
+            val literal = input.trim()
+            namedI105Discriminant(literal)?.let { return it }
+            return try {
+                decodeI105WithEmbeddedDiscriminant(literal).discriminant
+            } catch (_: AccountAddressException) {
+                null
+            }
+        }
 
     }
 }
 
 // -- Private helper classes --
 
-private class I105PrefixResult(val discriminant: Int, val prefixLength: Int)
+/**
+ * One decoded I105 literal: its chain, its bytes and, for a numeric sentinel, the address
+ * already parsed while the literal's readings were compared.
+ */
+private class I105Decoded(val discriminant: Int, val canonical: ByteArray, val address: AccountAddress?)
 
 private fun requireExactAccountLiteral(input: String) {
     if (input != input.trim()) {
@@ -302,8 +321,7 @@ private fun requireExactAccountLiteral(input: String) {
 }
 
 @Throws(AccountAddressException::class)
-private fun ensureCanonicalI105Literal(literal: String, address: AccountAddress) {
-    val discriminant = AccountAddress.detectI105Discriminant(literal) ?: return
+private fun ensureCanonicalI105Literal(literal: String, discriminant: Int, address: AccountAddress) {
     val canonical = address.toI105(discriminant)
     if (canonical != literal) {
         throw AccountAddressException(
@@ -493,11 +511,8 @@ private fun validateControllerPublicKey(curveId: Int, publicKey: ByteArray) {
             "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup",
         )
     }
-    if (curveId == 0x02 && !MlDsaPublicKeyAdmission.isValid(publicKey)) {
-        throw AccountAddressException(
-            AccountAddressErrorCode.INVALID_PUBLIC_KEY,
-            "invalid ML-DSA-65 public key: expected ${MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH} nonzero bytes",
-        )
+    MlDsaPublicKeyAdmission.rejection(curveId, publicKey)?.let { reason ->
+        throw AccountAddressException(AccountAddressErrorCode.INVALID_PUBLIC_KEY, reason)
     }
 }
 
@@ -688,6 +703,8 @@ internal fun curveIdForAlgorithm(algorithm: String): Byte {
         "gost3410-2012-512-paramset-a" -> 13
         "gost3410-2012-512-paramset-b" -> 14
         "sm2" -> 15
+        "ml-dsa-87" -> 16
+        "aigis-sig2-sm3" -> 17
         else -> throw AccountAddressException(
             AccountAddressErrorCode.UNKNOWN_ALGORITHM,
             "unknown canonical signing algorithm: $algorithm",
@@ -707,7 +724,7 @@ private fun ensureKnownCurve(curveId: Int, context: String) {
 }
 
 @Throws(AccountAddressException::class)
-private fun encodeI105(prefix: Int, canonical: ByteArray): String {
+internal fun encodeI105(prefix: Int, canonical: ByteArray): String {
     val discriminant = normalizeI105Discriminant(prefix, "i105 discriminant")
     val digits = encodeBaseN(canonical, I105_ALPHABET.size)
     val checksum = i105ChecksumDigits(canonical)
@@ -718,25 +735,105 @@ private fun encodeI105(prefix: Int, canonical: ByteArray): String {
     }
 }
 
+/**
+ * Decodes an I105 literal as Rust's `decode_i105_literal` (`account/address/decode.rs`) does: a
+ * literal that decodes under its own sentinel must carry [expectedDiscriminant], and a literal
+ * that does not decode is diagnosed under the expected sentinel when it starts with it (the
+ * payload's own decode error replaces the first diagnosis).
+ */
 @Throws(AccountAddressException::class)
-private fun decodeI105(encoded: String, expectedDiscriminant: Int?): ByteArray {
-    val parsed = parseI105SentinelAndPayload(encoded)
-        ?: throw AccountAddressException(
-            AccountAddressErrorCode.MISSING_I105_SENTINEL,
-            "i105 address is missing the expected chain-discriminant sentinel",
+private fun decodeI105(encoded: String, expectedDiscriminant: Int?): I105Decoded {
+    val expected = expectedDiscriminant?.let { normalizeI105Discriminant(it, "expected i105 discriminant") }
+    val decoded = try {
+        decodeI105WithEmbeddedDiscriminant(encoded)
+    } catch (error: AccountAddressException) {
+        if (expected == null || isTerminalI105Refusal(error)) throw error
+        val sentinel = i105SentinelForDiscriminant(expected)
+        if (encoded.startsWith(sentinel)) {
+            decodeI105Payload(encoded.substring(sentinel.length))
+        }
+        throw error
+    }
+    if (expected != null && decoded.discriminant != expected) {
+        throw AccountAddressException(
+            AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX,
+            "unexpected i105 discriminant: expected $expected, found ${decoded.discriminant}",
         )
-    val (discriminant, payload) = parsed
-    if (expectedDiscriminant != null) {
-        val normalizedExpected = normalizeI105Discriminant(expectedDiscriminant, "expected i105 discriminant")
-        if (discriminant != normalizedExpected) {
+    }
+    return decoded
+}
+
+/**
+ * Decodes an I105 literal under the sentinel it carries, as Rust's
+ * `decode_i105_literal_with_embedded_discriminant` does. The payload alphabet starts with the
+ * digits 1 to 9, so a numeric sentinel's digits can run into the payload: every canonical reading
+ * of one to five digits is tried (shortest first), each is checksummed, parsed and re-encoded, and
+ * exactly one may spell the literal. Without one, the error is the first parse or spelling error,
+ * else the first payload error, else a missing sentinel.
+ */
+@Throws(AccountAddressException::class)
+private fun decodeI105WithEmbeddedDiscriminant(encoded: String): I105Decoded {
+    namedI105Discriminant(encoded)?.let { discriminant ->
+        val payload = encoded.substring(i105SentinelForDiscriminant(discriminant).length)
+        return I105Decoded(discriminant, decodeI105Payload(payload), null)
+    }
+    if (!encoded.startsWith(I105_SENTINEL_NUMERIC_PREFIX)) {
+        throw missingI105Sentinel()
+    }
+    val rest = encoded.substring(I105_SENTINEL_NUMERIC_PREFIX.length)
+    var decoded: I105Decoded? = null
+    var payloadError: AccountAddressException? = null
+    var structuralError: AccountAddressException? = null
+    for (digits in 1..MAX_I105_NUMERIC_SENTINEL_DIGITS) {
+        val discriminant = numericI105SentinelCandidate(rest, digits) ?: continue
+        val canonical = try {
+            decodeI105Payload(rest.substring(digits))
+        } catch (error: AccountAddressException) {
+            if (isTerminalI105Refusal(error)) throw error
+            if (payloadError == null) payloadError = error
+            continue
+        }
+        val address = try {
+            AccountAddress.fromCanonicalBytes(canonical).also { ensureCanonicalI105Literal(encoded, discriminant, it) }
+        } catch (error: AccountAddressException) {
+            if (isTerminalI105Refusal(error)) throw error
+            if (structuralError == null) structuralError = error
+            continue
+        }
+        if (decoded != null) {
             throw AccountAddressException(
-                AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX,
-                "unexpected i105 discriminant: expected $normalizedExpected, found $discriminant",
+                AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+                "i105 literal decodes under more than one numeric sentinel",
             )
         }
+        decoded = I105Decoded(discriminant, canonical, address)
     }
-    return decodeI105Payload(payload)
+    return decoded ?: throw (structuralError ?: payloadError ?: missingI105Sentinel())
 }
+
+/**
+ * The discriminant of a canonical numeric sentinel of [digits] decimal digits at the start of
+ * [rest], as Rust's `numeric_i105_sentinel_candidate` reads it: at most `u16`, no leading zero, and
+ * not a named chain spelled as a number.
+ */
+private fun numericI105SentinelCandidate(rest: String, digits: Int): Int? {
+    if (rest.length < digits || (0 until digits).any { rest[it] !in '0'..'9' }) return null
+    val text = rest.substring(0, digits)
+    val discriminant = text.toInt()
+    if (discriminant > I105_DISCRIMINANT_MAX) return null
+    if (i105SentinelForDiscriminant(discriminant) != I105_SENTINEL_NUMERIC_PREFIX + text) return null
+    return discriminant
+}
+
+/** A refusal that no other reading of the literal can change. */
+private fun isTerminalI105Refusal(error: AccountAddressException): Boolean =
+    error.code == AccountAddressErrorCode.NATIVE_BRIDGE_UNAVAILABLE ||
+        error.code == AccountAddressErrorCode.DECODE_RESOURCE_LIMIT
+
+private fun missingI105Sentinel() = AccountAddressException(
+    AccountAddressErrorCode.MISSING_I105_SENTINEL,
+    "i105 address is missing the expected chain-discriminant sentinel",
+)
 
 @Throws(AccountAddressException::class)
 private fun decodeI105Payload(payload: String): ByteArray {
@@ -784,40 +881,15 @@ private fun i105SentinelForDiscriminant(discriminant: Int): String = when (discr
     else -> "$I105_SENTINEL_NUMERIC_PREFIX$discriminant"
 }
 
-private fun parseI105SentinelAndPayload(encoded: String): Pair<Int, String>? {
-    when {
-        encoded.startsWith(I105_SENTINEL_SORA) ->
-            return I105_DISCRIMINANT_SORA to encoded.drop(I105_SENTINEL_SORA.length)
-        encoded.startsWith(I105_SENTINEL_TEST) ->
-            return I105_DISCRIMINANT_TEST to encoded.drop(I105_SENTINEL_TEST.length)
-        encoded.startsWith(I105_SENTINEL_DEV) ->
-            return I105_DISCRIMINANT_DEV to encoded.drop(I105_SENTINEL_DEV.length)
-    }
-
-    val tail = when {
-        encoded.startsWith(I105_SENTINEL_NUMERIC_PREFIX) -> encoded.drop(I105_SENTINEL_NUMERIC_PREFIX.length)
-        else -> return null
-    }
-    val digitsBuilder = StringBuilder()
-    for (symbol in tail) {
-        val asciiDigit = asciiDigit(symbol) ?: break
-        digitsBuilder.append(asciiDigit)
-    }
-    val digits = digitsBuilder.toString()
-    if (digits.isEmpty()) {
-        return null
-    }
-    val discriminant = digits.toIntOrNull() ?: return null
-    normalizeI105Discriminant(discriminant, "i105 discriminant sentinel")
-    return discriminant to tail.drop(digits.length)
-}
-
-private fun asciiDigit(character: Char): Char? = when (character) {
-    in '0'..'9' -> character
+/** The discriminant of a named sentinel (`sora`, `test`, `dev`) that starts [encoded]. */
+private fun namedI105Discriminant(encoded: String): Int? = when {
+    encoded.startsWith(I105_SENTINEL_SORA) -> I105_DISCRIMINANT_SORA
+    encoded.startsWith(I105_SENTINEL_TEST) -> I105_DISCRIMINANT_TEST
+    encoded.startsWith(I105_SENTINEL_DEV) -> I105_DISCRIMINANT_DEV
     else -> null
 }
 
-private fun i105ChecksumDigits(canonical: ByteArray): IntArray = bech32mChecksum(canonical)
+internal fun i105ChecksumDigits(canonical: ByteArray): IntArray = bech32mChecksum(canonical)
 
 private fun convertToBase32(data: ByteArray): IntArray {
     var acc = 0

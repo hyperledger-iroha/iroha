@@ -57,14 +57,26 @@ This crate hosts cross-component tests for Iroha.
   result and persisted state on all four peers, then repeats both reads through
   a cold-restarted validator.
   The pull-request test job sets this switch; ordinary developer runs keep the existing sandbox-skip behavior.
+- The child runtime administrator gate is
+  `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api child_runtime_admin::four_validators_authorize_support_activate_and_restart_child_runtime -- --exact --nocapture --test-threads=1`.
+  It starts four validators from signed child-foundation genesis, rejects a foreign
+  root and consumed nonce, schedules and cancels through threshold certificates,
+  proves that three validator support signatures lapse, and activates with all four.
+  It verifies the certified child history on every peer before and after restart,
+  then exercises the persisted rotated administrator threshold. The test requires
+  actual sockets and same-candidate daemon/client artifacts. Qualification requires
+  `IROHA_TEST_REQUIRE_NETWORK=1`; the shared harness's ordinary developer sandbox
+  skip supplies no qualification evidence. Parent registration and anchoring remain separate gates.
 - Generic ZK record/event scenarios use genuine canonical full-unshield keys and
   native wallet proofs over synthetic local trees. Generic proof verification does
   not authorize ledger execution or value movement.
   The focused filters are `proofs::submit_proof_and_query_record` in
   `queries_and_proofs`, `events::proof::proof_event_scenarios` in
   `events_and_triggers`, and `queries::proof::proof_query_scenarios` in
-  `queries_and_proofs`. The mixed-backend query scenario requires `--features zk-stark`
-  and a daemon built with `zk-stark`; its negative STARK fixture corrupts an actual
+  `queries_and_proofs`. The mixed-backend query scenario requires
+  `--features stark-network-tests`, which selects only the suite's prover and
+  fixture dependencies: every daemon verifies STARK proofs, so no daemon feature
+  is needed. Its negative STARK fixture corrupts an actual
   current-profile Binding proof while retaining valid framing and key material.
   All three networks have exactly four validators and retain production proof limits
   and verification deadlines. Require `IROHA_TEST_REQUIRE_NETWORK=1` and
@@ -95,7 +107,7 @@ This crate hosts cross-component tests for Iroha.
   transport failure or a stalled network. This does not qualify proof-backed
   IVM execution: the complete native execution relation and State-owned anchor
   remain unfinished, and no derive or commitment-binding producer is restored.
-- Feature flags: `telemetry` (default), `fault_injection`, `js_host_parity`, `zk-stark`, and the non-shipping `privacy-release-evidence` gate. Enable with `cargo test -p integration_tests --features "<feature list>"`.
+- Feature flags: `telemetry` (default), `fault_injection`, `js_host_parity`, `stark-network-tests` (the opt-in STARK and ZK-ACE network suites; it adds their prover and conformance-fixture dependencies and no daemon feature, because native STARK/FRI verification is compiled into every build), and the non-shipping `privacy-release-evidence` gate. Enable with `cargo test -p integration_tests --features "<feature list>"`.
 - The `js_host_parity` local test runs the Rust fetch owner, the actual Node module through the SDK's authenticated native loader, and the actual C ABI through `ctypes`. Build the current JavaScript native artifact first, then select the rebuilt host bridge directory with `IROHA_NATIVE_LIBRARY_PATH=/absolute/bridge/directory cargo test -p integration_tests --features js_host_parity --test nexus_and_streaming orchestrator_parity_across_runtimes`. `IROHA_PARITY_NODE` and `IROHA_PARITY_PYTHON` can select installed runtimes; absent or stale native artifacts fail the test. Comparisons cover payload bytes, scoreboard weights/eligibility, provider reports, receipts and native-call timing, excluding process startup.
 - Norito FEC parity, missing-chunk recovery and corruption tests run in the ordinary `nexus_and_streaming` harness using its local GF(256) helpers; no optional external Reed–Solomon dependency is needed.
 - Ignored/long cases (e.g., adversarial network, flaky trigger paths): `IROHA_RUN_IGNORED=1 cargo test -p integration_tests -- --ignored --nocapture`.
@@ -229,6 +241,47 @@ A same-source daemon, the full-World disclosure containment gate and privileged
 bank roles are prerequisites. This source candidate is not network qualification
 or G3 State-proof readiness.
 
+The `sumeragi_npos_committee_transition` staking cases cover validator exits,
+a finality-owned slash and withdrawals on actual peers. Every genesis signs a
+staking policy with a slash sink distinct from the stake escrow and a one-tenth
+slash fraction. Evidence has no HTTP, CLI or instruction entry, so the fixture
+acts as the offending validator's operator: it stops one separately running,
+never-seated candidate process, runs the unchanged P2P stack under that
+process's own transport identity and configuration, and delivers to every other
+current voter two Prepare votes for the next uncommitted height, both signed
+with the offender's real consensus key. No daemon has a fault control.
+
+- `double_signing_voter_is_slashed_to_the_signed_sink_after_the_signed_delay`
+  uses five processes (four bonded genesis voters and one candidate) and needs
+  only the same-source `iroha3d` daemon. It requires the committed evidence
+  record, the exact escrow, stake-reserve, sink and supply movement, continued
+  exact-quorum finality and no second penalty.
+- `complete_real_xor_committee_rotates_four_to_seven_to_four` uses eight
+  processes and the DKG/custody executables above. A departing seven-seat voter
+  schedules its full bond for release, its operator double-signs, the pending
+  principal is slashed in place, and the remainder is withdrawn only after
+  certified replacement and liability expiry, followed by all-seat restarts and
+  consumed-plan rejection.
+
+Run one case with the daemon built first:
+
+```bash
+IROHA_TEST_SKIP_BUILD=1 IROHA_TEST_REQUIRE_NETWORK=1 TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" scripts/cargo_fast.sh --stable-local-metadata --incremental -- test -p integration_tests --test sumeragi_npos_committee_transition double_signing_voter_is_slashed -- --test-threads=1 --nocapture
+```
+
+The complete rotation keeps its original deadlines: 600 seconds per progress window
+and the ceremony transport and runtime bounds. On a heavily loaded host, debug-profile
+daemons can miss them (they did above load 300 on a 16-core machine). Daemons built from
+the same source with `--profile local-release` passed at load 550–690; the test binary
+itself can stay a debug build.
+
+No staking reward can exist on these fresh networks; both cases assert that the
+node refuses to prepare a reward claim with its typed HTTP 409
+`staking_preparation_refused` and the absent-entitlement reason. Positive funded
+conversion and claims
+need an authentically aged network
+(`specs/staking_validator_completion.md`, "Real-network reward gate").
+
 ## Fixtures
 
 The native SoraFS repair corridor runs with
@@ -332,14 +385,14 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   policy rollback, exact replay, and restarted-peer catch-up in
   `tests/privacy_exact12_jindo_network.rs`. Run the
   `privacy_exact12_jindo_network::canonical_jindo_actions_survive_four_peer_policy_replay_and_restart`
-  selector in `network_functional` with `zk-stark privacy-release-evidence`.
+  selector in `network_functional` with `stark-network-tests privacy-release-evidence`.
 - Canonical native Orchard and PQ-MASP proving uses the default protocol limits
   in `tests/privacy_exact12_orchard_pq_masp_network.rs`. The scenario exercises
   four-peer DA convergence, corrupted-proof rejection, stable-nullifier and
   exact transaction replay, failure atomicity, and a fresh nullifier replay
   through the restarted peer to authenticate recovered PQ state. The fixture
   builders are non-shipping and require the explicit feature. Run it with
-  `TEST_NETWORK_IROHAD_FEATURES=zk-stark IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'zk-stark privacy-release-evidence' privacy_exact12_orchard_pq_masp_network::canonical_orchard_and_pq_masp_actions_survive_four_peer_da_replay_and_restart -- --exact --nocapture --test-threads=1`.
+  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_orchard_pq_masp_network::canonical_orchard_and_pq_masp_actions_survive_four_peer_da_replay_and_restart -- --exact --nocapture --test-threads=1`.
 - Canonical native Anonymous PGC, VeRange, Bootle/Lantern, FCMP++, and
   private-IVM proving, default protocol limits, independently corrupted proofs,
   cross-profile proof substitution, wrong statement binding, exact and
@@ -350,7 +403,7 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   available-engine setup action and proof traverses the production native
   executor path. The fixture builders are non-shipping and require the explicit
   feature. Run the enforced release gate with
-  `TEST_NETWORK_IROHAD_FEATURES=zk-stark IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'zk-stark privacy-release-evidence' privacy_exact12_retained_network::canonical_retained_exact12_actions_survive_four_peer_adversarial_replay_and_restart -- --exact --nocapture --test-threads=1`.
+  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_retained_network::canonical_retained_exact12_actions_survive_four_peer_adversarial_replay_and_restart -- --exact --nocapture --test-threads=1`.
 - The positive ZK-AMS/Vega acceptance suite in
   `tests/privacy_exact12_zk_ams_vega_network.rs` exercises canonical native
   proving under default protocol limits, issuer and registry governance,
@@ -358,7 +411,7 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   four-validator finality, and restarted-validator recovery. It remains an
   enforced release-evidence gate: an unavailable native relation is a failure.
   Run the combined scenario with
-  `TEST_NETWORK_IROHAD_FEATURES=zk-stark IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'zk-stark privacy-release-evidence' privacy_exact12_zk_ams_vega_network::canonical_zk_ams_and_vega_actions_survive_four_validator_activation_replay_and_restart -- --exact --nocapture --test-threads=1`.
+  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_zk_ams_vega_network::canonical_zk_ams_and_vega_actions_survive_four_validator_activation_replay_and_restart -- --exact --nocapture --test-threads=1`.
 - The positive ZK-X509 production-action scenario in
   `tests/privacy_exact12_zk_x509_network.rs` retains trust-anchor,
   certificate-policy and signed-CRL governance, native semantic negatives,
@@ -366,7 +419,7 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   refuses because the joint security reduction is incomplete, so the scenario
   fails before it can establish network acceptance. Resource receipts alone
   cannot satisfy that missing cryptographic construction. Run it with
-  `TEST_NETWORK_IROHAD_FEATURES=zk-stark IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'zk-stark privacy-release-evidence' privacy_exact12_zk_x509_network::canonical_zk_x509_action_survives_four_peer_activation_replay_and_restart -- --exact --nocapture --test-threads=1`.
+  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_zk_x509_network::canonical_zk_x509_action_survives_four_peer_activation_replay_and_restart -- --exact --nocapture --test-threads=1`.
 - The canonical exact-12 catalog and ordinary resource-policy network scenario
   lives in `tests/privacy_exact12_activation_network.rs` in `network_functional`.
   It checks native availability without protocol registration, unauthorized and
@@ -375,7 +428,7 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   exact future decreases and increases with three of four validators online,
   cold pending-policy recovery, and final restart/catch-up. This test does not
   claim valid privacy proof execution. Run it with
-  `TEST_NETWORK_IROHAD_FEATURES=zk-stark IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features zk-stark privacy_exact12_activation_network::canonical_exact12_policy_updates_survive_four_peer_replay_and_restart -- --exact --nocapture --test-threads=1`.
+  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features stark-network-tests privacy_exact12_activation_network::canonical_exact12_policy_updates_survive_four_peer_replay_and_restart -- --exact --nocapture --test-threads=1`.
 - `tests/zk_confidential_localnet.rs` covers only the exclusion of retired
   confidential wires from the instruction registry.
 - SoraNet web deploy + public DNS ALIAS/CNAME + NS/DS delegation placeholders coverage lives at `tests/soranet_web_deploy.rs`.
@@ -385,22 +438,20 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   controls through a fixed-height challenge, rejects conflicting evidence,
   resolves a withheld reveal with three validators online, and requires the
   restarted fourth validator to recover identical session bytes and dispute
-  commitments. It then proves the actual V2 technical-win transcript with the native
+  commitments. It then proves the actual RaceV1 technical-win transcript with the native
   prover, rejects altered proof bytes, submits the complete proof inside a typed
   `SettleGameSessionV1`, checks the exact proof receipt and settlement height on
   all four peers, and rejects duplicate settlement. The compiled profile stays
-  unqualified; the test only widens its TxGossip topic to the bounded execution
-  transport budget and leaves default transaction and DA limits intact.
-  Every convergence check also queries the same finalized height
-  from each peer and verifies the BLS CommitQC for the witnessed execution post-state
-  root against the locally generated signed genesis committee. This authenticates
-  the committed witnessed writes. A test-only native Kura helper then reads each
-  peer's complete local WSV checkpoint and commit manifest, validates their exact
-  height/block/artifact binding and publication digest, and requires identical
-  full WSV hashes. This is local full-world convergence evidence; the QC does not
-  sign that complete WSV hash, and the public route is not a full-WSV verifier.
+  unqualified; the test sets an explicit 8-MiB TxGossip frame budget and leaves
+  default transaction and DA limits intact.
+  Every convergence check also queries the same finalized height from each peer
+  and authenticates the complete canonical block prefix from the locally generated
+  signed genesis, including exact three-vote CommitQCs and application attestations.
+  Each public ledger-state carrier must match that authenticated block and its
+  witnessed execution post-state root. Complete game records are compared separately
+  across every live peer; the witnessed root commits to the execution's changed rows.
   It uses zero stakes and never bypasses native proof admission.
-  The test reserves 32-MiB stacks for its entry and runtime workers, and sets an explicit 1-GiB Nexus storage budget per validator for the finite local workload.
+  The test reserves 32-MiB stacks for its entry and runtime workers, and sets an explicit 1-GiB SORA Nexus storage budget per validator for the finite local workload.
   Finalized ledger-state observations are retained under each peer's
   `game-finality-evidence/`.
   Run with `IROHA_TEST_REQUIRE_NETWORK=1 cargo iroha-fast -- test -p integration_tests --test core_api native_game_sessions::generic_game_pending_inputs_forfeit_and_restart_four_validators -- --exact --ignored --nocapture`.
@@ -419,9 +470,49 @@ carrier transactions keep committing on every peer past the retired
 rejoins, and the request stays pending on exactly its original slot
 ([ballot design](../specs/parliament_private_ballot_design.md) section 9).
 It does not install a below-threshold key session and does not replace the
-mandatory-NPoS corridors, which need the `test-network-parliament-signers`
+mandatory-NPoS corridors, which install the `test-network-parliament-signers`
 beacon fixture. Sortition corridors run on a signed 128-block NPoS epoch and
 compute each slot from the certified epoch length.
+
+A pulse never creates a block ([Sumeragi](../specs/sumeragi.md)): a leader
+starts pulse production only after selecting real work, and missing shares keep
+that work pending. Every corridor therefore carries a transaction into each
+pulse height, the mandatory pre-boundary heights and the sortition slots alike.
+The below-threshold corridor carries one into its pulse height as well, so its
+stall shows that one valid share does not meet the threshold of two rather than
+an idle chain. Its faulty seat attests genuine custody but signs a corrupted
+share; the native producer verifies its own share before retaining or
+broadcasting it, so that seat contributes nothing. Protocol code carries no
+fault-injection hook.
+
+The fixture key session is an ordinary signed all-edge DKG session of exactly
+four validators with threshold two. The harness owns every validator's
+consensus key, so it runs the complete ceremony (signed recipient keys, signed
+dealer broadcasts, all sixteen encrypted edges and their acceptances) with
+`deterministic_parliament_beacon_key_record_v1`, and ordinary execution replays
+that transcript when the lifecycle certificate installs it. A test daemon owns
+only its seat: it reads the seat from the committed session's recipient keys,
+re-derives the fixture dealers of that session and derives its one share
+against the committed transcript. It never rebuilds a transcript, because
+sealing an edge draws fresh randomness. Core installs a successor key only as
+the session of a certified committee-transition preparation, so the rotation
+corridor passes that exact session to
+`deterministic_parliament_beacon_key_record_for_session_v1`.
+
+`four_validator_certified_rotation_moves_mandatory_pulse_to_successor_session`
+(`sora_parliament_committee_rotation.rs`) runs on a signed 16-block NPoS epoch.
+The first boundary freezes the committee attempt for epoch 2. Inside the
+preparing epoch the incumbent committee certifies the attempt's successor
+transcript as the pending key, with the active bootstrap session as its
+compare-and-set predecessor; a target owner binds it as the attempt's
+credentials, and every target seat admits a readiness proof from its own
+fixture custody. The incumbent boundary at height 32 activates the prepared
+generation and the successor session together. The pulse at height 31 still
+belongs to the bootstrap session; the pulse at height 47 belongs to the
+successor and verifies against its replayed transcript. The four bonded
+validators are the whole candidate pool, so the rotation re-keys the same
+members in their election order; the uncredentialed attempt for epoch 3 is
+cancelled while the rotated generation stays.
 
 ### Running the Parliament corridors
 
@@ -430,7 +521,8 @@ funds registered citizens with signed transfers of the signed-genesis NPoS fee
 asset. Its finality reader validates the independently constructed genesis bundle
 and every contiguous embedded certificate, preserving exact four-validator,
 three-vote roster authority comparisons. The corridors exercise sortition, native
-pulses, public findings, epoch authorization and mandatory beacon custody.
+pulses, public findings, epoch authorization, mandatory beacon custody and a
+certified committee rotation of the beacon key.
 
 Prebuild the same-source native `iroha3d` with `test-network-parliament-signers`
 and the ordinary `iroha` CLI; point `TEST_NETWORK_BIN_IROHAD_PARLIAMENT_SIGNERS`
@@ -445,6 +537,16 @@ qualification; each corridor must run successfully with its exact test filter.
 
 ### Native SoraFS publication lifecycle
 
+The CLI service lifecycle fixtures use `tests/iroha_cli_storage.rs` to admit six
+signed storage providers (three Hot and three Warm), their native reserves,
+credit bonds and capacity before publishing service bundles. The capacity
+window covers the later pin's complete ingest deadline. Setup is one quoted
+native transaction; it does not inject storage state or bypass provider
+eligibility. `core_api iroha_cli::soracloud_mutations_use_live_torii_control_plane`
+checks deploy, upgrade, canary promotion and rollback with explicit authority
+fee payment. Its service fixture retains client-encrypted state; native FHE
+profile refusal remains covered by Core's dedicated security tests.
+
 `core_api::sorafs_publication::four_peer_publication_replication_retrieval_restart_and_native_repair`
 constructs four validators and three native software providers. Signed genesis
 establishes admission; ordinary transfers of the actual configured fee asset fund
@@ -457,13 +559,166 @@ It then executes the actual same-source `sorafs_cli deploy` with an independentl
 verified saved checkpoint, requires its complete success receipt and asset
 readback, and independently challenges the resulting native completion again.
 Set `TEST_NETWORK_BIN_SORAFS_CLI` to the absolute prebuilt `sorafs_cli` artifact
-built with `cli-orchestrator`; missing CLI artifacts fail before network startup.
+built with its default `cli-orchestrator` and `moderation-grpc` features. Missing CLI artifacts fail before network startup.
 The publication qualification test fails if the four-validator network cannot
 start; an unavailable sandbox cannot produce a passing skip.
 Each provider explicitly declares and bounds two GiB for these two small pins;
 the test does not preallocate that disk space.
 The gateway uses a genuinely signed and acknowledged empty compliance catalog;
 its configured optional HTTPS feed is not fetched by this scenario.
+
+The `core_api` target also contains
+`sorafs_publication::da_lifecycle::four_peer_multipart_da_publication_and_cold_parity_recovery`.
+Its signed multipart upload is included with paid ordinary work. The test
+independently verifies finality and calls native `deploy --da-source`. It rechecks
+the receipt's retained signed assignment and completion assertions and their
+compact proofs against the inclusion checkpoint, including the canonical
+replication order and all three provider IDs. After restarting two providers
+and stopping ingress, it checks each survivor's CID lookup against the published
+SoraFS manifest and recovers the original bytes using native `da-recover`. A second execution of the native CLI uses a bounded loopback
+gateway that withholds one data shard and serves each remaining request from a
+cold provider. This run requires an observed parity read and exact output bytes.
+
+### Signed RS16 data availability
+
+The Unix `sumeragi` target's
+`rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality`
+stops one voter before paid work, checks the surviving signers and each process's
+signed row custody, then verifies fresh row acquisition after the voter restarts.
+Run `rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality`
+with `--ignored --exact --test-threads=1` and set
+`IROHA_RS16_QUALIFICATION_COMMITTEE` to one of 7, 10, 13, 16, 19, 22, 25, 28,
+or 31 on a host provisioned for that many daemons. Each size stops all
+`f = (n - 1) / 3` voters before submission. The separate
+`observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality`
+test holds the observer's encrypted inbound link during paid consensus work.
+The Unix `rs16_last_row::observer_recovers_on_the_last_required_signed_row`
+test runs a real observer on a previously applied prefix. Four validators certify
+the target transaction before the observer starts its acquisition. With the
+validators offline, one authenticated test peer supplies the original signed
+metadata and rows. It opens the stopped validator's ticket replay ledger in
+that validator's working directory. The observer's admission log must show exactly one stripe
+at `k − 1`, every other stripe at `k`, and the same acquisition pending through
+duplicate deliveries. The source releases only the first parity coordinate of that
+stripe, so the observer must reconstruct the missing systematic row. Recovery must produce signed body custody,
+application of the original certified result, and the target account in local
+State. Production workload and committee-size qualification are tracked in
+`specs/sumeragi_goals.md`.
+
+The separately selected macOS
+`rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits` measures
+receiver repair on an Apple M4 Max with 128 GiB. Four validators and one
+observer first apply a warm block. With the observer offline, the validators
+then certify eight successive account registrations. Each pays one fee unit
+and carries a distinct 16 KiB metadata string generated from its height by
+a BLAKE3 stream over a 64-character alphabet. After every
+validator stops, one authenticated source retains all eight original blocks
+and serves them serially to the restarted observer. Each repair uses the
+signed 4+2 layout, holds the terminal stripe at three admitted rows and releases
+one parity row. The test requires one acquisition per block, the original
+certified result, and local account absence before release and presence after
+application.
+
+The receipt prints each original payload length, metadata digest, block hash, acquisition,
+observer PID/run and monotonic time from parity send to observed application.
+The nearest-rank p95 must be at most 10 seconds across all eight blocks. The
+test samples each daemon on both phase boundaries and a fixed 250 ms monotonic
+schedule during warmup, certification and each repair, including after
+application. Darwin `proc_pidinfo(PROC_PIDTASKALLINFO)` supplies the PID,
+process start time and current resident bytes together. The sampler retains the
+KiB granularity of Darwin `ps -o rss=` and writes receipts after the phase.
+Every requested PID and lifetime must match. A sample gap over one second
+invalidates the run. The error includes the measured gap, collection duration
+and PIDs. The sampled RSS peak per daemon must be at most 8 GiB. Allocation
+peaks between OS samples lie outside this measurement.
+
+Two earlier diagnostics using `ps` failed the one-second sampling criterion
+during certification. The first certified all eight blocks, with its last
+accepted RSS sample at 9.662 seconds. Its failed interval's exact duration
+was unavailable. The native sampler retains that one-second criterion along
+with the original 250 ms schedule, RSS limit and release latency limit.
+
+Select `--success-output immediate` in nextest, or `--show-output` in libtest,
+to retain the receipts from a passing run.
+
+For the Sumeragi tests, point `TEST_NETWORK_BIN_IROHAD` and
+`TEST_NETWORK_BIN_IROHA` at the absolute prebuilt candidate executables.
+The separate SoraFS publication test also uses `TEST_NETWORK_BIN_SORAFS_CLI`.
+Set `IROHA_TEST_REQUIRE_NETWORK=1` and `IROHA_TEST_SKIP_BUILD=1`. Run each
+required selection with an anchored filter and an empty-selection failure.
+For example:
+
+```sh
+cargo nextest run --locked -p integration_tests --test core_api --no-tests=fail --test-threads=1 \
+  -E 'test(/^sorafs_publication::da_lifecycle::four_peer_multipart_da_publication_and_cold_parity_recovery$/)'
+cargo nextest run --locked -p integration_tests --test sumeragi --no-tests=fail --test-threads=1 \
+  -E 'test(/^observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality$/)'
+cargo nextest run --locked -p integration_tests --test sumeragi --no-tests=fail --test-threads=1 \
+  -E 'test(/^rs16_last_row::observer_recovers_on_the_last_required_signed_row$/)'
+cargo nextest run --locked -p integration_tests --test sumeragi --no-tests=fail --test-threads=1 \
+  -E 'test(/^rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality$/)'
+cargo nextest run --locked -p integration_tests --test sumeragi --run-ignored only \
+  --no-tests=fail --test-threads=1 --success-output immediate \
+  -E 'test(/^rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits$/)'
+IROHA_RS16_QUALIFICATION_COMMITTEE=7 cargo nextest run --locked -p integration_tests \
+  --test sumeragi --run-ignored only --no-tests=fail --test-threads=1 \
+  -E 'test(/^rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality$/)'
+```
+
+Repeat the last command independently for each larger committee.
+
+The standard Cargo harness is also supported. Its exact filter can succeed with
+zero matches. The following shell function checks discovery, the child exit,
+the completed list of passing tests and the one-test summary. Worker logs can
+interrupt the live status line. Successful test receipts appear in the transcript.
+
+```sh
+da_test() (
+  set -eu
+  target=$1
+  name=$2
+  shift 2
+  output=$(mktemp -d)
+  trap 'rm -rf "$output"' EXIT
+  cargo test --locked -p integration_tests --test "$target" "$name" -- \
+    --exact --list --format terse "$@" > "$output/list"
+  if ! awk -v name="$name" '/: test$/ { count++; if ($0 != name ": test") bad=1 }
+       END { exit !(count == 1 && !bad) }' "$output/list"; then
+    cat "$output/list" >&2
+    exit 1
+  fi
+  if ! cargo test --locked -p integration_tests --test "$target" "$name" -- \
+    --exact --format pretty --color never --test-threads=1 --show-output "$@" > "$output/run"; then
+    cat "$output/run" >&2
+    exit 1
+  fi
+  cat "$output/run"
+  awk -v name="$name" '
+    $0 == "    " name { passed++ }
+    /^test result:/ {
+      summaries++
+      if ($0 !~ /^test result: ok[.] 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$/) bad=1
+    }
+    END { exit !(passed == 1 && summaries == 1 && !bad) }' "$output/run"
+)
+
+set -e
+da_test core_api sorafs_publication::da_lifecycle::four_peer_multipart_da_publication_and_cold_parity_recovery
+da_test sumeragi observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality
+da_test sumeragi rs16_last_row::observer_recovers_on_the_last_required_signed_row
+da_test sumeragi rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality
+da_test sumeragi rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits --ignored
+IROHA_RS16_QUALIFICATION_COMMITTEE=7 da_test sumeragi rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality --ignored
+```
+
+
+The Taira-only repair is specified in `specs/sorafs/taira_repair_v1.md`.
+Its deployment identity deliberately refuses a freshly generated test network.
+Focused Core tests cover the signed certificate boundary, original selection,
+SoraFS initialization, BPNG state preservation and rollback. These tests do not
+replace retained-history replay or actual client verification across the repair.
+The retired lifecycle-carrier publication scenario is removed because its action
+changed an already selected immutable definition and was never deployed.
 
 ### Paid linked full return at the final block
 
@@ -685,3 +940,34 @@ the scenario's in-process serial guard does not replace those two permits. Wrong
 settings fail immediately rather than hanging on the second root. The separate
 four-validator fixture needs one permit and logs the SHA-256 of its exact compiled
 and deployed artifact for comparison with the component benchmark.
+
+The test is ignored until both roots can activate game partitions through governance.
+The draft route refuses `iroha.game_partition.v1` on its own; the only draftable route,
+`iroha.runtime.native_game_capture.v1`, refuses the unreserved export and import this
+scenario and the daemon's delivery worker use, and Parliament cannot yet enact any runtime
+change set (next section).
+
+### Governed runtime activation
+
+`governed_activation` in `core_api` drives a release addition's activation through public
+interfaces only (`tests/support/governed_activation.rs`, `specs/runtime_upgrades.md`
+"Lifecycle"): every validator drafts the change set from its release catalog
+(`POST /v1/runtime/upgrades/draft`) and all must agree; Alice, granted
+`CanProposeRuntimeChangeSet` in genesis beside the committed `runtime_upgrade_policy_v1`
+notice, signs the baseline proposal the node drafts (`POST /v1/runtime/upgrades/propose`) and
+opens its baseline Parliament attempt; Parliament's enactment records the change set
+`Scheduled`; every node signs its support (`POST /v1/runtime/upgrades/attest/{id}`); and
+signed carriers reach the effective height, where every peer must report the activation, the
+successor selection and a release that executes it. There is no configuration toggle, no
+injected certificate or record, and no fixture activation.
+
+On this release the path stops at Parliament approval: a runtime-upgrade attempt ends in the
+Policy Jury's hidden ballot, the baseline's is the retired timed-OVN ballot, and the anonymous
+ballot family is itself an inactive addition that enacts nothing
+(`ParliamentApprovalUnavailable`). `governed_activation_reaches_parliament_and_schedules_nothing_without_it`
+runs every earlier step on four `NPoS` validators and checks that no node attests and no
+selection moves past the effective height;
+`four_validators_activate_the_anonymous_ballot_family_through_parliament` is the complete
+path and stays ignored until Parliament can enact the change set. Run the first with
+`cargo test -p integration_tests --test core_api governed_activation:: -- --nocapture --test-threads=1`
+against a same-source `iroha3d`.

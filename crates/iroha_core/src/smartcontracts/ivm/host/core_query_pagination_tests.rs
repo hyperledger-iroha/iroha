@@ -369,7 +369,7 @@ fn execute_query_syscall_out_of_gas_when_budget_exhausted() {
     let err = host
         .syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY, &mut vm)
         .expect_err("query should run out of gas");
-    assert!(matches!(err, ivm::VMError::OutOfGas));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::OutOfGas)));
 }
 #[test]
 fn execute_query_syscall_out_of_gas_when_response_bytes_exceed_budget() {
@@ -389,7 +389,7 @@ fn execute_query_syscall_out_of_gas_when_response_bytes_exceed_budget() {
     let err = host
         .syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY, &mut vm)
         .expect_err("query should run out of gas on response bytes");
-    assert!(matches!(err, ivm::VMError::OutOfGas));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::OutOfGas)));
 }
 #[test]
 fn execute_query_syscall_rejects_continue_request() {
@@ -414,7 +414,7 @@ fn execute_query_syscall_rejects_continue_request() {
     let err = host
         .syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY, &mut vm)
         .expect_err("continue should be rejected");
-    assert!(matches!(err, ivm::VMError::PermissionDenied));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::PermissionDenied)));
 }
 
 #[test]
@@ -428,17 +428,17 @@ fn dispatched_failed_query_consumes_its_fail_closed_reserve() {
     let mut host = CoreHostImpl::new(fixture_account("alice"));
     host.set_query_state(&view);
     let code = [
-        ivm::encoding::wide::encode_sys(
-            ivm::instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY).expect("syscall fits"),
-        )
-        .to_le_bytes(),
+        ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY)
+            .to_le_bytes(),
         ivm::encoding::wide::encode_halt().to_le_bytes(),
     ]
     .concat();
     let mut vm = IVM::new(10_000);
-    vm.load_program(&build_program(&code, 0))
-        .expect("load query program");
+    vm.load_program_for_profile(
+        &build_program(&code),
+        crate::ivm_test_support::declared_profile(&build_program(&code)),
+    )
+    .expect("load query program");
     let request = QueryRequest::Continue(ForwardCursor {
         query: "ivm-cursor".to_owned(),
         cursor: nonzero!(1_u64),
@@ -451,10 +451,10 @@ fn dispatched_failed_query_consumes_its_fail_closed_reserve() {
         .run_with_host(&mut host)
         .expect_err("continuation queries are rejected");
     assert!(matches!(
-        (&(error), &(ivm::VMError::PermissionDenied)),
+        (&(error), &(ivm::VMError::Trap(VmTrap::PermissionDenied))),
         (
-            ivm::VMError::PermissionDenied,
-            ivm::VMError::PermissionDenied
+            ivm::VMError::Trap(VmTrap::PermissionDenied),
+            ivm::VMError::Trap(VmTrap::PermissionDenied)
         )
     ));
     assert_eq!(

@@ -46,11 +46,7 @@ macro_rules! record_inventory {
 
         #[test]
         fn compiled_record_inventory_covers_every_fixture_row() {
-            let rows: norito::json::Value = norito::json::from_str(include_str!(
-                "../../tests/fixtures/instruction_record_generated_identity_frames.json"
-            ))
-            .expect("instruction record fixture JSON");
-            let rows = rows.as_array().expect("instruction record rows");
+            let rows: Vec<_> = super::fixture_rows().collect();
             let expected: std::collections::BTreeSet<_> = rows
                 .iter()
                 .map(|row| {
@@ -630,6 +626,11 @@ record!(
     privacy_bootstrap_privacy_orchard_pool_v1,
     crate::isi::privacy::BootstrapPrivacyOrchardPoolV1,
     "iroha_data_model::isi::privacy::BootstrapPrivacyOrchardPoolV1"
+);
+record!(
+    privacy_bootstrap_privacy_ironwood_pool_v1,
+    crate::isi::privacy::BootstrapPrivacyIronwoodPoolV1,
+    "iroha_data_model::isi::privacy::BootstrapPrivacyIronwoodPoolV1"
 );
 record!(
     privacy_bootstrap_privacy_pgc_accounts_v1,
@@ -1811,5 +1812,31 @@ record!(
     asset_escrow_scope_initialize_v1,
     crate::isi::asset_escrow_scope::InitializeAssetEscrowReadScopeV1,
     "iroha_data_model::isi::asset_escrow_scope::InitializeAssetEscrowReadScopeV1"
+);
+
+record!(
+    private_swap_record_priced_settlement_commit_v1,
+    crate::isi::private_swap::RecordPricedSettlementCommitV1,
+    "iroha_data_model::isi::private_swap::RecordPricedSettlementCommitV1"
+);
+record!(
+    private_swap_register_priced_settlement_prepare_v1,
+    crate::isi::private_swap::RegisterPricedSettlementPrepareV1,
+    "iroha_data_model::isi::private_swap::RegisterPricedSettlementPrepareV1"
+);
+record!(
+    private_swap_register_private_swap_pool_v1,
+    crate::isi::private_swap::RegisterPrivateSwapPoolV1,
+    "iroha_data_model::isi::private_swap::RegisterPrivateSwapPoolV1"
+);
+record!(
+    private_swap_release_expired_priced_settlement_v1,
+    crate::isi::private_swap::ReleaseExpiredPricedSettlementV1,
+    "iroha_data_model::isi::private_swap::ReleaseExpiredPricedSettlementV1"
+);
+record!(
+    private_swap_update_private_swap_pool_v1,
+    crate::isi::private_swap::UpdatePrivateSwapPoolV1,
+    "iroha_data_model::isi::private_swap::UpdatePrivateSwapPoolV1"
 );
 }

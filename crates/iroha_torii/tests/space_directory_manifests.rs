@@ -44,7 +44,7 @@ fn world_with_uaid_owner(owner: &AccountId, uaid: UniversalAccountId) -> World {
 fn filtered_manifests_uri(uaid: &UniversalAccountId, filter: &str) -> String {
     format!(
         "/v1/space-directory/uaids/{uaid}/manifests?filter={}&include_total=true",
-        urlencoding::encode(filter)
+        iroha_torii::test_utils::percent_encode(filter)
     )
 }
 fn checked_space_directory_ed25519_key_fixture() -> KeyPair {
@@ -102,15 +102,16 @@ async fn decode_unsigned_transaction_draft(
         encoded,
         "transaction draft must use canonical padded base64",
     );
-    let _guard = norito::core::PayloadCtxGuard::enter(&bytes);
-    let mut cursor = std::io::Cursor::new(bytes.as_slice());
-    let payload = TransactionPayload::decode(&mut cursor).expect("decode transaction payload");
-    assert_eq!(
-        usize::try_from(cursor.position()).unwrap(),
-        bytes.len(),
-        "transaction payload must not contain trailing bytes",
-    );
-    payload
+    norito::core::with_payload_ctx(&bytes, || {
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let payload = TransactionPayload::decode(&mut cursor).expect("decode transaction payload");
+        assert_eq!(
+            usize::try_from(cursor.position()).unwrap(),
+            bytes.len(),
+            "transaction payload must not contain trailing bytes",
+        );
+        payload
+    })
 }
 struct ManifestMutationState {
     queue: Arc<Queue>,
@@ -297,13 +298,13 @@ fn space_directory_ed25519_fixture_uses_checked_key_generation() {
     assert_eq!(algorithm, Algorithm::Ed25519);
 }
 #[test]
-fn space_directory_account_fixture_uses_checked_ed25519_key_generation() {
+fn space_directory_account_fixture_uses_checked_default_key_generation() {
+    // The account is only seeded data and signs nothing, so it keeps the default algorithm.
     let account = checked_space_directory_account_fixture();
     let algorithm = account
-        .expect_single_signatory()
-        .try_algorithm()
-        .expect("fixture space directory account public key has a valid algorithm");
-    assert_eq!(algorithm, Algorithm::Ed25519);
+        .single_key_algorithm()
+        .expect("fixture space directory account is a single-key account");
+    assert_eq!(algorithm, Algorithm::default());
 }
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -403,10 +404,7 @@ async fn space_directory_manifest_endpoint_returns_records() {
     // Dataspace filter excludes unknown ids.
     let resp = fixtures::request_get(
         &app,
-        &filtered_manifests_uri(
-            &uaid,
-            &format!("dataspace_id = {}", dataspace.as_u64() + 1),
-        ),
+        &filtered_manifests_uri(&uaid, &format!("dataspace_id = {}", dataspace.as_u64() + 1)),
     )
     .await
     .expect("response");
@@ -801,7 +799,7 @@ async fn space_directory_manifest_endpoint_reports_filtered_total_across_pages()
         .router()
         .oneshot(fixtures::get_request(&format!(
             "{first_page_uri}&cursor={}",
-            urlencoding::encode(cursor)
+            iroha_torii::test_utils::percent_encode(cursor)
         )))
         .await
         .expect("second page response");

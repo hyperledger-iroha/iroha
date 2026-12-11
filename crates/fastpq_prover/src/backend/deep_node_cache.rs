@@ -1,9 +1,9 @@
 //! Per-attempt internal Merkle nodes with exact geometry, context and opening binding.
 //!
-//! Only internal digests survive the first commitment traversal. After transcript
-//! queries, the same masked polynomials regenerate queried leaves and leaf-level
-//! siblings. The original canonical multiproof reconstructs the committed root
-//! before any opening leaves this owner. No cache is shared between attempts.
+//! The commitment retains odd internal levels and the root. Each omitted
+//! internal sibling takes one parent hash over retained children. The same
+//! masked polynomials regenerate queried leaves and leaf-level siblings. The
+//! canonical multiproof authenticates the entire opening before disclosure.
 
 use fastpq_isi::keccak256::Sha3Digest256V1 as Digest;
 use zeroize::Zeroize;
@@ -11,8 +11,8 @@ use zeroize::Zeroize;
 use super::{
     deep_binding::{Context, Oracle},
     deep_geometry::{LDE_ROWS, QUERY_COUNT},
-    masked_quotient::{checked_add as add, checked_mul as mul},
     merkle_multiproof::{MultiproofLimits, MultiproofPlan},
+    plan_arithmetic::{checked_add as add, checked_mul as mul},
     secret_polynomial::SecretPolynomial,
 };
 use crate::{DigestExecutionV1, Error, Result};
@@ -26,6 +26,7 @@ pub(super) struct NodeCachePlan {
     oracle: Oracle,
     leaves: usize,
     nodes: usize,
+    retained_nodes: usize,
     pub(super) payload_bytes: usize,
     pub(super) work_units: usize,
 }
@@ -44,7 +45,15 @@ impl NodeCachePlan {
             ));
         }
         let nodes = leaves.saturating_sub(1).max(1);
-        let payload_bytes = add(mul(nodes, Digest::BYTES)?, mul(nodes.div_ceil(64), 8)?)?;
+        let retained_nodes = 1
+            + (1..leaves.ilog2())
+                .step_by(2)
+                .map(|level| leaves >> level)
+                .sum::<usize>();
+        let payload_bytes = add(
+            mul(retained_nodes, Digest::BYTES)?,
+            mul(nodes.div_ceil(64), 8)?,
+        )?;
         // Initialization, canonical/coverage checks, insertion and erasure. The
         // old replay work remains charged separately as a conservative bound.
         let work_units = mul(payload_bytes, 8)?;
@@ -52,6 +61,7 @@ impl NodeCachePlan {
             oracle,
             leaves,
             nodes,
+            retained_nodes,
             payload_bytes,
             work_units,
         })
@@ -60,7 +70,7 @@ impl NodeCachePlan {
         Ok(PendingNodes {
             plan: self,
             binding: binding.clone(),
-            nodes: ClearingNodes(SecretPolynomial::zeroed(self.nodes)?),
+            nodes: ClearingNodes(SecretPolynomial::zeroed(self.retained_nodes)?),
             coverage: SecretPolynomial::zeroed(self.nodes.div_ceil(64))?,
             count: 0,
             failed: false,
@@ -81,6 +91,24 @@ impl NodeCachePlan {
         }
         Ok(self.leaves - (self.leaves >> (level - 1)) + index)
     }
+
+    /// Start of a retained level, given a validated internal coordinate.
+    fn retained_start(self, level: usize) -> Option<usize> {
+        if self.leaves >> level <= 1 {
+            return Some(self.retained_nodes - 1);
+        }
+        // Previous odd levels have widths n/2 + n/8 + ... + n/2^(level-2).
+        (level % 2 == 1).then(|| (self.leaves - (self.leaves >> (level - 1))) / 3 * 2)
+    }
+}
+
+/// At a skipped level, each queried path can need one sibling, and each
+/// disjoint pair of nodes can supply at most one such sibling.
+pub(super) fn rebuilt_sibling_bound(leaves: usize, queries: usize) -> usize {
+    (2..leaves.ilog2())
+        .step_by(2)
+        .map(|level| queries.min(leaves >> (level + 1)))
+        .sum()
 }
 
 /// Additional opening scratch, conservatively summed with the previous phase
@@ -179,7 +207,9 @@ impl PendingNodes {
             return Err(invalid("internal-node cache received a duplicate write"));
         }
         self.coverage[slot / 64] |= bit;
-        self.nodes.0[slot] = value.into_bytes();
+        if let Some(start) = self.plan.retained_start(level) {
+            self.nodes.0[start + index] = value.into_bytes();
+        }
         self.count += 1;
         self.failed = false;
         Ok(())
@@ -187,7 +217,7 @@ impl PendingNodes {
     pub(super) fn finish(self, root: Digest) -> Result<CompletedNodes> {
         if self.failed
             || self.count != self.plan.nodes
-            || self.nodes.0[self.plan.nodes - 1] != root.into_bytes()
+            || self.nodes.0[self.plan.retained_nodes - 1] != root.into_bytes()
         {
             return Err(invalid(
                 "internal-node cache is incomplete or has another root",
@@ -239,6 +269,27 @@ pub(super) struct CommittedNodes<'a> {
 impl CommittedNodes<'_> {
     pub(super) fn oracle(&self) -> Oracle {
         self.nodes.plan.oracle
+    }
+    fn internal_sibling(&self, level: usize, index: usize) -> Result<Digest> {
+        let plan = self.nodes.plan;
+        plan.slot(level, index)?;
+        let digests = &self.nodes.nodes.0;
+        if let Some(start) = plan.retained_start(level) {
+            return Ok(digest(digests[start + index]));
+        }
+        let start = plan
+            .retained_start(level - 1)
+            .expect("odd child level is retained");
+        let left = start + 2 * index;
+        self.binding
+            .hash_parent_at(
+                plan.oracle,
+                level,
+                index,
+                digest(digests[left]),
+                digest(digests[left + 1]),
+            )
+            .map_err(|error| binding_error(&error))
     }
     pub(super) fn open(
         self,
@@ -303,7 +354,7 @@ impl CommittedNodes<'_> {
                         .expect("leaf sibling included")],
                 )
             } else {
-                digest(self.nodes.nodes.0[self.nodes.plan.slot(position.level, position.index)?])
+                self.internal_sibling(position.level, position.index)?
             };
         }
         plan.verify_with(

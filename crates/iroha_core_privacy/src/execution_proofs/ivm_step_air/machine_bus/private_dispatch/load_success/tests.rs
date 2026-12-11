@@ -7,6 +7,7 @@ use ivm::{
     execution_diagnostics::DiagnosticExecutionRecorders,
     execution_memory_recorder::{DiagnosticMemoryAccessKind, DiagnosticMemoryPrivacyTag},
 };
+use ivm_abi::error::VmTrap;
 use packet::Event;
 
 #[derive(Clone)]
@@ -49,7 +50,7 @@ fn word_event(index: u32, clock: u32, before: u64, after: u64, write: bool) -> [
         write,
     )
 }
-fn program(base: u8, destination: u8, imm: i8) -> Program {
+fn program(base: u8, destination: u8, imm: i16) -> Program {
     Program::new(dispatch_tests::contract(
         &[
             enc::encode_load(wide::memory::LOAD64, destination, base, imm),
@@ -78,7 +79,7 @@ impl Fixture {
         let mut dispatch = dispatch_tests::Fixture::new(program, pc_slot, false, 0);
         dispatch.schedule = schedule.dispatch();
         let instruction = program.words[pc_slot];
-        let base = address.wrapping_sub(i64::cast_unsigned(i64::from(wide::imm8(instruction))));
+        let base = address.wrapping_sub(i64::cast_unsigned(i64::from(wide::imm14(instruction))));
         let destination = wide::rd(instruction);
         let old_tag = old_tag && destination != 0 && destination != wide::rs1(instruction);
         let old_value = if destination == 0 {
@@ -97,7 +98,7 @@ impl Fixture {
         dispatch_tests::carries(
             &mut dispatch.row[super::super::CARRIES + 8..super::super::CARRIES + 12],
             base,
-            i64::cast_unsigned(i64::from(wide::imm8(instruction))),
+            i64::cast_unsigned(i64::from(wide::imm14(instruction))),
             false,
         );
         dispatch.packets.fields[4] = dispatch_tests::event(
@@ -825,7 +826,7 @@ impl Fixture {
         let memory = originals.producer(32);
         let instruction = record.instruction.unwrap();
         let address = before.registers[wide::rs1(instruction)]
-            .wrapping_add_signed(i64::from(wide::imm8(instruction)));
+            .wrapping_add_signed(i64::from(wide::imm14(instruction)));
         assert_eq!(memory[INDEX], F(address >> 4));
         let cell = address & !15;
         let privacy = u16::from_le_bytes(
@@ -944,7 +945,7 @@ fn assert_native_load_record(
         packet::half(original.producer(4), BEFORE, 0)
     );
     assert!(!record.before.tags[base]);
-    for register in 0..256 {
+    for register in 0..ivm::parallel::REGISTER_COUNT {
         if register == destination && register != 0 {
             let packet = original.producer(33);
             assert_eq!(
@@ -1130,13 +1131,15 @@ fn actual_native_private_stack_load_preserves_atomic_value_and_tag_and_rejects_f
         let stack_start = stack_top - u64::from(frame_bytes);
         let setup_gas = 8 + ivm::call_gas::frame(frame_bytes, 1).unwrap();
 
-        let read_fault = |address| VMError::MemoryAccessViolation {
-            addr: u32::from_le_bytes(
-                u64::to_le_bytes(address)[..4]
-                    .try_into()
-                    .expect("low-byte width"),
-            ),
-            perm: Perm::READ,
+        let read_fault = |address| {
+            VMError::Trap(VmTrap::MemoryAccessViolation {
+                addr: u32::from_le_bytes(
+                    u64::to_le_bytes(address)[..4]
+                        .try_into()
+                        .expect("low-byte width"),
+                ),
+                perm: Perm::READ,
+            })
         };
         // LOAD64 checks base privacy before reading; load_u64 checks alignment
         // before permissions. Base gas is charged before those checks, but an
@@ -1146,27 +1149,27 @@ fn actual_native_private_stack_load_preserves_atomic_value_and_tag_and_rejects_f
                 Memory::HEAP_START + 0x100,
                 true,
                 1_000,
-                VMError::PrivacyViolation,
+                VMError::Trap(VmTrap::PrivacyViolation),
                 VmTrapKind::PrivacyViolation,
             ),
             (
                 Memory::HEAP_START + 0x101,
                 false,
                 1_000,
-                VMError::MisalignedAccess {
+                VMError::Trap(VmTrap::MisalignedAccess {
                     addr: u32::from_le_bytes(
                         u64::to_le_bytes(Memory::HEAP_START + 0x101)[..4]
                             .try_into()
                             .expect("low-byte width"),
                     ),
-                },
+                }),
                 VmTrapKind::MemoryFault,
             ),
             (
                 Memory::HEAP_START + 0x100,
                 false,
                 setup_gas + 2,
-                VMError::OutOfGas,
+                VMError::Trap(VmTrap::OutOfGas),
                 VmTrapKind::OutOfGas,
             ),
             (
@@ -1216,21 +1219,24 @@ fn actual_native_private_stack_load_preserves_atomic_value_and_tag_and_rejects_f
                 ),
                 expected_error
             ) {
-                (Err(VMError::PrivacyViolation), VMError::PrivacyViolation)
-                | (Err(VMError::OutOfGas), VMError::OutOfGas) => true,
                 (
-                    Err(VMError::MisalignedAccess { addr: actual }),
-                    VMError::MisalignedAccess { addr: expected },
+                    Err(VMError::Trap(VmTrap::PrivacyViolation)),
+                    VMError::Trap(VmTrap::PrivacyViolation),
+                )
+                | (Err(VMError::Trap(VmTrap::OutOfGas)), VMError::Trap(VmTrap::OutOfGas)) => true,
+                (
+                    Err(VMError::Trap(VmTrap::MisalignedAccess { addr: actual })),
+                    VMError::Trap(VmTrap::MisalignedAccess { addr: expected }),
                 ) => actual == expected,
                 (
-                    Err(VMError::MemoryAccessViolation {
+                    Err(VMError::Trap(VmTrap::MemoryAccessViolation {
                         addr: actual_addr,
                         perm: actual_perm,
-                    }),
-                    VMError::MemoryAccessViolation {
+                    })),
+                    VMError::Trap(VmTrap::MemoryAccessViolation {
                         addr: expected_addr,
                         perm: expected_perm,
-                    },
+                    }),
                 ) => actual_addr == expected_addr && actual_perm == expected_perm,
                 _ => false,
             });

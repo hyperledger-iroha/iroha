@@ -1,7 +1,7 @@
 //! Address encoding utilities for accounts.
 use super::{
     AccountController, AccountId, MultisigMember, MultisigPolicy, MultisigPolicyError,
-    curve::{CurveId, CurveRegistryError},
+    curve::{CurveId, CurveRegistryError, admit_algorithm_public_key},
 };
 use core::{
     convert::{TryFrom, TryInto},
@@ -49,13 +49,12 @@ const I105_SENTINEL_SORA: &str = "sora";
 const I105_SENTINEL_TEST: &str = "test";
 const I105_SENTINEL_DEV: &str = "dev";
 const I105_SENTINEL_FALLBACK_PREFIX: &str = "n";
-const I105_CHECKSUM_LEN: usize = 6;
-const BECH32M_CONST: u32 = 0x2bc8_30a3;
+pub(super) const I105_CHECKSUM_LEN: usize = 6;
 const I105_BASE_U8: u8 = 105;
-const I105_BASE: u32 = I105_BASE_U8 as u32;
-const CHAIN_DISCRIMINANT_SORA: u16 = 0x02F1;
-const CHAIN_DISCRIMINANT_TEST: u16 = 0x0171;
-const CHAIN_DISCRIMINANT_DEV: u16 = 0x0000;
+pub(super) const I105_BASE: u32 = I105_BASE_U8 as u32;
+pub(super) const CHAIN_DISCRIMINANT_SORA: u16 = 0x02F1;
+pub(super) const CHAIN_DISCRIMINANT_TEST: u16 = 0x0171;
+pub(super) const CHAIN_DISCRIMINANT_DEV: u16 = 0x0000;
 const DEFAULT_CHAIN_DISCRIMINANT: u16 = CHAIN_DISCRIMINANT_SORA;
 static CHAIN_DISCRIMINANT: AtomicU16 = AtomicU16::new(DEFAULT_CHAIN_DISCRIMINANT);
 thread_local! {
@@ -286,8 +285,8 @@ impl AccountAddress {
     ///
     /// Returns [`AccountAddressError`] when the controller payload cannot be decoded.
     pub fn to_account_id(&self) -> Result<AccountId, AccountAddressError> {
-        let controller = self.to_account_controller()?;
-        Ok(AccountId { controller })
+        self.to_account_controller()
+            .map(AccountId::from_embedded_controller)
     }
     pub(crate) fn to_account_controller(&self) -> Result<AccountController, AccountAddressError> {
         self.controller.to_account_controller()
@@ -485,7 +484,7 @@ fn account_address_from_json_str(literal: &str) -> Result<AccountAddress, json::
     }
 }
 
-pub(super) fn map_account_address_json_error(error: AccountAddressError) -> json::Error {
+pub(crate) fn map_account_address_json_error(error: AccountAddressError) -> json::Error {
     match error {
         AccountAddressError::UnsupportedImplementation(original) => {
             json::Error::UnsupportedFeature(original.algorithm.as_static_str())
@@ -984,19 +983,6 @@ fn preflight_multisig_members(
     }
     Ok(())
 }
-fn decode_public_key(
-    algorithm: Algorithm,
-    payload: &[u8],
-) -> Result<PublicKey, AccountAddressError> {
-    // Preserve the original fixed operation cause before the generic codec
-    // adapter. This is the same unavailable-parser precedence as the shared
-    // decoder, before validation or allocation; ML-DSA geometry remains available.
-    algorithm
-        .require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey)
-        .map_err(AccountAddressError::UnsupportedImplementation)?;
-    PublicKey::from_bytes_for_decode(algorithm, payload)
-        .map_err(AccountAddressError::from_decode_error)
-}
 #[allow(unsafe_code)]
 fn allocate_multisig_members(
     member_count: usize,
@@ -1371,98 +1357,22 @@ fn validate_base_n_digits(digits: &[u8], base: u32) -> Result<(), AccountAddress
     }
     Ok(())
 }
-/// Bech32m-style checksum digits over the `snx` domain for a canonical account payload.
+/// Bech32m checksum digits over the `snx` domain for a canonical account payload.
 #[doc(hidden)]
 #[must_use]
 pub fn i105_checksum_digits(canonical: &[u8]) -> [u8; I105_CHECKSUM_LEN] {
-    let mut chk = 1_u32;
-    for byte in "snx".bytes() {
-        chk = bech32_polymod_step(chk, byte >> 5);
-    }
-    chk = bech32_polymod_step(chk, 0);
-    for byte in "snx".bytes() {
-        chk = bech32_polymod_step(chk, byte & 0x1f);
-    }
-    let mut acc = 0_u32;
-    let mut bits = 0_u32;
-    for &byte in canonical {
-        acc = (acc << 8) | u32::from(byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            chk = bech32_polymod_step(chk, u8::try_from((acc >> bits) & 0x1f).unwrap());
-        }
-    }
-    if bits > 0 {
-        chk = bech32_polymod_step(
-            chk,
-            u8::try_from((acc << (5 - bits)) & 0x1f).expect("base32 limb fits in u8"),
-        );
-    }
-    for _ in 0..I105_CHECKSUM_LEN {
-        chk = bech32_polymod_step(chk, 0);
-    }
-    let polymod = chk ^ BECH32M_CONST;
-    let mut result = [0_u8; I105_CHECKSUM_LEN];
-    for (index, slot) in result.iter_mut().enumerate() {
-        let shift = 5 * (I105_CHECKSUM_LEN - 1 - index);
-        *slot = u8::try_from((polymod >> shift) & 0x1f).expect("checksum limb fits in u8");
-    }
-    result
-}
-#[cfg(test)]
-fn convert_to_base32(data: &[u8]) -> Vec<u8> {
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    let mut out = Vec::with_capacity((data.len() * 8).div_ceil(5));
-    for &byte in data {
-        acc = (acc << 8) | u32::from(byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            let value = u8::try_from((acc >> bits) & 0x1f).expect("base32 limb fits in u8");
-            out.push(value);
-        }
-    }
-    if bits > 0 {
-        let value = u8::try_from((acc << (5 - bits)) & 0x1f).expect("base32 limb fits in u8");
-        out.push(value);
-    }
-    out
-}
-fn bech32_polymod_step(mut chk: u32, value: u8) -> u32 {
-    const GEN: [u32; 5] = [
-        0x3b6a_57b2,
-        0x2650_8e6d,
-        0x1ea1_19fa,
-        0x3d42_33dd,
-        0x2a14_62b3,
-    ];
-    let top = chk >> 25;
-    chk = ((chk & 0x1ff_ffff) << 5) ^ u32::from(value);
-    for (index, generator) in GEN.iter().enumerate() {
-        if (top >> index) & 1 == 1 {
-            chk ^= generator;
-        }
-    }
-    chk
-}
-#[cfg(test)]
-fn expand_hrp(hrp: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(hrp.len() * 2 + 1);
-    for byte in hrp.bytes() {
-        out.push(byte >> 5);
-    }
-    out.push(0);
-    out.extend(hrp.bytes().map(|byte| byte & 0x1f));
-    out
+    crate::bech32::create_checksum(
+        crate::bech32::Variant::Bech32m,
+        "snx",
+        crate::bech32::BytesToValues::new(canonical),
+    )
 }
 #[cfg(test)]
 fn decode_i105_payload(payload: &str) -> Result<Vec<u8>, AccountAddressError> {
     decode::decode_i105_payload(payload, &decode::Ordinary).map(|work| work.values)
 }
 
-fn lookup_i105_digit(symbol: char) -> Option<u8> {
+pub(super) fn lookup_i105_digit(symbol: char) -> Option<u8> {
     I105_DIGITS_BY_SYMBOL
         .binary_search_by_key(&symbol, |entry| entry.0)
         .ok()
@@ -1658,7 +1568,7 @@ mod tests {
             {
                 continue;
             }
-            let error = decode_public_key(algorithm, &[1; 48]).unwrap_err();
+            let error = admit_algorithm_public_key(algorithm, &[1; 48]).unwrap_err();
             assert!(
                 matches!(&error, AccountAddressError::UnsupportedImplementation(original)
                     if *original == algorithm.require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey).unwrap_err())
@@ -1950,17 +1860,13 @@ mod tests {
     }
 
     #[test]
-    fn base32_and_checksum_helpers_cover_empty_and_partial_bytes() {
-        assert_eq!(convert_to_base32(&[]), Vec::<u8>::new());
-        assert_eq!(convert_to_base32(&[0x00]), vec![0, 0]);
-        assert_eq!(convert_to_base32(&[0xff]), vec![31, 28]);
-        assert_eq!(expand_hrp("snx"), vec![3, 3, 3, 0, 19, 14, 24]);
-        let checksum = i105_checksum_digits(&[0x02, 0x00, 0x01]);
-        assert_eq!(checksum.len(), I105_CHECKSUM_LEN);
-        assert!(
-            checksum.iter().all(|digit| u32::from(*digit) < 32),
-            "bech32m checksum digits must be base32 limbs"
+    fn i105_checksum_digits_cover_empty_and_partial_bytes() {
+        // Values pinned from the pre-consolidation polymod implementation.
+        assert_eq!(
+            i105_checksum_digits(&[0x02, 0x00, 0x01]),
+            [9, 22, 18, 0, 20, 22]
         );
+        assert_eq!(i105_checksum_digits(&[]), [8, 4, 24, 15, 6, 6]);
     }
     #[test]
     fn truncated_selector_prefixed_payloads_are_rejected() {
@@ -2138,10 +2044,7 @@ mod tests {
         let archived = norito::core::archived_from_slice::<AccountAddress>(&payload)
             .expect("sized archived marker");
         let _flags = norito::core::DecodeFlagsGuard::enter(0);
-        let _context = norito::core::PayloadCtxGuard::enter(archived.bytes());
-        let attempt = catch_unwind(AssertUnwindSafe(|| {
-            <AccountAddress as DeserializePayload<'_>>::try_deserialize(archived.as_ref())
-        }));
+        let attempt = catch_unwind(AssertUnwindSafe(|| archived.try_deserialize()));
         let result = attempt.expect("fallible AccountAddress decode must not panic");
         assert!(result.is_err(), "malformed Vec framing must fail closed");
     }
@@ -2363,29 +2266,36 @@ mod tests {
         assert_eq!(controller.single_signatory(), Some(&public_key));
     }
     #[test]
-    fn account_address_encodes_mldsa_controller_with_extended_length() {
-        let (public_key, _) = checked_random_keypair_with_algorithm(Algorithm::MlDsa).into_parts();
-        let (_algorithm, key_payload) = public_key
-            .try_to_bytes()
-            .expect("fixture ML-DSA public key must be well-formed");
-        assert!(
-            key_payload.len() > u8::MAX as usize,
-            "ML-DSA public keys must exercise extended single-key encoding"
-        );
-        let account = AccountId::new(public_key.clone());
-        let address = AccountAddress::from_account_id(&account).expect("encode mldsa");
-        let canonical = address.canonical_bytes().expect("canonical bytes");
-        assert_eq!(canonical[1], CONTROLLER_SINGLE_KEY_EXTENDED_TAG);
-        assert_eq!(canonical[2], CurveId::MLDSA.as_u8());
-        assert_eq!(
-            usize::from(u16::from_be_bytes([canonical[3], canonical[4]])),
-            key_payload.len()
-        );
-        let roundtrip = AccountAddress::from_canonical_bytes(&canonical)
-            .expect("extended single-key address decodes")
-            .to_account_id()
-            .expect("extended single-key account id decodes");
-        assert_eq!(roundtrip, account);
+    fn account_address_encodes_pq_controller_with_extended_length() {
+        for (algorithm, curve) in [
+            (Algorithm::MlDsa, CurveId::MLDSA),
+            (Algorithm::MlDsa87, CurveId::MLDSA87),
+            (Algorithm::AigisSig2Sm3, CurveId::AIGIS_SIG2_SM3),
+        ] {
+            let (public_key, _) = checked_random_keypair_with_algorithm(algorithm).into_parts();
+            let (_algorithm, key_payload) = public_key
+                .try_to_bytes()
+                .expect("fixture PQ public key must be well-formed");
+            assert!(
+                key_payload.len() > u8::MAX as usize,
+                "PQ public keys must exercise extended single-key encoding"
+            );
+            let account = AccountId::new(public_key.clone());
+            let address =
+                AccountAddress::from_account_id(&account).expect("encode account address");
+            let canonical = address.canonical_bytes().expect("canonical bytes");
+            assert_eq!(canonical[1], CONTROLLER_SINGLE_KEY_EXTENDED_TAG);
+            assert_eq!(canonical[2], curve.as_u8());
+            assert_eq!(
+                usize::from(u16::from_be_bytes([canonical[3], canonical[4]])),
+                key_payload.len()
+            );
+            let roundtrip = AccountAddress::from_canonical_bytes(&canonical)
+                .expect("extended single-key address decodes")
+                .to_account_id()
+                .expect("extended single-key account id decodes");
+            assert_eq!(roundtrip, account);
+        }
     }
     #[test]
     fn canonical_decode_rejects_reserved_headers_and_controller_class_mismatches() {

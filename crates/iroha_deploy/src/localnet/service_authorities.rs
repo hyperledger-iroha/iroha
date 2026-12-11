@@ -15,10 +15,10 @@ use iroha_executor_data_model::permission::account::{
 };
 use iroha_executor_data_model::permission::sorafs::{
     CanCheckSorafsStreamToken, CanCompleteSorafsReplicationOrder, CanDeclareSorafsCapacity,
-    CanManageSorafsReputationJournalPolicy, CanManageSorafsStreamTokenCustody,
-    CanManageSorafsStreamTokenGateway, CanOperateSorafsRepair, CanOperateSorafsStreamToken,
-    CanRecordSorafsProofOutcome, CanRecordSorafsReputationJournal, CanSetSorafsReservePolicy,
-    CanUpsertSorafsProviderCredit,
+    CanIssueSorafsReplicationOrder, CanManageSorafsReputationJournalPolicy,
+    CanManageSorafsStreamTokenCustody, CanManageSorafsStreamTokenGateway, CanOperateSorafsRepair,
+    CanOperateSorafsStreamToken, CanRecordSorafsProofOutcome, CanRecordSorafsReputationJournal,
+    CanSetSorafsReservePolicy, CanUpsertSorafsProviderCredit,
 };
 use iroha_genesis::{
     RawGenesisTransaction, SIGNED_GENESIS_MAX_BYTES_V1, init_instruction_registry,
@@ -230,17 +230,25 @@ enum ReserveAccountRole {
 
 // These identities belong to the one network reserve policy. No signing scalar is generated.
 fn reserve_accounts(operations: &AccountId) -> Result<StreamTokenReserveAccounts> {
-    let selection = norito::encode_canonical(operations)?;
+    let [custody, treasury] = reserve_account_keys(operations)?;
     Ok(StreamTokenReserveAccounts {
-        custody: AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
+        custody: AccountId::new(custody),
+        treasury: AccountId::new(treasury),
+    })
+}
+/// The derived non-signing keys of the reserve custody and treasury accounts, in that order.
+fn reserve_account_keys(operations: &AccountId) -> Result<[iroha_crypto::PublicKey; 2]> {
+    let selection = norito::encode_canonical(operations)?;
+    Ok([
+        iroha_crypto::derive_non_signing_ed25519_public_key(
             b"iroha:localnet:stream-token-reserve-custody:v1",
             &[&selection],
-        )),
-        treasury: AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
+        ),
+        iroha_crypto::derive_non_signing_ed25519_public_key(
             b"iroha:localnet:stream-token-reserve-treasury:v1",
             &[&selection],
-        )),
-    })
+        ),
+    ])
 }
 
 /// Closed network-wide signing roles, independent from every provider owner.
@@ -686,15 +694,9 @@ pub(super) fn generate(
         )?;
         authorities.push((role, identity));
     }
-    let reserves = reserve_accounts(&authorities[0].1.account_id)?;
-    for account in [&reserves.custody, &reserves.treasury] {
+    for key in reserve_account_keys(&authorities[0].1.account_id)? {
         ensure!(
-            unique.insert(
-                account
-                    .try_signatory()
-                    .expect("derived single-key account")
-                    .clone()
-            ),
+            unique.insert(key),
             "reserve accounts must be distinct from every signer"
         );
     }
@@ -1022,6 +1024,15 @@ impl GeneratedAuthorities {
                 }
             }
         }
+        // Only fresh generated networks provision the publication signer as an order issuer.
+        // Retained networks reopen their original signed genesis and keep its governed grants.
+        builder = builder.append_instruction(Grant::account_permission(
+            Permission::from(CanIssueSorafsReplicationOrder),
+            network
+                .authority(NetworkServiceAuthorityRole::MusubiPin)?
+                .account
+                .clone(),
+        ));
         for (account, permission) in grants(manager, &network, &providers)? {
             builder = builder.append_instruction(Grant::account_permission(permission, account));
         }
@@ -1617,23 +1628,33 @@ pub(crate) fn capture_retained(
     }
     let mut unique_accounts = BTreeSet::from([manifest.manager.clone()]);
     let mut tls_keys = BTreeSet::new();
+    // TODO(account-id cutover): the manifest's accounts no longer carry keys. The
+    // manager's key comes from the validated client key pair bound with
+    // `bind_signer_key`, and each role key from its credential file
+    // (`read_network_role_key`/`read_role_key`, read below), keeping the
+    // distinctness checks and their order; the provider scope hashes that key.
     let mut keys = BTreeSet::from([manifest
         .manager
         .try_signatory()
         .ok_or_else(invalid)?
         .clone()]);
-    for (account, role) in [
+    // The manifest's reserve accounts equal `reserve_accounts(operations)`
+    // (checked above), so their keys are these derived keys.
+    let [custody_key, treasury_key] = reserve_account_keys(operations).map_err(|_| invalid())?;
+    for (account, key, role) in [
         (
             &manifest.network.reserve_accounts.custody,
+            custody_key,
             ReserveAccountRole::ReserveCustody,
         ),
         (
             &manifest.network.reserve_accounts.treasury,
+            treasury_key,
             ReserveAccountRole::ReserveTreasury,
         ),
     ] {
         if !unique_accounts.insert(account.clone())
-            || !keys.insert(account.try_signatory().ok_or_else(invalid)?.clone())
+            || !keys.insert(key)
             || registered_roles.get(account) != Some(&Json::new(role))
         {
             return Err(invalid());
@@ -1986,6 +2007,11 @@ pub(crate) fn configured_execution_policy(
         &config.settlement,
         nexus,
         iroha_core::state::compute_zk_consensus_policy_hash(&config.zk),
+        config
+            .nexus
+            .legacy_genesis
+            .as_ref()
+            .map(|legacy| &legacy.crypto),
     )))
 }
 

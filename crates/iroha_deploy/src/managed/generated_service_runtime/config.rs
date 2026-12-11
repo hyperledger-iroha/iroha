@@ -70,6 +70,9 @@ fn role_key(
     provider: ProviderId,
     role: Role,
 ) -> Result<&iroha_crypto::PublicKey> {
+    // TODO(account-id cutover): the role account no longer carries its key; the
+    // generated runtime takes it from the role's credential (`role_path`), bound
+    // to the account with `bind_signer_key`.
     authority
         .provider_inventory(provider)?
         .authority(role)?
@@ -335,6 +338,8 @@ fn native_signers(
         network_role_path(root, NetworkRole::ReserveOperations),
     ));
     for (label, account, credential) in bindings {
+        // TODO(account-id cutover): the binding digest takes the key from the
+        // role's credential file, bound to `account` with `bind_signer_key`.
         let key = account
             .try_signatory()
             .ok_or_else(|| invalid("native runtime role is not a direct key"))?;
@@ -640,7 +645,7 @@ fn configure_ingest(
         || &selected.provider_owner != owner
         || &selected.completion_signer != signer
         || owner == signer
-        || selected.completion_signer.try_signatory() != Some(key)
+        || selected.completion_signer.bind_signer_key(key).is_err()
         || plan.network_id() != authority.config.network_id
     {
         return Err(invalid(

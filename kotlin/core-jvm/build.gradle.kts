@@ -93,6 +93,13 @@ tasks.test {
             .dir("..")
             .file("fixtures/norito_rpc/atomic_private_settlement_sdk_v1.json"),
     )
+    // Dense Norito layout vectors and the dense transaction fixtures (norito.md, "Dense layout").
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/norito_dense/vectors.json"))
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .file("fixtures/norito_rpc/transaction_fixtures.dense.json"),
+    )
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/musubi/sdk_v1.json"))
     inputs.file(
         rootProject.layout.projectDirectory
@@ -100,13 +107,16 @@ tasks.test {
             .file("fixtures/musubi/instructions_v1.json"),
     )
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/crypto/ed25519_public_key_admission_v1.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("crates/iroha_aigis/tests/fixtures/empty-context.bin"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/multisig_wire_v1.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/id_commitment_vectors.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/multisig/instruction_batch_hash_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/sumeragi/native_status_v1.tsv"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/sumeragi/native_lanes_v1.tsv"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/validator_staking/norito_v1.tsv"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/numeric_v1_golden.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/torii/list_query/vectors.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/da/ingest/pin_intent_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kagemusha/wallet_v1_vectors.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kagemusha/wallet_account_check_code_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kagemusha/nearby_picture_v1.json"))

@@ -15,7 +15,7 @@
 //! - Exact reconstruction of the deterministic generic Binding AIR trace commitment
 //!
 //! Size and structural limits are enforced to reject oversized or malformed payloads
-//! deterministically (see [`StarkVerifierLimits`]).
+//! deterministically (see [`crate::stark::StarkVerifierLimits`]).
 #![allow(clippy::needless_pass_by_value)]
 use fastpq_isi::{GoldilocksDigestDomainV1, hash_bytes_384_v1};
 use iroha_data_model::privacy::{
@@ -854,7 +854,7 @@ fn merkle_path_depth_ok(
     true
 }
 #[cfg(any(test, feature = "test-utils"))]
-/// Verify a STARK FRI envelope under `zk-stark` with default limits.
+/// Verify a STARK FRI envelope with default limits.
 ///
 /// # Errors
 ///
@@ -3873,7 +3873,7 @@ fn verify_stark_air_opening(
     }
     true
 }
-/// Verify a STARK FRI envelope under `zk-stark` with caller-provided limits.
+/// Verify a STARK FRI envelope with caller-provided limits.
 ///
 /// # Errors
 ///

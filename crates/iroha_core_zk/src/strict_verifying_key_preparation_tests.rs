@@ -36,6 +36,56 @@ mod strict_verifying_key_preparation_tests {
         );
     }
 
+    #[test]
+    fn kaigi_usage_commitment_only_records_bind_exact_native_schema() {
+        const SCHEMA: &[u8] = b"kaigi-usage-v1";
+        const SCHEMA_HASH: [u8; 32] = [
+            0xf3, 0xb2, 0x20, 0x55, 0xf9, 0xe0, 0x6a, 0x9a, 0xef, 0x5e, 0xdd, 0x25, 0xaa, 0x8f,
+            0xf9, 0x74, 0xd3, 0xe5, 0x5a, 0xf0, 0x82, 0x8d, 0x13, 0x4e, 0x5e, 0xef, 0x5e, 0xf4,
+            0x78, 0x00, 0xfa, 0xc7,
+        ];
+        let id = VerifyingKeyId::new("pipa-r/pasta", "kaigi-usage-lifecycle");
+        let circuit_id = "pipa-r/pasta/kaigi-usage-v1";
+        assert_eq!(KAIGI_USAGE_CIRCUIT_ID_V1, circuit_id);
+        assert_eq!(KAIGI_USAGE_PUBLIC_INPUTS_SCHEMA_V1, SCHEMA);
+        let relation = native_pipa_r::relation(&id.backend, circuit_id)
+            .expect("compiled native Kaigi usage relation");
+        assert_eq!(native_pipa_r::public_schema(relation), SCHEMA);
+        let native_schema_hash: [u8; 32] = iroha_crypto::Hash::new(SCHEMA).into();
+        assert_eq!(native_schema_hash, SCHEMA_HASH);
+
+        for (version, commitment) in [(1, [0x41; 32]), (2, [0x42; 32])] {
+            let mut record = VerifyingKeyRecord::new(
+                version,
+                circuit_id,
+                iroha_data_model::zk::BackendTag::NativePipaRPasta,
+                "vesta",
+                SCHEMA_HASH,
+                commitment,
+            );
+            record.status = iroha_data_model::confidential::ConfidentialStatus::Active;
+            record.gas_schedule_id = Some("native_pipa_r_default".to_owned());
+            record.max_proof_bytes = 8 * 1024 * 1024;
+            assert!(record.key.is_none());
+            assert!(record.vk_bytes_cid.is_none());
+            assert!(record.metadata_uri_cid.is_none());
+            assert_eq!(record.vk_len, 0);
+            let prepared = validate_and_prepare_verifying_key_record_v1(&id, &record)
+                .expect("canonical commitment-only registry record");
+            assert!(
+                prepared.is_none(),
+                "commitment-only records do not prepare a proof key"
+            );
+
+            record.public_inputs_schema_hash[0] ^= 1;
+            assert!(matches!(
+                validate_and_prepare_verifying_key_record_v1(&id, &record),
+                Err(crate::VerificationAttemptError::Rejected(message))
+                    if message.contains("schema hash is not canonical")
+            ));
+        }
+    }
+
     fn portable_off_ledger_record() -> VerifyingKeyRecord {
         let mut record = VerifyingKeyRecord::new(
             1,
@@ -232,7 +282,6 @@ mod strict_verifying_key_preparation_tests {
             "a tiny key container must not honor an attacker-declared TLV allocation"
         );
     }
-    #[cfg(feature = "zk-stark")]
     #[test]
     fn stark_preparation_rejects_oversized_declared_string_from_tiny_container() {
         let backend = "stark/fri/poseidon-x7-goldilocks-6x64-v1";

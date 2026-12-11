@@ -59,11 +59,23 @@ class CiphertextFrameProjectionTest(unittest.TestCase):
         runs = tracked_summary()["runs"]
         self.assertEqual(len(MODEL.ARCHIVED_WORD_FRAME_RUNS), 16)
         for run in runs:
-            _, name, shape = MODEL.RUN_CONFIGS[run["config"]]
+            kind, name, shape = MODEL.RUN_CONFIGS[run["config"]]
             profile = MODEL.profile(name, shape)
             expected = run["sizes"]["input_ciphertext_frame"]["value"]
+            self.assertTrue(MODEL.recorded_word_frames(run))
             self.assertEqual(MODEL.recorded_ciphertext_bytes(run, profile, profile.top), expected)
             self.assertLess(profile.ciphertext_bytes(profile.top), expected)
+            switching = MODEL.recorded_switching_key_bytes(run, profile)
+            self.assertEqual((profile.broadcast_steps() + 1) * switching, run["sizes"]["evaluation_keys_frame"]["value"])
+            self.assertLess(profile.switching_key_bytes(), switching)
+            # A current-size frame cannot stand in for this historically measured field.
+            altered = copy.deepcopy(run)
+            altered["sizes"]["evaluation_keys_frame"]["value"] = profile.evaluation_key_bytes(profile.broadcast_steps())
+            if kind == "equal_workload":
+                problems = MODEL.equal_workload_run_problems(altered, profile)
+            else:
+                problems = MODEL.tape_run_problems(altered, name, shape)
+            self.assertTrue(any("reported sizes differ" in problem for problem in problems))
         run = copy.deepcopy(runs[0])
         _, name, shape = MODEL.RUN_CONFIGS[run["config"]]
         profile = MODEL.profile(name, shape)
@@ -76,7 +88,9 @@ class CiphertextFrameProjectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unlisted archived"):
             MODEL.recorded_ciphertext_bytes(run, profile, 0)
         run["run"]["artifact"] = "sha256:" + "11" * 32
+        self.assertFalse(MODEL.recorded_word_frames(run))
         self.assertEqual(MODEL.recorded_ciphertext_bytes(run, profile, 0), profile.ciphertext_bytes(0))
+        self.assertEqual(MODEL.recorded_switching_key_bytes(run, profile), profile.switching_key_bytes())
 
     def test_current_public_widths_and_resident_key_sizes_are_distinct(self) -> None:
         profile = MODEL.profile(AFFINE, MODEL.CANDIDATES[AFFINE])
@@ -87,6 +101,18 @@ class CiphertextFrameProjectionTest(unittest.TestCase):
                 self.assertEqual(profile.ciphertext_bytes(level, components), expected)
                 self.assertEqual(profile.residue_bytes(level, components), 8 * components * (level + 1) * profile.degree)
         self.assertEqual(profile.public_key_bytes(), 32 + 8 * 2 * (profile.top + 1) * profile.degree)
+        self.assertEqual(profile.switching_key_residue_bytes(), 3 * 2 * 8 * 16_384 * 8)
+        self.assertEqual(profile.switching_key_bytes(), 37 + 3 * 2 * (6 * 50 + 2 * 60) * 16_384 // 8)
+
+    def test_bounded_rss_projects_resident_key_words_and_tables_preserve_measured_sizes(self) -> None:
+        summary = tracked_summary()
+        profile = MODEL.profile(BOUNDED, MODEL.CANDIDATES[BOUNDED])
+        derived = MODEL.derived_blocks(summary["runs"])
+        memory = derived["tape_instruction_measurements"][MODEL.BOUNDED_TAPE_CONFIG]["memory"]
+        self.assertEqual(memory["projected_evaluation_keys_bytes"]["value"], 8 * profile.switching_key_residue_bytes())
+        self.assertIn("Evaluation keys (recorded historical frames)", MODEL.comparison_table(summary))
+        notes = MODEL.summary_frame(summary["runs"], summary["host"])["measurement_notes"]
+        self.assertTrue(any("packed ciphertext and switching-key" in note for note in notes))
 
 
 class PinnedRunTest(unittest.TestCase):
@@ -238,6 +264,14 @@ class ScratchRoot:
 
 
 class TrackedSummaryTest(unittest.TestCase):
+    def test_explicit_check_validates_the_requested_file_and_rejects_write_modes(self) -> None:
+        with redirect_stderr(StringIO()) as stderr:
+            self.assertEqual(MODEL.main(["--check", "--summary", str(ROOT / "specs" / "missing.json")]), 1)
+        self.assertIn("is missing", stderr.getvalue())
+        for operation in (["--write"], ["--rederive"], ["--build", "run"], ["--tables"], ["--plan"]):
+            with self.subTest(operation=operation), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                MODEL.main(["--check", *operation])
+
     def test_tracked_summary_matches_the_source_tree_and_its_own_measurements(self) -> None:
         self.assertEqual(MODEL.check_summary(tracked_summary()), [])
         with redirect_stdout(StringIO()) as stdout:
@@ -580,7 +614,7 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(toy.switch_down_units(2), 2 * n * 8)
         # Sizes of the Rust unit test `sizes_match_the_encoded_objects`.
         self.assertEqual(toy.ciphertext_bytes(2), 36 + 16 + 30 * 2 * 3 * 16 // 8)
-        self.assertEqual(toy.switching_key_bytes(), 37 + 8 * 2 * 2 * 5 * 16)
+        self.assertEqual(toy.switching_key_bytes(), 37 + 2 * 2 * (3 * 30 + 2 * 31) * 16 // 8)
         self.assertEqual(toy.secret_key_bytes(), 32 + 4)
         self.assertEqual(toy.residue_bytes(2), 8 * 2 * 3 * 16)
         self.assertEqual(toy.residue_bytes(0, 3), 8 * 3 * 16)
@@ -971,6 +1005,119 @@ class EstimatorRecordTest(unittest.TestCase):
                 problems = MODEL.estimator_record_problems(root)
             self.assertTrue(any(expected in problem for problem in problems), (expected, problems))
 
+    def test_an_instance_cannot_substitute_its_sample_count_or_modulus(self) -> None:
+        """A record's QP:oo identity binds the complete unlimited-sample instance."""
+        record = self.record()
+        original = next(
+            item for item in record["INSTANCE"]
+            if item["profile"] == AFFINE and item["instance"] == "QP:oo"
+        )
+        p = MODEL.profile(AFFINE, MODEL.CANDIDATES[AFFINE])
+        substitutions = (
+            ({"samples": "n"}, "sample count"),
+            ({"samples": None}, "sample count"),
+            ({"plaintext_modulus": 2}, "plaintext modulus"),
+            ({"plaintext_modulus": None}, "plaintext modulus"),
+            ({"modulus": "Q"}, "modulus kind"),
+            # A self-consistent Q-only payload still cannot stand in for QP.
+            ({"modulus": "Q", "q": str(p.modulus(p.top))}, "the modulus or the dimension"),
+            ({"modulus": None}, "modulus kind"),
+        )
+        for substitution, expected in substitutions:
+            with self.subTest(substitution=substitution), ScratchRoot() as root:
+                path = root / MODEL.ESTIMATOR_OUTPUT
+                lines = path.read_text().splitlines(keepends=True)
+                for index, line in enumerate(lines):
+                    if line.startswith("INSTANCE ") and json.loads(line[len("INSTANCE "):]) == original:
+                        item = dict(original, **substitution)
+                        lines[index] = "INSTANCE " + json.dumps(item, sort_keys=True) + "\n"
+                path.write_text("".join(lines))
+                problems = MODEL.estimator_record_problems(root)
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+
+    def test_finished_costs_must_be_nonnegative_finite_numbers_or_explicit_infinity(self) -> None:
+        """Malformed JSON numeric values cannot turn into a security estimate."""
+        tracked = (ROOT / MODEL.ESTIMATOR_OUTPUT).read_text().splitlines(keepends=True)
+        index = next(index for index, line in enumerate(tracked) if line.startswith("RESULT "))
+        original = json.loads(tracked[index][len("RESULT "):])
+        for cost in (True, False, float("nan"), float("inf"), -float("inf"), -1, None):
+            with self.subTest(cost=cost), ScratchRoot() as root:
+                changed = dict(original, status="ok", log2_rop=cost)
+                lines = list(tracked)
+                lines[index] = "RESULT " + json.dumps(changed, sort_keys=True) + "\n"
+                (root / MODEL.ESTIMATOR_OUTPUT).write_text("".join(lines))
+                problems = MODEL.estimator_record_problems(root)
+                self.assertTrue(any("no valid cost" in problem for problem in problems), problems)
+
+    def test_duplicate_records_cannot_replace_an_invocation_result(self) -> None:
+        """Retries remain separate invocations and bind the same complete instance."""
+        original = self.record()
+        instance = original["INSTANCE"][0]
+        result = original["RESULT"][0]
+        for kind, item in (("INSTANCE", instance), ("RESULT", result)):
+            line = kind + " " + json.dumps(item) + "\n"
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(ValueError, f"duplicate {kind}"):
+                    MODEL.read_estimator_record('RUN {}\n' + line + line + 'END {}\n')
+                retry = MODEL.read_estimator_record(
+                    'RUN {}\n' + line + 'END {}\nRUN {}\n' + line + 'END {}\n'
+                )
+                self.assertEqual(retry[kind], [item, item])
+        first = "INSTANCE " + json.dumps(instance) + "\n"
+        changed = "INSTANCE " + json.dumps(dict(instance, samples="substituted")) + "\n"
+        with self.assertRaisesRegex(ValueError, "conflicting INSTANCE"):
+            MODEL.read_estimator_record('RUN {}\n' + first + 'END {}\nRUN {}\n' + changed + 'END {}\n')
+        for line in ('RESULT []\n', 'RESULT {"profile": []}\n'):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                MODEL.read_estimator_record('RUN {}\n' + line + 'END {}\n')
+
+    def test_estimator_records_must_belong_to_an_open_invocation(self) -> None:
+        """A source-pinned RUN cannot lend provenance to an orphan result."""
+        result = "RESULT " + json.dumps(self.record()["RESULT"][0]) + "\n"
+        for text in (result + 'RUN {}\nEND {}\n', 'RUN {}\nEND {}\n' + result):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "outside an open invocation"):
+                MODEL.read_estimator_record(text)
+        tracked = (ROOT / MODEL.ESTIMATOR_OUTPUT).read_text().splitlines(keepends=True)
+        index = next(index for index, line in enumerate(tracked) if line.startswith("RESULT "))
+        orphan = tracked.pop(index)
+        with ScratchRoot() as root:
+            (root / MODEL.ESTIMATOR_OUTPUT).write_text(orphan + "".join(tracked))
+            problems = MODEL.estimator_record_problems(root)
+            self.assertTrue(any("outside an open invocation" in problem for problem in problems), problems)
+
+    def test_result_projection_fields_are_validated_before_summary_building(self) -> None:
+        """Malformed completed or interrupted results report a defect instead of crashing."""
+        tracked = (ROOT / MODEL.ESTIMATOR_OUTPUT).read_text().splitlines(keepends=True)
+        index = next(index for index, line in enumerate(tracked) if line.startswith("RESULT "))
+        original = json.loads(tracked[index][len("RESULT "):])
+        substitutions = (
+            ({"cost": None}, "no cost dictionary"),
+            ({"cost": []}, "no cost dictionary"),
+            ({"status": None}, "unknown status"),
+            ({"status": "timeout", "message": None}, "no reason"),
+            ({"seconds": None}, "no valid elapsed time"),
+            ({"seconds": True}, "no valid elapsed time"),
+            ({"seconds": float("nan")}, "no valid elapsed time"),
+        )
+        for substitution, expected in substitutions:
+            with self.subTest(substitution=substitution), ScratchRoot() as root:
+                lines = list(tracked)
+                lines[index] = "RESULT " + json.dumps(dict(original, **substitution)) + "\n"
+                (root / MODEL.ESTIMATOR_OUTPUT).write_text("".join(lines))
+                problems = MODEL.estimator_record_problems(root)
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+                with self.assertRaisesRegex(ValueError, expected):
+                    MODEL.estimator_block(root)
+
+    def test_rederive_refuses_bad_evidence_before_writing_outputs(self) -> None:
+        """The CLI reports malformed evidence without replacing its tracked outputs."""
+        with patch.object(MODEL, "rederive", side_effect=ValueError("invalid estimator record")), \
+                patch.object(MODEL, "write_outputs") as write, \
+                redirect_stderr(StringIO()) as errors:
+            self.assertEqual(MODEL.main(["--rederive", "--write"]), 1)
+            self.assertIn("invalid estimator record", errors.getvalue())
+            write.assert_not_called()
+
     def test_every_estimator_number_is_a_result_line_of_the_record(self) -> None:
         estimator = tracked_summary()["security_estimate"]["lattice_estimator"]
         results = MODEL.estimator_results(self.record())
@@ -1019,7 +1166,8 @@ class EstimatorRecordTest(unittest.TestCase):
     def test_the_verdicts_follow_the_design_target(self) -> None:
         estimator = tracked_summary()["security_estimate"]["lattice_estimator"]
         self.assertEqual(estimator["design_target"]["classical_bits"]["value"], 128)
-        self.assertEqual(estimator["design_target"]["cost_model"], "BDGL16")
+        self.assertEqual(estimator["design_target"]["required_cost_models"], ["BDGL16", "ADPS16"])
+        self.assertEqual(estimator["design_target"]["required_instances"], ["Q:n", "QP:n", "QP:oo"])
         for name, block in estimator["profiles"].items():
             for model in MODEL.ESTIMATOR_MODELS:
                 verdict = block["verdict"][model]
@@ -1045,19 +1193,60 @@ class EstimatorRecordTest(unittest.TestCase):
                 block["verdict"]["ADPS16-quantum"]["minimum_log2_cost"]["value"],
                 block["verdict"]["ADPS16"]["minimum_log2_cost"]["value"],
             )
-        # What the record says about the three candidates: all pass under the cost model the
-        # design memo names; under core-SVP only the bounded candidate does.
+        # Every candidate clears BDGL16 on the completed attacks. The combined
+        # screen rejects two and cannot clear the remaining candidate.
         verdicts = {name: estimator["profiles"][name]["verdict"] for name in (AFFINE, BOUNDED, REFRESH)}
         for name in (AFFINE, BOUNDED, REFRESH):
             self.assertTrue(verdicts[name]["BDGL16"]["meets_design_target_on_the_attacks_with_a_cost"], name)
         self.assertFalse(verdicts[AFFINE]["ADPS16"]["meets_design_target_on_the_attacks_with_a_cost"])
         self.assertTrue(verdicts[BOUNDED]["ADPS16"]["meets_design_target_on_the_attacks_with_a_cost"])
         self.assertFalse(verdicts[REFRESH]["ADPS16"]["meets_design_target_on_the_attacks_with_a_cost"])
+        self.assertEqual(
+            {name: estimator["profiles"][name]["classical_screen"] for name in verdicts},
+            {AFFINE: "rejected", BOUNDED: "inconclusive", REFRESH: "rejected"},
+        )
         # Nothing of this qualifies a profile, and the limits are stated beside the numbers.
         self.assertIn("No profile is qualified", tracked_summary()["security_estimate"]["status"])
         limits = " ".join(estimator["not_covered"])
         for phrase in ("ring structure", "circular-security", "not sampled honestly", "side channels", "maximum shape", "review"):
             self.assertIn(phrase, limits)
+
+    def test_classical_screen_checks_both_models_all_exposures_and_model_free_attacks(self) -> None:
+        complete = {}
+        for exposure in MODEL.ESTIMATOR_INSTANCES:
+            for model in MODEL.ESTIMATOR_CLASSICAL_MODELS:
+                for attack in MODEL.ESTIMATOR_LATTICE_ATTACKS:
+                    complete[AFFINE, exposure, model, attack] = dict(status="ok", log2_rop=128, cost={})
+            for attack in MODEL.ESTIMATOR_MODEL_FREE_ATTACKS:
+                complete[AFFINE, exposure, "none", attack] = dict(status="ok", log2_rop="oo", cost={})
+        profile = MODEL.profile(AFFINE, MODEL.CANDIDATES[AFFINE])
+
+        def screen(results):
+            instances = {
+                exposure: MODEL._instance_block(results, AFFINE, exposure, profile)
+                for exposure in MODEL.ESTIMATOR_INSTANCES
+            }
+            return MODEL._classical_screen(MODEL._verdict_block(instances))
+
+        self.assertEqual(screen(complete), "meets_floor")  # Equality and infinite costs clear the floor.
+        self.assertEqual(screen({}), "inconclusive")
+        for exposure in MODEL.ESTIMATOR_INSTANCES:
+            for model, attack in (("BDGL16", "bdd_hybrid"), ("ADPS16", "usvp"), ("none", "bkw")):
+                with self.subTest(exposure=exposure, model=model):
+                    key = (AFFINE, exposure, model, attack)
+                    results = complete.copy()
+                    del results[key]
+                    self.assertEqual(screen(results), "inconclusive")
+                    results[key] = dict(status="timeout", message="time limit", seconds=1)
+                    self.assertEqual(screen(results), "inconclusive")
+                    results[key] = dict(status="ok", log2_rop=127.99, cost={})
+                    # A different missing attack cannot rescue the rejected parameters.
+                    del results[AFFINE, exposure, "BDGL16", "dual"]
+                    self.assertEqual(screen(results), "rejected")
+        only_infinite = {key: dict(status="ok", log2_rop="oo", cost={}) for key in complete}
+        self.assertEqual(screen(only_infinite), "meets_floor")
+        complete[AFFINE, "QP:oo", "ADPS16-quantum", "bdd"] = dict(status="ok", log2_rop=32, cost={})
+        self.assertEqual(screen(complete), "meets_floor")
 
     def test_the_core_svp_sanity_numbers_are_kept_and_compared(self) -> None:
         summary = tracked_summary()
@@ -1104,6 +1293,11 @@ class EstimatorRecordTest(unittest.TestCase):
         for order in ((timeout, done), (done, timeout)):
             self.assertEqual(MODEL.estimator_results({"RESULT": list(order)})[key]["status"], "ok")
         self.assertEqual(MODEL.estimator_results({"RESULT": [timeout, dict(timeout, status="stopped")]})[key]["status"], "stopped")
+        # A completed cheap attack remains evidence even after a more expensive retry.
+        cheap = dict(done, log2_rop=112)
+        infeasible = dict(done, log2_rop="oo")
+        for order in ((done, cheap, infeasible), (cheap, done, timeout), (infeasible, done, cheap)):
+            self.assertEqual(MODEL.estimator_results({"RESULT": order})[key], cheap)
         # An invocation that was cut off has no END line, and the check says so.
         text = 'RUN {"a": 1}\nRESULT ' + json.dumps(done) + '\nRUN {"a": 2}\nEND {"b": 3}\nnoise line\n'
         record = MODEL.read_estimator_record(text)
@@ -1195,7 +1389,7 @@ class EstimatorRecordTest(unittest.TestCase):
             self.assertEqual(set(shortfalls), failing, name)
             for model, entry in shortfalls.items():
                 self.assertGreater(entry["shortfall_bits"]["value"], 0)
-                chain = entry["longest_chain_meeting_the_target_at_the_same_ring_degree"]
+                chain = entry["longest_chain_clearing_this_model_on_completed_attacks_at_the_same_degree"]
                 self.assertTrue(chain["the_next_longer_chain_is_recorded_and_fails"], (name, model))
                 shape = proposals["shapes"][chain["shape"]]
                 self.assertTrue(shape["verdict"][model]["meets_design_target_on_the_attacks_with_a_cost"])

@@ -79,7 +79,7 @@ pub struct Core {
     tip: Tip,
     applied: u64,
     configs: BTreeMap<u64, crate::types::ConfigSlot>,
-    recent_headers: VecDeque<BlockHeader>,
+    recent_headers: VecDeque<DemotionRecord>,
     pending_apply: VecDeque<PendingApply>,
     awaiting: bool,
     // Current round.
@@ -98,6 +98,9 @@ pub struct Core {
     late_entry: bool,
     /// A `Status{want_proposal}` was sent to `L(h, view)` in this round (§6.11).
     asked: bool,
+    /// A verified manifest from this round's original leader proves a proposal exists.
+    /// This is only a request hint; it grants no proposal, payload or execution custody.
+    manifest_hint: bool,
     me: Option<Me>,
     safety: Option<SafetyRecord>,
     timeout_view: Option<u64>,
@@ -160,6 +163,22 @@ struct LocalKey {
     unanchored: bool,
     /// A restored record, resumed when the key signs at `restore.height` (R4, R6).
     restore: Option<SafetyRecord>,
+}
+
+/// The only applied header fields used by the §2.1 demotion window. Keep public keys
+/// because each height resolves them against its own committee.
+struct DemotionRecord {
+    height: u64,
+    skipped_leaders: Vec<PublicKey>,
+}
+
+impl From<BlockHeader> for DemotionRecord {
+    fn from(header: BlockHeader) -> Self {
+        Self {
+            height: header.height,
+            skipped_leaders: header.skipped_leaders,
+        }
+    }
 }
 
 /// The committed tip (§6.0).

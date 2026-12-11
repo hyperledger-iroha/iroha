@@ -30,24 +30,17 @@ struct UnloadOutcome {
     outcome: LedgerOutcome,
 }
 
-/// DATA intake of one exact signed envelope carrying the exact retained claim. Any account
-/// may submit (relay) the claim: the claim's own canonical validation binds the paid account
-/// to its credential, and the caller binds that credential to this wallet. Certified
-/// execution then authenticates the exact instruction and its result.
-fn signed_unload(
+/// Authenticate the bounded original and its single Ed25519 relayer under the selected network.
+pub(crate) fn signed_unload_relay_original(
     bytes: &[u8],
     network: &iroha_data_model::NetworkId,
-    scheme: &[u8; 32],
-    claim: &[u8],
 ) -> Result<SignedTransaction, Error> {
     let transaction = ledger_outcome::signed_original(bytes)?;
-    let public = transaction
-        .authority()
-        .try_signatory()
-        .ok_or(Error::Invalid("Unload single account key"))?;
-    let (algorithm, key) = public
-        .try_to_bytes()
-        .map_err(|_| Error::Invalid("Unload account key"))?;
+    let (algorithm, key) = ledger_outcome::bound_single_key(
+        &transaction,
+        "Unload single account key",
+        "Unload signed transaction authority",
+    )?;
     if transaction.network_id() != Some(network)
         || transaction.multisig_signatures().is_some()
         || transaction.signature_count() != 1
@@ -59,6 +52,20 @@ fn signed_unload(
     transaction
         .verify_signature()
         .map_err(|_| Error::Proof("Unload submitter signature"))?;
+    Ok(transaction)
+}
+
+/// DATA intake of one exact signed envelope carrying the exact retained claim. Any account
+/// may submit (relay) the claim: the claim's own canonical validation binds the paid account
+/// to its credential, and the caller binds that credential to this wallet. Certified
+/// execution then authenticates the exact instruction and its result.
+fn signed_unload(
+    bytes: &[u8],
+    network: &iroha_data_model::NetworkId,
+    scheme: &[u8; 32],
+    claim: &[u8],
+) -> Result<SignedTransaction, Error> {
+    let transaction = signed_unload_relay_original(bytes, network)?;
     if !transaction
         .instructions()
         .explicit_instructions()
@@ -182,7 +189,7 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
             return Ok(plan.instruction_original);
         }
         let released = self.indexed_step(&manifest, manifest.indexed.ok_or(Error::NoHead)?)?;
-        let core = &released.frozen.capsule.body().successor_state.core;
+        let core = &released.capsule().body().successor_state.core;
         if core.lifecycle != KagemushaWalletLifecycleV1::Active {
             return Err(Error::Invalid("ledger Load lifecycle"));
         }

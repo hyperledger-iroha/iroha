@@ -1,13 +1,18 @@
 //! Adversarial relay and partition scenarios for unstable networks.
 use eyre::{Result, eyre};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use integration_tests::sandbox;
+use integration_tests::{sandbox, sync::run_on_dedicated_thread};
 use iroha_config::parameters::defaults;
 use iroha_config_base::toml::WriteExt;
 use iroha_core::sumeragi::network_topology::Topology;
 use iroha_crypto::Hash;
 use iroha_data_model::prelude::*;
-use iroha_data_model::{Level, asset::AssetDefinition, isi::Register, parameter::BlockParameter};
+use iroha_data_model::{
+    Level,
+    asset::AssetDefinition,
+    isi::Register,
+    parameter::{BlockParameter, SumeragiParameter},
+};
 use iroha_executor_data_model::permission::asset::CanMintAssetWithDefinition;
 use iroha_model_base::chain::ChainId;
 use iroha_model_base::domain::DomainId;
@@ -15,9 +20,9 @@ use iroha_model_base::metadata::Metadata;
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::topology::is_valid_committee_size;
 use iroha_primitives::addr::socket_addr;
+use iroha_primitives::nonzero;
 use iroha_test_network::{BlockHeight, Network, NetworkBuilder, NetworkPeer, once_blocks_sync};
 use iroha_test_samples::ALICE_ID;
-use nonzero_ext::nonzero;
 use rand::{SeedableRng, prelude::IteratorRandom};
 use rand_chacha::ChaCha8Rng;
 use relay::P2pRelay;
@@ -31,7 +36,6 @@ use std::{
 };
 use tokio::{
     self,
-    task::spawn_blocking,
     time::{sleep, timeout},
 };
 use toml::{Table, Value as TomlValue};
@@ -62,6 +66,7 @@ mod relay {
     use iroha_test_network::{Network, fslock_ports::AllocatedPort};
     use std::{
         collections::HashMap,
+        fmt::Write as _,
         iter::once,
         net::TcpListener as StdTcpListener,
         sync::{
@@ -115,14 +120,13 @@ mod relay {
                     (id.clone(), relay_peer)
                 })
                 .collect();
-            let mut table = ascii_table::AsciiTable::default();
-            table.set_max_width(ascii_table::Width::Fixed(30 * (1 + real_topology.len())));
-            table.column(0).set_header("From");
-            for (i, id) in real_topology.iter().enumerate() {
-                table
-                    .column(i + 1)
-                    .set_header(format!("To {}", id.address()));
-            }
+            let headers: Vec<String> = once("From".to_owned())
+                .chain(
+                    real_topology
+                        .iter()
+                        .map(|peer| format!("To {}", peer.address())),
+                )
+                .collect();
             let rows: Vec<Vec<String>> = real_topology
                 .iter()
                 .map(|peer| {
@@ -143,13 +147,7 @@ mod relay {
                         .collect::<Vec<_>>()
                 })
                 .collect();
-            let mut table_buf = Vec::new();
-            table
-                .writeln(&mut table_buf, &rows)
-                .expect("writing ascii table should succeed");
-            let table_formatted = String::from_utf8(table_buf)
-                .unwrap_or_else(|_| "<table render failed>".to_string());
-            iroha_logger::debug!("TCP relay table:\n{table_formatted}");
+            iroha_logger::debug!("TCP relay table:\n{}", render_table(&headers, &rows));
             Self {
                 peers,
                 tasks: <_>::default(),
@@ -363,6 +361,53 @@ mod relay {
             }
             Ok(())
         }
+    }
+
+    /// Render `rows` under `headers` as a plain-text table for debug logs.
+    ///
+    /// Each column is as wide as its widest cell; a row with fewer cells than
+    /// there are headers leaves the rest blank.
+    fn render_table(headers: &[String], rows: &[Vec<String>]) -> String {
+        let widths: Vec<usize> = (0..headers.len())
+            .map(|column| {
+                once(&headers[column])
+                    .chain(rows.iter().filter_map(|row| row.get(column)))
+                    .map(|cell| cell.chars().count())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        let mut table = String::new();
+        let mut write_row = |cells: &[String]| {
+            for (column, width) in widths.iter().enumerate() {
+                let cell = cells.get(column).map_or("", String::as_str);
+                write!(table, "| {cell:<width$} ").expect("writing to a String cannot fail");
+            }
+            table.push_str("|\n");
+        };
+        write_row(headers);
+        let rule: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
+        write_row(&rule);
+        for row in rows {
+            write_row(row);
+        }
+        table
+    }
+
+    #[test]
+    fn render_table_pads_each_column_to_its_widest_cell() {
+        let headers = ["From".to_owned(), "To b".to_owned()];
+        let rows = vec![
+            vec!["a".to_owned(), String::new()],
+            vec!["peer-long".to_owned()],
+        ];
+        assert_eq!(
+            render_table(&headers, &rows),
+            "| From      | To b |\n\
+             | --------- | ---- |\n\
+             | a         |      |\n\
+             | peer-long |      |\n"
+        );
     }
 }
 #[derive(Default)]
@@ -728,7 +773,7 @@ async fn network_starts_with_relay() -> Result<()> {
     {
         return Ok(());
     }
-    spawn_blocking(move || {
+    run_on_dedicated_thread(move || {
         client.submit(
             Log::new(Level::INFO, "relay started".to_owned()),
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
@@ -769,13 +814,32 @@ async fn network_doesnt_start_without_relay_being_started() -> Result<()> {
         return Ok(());
     }
     let client = network.client();
-    spawn_blocking(move || {
-        client.submit(
-            Log::new(Level::INFO, "relay stalled".to_owned()),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-    })
-    .await??;
+    // Admission must complete while finality is deliberately unavailable.
+    // The unchanged bounded block wait below checks the partition itself.
+    let account = client.account_client();
+    let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+        [InstructionBox::from(Log::new(
+            Level::INFO,
+            "relay stalled".to_owned(),
+        ))],
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        Metadata::default(),
+    ))?;
+    let quote = account
+        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
+        .await?;
+    eyre::ensure!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent),
+        "relay fixture quote changed payer or gas bound"
+    );
+    payload.fee_payment = quote.intent;
+    let transaction = account.sign_transaction(payload)?;
+    assert_eq!(
+        account.submit_transaction(&transaction).await?,
+        transaction.hash()
+    );
     let Err(_) = timeout(
         Duration::from_secs(3),
         once_blocks_sync(network.peers().iter(), BlockHeight::predicate_non_empty(2)),
@@ -823,7 +887,7 @@ async fn suspending_works() -> Result<()> {
         return Ok(());
     }
     let client = network.client();
-    spawn_blocking(move || {
+    run_on_dedicated_thread(move || {
         client.submit(
             Log::new(Level::INFO, "suspend tick".to_owned()),
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
@@ -874,6 +938,9 @@ async fn block_after_genesis_is_synced() -> Result<()> {
                 .with_peers(7)
                 // Align test timing with the new consensus pipeline (3s block, 6s commit).
                 .with_block_cadence(Duration::from_secs(9))
+                .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
+                    SumeragiParameter::PayloadRetryIntervalMs(nonzero!(9_000_u64)),
+                )))
                 .build();
             let network = sandbox::SerializedNetwork::new(network, guard);
             let relay = P2pRelay::for_network(&network);
@@ -898,13 +965,32 @@ async fn block_after_genesis_is_synced() -> Result<()> {
         relay.suspend(&peer.id()).activate();
     }
     let client = network.client();
-    spawn_blocking(move || {
-        client.submit(
-            Log::new(Level::INFO, "tick".to_owned()),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-    })
-    .await??;
+    // Admission must complete while finality is deliberately unavailable.
+    // The unchanged bounded block wait below checks the partition itself.
+    let account = client.account_client();
+    let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+        [InstructionBox::from(Log::new(
+            Level::INFO,
+            "tick".to_owned(),
+        ))],
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        Metadata::default(),
+    ))?;
+    let quote = account
+        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
+        .await?;
+    eyre::ensure!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent),
+        "relay fixture quote changed payer or gas bound"
+    );
+    payload.fee_payment = quote.intent;
+    let transaction = account.sign_transaction(payload)?;
+    assert_eq!(
+        account.submit_transaction(&transaction).await?,
+        transaction.hash()
+    );
     let Err(_) = timeout(
         pipeline_window,
         once_blocks_sync(network.peers().iter(), BlockHeight::predicate_non_empty(2)),
@@ -1314,22 +1400,26 @@ impl UnstableNetwork {
                 .expect("valid metadata key"),
             target_height,
         );
-        let tx = Arc::new(
-            {
-                let account = builder_client.account_client();
-                account
-                    .prepare_transaction(iroha::client::AccountTransactionDraft::new(
-                        vec![mint_asset],
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                        tx_metadata,
-                    ))
-                    .and_then(|payload| account.sign_transaction(payload))
-            }
-            .expect("build integration-test transaction"),
+        let account = builder_client.account_client();
+        let mut payload =
+            account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+                vec![mint_asset],
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                tx_metadata,
+            ))?;
+        // Quote before introducing the partition. Every submission and recovery
+        // retry still broadcasts the same signed transaction for this round.
+        let quote = account
+            .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
+            .await?;
+        eyre::ensure!(
+            payload
+                .fee_payment
+                .has_same_payer_and_gas_bound(&quote.intent),
+            "unstable-network fee quote changed payer or gas bound"
         );
+        payload.fee_payment = quote.intent;
+        let tx = Arc::new(account.sign_transaction(payload)?);
         let partition_submit_window = relay_pause
             .min(
                 network
@@ -1528,7 +1618,7 @@ impl UnstableNetwork {
                 let client = peer.client();
                 let asset_id =
                     AssetId::new(ctx.asset_definition_id.clone(), ctx.account_id.clone());
-                let asset = match spawn_blocking(move || {
+                let asset = match run_on_dedicated_thread(move || {
                     client.client().query_single(FindAssetById::new(asset_id))
                 })
                 .await
@@ -1666,7 +1756,7 @@ impl UnstableNetwork {
                 }
                 let client = peer.client();
                 let asset_id = AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
-                let asset = match spawn_blocking(move || {
+                let asset = match run_on_dedicated_thread(move || {
                     client.client().query_single(FindAssetById::new(asset_id))
                 })
                 .await

@@ -1168,7 +1168,7 @@ fn key_for_authority(authority: &AccountId) -> KeyPair {
             KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
                 .expect("deterministic authority key")
         })
-        .find(|key| key.public_key() == authority.expect_single_signatory())
+        .find(|key| AccountId::new(key.public_key().clone()) == *authority)
         .expect("test authority must use the deterministic account fixture")
 }
 fn policy(revision: u64) -> ModerationLedgerPolicyV1 {

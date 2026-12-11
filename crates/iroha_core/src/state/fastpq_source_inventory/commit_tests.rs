@@ -10,9 +10,9 @@ use crate::state::{State, TransactionsBlockError};
 use iroha_crypto::HashOf;
 use iroha_data_model::fastpq::TransferTranscript;
 use iroha_model_base::state_path::StatePath;
+use iroha_primitives::nonzero;
 use iroha_test_samples::ALICE_ID;
 use mv::storage::StorageReadOnly;
-use nonzero_ext::nonzero;
 
 fn marker() -> StatePath {
     "fastpq/commit-seal-marker".parse().unwrap()
@@ -125,9 +125,9 @@ fn intact_finalized_inventory_commits_after_all_cached_outputs_are_taken() {
                 );
                 original
                     .state
-                    .verify_sumeragi_execution_witness(
+                    .verify_captured_execution_witness(
                         original.block.as_ref(),
-                        original.witness.wire(),
+                        original.witness.captured(),
                     )
                     .unwrap();
                 assert_eq!(
@@ -272,9 +272,9 @@ fn late_source_mutation_is_refused_and_original_native_publication_survives_extr
                         .unwrap();
                     original
                         .state
-                        .verify_sumeragi_execution_witness(
+                        .verify_captured_execution_witness(
                             original.block.as_ref(),
-                            original.witness.wire(),
+                            original.witness.captured(),
                         )
                         .unwrap();
                 },

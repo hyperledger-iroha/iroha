@@ -57,6 +57,12 @@
 //! `field("block_height").gte(1_200) & field("result_ok").eq(true)` reads only
 //! heights from 1200 upwards.
 //!
+//! The operator-only trigger completion history, `GET /v1/triggers/completed`,
+//! follows the same rules with one row per completion, newest first by
+//! `block_height`, `output_index` and `completion_index`. It is read with
+//! [`Client::get_trigger_completions`], which signs the request with the operator
+//! key, so it is not a [`Collection`] variant.
+//!
 //! # Aggregates
 //!
 //! [`ListQuery::aggregate`] groups rows where they live. A read whose visible
@@ -104,6 +110,11 @@ pub enum Collection {
     Rwas,
     /// Balances held by one account: `/v1/accounts/{account_id}/assets`.
     AccountAssets(AccountId),
+    /// Stored role definitions: `/v1/roles`; requires `CanReadAllLedgerData`.
+    Roles,
+    /// Exact assignments: `/v1/accounts/{account_id}/roles`; requires the account's
+    /// signature, `CanReadAccountData`, or `CanReadAllLedgerData`.
+    AccountRoles(AccountId),
     /// Effective permissions of one account: `/v1/accounts/{account_id}/permissions`.
     AccountPermissions(AccountId),
     /// Accounts holding one asset definition: `/v1/assets/{definition_id}/holders`.
@@ -171,6 +182,8 @@ impl Collection {
             Self::Nfts => "nfts",
             Self::Rwas => "rwas",
             Self::AccountAssets(_) => "account_assets",
+            Self::Roles => "roles",
+            Self::AccountRoles(_) => "account_roles",
             Self::AccountPermissions(_) => "account_permissions",
             Self::AssetHolders(_) => "asset_holders",
             Self::Transactions => "transactions",
@@ -208,6 +221,8 @@ impl Collection {
             Self::Nfts => "/v1/nfts",
             Self::Rwas => "/v1/rwas",
             Self::AccountAssets(_) => "/v1/accounts/{account_id}/assets",
+            Self::Roles => "/v1/roles",
+            Self::AccountRoles(_) => "/v1/accounts/{account_id}/roles",
             Self::AccountPermissions(_) => "/v1/accounts/{account_id}/permissions",
             Self::AssetHolders(_) => "/v1/assets/{definition_id}/holders",
             Self::Transactions => "/v1/transactions",
@@ -308,24 +323,7 @@ impl Collection {
         if !self.has_fixed_order() {
             return Ok(());
         }
-        let rejected = if !query.sort.is_empty() {
-            Some(("sort", "`sort`"))
-        } else if query.include_total {
-            Some(("include_total", "`include_total`"))
-        } else if query.aggregate.is_some() {
-            Some(("aggregate", "`aggregate`"))
-        } else {
-            None
-        };
-        rejected.map_or(Ok(()), |(control, spelling)| {
-            Err(ListQueryError::new(
-                control,
-                format!(
-                    "{spelling} is not supported by `{}`: this bounded collection has a fixed order; use filter, select, limit and cursor",
-                    self.name()
-                ),
-            ))
-        })
+        reject_fixed_order_controls(self.name(), query)
     }
 
     /// Canonical operation name used in errors, for example `collections.asset_definitions`.
@@ -337,6 +335,8 @@ impl Collection {
             Self::Nfts => "collections.nfts",
             Self::Rwas => "collections.rwas",
             Self::AccountAssets(_) => "collections.account_assets",
+            Self::Roles => "collections.roles",
+            Self::AccountRoles(_) => "collections.account_roles",
             Self::AccountPermissions(_) => "collections.account_permissions",
             Self::AssetHolders(_) => "collections.asset_holders",
             Self::Transactions => "collections.transactions",
@@ -406,6 +406,10 @@ impl Collection {
                 Cow::Owned(definition.to_string()),
                 "holders".into(),
             ],
+            Self::Roles => vec!["v1".into(), "roles".into()],
+            Self::AccountRoles(id) => {
+                vec!["v1".into(), "accounts".into(), account(id)?, "roles".into()]
+            }
             Self::AccountPermissions(id) => vec![
                 "v1".into(),
                 "accounts".into(),
@@ -466,6 +470,47 @@ impl Collection {
             ],
         })
     }
+}
+
+/// Stable name of the operator-only trigger completion history,
+/// `GET /v1/triggers/completed` ([`Client::get_trigger_completions`]).
+pub const TRIGGER_COMPLETIONS: &str = "trigger_completions";
+
+/// Check `query` for the trigger completion history without contacting Torii:
+/// the list-query rules, then the fixed newest-first order of a
+/// [history collection](self#history-collections).
+///
+/// # Errors
+/// Returns the first invalid control with the code Torii returns for it.
+pub fn validate_trigger_completions_query(
+    query: &ListQuery,
+) -> core::result::Result<(), ListQueryError> {
+    query.validate()?;
+    reject_fixed_order_controls(TRIGGER_COMPLETIONS, query)
+}
+
+/// Reject the controls a fixed-order collection named `collection` does not accept.
+fn reject_fixed_order_controls(
+    collection: &str,
+    query: &ListQuery,
+) -> core::result::Result<(), ListQueryError> {
+    let rejected = if !query.sort.is_empty() {
+        Some(("sort", "`sort`"))
+    } else if query.include_total {
+        Some(("include_total", "`include_total`"))
+    } else if query.aggregate.is_some() {
+        Some(("aggregate", "`aggregate`"))
+    } else {
+        None
+    };
+    rejected.map_or(Ok(()), |(control, spelling)| {
+        Err(ListQueryError::new(
+            control,
+            format!(
+                "{spelling} is not supported by `{collection}`: this bounded collection has a fixed order; use filter, select, limit and cursor"
+            ),
+        ))
+    })
 }
 
 impl fmt::Display for Collection {
@@ -807,6 +852,18 @@ mod tests {
                 "/v1/explorer/instructions/latest".to_owned(),
             ),
             (
+                Collection::Roles,
+                "roles",
+                "/v1/roles",
+                "/v1/roles".to_owned(),
+            ),
+            (
+                Collection::AccountRoles(account.clone()),
+                "account_roles",
+                "/v1/accounts/{account_id}/roles",
+                format!("/v1/accounts/{literal}/roles"),
+            ),
+            (
                 Collection::AccountPermissions(account.clone()),
                 "account_permissions",
                 "/v1/accounts/{account_id}/permissions",
@@ -864,6 +921,31 @@ mod tests {
             );
             assert_eq!(collection.operation(), format!("collections.{name}"));
         }
+    }
+
+    #[test]
+    fn trigger_completion_queries_follow_the_history_rules_before_dispatch() {
+        let bounded = ListQuery::new()
+            .filter(field("trigger_id").eq("clock") & field("block_height").gte(1_200))
+            .select(["block_height", "trigger_id", "outcome"])
+            .limit(50)
+            .cursor("opaque");
+        assert_eq!(validate_trigger_completions_query(&bounded), Ok(()));
+        for (query, code) in [
+            (
+                ListQuery::new().sort_by(SortKey::desc("block_height")),
+                "invalid_sort",
+            ),
+            (ListQuery::new().include_total(), "invalid_include_total"),
+            (ListQuery::new().limit(0), "invalid_limit"),
+        ] {
+            let error = validate_trigger_completions_query(&query).expect_err("history rule");
+            assert_eq!(error.code(), code, "{error}");
+        }
+        let error = validate_trigger_completions_query(&ListQuery::new().include_total())
+            .expect_err("fixed order");
+        assert!(error.message.contains(TRIGGER_COMPLETIONS), "{error}");
+        assert!(error.message.contains("fixed order"), "{error}");
     }
 
     #[test]

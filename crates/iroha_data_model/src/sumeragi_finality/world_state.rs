@@ -22,13 +22,54 @@ use std::{collections::BTreeSet, sync::Arc};
 /// Number of little-endian u16 lanes in the existing complete World accumulator.
 pub const WORLD_STATE_ACCUMULATOR_LANES_V1: usize = 1024;
 /// Portable reader bound, not a native consensus invalidity verdict.
-pub const MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1: usize = 131_072;
+pub const MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1: usize = 262_144;
 /// Maximum original canonical snapshot frame accepted by the portable reader.
 pub const MAX_WORLD_STATE_SNAPSHOT_BYTES_V1: usize = 32 * 1024 * 1024;
 const ELEMENT_CONTEXT: &str = "iroha 2026-09-30 world-state lthash16 element v1";
 const PATH: &[u8] = b"iroha:world-state:path:v1\0";
 const ROOT: &[u8] = b"iroha:world-state:root:v1\0";
 const VALUE: &[u8] = b"iroha:world-net-delta:value:bare-v1\0";
+
+/// Independently qualified schemas whose typed field interpretations a reader implements.
+///
+/// This is a local read policy, never a wire value or a source of finality. Selecting a known
+/// candidate must be followed by the ordinary complete-snapshot and typed-preimage verification
+/// against the independently selected block. Its certified root binds the schema at that exact
+/// height; a server cannot choose a different qualified schema for that root.
+pub trait WorldStateSchemaPolicyV1 {
+    /// Whether this reader has independently qualified the candidate's field interpretation.
+    fn accepts_schema(&self, candidate: Hash) -> bool;
+
+    /// Select a qualified candidate for an existing typed proof verifier.
+    ///
+    /// # Errors
+    /// The candidate is not qualified. Success alone does not authenticate the candidate.
+    fn select_schema(&self, candidate: Hash) -> Result<Hash, FinalityError> {
+        if self.accepts_schema(candidate) {
+            Ok(candidate)
+        } else {
+            Err(fail("World snapshot schema is not independently qualified"))
+        }
+    }
+}
+
+impl WorldStateSchemaPolicyV1 for Hash {
+    fn accepts_schema(&self, candidate: Hash) -> bool {
+        *self == candidate
+    }
+}
+
+impl WorldStateSchemaPolicyV1 for [Hash] {
+    fn accepts_schema(&self, candidate: Hash) -> bool {
+        self.contains(&candidate)
+    }
+}
+
+impl<T: WorldStateSchemaPolicyV1 + ?Sized> WorldStateSchemaPolicyV1 for &T {
+    fn accepts_schema(&self, candidate: Hash) -> bool {
+        (**self).accepts_schema(candidate)
+    }
+}
 
 /// Stable canonical World field kinds used by the native authority registry.
 #[derive(
@@ -295,7 +336,7 @@ impl WorldStateSnapshotV1 {
         block: &VerifiedSumeragiBlock,
     ) -> Result<VerifiedWorldStateSnapshotV1, FinalityError> {
         let world_root = self.root()?;
-        if block.height() < 2 || world_root != block.execution().world_state_root {
+        if block.height() < 2 || block.execution().world_state_root != world_root {
             return Err(fail(
                 "World snapshot differs from certified successor execution",
             ));
@@ -487,7 +528,7 @@ impl VerifiedWorldStateSnapshotV1 {
     /// The complete certified World contains the key, the field is not a table, or encoding fails.
     pub fn verify_privacy_protocol_policy_absent(
         &self,
-        protocol: crate::privacy::PrivacyProtocolIdV1,
+        protocol: crate::privacy::PrivacyRuntimeProtocolIdV1,
     ) -> Result<(), FinalityError> {
         self.verify_native_table_key_absent(
             "world.privacy_protocol_policies",
@@ -878,3 +919,100 @@ impl VerifiedWorldStateSnapshotV1 {
 
 #[cfg(test)]
 mod tests;
+
+/// The frozen native World commitment definition used by the LtHash16 interpreter.
+/// Core derives the same identity from its scheme and parameters in the release catalog.
+#[must_use]
+pub fn lthash16_world_profile_v1() -> crate::runtime::definition::DefinitionId {
+    crate::runtime::definition::DefinitionId([
+        0xe7, 0x24, 0x62, 0xa8, 0x44, 0x69, 0xa7, 0xf4, 0x15, 0xd7, 0xbf, 0xe3, 0x09, 0x70, 0x9e,
+        0x33, 0xb0, 0xdb, 0x46, 0xa5, 0x11, 0x47, 0x0b, 0x81, 0x16, 0x8c, 0x1e, 0x80, 0xc2, 0xa7,
+        0x29, 0xaf,
+    ])
+}
+
+/// The exact World schema of the bound Ironwood storage owners.
+/// Its identity is unaffected by a services-only change such as Time.
+#[must_use]
+pub fn ironwood_world_schema_v1() -> Hash {
+    Hash::prehashed([
+        0x65, 0x4a, 0x65, 0xff, 0x2c, 0x6f, 0x9f, 0x58, 0x72, 0x3e, 0x81, 0xbd, 0xeb, 0x72, 0x63,
+        0x70, 0x03, 0x16, 0x3d, 0xc9, 0x3f, 0x81, 0x4b, 0x58, 0x3c, 0x82, 0xc5, 0x77, 0x69, 0xd8,
+        0xdc, 0x4b,
+    ])
+}
+
+/// Fold the commitment profile and every installed storage identity according to the
+/// complete World commitment. The caller selects the supported commitment definition.
+/// # Errors
+/// The storage count exceeds the wire's u64 bound.
+pub fn world_state_selection_schema_v1(
+    selection: &crate::runtime::definition::RootSelectionV1,
+) -> Result<Hash, FinalityError> {
+    const SELECTION: &[u8] = b"iroha:world-state:schema:selection:v1\0";
+    const FIELD: &[u8] = b"iroha:world-state:schema:field:v1\0";
+    let mut schema = Hash::new_from_chunks(&[SELECTION, &selection.commitment_profile.0]);
+    for storage in &selection.installed_storage {
+        schema = Hash::new_from_chunks(&[FIELD, schema.as_ref(), &storage.0]);
+    }
+    let count = u64::try_from(selection.installed_storage.len())
+        .map_err(|_| fail("installed storage count exceeds u64"))?;
+    Ok(Hash::new_from_chunks(&[
+        SELECTION,
+        schema.as_ref(),
+        &count.to_le_bytes(),
+    ]))
+}
+
+/// Release-qualified native typed World schemas. Core derives the exact B, B+G, B+G+K
+/// paths and their SoraFS authority successors, plus Ironwood, through native catalog changes.
+/// Every proof still authenticates its actual schema at its own certified height. This is not
+/// a wildcard for future or foreign schemas.
+///
+/// Recognizing these typed field meanings does not qualify or approve game, signing-key or
+/// SoraFS activation. Each change retains its independent governed admission and qualification.
+pub fn native_world_schema_family_v1() -> Vec<Hash> {
+    vec![
+        Hash::prehashed([
+            0x0c, 0xda, 0xfb, 0xb1, 0xcc, 0x67, 0x14, 0x77, 0xa1, 0x6b, 0x03, 0xd8, 0x30, 0xe2,
+            0x1a, 0x37, 0x3e, 0x0e, 0x5c, 0x27, 0x47, 0xbd, 0x86, 0xe2, 0x87, 0xbe, 0x17, 0xa7,
+            0x76, 0x59, 0x07, 0x73,
+        ]),
+        Hash::prehashed([
+            0x5f, 0xf5, 0x75, 0x1f, 0x46, 0xe3, 0x8a, 0x05, 0x94, 0xec, 0x48, 0x9d, 0x60, 0xad,
+            0xe3, 0x99, 0xe4, 0x37, 0x7f, 0x4d, 0xa4, 0x4e, 0xf5, 0x33, 0x3d, 0x58, 0x9e, 0x5a,
+            0xd7, 0x6a, 0x61, 0xc5,
+        ]),
+        ironwood_world_schema_v1(),
+        Hash::prehashed([
+            0x6d, 0x69, 0x89, 0x66, 0xec, 0xb7, 0x22, 0x4f, 0xd7, 0x53, 0x0e, 0x20, 0x07, 0x73,
+            0xad, 0x1b, 0xb5, 0xcf, 0x9f, 0x30, 0x02, 0x95, 0x5a, 0x50, 0x75, 0xc4, 0xdc, 0x07,
+            0xb0, 0x79, 0x21, 0xc3,
+        ]),
+        Hash::prehashed([
+            0x8b, 0x7b, 0xc6, 0xb5, 0x54, 0x04, 0x46, 0x67, 0x1e, 0x35, 0x0d, 0x35, 0xc1, 0xb6,
+            0x77, 0xd6, 0xc6, 0x18, 0x2d, 0x6e, 0xa4, 0x0c, 0xcf, 0x40, 0x50, 0x27, 0x47, 0x21,
+            0xe3, 0x9e, 0x7a, 0xab,
+        ]),
+        Hash::prehashed([
+            0x8c, 0xeb, 0xe0, 0x48, 0x81, 0x9e, 0x59, 0xbd, 0x45, 0xcd, 0x60, 0x39, 0x15, 0x68,
+            0x55, 0x37, 0x4d, 0x30, 0x6d, 0x52, 0x9f, 0xa1, 0xfb, 0x30, 0xe0, 0xa6, 0x8c, 0xce,
+            0xd0, 0x65, 0x96, 0xdb,
+        ]),
+        Hash::prehashed([
+            0xbe, 0xfa, 0xab, 0x6e, 0xca, 0x40, 0x24, 0x8a, 0x35, 0x33, 0xbe, 0x72, 0x14, 0x7c,
+            0xff, 0x9c, 0xa9, 0x89, 0x3b, 0x72, 0x19, 0x98, 0x61, 0x0a, 0x20, 0xbb, 0xe7, 0x78,
+            0x60, 0xc2, 0x36, 0x7d,
+        ]),
+    ]
+}
+/// Expand only a known native installation anchor; explicit foreign schemas remain exact.
+#[must_use]
+pub fn native_world_schemas_for_anchor_v1(anchor: Hash) -> Vec<Hash> {
+    let family = native_world_schema_family_v1();
+    if family.contains(&anchor) {
+        family
+    } else {
+        vec![anchor]
+    }
+}

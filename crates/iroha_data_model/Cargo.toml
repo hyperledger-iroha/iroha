@@ -35,6 +35,10 @@ http = []
 transparent_api = ["iroha_data_model_derive/transparent_api", "iroha_model_base/transparent_api"]
 # Enable fault injection to simulate malicious data tampering during testing.
 fault_injection = []
+# Expose `transaction::signed::identity_probe`, the test probe that counts the identity
+# hashing of watched authorities' signed transactions. Test crates enable it only through
+# dev-dependency edges; without it the identity entry points carry no counter.
+identity-probe = []
 trybuild-tests = ["dep:trybuild"]
 bench = []
 pqc = ["iroha_crypto/pqc", "sorafs_manifest/pqc"]
@@ -72,12 +76,9 @@ regex = "1.11.0"
 displaydoc = { workspace = true, features = ["std"] }
 getset = { workspace = true }
 base64 = { workspace = true, features = ["alloc"] }
-bech32 = { workspace = true }
-nonzero_ext = { workspace = true }
 rustc-hash = { workspace = true }
 blake2 = "0.11.0"
 blake3 = { workspace = true }
-bs58 = "0.5.1"
 time = { workspace = true }
 fastpq_isi = { path = "../fastpq_isi" }
 # Portable current finality verifies the canonical consensus certificate directly.
@@ -117,6 +118,19 @@ harness = false
 [[bench]]
 name = "chain_wire"
 harness = false
+
+[[bench]]
+name = "multisig_transaction"
+harness = false
+
+[[bench]]
+name = "amx_write_proof"
+harness = false
+
+[[bench]]
+name = "amx_certified_block"
+harness = false
+required-features = ["test-fixtures", "transparent_api"]
 
 [[bin]]
 name = "axt_fixtures"
@@ -246,3 +260,20 @@ path = "tests/fastpq_quantity_units_allocations.rs"
 [[test]]
 name = "amx_prepare_streaming_allocations"
 path = "tests/amx_prepare_streaming_allocations.rs"
+
+# Observe the witness steps before step A and the counting lengths: no heap request.
+[[test]]
+name = "authority_witness_allocations"
+path = "tests/authority_witness_allocations.rs"
+
+[[bench]]
+name = "keyed_state"
+harness = false
+
+[[example]]
+name = "block_archive"
+required-features = ["norito/compression"]
+
+[[example]]
+name = "makoto_epoch_boundary"
+required-features = ["test-fixtures", "transparent_api"]

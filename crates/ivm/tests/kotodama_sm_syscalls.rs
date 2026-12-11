@@ -5,6 +5,7 @@ use iroha_crypto::{Hash, Sm2PrivateKey, Sm2PublicKey, Sm3Digest};
 use iroha_model_base::name::Name;
 use iroha_primitives::json::Json;
 use ivm::{IVM, PointerType, ProgramMetadata};
+use ivm_abi::error::VmTrap;
 use kotodama_lang::compiler::Compiler as KotodamaCompiler;
 use std::collections::BTreeMap;
 fn new_sm_host() -> ivm::host::DefaultHost {
@@ -77,7 +78,7 @@ fn kotodama_sm3_hash_returns_expected_digest() {
         }
         }
     "#;
-    let code = KotodamaCompiler::new()
+    let code = KotodamaCompiler::new_c10()
         .compile_source(src)
         .expect("compile sm3 hash contract");
     let message = b"kotodama-sm3";
@@ -102,7 +103,7 @@ fn compile_sm2_verify() -> Vec<u8> {
         }
         }
     "#;
-    KotodamaCompiler::new()
+    KotodamaCompiler::new_c10()
         .compile_source(src)
         .expect("compile sm2 verify contract")
 }
@@ -114,7 +115,7 @@ fn compile_sm2_verify_with_distid() -> Vec<u8> {
         }
         }
     "#;
-    KotodamaCompiler::new()
+    KotodamaCompiler::new_c10()
         .compile_source(src)
         .expect("compile sm2 verify with distid contract")
 }
@@ -126,7 +127,7 @@ fn compile_sm4_gcm_seal() -> Vec<u8> {
         }
         }
     "#;
-    KotodamaCompiler::new()
+    KotodamaCompiler::new_c10()
         .compile_source(src)
         .expect("compile sm4 gcm seal contract")
 }
@@ -138,7 +139,7 @@ fn compile_sm4_gcm_open() -> Vec<u8> {
         }
         }
     "#;
-    KotodamaCompiler::new()
+    KotodamaCompiler::new_c10()
         .compile_source(src)
         .expect("compile sm4 gcm open contract")
 }
@@ -150,7 +151,7 @@ fn compile_sm4_ccm_seal() -> Vec<u8> {
         }
         }
     "#;
-    KotodamaCompiler::new()
+    KotodamaCompiler::new_c10()
         .compile_source(src)
         .expect("compile sm4 ccm seal contract")
 }
@@ -162,7 +163,7 @@ fn compile_sm4_ccm_open() -> Vec<u8> {
         }
         }
     "#;
-    KotodamaCompiler::new()
+    KotodamaCompiler::new_c10()
         .compile_source(src)
         .expect("compile sm4 ccm open contract")
 }
@@ -405,7 +406,10 @@ fn kotodama_sm4_gcm_open_rejects_bad_tag() {
         ],
         &[],
     );
-    assert!(matches!(vm.run(), Err(ivm::VMError::NoritoInvalid)));
+    assert!(matches!(
+        vm.run(),
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+    ));
     assert!(
         vm.call_result_word_count().is_err(),
         "a failed open cannot return bytes"
@@ -517,7 +521,10 @@ fn kotodama_sm4_ccm_open_rejects_bad_tag() {
             i64::try_from(tag.len()).expect("tag length fits i64"),
         )],
     );
-    assert!(matches!(vm.run(), Err(ivm::VMError::NoritoInvalid)));
+    assert!(matches!(
+        vm.run(),
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+    ));
     assert!(
         vm.call_result_word_count().is_err(),
         "a failed CCM open cannot return bytes"

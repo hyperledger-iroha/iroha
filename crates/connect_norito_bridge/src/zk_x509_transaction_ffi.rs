@@ -40,16 +40,27 @@ const JOINT_SECURITY: c_int = -24;
 const INTERNAL: c_int = -100;
 const MAX_TRANSACTION: usize = 10 * 1024 * 1024;
 const MAX_OWNERS: usize = 64;
-const PROTOCOL: PrivacyProtocolIdV1 = PrivacyProtocolIdV1::IrohaZkX509StarkP256V1;
+const PROTOCOL: PrivacyRuntimeProtocolIdV1 = PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1;
 type Result<T> = std::result::Result<T, c_int>;
 fn invalid(_: impl std::fmt::Display) -> c_int {
     SOURCE
 }
 fn require_key(payload: &TransactionPayload, key: &PrivateKey) -> Result<()> {
     let public = PublicKey::from(key.clone());
+    // The key must be the authority's single key (`AccountId::new(key) ==
+    // authority`, `specs/account_id_commitment.md` section 6.2).
     if public.algorithm() != Algorithm::Ed25519
-        || payload.authority.try_signatory() != Some(&public)
+        || payload.authority.bind_signer_key(&public).is_err()
     {
+        return Err(AUTHORITY);
+    }
+    Ok(())
+}
+/// Refuse an authority that is not a single-key Ed25519 account; the algorithm
+/// is read from the authority's curve, not from a key in the ID
+/// (`specs/account_id_commitment.md` section 6.2).
+fn require_ed25519_authority(payload: &TransactionPayload) -> Result<()> {
+    if payload.authority.single_key_algorithm().ok() != Some(Algorithm::Ed25519) {
         return Err(AUTHORITY);
     }
     Ok(())
@@ -216,7 +227,7 @@ fn policy(
     network: NetworkId,
 ) -> Result<(
     PrivacyCompiledProfileSnapshotV1,
-    PrivacyProtocolLimitsV1,
+    PrivacyRuntimeProtocolLimitsV1,
     PrivacyConsensusLimitsV1,
 )> {
     manifest.validate().map_err(|_| POLICY)?;
@@ -247,7 +258,7 @@ fn policy(
 fn governed(
     statement: &IrohaZkX509StarkP256StatementV1,
     profile: &PrivacyCompiledProfileSnapshotV1,
-    protocol_limits: &PrivacyProtocolLimitsV1,
+    protocol_limits: &PrivacyRuntimeProtocolLimitsV1,
     limits: &PrivacyConsensusLimitsV1,
 ) -> Result<()> {
     profile.validate().map_err(|_| POLICY)?;
@@ -264,7 +275,7 @@ fn governed(
     {
         return Err(POLICY);
     }
-    let tagged = PrivacyStatementV1::IrohaZkX509StarkP256V1(statement.clone());
+    let tagged = PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement.clone());
     profile
         .protocol_limits
         .validate_statement(&tagged)
@@ -300,13 +311,7 @@ impl Owner {
         if !instructions.is_empty() || payload.attachments.is_some() {
             return Err(SOURCE);
         }
-        if payload
-            .authority
-            .try_signatory()
-            .is_none_or(|key| key.algorithm() != Algorithm::Ed25519)
-        {
-            return Err(AUTHORITY);
-        }
+        require_ed25519_authority(&payload)?;
         let request: SubmitPrivacyZkX509CertificateV1 =
             norito::decode_canonical(request).map_err(|_| CANONICAL)?;
         payload.instructions = Executable::Instructions(vec![request.clone().into()].into());
@@ -323,6 +328,7 @@ impl Owner {
             0 => Ok(self.plan.intent.as_bytes().to_vec()),
             1 => Ok(self.plan.action_digest.as_bytes().to_vec()),
             2 => norito::encode_canonical(&self.plan.action).map_err(|_| INTERNAL),
+            // Foreign-language holders consume the frozen Exact12 statement schema.
             3 => norito::encode_canonical(&PrivacyStatementV1::IrohaZkX509StarkP256V1(
                 self.plan.materialized.clone(),
             ))
@@ -545,7 +551,7 @@ mod tests {
         let row = current
             .rows
             .into_iter()
-            .find(|row| row.protocol_id == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1)
+            .find(|row| row.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1)
             .expect("one X509 row");
         let payload = ModelBuilder::decode_payload(&row.unsigned_transaction_payload_norito)
             .expect("model payload")
@@ -696,6 +702,22 @@ mod tests {
         assert!(require_proof_bound(&[1, 2], &tightened).is_err());
     }
 
+    #[test]
+    fn authority_must_be_a_single_key_ed25519_account() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let mut plan = plan();
+        assert_eq!(require_ed25519_authority(&plan.payload), Ok(()));
+        let secp256k1 = KeyPair::try_from_seed(vec![0x3c; 32], Algorithm::Secp256k1).unwrap();
+        plan.payload.authority = AccountId::new(secp256k1.public_key().clone());
+        assert_eq!(require_ed25519_authority(&plan.payload), Err(AUTHORITY));
+        let member = MultisigMember::new(PublicKey::from(key()), 1).unwrap();
+        plan.payload.authority =
+            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+        assert_eq!(require_ed25519_authority(&plan.payload), Err(AUTHORITY));
+        // A member key does not sign for a multisig authority.
+        assert_eq!(require_key(&plan.payload, &key()), Err(AUTHORITY));
+    }
+
     fn manifest(network: NetworkId) -> PrivacyExact12CapabilityManifestV1 {
         let catalog =
             iroha_core_privacy::privacy_profiles::compiled_privacy_profile_catalog_v1().unwrap();
@@ -740,7 +762,7 @@ mod tests {
             verifier_digest: context.verifier_digest,
             statement_schema_digest: context.statement_schema_digest,
             engine_manifest_digest: context.engine_manifest_digest,
-            protocol_limits: PrivacyProtocolLimitsV1::IrohaZkX509StarkP256V1,
+            protocol_limits: PrivacyRuntimeProtocolLimitsV1::IrohaZkX509StarkP256V1,
         };
         let limits = PrivacyConsensusLimitsV1::taira_default();
         assert_eq!(
@@ -767,7 +789,7 @@ mod tests {
             governed(
                 &plan.materialized,
                 &profile,
-                &PrivacyProtocolLimitsV1::ZkAcePqAuthorizationV1,
+                &PrivacyRuntimeProtocolLimitsV1::ZkAcePqAuthorizationV1,
                 &limits
             ),
             Err(POLICY)
@@ -837,6 +859,15 @@ mod tests {
         assert_eq!(
             decoded,
             PrivacyStatementV1::IrohaZkX509StarkP256V1(owner.plan.materialized.clone())
+        );
+        let prepared = crate::zk_x509_holder_ffi::prepare(&copied)
+            .expect("the exported statement enters the holder signing boundary unchanged");
+        assert_eq!(
+            prepared.message,
+            iroha_core_privacy::privacy_engines::zk_x509::holder::ownership_signing_message_v1(
+                &owner.plan.materialized,
+            )
+            .unwrap(),
         );
         copied.fill(0);
         assert_ne!(copied, owner.projection(3).unwrap());

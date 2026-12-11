@@ -38,8 +38,8 @@ use iroha_model_base::chain::ChainId;
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::name::Name;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+use iroha_primitives::nonzero;
 use iroha_test_samples::ALICE_ID;
-use nonzero_ext::nonzero;
 use std::{
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::PathBuf,
@@ -2497,6 +2497,7 @@ fn onboarding_alias_test_app_with_role_permissions(
 fn onboarding_alias_signer_for_test(key_pair: &KeyPair) -> AccountOnboardingSigner {
     AccountOnboardingSigner {
         authority: AccountId::new(key_pair.public_key().clone()),
+        public_key: key_pair.public_key().clone(),
         private_key: ExposedPrivateKey(key_pair.private_key().clone()),
         api_token_hashes_by_domain: BTreeMap::new(),
         api_token_hashes_by_dataspace: BTreeMap::new(),

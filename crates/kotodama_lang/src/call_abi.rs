@@ -242,7 +242,7 @@ mod tests {
         for (ty, kind) in kinds {
             let mut roles = Vec::new();
             append_nodes(
-                &Type::Tuple(vec![Type::Bool, Type::StateCursor(Box::new(ty))]),
+                &Type::Tuple(vec![Type::Bool, Type::StateCursor(Box::new(ty))].into()),
                 &mut roles,
             )
             .unwrap();
@@ -263,12 +263,15 @@ mod tests {
     fn signature_flattening_keeps_active_handles_and_secret_tags() {
         let mut roles = Vec::new();
         append_nodes(
-            &Type::Tuple(vec![
-                Type::Unit,
-                Type::Bool,
-                Type::Option(Box::new(Type::Int)),
-                Type::Secret(Box::new(Type::Int)),
-            ]),
+            &Type::Tuple(
+                vec![
+                    Type::Unit,
+                    Type::Bool,
+                    Type::Option(Box::new(Type::Int)),
+                    Type::Secret(Box::new(Type::Int)),
+                ]
+                .into(),
+            ),
             &mut roles,
         )
         .expect("roles");

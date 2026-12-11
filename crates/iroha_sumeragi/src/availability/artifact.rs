@@ -293,6 +293,11 @@ impl VerifiedAvailability<'_> {
                 cfg!(sumeragi_mutation = "MS20") || row_digest(crypto, row) == hash
             })
     }
+    /// Exact signed row commitment for a bounded portable reader retaining verified metadata.
+    /// A commitment alone proves no received bytes, padding or native available-body custody.
+    pub fn row_commitment(&self, index: usize) -> Option<Hash32> {
+        self.authorization(index).map(|(hash, _)| hash)
+    }
     /// Exact public geometry, after signed layout and protocol-cap validation. The caller owns
     /// `shape.encoded_bytes()` bytes and `shape.workspace_words()` u16 scratch elements.
     pub fn shape(&self) -> CompactShape {
@@ -576,6 +581,33 @@ mod tests {
     }
 
     #[test]
+    fn portable_row_commitments_match_exact_original_coordinates() {
+        let f = Fixture::new();
+        let verified = verify_availability(
+            INSTANCE,
+            &f.config,
+            &f.header,
+            f.frame.as_slice(),
+            &f.keys.crypto,
+        )
+        .unwrap();
+        for index in 0..verified.shape().chunk_count() {
+            assert_eq!(
+                verified.row_commitment(index),
+                Some(row_digest(
+                    &f.keys.crypto,
+                    &f.encoded.codeword()[verified.shape().chunk_range(index).unwrap()],
+                ))
+            );
+        }
+        assert_eq!(
+            verified.row_commitment(verified.shape().chunk_count()),
+            None
+        );
+        assert_eq!(verified.row_commitment(usize::MAX), None);
+    }
+
+    #[test]
     fn acquisition_rejects_corrupt_actual_row_before_counting_custody() {
         use crate::message::{PayloadChunk, PayloadManifest};
 
@@ -641,6 +673,60 @@ mod tests {
         );
         assert!(!acquisition.push(chunk, &f.budget, &f.keys.crypto).unwrap());
         assert_eq!(acquisition.received_rows(), 1);
+    }
+
+    #[test]
+    fn acquisition_readiness_matches_stripe_rank_in_either_arrival_order() {
+        use crate::message::{PayloadChunk, PayloadManifest};
+
+        let f = Fixture::new();
+        let shape = f.encoded.shape();
+        assert_eq!((shape.chunk_count(), shape.stripe_count()), (6, 2));
+        let source = source(&f);
+        let manifest = PayloadManifest {
+            header: f.header.clone(),
+            availability: f.frame.clone(),
+        };
+        for mask in 0u8..64 {
+            for order in [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [2, 5, 1, 4, 0, 3]] {
+                let mut job = PayloadAcquisition::new(source.clone(), manifest.clone());
+                for index in order.into_iter().filter(|index| mask & (1 << index) != 0) {
+                    let range = shape.chunk_range(index).unwrap();
+                    let chunk = PayloadChunk {
+                        instance: INSTANCE,
+                        height: f.header.height,
+                        block_hash: source.block_hash(),
+                        index: u32::try_from(index).unwrap(),
+                        bytes: RowBytes::from_untrusted(f.encoded.codeword()[range].to_vec())
+                            .unwrap(),
+                    };
+                    assert!(job.push(chunk.clone(), &f.budget, &f.keys.crypto).unwrap());
+                    assert!(!job.push(chunk, &f.budget, &f.keys.crypto).unwrap());
+                }
+                let ready = (mask & 7).count_ones() >= 2 && (mask >> 3).count_ones() >= 2;
+                // With all six rows present, force the first reconstruction allocation
+                // to fail. The same job must finish without another row delivery.
+                if mask == 63 {
+                    f.budget.set_limit_bytes(f.budget.reserved_bytes());
+                    let (retained, error) = job.complete(&f.budget, &f.keys.crypto).unwrap_err();
+                    assert!(error.is_local_refusal());
+                    assert_eq!(retained.received_rows(), 6);
+                    f.budget.set_limit_bytes(1 << 20);
+                    job = retained;
+                }
+                match job.complete(&f.budget, &f.keys.crypto) {
+                    Ok(body) => {
+                        assert!(ready, "mask {mask:06b}");
+                        assert_eq!(body.payload().as_slice(), f.payload);
+                    }
+                    Err((job, AcquisitionError::Incomplete)) => {
+                        assert!(!ready, "mask {mask:06b}");
+                        assert_eq!(job.received_rows(), mask.count_ones() as usize);
+                    }
+                    Err((_, error)) => panic!("unexpected error for {mask:06b}: {error:?}"),
+                }
+            }
+        }
     }
 
     #[test]

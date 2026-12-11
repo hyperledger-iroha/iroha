@@ -14,6 +14,25 @@ final class NexusAppClientTests: XCTestCase {
     private static let accountID = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB"
     private static let destinationAccountID = "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L"
 
+    func testApprovalPreservesMlDsaControllerAndKey() async throws {
+        let pair = try MlDsaKeypair.generate(suite: .mlDsa65)
+        let account = try AccountId.makeI105(publicKey: pair.publicKey,
+                                             algorithm: "ml-dsa",
+                                             networkPrefix: Self.accountChainDiscriminant)
+        let client = NexusAppClient(
+            config: NexusAppConfig(networkId: TestNetworkIds.canonical,
+                                   accountChainDiscriminant: Self.accountChainDiscriminant),
+            connectTransport: ApprovalConnect(
+                approval: NexusApprovedAccount(accountID: account, signingPublicKey: pair.publicKey)
+            )
+        )
+        let approved = try await client.awaitApproval(session: NexusConnectSession(
+            sessionID: "wallet-session", walletLaunchURI: URL(string: "iroha://connect")!
+        ))
+        XCTAssertEqual(approved.session?.approvedAccount, account)
+        XCTAssertEqual(approved.signingPublicKey, pair.publicKey)
+    }
+
     func testTransferWithWalletBuildsSignsSubmitsAndWaits() async throws {
         let connect = FakeConnect()
         let torii = FakeToriiSubmitter()
@@ -195,7 +214,7 @@ final class NexusAppClientTests: XCTestCase {
 
         let receipt = try await client.finalizeAndSubmit(
             signable: draft.signable,
-            signature: NexusWalletSignature(signature: fixture.walletSignature),
+            signature: NexusWalletSignature(signature: fixture.walletSignature, algorithm: "ed25519"),
             options: NexusFinalizeOptions(waitForFinalStatus: false)
         )
 
@@ -204,7 +223,80 @@ final class NexusAppClientTests: XCTestCase {
         XCTAssertEqual(torii.submittedHash, fixture.signedTransactionHashHex)
     }
 
-    func testFinalizeAndSubmitAcceptsExactZeroSignatureAlgorithmAlias() async throws {
+    func testMlDsaWalletTransferMatchesRustSignedWire() async throws {
+        let fixture = try Self.sharedNexusFixture("nexus_connect_transfer_ml_dsa_v1.json")
+        let torii = FakeToriiSubmitter()
+        let connect = SignatureConnect(signature: fixture.walletSignature, algorithm: fixture.algorithm)
+        let config = NexusAppConfig(networkId: fixture.networkID,
+                                    accountChainDiscriminant: fixture.accountChainDiscriminant,
+                                    authority: fixture.authority,
+                                    signingPublicKey: fixture.signingPublicKey)
+        let client = NexusAppClient(config: config, connectTransport: connect, toriiSubmitter: torii)
+        let session = NexusConnectSession(sessionID: "s1", walletLaunchURI: URL(string: "sora://wallet/connect")!,
+                                          approvedAccount: fixture.authority, signingPublicKey: fixture.signingPublicKey)
+        let signable = try client.buildTransferDraft(input: fixture.input).signable
+        XCTAssertEqual(signable.signatureAlgorithm, "ml-dsa")
+        XCTAssertEqual(signable.payloadBytes, fixture.payloadBytes)
+        XCTAssertEqual(signable.payloadHashHex, fixture.payloadHashHex)
+
+        let other = try Self.sharedNexusFixture()
+        let substituted = NexusSignableTransaction(payloadBytes: other.payloadBytes,
+                                                  payloadHashHex: other.payloadHashHex,
+                                                  authority: fixture.authority,
+                                                  signingPublicKey: fixture.signingPublicKey,
+                                                  signatureAlgorithm: fixture.algorithm)
+        let mismatch = await expectNexusErrorAsync {
+            _ = try await client.requestSignature(session: session, signable: substituted)
+        }
+        XCTAssertEqual(mismatch.code, "approval_account_mismatch")
+        XCTAssertNil(connect.lastSignable)
+        let wrongSuite = await expectNexusErrorAsync {
+            _ = try await client.finalizeAndSubmit(
+                signable: signable, signature: NexusWalletSignature(signature: fixture.walletSignature, algorithm: "ed25519"))
+        }
+        XCTAssertEqual(wrongSuite.code, "unsupported_signature_algorithm")
+        var damaged = fixture.walletSignature
+        damaged[0] ^= 1
+        let wrongSignature = await expectNexusErrorAsync {
+            _ = try await client.finalizeAndSubmit(
+                signable: signable, signature: NexusWalletSignature(signature: damaged, algorithm: fixture.algorithm))
+        }
+        XCTAssertEqual(wrongSignature.code, "invalid_signature")
+        XCTAssertNil(torii.submittedHash)
+
+        let signature = try await client.requestSignature(session: session, signable: signable)
+        let receipt = try await client.finalizeAndSubmit(signable: signable, signature: signature,
+                                                        options: NexusFinalizeOptions(waitForFinalStatus: false))
+        XCTAssertEqual(receipt.signedTransaction.norito, try XCTUnwrap(fixture.signedVersioned))
+        XCTAssertEqual(receipt.transactionHashHex, fixture.signedTransactionHashHex)
+        XCTAssertEqual(torii.submittedHash, fixture.signedTransactionHashHex)
+    }
+
+    func testGostControllerSignsNexusTransfer() async throws {
+        let algorithm = SigningAlgorithm.gost2012_256A
+        let pair = try XCTUnwrap(NoritoNativeBridge.shared.keypairFromSeed(algorithm: algorithm, seed: Data(repeating: 0x51, count: 32)))
+        let authority = try AccountAddress.fromAccount(publicKey: pair.publicKey, algorithm: algorithm.wireName)
+            .toI105(chainDiscriminant: Self.accountChainDiscriminant)
+        let torii = FakeToriiSubmitter()
+        let client = NexusAppClient(config: NexusAppConfig(networkId: TestNetworkIds.canonical,
+                                                          accountChainDiscriminant: Self.accountChainDiscriminant,
+                                                          authority: authority,
+                                                          signingPublicKey: pair.publicKey),
+                                    toriiSubmitter: torii)
+        let input = NexusTransferInput(sourceAssetID: "\(Self.assetDefinitionID)#\(authority)", quantity: "1",
+                                       destinationAccountID: Self.destinationAccountID,
+                                       feePayment: .authority(chargeLimits: [], gasLimit: nil), ttlMs: 30_000)
+        let signable = try client.buildTransferDraft(input: input).signable
+        XCTAssertEqual(signable.signatureAlgorithm, algorithm.wireName)
+        let signature = try XCTUnwrap(NoritoNativeBridge.shared.signDetached(algorithm: algorithm, privateKey: pair.privateKey,
+                                                                            message: IrohaHash.hash(signable.payloadBytes)))
+        let receipt = try await client.finalizeAndSubmit(
+            signable: signable, signature: NexusWalletSignature(signature: signature, algorithm: algorithm.wireName),
+            options: NexusFinalizeOptions(waitForFinalStatus: false))
+        XCTAssertEqual(torii.submittedHash, receipt.transactionHashHex)
+    }
+
+    func testFinalizeAndSubmitRejectsNumericAlgorithmAlias() async throws {
         let fixture = try Self.sharedNexusFixture()
         let torii = FakeToriiSubmitter()
         let client = NexusAppClient(
@@ -223,14 +315,14 @@ final class NexusAppClientTests: XCTestCase {
                                                 signingPublicKey: draft.signable.signingPublicKey,
                                                 signatureAlgorithm: "0")
 
-        let receipt = try await client.finalizeAndSubmit(
-            signable: signable,
-            signature: NexusWalletSignature(signature: fixture.walletSignature, algorithm: "0"),
-            options: NexusFinalizeOptions(waitForFinalStatus: false)
-        )
-
-        XCTAssertEqual(receipt.transactionHashHex, fixture.signedTransactionHashHex)
-        XCTAssertEqual(torii.submittedHash, fixture.signedTransactionHashHex)
+        let error = await expectNexusErrorAsync {
+            _ = try await client.finalizeAndSubmit(
+                signable: signable,
+                signature: NexusWalletSignature(signature: fixture.walletSignature, algorithm: "0")
+            )
+        }
+        XCTAssertEqual(error.code, "unsupported_signature_algorithm")
+        XCTAssertNil(torii.submittedHash)
     }
 
     func testFinalizeAndSubmitRejectsUnsupportedSignatureAlgorithm() async throws {
@@ -303,7 +395,7 @@ final class NexusAppClientTests: XCTestCase {
             let signableError = await expectNexusErrorAsync {
                 _ = try await client.finalizeAndSubmit(
                     signable: signable,
-                    signature: NexusWalletSignature(signature: Self.placeholderSignature)
+                    signature: NexusWalletSignature(signature: Self.placeholderSignature, algorithm: "ed25519")
                 )
             }
             XCTAssertEqual(signableError.code, "unsupported_signature_algorithm", String(reflecting: algorithm))
@@ -315,10 +407,11 @@ final class NexusAppClientTests: XCTestCase {
                                           walletLaunchURI: URL(string: "sora://wallet/connect")!,
                                           approvedAccount: Self.accountID,
                                           signingPublicKey: Self.publicKey)
-        let signable = NexusSignableTransaction(payloadBytes: Data([0x01, 0x02, 0x03]),
-                                                payloadHashHex: String(repeating: "0", count: 64),
-                                                authority: Self.accountID,
-                                                signingPublicKey: Self.publicKey)
+        let config = NexusAppConfig(networkId: TestNetworkIds.canonical,
+                                    accountChainDiscriminant: Self.accountChainDiscriminant,
+                                    authority: Self.accountID,
+                                    signingPublicKey: Self.publicKey)
+        let signable = try NexusAppClient(config: config).buildTransferDraft(input: sampleInput()).signable
 
         for algorithm in ["", "ed25519 ", " 0", "ED25519", "ed\u{200B}25519"] {
             let connect = SignatureConnect(signature: Self.placeholderSignature)
@@ -540,7 +633,7 @@ final class NexusAppClientTests: XCTestCase {
         let error = await expectNexusErrorAsync {
             _ = try await client.finalizeAndSubmit(
                 signable: draft.signable,
-                signature: NexusWalletSignature(signature: Data(repeating: 0x07, count: 63))
+                signature: NexusWalletSignature(signature: Data(repeating: 0x07, count: 63), algorithm: "ed25519")
             )
         }
 
@@ -560,7 +653,7 @@ final class NexusAppClientTests: XCTestCase {
         let error = await expectNexusErrorAsync {
             _ = try await client.finalizeAndSubmit(
                 signable: draft.signable,
-                signature: NexusWalletSignature(signature: Data(repeating: 0x07, count: 64))
+                signature: NexusWalletSignature(signature: Data(repeating: 0x07, count: 64), algorithm: "ed25519")
             )
         }
 
@@ -579,7 +672,7 @@ final class NexusAppClientTests: XCTestCase {
         let signature = NexusWalletSignature(
             signature: try Self.signingKey.signature(
                 for: IrohaHash.hash(draft.signable.payloadBytes)
-            )
+            ), algorithm: "ed25519"
         )
 
         let mismatchClient = NexusAppClient(
@@ -669,11 +762,13 @@ final class NexusAppClientTests: XCTestCase {
         let payloadBytes: Data
         let payloadHashHex: String
         let walletSignature: Data
+        let algorithm: String
+        let signedVersioned: Data?
         let signedTransactionHashHex: String
     }
 
-    private static func sharedNexusFixture() throws -> SharedNexusFixture {
-        let fixture = try loadNexusFixture()
+    private static func sharedNexusFixture(_ name: String = "nexus_connect_transfer_v1.json") throws -> SharedNexusFixture {
+        let fixture = try loadNexusFixture(name)
         let connect = try XCTUnwrap(fixture["connect"] as? [String: Any])
         let approval = try XCTUnwrap(connect["approval_frame"] as? [String: Any])
         let transfer = try XCTUnwrap(fixture["transfer_input"] as? [String: Any])
@@ -730,6 +825,8 @@ final class NexusAppClientTests: XCTestCase {
             walletSignature: try hexData(
                 try XCTUnwrap(expected["wallet_signature_hex"] as? String)
             ),
+            algorithm: try XCTUnwrap(approval["signature_algorithm"] as? String),
+            signedVersioned: try (expected["signed_transaction_versioned_hex"] as? String).map(hexData),
             signedTransactionHashHex: try XCTUnwrap(
                 expected["signed_transaction_hash_hex"] as? String
             )
@@ -753,10 +850,10 @@ final class NexusAppClientTests: XCTestCase {
         Self.sampleInput()
     }
 
-    private static func loadNexusFixture() throws -> [String: Any] {
+    private static func loadNexusFixture(_ name: String = "nexus_connect_transfer_v1.json") throws -> [String: Any] {
         var url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         while true {
-            let candidate = url.appendingPathComponent("fixtures/sdk/nexus_connect_transfer_v1.json")
+            let candidate = url.appendingPathComponent("fixtures/sdk").appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: candidate.path) {
                 let data = try Data(contentsOf: candidate)
                 let json = try JSONSerialization.jsonObject(with: data)
@@ -848,7 +945,7 @@ final class NexusAppClientTests: XCTestCase {
             return NexusWalletSignature(
                 signature: try NexusAppClientTests.signingKey.signature(
                     for: IrohaHash.hash(signable.payloadBytes)
-                )
+                ), algorithm: "ed25519"
             )
         }
     }

@@ -6,6 +6,7 @@ use iroha_core::release_identity::CompiledBuildMetadata;
 use iroha_model_base::domain::DomainId;
 
 use iroha_model_base::chain::ChainId;
+mod account_role_list;
 mod address;
 mod audit;
 #[cfg(feature = "bridge")]
@@ -50,8 +51,12 @@ pub use taira_dataspace_deploy::{
 };
 #[cfg(test)]
 mod deployment_genesis_fixture;
+mod taira_keyed_state;
+mod taira_parliament_bootstrap;
 #[cfg(unix)]
 mod taira_public_reset;
+mod taira_read_scope;
+mod taira_time_ironwood;
 mod transaction_journal;
 mod transaction_load;
 mod zk; // ZK helpers (app API convenience) // IVM/ABI helpers
@@ -878,6 +883,7 @@ impl Command {
         match self {
             Self::App(command) => command.allows_fallback_config(),
             Self::Tools(command) => command.allows_fallback_config(),
+            Self::Ops(ops::Command::Runtime(command)) => command.allows_fallback_config(),
             Self::Account(_)
             | Self::Tx(_)
             | Self::Explorer(_)
@@ -898,6 +904,7 @@ impl Command {
             Self::Offline(command) => command.allows_fallback_config(),
             Self::Contract(command) => command.allows_fallback_config(),
             Self::Tools(command) => command.allows_fallback_config(),
+            Self::Ops(ops::Command::Runtime(command)) => command.allows_fallback_config(),
             _ => false,
         }
     }
@@ -1593,7 +1600,14 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
     let language = detect_language(args.language.as_deref());
     let i18n = Localizer::new(Bundle::Cli, language);
     if let Command::Tools(tools::Command::MarkdownHelp(_md)) = &args.command {
-        clap_markdown::print_help_markdown::<Args>();
+        let mut writer = io::BufWriter::new(io::stdout().lock());
+        iroha_cli_docs::write_markdown(Args::command(), &mut writer)
+            .and_then(|()| writer.flush())
+            .map_err(|error| {
+                Report::new(MainError::Command(format!(
+                    "Failed to write Markdown help: {error}"
+                )))
+            })?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
     error_stack::Report::set_color_mode(color_mode());
@@ -1620,6 +1634,26 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
     if let Command::Taira(taira::Command::PublicReset(reset)) = &args.command {
         reject_irrelevant_taira_public_reset_globals(&args)?;
         return map_command_result(reset.run_without_client_config(io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::TimeIronwood(command)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira time-ironwood")?;
+        return map_command_result(command.run_without_client_config(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::KeyedState(command)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira keyed-state")?;
+        return map_command_result(command.run_without_client_config(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::ReadScope(command)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira read-scope")?;
+        return map_command_result(command.run_without_client_config(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::ParliamentBootstrap(command)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira parliament-bootstrap")?;
+        return map_command_result(command.run_without_client_config(&mut io::stdout()))
             .map(|()| std::process::ExitCode::SUCCESS);
     }
     #[cfg(unix)]
@@ -2027,9 +2061,8 @@ fn effective_output_format(args: &Args) -> CliOutputFormat {
     effective_output(args).format
 }
 fn color_mode() -> ColorMode {
-    if supports_color::on(supports_color::Stream::Stdout).is_some()
-        && supports_color::on(supports_color::Stream::Stderr).is_some()
-    {
+    use iroha_config_base::terminal::{TerminalStream, supports_color};
+    if supports_color(TerminalStream::Stdout) && supports_color(TerminalStream::Stderr) {
         ColorMode::Color
     } else {
         ColorMode::None
@@ -2716,19 +2749,13 @@ mod account {
                     let account_id = resolve_account_id(context, &args.id)
                         .wrap_err("failed to resolve --id account")?;
                     let client = context.client_from_config()?;
-                    let mut builder = client.query(FindRolesByAccountId::new(account_id));
-                    if args.limit.is_some() || args.offset > 0 {
-                        let pagination = iroha::data_model::query::parameters::Pagination::new(
-                            args.limit.and_then(NonZeroU64::new),
-                            args.offset,
-                        );
-                        builder = builder.with_pagination(pagination);
-                    }
-                    if let Some(n) = args.fetch_size.and_then(NonZeroU64::new) {
-                        let fs = iroha::data_model::query::parameters::FetchSize::new(Some(n));
-                        builder = builder.with_fetch_size(fs);
-                    }
-                    let roles = builder.execute_all()?;
+                    let roles = crate::account_role_list::list(
+                        client,
+                        account_id,
+                        args.limit,
+                        args.offset,
+                        args.fetch_size,
+                    )?;
                     context.print_data(&roles)
                 }
                 Grant(args) => {
@@ -2841,13 +2868,13 @@ mod account {
         /// Account identifier (canonical I105 literal)
         #[arg(short, long)]
         id: String,
-        /// Maximum number of items to return (server-side limit)
+        /// Maximum number of ordered role IDs to return across cursor pages
         #[arg(long, value_parser = crate::positive_u64)]
         limit: Option<u64>,
-        /// Offset into the result set (server-side offset)
+        /// Number of ordered role IDs to skip while following cursor pages
         #[arg(long, default_value_t = 0)]
         offset: u64,
-        /// Batch fetch size for iterable queries
+        /// Rows per account-role collection page (subject to the node's maximum)
         #[arg(long, value_parser = crate::positive_u64)]
         fetch_size: Option<u64>,
     }
@@ -4165,11 +4192,6 @@ mod multisig {
         /// Threshold of total weight required for authentication
         #[arg(short, long)]
         pub quorum: u16,
-        /// Account id to use for the multisig controller. If omitted, a new
-        /// random domainless account id is generated locally, the private key is
-        /// discarded, and the registration defaults to a domainless home-domain policy.
-        #[arg(long)]
-        pub account: Option<String>,
         /// Time-to-live for multisig transactions.
         /// Example: "1y 6M 2w 3d 12h 30m 30s"
         #[arg(short, long, default_value_t = default_transaction_ttl())]
@@ -4199,13 +4221,6 @@ mod multisig {
                     return Err(eyre!("duplicate signatory entries are not allowed"));
                 }
             }
-            let account = if let Some(literal) = self.account {
-                resolve_account_id(context, &literal).wrap_err("failed to resolve --account")?
-            } else {
-                let generated =
-                    KeyPair::try_random().wrap_err("failed to generate multisig account id")?;
-                AccountId::new(generated.public_key().clone())
-            };
             let quorum =
                 NonZeroU16::new(self.quorum).ok_or_else(|| eyre!("quorum should not be 0"))?;
             let transaction_ttl_ms = self
@@ -4216,11 +4231,11 @@ mod multisig {
                 .and_then(NonZeroU64::new)
                 .ok_or_else(|| eyre!("ttl should be between 1 ms and 584942417 years"))?;
             let spec = MultisigSpec::new(signatories_with_weights, quorum, transaction_ttl_ms);
+            let instruction = MultisigRegister::from_spec(None::<DomainId>, spec)
+                .wrap_err("the signatories, weights and quorum form no multisig account")?;
             if !context.output_instructions() {
-                context.println(format!("multisig account id: {account}"))?;
+                context.println(format!("multisig account id: {}", instruction.account))?;
             }
-            let instruction =
-                MultisigRegister::with_account(account.clone(), None::<DomainId>, spec);
             context
                 .finish([iroha::data_model::isi::InstructionBox::from(instruction)])
                 .wrap_err("Failed to register multisig account")
@@ -4386,6 +4401,9 @@ mod multisig {
             let account: Account = client
                 .query_single(FindAccountById::new(account_id.clone()))
                 .wrap_err_with(|| format!("account `{account_id}` not found"))?;
+            // TODO(account-id cutover): the policy comes from the account's
+            // controller record, which `FindAccountById` then returns; the ID no
+            // longer embeds it.
             let controller = account
                 .id()
                 .controller()
@@ -5255,8 +5273,15 @@ mod transaction {
             let client = context.client_from_config()?;
             let details = client.get_transaction_details(self.hash)?;
             // The output keeps its encoded result; stderr says what that result means.
-            if let Err(reason) = &details.transaction.result().0 {
-                eprintln!("rejected: {}", iroha::client::rejection_summary(reason));
+            if let Err(reason) = details.transaction.result().as_ref() {
+                use iroha_data_model::block::execution_output::TransactionRejectionRef;
+                let summary = match reason {
+                    TransactionRejectionRef::Baseline(reason) => {
+                        iroha::client::rejection_summary(reason)
+                    }
+                    TransactionRejectionRef::C10(reason) => reason.to_string(),
+                };
+                eprintln!("rejected: {summary}");
             }
             context.print_data(&details.transaction)
         }
@@ -6114,14 +6139,14 @@ mod trigger {
                 ));
                 if self.trace {
                     let trace = if let Some(height) = status.block_height {
+                        // One collection page of the finalized block's completions.
                         let completions = client.get_trigger_completions(
-                            Some(&self.id.to_string()),
-                            None,
-                            Some("all"),
-                            Some(height),
-                            Some(height),
-                            Some(100),
-                            Some(1),
+                            &iroha::collections::ListQuery::new()
+                                .filter(
+                                    iroha::collections::field("trigger_id").eq(self.id.to_string())
+                                        & iroha::collections::field("block_height").eq(height),
+                                )
+                                .limit(100),
                         )?;
                         norito::json!({
                             "mode": "committed_trigger_completion",
@@ -6176,11 +6201,12 @@ mod trigger {
         Failure,
     }
     impl CompletedOutcomeArg {
-        fn as_str(self) -> &'static str {
+        /// The `outcome` row value this flag selects; `None` keeps every outcome.
+        fn row_value(self) -> Option<&'static str> {
             match self {
-                Self::All => "all",
-                Self::Success => "success",
-                Self::Failure => "failure",
+                Self::All => None,
+                Self::Success => Some("Success"),
+                Self::Failure => Some("Failure"),
             }
         }
         fn apply(
@@ -6195,26 +6221,25 @@ mod trigger {
             }
         }
     }
+    /// Trigger completions are a history collection (`specs/torii/collection_queries.md`):
+    /// rows come newest first, a page may be short or empty and still carry a
+    /// `next_cursor`, and `--sort` and `--include-total` are rejected.
     #[derive(clap::Args, Debug)]
     pub struct CompletedList {
-        /// Optional trigger ID filter.
+        /// Keep one trigger's completions (`trigger_id = "<ID>"`).
         #[arg(long)]
         pub id: Option<TriggerId>,
-        /// Optional completion outcome filter.
+        /// Keep one outcome (`outcome = "Success"` or `outcome = "Failure"`).
         #[arg(long, value_enum, default_value_t = CompletedOutcomeArg::All)]
         pub outcome: CompletedOutcomeArg,
-        /// Maximum completion records to return.
-        #[arg(long, default_value_t = 10)]
-        pub limit: u64,
-        /// First block height to scan. Defaults to the recent bounded window.
+        /// First block height to read (`block_height >= N`).
         #[arg(long)]
         pub from_height: Option<u64>,
-        /// Last block height to scan. Defaults to the current committed height.
+        /// Last block height to read (`block_height <= N`).
         #[arg(long)]
         pub to_height: Option<u64>,
-        /// Hard cap on blocks scanned, including when --from-height is supplied.
-        #[arg(long, default_value_t = 1_000)]
-        pub scan_limit_blocks: u64,
+        #[command(flatten)]
+        pub list: crate::collection_list::ListArgs,
     }
     #[derive(clap::Args, Debug)]
     pub struct CompletedWatch {
@@ -6232,19 +6257,44 @@ mod trigger {
         pub timeout_ms: Option<u64>,
     }
     impl CompletedList {
+        /// The collection query: the shorthand flags join `--filter` as conjuncts.
+        pub(crate) fn to_query(
+            &self,
+        ) -> std::result::Result<iroha::collections::ListQuery, iroha::collections::ListQueryError>
+        {
+            use iroha::collections::field;
+            let mut query = self.list.to_query()?;
+            let shorthand = [
+                self.id
+                    .as_ref()
+                    .map(|id| field("trigger_id").eq(id.to_string())),
+                self.outcome
+                    .row_value()
+                    .map(|outcome| field("outcome").eq(outcome)),
+                self.from_height
+                    .map(|height| field("block_height").gte(height)),
+                self.to_height
+                    .map(|height| field("block_height").lte(height)),
+            ];
+            for conjunct in shorthand.into_iter().flatten() {
+                query = query.and_filter(conjunct);
+            }
+            iroha::collections::validate_trigger_completions_query(&query)?;
+            Ok(query)
+        }
         fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+            let query = self
+                .to_query()
+                .map_err(crate::collection_list::ListInputError)?;
             let client = context.client_from_config()?;
-            let trigger_id = self.id.as_ref().map(ToString::to_string);
-            let response = client.get_trigger_completions(
-                trigger_id.as_deref(),
-                None,
-                Some(self.outcome.as_str()),
-                self.from_height,
-                self.to_height,
-                Some(self.limit),
-                Some(self.scan_limit_blocks),
-            )?;
-            context.print_data(&response)
+            crate::collection_list::run_fetched_list(
+                context,
+                iroha::collections::TRIGGER_COMPLETIONS,
+                query,
+                self.list.all,
+                crate::collection_list::TRIGGER_COMPLETION_COLUMNS,
+                |query| client.get_trigger_completions(query),
+            )
         }
     }
     impl CompletedWatch {
@@ -10733,7 +10783,7 @@ mod cli_integration_harness {
     fn harness_singular_executor_and_parameters() {
         use iroha::data_model::{
             executor::ExecutorDataModel,
-            parameter::Parameters,
+            parameter::{CustomParameters, Parameters},
             query::{
                 executor::prelude::{FindExecutorDataModel, FindParameters},
                 runtime::{AbiVersion, prelude::FindAbiVersion},
@@ -10742,7 +10792,7 @@ mod cli_integration_harness {
         use std::collections::BTreeSet;
         let mut server = MockQueryServer::default();
         let executor_model = ExecutorDataModel {
-            parameters: BTreeMap::default(),
+            parameters: CustomParameters::default(),
             instructions: BTreeSet::new(),
             permissions: BTreeSet::new(),
             schema: Json::from(norito::json!({ "kind": "demo" })),

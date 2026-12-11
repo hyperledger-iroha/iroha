@@ -22,7 +22,7 @@ from typing import (
 
 from iroha_native import load_crypto_extension
 
-from ._validation import _normalize_mapping_payload, _optional_uint
+from ._validation import _normalize_mapping_payload, _optional_uint, _validate_state_row_selectors
 from .address import AccountAddress
 
 _crypto = load_crypto_extension()
@@ -30,6 +30,10 @@ _crypto = load_crypto_extension()
 # This public exception is provided by the matching native extension. A stale
 # extension cannot supply this API; do not substitute a Python fallback class.
 PublicFinalityReadError = _crypto.PublicFinalityReadError
+IronwoodStateSchemaV1 = _crypto.IronwoodStateSchemaV1
+VerifiedIronwoodWorldReplayContextV1 = _crypto.VerifiedIronwoodWorldReplayContextV1
+verify_ironwood_world_replay_v1 = _crypto.verify_ironwood_world_replay_v1
+StateProofSchemaV1 = _crypto.StateProofSchemaV1
 
 # Exact genesis-derived transaction domain. Construction is closed in the
 # native boundary so ordinary signing APIs cannot reinterpret labels or bare
@@ -56,6 +60,8 @@ def _require_network_id(value: Any, context: str = "network_id") -> NetworkId:
 ED25519_ALGORITHM: Final[str] = "ed25519"
 SECP256K1_ALGORITHM: Final[str] = "secp256k1"
 ML_DSA_ALGORITHM: Final[str] = "ml-dsa"
+ML_DSA_87_ALGORITHM: Final[str] = "ml-dsa-87"
+AIGIS_SIG2_SM3_ALGORITHM: Final[str] = "aigis-sig2-sm3"
 GOST_3410_2012_256_PARAMSET_A_ALGORITHM: Final[str] = "gost3410-2012-256-paramset-a"
 GOST_3410_2012_256_PARAMSET_B_ALGORITHM: Final[str] = "gost3410-2012-256-paramset-b"
 GOST_3410_2012_256_PARAMSET_C_ALGORITHM: Final[str] = "gost3410-2012-256-paramset-c"
@@ -120,6 +126,8 @@ __all__ = [
     "ED25519_ALGORITHM",
     "SECP256K1_ALGORITHM",
     "ML_DSA_ALGORITHM",
+    "ML_DSA_87_ALGORITHM",
+    "AIGIS_SIG2_SM3_ALGORITHM",
     "GOST_3410_2012_256_PARAMSET_A_ALGORITHM",
     "GOST_3410_2012_256_PARAMSET_B_ALGORITHM",
     "GOST_3410_2012_256_PARAMSET_C_ALGORITHM",
@@ -153,6 +161,12 @@ __all__ = [
     "PrivacyExact12CapabilityManifestV1",
     "SignedTransactionEnvelope",
     "TransactionBuilder",
+    "decode_transaction_payload_with_layout",
+    "encode_transaction_payload_with_layout",
+    "decode_signed_transaction_with_layout",
+    "encode_signed_transaction_with_layout",
+    "transaction_payload_hash_with_layout",
+    "sign_transaction_payload_with_layout",
     "ConfidentialKeyset",
     "DomainId",
     "AccountId",
@@ -239,6 +253,15 @@ __all__ = [
     "inspect_signed_privacy_zk_ams_provision_account_action_v1",
     "inspect_signed_privacy_anonymous_pgc_payment_action_v1",
     "inspect_signed_privacy_orchard_note_action_v1",
+    "inspect_signed_privacy_ironwood_note_action_v1",
+    "IronwoodStateSchemaV1",
+    "VerifiedIronwoodWorldReplayContextV1",
+    "verify_ironwood_world_replay_v1",
+    "StateProofSchemaV1",
+    "verify_state_rows_v1",
+    "verify_ironwood_state_rows_v1",
+    "verify_ironwood_payment_effect_from_rows_v1",
+    "ironwood_pool_bootstrap_instruction_json_v1",
     "inspect_signed_privacy_fcmp_membership_payment_action_v1",
     "inspect_signed_privacy_ivm_private_note_action_v1",
     "inspect_signed_privacy_pq_masp_note_action_v1",
@@ -571,6 +594,12 @@ else:
     SignedTransactionEnvelope = _crypto.SignedTransactionEnvelope
     TransactionBuilder = _crypto.TransactionBuilder
 verify_signed_transaction_versioned = _crypto.verify_signed_transaction_versioned
+decode_transaction_payload_with_layout = _crypto.decode_transaction_payload_with_layout
+encode_transaction_payload_with_layout = _crypto.encode_transaction_payload_with_layout
+decode_signed_transaction_with_layout = _crypto.decode_signed_transaction_with_layout
+encode_signed_transaction_with_layout = _crypto.encode_signed_transaction_with_layout
+transaction_payload_hash_with_layout = _crypto.transaction_payload_hash_with_layout
+sign_transaction_payload_with_layout = _crypto.sign_transaction_payload_with_layout
 DomainId = _crypto.DomainId
 AccountId = _crypto.AccountId
 AssetDefinitionId = _crypto.AssetDefinitionId
@@ -1384,13 +1413,13 @@ class CryptoKeyPair:
         return verify(self.algorithm, self.public_key, message, signature)
 
     @classmethod
-    def generate(cls, algorithm: str) -> CryptoKeyPair:
+    def generate(cls, algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
         """Generate a random key pair for ``algorithm``."""
 
         return generate_keypair(algorithm)
 
     @classmethod
-    def from_seed(cls, seed: bytes, algorithm: str) -> CryptoKeyPair:
+    def from_seed(cls, seed: bytes, algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
         """Derive a key pair for ``algorithm`` from ``seed``."""
 
         return derive_keypair_from_seed(seed, algorithm)
@@ -1695,15 +1724,15 @@ def _generic_keypair(algorithm: str, private: bytes, public: bytes) -> CryptoKey
     return CryptoKeyPair._from_native_result(algorithm, private, public)
 
 
-def generate_keypair(algorithm: str) -> CryptoKeyPair:
-    """Generate a random key pair for any supported signature algorithm."""
+def generate_keypair(algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
+    """Generate a random signing key pair. The default is ML-DSA-65."""
 
     normalized = normalize_crypto_algorithm(algorithm)
     private, public = _crypto.generate_keypair(normalized)
     return _generic_keypair(normalized, private, public)
 
 
-def derive_keypair_from_seed(seed: bytes, algorithm: str) -> CryptoKeyPair:
+def derive_keypair_from_seed(seed: bytes, algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
     """Derive a key pair for any supported signature algorithm from ``seed``."""
 
     normalized = normalize_crypto_algorithm(algorithm)
@@ -1891,7 +1920,7 @@ def ed25519_public_key_account_id(
 ) -> str:
     """Return the canonical domainless I105 account id for ``public_key``."""
 
-    address = AccountAddress.from_account(public_key=public_key)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=public_key)
     return address.to_i105(discriminant)
 
 
@@ -3202,6 +3231,166 @@ def inspect_signed_privacy_anonymous_pgc_payment_action_v1(
         entrypoint="inspect_signed_privacy_anonymous_pgc_payment_action_v1",
         protocol_label="Anonymous-PGC",
     )
+
+
+def verify_state_rows_v1(
+    proof: bytes, rows: list[dict[str, str]], *, schema: StateProofSchemaV1,
+    checkpoint_hex: str, proof_frames_hex: list[str], network_id_hex: str, height: int,
+) -> list[bytes | None]:
+    """Verify a generic State proof against independently selected finality, schema and keys.
+
+    Use the same canonical, sorted selectors sent to Torii. The returned list matches their
+    order. An absent row returns None. A present zero-byte value returns b"".
+    """
+    if type(proof) is not bytes or not 0 < len(proof) <= 32 * 1024 * 1024:
+        raise ValueError("State proof must be a nonempty frame of at most 32 MiB")
+    if type(height) is not int or not 2 <= height <= 2**64 - 1:
+        raise ValueError("height must be a certified non-genesis height")
+    _validate_state_row_selectors(rows)
+    expected = json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return _crypto.verify_state_rows_v1(
+        proof, expected, schema, checkpoint_hex, proof_frames_hex, network_id_hex, height,
+    )
+
+
+def _require_ironwood_row_proofs(*frames: bytes) -> None:
+    if any(type(frame) is not bytes or not frame for frame in frames):
+        raise TypeError("State row proof frames must be nonempty exact bytes")
+    if sum(map(len, frames)) > 16 * 1024 * 1024:
+        raise ValueError("State row proof frames exceed the verification budget")
+
+
+def _ironwood_pool_selectors(pool_id_hex: str) -> list[dict[str, str]]:
+    return json.loads(_crypto.ironwood_pool_rows_request_v1(pool_id_hex))["rows"]
+
+
+def _ironwood_finality_page(checkpoint_hex: str, proof_frames_hex: list[str], network_id_hex: str, height: int) -> Any:
+    return _crypto._IronwoodFinalityPage(checkpoint_hex, proof_frames_hex, network_id_hex, height)
+
+
+def _ironwood_balance_selectors(
+    pool_rows: bytes, *, verified: Any,
+    network_id_hex: str, chain_discriminant: int, pool_id_hex: str,
+    asset_definition_id: str, payer_account_id: str, expected_schema: IronwoodStateSchemaV1,
+) -> tuple[list[dict[str, str]], Any]:
+    _require_ironwood_row_proofs(pool_rows)
+    raw, plan = _crypto.ironwood_balance_rows_request_v1(
+        pool_rows, verified, network_id_hex,
+        _require_chain_discriminant(chain_discriminant), pool_id_hex, asset_definition_id,
+        payer_account_id, expected_schema,
+    )
+    return json.loads(raw)["rows"], plan
+
+
+def _ironwood_warm_rows(plan: Any, primary: bytes, supplement: bytes | None, *, verified: Any, network_id_hex: str, chain_discriminant: int, pool_id_hex: str,
+    asset_definition_id: str, payer_account_id: str, expected_schema: IronwoodStateSchemaV1,
+) -> tuple[Any, list[dict[str, str]], bytes, bytes | None]:
+    next_plan, missing, pool, detail = _crypto.ironwood_warm_rows_v1(
+        plan, primary, supplement, verified, network_id_hex,
+        _require_chain_discriminant(chain_discriminant), pool_id_hex, asset_definition_id,
+        payer_account_id, expected_schema,
+    )
+    return next_plan, json.loads(missing)["rows"], pool, detail
+
+
+def verify_ironwood_state_rows_v1(
+    pool_rows: bytes, balance_rows: bytes, *, checkpoint_hex: str, proof_frames_hex: list[str],
+    network_id_hex: str, chain_discriminant: int, pool_id_hex: str,
+    asset_definition_id: str, payer_account_id: str, expected_profile_digest_hex: str,
+    expected_schema: IronwoodStateSchemaV1,
+) -> dict[str, Any]:
+    """Verify the two generic State row proofs against the independently trusted block and schema."""
+    _require_ironwood_row_proofs(pool_rows, balance_rows)
+    chain_discriminant = _require_chain_discriminant(chain_discriminant)
+    try:
+        raw = _crypto.verify_ironwood_state_rows_v1(pool_rows, balance_rows, checkpoint_hex,
+            proof_frames_hex, network_id_hex, chain_discriminant, pool_id_hex,
+            asset_definition_id, payer_account_id, expected_profile_digest_hex, expected_schema)
+    except AttributeError as exc:
+        raise RuntimeError("native Ironwood State row verifier is missing; rebuild the extension") from exc
+    result = json.loads(raw)
+    if type(result) is not dict:
+        raise RuntimeError("native State row verifier returned an invalid result")
+    return result
+
+
+def verify_ironwood_payment_effect_from_rows_v1(
+    pool_rows: bytes, balance_rows: bytes, *, checkpoint_hex: str, proof_frames_hex: list[str],
+    payment_proof_frames_hex: list[str], signed_transaction_versioned: bytes,
+    network_id_hex: str, chain_discriminant: int, pool_id_hex: str,
+    asset_definition_id: str, payer_account_id: str, expected_profile_digest_hex: str,
+    expected_schema: IronwoodStateSchemaV1,
+    expected_amount_decimal: str,
+) -> dict[str, Any]:
+    """Verify the original payment's certified debit and credit using its retained State row proofs.
+
+    These are per-transaction effects, not historical whole-block account balances.
+    Public frames extend the authenticated preparation cut through the payment height.
+    """
+    _require_ironwood_row_proofs(pool_rows, balance_rows)
+    if type(signed_transaction_versioned) is not bytes or not signed_transaction_versioned:
+        raise TypeError("signed_transaction_versioned must be nonempty exact bytes")
+    chain_discriminant = _require_chain_discriminant(chain_discriminant)
+    try:
+        native = _crypto.verify_ironwood_payment_effect_from_rows_v1
+    except AttributeError as exc:
+        raise RuntimeError("native Ironwood payment-effect verifier is missing; rebuild the extension") from exc
+    result = json.loads(native(pool_rows, balance_rows, checkpoint_hex, proof_frames_hex,
+        payment_proof_frames_hex, signed_transaction_versioned, network_id_hex,
+        chain_discriminant, pool_id_hex, asset_definition_id, payer_account_id,
+        expected_profile_digest_hex, expected_schema, expected_amount_decimal))
+    if type(result) is not dict:
+        raise RuntimeError("native payment-effect verifier returned an invalid result")
+    return result
+
+
+def ironwood_pool_bootstrap_instruction_json_v1(
+    pool_id_hex: str, asset_definition_id: str, reserve_account_id: str, *, chain_discriminant: int,
+) -> str:
+    """Export the native Global-pool bootstrap instruction array; never sign or submit it."""
+    chain_discriminant = _require_chain_discriminant(chain_discriminant)
+    try:
+        native = _crypto.ironwood_pool_bootstrap_instruction_json_v1
+    except AttributeError as exc:
+        raise RuntimeError("native Ironwood bootstrap exporter is missing; rebuild the extension") from exc
+    raw = native(pool_id_hex, asset_definition_id, reserve_account_id, chain_discriminant)
+    if type(raw) is not str:
+        raise RuntimeError("native Ironwood bootstrap exporter returned invalid JSON")
+    value = json.loads(raw)
+    if type(value) is not list or len(value) != 1 or type(value[0]) is not str or not value[0]:
+        raise RuntimeError("native Ironwood bootstrap exporter returned an invalid instruction array")
+    return raw
+
+
+def inspect_signed_privacy_ironwood_note_action_v1(
+    signed_transaction_versioned: bytes | bytearray | memoryview,
+    network_id: NetworkId,
+    *,
+    chain_discriminant: int,
+) -> dict[str, Any]:
+    """Inspect one authenticated call/Ironwood/call original; no inclusion verdict.
+
+    Returns the canonical unsigned payload, public statement and profile identity.
+    Recipient acceptance still requires merchant viewing-key decryption of a
+    finality-certified successful execution, and certified proofs for the selected pool and balance rows.
+    """
+    if not isinstance(signed_transaction_versioned, (bytes, bytearray, memoryview)):
+        raise TypeError("signed_transaction_versioned must be bytes-like")
+    network_id = _require_network_id(network_id)
+    chain_discriminant = _require_chain_discriminant(chain_discriminant)
+    try:
+        raw = _crypto.inspect_signed_privacy_ironwood_note_action_v1(
+            bytes(signed_transaction_versioned), network_id,
+            chain_discriminant=chain_discriminant,
+        )
+    except AttributeError as exc:
+        raise RuntimeError("native Ironwood original inspection is missing; rebuild the extension") from exc
+    except Exception:
+        raise ValueError("invalid canonical signed Ironwood registry action") from None
+    result = json.loads(raw)
+    if type(result) is not dict:
+        raise RuntimeError("native Ironwood inspection returned an invalid result")
+    return result
 
 
 def inspect_signed_privacy_orchard_note_action_v1(

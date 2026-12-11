@@ -20,11 +20,23 @@ pub fn decode_byte_element_sequence_into(
     bytes: &[u8],
     destination: &mut [u8],
 ) -> Result<(usize, usize), Error> {
-    let (count, _) = read_seq_len_slice(bytes)?;
+    let (count, offset) = read_seq_len_slice(bytes)?;
     let flags = effective_decode_flags().unwrap_or_else(default_encode_flags);
-    validate_header_flags(flags)?;
+    validate_layout_code(flags)?;
     if count > destination.len() {
         return Err(Error::LengthMismatch);
+    }
+    if is_dense_layout_code(flags) {
+        // A dense byte sequence is its raw bytes after the count.
+        let end = offset
+            .checked_add(count)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        let raw = bytes
+            .get(offset..end)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        destination[..count].copy_from_slice(raw);
+        note_payload_access(bytes, end);
+        return Ok((count, end));
     }
     let mut index = 0;
     let used = visit_binary_sequence_with_count(bytes, flags, count, |span| {
@@ -51,7 +63,7 @@ pub fn decode_byte_element_sequence_into(
 
 /// The scalar relation shared by u8 slice, archived and element decoding.
 pub(super) fn read_byte_value(bytes: &[u8]) -> Result<u8, Error> {
-    bytes.first().copied().ok_or(Error::LengthMismatch)
+    bytes.first().copied().ok_or_else(|| Error::LengthMismatch)
 }
 
 /// Little-endian fixed-width length one; its first byte is also the compact varint `1`.
@@ -103,23 +115,32 @@ fn byte_element_values(body: &[u8], flags: u8) -> impl Iterator<Item = u8> + '_ 
 /// same consumed range.
 pub(super) fn decode_canonical_byte_array<const N: usize>(
     bytes: &[u8],
+    flags: u8,
 ) -> Result<Option<([u8; N], usize)>, Error> {
-    let flags = effective_layout_flags();
     let Some(used) = N.checked_mul(byte_element_stride(flags)) else {
         return Ok(None);
     };
     let Some(body) = bytes.get(..used) else {
         return Ok(None);
     };
-    if !canonical_byte_element_body(body, flags) {
-        return Ok(None);
+    let mut out = [0_u8; N];
+    if compact_len_enabled_for_flags(flags) {
+        for (slot, &[prefix, byte]) in out.iter_mut().zip(body.as_chunks::<2>().0) {
+            if prefix != LENGTH_ONE[0] {
+                return Ok(None);
+            }
+            *slot = byte;
+        }
+    } else {
+        for (slot, element) in out.iter_mut().zip(body.as_chunks::<9>().0) {
+            if element[..8] != LENGTH_ONE {
+                return Ok(None);
+            }
+            *slot = element[8];
+        }
     }
     if N != 0 {
         check_decode_field_length(1)?;
-    }
-    let mut out = [0_u8; N];
-    for (slot, byte) in out.iter_mut().zip(byte_element_values(body, flags)) {
-        *slot = byte;
     }
     record_slice_access(bytes, used);
     Ok(Some((out, used)))
@@ -140,6 +161,9 @@ where
     T: DeserializePayload<'a>,
 {
     let flags = effective_decode_flags().unwrap_or_else(default_encode_flags);
+    if is_dense_layout_code(flags) {
+        return decode_dense_byte_sequence::<T>(bytes).map(Some);
+    }
     if validate_header_flags(flags).is_err() {
         return Ok(None);
     }
@@ -190,6 +214,28 @@ where
         .map_err(|_| Error::LengthMismatch)
 }
 
+/// Decode a dense one-byte element sequence: its count, then its raw bytes.
+///
+/// The count, allocation and access accounting are those of the raw `Vec<u8>`
+/// decoder; dense byte sequences of every container share that layout.
+fn decode_dense_byte_sequence<'a, T>(bytes: &[u8]) -> Result<(Vec<T>, usize), Error>
+where
+    T: DeserializePayload<'a>,
+{
+    let (len, offset) = read_seq_len_slice(bytes)?;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| Error::LengthMismatch)?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| Error::LengthMismatch)?;
+    let mut raw = try_decode_vec_with_capacity::<u8>(len)?;
+    raw.extend_from_slice(slice);
+    let values = T::__norito_from_byte_elements(raw).map_err(|_| Error::LengthMismatch)?;
+    record_slice_access(bytes, end);
+    Ok((values, end))
+}
+
 /// Visit every length-prefixed element span of a sequence with a known count.
 ///
 /// Returns the total sequence payload length consumed from the front of `bytes`.
@@ -207,19 +253,22 @@ pub fn visit_binary_sequence_with_count(
     count: usize,
     mut visit: impl FnMut(SequenceSpan) -> Result<(), Error>,
 ) -> Result<usize, Error> {
-    validate_header_flags(flags)?;
-    let (declared_count, mut offset) = inspect_seq_len_slice(bytes)?;
+    validate_layout_code(flags)?;
+    require_context_layout(flags)?;
+    let (declared_count, mut offset) = inspect_seq_len_slice_with_flags(bytes, flags)?;
     if declared_count != count {
         return Err(Error::LengthMismatch);
     }
     validate_binary_sequence_reservation(bytes, flags, count)?;
     for _ in 0..count {
-        let tail = bytes.get(offset..).ok_or(Error::LengthMismatch)?;
+        let tail = bytes.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
         let (elem_len, header_len) = read_len_from_slice_with_flags(tail, flags)?;
         let start = offset
             .checked_add(header_len)
-            .ok_or(Error::LengthMismatch)?;
-        let end = start.checked_add(elem_len).ok_or(Error::LengthMismatch)?;
+            .ok_or_else(|| Error::LengthMismatch)?;
+        let end = start
+            .checked_add(elem_len)
+            .ok_or_else(|| Error::LengthMismatch)?;
         if end > bytes.len() {
             return Err(Error::LengthMismatch);
         }

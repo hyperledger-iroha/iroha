@@ -2045,8 +2045,8 @@ fn verify_signature_for_signer(
         Ok(Algorithm::Ed25519) => {
             iroha_crypto::ed25519_parse_signature(signature.payload())?;
         }
-        Ok(Algorithm::MlDsa) => {
-            iroha_crypto::mldsa65_parse_signature(signature.payload())?;
+        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature.payload())?;
         }
         _ => {}
     }
@@ -10136,7 +10136,7 @@ mod tests {
                 )
                 .expect("encode bundle payload");
                 ManifestProvenance {
-                    signer: ALICE_ID.expect_single_signatory().clone(),
+                    signer: iroha_test_samples::ALICE_KEYPAIR.public_key().clone(),
                     signature: checked_test_signature(
                         iroha_test_samples::ALICE_KEYPAIR.private_key(),
                         &payload,
@@ -10163,7 +10163,7 @@ mod tests {
                     .as_ref()
                     .expect("latest revision")
                     .signed_by,
-                ALICE_ID.expect_single_signatory().to_string()
+                iroha_test_samples::ALICE_KEYPAIR.public_key().to_string()
             );
             assert_eq!(
                 snapshot.services[0]

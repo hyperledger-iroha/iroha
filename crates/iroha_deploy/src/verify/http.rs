@@ -1,7 +1,7 @@
 //! Bounded native HTTP reads for independently authenticated finality verification.
 //!
 //! Endpoint selection never establishes trust. The SDK authenticates each response's request,
-//! network and signer; [`super::finality::FinalityVerifier`] separately verifies its contiguous
+//! network and signer; [`FinalityVerifier`](crate::verify::finality::FinalityVerifier) separately verifies its contiguous
 //! chain and committee. Credentials stay in the caller's immutable per-endpoint SDK contexts.
 
 use std::{
@@ -49,7 +49,7 @@ pub enum HttpFinalityError {
 pub struct HttpFinalitySource {
     proof_clients: Vec<Client>,
     peers: BTreeMap<PeerId, Client>,
-    initial_height: NonZeroU64,
+    initial_height: Option<NonZeroU64>,
     deadline: Instant,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
 }
@@ -103,10 +103,21 @@ impl HttpFinalitySource {
         Ok(Self {
             proof_clients,
             peers,
-            initial_height,
+            initial_height: Some(initial_height),
             deadline,
             root_scope,
         })
+    }
+
+    /// The installed Torii route selects the durable tip while creating the signed capture.
+    /// The resulting statement goes through the same authentication and contiguous quorum walk.
+    pub(crate) fn at_durable_tip(mut self) -> Self {
+        // A caller with a finite cumulative decoder keeps its original height-specific
+        // requests, typed progress checks and refusal order.
+        if !norito::core::decode_limits_active() {
+            self.initial_height = None;
+        }
+        self
     }
 }
 
@@ -157,6 +168,27 @@ impl FinalitySource for HttpFinalitySource {
         Err(HttpFinalityError::Read)
     }
 
+    fn finality_interval(
+        &self,
+        from: NonZeroU64,
+        to: NonZeroU64,
+    ) -> Option<Vec<SumeragiFinalityProof>> {
+        // Only the installed durable-tip observation opts into this route. Leave
+        // independently configured peers and metered SDK callers on scalar reads.
+        if self.initial_height.is_some() || norito::core::decode_limits_active() {
+            return None;
+        }
+        ensure_deadline(self.deadline).ok()?;
+        let client = self.proof_clients.first()?;
+        let bounded =
+            client.with_request_deadline(self.deadline.min(Instant::now() + PER_PEER_BUDGET));
+        let proofs = bounded
+            .get_sumeragi_finality_interval(from, to, self.root_scope)
+            .ok()?;
+        ensure_deadline(self.deadline).ok()?;
+        Some(proofs)
+    }
+
     fn latest_attestation(
         &self,
         peer: &PeerId,
@@ -173,16 +205,31 @@ impl FinalitySource for HttpFinalitySource {
             .ok_or(HttpFinalityError::MissingPeer)?
             .with_request_deadline(deadline);
         read_tip(self.initial_height, deadline, |height| {
-            client
-                .get_sumeragi_finality_attestation(height, *challenge, peer, self.root_scope)
-                .map(FinalityAttestation::Authenticated)
-                .map_err(|error| {
-                    error
-                        .downcast_ref::<BridgeFinalityAttestationTipMismatch>()
-                        .map_or(TipRead::Failed, |progress| {
-                            TipRead::Progress(progress.response().applied_height)
-                        })
-                })
+            match height {
+                Some(height) => client.get_sumeragi_finality_attestation(
+                    height,
+                    *challenge,
+                    peer,
+                    self.root_scope,
+                ),
+                None => client.get_latest_sumeragi_finality_attestation(
+                    *challenge,
+                    peer,
+                    self.root_scope,
+                ),
+            }
+            .map(FinalityAttestation::Authenticated)
+            .map_err(|error| {
+                error
+                    .downcast_ref::<BridgeFinalityAttestationTipMismatch>()
+                    .map_or(TipRead::Failed, |progress| {
+                        let report = progress.response();
+                        TipRead::Progress {
+                            applied: report.applied_height,
+                            status: report.status_height,
+                        }
+                    })
+            })
         })
     }
 
@@ -239,23 +286,42 @@ fn ensure_deadline(deadline: Instant) -> Result<(), HttpFinalityError> {
 }
 
 enum TipRead {
-    Progress(u64),
+    Progress { applied: u64, status: u64 },
     Failed,
 }
 
 fn read_tip<T>(
-    mut height: NonZeroU64,
+    mut height: Option<NonZeroU64>,
     deadline: Instant,
-    mut read: impl FnMut(NonZeroU64) -> Result<T, TipRead>,
+    mut read: impl FnMut(Option<NonZeroU64>) -> Result<T, TipRead>,
 ) -> Result<T, HttpFinalityError> {
-    for _ in 0..MAX_TIP_ATTEMPTS {
+    let mut previous = None;
+    for attempt in 0..MAX_TIP_ATTEMPTS {
         ensure_deadline(deadline)?;
+        let sent = Instant::now();
         let result = read(height);
         ensure_deadline(deadline)?;
         match result {
             Ok(value) => return Ok(value),
-            Err(TipRead::Progress(applied)) => {
-                height = NonZeroU64::new(applied).ok_or(HttpFinalityError::Read)?;
+            Err(TipRead::Progress { applied, status }) => {
+                let applied = NonZeroU64::new(applied).ok_or(HttpFinalityError::Read)?;
+                // A latest request always selects the actual durable tip at the peer.
+                // Never promote its unsigned mismatch height to a fixed selector.
+                if height.is_none()
+                    && previous == Some((applied, status))
+                    && attempt + 1 < MAX_TIP_ATTEMPTS
+                {
+                    // If the peer is still publishing exactly the same decision, give it one
+                    // bounded round-trip before spending another of the original four reads.
+                    let delay = sent
+                        .elapsed()
+                        .clamp(Duration::from_millis(1), Duration::from_millis(100));
+                    std::thread::sleep(
+                        delay.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                previous = Some((applied, status));
+                height = height.map(|_| applied);
             }
             Err(TipRead::Failed) => return Err(HttpFinalityError::Read),
         }

@@ -32,6 +32,8 @@ on:
       - "scripts/sorafs_javascript_native_cache.mjs"
       - "crates/irohad/src/soracloud_runtime.rs"
       - "scripts/check_kotodama_perf.py"
+      - "scripts/kotodama_baseline_rustc.py"
+      - "ci/provision_hosted_build_swap.py"
       - "scripts/check_kotodama_docs.py"
       - "scripts/regenerate_kotodama_goldens.py"
       - "scripts/ivm_artifacts.tsv"
@@ -114,21 +116,33 @@ jobs:
         run: npm run test:native-provenance --prefix javascript/iroha_js
 
   representative-regression:
-    # Benchmark the base and candidate on the same controlled Iroha runner.
-    # Shared GitHub-hosted runners have enough host-to-host variance to make a
-    # five-percent regression ceiling meaningless.
-    runs-on: [self-hosted, Linux, iroha2]
-    timeout-minutes: 90
+    # Criterion samples are host-local. Build and time the original baseline
+    # and candidate sequentially during one hosted VM allocation.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     env:
       CARGO_BUILD_JOBS: "1"
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf
+      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
       - name: Check out candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: candidate
+
+      - name: Reserve build capacity and install native dependencies
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config protobuf-compiler libssl-dev libudev-dev
+          python3 -I -S candidate/ci/provision_hosted_build_swap.py
 
       - name: Check out comparison base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -160,9 +174,10 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          cache-workspace-crates: "false"
           workspaces: |
             candidate -> ../target-kotodama-perf
-            baseline -> ../target-kotodama-perf
+            baseline -> ../target-kotodama-baseline
 
       - name: Test regression checker
         working-directory: candidate
@@ -204,12 +219,29 @@ jobs:
           )
           PY
 
+      - name: Prepare the authorized reader for the five frozen query workloads
+        run: |
+          python3 -B candidate/scripts/kotodama_baseline_rustc.py --prepare-query-fixture \
+            baseline "$RUNNER_TEMP/kotodama-baseline-queries.rs"
+
       - name: Measure base revision
         working-directory: baseline
+        # Cargo can reuse workspace executables from another checkout with
+        # identical package metadata. Only the Criterion samples are shared.
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline
+          KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline
+          KOTODAMA_BASELINE_QUERY_FIXTURE: ${{ runner.temp }}/kotodama-baseline-queries.rs
+          RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
         run: |
           cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline base
           cargo bench --locked --jobs 1 -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
-          cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline base
+          cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/frozen-query-build.jsonl"
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --record-query-artifact \
+            "$RUNNER_TEMP/frozen-query-build.jsonl" "$RUNNER_TEMP/frozen-query-artifact.json"
+          cargo bench --locked --jobs 1 --message-format=json-render-diagnostics -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline base > "$RUNNER_TEMP/frozen-query-measurement.log"
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --verify-measured-query \
+            "$RUNNER_TEMP/frozen-query-measurement.log" "$RUNNER_TEMP/frozen-query-artifact.json"
 
       # Criterion writes a `new` sample even while saving the named `base`.
       # Delete those current slots so a benchmark omitted by the candidate
@@ -276,6 +308,9 @@ jobs:
           } > "$evidence/toolchain-and-host.txt"
           git -C candidate rev-parse --verify HEAD > "$evidence/candidate-head.txt"
           git -C baseline rev-parse --verify HEAD > "$evidence/baseline-head.txt"
+          cp -- "$RUNNER_TEMP/frozen-query-artifact.json" "$evidence/frozen-query-artifact.json"
+          cp -- baseline/crates/iroha_core/benches/queries.rs "$evidence/baseline-queries-original.rs"
+          cp -- "$RUNNER_TEMP/kotodama-baseline-queries.rs" "$evidence/baseline-queries-effective.rs"
           python3 - <<'PY'
           import hashlib
           import json
@@ -306,6 +341,15 @@ jobs:
                   "build_jobs": os.environ["CARGO_BUILD_JOBS"],
                   "incremental": os.environ["CARGO_INCREMENTAL"],
                   "target_dir": os.environ["CARGO_TARGET_DIR"],
+                  "baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-baseline"),
+                  "criterion_home": os.environ["CRITERION_HOME"],
+                  "baseline_query_fixture": json.loads((evidence / "frozen-query-artifact.json").read_text()),
+                  "baseline_rustc_warnings": {
+                      "iroha_telemetry_derive": "-Wsemicolon-in-expressions-from-non-local-macros",
+                      "iroha_version_derive": "-Wsemicolon-in-expressions-from-non-local-macros",
+                      "iroha_core": "-Wsemicolon-in-expressions-from-non-local-macros",
+                      "iroha_data_model": "-Wambiguous-import-visibilities",
+                  },
                   "toolchain": os.environ["RUSTUP_TOOLCHAIN"],
               },
           }
@@ -349,16 +393,29 @@ jobs:
         working-directory: candidate
         run: cargo build --locked -p kotodama_toolchain --bin koto -p ivm_artifact_admission --features ivm_artifact_admission/dev-tools --bin ivm_artifact_admit
 
+      - name: Stage single-link release tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_dir="$(mktemp -d "$RUNNER_TEMP/kotodama-tools.XXXXXXXX")"
+          for tool in koto ivm_artifact_admit; do
+            original="$CARGO_TARGET_DIR/debug/$tool"
+            test -f "$original" && test ! -L "$original"
+            install -m 700 -- "$original" "$tool_dir/$tool"
+            cmp -- "$original" "$tool_dir/$tool"
+          done
+          echo "KOTODAMA_RELEASE_TOOLS=$tool_dir" >> "$GITHUB_ENV"
+
       - name: Compile every Kotodama documentation source
         working-directory: candidate
         run: >-
           python3 scripts/check_kotodama_docs.py
-          --koto ../target-kotodama-perf/debug/koto
+          --koto "$KOTODAMA_RELEASE_TOOLS/koto"
 
       - name: Enforce complete artifact release gate
         working-directory: candidate
         run: >-
           python3 scripts/regenerate_kotodama_goldens.py
           --check
-          --koto ../target-kotodama-perf/debug/koto
-          --admission-tool ../target-kotodama-perf/debug/ivm_artifact_admit
+          --koto "$KOTODAMA_RELEASE_TOOLS/koto"
+          --admission-tool "$KOTODAMA_RELEASE_TOOLS/ivm_artifact_admit"

@@ -229,6 +229,31 @@ impl ManagedStore {
         Ok(self.networks.open_child(name)?)
     }
 
+    /// Prepare a fresh, stopped global generation for a test without launching or selecting it.
+    ///
+    /// # Errors
+    /// Returns an error for an existing generation, invalid custody or failed preparation.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn prepare_stopped_fixture(&self, request: &LocalnetRequest) -> Result<PreparedLocalnet> {
+        validate_name(&request.name)?;
+        let directory = self.networks.ensure_child(&request.name)?;
+        let _operation = acquire(&directory, "operation.lock", &request.name)?;
+        if generation::read_optional(&directory)?.is_some() {
+            return Err(Error::Invalid("fixture generation already exists".into()));
+        }
+        let ports = LocalnetPorts::reserve()?;
+        let (launcher, daemon) = request.admit_programs()?.pins()?;
+        Ok(generation::prepare(
+            &directory,
+            request,
+            RootKind::Global,
+            launcher,
+            daemon,
+            &ports,
+        )?
+        .prepared)
+    }
+
     /// Start or reconnect to a named network, preparing its generation only once.
     ///
     /// Canonical generation runs only for a new context, with private fixed-path seed custody
@@ -555,10 +580,9 @@ impl ManagedStore {
                 reservations = Some(LocalnetPorts::reserve_prepared(&retained.prepared)?);
             }
             let listener_handoff = listeners::FrontendListeners::bind(&directory)?;
-            let launcher = super::program::NativeProgram::matching(&retained.launcher)?;
             let output = directory.open_append("supervisor.log")?;
             let errors = output.try_clone()?;
-            let mut command = Command::new(&retained.launcher.path);
+            let mut command = Command::new(programs.worker_launcher(&retained.launcher)?);
             command
                 .arg("_managed-worker")
                 .arg("--root")
@@ -594,7 +618,6 @@ impl ManagedStore {
                 .arg("--startup-deadline-ns")
                 .arg(startup_deadline_ns.to_string());
             programs.validate()?;
-            launcher.validate()?;
             // These original native owners remain alive across spawn. This is a source fence,
             // not a claim that pathname execution is atomic with the validation on every OS.
             runtime::startup_remaining_until(
@@ -764,18 +787,28 @@ impl ManagedStore {
         )
     }
 
-    // One observation deadline covers session admission, terminal reply and original-owner exit.
-    // Tests inject a short bound here; no user option or task authorization is introduced.
+    // The stop deadline is taken before admission, so admitting the retained generation and
+    // observing the worker spend one budget. Tests inject a short bound; no user option or task
+    // authorization is introduced.
     fn down_until(
         &self,
         name: &str,
         deadline: Instant,
         expected: Option<&PreparedLocalnet>,
     ) -> Result<ManagedStatus> {
+        observe_down(self.admit_down(name, expected)?, deadline)
+    }
+
+    // Take the operation lock and authenticate the retained generation a stop applies to.
+    fn admit_down<'a>(
+        &self,
+        name: &'a str,
+        expected: Option<&PreparedLocalnet>,
+    ) -> Result<DownAdmission<'a>> {
         let directory = self.directory(name)?;
         #[cfg(test)]
         selected_generation_tests::before_operation();
-        let _operation = acquire(&directory, "operation.lock", name)?;
+        let operation = acquire(&directory, "operation.lock", name)?;
         let retained = generation::read(&directory)?;
         validate_prepared(
             name,
@@ -788,65 +821,12 @@ impl ManagedStore {
                 "captured managed generation changed before stop".into(),
             ));
         }
-        let context = retained.prepared.context.clone();
-        let mut stopped = None;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(Error::Busy(name.into()));
-            }
-            match acquire(&directory, "runtime.lock", name) {
-                Ok(_runtime) => {
-                    // The inherited spawn gate prevents a delayed child from entering after
-                    // this availability proof. Retain it while closing public native custody.
-                    let current = generation::read(&directory)?;
-                    if encode(&current)? != encode(&retained)? {
-                        return Err(Error::Invalid(
-                            "managed generation changed during stop".into(),
-                        ));
-                    }
-                    let status = match stopped {
-                        Some(status) => status,
-                        None => retained_status(&directory, context.clone(), false)?,
-                    };
-                    directory.revalidate()?;
-                    if Instant::now() >= deadline {
-                        return Err(Error::Busy(name.into()));
-                    }
-                    return Ok(status);
-                }
-                Err(Error::Busy(_)) => {}
-                Err(error) => return Err(error),
-            }
-            if stopped.is_none() {
-                if let Some(status) =
-                    exchange_optional(&directory, ControlAction::Down, &retained, deadline)?
-                {
-                    if status.context != context {
-                        return Err(Error::Invalid(
-                            "worker stop belongs to another managed identity".into(),
-                        ));
-                    }
-                    if !matches!(status.phase, ManagedPhase::Stopped | ManagedPhase::Failed)
-                        || status.running_peers != 0
-                    {
-                        return Err(Error::Invalid(
-                            "worker stop did not prove terminal zero-peer cleanup".into(),
-                        ));
-                    }
-                    stopped = Some(status);
-                } else {
-                    // Genuine initial session absence is a pre-session owner, never stopped
-                    // evidence. Native custody, malformed records and transport errors refuse.
-                    #[cfg(test)]
-                    pre_session_tests::before_wait();
-                }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Error::Busy(name.into()));
-            }
-            thread::sleep(POLL.min(remaining));
-        }
+        Ok(DownAdmission {
+            name,
+            directory,
+            _operation: operation,
+            retained,
+        })
     }
 
     /// Delete a stopped managed generation after the caller has obtained explicit reset intent.
@@ -1190,6 +1170,18 @@ pub(super) fn adopt_rebuilt_programs(
 /// Remove one stopped generation. The caller holds both ownership locks.
 fn discard_generation(directory: &PrivateDirectory) -> Result<()> {
     directory.revalidate()?;
+    // The stopped State backend hard-links immutable shards between retained heights.
+    // Check every alias within its own peer store before removing generation metadata.
+    for index in 0..crate::localnet::MANAGED_PEERS {
+        let peer = format!("peer{index}");
+        directory.clear_snapshot_subtree(&[
+            generation::DIRECTORY,
+            "nodes",
+            &peer,
+            "state",
+            "tiered_state",
+        ])?;
+    }
     transport::clear_stopped_endpoint(directory)?;
     directory.clear_contents_preserving(&["operation.lock", "runtime.lock"])?;
     Ok(())
@@ -1447,6 +1439,86 @@ fn retained_status(
     })
 }
 
+/// A stop admitted under its operation lock; observation keeps that lock until it returns.
+struct DownAdmission<'a> {
+    name: &'a str,
+    directory: PrivateDirectory,
+    _operation: File,
+    retained: RetainedLocalnet,
+}
+
+// One observation deadline covers session admission, terminal reply and original-owner exit.
+fn observe_down(admission: DownAdmission<'_>, deadline: Instant) -> Result<ManagedStatus> {
+    let DownAdmission {
+        name,
+        directory,
+        _operation,
+        retained,
+    } = admission;
+    let context = retained.prepared.context.clone();
+    let mut stopped = None;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(Error::Busy(name.into()));
+        }
+        match acquire(&directory, "runtime.lock", name) {
+            Ok(_runtime) => {
+                // The inherited spawn gate prevents a delayed child from entering after
+                // this availability proof. Retain it while closing public native custody.
+                let current = generation::read(&directory)?;
+                if encode(&current)? != encode(&retained)? {
+                    return Err(Error::Invalid(
+                        "managed generation changed during stop".into(),
+                    ));
+                }
+                let status = match stopped {
+                    Some(status) => status,
+                    None => retained_status(&directory, context.clone(), false)?,
+                };
+                directory.revalidate()?;
+                if Instant::now() >= deadline {
+                    return Err(Error::Busy(name.into()));
+                }
+                return Ok(status);
+            }
+            Err(Error::Busy(_)) => {}
+            Err(error) => return Err(error),
+        }
+        if stopped.is_none() {
+            if let Some(status) =
+                exchange_optional(&directory, ControlAction::Down, &retained, deadline)?
+            {
+                if status.context != context {
+                    return Err(Error::Invalid(
+                        "worker stop belongs to another managed identity".into(),
+                    ));
+                }
+                if !matches!(status.phase, ManagedPhase::Stopped | ManagedPhase::Failed)
+                    || status.running_peers != 0
+                {
+                    return Err(Error::Invalid(
+                        "worker stop did not prove terminal zero-peer cleanup".into(),
+                    ));
+                }
+                stopped = Some(status);
+            } else {
+                // Genuine initial session absence is a pre-session owner, never stopped
+                // evidence. Native custody, malformed records and transport errors refuse.
+                #[cfg(test)]
+                pre_session_tests::before_wait();
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // Observe-only: the deadline a validated terminal reply leaves the owner wait with.
+        #[cfg(test)]
+        pre_session_tests::owner_wait(stopped.is_some(), deadline);
+        if remaining.is_zero() {
+            return Err(Error::Busy(name.into()));
+        }
+        thread::sleep(POLL.min(remaining));
+    }
+}
+
 // Only the initial native record absence waits for an already-owned worker's session.
 // Present metadata uses the same exact decoder and authenticated transport as exchange.
 fn exchange_optional(
@@ -1484,10 +1556,27 @@ fn exchange_optional(
         Err(transport::RequestFailure::Refused(error)) => Err(error.into()),
         Err(transport::RequestFailure::Unavailable(error)) => {
             let error = Error::from(error);
-            let _runtime = match acquire(directory, "runtime.lock", &context.name) {
-                Ok(runtime) => runtime,
-                Err(Error::Busy(_)) => return Err(error),
-                Err(refusal) => return Err(refusal),
+            // A closing supervisor can drop the authenticated stream just before its
+            // runtime gate. Observe that gate without resending Down or extending its deadline.
+            let stream_eof =
+                matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof);
+            let release_by = deadline.min(Instant::now() + STOP_REPLY_ALLOWANCE);
+            let _runtime = loop {
+                match acquire(directory, "runtime.lock", &context.name) {
+                    Ok(runtime) => break runtime,
+                    Err(Error::Busy(_)) if stream_eof && Instant::now() < release_by => {
+                        #[cfg(test)]
+                        pre_session_tests::before_wait();
+                        thread::sleep(
+                            POLL.min(release_by.saturating_duration_since(Instant::now())),
+                        );
+                        if Instant::now() >= release_by {
+                            return Err(error);
+                        }
+                    }
+                    Err(Error::Busy(_)) => return Err(error),
+                    Err(refusal) => return Err(refusal),
+                }
             };
             // Only a closed original owner may reconcile an unavailable peer. The admitted
             // session's native object, exact metadata and bytes must remain unchanged.
@@ -1594,6 +1683,55 @@ fn ownership_contention_uses_only_the_platform_ownership_opener_class() {
         std::io::ErrorKind::PermissionDenied
     )));
     assert!(!ownership_contended(&std::io::Error::from_raw_os_error(32)));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn port_reservations_close_owned_sockets_on_drop() {
+    use std::os::fd::AsRawFd as _;
+
+    const CHILD_ENV: &str = "IROHA_TEST_PORT_RESERVATION_DROP_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        // No other test may allocate descriptors between drop and inspection. Network
+        // endpoints remain globally reusable, even in an otherwise isolated test process.
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "managed::store::port_reservations_close_owned_sockets_on_drop",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "socket drop child failed: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+        return;
+    }
+
+    let ports = LocalnetPorts::reserve().unwrap();
+    let descriptors: Vec<_> = ports
+        .reservations
+        .iter()
+        .map(|listener| format!("/dev/fd/{}", listener.as_raw_fd()))
+        .collect();
+    assert_eq!(descriptors.len(), 8);
+    for descriptor in &descriptors {
+        fs::metadata(descriptor).expect("reserved socket descriptor is live");
+    }
+    drop(ports);
+    for descriptor in &descriptors {
+        let error = fs::metadata(descriptor).expect_err("reservation retained a socket after drop");
+        assert!(
+            error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(rustix::io::Errno::BADF.raw_os_error()),
+            "unexpected descriptor inspection error: {error}",
+        );
+    }
 }
 
 #[cfg(test)]

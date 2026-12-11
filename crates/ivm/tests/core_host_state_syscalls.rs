@@ -5,6 +5,7 @@ use ivm::{
     CoreHost, EmbeddedContractInterfaceV1, EmbeddedEntrypointDescriptor, EmbeddedStateDescriptor,
     EmbeddedStateType, IVM, Memory, PointerType, ProgramMetadata, VMError, state_value, syscalls,
 };
+use ivm_abi::error::VmTrap;
 fn make_tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
     let payload = common::payload_for_type(pty, payload);
     let mut v = Vec::with_capacity(7 + payload.len() + 32);
@@ -71,7 +72,7 @@ fn state_program(name: &str, write: bool) -> Vec<u8> {
         callables: vec![common::unit_callable(0)],
         seiyaku_name: "StateSyscallFixture".to_owned(),
         compiler_fingerprint: "ivm-integration-tests".to_owned(),
-        abi_hash: syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        abi_hash: ivm::IvmProfileId::C10_ABI_V1.abi_hash(),
         features_bitmap: 0,
         access_set_hints: None,
         kotoba: Vec::new(),
@@ -142,7 +143,7 @@ fn core_host_state_syscalls_require_pointers() {
     let err = host
         .syscall(syscalls::SYSCALL_STATE_GET, &mut vm)
         .expect_err("state get without path should fail");
-    assert!(matches!(err, VMError::NoritoInvalid));
+    assert!(matches!(err, VMError::Trap(VmTrap::NoritoInvalid)));
     let path_tlv = state_path_tlv("foo");
     let p_path = vm.alloc_input_tlv(&path_tlv).expect("alloc path");
     let set_prog = state_program("foo", true);
@@ -152,14 +153,14 @@ fn core_host_state_syscalls_require_pointers() {
     let err = host
         .syscall(syscalls::SYSCALL_STATE_SET, &mut vm)
         .expect_err("state set without value should fail");
-    assert!(matches!(err, VMError::NoritoInvalid));
+    assert!(matches!(err, VMError::Trap(VmTrap::NoritoInvalid)));
     let del_prog = state_program("foo", true);
     vm.set_register(10, 0);
     vm.load_program(&del_prog).expect("load del");
     let err = host
         .syscall(syscalls::SYSCALL_STATE_DEL, &mut vm)
         .expect_err("state del without path should fail");
-    assert!(matches!(err, VMError::NoritoInvalid));
+    assert!(matches!(err, VMError::Trap(VmTrap::NoritoInvalid)));
 }
 #[test]
 fn core_host_state_get_spills_to_heap_when_input_bump_is_full() {
@@ -198,7 +199,7 @@ fn core_host_debug_log_accepts_json() {
     let tlv = make_tlv(PointerType::Json, br#"{"msg":"hello"}"#);
     let ptr = vm.alloc_input_tlv(&tlv).expect("alloc tlv");
     vm.set_register(10, ptr);
-    let prog = common::assemble_syscalls(&[syscalls::SYSCALL_DEBUG_LOG as u8]);
+    let prog = common::assemble_syscalls(&[syscalls::SYSCALL_DEBUG_LOG]);
     vm.load_program(&prog).expect("load program");
     vm.run_with_host(&mut host)
         .expect("debug log should succeed");

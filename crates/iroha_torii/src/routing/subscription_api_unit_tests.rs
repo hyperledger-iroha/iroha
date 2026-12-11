@@ -53,16 +53,26 @@ fn subscription_status_uses_the_shared_collection_filter() {
     let limits = crate::collections::Limits::from_page_limits(50, 200);
     let query = ListQuery::new().filter(field("status").eq("past_due"));
     let prepared = crate::collections::prepare(
-        &crate::collections::specs::SUBSCRIPTIONS, "", &query, &limits,
-    ).unwrap();
+        &crate::collections::specs::SUBSCRIPTIONS,
+        "",
+        &query,
+        &limits,
+    )
+    .unwrap();
     let matching = norito::json!({"status": "past_due"});
     let active = norito::json!({"status": "active"});
     assert!(prepared.matches(matching.as_object().unwrap()));
     assert!(!prepared.matches(active.as_object().unwrap()));
     let invalid = ListQuery::new().filter(field("retired_status").eq("past_due"));
-    assert!(crate::collections::prepare(
-        &crate::collections::specs::SUBSCRIPTIONS, "", &invalid, &limits,
-    ).is_err());
+    assert!(
+        crate::collections::prepare(
+            &crate::collections::specs::SUBSCRIPTIONS,
+            "",
+            &invalid,
+            &limits,
+        )
+        .is_err()
+    );
 }
 #[test]
 fn subscription_plan_from_metadata_roundtrips() {
@@ -169,10 +179,13 @@ fn ivm_syscall_program_emits_bytecode() {
     let program = ivm_syscall_program(ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL, configured_limit);
     assert!(!program.as_ref().is_empty());
     assert_eq!(
-        ivm::ProgramMetadata::parse(program.as_ref())
-            .expect("generated subscription program metadata")
-            .metadata
-            .max_cycles,
+        ivm::ProgramMetadata::parse_for_profile(
+            program.as_ref(),
+            ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1),
+        )
+        .expect("generated subscription program metadata")
+        .metadata
+        .max_cycles,
         configured_limit.get(),
         "Torii must embed the live admission ceiling, not a compiled default"
     );

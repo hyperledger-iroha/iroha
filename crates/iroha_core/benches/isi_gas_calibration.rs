@@ -50,7 +50,7 @@ impl BenchState {
                 .execute_instruction_with_profile(
                     &mut tx,
                     &self.ctx.authority,
-                    instr,
+                    &instr,
                     InstructionExecutionProfile::Bench,
                 )
                 .expect("setup instruction execution");
@@ -180,7 +180,7 @@ fn bench_isi(
                 .execute_instruction_with_profile(
                     &mut tx,
                     &bench_state.ctx.authority,
-                    instr,
+                    &instr,
                     InstructionExecutionProfile::Bench,
                 )
                 .expect("bench profile execution");

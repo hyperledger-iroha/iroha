@@ -1532,8 +1532,11 @@ mod tests {
     use iroha_model_base::topology::LaneId;
     use iroha_primitives::numeric::Quantity;
     use std::num::{NonZeroU32, NonZeroU64};
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("penalty fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("penalty fixture key generation should succeed")
     }
     fn penalty_staking_ids() -> (AssetDefinitionId, AccountId, AccountId) {
         penalty_staking_fixture_ids()
@@ -2626,6 +2629,8 @@ mod tests {
             .unwrap()
             .1
             .as_ptr();
+        // TODO(account-id cutover): the validator ID's retained bytes are its embedded key
+        // until then; a commitment ID retains none, and this accounting term goes.
         let original_account = validator
             .expect_single_signatory()
             .try_to_bytes()
@@ -2941,6 +2946,8 @@ mod tests {
             .public_lane_validators()
             .get(&(LaneId::SINGLE, validator.clone()))
             .unwrap();
+        // TODO(account-id cutover): the validator ID's retained bytes are its embedded key
+        // until then; a commitment ID retains none, and this accounting term goes.
         let source_key = source
             .validator
             .expect_single_signatory()

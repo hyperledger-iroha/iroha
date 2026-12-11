@@ -66,8 +66,8 @@ fn keepalive_k2_uses_parent_heartbeat_and_degraded_run() {
         "this height's failed finalizer cannot revoke parent heartbeat validity"
     );
     assert_eq!(
-        due_from(&Current(&block), None, 2, deadline),
-        Err(DueWorkUnavailable)
+        due_from(&Current(&block), None, 2, deadline, || Ok(false)),
+        Ok(false)
     );
 }
 
@@ -105,12 +105,15 @@ fn keepalive_progress_keeps_reconciliation_due_after_degraded_heartbeats_stop() 
     assert_eq!(next_heartbeat_at_ms(&block), None);
     assert_eq!(next_progress_at_ms(&block, None, 2), Some(reconciliation));
     assert_eq!(next_reconciliation_at_ms(&block), Some(reconciliation));
-    assert_eq!(
-        due(&block, None, 2, reconciliation - 1),
-        Err(DueWorkUnavailable)
-    );
+    assert_eq!(due(&block, None, 2, reconciliation - 1), Ok(false));
     assert_eq!(due(&block, None, 2, reconciliation), Ok(true));
     assert_eq!(next_progress_at_ms(&World::new().view(), None, 2), None);
+    // A World that is no global chain with the anonymous family has no Parliament deadline.
+    assert_eq!(next_governance_at_ms(&block, None, 2), Ok(None));
+    assert_eq!(
+        next_governance_at_ms(&World::new().view(), Some(0), 2),
+        Ok(None)
+    );
 }
 
 #[test]
@@ -132,23 +135,26 @@ fn keepalive_pause_conclusion_stays_due_through_expiry_and_reads_original_parent
     .unwrap();
     block.sccp_fast_pause_rounds.insert(key, round);
     assert_eq!(
-        due_from(&BlockParent(&block), None, 2, expired),
-        Err(DueWorkUnavailable),
+        due_from(&BlockParent(&block), None, 2, expired, || Ok(false)),
+        Ok(false),
         "new fast-pause work cannot replace the original parent due-work observation"
     );
-    assert_eq!(due_from(&Current(&block), None, 2, expired), Ok(true));
+    assert_eq!(
+        due_from(&Current(&block), None, 2, expired, || Ok(false)),
+        Ok(true)
+    );
     assert_eq!(next_progress_at_ms(&block, None, 2), Some(0));
     block.commit();
     let mut block = world.block();
     block.sccp_fast_pause_rounds.remove(key);
     assert_eq!(
-        due_from(&BlockParent(&block), None, 3, expired),
+        due_from(&BlockParent(&block), None, 3, expired, || Ok(false)),
         Ok(true),
         "an expired original-parent round stays due until its NoResult is processed"
     );
     assert_eq!(
-        due_from(&Current(&block), None, 3, expired),
-        Err(DueWorkUnavailable)
+        due_from(&Current(&block), None, 3, expired, || Ok(false)),
+        Ok(false)
     );
 }
 
@@ -220,7 +226,7 @@ fn keepalive_ct5_stale_due_work_is_a_local_refusal() {
     );
     assert_eq!(
         stale_due_work(&view, None, 2, deadline - 1, deadline + 60_001, false),
-        Err(DueWorkUnavailable)
+        Ok(false)
     );
 }
 
@@ -242,7 +248,7 @@ fn heartbeat_due_rejects_early_progress_and_includes_the_exact_deadline() {
         !heartbeat_due(&Current(&view), deadline - 1),
         "SC7 heartbeat must wait for the original inclusive deadline"
     );
-    assert_eq!(due(&view, None, 2, deadline - 1), Err(DueWorkUnavailable));
+    assert_eq!(due(&view, None, 2, deadline - 1), Ok(false));
     assert!(heartbeat_due(&Current(&view), deadline));
     assert_eq!(due(&view, None, 2, deadline), Ok(true));
     assert!(
@@ -277,13 +283,13 @@ fn governance_due_keeps_the_original_fast_pause_leg_when_heartbeat_is_disabled()
     block.sccp_fast_pause_rounds.remove(key);
     assert!(!heartbeat_due(&BlockParent(&block), expired));
     assert_eq!(
-        due_from(&BlockParent(&block), None, 2, expired),
+        due_from(&BlockParent(&block), None, 2, expired, || Ok(false)),
         Ok(true),
         "SC8 due work must retain the original fast-pause conclusion leg"
     );
     assert_eq!(
-        due_from(&Current(&block), None, 2, expired),
-        Err(DueWorkUnavailable)
+        due_from(&Current(&block), None, 2, expired, || Ok(false)),
+        Ok(false)
     );
 }
 
@@ -294,10 +300,7 @@ fn keepalive_admission_requires_established_due_work_before_assigning_exemption(
     let early = payload(deadline - 2);
     assert!(valid_shape(&early));
     assert!(!heartbeat_due(&Current(&view), early.creation_time_ms + 1));
-    assert_eq!(
-        due(&view, None, 2, early.creation_time_ms + 1),
-        Err(DueWorkUnavailable)
-    );
+    assert_eq!(due(&view, None, 2, early.creation_time_ms + 1), Ok(false));
     assert!(
         admit(&view, &early, None, 2, deadline).is_err(),
         "SC16 Keepalive admission must reject a carrier without established due work"
@@ -351,28 +354,28 @@ fn scheduled_time_carrier_uses_exact_parent_without_sccp_or_client_work() {
     .unwrap();
     tx.apply();
     assert_eq!(
-        due_from(&BlockParent(&block), Some(0), 2, 101),
-        Err(DueWorkUnavailable),
+        due_from(&BlockParent(&block), Some(0), 2, 101, || Ok(false)),
+        Ok(false),
         "a registration in the carrier block cannot manufacture eligibility"
     );
     block.commit();
 
     let view = world.view();
     assert_eq!(next_progress_at_ms(&view, Some(0), 2), Some(101));
-    assert_eq!(due(&view, Some(0), 2, 100), Err(DueWorkUnavailable));
+    assert_eq!(due(&view, Some(0), 2, 100), Ok(false));
     assert_eq!(due(&view, Some(0), 2, 101), Ok(true));
-    assert_eq!(due(&view, None, 2, 101), Err(DueWorkUnavailable));
+    assert_eq!(due(&view, None, 2, 101), Ok(false));
     assert!(
         admit(&view, &payload(100), Some(0), 2, 100)
             .unwrap()
             .is_some()
     );
     assert_eq!(
-        super::super::fees::exempt_class(&view, &payload(100), Some(0)),
+        super::super::fees::exempt_class(&view, &payload(100), Some(0), 0),
         Some(SccpExemptClassV1::Keepalive)
     );
     assert_eq!(
-        super::super::fees::exempt_class(&view, &payload(100), Some(101)),
+        super::super::fees::exempt_class(&view, &payload(100), Some(101), 0),
         None,
         "a rejected one-shot without retry cannot continue creating blocks"
     );
@@ -383,12 +386,107 @@ fn scheduled_time_carrier_uses_exact_parent_without_sccp_or_client_work() {
     assert!(tx.remove(&"scheduled".parse().unwrap()));
     tx.apply();
     assert_eq!(
-        due_from(&BlockParent(&block), Some(0), 2, 101),
+        due_from(&BlockParent(&block), Some(0), 2, 101, || Ok(false)),
         Ok(true),
         "candidate removal cannot revoke the captured carrier admission"
     );
     assert_eq!(
-        due_from(&Current(&block), Some(0), 2, 101),
-        Err(DueWorkUnavailable)
+        due_from(&Current(&block), Some(0), 2, 101, || Ok(false)),
+        Ok(false)
     );
+}
+
+#[test]
+fn parliament_terms_are_asked_only_when_no_sccp_term_holds_and_stay_unavailable() {
+    let (world, deadline) = world(0);
+    let view = world.view();
+    let source = Current(&view);
+    // A due heartbeat needs no Parliament observation.
+    assert_eq!(
+        due_from(&source, None, 2, deadline, || panic!(
+            "a due SCCP term must not ask Parliament"
+        )),
+        Ok(true)
+    );
+    // Before the heartbeat deadline the answer is Parliament's, unavailability included.
+    for governance in [Ok(true), Ok(false), Err(DueWorkUnavailable)] {
+        assert_eq!(
+            due_from(&source, None, 2, deadline - 1, || governance),
+            governance,
+            "Parliament's due terms decide when no SCCP term holds"
+        );
+    }
+}
+
+#[test]
+fn an_authenticated_global_root_observes_due_work_without_decoding_its_committed_scope() {
+    use crate::sumeragi::lanes::routing::{read_routing_root_scope, test_support};
+    use iroha_data_model::block::consensus::SumeragiRootScope;
+
+    let world = test_support::world(SumeragiRootScope::Global);
+    let view = world.view();
+    let accounting = || {
+        norito::core::DecodeBudgetContext::new(norito::DecodeLimits::new(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            64,
+        ))
+    };
+    // The committed scope is JSON metadata: reading it is a decode charged to its caller.
+    let committed_scope = accounting();
+    assert_eq!(
+        committed_scope
+            .with(|| read_routing_root_scope(&view))
+            .expect("an unrefused scope read"),
+        Some(SumeragiRootScope::Global)
+    );
+    assert!(committed_scope.consumed_allocated_bytes() > 0);
+    // The observation that reads the committed scope answers first, outside the accounting
+    // below: a global root with no SCCP or Parliament work has nothing due.
+    let committed_due = due(&view, None, 2, 1_000);
+    assert_eq!(committed_due, Ok(false));
+    let committed = ProgressClock::capture(&view, None, 2, 1_000).expect("clock parameters");
+    // An executor that authenticated its root asks Parliament on that root directly, so
+    // its routing read stays the first and only decode of that metadata.
+    let authenticated = accounting();
+    let (observed, clock) = authenticated.with(|| {
+        (
+            due_on_global_root(&view, None, 2, 1_000),
+            ProgressClock::capture_on_global_root(&view, None, 2, 1_000),
+        )
+    });
+    assert_eq!(
+        authenticated.consumed_allocated_bytes(),
+        0,
+        "the authenticated observation must not decode the committed root scope"
+    );
+    assert_eq!(observed, committed_due);
+    let clock = clock.expect("the same clock parameters");
+    for (wall_ms, certified) in [(1_000, false), (u64::MAX, false), (u64::MAX, true)] {
+        assert_eq!(
+            clock.is_stale(wall_ms, certified),
+            committed.is_stale(wall_ms, certified)
+        );
+        assert_eq!(clock.is_stale(wall_ms, certified), Ok(false));
+    }
+}
+
+#[test]
+fn the_global_root_observation_keeps_the_heartbeat_term_and_the_staleness_guard() {
+    let (world, deadline) = world(0);
+    let view = world.view();
+    // The heartbeat leg is the same parent read as the committed-scope observation.
+    assert_eq!(due_on_global_root(&view, None, 2, deadline - 1), Ok(false));
+    assert_eq!(due_on_global_root(&view, None, 2, deadline), Ok(true));
+    let clock = ProgressClock::capture_on_global_root(&view, None, 2, deadline)
+        .expect("committed clock parameters");
+    assert_eq!(clock.is_stale(deadline + 60_000, false), Ok(false));
+    assert_eq!(
+        clock.is_stale(deadline + 60_001, false),
+        Ok(true),
+        "CT5 must refuse stale uncertified due work on an authenticated global root"
+    );
+    assert_eq!(clock.is_stale(u64::MAX, true), Ok(false));
 }

@@ -785,7 +785,7 @@ fn real_nexus_fee_is_not_charged_for_quota_refusal_before_business_execution() {
                 settlement: NexusFeeSettlementV1::Burn,
                 schedule: NexusFeeScheduleInputs {
                     tx_bytes_len: u64::try_from(
-                        norito::canonical_frame_len(signed.payload()).unwrap(),
+                        iroha_data_model::transaction::fee_metered_bytes(&signed).unwrap(),
                     )
                     .unwrap(),
                     instruction_count: 1,

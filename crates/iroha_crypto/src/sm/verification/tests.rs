@@ -12,6 +12,93 @@ fn envelope(distid: &str) -> (Sm2PrivateKey, Vec<u8>) {
 }
 
 #[test]
+fn sm2_sec1_hex_matches_binary_point_validation_and_hex_errors_take_precedence() {
+    use crate::Sm2PublicKey;
+    let oversized_id = "x".repeat(8192);
+    for len in [0, 1, 32, 33, 64, 65, 66, 4096] {
+        for tag in [0, 2, 3, 4, 5, 255] {
+            let mut bytes = vec![0; len];
+            if let Some(first) = bytes.first_mut() {
+                *first = tag;
+            }
+            for id in ["", oversized_id.as_str()] {
+                let expected = Sm2PublicKey::from_sec1_bytes(id, &bytes);
+                assert_eq!(
+                    Sm2PublicKey::from_hex(id, hex::encode_upper(&bytes)),
+                    expected,
+                );
+            }
+        }
+    }
+    for text in ["0", "x0", "á", &format!("{}z0", "00".repeat(4096))] {
+        let err = hex::decode(text).unwrap_err();
+        assert_eq!(
+            Sm2PublicKey::from_hex(&oversized_id, text),
+            Err(ParseError::Invalid(format!("invalid hex: {err}"))),
+        );
+    }
+}
+
+#[test]
+fn sm2_rejects_invalid_public_scalars_before_computing_za() {
+    let point = ProjectivePoint::generator().to_affine();
+    let one = Scalar::from(1u64);
+    let zero_sum = Signature::from_scalars(one.to_bytes(), (-one).to_bytes()).unwrap();
+    for signature in [
+        &[0u8; 63][..],
+        &[0; 64],
+        &[0xff; 64],
+        &zero_sum.to_bytes()[..],
+    ] {
+        let result = verify(
+            &point,
+            || panic!("unexpected identity hash"),
+            b"message",
+            signature,
+        );
+        assert!(matches!(result, Err(Error::BadSignature)));
+    }
+}
+
+#[test]
+fn shared_standard_prefix_binds_each_point_and_spellings_remain_distinct() {
+    assert_eq!(
+        identity_hash(SM2_DISTID_INITIAL, &AffinePoint::IDENTITY),
+        Err(KeyRejection::InvalidPoint)
+    );
+    let points = [
+        ProjectivePoint::generator().to_affine(),
+        (ProjectivePoint::generator() * Scalar::from(2u64)).to_affine(),
+    ];
+    for point in &points {
+        let encoded = point.to_sec1_point(false);
+        for distid in [
+            SM2_DISTID_INITIAL,
+            "1234567812345679",
+            "",
+            SM2_DISTID_INITIAL,
+        ] {
+            let expected = Sm3::new_with_prefix(identity_bits(distid).unwrap().to_be_bytes())
+                .chain_update(distid.as_bytes())
+                .chain_update(SM2_EQUATION_A_BYTES)
+                .chain_update(SM2_EQUATION_B_BYTES)
+                .chain_update(SM2_GENERATOR_X_BYTES)
+                .chain_update(SM2_GENERATOR_Y_BYTES)
+                .chain_update(&encoded.as_bytes()[1..])
+                .finalize();
+            let mut payload = (distid.len() as u16).to_be_bytes().to_vec();
+            payload.extend_from_slice(distid.as_bytes());
+            payload.extend_from_slice(encoded.as_bytes());
+            assert_eq!(identity_hash(distid, point).unwrap()[..], expected[..]);
+            assert_eq!(
+                BorrowedKey::parse(&payload).unwrap().identity_hash()[..],
+                expected[..]
+            );
+        }
+    }
+}
+
+#[test]
 fn borrowed_identity_and_payload_retain_original_bytes_at_every_boundary() {
     let maximum = "x".repeat(8191);
     for distid in ["", "署名者-é", "署名者-e\u{301}", maximum.as_str()] {
@@ -27,13 +114,59 @@ fn borrowed_identity_and_payload_retain_original_bytes_at_every_boundary() {
         );
         assert_eq!(point_bytes.len(), 65);
         assert_eq!(
-            key.identity_hash,
+            key.identity_hash(),
             private.public_key().compute_z(distid).unwrap()
         );
         let signature = private.sign(b"identity boundary");
         key.verify(b"identity boundary", &signature.as_bytes())
             .unwrap();
     }
+}
+
+#[test]
+fn canonical_parser_accepts_only_valid_uncompressed_coordinates() {
+    let (_, payload) = envelope("id");
+    let start = payload.len() - 65;
+    for tag in 0..=u8::MAX {
+        let mut encoded = payload.clone();
+        encoded[start] = tag;
+        assert_eq!(
+            parse_public_payload(&encoded).is_ok(),
+            tag == 4,
+            "tag {tag}"
+        );
+    }
+    // Test the field modulus in either coordinate and the maximum 256-bit value.
+    // SEC1 decoding must reject values outside the canonical field.
+    let modulus =
+        hex_literal::hex!("FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFF");
+    // x=0 has y²=B. Encoding that same residue as x=p is noncanonical
+    // even though a decoder that reduced x modulo p would find a valid point.
+    let mut zero_x = payload.clone();
+    zero_x[start + 1..start + 33].fill(0);
+    zero_x[start + 33..].copy_from_slice(&hex_literal::hex!(
+        "FD4511E81736A60F07E88A83D6CF5A167FAE6D1A9C9330E76E232E00F5CDC154"
+    ));
+    assert!(parse_public_payload(&zero_x).is_ok());
+    zero_x[start + 1..start + 33].copy_from_slice(&modulus);
+    assert_eq!(
+        parse_public_payload(&zero_x).unwrap_err(),
+        KeyRejection::InvalidPoint
+    );
+    for coordinate in [start + 1, start + 33] {
+        for outside in [modulus, [0xff; 32]] {
+            let mut encoded = payload.clone();
+            encoded[coordinate..coordinate + 32].copy_from_slice(&outside);
+            assert_eq!(
+                parse_public_payload(&encoded).unwrap_err(),
+                KeyRejection::InvalidPoint
+            );
+        }
+    }
+    assert_eq!(
+        core::mem::size_of::<BorrowedKey>(),
+        core::mem::size_of::<&[u8]>() + core::mem::size_of::<PublicKey>()
+    );
 }
 
 #[test]
@@ -168,6 +301,26 @@ fn nonzero_signature_scalars_with_zero_sum_are_rejected() {
 }
 
 #[test]
+fn public_double_scalar_matches_fixed_window_at_sparse_and_dense_boundaries() {
+    let one = Scalar::from(1_u64);
+    let mut high_bit = [0; 32];
+    high_bit[0] = 0x80;
+    let high_bit = <Scalar as Reduce<sm2::FieldBytes>>::reduce(&high_bit.into());
+    let generator = ProjectivePoint::generator();
+    for point in [generator, -generator, generator.double()] {
+        for s in [one, -one, high_bit] {
+            for t in [one, -s, high_bit - one] {
+                let terms = [(generator, s), (point, t)];
+                assert_eq!(
+                    ProjectivePoint::lincomb_vartime(&terms),
+                    ProjectivePoint::lincomb(&terms)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn infinite_combined_point_is_rejected_by_every_public_verification_path() {
     let distid = "finite affine point required";
     let d = Scalar::from(2_u64);
@@ -176,7 +329,7 @@ fn infinite_combined_point_is_rejected_by_every_public_verification_path() {
     let payload = encode_sm2_public_key_payload(distid, &owned.to_sec1_bytes(false)).unwrap();
     let borrowed = BorrowedKey::parse(&payload).unwrap();
     let message = b"SM2 verification must reject the identity point";
-    let digest: [u8; 32] = Sm3::new_with_prefix(borrowed.identity_hash)
+    let digest: [u8; 32] = Sm3::new_with_prefix(borrowed.identity_hash())
         .chain_update(message)
         .finalize()
         .into();

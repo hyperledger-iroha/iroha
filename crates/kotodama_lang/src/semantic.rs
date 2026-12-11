@@ -50,7 +50,7 @@ use norito::json::{self, native::Number as JsonNumber};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 /// First-release collection-iteration limit.
 ///
@@ -71,12 +71,16 @@ mod effect_sites;
 mod id_literals;
 #[cfg(test)]
 mod multifile_tests;
+mod specification;
 pub(crate) mod trigger_literals;
 mod trigger_lowering;
 mod type_help;
 mod value_traits;
 
+pub use super::ast::SpecOp;
 pub use call_target::{CallTarget, CompilerIntrinsic, ContractMethod};
+pub(crate) use specification::visit_expressions;
+pub use specification::{TypedClause, TypedInvariant, TypedSpec};
 use trigger_lowering::analyze_trigger;
 use value_traits::render_source_type_name;
 pub use value_traits::render_type_name;
@@ -158,6 +162,9 @@ impl FunctionEffects {
 struct FunctionSummary {
     direct_effects: FunctionEffects,
     calls: IndexSet<String>,
+    /// Functions named only by this function's specification. They contribute neither effects nor
+    /// accesses; they exist so specification unfolding is proved acyclic.
+    specification_calls: IndexSet<String>,
     /// Diagnostic-only source sites for the effects and calls above.
     sites: effect_sites::EffectSites,
 }
@@ -208,6 +215,67 @@ pub(crate) struct TestTargetEnvironment {
     pub(crate) event_names: BTreeSet<String>,
     pub(crate) contracts: BTreeMap<String, ImportedContractInterface>,
 }
+/// Immutable, shared tuple field types. Cloning a typed projection retains its
+/// parent schema without copying every sibling field.
+#[derive(Clone)]
+pub struct TupleType(Arc<TupleFields>);
+
+struct TupleFields {
+    items: Vec<Type>,
+    contains_secret: OnceLock<bool>,
+    contains_state_map: OnceLock<bool>,
+}
+
+impl TupleType {
+    pub(crate) fn contains_secret(&self) -> bool {
+        *self
+            .0
+            .contains_secret
+            .get_or_init(|| self.iter().any(crate::secret::type_contains_secret))
+    }
+
+    pub(crate) fn contains_state_map(&self) -> bool {
+        *self
+            .0
+            .contains_state_map
+            .get_or_init(|| self.iter().any(crate::policy::type_contains_state_map))
+    }
+}
+
+impl From<Vec<Type>> for TupleType {
+    fn from(items: Vec<Type>) -> Self {
+        Self(Arc::new(TupleFields {
+            items,
+            contains_secret: OnceLock::new(),
+            contains_state_map: OnceLock::new(),
+        }))
+    }
+}
+
+impl FromIterator<Type> for TupleType {
+    fn from_iter<I: IntoIterator<Item = Type>>(iter: I) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+
+impl std::ops::Deref for TupleType {
+    type Target = [Type];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.items
+    }
+}
+
+impl<'a> IntoIterator for &'a TupleType {
+    type Item = &'a Type;
+    type IntoIter = std::slice::Iter<'a, Type>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Semantic type of a checked Kotodama expression or declaration.
 pub enum Type {
     /// Opaque execution-local reference bound to an admitted compiled interface.
     ContractRef(Arc<ImportedContractInterface>),
@@ -259,7 +327,8 @@ pub enum Type {
     Result(Box<Type>, Box<Type>),
     /// Contiguous compiler-owned list with a compile-time capacity in `1..=64`.
     List(Box<Type>, u8),
-    Tuple(Vec<Type>),
+    /// Ordered field types shared by all projections of this product.
+    Tuple(TupleType),
     /// User-defined product type with named fields.
     Struct {
         name: String,
@@ -393,6 +462,29 @@ pub enum ExprKind {
     String(String),
     Bytes(Vec<u8>),
     Ident(String),
+    /// `old(e)` in a specification: `e` over the entry state and the entry ledger.
+    ///
+    /// Only durable state and ledger reads move to the entry state; parameters, locals and
+    /// quantified variables keep their current value.
+    Old(Box<TypedExpr>),
+    /// `result` in an `ensures` clause: the returned value.
+    SpecResult,
+    /// `forall(T x, ...: p)` or `exists(T x, ...: p)` in a specification.
+    Quantified {
+        /// Whether the quantifier is `forall`.
+        universal: bool,
+        /// Quantified variables and their types in source order.
+        binders: Vec<(String, Type)>,
+        /// Quantified predicate.
+        body: Box<TypedExpr>,
+    },
+    /// Specification-only operation over fully typed arguments in declaration order.
+    Spec {
+        /// Selected operation.
+        op: SpecOp,
+        /// Arguments in declared parameter order; an omitted optional argument is absent.
+        args: Vec<TypedExpr>,
+    },
 }
 /// Semantically checked sum pattern and its active payload type.
 #[derive(Debug, Clone, PartialEq)]
@@ -522,6 +614,8 @@ pub struct TypedProgram {
     /// Authenticated presentation text, independent of nominal error schemas.
     pub error_messages: Vec<ContractErrorMessage>,
     pub triggers: Vec<TypedTrigger>,
+    /// Seiyaku-level invariants in declaration order; read only by the verifier.
+    pub invariants: Vec<TypedInvariant>,
     pub message_entries: Vec<MessageEntry>,
     /// Stable typed/effect-HIR metadata keyed independently of Rust addresses.
     pub hir_nodes: BTreeMap<TypedHirNodeId, TypedHirNode>,
@@ -618,6 +712,10 @@ pub struct SemanticContext {
     resolved_named_types: RefCell<HashMap<String, Type>>,
     resolved_named_type_resources: RefCell<HashMap<String, ExpandedTypeResources>>,
     next_synthetic_binding: Cell<usize>,
+    /// Specification being analyzed, when any.
+    specification: RefCell<Option<specification::SpecScope>>,
+    /// Source files of the analyzed unit, for exact specification text.
+    source_files: RefCell<BTreeMap<SourceId, crate::source::SourceFile>>,
 }
 impl SemanticContext {
     /// Construct an empty per-compilation semantic context.
@@ -693,6 +791,8 @@ impl SemanticContext {
             .swap(&other.resolved_named_type_resources);
         self.next_synthetic_binding
             .swap(&other.next_synthetic_binding);
+        self.specification.swap(&other.specification);
+        self.source_files.swap(&other.source_files);
     }
     fn run_on_compiler_stack<T, F>(
         &self,
@@ -1057,6 +1157,12 @@ impl SemanticContext {
                 .map(|arena| (arena.source(), arena))
                 .collect(),
         );
+        self.source_files.replace(
+            program
+                .source_files()
+                .map(|file| (file.id(), file.clone()))
+                .collect(),
+        );
         self.resolved_declaration_sources.replace(
             program
                 .symbols()
@@ -1106,6 +1212,7 @@ impl SemanticContext {
             .collect();
         drop(arenas);
         self.resolved_arenas.borrow_mut().clear();
+        self.source_files.borrow_mut().clear();
         self.resolved_declaration_sources.borrow_mut().clear();
         self.resolved_binding_types.borrow_mut().clear();
         self.typed_hir_nodes.borrow_mut().clear();
@@ -1883,6 +1990,8 @@ impl SemanticContext {
         self.resolved_named_types.borrow_mut().clear();
         self.resolved_named_type_resources.borrow_mut().clear();
         self.next_synthetic_binding.set(0);
+        self.specification.borrow_mut().take();
+        self.source_files.borrow_mut().clear();
     }
 }
 fn validate_declaration_uniqueness(program: &Program) -> Result<Vec<String>, SemanticError> {
@@ -2033,6 +2142,9 @@ fn validate_declaration_uniqueness(program: &Program) -> Result<Vec<String>, Sem
                     });
                 }
                 register_declaration(&constant.name, "const declaration", false, false)?;
+            }
+            Item::Invariant(invariant) => {
+                register_declaration(&invariant.name, "invariant", false, false)?;
             }
             Item::Trigger(trigger) => {
                 if !triggers.insert(trigger.name.as_str()) {
@@ -2546,11 +2658,14 @@ fn recursive_function_call_cycle(context: &SemanticContext) -> Option<Vec<String
         while !stack.is_empty() {
             let next = {
                 let (current, index) = stack.last_mut().expect("non-empty DFS stack");
-                let calls = &summaries
+                let summary = summaries
                     .get(current)
-                    .expect("declared function has a summary")
-                    .calls;
-                if let Some(callee) = calls.get_index(*index) {
+                    .expect("declared function has a summary");
+                if let Some(callee) = summary.calls.get_index(*index).or_else(|| {
+                    summary
+                        .specification_calls
+                        .get_index(index.checked_sub(summary.calls.len())?)
+                }) {
                     *index += 1;
                     summaries.contains_key(callee).then(|| callee.clone())
                 } else {
@@ -2584,18 +2699,30 @@ fn recursive_function_call_cycle(context: &SemanticContext) -> Option<Vec<String
     }
     None
 }
-fn recursive_function_call_error(cycle: &[String]) -> SemanticError {
+fn recursive_function_call_error(context: &SemanticContext, cycle: &[String]) -> SemanticError {
+    let summaries = context.function_summaries.borrow();
+    let through_specification = cycle.windows(2).any(|pair| {
+        summaries
+            .get(&pair[0])
+            .is_some_and(|summary| !summary.calls.contains(&pair[1]))
+    });
     SemanticError {
         code: "K2006",
         message: format!(
-            "recursive function calls are not supported in Kotodama V1: {}",
+            "{}: {}",
+            if through_specification {
+                "the specification of a function cannot depend on the function itself"
+            } else {
+                "recursive function calls are not supported in Kotodama V1"
+            },
             cycle.join(" -> ")
         ),
     }
 }
 fn validate_acyclic_function_calls(context: &SemanticContext) -> Result<(), SemanticError> {
-    recursive_function_call_cycle(context)
-        .map_or(Ok(()), |cycle| Err(recursive_function_call_error(&cycle)))
+    recursive_function_call_cycle(context).map_or(Ok(()), |cycle| {
+        Err(recursive_function_call_error(context, &cycle))
+    })
 }
 /// Analyze a parsed program in a fresh per-compilation semantic context.
 pub fn analyze(program: &Program) -> Result<TypedProgram, SemanticError> {
@@ -2744,6 +2871,7 @@ fn validate_linked_program_inline(
         let summary = FunctionSummary {
             direct_effects: block_effects(&context, &function.body),
             calls: collect_called_functions(&context, &function.body),
+            specification_calls: specification::called_functions(&context, function),
             sites: effect_sites::effect_sites(&context, &function.body),
         };
         context
@@ -2756,6 +2884,8 @@ fn validate_linked_program_inline(
     validate_scalar_state_initialization(&context, &program.items, &program.states)?;
     crate::secret::validate_program(program, zk_enabled)?;
     effect_sites::enforce_permission_requirements(&context, &program.items)
+        .map_err(SemanticFailures::into_first)?;
+    specification::enforce(&context, &program.items, &program.invariants)
         .map_err(SemanticFailures::into_first)
 }
 /// Derive the production HIR from a test-capable target without returning to AST.
@@ -2793,6 +2923,24 @@ pub(crate) fn project_test_target_to_production(
         validate_production_projection_block(
             &function.body,
             &function.name,
+            &retained,
+            &removed,
+            zk_enabled,
+        )?;
+        for clause in function.spec.clauses() {
+            validate_production_projection_expr(
+                &clause.condition,
+                &function.name,
+                &retained,
+                &removed,
+                zk_enabled,
+            )?;
+        }
+    }
+    for invariant in &target.invariants {
+        validate_production_projection_expr(
+            &invariant.clause.condition,
+            &invariant.name,
             &retained,
             &removed,
             zk_enabled,
@@ -2891,9 +3039,19 @@ fn validate_production_projection_statement(
             init,
             cond,
             step,
+            invariants,
             body,
             ..
         } => {
+            for invariant in invariants {
+                validate_production_projection_expr(
+                    &invariant.condition,
+                    owner,
+                    retained,
+                    removed,
+                    zk_enabled,
+                )?;
+            }
             if let Some(init) = init {
                 validate_production_projection_statement(
                     init, owner, retained, removed, zk_enabled,
@@ -2909,7 +3067,21 @@ fn validate_production_projection_statement(
             }
             validate_production_projection_block(body, owner, retained, removed, zk_enabled)
         }
-        TypedStatement::ForEachMap { map, body, .. } => {
+        TypedStatement::ForEachMap {
+            map,
+            invariants,
+            body,
+            ..
+        } => {
+            for invariant in invariants {
+                validate_production_projection_expr(
+                    &invariant.condition,
+                    owner,
+                    retained,
+                    removed,
+                    zk_enabled,
+                )?;
+            }
             validate_production_projection_expr(map, owner, retained, removed, zk_enabled)?;
             validate_production_projection_block(body, owner, retained, removed, zk_enabled)
         }
@@ -2918,6 +3090,13 @@ fn validate_production_projection_statement(
             validate_production_projection_expr(key, owner, retained, removed, zk_enabled)?;
             validate_production_projection_expr(value, owner, retained, removed, zk_enabled)
         }
+        TypedStatement::Prove(clause) => validate_production_projection_expr(
+            &clause.condition,
+            owner,
+            retained,
+            removed,
+            zk_enabled,
+        ),
         TypedStatement::Break | TypedStatement::Continue => Ok(()),
     }
 }
@@ -2996,6 +3175,8 @@ fn validate_production_projection_expr(
         | ExprKind::OptionSome { value: expr }
         | ExprKind::ResultOk { value: expr }
         | ExprKind::ResultErr { error: expr }
+        | ExprKind::Old(expr)
+        | ExprKind::Quantified { body: expr, .. }
         | ExprKind::Propagate { value: expr } => recurse(expr),
         ExprKind::Conditional {
             cond,
@@ -3046,7 +3227,10 @@ fn validate_production_projection_expr(
             }
             Ok(())
         }
-        ExprKind::Tuple(items) | ExprKind::List(items) | ExprKind::JsonArray(items) => {
+        ExprKind::Tuple(items)
+        | ExprKind::List(items)
+        | ExprKind::JsonArray(items)
+        | ExprKind::Spec { args: items, .. } => {
             for item in items {
                 recurse(item)?;
             }
@@ -3078,6 +3262,7 @@ fn validate_production_projection_expr(
         | ExprKind::Bool(_)
         | ExprKind::String(_)
         | ExprKind::Bytes(_)
+        | ExprKind::SpecResult
         | ExprKind::Ident(_) => Ok(()),
     }
 }
@@ -3494,6 +3679,7 @@ fn analyze_with_context(
             Item::Const(constant) => constant.name.clone(),
             Item::State(state) => state.name.clone(),
             Item::Trigger(trigger) => trigger.name.clone(),
+            Item::Invariant(invariant) => invariant.name.clone(),
         }))
         .collect::<HashSet<_>>();
     global_declarations.extend(
@@ -3546,6 +3732,7 @@ fn analyze_with_context(
             Item::Trigger(trigger) => {
                 trigger_callbacks.insert(trigger.call.entrypoint.clone());
             }
+            Item::Invariant(_) => {}
         }
     }
     context.structs.replace(structs);
@@ -3693,6 +3880,7 @@ fn analyze_with_context(
         })
         .collect::<Vec<_>>();
     let mut triggers = Vec::new();
+    let mut invariants = Vec::new();
     let mut trigger_names: HashSet<String> = HashSet::new();
     let mut failures = Vec::new();
     let mut omitted_failures = 0_usize;
@@ -3761,6 +3949,23 @@ fn analyze_with_context(
                     ),
                 }
             }
+            Item::Invariant(declaration) => {
+                context.discard_diagnostic();
+                match specification::analyze_invariant(context, declaration, program.unit.kind) {
+                    Ok(invariant) => invariants.push(invariant),
+                    Err(error) => record_semantic_failure(
+                        &mut failures,
+                        &mut omitted_failures,
+                        SemanticFailure {
+                            error,
+                            location: None,
+                            diagnostic: context
+                                .take_diagnostic()
+                                .or_else(|| context.declaration_diagnostic(&declaration.name)),
+                        },
+                    ),
+                }
+            }
             Item::Struct(_) | Item::Event(_) | Item::Enum(_) | Item::Const(_) | Item::State(_) => {}
         }
     }
@@ -3788,7 +3993,7 @@ fn analyze_with_context(
         });
         return Err(SemanticFailures {
             failures: vec![SemanticFailure {
-                error: recursive_function_call_error(&cycle),
+                error: recursive_function_call_error(context, &cycle),
                 location,
                 diagnostic: cycle
                     .first()
@@ -3838,6 +4043,7 @@ fn analyze_with_context(
             .collect(),
         error_messages: declared_error_messages(context, program),
         triggers,
+        invariants,
         message_entries: Vec::new(),
         hir_nodes,
         source_files: BTreeMap::new(),
@@ -3847,6 +4053,7 @@ fn analyze_with_context(
     validate_event_inventory(&typed_program.events)?;
     crate::secret::validate_program(&typed_program, context.zk_enabled)?;
     effect_sites::enforce_permission_requirements(context, &typed_program.items)?;
+    specification::enforce(context, &typed_program.items, &typed_program.invariants)?;
     Ok(typed_program)
 }
 
@@ -5259,8 +5466,8 @@ fn validate_state_type_inner(ty: &Type, allow_map: bool) -> Result<(), SemanticE
             Ok(())
         }
         Type::Tuple(items) => {
-            for item in items {
-                validate_state_type_inner(&item, false)?;
+            for item in &items {
+                validate_state_type_inner(item, false)?;
             }
             Ok(())
         }
@@ -5357,12 +5564,15 @@ fn is_pointer_type_inline(ty: &Type) -> bool {
     )
 }
 fn transfer_batch_element_type() -> Type {
-    Type::Tuple(vec![
-        Type::AccountId,
-        Type::AccountId,
-        Type::AssetDefinitionId,
-        Type::Quantity,
-    ])
+    Type::Tuple(
+        vec![
+            Type::AccountId,
+            Type::AccountId,
+            Type::AssetDefinitionId,
+            Type::Quantity,
+        ]
+        .into(),
+    )
 }
 fn ensure_transfer_batch_args(args: &[TypedExpr]) -> Result<(), SemanticError> {
     if let [argument] = args
@@ -5484,7 +5694,7 @@ fn rebuild_assigned_product(
                 }
                 Type::Tuple(types) => ExprKind::Tuple(
                     types
-                        .into_iter()
+                        .iter()
                         .enumerate()
                         .map(|(index, ty)| {
                             if index.to_string() == *field {
@@ -5495,7 +5705,7 @@ fn rebuild_assigned_product(
                                         object: object.clone(),
                                         field: index.to_string(),
                                     },
-                                    ty,
+                                    ty: ty.clone(),
                                 }
                             }
                         })
@@ -5640,6 +5850,7 @@ fn analyze_function(
     let unit_return = Type::Unit;
     let expected_tail = expected_ret.as_ref().unwrap_or(&unit_return);
     context.recovered_failures.borrow_mut().clear();
+    let specification = specification::analyze_function_spec(context, func, &vars, expected_tail);
     let recovery = context.statement_recovery.replace(true);
     let body_result = analyze_block(
         context,
@@ -5655,6 +5866,11 @@ fn analyze_function(
     );
     context.statement_recovery.set(recovery);
     let mut recovered = std::mem::take(&mut *context.recovered_failures.borrow_mut());
+    let clauses = specification.unwrap_or_else(|failures| {
+        // Clause failures are the function's first failures; body failures follow.
+        recovered.splice(0..0, failures);
+        specification::FunctionClauses::default()
+    });
     if !recovered.is_empty() {
         // The first recovered failure is the function's failure; later ones,
         // including a terminal error, are reported after it in source order.
@@ -5674,10 +5890,12 @@ fn analyze_function(
     *context.current_function_name.borrow_mut() = previous_name;
     *context.current_mutable_bindings.borrow_mut() = previous_mutable_bindings;
     *context.current_state_param_names.borrow_mut() = previous_state_params;
-    let body = body_result?;
+    let mut body = body_result?;
+    let spec = clauses.install(&mut body);
     if let Err(failure) = crate::result_use::check_with_diagnostic(
         &param_types,
         &body,
+        &spec,
         context.states.borrow().keys().cloned().collect(),
     ) {
         let (error, diagnostic) = *failure;
@@ -5703,26 +5921,30 @@ fn analyze_function(
             });
         }
     }
-    let summary = FunctionSummary {
+    let mut summary = FunctionSummary {
         direct_effects: block_effects(context, &body),
         calls: collect_called_functions(context, &body),
+        specification_calls: IndexSet::new(),
         sites: effect_sites::effect_sites(context, &body),
     };
-    context
-        .function_summaries
-        .borrow_mut()
-        .insert(func.name.clone(), summary);
-    Ok(TypedFunction {
+    let function = TypedFunction {
         name: func.name.clone(),
         params: param_names,
         param_types,
         body,
         ret_ty: expected_ret,
+        spec,
         modifiers: func.modifiers.clone(),
         location: func.location,
         source: None,
         name_source: None,
-    })
+    };
+    summary.specification_calls = specification::called_functions(context, &function);
+    context
+        .function_summaries
+        .borrow_mut()
+        .insert(func.name.clone(), summary);
+    Ok(function)
 }
 fn reject_public_trigger_event(context: &SemanticContext, name: &str) -> Result<(), SemanticError> {
     let forbidden = context
@@ -6999,6 +7221,7 @@ fn analyze_statement_inner(
     let _ = loop_depth;
     let kind = stmt.kind();
     let statement_node = context.validate_statement_node(stmt)?;
+    specification::check_statement(context, stmt)?;
     if !matches!(kind, Statement::Assign { .. })
         && statement_node
             .as_ref()
@@ -7586,6 +7809,7 @@ fn analyze_statement_inner(
             init,
             cond,
             step,
+            invariants,
             body,
         } => {
             validate_v1_bounded_for_shape(context, init, cond, step)?;
@@ -7653,6 +7877,8 @@ fn analyze_statement_inner(
             } else {
                 None
             };
+            let invariants_t =
+                specification::analyze_loop_invariants(context, invariants, &loop_env)?;
             let body_t = analyze_block(
                 context,
                 body,
@@ -7667,14 +7893,21 @@ fn analyze_statement_inner(
                 init: init_t,
                 cond: cond_t,
                 step: step_t,
+                invariants: invariants_t,
                 body: body_t,
             }])
         }
-        Statement::ForEachMap { pat, map, body } => {
+        Statement::ForEachMap {
+            pat,
+            map,
+            invariants,
+            body,
+        } => {
             let list = analyze_expr(context, map, &mut vars.clone())?;
             let Type::List(element, _) = resolve_struct_type(&list.ty) else {
                 return Err(SemanticError { code: "E_UNBOUNDED_ITERATION", message: "for iteration requires a bounded List; use StateMap.take(N) or StateMap.page(after: cursor, limit: N).items".into() });
             };
+            let invariants_t = specification::analyze_loop_invariants(context, invariants, vars)?;
             let item = context.fresh_aggregate_capture();
             let mut local_vars = vars.clone();
             local_vars.insert(item.clone(), element.as_ref().clone());
@@ -7704,9 +7937,13 @@ fn analyze_statement_inner(
                 key: item,
                 value: None,
                 map: list,
+                invariants: invariants_t,
                 body: body_t,
             }])
         }
+        Statement::Prove(condition) => Ok(vec![TypedStatement::Prove(
+            specification::analyze_prove(context, condition, vars)?,
+        )]),
     }
 }
 fn query_helper_accepts_arg(builtin: Builtin, ty: &Type) -> bool {
@@ -7803,7 +8040,10 @@ fn state_page_type(key: Type, value: Type, capacity: u8) -> Result<Type, Semanti
         fields: Arc::from(vec![
             (
                 "items".into(),
-                Type::List(Box::new(Type::Tuple(vec![key.clone(), value])), capacity),
+                Type::List(
+                    Box::new(Type::Tuple(vec![key.clone(), value].into())),
+                    capacity,
+                ),
             ),
             (
                 "next".into(),
@@ -7831,7 +8071,7 @@ fn state_page_components(ty: &Type) -> Option<(&Type, &Type, u8)> {
     let Type::Tuple(pair) = element.as_ref() else {
         return None;
     };
-    let [key, value] = pair.as_slice() else {
+    let [key, value] = &pair[..] else {
         return None;
     };
     let Type::StateCursor(cursor_key) = next.as_ref() else {
@@ -8143,6 +8383,8 @@ fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
             "build_submit_ballot_inline expects (string election_id, bytes ciphertext, bytes nullifier32, string backend, bytes proof, bytes vk)",
         ),
         Builtin::ScExecuteSubmitBallot
+        | Builtin::RegisterRuntimeObligation
+        | Builtin::CompleteRuntimeObligation
         | Builtin::PresentX509
         | Builtin::ZkVerifyBatch
         | Builtin::ZkVoteVerifyBallot
@@ -8323,13 +8565,10 @@ fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
         }
         Builtin::Isqrt => M::NameSuffix(" expects (int)"),
         Builtin::DivCeil | Builtin::Gcd | Builtin::Mean => M::NameSuffix(" expects (int, int)"),
-        Builtin::Poseidon2 => M::SourceNameSuffix(" expects two int arguments"),
         Builtin::Valcom => {
             M::SourceNameSuffix(" expects two typed Secret<int|decimal|quantity> arguments")
         }
-        Builtin::Poseidon6 => M::SourceNameSuffix(" expects six int args"),
         Builtin::Pubkgen => M::SourceNameSuffix(" expects one int arg"),
-        Builtin::SetVl => M::Static("setvl expects one int arg"),
         Builtin::GetInt => M::NameSuffix(" expects (Json, Name)"),
         Builtin::GetDecimal => M::NameSuffix(" expects (Json, Name)"),
         Builtin::GetQuantity => M::NameSuffix(" expects (Json, Name)"),
@@ -9207,7 +9446,7 @@ fn analyze_surface_builtin_call(
             Ok(typed_builtin_call(
                 builtin,
                 arg_typed,
-                Type::Tuple(vec![Type::Int, Type::Int]),
+                Type::Tuple(vec![Type::Int, Type::Int].into()),
             ))
         }
         Builtin::QueryGetAccount
@@ -9843,6 +10082,7 @@ fn typed_statement_diverges(statement: &TypedStatement) -> bool {
         | TypedStatement::While { .. }
         | TypedStatement::For { .. }
         | TypedStatement::ForEachMap { .. }
+        | TypedStatement::Prove(_)
         | TypedStatement::MapSet { .. } => false,
     }
 }
@@ -10086,12 +10326,6 @@ fn analyze_match_expression(
     expected: Option<&Type>,
     boundary: bool,
 ) -> Result<TypedExpr, SemanticError> {
-    if arms.is_empty() {
-        return Err(SemanticError {
-            code: "E_MATCH_EMPTY",
-            message: "match requires exhaustive arms".into(),
-        });
-    }
     let mut seen = HashSet::new();
     let mut seen_codes = HashSet::new();
     let mut checked = Vec::with_capacity(arms.len());
@@ -10112,21 +10346,63 @@ fn analyze_match_expression(
         }
         checked.push((arm, pattern, binding));
     }
-    let exhaustive = match resolve_struct_type(&value.ty) {
-        Type::Option(_) => {
-            seen.contains(&SumVariant::OptionSome) && seen.contains(&SumVariant::OptionNone)
+    let mut missing = Vec::new();
+    // A nominal pattern carries the author's visible namespace, including imported aliases.
+    let nominal_namespace = arms.first().and_then(|arm| match &arm.pattern.variant {
+        SumVariant::Nominal { namespace, .. } => Some(namespace.as_str()),
+        _ => None,
+    });
+    let mut add_nominal = |identity: &str, name: &str, code: u32| {
+        if !seen_codes.contains(&code) {
+            let namespace = nominal_namespace
+                .unwrap_or_else(|| identity.rsplit("::").next().unwrap_or(identity));
+            missing.push(format!("{namespace}::{name}"));
         }
-        Type::Result(_, _) => {
-            seen.contains(&SumVariant::ResultOk) && seen.contains(&SumVariant::ResultErr)
-        }
-        Type::Enum(descriptor) => checked.len() == descriptor.variants.len(),
-        Type::ErrorEnum(descriptor) => checked.len() == descriptor.variants.len(),
-        _ => false,
     };
-    if !exhaustive {
+    match resolve_struct_type(&value.ty) {
+        Type::Enum(descriptor) if seen_codes.len() < descriptor.variants.len() => {
+            for variant in &descriptor.variants {
+                add_nominal(&descriptor.identity, &variant.name, variant.code);
+            }
+        }
+        Type::ErrorEnum(descriptor) if seen_codes.len() < descriptor.variants.len() => {
+            for variant in &descriptor.variants {
+                add_nominal(&descriptor.identity, &variant.name, variant.code);
+            }
+        }
+        ty @ (Type::Option(_) | Type::Result(_, _)) if seen.len() < 2 => {
+            let patterns = if matches!(ty, Type::Option(_)) {
+                [
+                    (SumVariant::OptionSome, "Option::some(_)"),
+                    (SumVariant::OptionNone, "Option::none"),
+                ]
+            } else {
+                [
+                    (SumVariant::ResultOk, "Result::ok(_)"),
+                    (SumVariant::ResultErr, "Result::err(_)"),
+                ]
+            };
+            missing.extend(
+                patterns
+                    .into_iter()
+                    .filter(|(variant, _)| !seen.contains(variant))
+                    .map(|(_, name)| name.to_owned()),
+            );
+        }
+        _ => {}
+    }
+    if arms.is_empty() || !missing.is_empty() {
+        let mut message = "match must cover every namespaced variant of its value".to_owned();
+        if !missing.is_empty() {
+            message.push_str(&format!("; missing {}", missing.join(", ")));
+        }
         return Err(SemanticError {
-            code: "E_MATCH_NON_EXHAUSTIVE",
-            message: "match must cover every namespaced variant of its value".into(),
+            code: if arms.is_empty() {
+                "E_MATCH_EMPTY"
+            } else {
+                "E_MATCH_NON_EXHAUSTIVE"
+            },
+            message,
         });
     }
     let inferred = if let Some(expected) = expected {
@@ -10756,7 +11032,7 @@ fn analyze_list_method_call(
             Type::List(element.clone(), limit.max(1))
         }
         CompilerIntrinsic::ListEnumerate => Type::List(
-            Box::new(Type::Tuple(vec![Type::Int, (*element).clone()])),
+            Box::new(Type::Tuple(vec![Type::Int, (*element).clone()].into())),
             capacity,
         ),
         _ => unreachable!("known List intrinsic"),
@@ -11295,9 +11571,11 @@ fn analyze_expr_in_context(
 ) -> Result<TypedExpr, SemanticError> {
     // Blocks nested in expressions are analyzed all-or-nothing.
     let recovery = context.statement_recovery.replace(false);
-    let result = analyze_expr_expected_inner(context, expr, vars, expected, boundary);
+    let result = specification::check_source_expression(context, expr)
+        .and_then(|()| analyze_expr_expected_inner(context, expr, vars, expected, boundary));
     context.statement_recovery.set(recovery);
     let result = result.and_then(|typed| {
+        specification::check_typed_expression(context, &typed)?;
         if matches!(
             typed.kind(),
             ExprKind::JsonObject(_) | ExprKind::JsonArray(_)
@@ -11886,6 +12164,8 @@ fn analyze_expr_expected_inner(
                     match crate::checked_arithmetic::evaluate(&typed) {
                         Ok(Some(value)) => Ok(value.into_typed_expr()),
                         Ok(None) => Ok(typed),
+                        // Specification arithmetic is mathematical and never faults.
+                        Err(_) if specification::is_mathematical(context) => Ok(typed),
                         Err(error) => Err(SemanticError {
                             code: error.code(),
                             message: error.to_string(),
@@ -12135,6 +12415,8 @@ fn analyze_expr_expected_inner(
                     match crate::checked_arithmetic::evaluate(&typed) {
                         Ok(Some(value)) => Ok(value.into_typed_expr()),
                         Ok(None) => Ok(typed),
+                        // Specification arithmetic is mathematical and never faults.
+                        Err(_) if specification::is_mathematical(context) => Ok(typed),
                         Err(error) => Err(SemanticError {
                             code: error.code(),
                             message: error.to_string(),
@@ -12222,6 +12504,24 @@ fn analyze_expr_expected_inner(
                 }
             }
         }
+        Expr::Old(inner) => specification::analyze_old(context, inner, vars, expected),
+        Expr::SpecResult => specification::analyze_result(context),
+        Expr::Quantified {
+            universal,
+            binders,
+            body,
+        } => specification::analyze_quantified(context, *universal, binders, body, vars),
+        Expr::SpecCall {
+            op,
+            args,
+            argument_names,
+        } => specification::analyze_operation(
+            context,
+            *op,
+            args,
+            argument_names.as_deref(),
+            vars,
+        ),
         Expr::StructLiteral { .. } => analyze_record_literal(context, expr, vars, false),
         Expr::ArgumentRecord { .. } => Err(SemanticError { code: "E_TEST_ARGUMENT_RECORD", message: "typed argument records are accepted only as the arguments of a test invocation helper".into() }),
         Expr::Call {
@@ -13616,7 +13916,7 @@ fn convert_type_expr_inner(
                 for e in elems {
                     out.push(convert_type_expr(context, e)?);
                 }
-                Type::Tuple(out)
+                Type::Tuple(out.into())
             }
         }
         TypeExpr::Const(value) => {
@@ -13865,25 +14165,9 @@ fn assign_op_to_binary(op: AssignOp) -> Option<BinaryOp> {
     }
 }
 pub(crate) fn resolve_struct_type(ty: &Type) -> Type {
-    match ty {
-        Type::NamedStruct(_) => ty.clone(),
-        Type::StateMap(key, value) => Type::StateMap(
-            Box::new(resolve_struct_type(key)),
-            Box::new(resolve_struct_type(value)),
-        ),
-        Type::Option(inner) => Type::Option(Box::new(resolve_struct_type(inner))),
-        Type::Result(ok, err) => Type::Result(
-            Box::new(resolve_struct_type(ok)),
-            Box::new(resolve_struct_type(err)),
-        ),
-        Type::List(element, capacity) => {
-            Type::List(Box::new(resolve_struct_type(element)), *capacity)
-        }
-        Type::Secret(inner) => Type::Secret(Box::new(resolve_struct_type(inner))),
-        Type::Tuple(items) => Type::Tuple(items.iter().map(resolve_struct_type).collect()),
-        Type::Struct { .. } => ty.clone(),
-        _ => ty.clone(),
-    }
+    // Semantic types already carry resolved field schemas. Named placeholders
+    // can only be resolved by the context-aware pass below.
+    ty.clone()
 }
 fn resolve_struct_type_with_context(
     context: &SemanticContext,
@@ -14014,6 +14298,8 @@ pub struct TypedFunction {
     pub param_types: Vec<TypedParam>,
     pub body: TypedBlock,
     pub ret_ty: Option<Type>,
+    /// Contract clauses and the `#[verified]` marker; read only by the verifier.
+    pub spec: TypedSpec,
     pub modifiers: FunctionModifiers,
     pub location: super::ast::SourceLocation,
     /// Exact complete function declaration range, when source-backed.
@@ -14050,6 +14336,23 @@ impl TypedBlock {
     /// Source range of the tail expression.
     pub(crate) fn tail_source(&self) -> Option<crate::source::SourceRange> {
         self.provenance.tail
+    }
+    /// Insert source-backed statements before the block's own statements.
+    pub(crate) fn prepend_sourced(
+        &mut self,
+        statements: Vec<(TypedStatement, Option<crate::source::SourceRange>)>,
+    ) {
+        if statements.is_empty() {
+            return;
+        }
+        let (mut first, mut sources): (Vec<_>, Vec<_>) = statements.into_iter().unzip();
+        self.provenance
+            .statements
+            .resize(self.statements.len(), None);
+        first.append(&mut self.statements);
+        sources.append(&mut self.provenance.statements);
+        self.statements = first;
+        self.provenance.statements = sources;
     }
     /// Insert compiler-created statements before the block's own statements.
     ///
@@ -14111,6 +14414,8 @@ pub enum TypedStatement {
         init: Option<Box<TypedStatement>>,
         cond: Option<TypedExpr>,
         step: Option<Box<TypedStatement>>,
+        /// Loop invariants in source order, typed in the scope of the loop variable.
+        invariants: Vec<TypedClause>,
         body: TypedBlock,
     },
     /// Iterate a materialized bounded List, binding its element before the body.
@@ -14118,8 +14423,12 @@ pub enum TypedStatement {
         key: String,
         value: Option<String>,
         map: TypedExpr,
+        /// Loop invariants in source order, typed in the scope enclosing the loop.
+        invariants: Vec<TypedClause>,
         body: TypedBlock,
     },
+    /// Specification fact that must hold here; emits no code.
+    Prove(TypedClause),
     /// Map set operation: `map[key] = value`.
     MapSet {
         map: TypedExpr,
@@ -14241,9 +14550,10 @@ fn statement_effects(context: &SemanticContext, statement: &TypedStatement) -> F
             effects.merge_from(block_effects(context, body));
             effects
         }
-        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => {
-            FunctionEffects::default()
-        }
+        TypedStatement::Return(None)
+        | TypedStatement::Break
+        | TypedStatement::Continue
+        | TypedStatement::Prove(_) => FunctionEffects::default(),
     }
 }
 
@@ -14286,6 +14596,8 @@ fn expr_effects(context: &SemanticContext, expression: &TypedExpr) -> FunctionEf
         | ExprKind::ResultOk { value: expr }
         | ExprKind::ResultErr { error: expr }
         | ExprKind::Propagate { value: expr }
+        | ExprKind::Old(expr)
+        | ExprKind::Quantified { body: expr, .. }
         | ExprKind::Member { object: expr, .. } => expr_effects(context, expr),
         ExprKind::Conditional {
             cond,
@@ -14325,7 +14637,10 @@ fn expr_effects(context: &SemanticContext, expression: &TypedExpr) -> FunctionEf
             }
             effects
         }
-        ExprKind::Tuple(items) | ExprKind::List(items) | ExprKind::JsonArray(items) => {
+        ExprKind::Tuple(items)
+        | ExprKind::List(items)
+        | ExprKind::JsonArray(items)
+        | ExprKind::Spec { args: items, .. } => {
             let mut effects = FunctionEffects::default();
             for item in items {
                 effects.merge_from(expr_effects(context, item));
@@ -14364,6 +14679,7 @@ fn expr_effects(context: &SemanticContext, expression: &TypedExpr) -> FunctionEf
         | ExprKind::Bool(_)
         | ExprKind::String(_)
         | ExprKind::Bytes(_)
+        | ExprKind::SpecResult
         | ExprKind::Ident(_) => FunctionEffects::default(),
     }
 }
@@ -14419,7 +14735,10 @@ fn collect_state_accesses_statement(
         TypedStatement::Return(Some(expr)) => {
             collect_state_accesses_expr(state_names, expr, reads, writes);
         }
-        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => {}
+        TypedStatement::Return(None)
+        | TypedStatement::Break
+        | TypedStatement::Continue
+        | TypedStatement::Prove(_) => {}
         TypedStatement::If {
             cond,
             then_branch,
@@ -14497,6 +14816,8 @@ fn collect_state_accesses_expr(
         | ExprKind::OptionSome { value: inner }
         | ExprKind::ResultOk { value: inner }
         | ExprKind::ResultErr { error: inner }
+        | ExprKind::Old(inner)
+        | ExprKind::Quantified { body: inner, .. }
         | ExprKind::Propagate { value: inner } => {
             collect_state_accesses_expr(state_names, inner, reads, writes)
         }
@@ -14534,7 +14855,7 @@ fn collect_state_accesses_expr(
                 collect_state_accesses_block(state_names, &arm.body, reads, writes);
             }
         }
-        ExprKind::Tuple(items) | ExprKind::List(items) => {
+        ExprKind::Tuple(items) | ExprKind::List(items) | ExprKind::Spec { args: items, .. } => {
             for item in items {
                 collect_state_accesses_expr(state_names, item, reads, writes);
             }
@@ -14596,6 +14917,7 @@ fn collect_state_accesses_expr(
         | ExprKind::DecimalLiteral { .. }
         | ExprKind::OptionNone
         | ExprKind::String(_)
+        | ExprKind::SpecResult
         | ExprKind::Bytes(_) => {}
     }
 }
@@ -14699,7 +15021,10 @@ fn collect_calls_in_statement(
             collect_calls_in_expr(context, key, calls);
             collect_calls_in_expr(context, value, calls);
         }
-        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => {}
+        TypedStatement::Return(None)
+        | TypedStatement::Break
+        | TypedStatement::Continue
+        | TypedStatement::Prove(_) => {}
     }
 }
 fn collect_calls_in_expr(
@@ -14729,6 +15054,8 @@ fn collect_calls_in_expr(
         | ExprKind::OptionSome { value: inner }
         | ExprKind::ResultOk { value: inner }
         | ExprKind::ResultErr { error: inner }
+        | ExprKind::Old(inner)
+        | ExprKind::Quantified { body: inner, .. }
         | ExprKind::Propagate { value: inner } => collect_calls_in_expr(context, inner, calls),
         ExprKind::Conditional {
             cond,
@@ -14764,7 +15091,7 @@ fn collect_calls_in_expr(
                 collect_called_functions_into(context, &arm.body, calls);
             }
         }
-        ExprKind::Tuple(items) | ExprKind::List(items) => {
+        ExprKind::Tuple(items) | ExprKind::List(items) | ExprKind::Spec { args: items, .. } => {
             for item in items {
                 collect_calls_in_expr(context, item, calls);
             }
@@ -14808,6 +15135,7 @@ fn collect_calls_in_expr(
         | ExprKind::OptionNone
         | ExprKind::String(_)
         | ExprKind::Bytes(_)
+        | ExprKind::SpecResult
         | ExprKind::Ident(_) => {}
     }
 }
@@ -15208,6 +15536,26 @@ fn analyze_definite_init_expr(
             merge_exit(&mut flow.continues, failure.continues);
             flow
         }
+        ExprKind::Call { target, args } | ExprKind::NamedCall { target, args, .. }
+            if target.builtin() == Some(Builtin::GetOrInsert) && args.len() == 3 =>
+        {
+            // The default is evaluated only when the key is absent.
+            let mut flow = continuing(initialized);
+            for arg in &args[..2] {
+                flow = continue_definite_init_expr(flow, arg, required, summaries);
+            }
+            let Some(after_key) = flow.continuing.take() else {
+                return flow;
+            };
+            let default =
+                analyze_definite_init_expr(&args[2], after_key.clone(), required, summaries);
+            flow.continuing =
+                merge_alternative_continuations(Some(after_key), default.continuing);
+            merge_exit(&mut flow.returns, default.returns);
+            merge_exit(&mut flow.breaks, default.breaks);
+            merge_exit(&mut flow.continues, default.continues);
+            flow
+        }
         ExprKind::Call { target: name, args } => {
             // Arguments are evaluated eagerly in source order. The call itself
             // contributes exactly the callee's must-write summary; unknown or
@@ -15336,7 +15684,12 @@ fn analyze_definite_init_expr(
         | ExprKind::Bool(_)
         | ExprKind::String(_)
         | ExprKind::Bytes(_)
-        | ExprKind::Ident(_) => continuing(initialized),
+        | ExprKind::Ident(_)
+        // Specifications are not executed.
+        | ExprKind::Old(_)
+        | ExprKind::SpecResult
+        | ExprKind::Quantified { .. }
+        | ExprKind::Spec { .. } => continuing(initialized),
     }
 }
 fn analyze_definite_init_block(
@@ -15424,6 +15777,10 @@ fn analyze_definite_init_statement(
                 }
             }
         }
+        TypedStatement::Prove(_) => DefiniteInitFlow {
+            continuing: Some(incoming),
+            ..DefiniteInitFlow::default()
+        },
         TypedStatement::Break => DefiniteInitFlow {
             breaks: Some(incoming),
             ..DefiniteInitFlow::default()
@@ -15747,6 +16104,7 @@ mod tests {
             param_types: Vec::new(),
             body: TypedBlock::new(statements, None),
             ret_ty: None,
+            spec: TypedSpec::default(),
             modifiers: FunctionModifiers::default(),
             location: SourceLocation { line: 1, column: 1 },
             source: None,
@@ -15785,6 +16143,7 @@ mod tests {
             events: Vec::new(),
             error_messages: Vec::new(),
             triggers: Vec::new(),
+            invariants: Vec::new(),
             message_entries: Vec::new(),
             hir_nodes: BTreeMap::new(),
             source_files: BTreeMap::new(),
@@ -15802,6 +16161,27 @@ mod tests {
         crate::session::reset_compiler_worker_spawn_count();
         assert!(format!("{program:?}").contains("TypedProgram"));
         assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+    }
+
+    #[test]
+    fn tuple_projections_share_the_parent_schema_and_its_secret_classification() {
+        let public: TupleType = std::iter::repeat_n(Type::Bool, 512).collect();
+        let mut fields = public.to_vec();
+        fields.push(Type::Option(Box::new(Type::Secret(Box::new(Type::Int)))));
+        let private: TupleType = fields.into();
+        for (tuple, expected) in [(public, false), (private, true)] {
+            let original = Type::Tuple(tuple);
+            let copy = resolve_struct_type(&original);
+            let (Type::Tuple(original_fields), Type::Tuple(copy_fields)) = (&original, &copy)
+            else {
+                panic!("a resolved tuple must retain its fields");
+            };
+            assert!(Arc::ptr_eq(&original_fields.0, &copy_fields.0));
+            assert_eq!(original_fields.0.contains_secret.get(), None);
+            assert_eq!(crate::secret::type_contains_secret(&original), expected);
+            assert_eq!(copy_fields.0.contains_secret.get(), Some(&expected));
+            assert_eq!(original, Type::Tuple(copy_fields.iter().cloned().collect()));
+        }
     }
 
     #[test]
@@ -16630,7 +17010,7 @@ mod tests {
         let TypedItem::Function(function) = &typed.items[0];
         assert_eq!(
             function.body.tail.as_ref().expect("enumerate tail").ty,
-            Type::List(Box::new(Type::Tuple(vec![Type::Int, Type::Int])), 4)
+            Type::List(Box::new(Type::Tuple(vec![Type::Int, Type::Int].into())), 4)
         );
         let error =
             analyze_error("fn immutable() { let List<int, 2> values = [1]; values.try_push(2); }");
@@ -17322,7 +17702,7 @@ mod tests {
     #[test]
     fn public_parameters_reject_keyword_fields_before_abi_lowering() {
         let source = "seiyaku Boundary { view fn read(Name permission) authorize(anyone) -> Name { permission } }";
-        let diagnostics = crate::session::CompilerSession::default()
+        let diagnostics = crate::session::CompilerSession::c10()
             .check(crate::session::CompileRequest {
                 source,
                 source_name: Some("boundary.ko"),
@@ -17534,7 +17914,7 @@ mod tests {
     /// Check `source` and return the first semantic diagnostic's message, help
     /// and primary-span text.
     fn first_checked_diagnostic(source: &str) -> (String, Option<String>, Option<String>) {
-        let diagnostics = crate::session::CompilerSession::default()
+        let diagnostics = crate::session::CompilerSession::c10()
             .check(crate::session::CompileRequest {
                 source,
                 source_name: Some("probe.ko"),
@@ -18506,6 +18886,7 @@ mod tests {
                     right: Box::new(Expr::IntLiteral(BigInt::one())),
                 },
             })),
+            invariants: Vec::new(),
             body: Block {
                 statements: Vec::new(),
                 tail: None,
@@ -18887,17 +19268,6 @@ mod tests {
             parse("seiyaku Demo { view fn inspect() authorize(anyone) { debug::info(42); } }")
                 .expect("parse debug logging in a view");
         analyze(&program).expect("debug::info is diagnostics-only and allowed in views");
-    }
-    #[test]
-    fn vector_length_control_is_not_a_source_builtin() {
-        let program = parse("fn f() { runtime::set_vector_length(8); }").expect("parse setvl");
-        let error = analyze(&program).expect_err("vector metadata is compiler-owned");
-        assert!(
-            error
-                .message
-                .contains("unknown function or builtin `runtime::set_vector_length`"),
-            "{error:?}"
-        );
     }
     analyze_ok_tests! { trigger_event_accepts_no_args: "fn f() { let ev = context::trigger_event(); let _kind = ev.get_name(Name::parse(\"kind\")); }" => "parse trigger_event", "trigger_event should type-check"; }
     analyze_reject_contains_diagnostic_tests! { public_entrypoints_reject_trigger_event: "seiyaku Demo { permission InspectTrigger;  kotoage fn f() authorize(InspectTrigger) { let _ev = context::trigger_event(); } }" => "parse public trigger_event", err = "public trigger_event should fail", "cannot use `context::trigger_event` here", "unexpected error message: {}"; }
@@ -19775,3 +20145,5 @@ mod tests {
 
 #[cfg(test)]
 mod event_tests;
+#[cfg(test)]
+mod specification_tests;

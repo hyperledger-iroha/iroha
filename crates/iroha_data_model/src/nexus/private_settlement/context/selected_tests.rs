@@ -108,7 +108,9 @@ fn refresh(proof: &mut PrivateSettlementContextProofV1) {
     if let Some(policy) = &proof.protocol_policy {
         proof.pool.world.entries.push(entry(
             "world.privacy_protocol_policies",
-            &PrivacyProtocolPolicyKeyV1::new(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1),
+            &PrivacyProtocolPolicyKeyV1::new(
+                PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            ),
             policy,
         ));
     }
@@ -415,6 +417,41 @@ fn private_context_public_intent_join_rejects_rederived_foreign_commitments() {
     };
     let good = make(vec![first, second]);
     selected.verify_intent(&good, 0).unwrap();
+    // A sponsor whose quorum exceeds the native carrier signing bound is
+    // refused by the sponsor check, which the intent's own validation omits.
+    let members: Vec<_> =
+        (1..=u8::try_from(crate::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 + 1).unwrap())
+            .map(|seed| {
+                crate::account::MultisigMember::new(
+                    KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                        .public_key()
+                        .clone(),
+                    1,
+                )
+                .expect("sponsor member")
+            })
+            .collect();
+    let beyond = crate::account::MultisigPolicy::new(
+        u16::try_from(crate::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 + 1).unwrap(),
+        members,
+    )
+    .expect("sponsor policy");
+    let over_quorum = PrivateSettlementProofIntentV1::new(
+        network,
+        selected.pool_cut().height(),
+        9,
+        crate::account::AccountId::new_multisig(beyond),
+        FeePaymentIntent::authority(Vec::new(), None),
+        Hash::new(b"actual reimbursement terms"),
+        0,
+        vec![first, second],
+    )
+    .unwrap();
+    assert_eq!(
+        over_quorum.validate_sponsor(),
+        Err(crate::privacy::PrivateSettlementValidityErrorV1::SponsorQuorum)
+    );
+    assert!(selected.verify_intent(&over_quorum, 0).is_err());
     assert!(selected.verify_intent(&good, 1).is_err());
     assert!(selected.verify_intent(&good, 2).is_err());
     for policy in [false, true] {
@@ -554,10 +591,10 @@ fn private_context_json_rejects_nonfour_arrays_unknown_root_and_key_fields() {
 #[test]
 fn private_context_authenticates_policy_value_absence_and_original_drain() {
     let (key, mut proof) = fixture();
-    let protocol = PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
-    let current = PrivacyProtocolLimitsV1::canonical_default_v1(protocol);
+    let protocol = PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
+    let current = PrivacyRuntimeProtocolLimitsV1::canonical_default_v1(protocol);
     let mut next = current;
-    let PrivacyProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(ref mut limits) = next else {
+    let PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(ref mut limits) = next else {
         unreachable!()
     };
     limits.max_input_count = 1;
@@ -687,10 +724,10 @@ fn private_context_rejects_committed_malformed_extension_and_preserves_codec_ref
 #[test]
 fn authenticated_baseline_protocol_closure_keeps_original_row_only_semantics() {
     let (key, mut proof) = fixture();
-    let protocol_id = PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
+    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
     let mut policy = PrivacyProtocolPolicyV1::canonical_default_v1(protocol_id);
     let mut next = policy.current_limits;
-    let PrivacyProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(ref mut limits) = next else {
+    let PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(ref mut limits) = next else {
         unreachable!()
     };
     limits.max_input_count = 1;

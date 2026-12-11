@@ -105,7 +105,7 @@ const O_NOFOLLOW_FLAG: i32 = 0x2000_0000;
     feature = "local-quic-proxy",
     any(target_os = "linux", target_os = "android")
 ))]
-const O_NOFOLLOW_FLAG: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+const O_NOFOLLOW_FLAG: i32 = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
 #[cfg(all(
     feature = "local-quic-proxy",
     any(
@@ -1581,7 +1581,7 @@ pub fn spawn_local_quic_proxy(
     let private_key = PrivateKeyDer::try_from(signing_key.serialize_der())
         .map_err(|err| ProxyError::PrivateKey(err.to_string()))?;
     let mut tls_config = quinn::rustls::ServerConfig::builder_with_provider(Arc::new(
-        quinn::rustls::crypto::ring::default_provider(),
+        quinn::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&quinn::rustls::version::TLS13])
     .map_err(|err| ProxyError::QuinnConfig(err.to_string()))?
@@ -3365,7 +3365,7 @@ mod tests {
         let private_key =
             PrivateKeyDer::try_from(signing_key.serialize_der()).expect("private key");
         let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("test TLS 1.3 provider")
@@ -3991,7 +3991,7 @@ mod tests {
         let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap()).expect("endpoint");
         let verifier: Arc<dyn ServerCertVerifier> = Arc::new(NoCertificateVerification);
         let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("test TLS provider")

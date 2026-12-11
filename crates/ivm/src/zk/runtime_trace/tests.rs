@@ -1,6 +1,7 @@
 //! Original capture admission, immutable checkpoint and final-owner regressions.
 
 use super::*;
+use crate::error::VmDeferral;
 use crate::zk::trace_storage::{PANIC_AFTER_COPY, REFUSE_ALLOCATION};
 use iroha_allocation::AllocationRefusal;
 use std::{
@@ -24,7 +25,14 @@ fn logs(
         scope: Option<&iroha_allocation::AllocationScope<'_>>,
     ) {
         pcs.prepare(8, scope).unwrap();
-        deltas.prepare_batch(2, 256, 255, scope).unwrap();
+        deltas
+            .prepare_batch(
+                2,
+                crate::parallel::REGISTER_COUNT,
+                crate::parallel::REGISTER_COUNT - 1,
+                scope,
+            )
+            .unwrap();
     }
     match original {
         Some(original) => original.with_deferred_refund_notifications(|scope| {
@@ -32,9 +40,9 @@ fn logs(
         }),
         None => prepare(&mut pcs, &mut deltas, None),
     }
-    let mut registers = [pc; 256];
+    let mut registers = [pc; crate::parallel::REGISTER_COUNT];
     registers[0] = 0;
-    let mut tags = [true; 256];
+    let mut tags = [true; crate::parallel::REGISTER_COUNT];
     tags[0] = false;
     pcs.record_reserved(pc);
     deltas.record_reserved(pc, registers, tags);
@@ -68,9 +76,15 @@ fn public_capacities_ignore_private_logical_change_counts() {
     assert_eq!(demand(&changed), same_bytes);
     assert_eq!(same.0.pcs.capacity(), 8);
     assert_eq!(same.0.rows.capacity(), 4);
-    assert_eq!(same.0.changes.capacity(), 511);
+    assert_eq!(
+        same.0.changes.capacity(),
+        2 * crate::parallel::REGISTER_COUNT - 1
+    );
     assert!(same.delta(1).unwrap().changes.is_empty());
-    assert_eq!(changed.delta(1).unwrap().changes.len(), 255);
+    assert_eq!(
+        changed.delta(1).unwrap().changes.len(),
+        crate::parallel::REGISTER_COUNT - 1
+    );
     assert_eq!(same.delta(0), same_delta.entry(0));
     assert_eq!(changed.delta(1), changed_delta.entry(1));
     assert_ne!(same.pcs().as_ptr(), same_pc.as_slice().as_ptr());
@@ -136,7 +150,7 @@ fn combine_prepays_old_and_new_peak_and_keeps_refused_checkpoints() {
     let expected = original.try_reserve_bytes(wanted).unwrap_err();
     let refusal = a.try_combine(&b).unwrap_err();
     assert!(
-        matches!(refusal, VMError::AllocationDeferred(__actual_error_field) if __actual_error_field == (expected))
+        matches!(refusal, VMError::Deferred(VmDeferral::AllocationDeferred(__actual_error_field)) if __actual_error_field == (expected))
     );
     assert_eq!(original.reserved_bytes(), before);
     assert!(Owner::ptr_eq(&a.0, &checkpoint.0));
@@ -153,7 +167,10 @@ fn combine_prepays_old_and_new_peak_and_keeps_refused_checkpoints() {
     assert!(combined.delta(1).unwrap().changes.is_empty());
     assert_eq!(combined.delta(2).unwrap().changes[7], (7, 40, true));
     assert_eq!(combined.delta(3).unwrap().changes[6], (7, 41, false));
-    assert_eq!(combined.0.changes.capacity(), 1022);
+    assert_eq!(
+        combined.0.changes.capacity(),
+        4 * crate::parallel::REGISTER_COUNT - 2
+    );
     drop((a, b));
     assert_eq!(original.reserved_bytes(), wanted + demand(&checkpoint));
     assert_eq!(checkpoint.delta_len(), 2);
@@ -172,7 +189,9 @@ fn foreign_empty_and_standalone_owners_never_substitute_for_original_credit() {
     let foreign_delta = DeltaTraceLog::new(Some(&foreign));
     assert!(matches!(
         RuntimeTraceCapture::try_capture(&pcs, &foreign_delta).unwrap_err(),
-        VMError::ExecutionDeferred(ExecutionDeferral::TraceOwnerUnavailable)
+        VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ExecutionDeferral::TraceOwnerUnavailable
+        ))
     ));
     assert_eq!(
         (original.reserved_bytes(), foreign.reserved_bytes()),
@@ -186,15 +205,21 @@ fn foreign_empty_and_standalone_owners_never_substitute_for_original_credit() {
     let before = (original.reserved_bytes(), foreign.reserved_bytes());
     assert!(matches!(
         a.try_combine(&b).unwrap_err(),
-        VMError::ExecutionDeferred(ExecutionDeferral::TraceOwnerUnavailable)
+        VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ExecutionDeferral::TraceOwnerUnavailable
+        ))
     ));
     assert!(matches!(
         a.try_combine(&local).unwrap_err(),
-        VMError::ExecutionDeferred(ExecutionDeferral::TraceOwnerUnavailable)
+        VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ExecutionDeferral::TraceOwnerUnavailable
+        ))
     ));
     assert!(matches!(
         local.try_combine(&a).unwrap_err(),
-        VMError::ExecutionDeferred(ExecutionDeferral::TraceOwnerUnavailable)
+        VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ExecutionDeferral::TraceOwnerUnavailable
+        ))
     ));
     assert_eq!(
         (original.reserved_bytes(), foreign.reserved_bytes()),
@@ -203,9 +228,9 @@ fn foreign_empty_and_standalone_owners_never_substitute_for_original_credit() {
     original.set_limit_bytes(0);
     assert!(matches!(
         a.try_combine(&a),
-        Err(VMError::AllocationDeferred(
+        Err(VMError::Deferred(VmDeferral::AllocationDeferred(
             AllocationRefusal::ExceedsLimit { .. }
-        ))
+        )))
     ));
     assert_eq!(original.reserved_bytes(), before.0);
     drop((a, b, local));
@@ -223,14 +248,18 @@ fn partial_allocator_refusal_and_private_copy_unwind_keep_sources_and_credit() {
     REFUSE_SHELL.set(true);
     assert!(matches!(
         RuntimeTraceCapture::try_capture(&pcs, &delta).unwrap_err(),
-        VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable)
+        VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ExecutionDeferral::AllocationUnavailable
+        ))
     ));
     assert_eq!(original.reserved_bytes(), before);
     for stage in 1..=3 {
         REFUSE_ALLOCATION.set(stage);
         assert!(matches!(
             RuntimeTraceCapture::try_capture(&pcs, &delta).unwrap_err(),
-            VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable)
+            VMError::Deferred(VmDeferral::ExecutionDeferred(
+                ExecutionDeferral::AllocationUnavailable
+            ))
         ));
         assert_eq!(original.reserved_bytes(), before);
     }
@@ -250,9 +279,9 @@ fn partial_allocator_refusal_and_private_copy_unwind_keep_sources_and_credit() {
     REFUSE_ALLOCATION.set(3);
     assert!(matches!(
         capture.try_combine(&capture),
-        Err(VMError::ExecutionDeferred(
+        Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
             ExecutionDeferral::AllocationUnavailable
-        ))
+        )))
     ));
     assert_eq!(original.reserved_bytes(), retained);
     assert_eq!(capture.delta(1).unwrap().changes[6], (7, 13, false));
@@ -267,20 +296,25 @@ fn capture_retains_unobserved_capacity_without_consuming_source_batch() {
     let mut delta = DeltaTraceLog::new(Some(&original));
     original.with_deferred_refund_notifications(|scope| {
         pcs.prepare(19, Some(scope)).unwrap();
-        delta.prepare_batch(3, 256, 1, Some(scope)).unwrap();
+        delta
+            .prepare_batch(3, crate::parallel::REGISTER_COUNT, 1, Some(scope))
+            .unwrap();
     });
     let capture = RuntimeTraceCapture::try_capture(&pcs, &delta).unwrap();
     assert!(capture.pcs().is_empty());
     assert_eq!(capture.delta_len(), 0);
     assert_eq!(capture.0.pcs.capacity(), 19);
     assert_eq!(capture.0.rows.capacity(), 4);
-    assert_eq!(capture.0.changes.capacity(), 258);
+    assert_eq!(
+        capture.0.changes.capacity(),
+        crate::parallel::REGISTER_COUNT + 2
+    );
     original.set_limit_bytes(0);
-    let mut registers = [0; 256];
+    let mut registers = [0; crate::parallel::REGISTER_COUNT];
     for pc in [4, 8, 12] {
         registers[7] = pc;
         pcs.record_reserved(pc);
-        delta.record_reserved(pc, registers, [false; 256]);
+        delta.record_reserved(pc, registers, [false; crate::parallel::REGISTER_COUNT]);
     }
     assert_eq!(delta.len(), 3);
     assert_eq!(capture.delta_len(), 0);
@@ -323,9 +357,9 @@ fn checked_public_layout_overflow_is_not_allocator_fallback() {
     ] {
         assert!(matches!(
             geometry.plan(),
-            Err(VMError::AllocationDeferred(
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(
                 AllocationRefusal::DemandOverflow
-            ))
+            )))
         ));
     }
 }
@@ -378,8 +412,8 @@ fn actual_capture_destructor_erases_logical_descriptor_fields() {
         drop((pcs, delta));
         let entries = capture.0.rows.as_slice();
         let base = entries.as_ptr().cast::<u8>();
-        // All selected fields are nonzero: observed PC, physical start 256,
-        // and the private logical count 255.
+        // All selected fields are nonzero: observed PC, physical start
+        // REGISTER_COUNT, and the private logical count REGISTER_COUNT - 1.
         let entry = &entries[1];
         let spans = [
             ((&entry.pc as *const u64).cast::<u8>(), size_of::<u64>()),

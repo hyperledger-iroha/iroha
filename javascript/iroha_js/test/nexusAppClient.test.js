@@ -55,6 +55,44 @@ const fixtureFinalized = finalizeBrowserSignedTransaction(
 );
 const fixtureSignedTransaction = fixtureFinalized.signedTransaction;
 const fixtureSignedTransactionHashHex = fixtureFinalized.hashHex;
+test("ML-DSA account defaults and wallet transfers match the Rust signed transaction", async () => {
+  const vector = JSON.parse(readFileSync(new URL("../../../fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json", import.meta.url)));
+  const input = vector.transfer_input;
+  const networkId = NetworkId.parse(input.network_id);
+  const networkPrefix = input.account_chain_discriminant;
+  const signingPublicKey = Buffer.from(vector.connect.approval_frame.signing_public_key_hex, "hex");
+  const signature = Buffer.from(vector.expected.wallet_signature_hex, "hex");
+  const payloadBytes = Buffer.from(vector.expected.payload_bytes_hex, "hex");
+  const signedTransaction = Buffer.from(vector.expected.signed_transaction_versioned_hex, "hex");
+  assert.equal(AccountAddress.fromAccount({ publicKey: signingPublicKey }).toI105(networkPrefix), input.authority);
+  const signable = { networkId, networkPrefix, authority: input.authority, signingPublicKey,
+    payloadBytes, payloadHashHex: vector.expected.payload_hash_hex, signatureAlgorithm: "ml-dsa" };
+  const client = new NexusAppClient({
+    networkId, chainDiscriminant: networkPrefix, authority: input.authority,
+    connectTransport: { requestSignature: () => ({ algorithm: "ml-dsa", signature }) },
+    toriiClient: { async submitTransaction(bytes) { assert.deepEqual(Buffer.from(bytes), signedTransaction); return { accepted: true }; } },
+  });
+  const draft = client.buildTransferDraft({
+    authority: input.authority,
+    sourceAssetHoldingId: input.source_asset_id,
+    destinationAccountId: input.destination_account_id,
+    quantity: input.quantity,
+    creationTimeMs: input.creation_time_ms,
+    ttlMs: input.ttl_ms,
+    nonce: input.nonce,
+    metadata: input.metadata,
+    feePayment: { payer: input.fee_payment.payer, chargeLimits: input.fee_payment.value.charge_limits, gasLimit: input.fee_payment.value.gas_limit },
+  });
+  assert.deepEqual(draft.signable.payloadBytes, payloadBytes);
+  assert.equal(draft.signable.signatureAlgorithm, "ml-dsa");
+  const walletReply = await client.requestSignature({ sid: "transfer", approvedAccount: input.authority, signingPublicKey }, signable);
+  const receipt = await client.finalizeAndSubmit(signable, walletReply, { wait: false });
+  assert.deepEqual(receipt.signedTransaction, signedTransaction);
+  assert.equal(receipt.signedTransactionHashHex, vector.expected.signed_transaction_hash_hex);
+  await assert.rejects(client.finalizeAndSubmit(signable, { algorithm: "ed25519", signature }, { wait: false }),
+    error => error.code === "unsupported_signature_algorithm");
+});
+
 const unsupportedSignatureAlgorithms = [
   "secp256k1",
   "",
@@ -690,28 +728,33 @@ test("NexusAppClient runs connect approval, wallet signature, finalize, submit, 
 });
 
 test("NexusAppClient accepts the complete default browser Connect approval proof", async () => {
-  const walletPublicKey = new Uint8Array(32).fill(0xa5);
+  const walletCiphertext = new Uint8Array(1088).fill(0xa5);
   const approvalSignature = new Uint8Array(64).fill(0x5a);
   const appSession = {
     waitForApproval() {
       return {
         accountId: fixture.transfer_input.authority,
+        networkId: fixtureNetworkId,
         signingPublicKey: Uint8Array.from(fixturePublicKey),
-        walletPublicKey,
+        walletCiphertext,
         signature: approvalSignature,
       };
     },
   };
-  const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
-
-  const approval = await client.awaitApproval({
-    sid: "sid-browser-proof",
-    appSession,
+  const detachedSession = { sid: "sid-browser-proof", appSession };
+  const clientWithoutNetwork = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+  await assert.rejects(clientWithoutNetwork.awaitApproval(detachedSession), {
+    code: "invalid_wallet_approval",
   });
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    networkId: fixtureNetworkId,
+  });
+  const approval = await client.awaitApproval(detachedSession);
 
   assert.equal(approval.accountId, fixture.transfer_input.authority);
   assert.deepEqual(approval.signingPublicKey, fixturePublicKey);
-  assert.notDeepEqual(approval.signingPublicKey, walletPublicKey);
+  assert.notDeepEqual(approval.signingPublicKey, walletCiphertext);
   assert.equal(approval.session.appSession, appSession);
   assert.equal(approval.session.approvedAccountId, fixture.transfer_input.authority);
   assert.deepEqual(approval.session.signingPublicKey, fixturePublicKey);
@@ -720,29 +763,36 @@ test("NexusAppClient accepts the complete default browser Connect approval proof
 test("NexusAppClient keeps browser approval proofs strict and transport-local", async () => {
   const validProof = {
     accountId: fixture.transfer_input.authority,
+    networkId: fixtureNetworkId,
     signingPublicKey: Uint8Array.from(fixturePublicKey),
-    walletPublicKey: new Uint8Array(32).fill(0xa5),
+    walletCiphertext: new Uint8Array(1088).fill(0xa5),
     signature: new Uint8Array(64).fill(0x5a),
   };
   const missingWalletKey = { ...validProof };
-  delete missingWalletKey.walletPublicKey;
+  delete missingWalletKey.walletCiphertext;
   const missingSigningKey = { ...validProof };
   delete missingSigningKey.signingPublicKey;
   const missingSignature = { ...validProof };
   delete missingSignature.signature;
+  const missingNetwork = { ...validProof };
+  delete missingNetwork.networkId;
   const malformedProofs = [
+    missingNetwork,
+    { ...validProof, networkId: fixtureNetworkId.literal },
+    { ...validProof, networkId: NetworkId.fromBytes(new Uint8Array(32).fill(3)) },
+    { ...validProof, nativeIdentity: {} },
     missingSigningKey,
     { ...validProof, signingPublicKey: new Uint8Array(31) },
     { ...validProof, signingPublicKey: Buffer.alloc(32) },
     missingWalletKey,
-    { ...validProof, walletPublicKey: new Uint8Array(31) },
-    { ...validProof, walletPublicKey: new Uint8Array(33) },
-    { ...validProof, walletPublicKey: Buffer.alloc(32) },
-    { ...validProof, walletPublicKey: new ArrayBuffer(32) },
-    { ...validProof, walletPublicKey: new DataView(new ArrayBuffer(32)) },
-    { ...validProof, walletPublicKey: new Uint16Array(16) },
-    { ...validProof, walletPublicKey: new Array(32).fill(0) },
-    { ...validProof, walletPublicKey: "00".repeat(32) },
+    { ...validProof, walletCiphertext: new Uint8Array(1087) },
+    { ...validProof, walletCiphertext: new Uint8Array(1089) },
+    { ...validProof, walletCiphertext: Buffer.alloc(1088) },
+    { ...validProof, walletCiphertext: new ArrayBuffer(1088) },
+    { ...validProof, walletCiphertext: new DataView(new ArrayBuffer(1088)) },
+    { ...validProof, walletCiphertext: new Uint16Array(544) },
+    { ...validProof, walletCiphertext: new Array(1088).fill(0) },
+    { ...validProof, walletCiphertext: "00".repeat(1088) },
     missingSignature,
     { ...validProof, signature: new Uint8Array(63) },
     { ...validProof, signature: new Uint8Array(65) },
@@ -753,13 +803,13 @@ test("NexusAppClient keeps browser approval proofs strict and transport-local", 
   if (typeof SharedArrayBuffer !== "undefined") {
     malformedProofs.push({
       ...validProof,
-      walletPublicKey: new Uint8Array(new SharedArrayBuffer(32)),
+      walletCiphertext: new Uint8Array(new SharedArrayBuffer(1088)),
     });
   }
   const revoked = Proxy.revocable(validProof, {});
   revoked.revoke();
   for (const [index, proof] of malformedProofs.entries()) {
-    const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+    const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant, networkId: fixtureNetworkId });
     await assert.rejects(
       () =>
         client.awaitApproval({
@@ -795,11 +845,11 @@ test("NexusAppClient keeps browser approval proofs strict and transport-local", 
     signingPublicKey: validProof.signingPublicKey,
     signature: validProof.signature,
   };
-  Object.defineProperty(accessorProof, "walletPublicKey", {
+  Object.defineProperty(accessorProof, "walletCiphertext", {
     enumerable: true,
     get() {
       accessorGets += 1;
-      return validProof.walletPublicKey;
+      return validProof.walletCiphertext;
     },
   });
   await assert.rejects(
@@ -1486,10 +1536,10 @@ test("NexusAppClient snapshots signature descriptors and rejects ambiguous alias
   assert.equal(accessorReads, 0);
 });
 
-test("NexusAppClient rejects non-Ed25519 wallet signatures", async () => {
+test("NexusAppClient rejects wallet signature labels that disagree with an Ed25519 controller", async () => {
   const client = new NexusAppClient({
     chainDiscriminant: fixtureChainDiscriminant,
-    signingPublicKey: Buffer.alloc(32, 1),
+    signingPublicKey: fixturePublicKey,
     transactionCodec: {
       finalizeSignedTransaction() {
         throw new Error("should not finalize");
@@ -1505,14 +1555,7 @@ test("NexusAppClient rejects non-Ed25519 wallet signatures", async () => {
     await assert.rejects(
       () =>
         client.finalizeAndSubmit(
-          {
-            networkId: fixtureNetworkId,
-            payloadBytes: Buffer.from("payload"),
-            payloadHashHex: nexusPayloadHashHex(Buffer.from("payload")),
-            authority: fixtureAuthority,
-            signingPublicKey: Buffer.alloc(32, 1),
-            signatureAlgorithm: "ed25519",
-          },
+          fixtureSignable({ signatureAlgorithm: "ed25519" }),
           { algorithm, signature: Buffer.alloc(64) },
           { wait: false },
         ),
@@ -1525,14 +1568,7 @@ test("NexusAppClient rejects non-Ed25519 wallet signatures", async () => {
     await assert.rejects(
       () =>
         client.finalizeAndSubmit(
-          {
-            networkId: fixtureNetworkId,
-            payloadBytes: Buffer.from("payload"),
-            payloadHashHex: nexusPayloadHashHex(Buffer.from("payload")),
-            authority: fixtureAuthority,
-            signingPublicKey: Buffer.alloc(32, 1),
-            signatureAlgorithm: algorithm,
-          },
+          fixtureSignable({ signatureAlgorithm: algorithm }),
           { algorithm: "ed25519", signature: Buffer.alloc(64) },
           { wait: false },
         ),
@@ -1543,52 +1579,15 @@ test("NexusAppClient rejects non-Ed25519 wallet signatures", async () => {
   }
 });
 
-test("NexusAppClient accepts exact numeric and string Ed25519 signature algorithm tags", async () => {
-  const payload = fixturePayloadBytes;
-  const signedTransaction = fixtureSignedTransaction;
-  const hashHex = fixtureSignedTransactionHashHex;
-  const finalized = [];
-  const submitted = [];
-  const client = new NexusAppClient({
-    chainDiscriminant: fixtureChainDiscriminant,
-    networkId: fixtureNetworkId,
-    authority: fixture.transfer_input.authority,
-    signingPublicKey: fixturePublicKey,
-    transactionCodec: {
-      buildTransferPayload() {
-        return payload;
-      },
-      finalizeSignedTransaction(signable, signature, signingPublicKey) {
-        finalized.push({ signable, signature, signingPublicKey });
-        return { signedTransaction, hashHex };
-      },
-    },
-    toriiClient: {
-      async submitTransaction(transaction) {
-        submitted.push(Buffer.from(transaction));
-        return { accepted: true };
-      },
-    },
-  });
-
-  const receipt = await client.finalizeAndSubmit(
-    {
-      networkId: fixtureNetworkId,
-      networkPrefix: fixtureChainDiscriminant,
-      payloadBytes: payload,
-      payloadHashHex: nexusPayloadHashHex(payload),
-      authority: fixture.transfer_input.authority,
-      signingPublicKey: fixturePublicKey,
-      signatureAlgorithm: "0",
-    },
-    { algorithm: 0, signature: fixtureWalletSignature },
-    { wait: false },
-  );
-
-  assert.deepEqual(receipt.signedTransaction, signedTransaction);
-  assert.equal(receipt.signedTransactionHashHex, hashHex);
-  assert.equal(finalized[0].signature.algorithm, "ed25519");
-  assert.deepEqual(submitted, [signedTransaction]);
+test("NexusAppClient rejects numeric algorithm labels", async () => {
+  const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant, networkId: fixtureNetworkId });
+  for (const label of [0, "0"]) {
+    await assert.rejects(client.finalizeAndSubmit({
+      networkId: fixtureNetworkId, networkPrefix: fixtureChainDiscriminant,
+      payloadBytes: fixturePayloadBytes, payloadHashHex: fixture.expected.payload_hash_hex,
+      authority: fixtureAuthority, signingPublicKey: fixturePublicKey, signatureAlgorithm: label,
+    }, { algorithm: label, signature: fixtureWalletSignature }), error => error.code === "unsupported_signature_algorithm");
+  }
 });
 
 test("NexusAppClient rejects missing and malformed approval accounts", async () => {
@@ -1732,15 +1731,7 @@ test("NexusAppClient rejects invalid signature lengths", async () => {
   await assert.rejects(
     () =>
       client.finalizeAndSubmit(
-        {
-          networkId: fixtureNetworkId,
-          networkPrefix: fixtureChainDiscriminant,
-          payloadBytes: Buffer.from("payload"),
-          payloadHashHex: nexusPayloadHashHex(Buffer.from("payload")),
-          authority: fixtureAuthority,
-          signingPublicKey: Buffer.alloc(32, 1),
-          signatureAlgorithm: "ed25519",
-        },
+        fixtureSignable(),
         { algorithm: "ed25519", signature: Buffer.alloc(63) },
         { wait: false },
       ),
@@ -1751,15 +1742,7 @@ test("NexusAppClient rejects invalid signature lengths", async () => {
   await assert.rejects(
     () =>
       client.finalizeAndSubmit(
-        {
-          networkId: fixtureNetworkId,
-          networkPrefix: fixtureChainDiscriminant,
-          payloadBytes: fixturePayloadBytes,
-          payloadHashHex: nexusPayloadHashHex(fixturePayloadBytes),
-          authority: fixture.transfer_input.authority,
-          signingPublicKey: fixturePublicKey,
-          signatureAlgorithm: "ed25519",
-        },
+        fixtureSignable(),
         { algorithm: "ed25519", signature: Buffer.alloc(64, 7) },
         { wait: false },
       ),
@@ -2737,7 +2720,7 @@ test("NexusAppClient rejects a delegated waiter that returns before Applied", as
   );
 });
 
-test("NexusAppClient rejects valid multisig and non-Ed25519 approval accounts", async () => {
+test("NexusAppClient requires a single controller and accepts a secp256k1 approval account", async () => {
   const vectors = JSON.parse(
     readFileSync(new URL("../../../fixtures/account/address_vectors.json", import.meta.url), "utf8"),
   );
@@ -2774,15 +2757,14 @@ test("NexusAppClient rejects valid multisig and non-Ed25519 approval accounts", 
         },
       },
     });
-    await assert.rejects(
-      () => client.awaitApproval({ sid: "controller-variants" }),
-      (error) => {
-        assert.ok(error instanceof NexusAppError, kind);
-        assert.equal(error.code, "missing_signing_public_key", kind);
-        assert.equal(error.message, "approved account must be a canonical single-key Ed25519 I105 account", kind);
-        return true;
-      },
-    );
+    if (kind === "multisig") {
+      await assert.rejects(() => client.awaitApproval({ sid: "controller-variants" }),
+        error => error instanceof NexusAppError && error.code === "missing_signing_public_key");
+    } else {
+      const approved = await client.awaitApproval({ sid: "controller-variants" });
+      assert.equal(approved.accountId, accountId);
+      assert.deepEqual(approved.signingPublicKey, Buffer.from(address.controllerInfo().publicKey));
+    }
     assert.equal(approvalCalls, 1, kind);
   }
 });

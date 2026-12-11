@@ -24,9 +24,9 @@ What this tool does:
   - the tracked Lattice Estimator record
     (specs/fhe_bgv_lattice_estimator_output.txt) was printed by the code
     scripts/fhe_bgv_lattice_estimator.sage now holds, at the commit it pins,
-    for exactly the moduli, dimensions and distributions of this model, with
-    a passing self-check; and `security_estimate` of the summary is the
-    restatement of that record;
+    for exactly the moduli, dimensions, sample counts and distributions of
+    this model, with a passing self-check; and `security_estimate` of the
+    summary is the restatement of that record;
   - the tables the specifications embed and the view that a Rust test reads
     (crates/iroha_fhe/tests/vectors/bgv_cost_model_v1.txt) are the renderings
     of the summary.
@@ -380,7 +380,13 @@ class Profile:
         return 32 + 8 * 2 * (self.top + 1) * self.degree
 
     def switching_key_bytes(self) -> int:
-        return 37 + 8 * self.digit_count() * 2 * (self.top + 1 + len(self.special)) * self.degree
+        """Canonical switching key: every main and special limb has its public packed width."""
+        polynomial = sum((self.degree * q.bit_length() + 7) // 8 for q in self.main + self.special)
+        return 37 + 2 * self.digit_count() * polynomial
+
+    def switching_key_residue_bytes(self) -> int:
+        """Resident evaluation-form residue payload of one switching key."""
+        return 8 * self.digit_count() * 2 * (self.top + 1 + len(self.special)) * self.degree
 
     def evaluation_key_bytes(self, galois_keys: int) -> int:
         return (galois_keys + 1) * self.switching_key_bytes()
@@ -1215,9 +1221,8 @@ ESTIMATOR_ATTACK_NAMES = {
     "arora-gb": "Arora-GB with guessing",
     "bkw": "coded BKW",
 }
-# The design target of task C.3: classical bits under the reduction cost model its design memo names.
+# C.3 requires this floor under every model in ESTIMATOR_CLASSICAL_MODELS.
 DESIGN_TARGET_BITS = 128
-DESIGN_TARGET_MODEL = "BDGL16"
 _PROPOSAL_NAME = re.compile(r"^bgv\.derive\.n(\d+)\.t(\d+)\.q(\d+)x(\d+)\.p(\d+)x(\d+)$")
 
 
@@ -1256,14 +1261,42 @@ def read_estimator_record(text: str) -> dict:
     """The JSON lines of an estimator output record, by kind, in file order.
 
     `invocations` pairs each RUN line with the END line that follows it, or
-    with None when the invocation was cut off before it printed one.
+    with None when the invocation was cut off before it printed one. Repeated
+    identities across invocations are retries; a single invocation cannot
+    redefine an instance or report the same attack twice.
     """
     record: dict = {"RUN": [], "INSTANCE": [], "RESULT": [], "SELFCHECK": [], "END": [], "invocations": []}
+    invocation_identities = set()
+    instances: dict = {}
+    invocation_open = False
     for line in text.splitlines():
         kind, _, body = line.partition(" ")
         if kind not in ("RUN", "INSTANCE", "RESULT", "SELFCHECK", "END"):
             continue
         item = json.loads(body)
+        if not isinstance(item, dict):
+            raise ValueError(f"{kind} is not an object")
+        if kind == "RUN":
+            invocation_identities.clear()
+            invocation_open = True
+        else:
+            if not invocation_open:
+                raise ValueError(f"{kind} is outside an open invocation")
+            if kind == "END":
+                invocation_open = False
+        if kind in ("INSTANCE", "RESULT"):
+            fields = ("profile", "instance") if kind == "INSTANCE" else ("profile", "instance", "model", "attack")
+            identity = tuple(item.get(field) for field in fields)
+            if not all(isinstance(value, str) for value in identity):
+                raise ValueError(f"{kind} has a malformed identity")
+            key = (kind, identity)
+            if key in invocation_identities:
+                raise ValueError(f"duplicate {kind} in one invocation: {'/'.join(identity)}")
+            invocation_identities.add(key)
+            if kind == "INSTANCE":
+                previous = instances.setdefault(identity, item)
+                if previous != item:
+                    raise ValueError(f"conflicting INSTANCE across invocations: {'/'.join(identity)}")
         record[kind].append(item)
         if kind == "RUN":
             record["invocations"].append([item, None])
@@ -1273,24 +1306,30 @@ def read_estimator_record(text: str) -> dict:
 
 
 def estimator_results(record: dict) -> dict:
-    """(profile, instance, model, attack) -> the RESULT to report: the last finished one, else the last."""
+    """Keep the cheapest completed attempt per attack or its last failure if none completed."""
     chosen: dict = {}
     for result in record["RESULT"]:
         key = (result["profile"], result["instance"], result["model"], result["attack"])
-        if result["status"] == "ok" or chosen.get(key, {}).get("status") != "ok":
-            chosen[key] = result
+        previous = chosen.get(key)
+        if previous and previous["status"] == "ok":
+            if result["status"] != "ok" or result["log2_rop"] == "oo":
+                continue
+            if previous["log2_rop"] != "oo" and previous["log2_rop"] <= result["log2_rop"]:
+                continue
+        chosen[key] = result
     return chosen
 
 
-def estimator_record_problems(root: Path) -> list:
-    """Defects of the tracked estimator record against the script that produced it and against this model."""
-    path = root / ESTIMATOR_OUTPUT
-    if not path.is_file():
-        return [f"{ESTIMATOR_OUTPUT} is missing"]
-    try:
-        record = read_estimator_record(path.read_text())
-    except ValueError as error:
-        return [f"{ESTIMATOR_OUTPUT}: {error}"]
+def estimator_record_problems(root: Path, record: Optional[dict] = None) -> list:
+    """Defects of the tracked record or an already-read snapshot against the script and model."""
+    if record is None:
+        path = root / ESTIMATOR_OUTPUT
+        if not path.is_file():
+            return [f"{ESTIMATOR_OUTPUT} is missing"]
+        try:
+            record = read_estimator_record(path.read_text())
+        except ValueError as error:
+            return [f"{ESTIMATOR_OUTPUT}: {error}"]
     problems = []
     facts = estimator_script_facts(root)
     if not record["RUN"]:
@@ -1317,7 +1356,15 @@ def estimator_record_problems(root: Path) -> list:
             problems.append(f"{ESTIMATOR_OUTPUT}: instance {label} is not one this model knows")
             continue
         p = profile(str(name), shape)
-        modulus = p.modulus(p.top) * (p.special_product if instance["modulus"] == "QP" else 1)
+        # The instance identity determines the threat being estimated. Do not let
+        # the record replace unlimited switching-key samples with one key, or
+        # replace QP by Q while keeping the stronger instance's name.
+        modulus_kind, samples = instance["instance"].split(":")
+        if instance.get("modulus") != modulus_kind or instance.get("samples") != samples:
+            problems.append(f"{ESTIMATOR_OUTPUT}: the modulus kind or sample count of {label} differs from its identity")
+        if instance.get("plaintext_modulus") != p.t:
+            problems.append(f"{ESTIMATOR_OUTPUT}: the plaintext modulus of {label} differs from this model")
+        modulus = p.modulus(p.top) * (p.special_product if modulus_kind == "QP" else 1)
         if instance.get("q") != str(modulus) or instance.get("n") != p.degree:
             problems.append(f"{ESTIMATOR_OUTPUT}: the modulus or the dimension of {label} differs from this model")
         if instance.get("error") != f"centered binomial, eta = {ERROR_ETA}":
@@ -1335,10 +1382,25 @@ def estimator_record_problems(root: Path) -> list:
         key = (result.get("profile"), result.get("instance"))
         if key not in seen or result.get("model") not in models or result.get("attack") not in attacks:
             problems.append(f"{ESTIMATOR_OUTPUT}: a RESULT names an unknown instance, cost model or attack")
-        elif result.get("status") == "ok" and not (
-            result.get("log2_rop") == "oo" or isinstance(result.get("log2_rop"), (int, float))
+        elif result.get("status") not in ("ok", "timeout", "memory_limit", "error", "stopped", "not_started"):
+            problems.append(f"{ESTIMATOR_OUTPUT}: a RESULT has an unknown status")
+        elif result["status"] == "ok":
+            cost = result.get("log2_rop")
+            if cost != "oo" and not (
+                (type(cost) is int or (type(cost) is float and math.isfinite(cost)))
+                and cost >= 0
+            ):
+                problems.append(f"{ESTIMATOR_OUTPUT}: a finished RESULT has no valid cost")
+            if not isinstance(result.get("cost"), dict):
+                problems.append(f"{ESTIMATOR_OUTPUT}: a finished RESULT has no cost dictionary")
+        elif not isinstance(result.get("message"), str) or not result["message"]:
+            problems.append(f"{ESTIMATOR_OUTPUT}: an unfinished RESULT has no reason")
+        seconds = result.get("seconds")
+        if not (
+            (type(seconds) is int or (type(seconds) is float and math.isfinite(seconds)))
+            and seconds >= 0
         ):
-            problems.append(f"{ESTIMATOR_OUTPUT}: a finished RESULT has no cost")
+            problems.append(f"{ESTIMATOR_OUTPUT}: a RESULT has no valid elapsed time")
     return problems
 
 
@@ -1432,6 +1494,17 @@ def _verdict_block(instances: dict) -> dict:
     return out
 
 
+def _classical_screen(verdicts: dict) -> str:
+    """Decide the estimator screen across all required classical attacks and exposures."""
+    classical = [verdicts[model] for model in ESTIMATOR_CLASSICAL_MODELS]
+    if any(v.get("meets_design_target_on_the_attacks_with_a_cost") is False for v in classical):
+        return "rejected"
+    if any(v["attacks_without_a_cost"] for v in classical):
+        return "inconclusive"
+    # All required attacks completed. An infinite cost also clears the floor.
+    return "meets_floor"
+
+
 def _sanity_comparison(p: Profile, instances: dict) -> dict:
     """The core-SVP sanity numbers of this script beside the estimator's primal uSVP on Q*P with m = n."""
     sanity = security_sanity(p)
@@ -1467,6 +1540,7 @@ def _estimated_profile_block(results: dict, name: str, shape: tuple) -> dict:
     p = profile(name, shape)
     instances = {instance: _instance_block(results, name, instance, p) for instance in ESTIMATOR_INSTANCES}
     keys = p.digit_count() * (1 + p.broadcast_steps())
+    verdicts = _verdict_block(instances)
     return {
         "lwe_dimension": number(p.degree, "count", "parameter"),
         "published_samples": {
@@ -1475,7 +1549,8 @@ def _estimated_profile_block(results: dict, name: str, shape: tuple) -> dict:
             "relinearization_and_broadcast_galois_keys_modulo_QP": projection(keys * p.degree, "count"),
         },
         "instances": instances,
-        "verdict": _verdict_block(instances),
+        "verdict": verdicts,
+        "classical_screen": _classical_screen(verdicts),
         "core_svp_sanity_comparison": _sanity_comparison(p, instances),
     }
 
@@ -1540,7 +1615,7 @@ def _proposals_block(results: dict, profiles: dict) -> dict:
             passing = [count for count, verdict_ in meets.items() if verdict_ is True]
             if passing:
                 best = max(passing)
-                entry["longest_chain_meeting_the_target_at_the_same_ring_degree"] = {
+                entry["longest_chain_clearing_this_model_on_completed_attacks_at_the_same_degree"] = {
                     "main_primes": estimated(best, "count"),
                     "shape": next(
                         other
@@ -1557,7 +1632,7 @@ def _proposals_block(results: dict, profiles: dict) -> dict:
                 and block["verdict"][model].get("meets_design_target_on_the_attacks_with_a_cost") is True
             ]
             if larger:
-                entry["same_chain_at_a_larger_ring_degree_meeting_the_target"] = sorted(
+                entry["larger_degree_clearing_this_model_on_completed_attacks"] = sorted(
                     larger, key=lambda other: proposal_shape(other)[0]
                 )[0]
             shortfalls[model] = entry
@@ -1573,12 +1648,15 @@ def _proposals_block(results: dict, profiles: dict) -> dict:
 
 
 def estimator_block(root: Path) -> dict:
-    """`security_estimate.lattice_estimator`: the tracked output record of the estimator script, restated."""
+    """Restate one validated snapshot of the estimator record; malformed evidence raises ValueError."""
     path = root / ESTIMATOR_OUTPUT
     if not path.is_file():
         return {"status": "not_run", "reason": f"{ESTIMATOR_OUTPUT} is missing", "script": ESTIMATOR_SCRIPT}
     raw = path.read_bytes()
     record = read_estimator_record(raw.decode("utf-8"))
+    problems = estimator_record_problems(root, record)
+    if problems:
+        raise ValueError("; ".join(problems))
     results = estimator_results(record)
     profiles = {
         name: dict(_estimated_profile_block(results, name, shape), role=role)
@@ -1641,11 +1719,27 @@ def estimator_block(root: Path) -> dict:
         },
         "design_target": {
             "classical_bits": number(DESIGN_TARGET_BITS, "bits", "parameter"),
-            "cost_model": DESIGN_TARGET_MODEL,
-            "source": (
-                "the task C.3 design memo: at least 128 classical bits under BDGL16 reduction costs, quantum"
-                " costs reported separately; the verdict under ADPS16 (core-SVP) is reported beside it"
+            "required_cost_models": list(ESTIMATOR_CLASSICAL_MODELS),
+            "required_instances": list(ESTIMATOR_INSTANCES),
+            "required_lattice_attacks": list(ESTIMATOR_LATTICE_ATTACKS),
+            "required_model_free_attacks": list(ESTIMATOR_MODEL_FREE_ATTACKS),
+            "outcomes": {
+                "rejected": "At least one completed classical attack falls below the floor.",
+                "inconclusive": "No completed classical attack falls below the floor and required costs are missing.",
+                "meets_floor": "Every required classical attack completed and all costs reach the floor.",
+            },
+            "rationale": (
+                "Iroha retains the BDGL16 model used in the March 2024 Security Guidelines for Implementing"
+                " Homomorphic Encryption draft, sections 3.2–3.4, and additionally requires classical ADPS16"
+                " as a conservative margin. Quantum costs are reported separately."
             ),
+            "draft_source": "https://eprint.iacr.org/2024/463",
+            "review_cross_check": {
+                "cost_model": "MATZOV",
+                "source": "https://doi.org/10.62056/anxra69p1",
+                "status": "The published guidelines use MATZOV in section 4.3. The pinned record lacks"
+                " that model. External review must cross-check the actual candidate.",
+            },
         },
         "not_covered": [
             "the ring structure: the estimate is for plain LWE of the same dimension",
@@ -2003,7 +2097,7 @@ def derived_blocks(runs: list) -> dict:
         _, name, shape = RUN_CONFIGS[config]
         p = profile(name, shape)
         plan = cached_plan(shape, instruction_profile(name))
-        keys = p.evaluation_key_bytes(p.broadcast_steps())
+        keys = (p.broadcast_steps() + 1) * p.switching_key_residue_bytes()
         projected = keys + plan["peak_working_bytes"]
         peak_rss = run["process"]["peak_rss_bytes"]["value"]
         tape_ns = run["tape"]["wall_ns"]["value"]
@@ -2019,7 +2113,7 @@ def derived_blocks(runs: list) -> dict:
             ),
             "memory": {
                 "peak_rss_bytes": measured(peak_rss, "bytes"),
-                "projected_evaluation_keys_bytes": projection(keys, "bytes"),
+                "projected_evaluation_keys_bytes": projection(keys, "bytes", basis="resident evaluation-form residue payload"),
                 "projected_peak_working_bytes": projection(plan["peak_working_bytes"], "bytes"),
                 "projected_total_bytes": projection(projected, "bytes"),
                 "measured_over_projected_permille": projection(
@@ -2539,7 +2633,7 @@ def summary_frame(runs: list, host: dict, root: Path = ROOT) -> dict:
             "The sixteen pinned October5 harness manifests listed in ARCHIVED_WORD_FRAME_RUNS recorded"
             " the retired u64-residue byte layout. Their runs[*].sizes and measured encoding comparison"
             " remain historical values tied to the recorded source/artifact; current candidate and"
-            " measured-profile size projections use the sole prime-width packed ciphertext layout.",
+            " measured-profile size projections use the prime-width packed ciphertext and switching-key layouts.",
             "Single-threaded scalar reference path; no accelerated kernel exists for 50 to 60-bit moduli.",
             "Raw harness runs stay under the ignored dist/zk-resource-harness/; only this summary is tracked.",
             "The host ran other builds during the runs; the recorded system load is part of each run. Each"
@@ -2821,7 +2915,7 @@ def comparison_table(summary: dict) -> str:
         )
     )
     for label, key in (
-        ("Evaluation keys (canonical frames)", "evaluation_keys_frame_bytes"),
+        ("Evaluation keys (recorded historical frames)", "evaluation_keys_frame_bytes"),
         ("Input ciphertext (recorded historical frame)", "input_ciphertext_frame_bytes"),
         ("Process peak resident memory", "peak_rss_bytes"),
     ):
@@ -3007,22 +3101,13 @@ def _minimum_cell(verdict: dict) -> str:
     )
 
 
-def _target_cell(verdict: dict) -> str:
-    if "margin_bits" not in verdict:
-        return "unknown"
-    met = "met" if verdict["meets_design_target_on_the_attacks_with_a_cost"] else "**not met**"
-    return f"{met} ({verdict['margin_bits']['value']:+.1f})"
-
-
-def _attacks_with_a_cost(block: dict, of_attempted: bool = False) -> str:
-    """How many attacks have a result, of all of them or of those the record attempted."""
+def _attacks_with_a_cost(block: dict) -> str:
+    """How many attacks have a result, including every omitted attack in the denominator."""
     entries = []
     for instance in block["instances"].values():
         for model in instance["models"].values():
             entries.extend(model["attacks"].values())
         entries.extend(instance["attacks_without_a_cost_model"].values())
-    if of_attempted:
-        entries = [entry for entry in entries if entry["status"] != "not_attempted"]
     finished = sum(1 for entry in entries if entry["status"] == "ok")
     return f"{finished} of {len(entries)}"
 
@@ -3038,9 +3123,9 @@ def estimator_verdict_table(summary: dict) -> str:
     estimator = summary["security_estimate"]["lattice_estimator"]
     lines = [
         "| Profile | Role | BDGL16 classical | ADPS16 classical | ADPS16 quantum"
-        f" | {DESIGN_TARGET_BITS} bits under BDGL16 | {DESIGN_TARGET_BITS} bits under ADPS16"
+        f" | Joint {DESIGN_TARGET_BITS}-bit classical screen"
         " | Sanity: core-SVP classical / BDGL16-style | Attacks with a result |",
-        "| --- | --- | ---: | ---: | ---: | --- | --- | ---: | ---: |",
+        "| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |",
     ]
     for name, block in _profiles_in_listed_order(estimator):
         verdict = block["verdict"]
@@ -3050,14 +3135,13 @@ def estimator_verdict_table(summary: dict) -> str:
             for key in ("core_svp_classical", "bdgl16_style_classical")
         )
         lines.append(
-            "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            "| `{}` | {} | {} | {} | {} | {} | {} | {} |".format(
                 name,
                 block["role"],
                 _minimum_cell(verdict["BDGL16"]),
                 _minimum_cell(verdict["ADPS16"]),
                 _minimum_cell(verdict["ADPS16-quantum"]),
-                _target_cell(verdict["BDGL16"]),
-                _target_cell(verdict["ADPS16"]),
+                block["classical_screen"].replace("_", " "),
                 sanity,
                 _attacks_with_a_cost(block),
             )
@@ -3096,9 +3180,9 @@ def estimator_proposal_table(summary: dict) -> str:
     proposals = summary["security_estimate"]["lattice_estimator"].get("proposals", {})
     lines = [
         "| Shape (not pinned) | Differs from | BDGL16 classical | ADPS16 classical | ADPS16 quantum"
-        f" | {DESIGN_TARGET_BITS} bits under BDGL16 | {DESIGN_TARGET_BITS} bits under ADPS16"
-        " | Attacks with a result, of those run |",
-        "| --- | --- | ---: | ---: | ---: | --- | --- | ---: |",
+        f" | Joint {DESIGN_TARGET_BITS}-bit classical screen"
+        " | Attacks with a result |",
+        "| --- | --- | ---: | ---: | ---: | --- | ---: |",
     ]
     for name, block in proposals.get("shapes", {}).items():
         varies = block.get("varies")
@@ -3111,15 +3195,14 @@ def estimator_proposal_table(summary: dict) -> str:
             differs = "`{}`: N = 2^{}".format(varies["candidate"], shape["log_degree"]["value"])
         verdict = block["verdict"]
         lines.append(
-            "| `{}` | {} | {} | {} | {} | {} | {} | {} |".format(
+            "| `{}` | {} | {} | {} | {} | {} | {} |".format(
                 name,
                 differs,
                 _minimum_cell(verdict["BDGL16"]),
                 _minimum_cell(verdict["ADPS16"]),
                 _minimum_cell(verdict["ADPS16-quantum"]),
-                _target_cell(verdict["BDGL16"]),
-                _target_cell(verdict["ADPS16"]),
-                _attacks_with_a_cost(block, of_attempted=True),
+                block["classical_screen"].replace("_", " "),
+                _attacks_with_a_cost(block),
             )
         )
     return "\n".join(lines)
@@ -3338,18 +3421,32 @@ ARCHIVED_WORD_FRAME_RUNS = {'027d66e6bf8b70878e5152e23cab2350f0e08ed2c9fd30139ab
                                                                       'source_dirty_digest': '9444ec5ffc460cd647c765c6a4f62de0d1956cfa3929addc75d19c9145c5826a'}}
 
 
-def recorded_ciphertext_bytes(run: dict, p: Profile, level: int) -> int:
-    """Validate a recorded frame size at its pinned historical/current format."""
+def recorded_word_frames(run: dict) -> bool:
+    """Identify the archived full-word ciphertext and switching-key frames by their provenance."""
     identity = run["run"]
     manifest = identity.get("manifest_sha256")
     archived = ARCHIVED_WORD_FRAME_RUNS.get(manifest)
     if archived is not None:
         if any(identity.get(key) != expected for key, expected in archived.items()):
             raise ValueError("archived frame source/artifact provenance differs")
-        return 36 + 8 * p.noise_bound_words() + 8 * 2 * (level + 1) * p.degree
+        return True
     if identity.get("artifact") in {item["artifact"] for item in ARCHIVED_WORD_FRAME_RUNS.values()}:
         raise ValueError("unlisted archived word-frame manifest")
+    return False
+
+
+def recorded_ciphertext_bytes(run: dict, p: Profile, level: int) -> int:
+    """Validate a recorded ciphertext frame size against its pinned format."""
+    if recorded_word_frames(run):
+        return 36 + 8 * p.noise_bound_words() + 8 * 2 * (level + 1) * p.degree
     return p.ciphertext_bytes(level)
+
+
+def recorded_switching_key_bytes(run: dict, p: Profile) -> int:
+    """Validate a recorded switching-key frame size against its pinned format."""
+    if recorded_word_frames(run):
+        return 37 + p.switching_key_residue_bytes()
+    return p.switching_key_bytes()
 
 
 def equal_workload_run_problems(run: dict, p: Profile) -> list:
@@ -3376,12 +3473,13 @@ def equal_workload_run_problems(run: dict, p: Profile) -> list:
     try:
         input_bytes = recorded_ciphertext_bytes(run, p, p.top)
         output_bytes = recorded_ciphertext_bytes(run, p, plan.steps[-1]["level"])
+        switching_bytes = recorded_switching_key_bytes(run, p)
     except ValueError as error:
         return problems + [f"{config}: {error}"]
     expected_sizes = {
         "public_key_frame": p.public_key_bytes(),
-        "switching_key_frame": p.switching_key_bytes(),
-        "evaluation_keys_frame": p.evaluation_key_bytes(p.broadcast_steps()),
+        "switching_key_frame": switching_bytes,
+        "evaluation_keys_frame": (p.broadcast_steps() + 1) * switching_bytes,
         "input_ciphertext_frame": input_bytes,
         "output_ciphertext_frame": output_bytes,
     }
@@ -3478,10 +3576,11 @@ def tape_run_problems(run: dict, name: str, shape: tuple) -> list:
     try:
         input_bytes = recorded_ciphertext_bytes(run, p, p.top)
         output_bytes = recorded_ciphertext_bytes(run, p, plan["level"])
+        switching_bytes = recorded_switching_key_bytes(run, p)
     except ValueError as error:
         return problems + [f"{config}: {error}"]
     expected_sizes = {
-        "evaluation_keys_frame": p.evaluation_key_bytes(p.broadcast_steps()),
+        "evaluation_keys_frame": (p.broadcast_steps() + 1) * switching_bytes,
         "input_ciphertext_frame": input_bytes,
         "output_ciphertext_frame": output_bytes,
     }
@@ -3613,6 +3712,7 @@ def write_outputs(summary: dict, root: Path = ROOT) -> None:
 
 def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", help="validate the tracked summary and generated tables (default)")
     parser.add_argument("--build", nargs="+", metavar="RUN_DIR", help="accepted harness run directories")
     parser.add_argument("--manifest-sha256", nargs="+", metavar="SHA256",
                         help="with --build: one externally retained manifest pin per directory")
@@ -3631,6 +3731,8 @@ def main(argv: list) -> int:
     parser.add_argument("--summary", default=str(ROOT / SUMMARY_PATH), help="summary file to check")
     HARNESS.observation_contract.add_consumer_arguments(parser,required=False)
     arguments = parser.parse_args(argv)
+    if arguments.check and any((arguments.build, arguments.rederive, arguments.tables, arguments.plan, arguments.write)):
+        parser.error("--check is a read-only mode and cannot be combined with another operation")
     if bool(arguments.build) != bool(arguments.manifest_sha256):
         parser.error("--build requires --manifest-sha256; pins are only valid with --build")
     if arguments.plan:
@@ -3653,7 +3755,11 @@ def main(argv: list) -> int:
                 print(str(error), file=sys.stderr)
                 return 1
         else:
-            summary = rederive(json.loads(Path(arguments.summary).read_text()))
+            try:
+                summary = rederive(json.loads(Path(arguments.summary).read_text()))
+            except ValueError as error:
+                print(str(error), file=sys.stderr)
+                return 1
         if arguments.write:
             write_outputs(summary)
         else:

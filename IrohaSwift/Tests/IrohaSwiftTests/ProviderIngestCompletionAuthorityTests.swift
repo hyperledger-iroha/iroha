@@ -11,8 +11,8 @@ final class ProviderIngestCompletionAuthorityTests: XCTestCase {
         let signerKey = try XCTUnwrap(Data(hexString:
             "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"))
         return (
-            try AccountAddress.fromAccount(publicKey: ownerKey).toI105(networkPrefix: 753),
-            try AccountAddress.fromAccount(publicKey: signerKey).toI105(networkPrefix: 753)
+            try AccountAddress.fromAccount(publicKey: ownerKey, algorithm: "ed25519").toI105(networkPrefix: 753),
+            try AccountAddress.fromAccount(publicKey: signerKey, algorithm: "ed25519").toI105(networkPrefix: 753)
         )
     }
 
@@ -48,9 +48,9 @@ final class ProviderIngestCompletionAuthorityTests: XCTestCase {
         let ownerSeed = try XCTUnwrap(Data(hexString:
             "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
         let ownerKey = try Curve25519.Signing.PrivateKey(rawRepresentation: ownerSeed)
-        XCTAssertEqual(try AccountAddress.fromAccount(publicKey: signerKey.publicKey.rawRepresentation)
+        XCTAssertEqual(try AccountAddress.fromAccount(publicKey: signerKey.publicKey.rawRepresentation, algorithm: "ed25519")
             .toI105(networkPrefix: 753), signer)
-        XCTAssertEqual(try AccountAddress.fromAccount(publicKey: ownerKey.publicKey.rawRepresentation)
+        XCTAssertEqual(try AccountAddress.fromAccount(publicKey: ownerKey.publicKey.rawRepresentation, algorithm: "ed25519")
             .toI105(networkPrefix: 753), owner)
         let challenge = Data("provider completion controller selection".utf8)
         func approval(_ key: Curve25519.Signing.PrivateKey) throws -> MusubiProviderBundleVerificationApprovalV1 {

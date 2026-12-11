@@ -129,6 +129,7 @@ mod archive;
 mod capsule;
 mod completion;
 pub(crate) mod counters;
+pub(crate) mod decode_resource;
 pub use counters::KagemushaWalletStorageCountersV1;
 mod enrollment;
 mod enrollment_phase;
@@ -147,6 +148,7 @@ pub(crate) use enrollment_phase::{
     kagemusha_wallet_prekey_permit_digest_v1,
 };
 pub(crate) use prekey_custody::{PreKeyPublicationV1, PreKeyRecordV1, PreKeySlotSelectionV1};
+pub(crate) use provider::OutputSourceV1;
 mod reconcile;
 mod retained;
 mod setup;
@@ -170,8 +172,10 @@ pub use self::{
     },
     anchor::KAGEMUSHA_WALLET_ANCHOR_MAX_BYTES_V1,
     archive::{
-        KAGEMUSHA_WALLET_ARCHIVE_MANIFEST_MAX_BYTES_V1, KagemushaWalletArchiveAccessV1,
+        KAGEMUSHA_WALLET_ARCHIVE_MANIFEST_MAX_BYTES_V1,
+        KAGEMUSHA_WALLET_ENROLLMENT_RESULT_MAX_BYTES_V1, KagemushaWalletArchiveAccessV1,
         kagemusha_wallet_archive_checkpoint_digest_v1, kagemusha_wallet_archive_object_digest_v1,
+        kagemusha_wallet_enrollment_result_key_v1,
     },
     capsule::{KAGEMUSHA_WALLET_FROZEN_FILE_OVERHEAD_BYTES_V1, KagemushaWalletFrozenFrameV1},
     completion::KagemushaWalletCompletionFrameV1,
@@ -255,12 +259,25 @@ pub enum KagemushaWalletLostCustodyV1 {
     CompletionLost,
 }
 
+/// Local resource origin captured during the actual monetary-original decode attempt.
+/// This nonserialized diagnostic grants no proof, selection, or later-attempt authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KagemushaWalletDecodeResourceV1 {
+    /// The allocator refused the original read.
+    Allocator,
+    /// An enclosing local admission budget refused the original read.
+    EnclosingLimit,
+}
+
 /// Error of the provider.
 // Fixed retained-status digests stay inline so this bounded error remains Copy.
 // On 32-bit targets pointer-sized variants are smaller; no extra allocation is needed.
 #[cfg_attr(target_pointer_width = "32", allow(variant_size_differences))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum KagemushaWalletProviderErrorV1 {
+    /// The actual monetary-original read did not complete; retry exact retained bytes.
+    #[error("wallet custody decode resource unavailable: {0:?}")]
+    DecodeResource(KagemushaWalletDecodeResourceV1),
     /// Storage, the key store or the platform gave no definitive answer; retry.
     #[error("wallet custody unavailable: {0:?}")]
     Unavailable(KagemushaWalletUnavailableV1),
@@ -270,6 +287,9 @@ pub enum KagemushaWalletProviderErrorV1 {
     /// Not enough storage before any publication.
     #[error("insufficient custody storage")]
     NoSpace,
+    /// Proving cannot fit the currently available app memory; no new head is selected.
+    #[error("insufficient native proving memory")]
+    NoMemory,
     /// The filesystem lacks create-new rename; there is no weaker fallback.
     #[error("custody filesystem lacks create-new rename")]
     NoReplaceUnsupported,

@@ -20,6 +20,7 @@ workspace = true
 [features]
 # Owning unit-test selectors only; never forwarded to SDK or Core dependencies.
 mutation-testing = []
+test-fixtures = []
 
 [dependencies]
 iroha_allocation = { workspace = true }
@@ -52,7 +53,7 @@ blake3 = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
 rcgen = { version = "0.14.5", default-features = false, features = ["crypto", "ring"] }
-rustls = { workspace = true, features = ["ring"] }
+rustls = { workspace = true }
 socket2 = "0.6.3"
 time = { workspace = true }
 error-stack = { workspace = true }

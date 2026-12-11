@@ -34,10 +34,13 @@ at the old public Core module paths. Source-bound compiled manifests name
 the current owner paths; historical table preimages retain their original
 source paths and hashes.
 
-Default features are `zk-stark` and `simd`. `zk-stark` supplies the ZK-ACE STARK
-backend and its compiled profile. SHA-3 selects supported CPU acceleration at
-runtime and preserves outputs across backends. Node and SDK consumers declare their required verifier
-features explicitly. `privacy-release-evidence` adds the native evidence
+The only default feature is `simd`. The ZK-ACE STARK backend and its compiled
+profile, like every native STARK/FRI verifier, are compiled into every build:
+verification is not a build option and has no Cargo feature. SHA-3 selects
+supported CPU acceleration at runtime and preserves outputs across backends.
+Node and SDK consumers therefore select no verifier feature; they depend on
+this crate with `default-features = false` and name `simd` where they want it.
+`privacy-release-evidence` adds the native evidence
 constructors and exact-twelve conformance model; `test-utils` exposes fixture
 material without node storage. Neither evidence nor fixture features belong
 in production shipping graphs. These features do not introduce runtime
@@ -198,3 +201,20 @@ scripts/cargo_fast.sh --stable-local-metadata --incremental -- test -p iroha_cor
 The ordinary suite preserves protocol assertions and ignored qualification
 tests. Passing component tests does not establish native privacy release
 qualification or whole-network settlement readiness.
+
+The Orchard-family module exposes two fixed profiles. The deployed Orchard V3
+entry points retain `CROSS_ADDRESS_DISABLED`, `ORC1` framing, and their existing
+identities. Ironwood V3 entry points use `Flags::ENABLED`, V3 notes, `IRW1`
+framing, a distinct signature domain, and separate parameter/verifier/manifest
+identities while sharing the PostNu6_3 keys. Both admit at most two actions and
+exact authorization lengths of 5,125 or 7,461 bytes. Ironwood recipient outputs
+need only a recipient address; preparation fixes the actions and proof before
+consuming authorization binds the transaction intent. Payer change is another
+explicit output. Pool namespaces and bootstrap digests select the profile.
+
+The V1 compiled catalog and capability snapshots retain their original twelve
+rows. Ironwood has direct local profile lookup but no discovery or activation
+claim. Core currently refuses Ironwood state writes: the frozen recursive privacy
+storage schemas need new definitions and a governed accumulator transition before
+an executable Ironwood selection can be published. See root `PROGRESS.md` for the
+milestone boundary and validation evidence.

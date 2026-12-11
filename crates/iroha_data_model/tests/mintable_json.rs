@@ -94,3 +94,43 @@ fn mintable_limited_roundtrip_via_norito() {
         "decoder should consume entire payload (remaining {cursor:?})"
     );
 }
+
+#[test]
+fn zero_budget_is_rejected_before_issuance() {
+    assert!(json::from_json::<MintabilityTokens>(r#"{"value":0}"#).is_err());
+    assert!(json::from_json::<Mintable>(r#""Limited(0)""#).is_err());
+
+    let mut bare = limited_tokens(1).encode();
+    let end = bare.len();
+    assert_eq!(&bare[end - 4..], &1u32.to_le_bytes());
+    bare[end - 4..].fill(0);
+    assert!(MintabilityTokens::decode(&mut bare.as_slice()).is_err());
+
+    let mut variant = Mintable::limited(limited_tokens(1)).encode();
+    let end = variant.len();
+    assert_eq!(&variant[end - 4..], &1u32.to_le_bytes());
+    variant[end - 4..].fill(0);
+    assert!(Mintable::decode(&mut variant.as_slice()).is_err());
+}
+
+#[test]
+fn positive_budgets_round_trip_and_consume_one_operation() {
+    for count in [1, 2, u32::MAX] {
+        let tokens = limited_tokens(count);
+        let json = json::to_json(&tokens).expect("token JSON");
+        assert_eq!(json::from_json::<MintabilityTokens>(&json).unwrap(), tokens);
+        let encoded = Mintable::limited(tokens).encode();
+        let mut input = encoded.as_slice();
+        let mut decoded = Mintable::decode(&mut input).expect("positive mint budget");
+        assert!(input.is_empty());
+        assert_eq!(decoded, Mintable::limited(tokens));
+        assert_eq!(decoded.consume_one().unwrap(), count == 1);
+        assert_eq!(
+            decoded.remaining_tokens(),
+            MintabilityTokens::new(count - 1)
+        );
+        if count == 1 {
+            assert_eq!(decoded, Mintable::Not);
+        }
+    }
+}

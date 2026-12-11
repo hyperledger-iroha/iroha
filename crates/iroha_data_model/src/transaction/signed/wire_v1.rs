@@ -87,6 +87,16 @@ impl<'a> WireV1Plan<'a> {
         Ok(bytes)
     }
 
+    /// Verify the measured V1 output in place. Admission charges the full
+    /// canonical wire extent even when the comparison borrows its destination.
+    pub(super) fn verify(self, expected: &[u8]) -> Result<(), Error> {
+        norito::core::reserve_decode_allocation(self.length)?;
+        if self.length != expected.len() {
+            return Err(Error::NonCanonicalEncoding);
+        }
+        norito::codec::verify_exact_payload(&self.payload, expected)
+    }
+
     pub(super) fn into_vec(self) -> Result<Vec<u8>, Error> {
         self.into_vec_bounded(usize::MAX)
     }

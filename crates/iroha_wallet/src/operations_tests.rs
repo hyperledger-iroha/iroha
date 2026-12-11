@@ -318,6 +318,24 @@ fn xor_balance_uses_the_canonical_native_account_holding() {
 }
 
 #[test]
+fn validate_config_requires_the_single_key_of_the_wallet_account() {
+    use iroha::data_model::account::{AccountId, MultisigMember, MultisigPolicy};
+    const MISMATCH: &str = "wallet account must match the configured native signing key";
+    let mut config = fixture_config();
+    assert_eq!(
+        config.account,
+        AccountId::new(config.key_pair.public_key().clone())
+    );
+    assert!(validate_config(&config).is_ok());
+    config.account = iroha_test_samples::BOB_ID.clone();
+    assert_eq!(validate_config(&config).unwrap_err().to_string(), MISMATCH);
+    // A multisig account is refused even when the configured key is its only member.
+    let member = MultisigMember::new(config.key_pair.public_key().clone(), 1).unwrap();
+    config.account = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+    assert_eq!(validate_config(&config).unwrap_err().to_string(), MISMATCH);
+}
+
+#[test]
 fn account_context_and_public_endpoint_are_validated_without_io() {
     let mut config = fixture_config();
     assert!(AccountService::new(config.clone()).is_ok());
@@ -653,6 +671,62 @@ pub(super) fn private_options() -> BoundedTransactionOptions {
         )]),
         deadline: std::time::Instant::now() + Duration::from_secs(5),
     }
+}
+
+#[test]
+fn private_registration_renders_the_parent_prefix_without_a_caller_guard() {
+    // A parent such as Taira uses its own I105 prefix (369). The attachment supervisor calls
+    // these operations without a guard, so each operation must enter the parent's prefix itself;
+    // otherwise its quote carries default-prefix literals and the parent refuses it.
+    let mut config = fixture_config();
+    config.account_chain_discriminant = 369;
+    let transport = Arc::new(Transport::default());
+    let service = AccountService {
+        client: Client::with_http_transport(config.clone(), transport.clone()).unwrap(),
+        config,
+        deadline: None,
+        cancellation: None,
+    };
+    let parent = {
+        let _profile = ChainDiscriminantGuard::enter(369);
+        service.config.account.to_string()
+    };
+    let default = service.config.account.to_string();
+    assert_ne!(
+        parent, default,
+        "the parent prefix must differ from the default"
+    );
+    let (_fixture, registration) = private_root_fixture();
+    let request = PrivateRootRegistrationRequest {
+        alias: "walletroot".into(),
+        expected_ownership_generation: u64::MAX,
+        registration,
+        options: private_options(),
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("registration");
+    let report = service
+        .prepare_private_root_registration(&request, &path)
+        .unwrap();
+    assert_eq!(report.status, OperationStatus::Prepared);
+    assert_eq!(transport.quote_count.load(Ordering::SeqCst), 1);
+    let mut rendered = String::new();
+    for entry in std::fs::read_dir(&path).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            rendered.push_str(&String::from_utf8_lossy(
+                &std::fs::read(entry.path()).unwrap(),
+            ));
+        }
+    }
+    assert!(
+        rendered.contains(&parent),
+        "journal must name the parent-prefix authority"
+    );
+    assert!(
+        !rendered.contains(&default),
+        "journal must not carry default-prefix literals"
+    );
 }
 
 #[test]

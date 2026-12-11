@@ -10,7 +10,10 @@ use super::*;
 use crate::kagemusha_wallet_state_v1::{
     decode_attempt_error, finality_read_error, read_model_original,
 };
-use iroha_data_model::transaction::SignedTransaction;
+use iroha_data_model::{
+    account::AccountClass,
+    transaction::{ReferencedKeys, SignedTransaction, signed::TransactionSignatureError},
+};
 use iroha_version::codec::DecodeVersioned;
 
 /// BLS-certified native consensus identity of an inclusion block. It is not the Iroha
@@ -125,7 +128,16 @@ pub(super) fn entrypoint(signed: &SignedTransaction) -> Result<[u8; 32], Error> 
 /// Decode one exact canonical signed wire. Authority, network and instruction checks belong
 /// to the caller's intake; this only binds a retained original to its entrypoint hash.
 pub(super) fn signed_original(bytes: &[u8]) -> Result<SignedTransaction, Error> {
-    if bytes.is_empty() || bytes.len() > LEDGER_INSTRUCTION_MAX_BYTES_V1 {
+    signed_original_bounded(bytes, LEDGER_INSTRUCTION_MAX_BYTES_V1)
+}
+
+/// Canonical wire intake with a caller-selected closed bound. Only the suffix stage owner
+/// passes its larger envelope cap, then requires exact retained instruction equality.
+pub(super) fn signed_original_bounded(
+    bytes: &[u8],
+    maximum: usize,
+) -> Result<SignedTransaction, Error> {
+    if bytes.is_empty() || bytes.len() > maximum {
         return Err(Error::Invalid("ledger signed transaction bound"));
     }
     let transaction =
@@ -145,6 +157,36 @@ pub(super) fn signed_original(bytes: &[u8]) -> Result<SignedTransaction, Error> 
         return Err(Error::Invalid("ledger signed wire"));
     }
     Ok(transaction)
+}
+
+/// The single key of a signed original's authority, read through the checked accessor
+/// (`specs/account_id_commitment.md` sections 4 and 5.3) before any algorithm or key length is
+/// inspected: the witness must name the authority's class, carry no multisig bundle, be well
+/// formed and bind the authority.
+///
+/// A single-key authority that carries a multisig bundle is refused as `bundle`, the error
+/// such an original met before the transaction carried a witness; every other refusal, and a
+/// multisig authority, is refused as `single`. Nothing here verifies a signature.
+///
+/// Only a single key is ever read, so an authority of any other class is refused from its class
+/// alone, before its witness or bundle is read; the key is then borrowed
+/// (`BoundAuthorityWitness::referenced_keys`), with nothing allocated or decoded.
+pub(super) fn bound_single_key<'a>(
+    transaction: &'a SignedTransaction,
+    single: &'static str,
+    bundle: &'static str,
+) -> Result<(iroha_crypto::Algorithm, &'a [u8]), Error> {
+    if transaction.authority().class() != AccountClass::SingleKey {
+        return Err(Error::Invalid(single));
+    }
+    match transaction
+        .bound_authority_witness()
+        .and_then(|bound| bound.referenced_keys())
+    {
+        Ok(ReferencedKeys::Single { algorithm, key }) => Ok((algorithm, key)),
+        Err(TransactionSignatureError::UnexpectedMultisigSignatures) => Err(Error::Invalid(bundle)),
+        Ok(ReferencedKeys::Multisig(_)) | Err(_) => Err(Error::Invalid(single)),
+    }
 }
 
 /// Recompute the entrypoint hash of an exact retained signed wire. A retained original that no

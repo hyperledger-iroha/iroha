@@ -17,28 +17,25 @@ fn sequential_deserialize_value(
 ) -> Option<TokenStream2> {
     let ty = &field.field.ty;
     if field.attrs.skip {
-        add_bound(generics, ty, quote!(Default));
+        add_bound(generics, ty, || quote!(Default));
         return None;
     }
     // Binary V1 fields are positional and mandatory. `default` remains a JSON
     // input policy and must never synthesize an omitted binary field.
     let decode = if field.attrs.flatten {
-        add_bound(
-            generics,
-            ty,
-            quote!(for<'__d> norito::core::DecodeFromSlice<'__d>),
-        );
+        add_bound(generics, ty, || {
+            quote!(for<'__d> norito::core::DecodeFromSlice<'__d>)
+        });
         quote! {
             (|| -> ::core::result::Result<#ty, norito::core::Error> {
-                let (base, total) = norito::core::payload_ctx()
-                    .ok_or(norito::core::Error::MissingPayloadContext)?;
-                let start = (ptr as usize).saturating_sub(base);
-                let payload = unsafe {
-                    std::slice::from_raw_parts(base as *const u8, total)
+                // The codec bounds this record's bytes against the active
+                // payload; no pointer arithmetic or `unsafe` is generated.
+                let field_data = match norito::core::payload_slice(__archived)?.get(offset..) {
+                    ::core::option::Option::Some(field_data) => field_data,
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(norito::core::Error::LengthMismatch);
+                    }
                 };
-                let field_data = payload
-                    .get(start + offset..)
-                    .ok_or(norito::core::Error::LengthMismatch)?;
                 let (value, consumed) =
                     <#ty as norito::core::DecodeFromSlice>::decode_from_slice(field_data)?;
                 offset += consumed;
@@ -47,17 +44,15 @@ fn sequential_deserialize_value(
         }
     } else if let Some(length) = u8_array_len(ty) {
         quote! {
-            norito::core::decode_context_framed_byte_array::<{ #length }>(ptr, &mut offset)
+            norito::core::decode_context_framed_byte_array::<{ #length }>(__archived, &mut offset)
         }
     } else {
-        add_bound(
-            generics,
-            ty,
-            quote!(for<'__d> norito::core::DeserializePayload<'__d>),
-        );
-        add_bound(generics, ty, quote!(norito::core::SerializePayload));
+        add_bound(generics, ty, || {
+            quote!(for<'__d> norito::core::DeserializePayload<'__d>)
+        });
+        add_bound(generics, ty, || quote!(norito::core::SerializePayload));
         quote! {
-            norito::core::decode_context_field_canonical::<#ty>(ptr, &mut offset)
+            norito::core::decode_context_field_canonical::<#ty>(__archived, &mut offset)
         }
     };
     Some(quote! { (#decode)? })
@@ -67,17 +62,15 @@ fn sequential_deserialize_value(
 fn enum_field_decode(generics: &mut Generics, ty: &syn::Type) -> TokenStream2 {
     if let Some(length) = u8_array_len(ty) {
         return quote! {
-            norito::core::decode_context_framed_byte_array::<{ #length }>(ptr, &mut offset)?
+            norito::core::decode_context_framed_byte_array::<{ #length }>(__archived, &mut offset)?
         };
     }
-    add_bound(
-        generics,
-        ty,
-        quote!(for<'__d> norito::core::DeserializePayload<'__d>),
-    );
-    add_bound(generics, ty, quote!(norito::core::SerializePayload));
+    add_bound(generics, ty, || {
+        quote!(for<'__d> norito::core::DeserializePayload<'__d>)
+    });
+    add_bound(generics, ty, || quote!(norito::core::SerializePayload));
     quote! {
-        norito::core::decode_context_field_canonical::<#ty>(ptr, &mut offset)?
+        norito::core::decode_context_field_canonical::<#ty>(__archived, &mut offset)?
     }
 }
 
@@ -154,13 +147,14 @@ pub(super) fn derive_struct_deserialize(
                         }
                     }
                     fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
-                        let ptr = archived as *const _ as *const u8;
+                        // Fields may shadow `archived`; the codec reads through this name.
+                        let __archived = archived;
                         if norito::debug_trace_enabled() {
-                            norito::trace_struct_decode(stringify!(#ident), ptr);
+                            norito::trace_struct_decode(stringify!(#ident), __archived);
                         }
                         let mut offset = 0usize;
                         let __value = Self { #(#deserialize_fields),* };
-                        norito::core::finish_context_fields(ptr, offset)?;
+                        norito::core::finish_context_fields(__archived, offset)?;
                         #validated_value
                     }
                 }
@@ -193,11 +187,11 @@ pub(super) fn derive_struct_deserialize(
                         }
                     }
                     fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
-                        let ptr = archived as *const _ as *const u8;
+                        let __archived = archived;
                         let mut offset = 0usize;
                         #(#deserialize_fields)*
                         let __value = Self( #(#vars),* );
-                        norito::core::finish_context_fields(ptr, offset)?;
+                        norito::core::finish_context_fields(__archived, offset)?;
                         #validated_value
                     }
                 }
@@ -249,8 +243,8 @@ pub(super) fn derive_enum_deserialize(
         match &variant.fields {
             Fields::Unit => arms.push(quote! {
                 #disc => {
-                    let offset = 4usize;
-                    norito::core::finish_context_fields(ptr, offset)?;
+                    let offset = __norito_tag_len;
+                    norito::core::finish_context_fields(__archived, offset)?;
                     Self::#v_ident
                 }
             }),
@@ -264,7 +258,7 @@ pub(super) fn derive_enum_deserialize(
                         let ty = &f.ty;
                         let idx_var = format_ident!("field{}", i);
                         if attrs.skip {
-                            add_bound(&mut r#gen, ty, quote!(Default));
+                            add_bound(&mut r#gen, ty, || quote!(Default));
                             quote! {
                                 let #idx_var = Default::default();
                             }
@@ -281,10 +275,10 @@ pub(super) fn derive_enum_deserialize(
                     .collect();
                 arms.push(quote! {
                     #disc => {
-                        let mut offset = 4usize;
+                        let mut offset = __norito_tag_len;
                         #(#deser_stmts)*
                         let __value = Self::#v_ident(#(#vars),*);
-                        norito::core::finish_context_fields(ptr, offset)?;
+                        norito::core::finish_context_fields(__archived, offset)?;
                         __value
                     }
                 });
@@ -298,7 +292,7 @@ pub(super) fn derive_enum_deserialize(
                         let name = f.ident.as_ref().unwrap();
                         let ty = &f.ty;
                         if attrs.skip {
-                            add_bound(&mut r#gen, ty, quote!(Default));
+                            add_bound(&mut r#gen, ty, || quote!(Default));
                             quote! {
                                 let #name = Default::default();
                             }
@@ -317,12 +311,12 @@ pub(super) fn derive_enum_deserialize(
                     .collect();
                 arms.push(quote! {
                     #disc => {
-                        let mut offset = 4usize;
+                        let mut offset = __norito_tag_len;
 
                         #(#deser_stmts)*
 
                         let __value = Self::#v_ident { #(#names),* };
-                        norito::core::finish_context_fields(ptr, offset)?;
+                        norito::core::finish_context_fields(__archived, offset)?;
                         __value
                     }
                 });
@@ -359,18 +353,18 @@ pub(super) fn derive_enum_deserialize(
             }
 
             fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
-                let ptr = archived as *const _ as *const u8;
+                // Variant fields may shadow `archived`; the codec reads through this name.
+                let __archived = archived;
                 // Read the tag through the active, length-bounded payload
                 // context. Constructing a raw slice here would read beyond a
                 // truncated archive before the decoder could return an error.
-                let mut __tag_bytes = [0u8; 4];
-                __tag_bytes.copy_from_slice(norito::core::payload_range_from_ptr(ptr, 4)?);
-                let tag = u32::from_le_bytes(__tag_bytes);
+                let (tag, __norito_tag_len) = norito::core::read_enum_tag(__archived)?;
                 let value = match tag {
                     #(#arms,)*
                     _ => {
-                        return Err(norito::core::Error::Message(
-                            "invalid enum discriminant".into(),
+                        return Err(norito::core::prepaid_validation_error(
+                            "invalid enum discriminant",
+                            || norito::core::Error::Message("invalid enum discriminant".into()),
                         ))
                     }
                 };

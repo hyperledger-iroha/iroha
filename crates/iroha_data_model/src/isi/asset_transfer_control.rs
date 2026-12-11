@@ -4,7 +4,7 @@ use crate::{
     account::AccountId,
     asset::{AssetDefinitionId, AssetTransferAvailability, AssetTransferLimit},
 };
-use std::{format, string::String, vec::Vec};
+use std::{string::String, vec::Vec};
 isi! {
     /// Atomically update incoming and outgoing account-to-account transfer availability.
     ///

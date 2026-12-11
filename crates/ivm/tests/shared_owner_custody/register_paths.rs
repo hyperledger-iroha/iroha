@@ -4,6 +4,7 @@ use super::{ObserveLog, SERIAL, observe_log_requests, stop_log_requests};
 use iroha_allocation::AllocationBudget;
 use iroha_crypto::{Hash, HashOf, MerkleProof, MerkleTree, MerkleTreeCommitment};
 use ivm::{IVM, VMError};
+use ivm_abi::error::VmTrap;
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
 
@@ -18,7 +19,7 @@ fn all_register_paths_include_cold_dirty_rebuilds_without_any_heap_request() {
     original.set_limit_bytes(0);
     let _scope = ObserveLog;
     observe_log_requests();
-    for index in 0..256 {
+    for index in 0..ivm::parallel::REGISTER_COUNT {
         let value = if index == 0 {
             0
         } else {
@@ -29,8 +30,10 @@ fn all_register_paths_include_cold_dirty_rebuilds_without_any_heap_request() {
         // a second clean path can allocate a temporary canonical proof or Vec.
         vm.registers.set(index, value);
         vm.registers.set_tag(index, tag);
-        let (root, path): (HashOf<MerkleTree<[u8; 32]>>, [[u8; 32]; 8]) =
-            vm.registers.merkle_root_and_path(index).unwrap();
+        let (root, path): (
+            HashOf<MerkleTree<[u8; 32]>>,
+            [[u8; 32]; ivm::REGISTER_MERKLE_PATH_DEPTH],
+        ) = vm.registers.merkle_root_and_path(index).unwrap();
         assert_eq!(vm.registers.merkle_path(index).unwrap(), path);
         assert_eq!(vm.registers.merkle_root(), root);
         let mut bytes = [0; 9];
@@ -41,7 +44,10 @@ fn all_register_paths_include_cold_dirty_rebuilds_without_any_heap_request() {
         ));
         let siblings =
             path.map(|sibling| Some(HashOf::from_untyped_unchecked(Hash::prehashed(sibling))));
-        let commitment = MerkleTreeCommitment::new(root, NonZeroU64::new(256).unwrap());
+        let commitment = MerkleTreeCommitment::new(
+            root,
+            NonZeroU64::new(ivm::parallel::REGISTER_COUNT as u64).unwrap(),
+        );
         assert!(MerkleProof::verify_audit_path_sha256(
             index as u32,
             &siblings,
@@ -51,11 +57,11 @@ fn all_register_paths_include_cold_dirty_rebuilds_without_any_heap_request() {
     }
     assert!(matches!(
         vm.registers.merkle_path(256),
-        Err(VMError::RegisterOutOfBounds)
+        Err(VMError::Trap(VmTrap::RegisterOutOfBounds))
     ));
     assert!(matches!(
         vm.registers.merkle_root_and_path(usize::MAX),
-        Err(VMError::RegisterOutOfBounds)
+        Err(VMError::Trap(VmTrap::RegisterOutOfBounds))
     ));
     let requests = stop_log_requests();
     assert_eq!(

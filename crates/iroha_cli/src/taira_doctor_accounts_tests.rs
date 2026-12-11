@@ -33,7 +33,7 @@ mod doctor_account_tests {
     #[test]
     fn doctor_wallet_discovery_is_unsigned_and_mandatory_in_both_scopes() {
         for scope in [DoctorScope::Basic, DoctorScope::Full] {
-            let server = spawn_mock_http(16, |request| doctor_mock_response(request, None));
+            let server = spawn_mock_http(18, |request| doctor_mock_response(request, None));
             let report = run_doctor(&server.base_url, scope).unwrap();
             let requests = finish_mock(server);
             assert_eq!(report_status(&report), Some("ok"));
@@ -315,6 +315,29 @@ mod doctor_account_tests {
         }));
     }
     #[test]
+    fn doctor_reports_a_measured_citizen_count_including_zero() {
+        for count in [0_u64, 16] {
+            let mut body = parliament_readiness();
+            body.as_object_mut()
+                .unwrap()
+                .insert("eligible_citizens".into(), Value::from(count));
+            let (result, report, _) = run_parliament_response(MockResponse::json(200, &body));
+            result.unwrap();
+            let check = doctor_check(&report, "parliament_eligible_citizens");
+            assert!(
+                check["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{count} citizens"))
+            );
+            assert!(!report["warnings"].as_array().unwrap().iter().any(|w| {
+                w.as_str()
+                    .unwrap()
+                    .starts_with("parliament_eligible_citizens")
+            }));
+        }
+    }
+    #[test]
     fn doctor_parliament_missing_or_mismatched_beacon_fails_the_command_and_report() {
         for (session, matches) in [
             (Value::Null, false),
@@ -576,7 +599,7 @@ mod doctor_account_tests {
     }
     #[test]
     fn doctor_parliament_warnings_name_every_unverifiable_requirement() {
-        let warnings = doctor_accounts::parliament_warnings().unwrap();
+        let warnings = doctor_accounts::parliament_warnings(None).unwrap();
         assert_eq!(warnings.len(), 3);
         for name in [
             "parliament_eligible_citizens",

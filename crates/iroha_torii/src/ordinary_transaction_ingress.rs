@@ -23,6 +23,12 @@ pub fn contains_exact_committed_input(
         message: "committed transaction history could not be authenticated".to_owned(),
     };
     let transaction_hash = transaction.hash();
+    // A miss in the committed membership index takes the ordinary, fenced
+    // queue path. Only a hit needs a coherent hash journal and authenticated
+    // history. Membership alone cannot acknowledge an input.
+    if !state.has_committed_entrypoint(transaction_hash) {
+        return Ok(false);
+    }
     let capture = || -> Result<_, Error> {
         let view = state.view();
         let Some(height) = view.transactions.get(&transaction_hash) else {
@@ -68,6 +74,22 @@ pub fn contains_exact_committed_input(
     Ok(exact)
 }
 
+/// Whether the ingress committed-replay check of `transaction` reads committed history.
+///
+/// That check is `!expired && contains_exact_committed_input(..)`. When this returns
+/// `false` it is `Ok(false)` without any history read, so a shared admission may take that
+/// observation under its lifecycle fence. Otherwise the input is admitted separately, where
+/// the history read takes no fence.
+pub(crate) fn may_replay_committed_input(
+    app: &AppState,
+    transaction: &iroha_core::tx::AcceptedTransaction<'static>,
+) -> bool {
+    !app.queue.is_expired(transaction)
+        && app
+            .state
+            .has_committed_entrypoint(transaction.hash_as_entrypoint())
+}
+
 /// Recheck routing after authenticating a retry's original pending or committed custody.
 pub fn validate_retry_route(
     app: &SharedAppState,
@@ -76,8 +98,27 @@ pub fn validate_retry_route(
 ) -> Result<RoutingDecision, Error> {
     let current = app
         .queue
-        .route_plan_with_state(transaction, app.state.as_ref())
-        .map_err(|error| routing_resolve_error_to_torii_error(app, error))?;
+        .route_plan_with_state(transaction, app.state.as_ref());
+    checked_retry_route(app, current, expected)
+}
+
+/// [`validate_retry_route`] against a shared admission's committed view.
+pub(crate) fn validate_retry_route_in_admission(
+    app: &SharedAppState,
+    admission: &mut iroha_core::queue::IngressAdmission<'_, '_>,
+    transaction: &iroha_core::tx::AcceptedTransaction<'_>,
+    expected: &RoutingPlan,
+) -> Result<RoutingDecision, Error> {
+    let current = admission.route_plan(transaction);
+    checked_retry_route(app, current, expected)
+}
+
+fn checked_retry_route(
+    app: &SharedAppState,
+    current: Result<RoutingPlan, iroha_core::queue::RoutingResolveError>,
+    expected: &RoutingPlan,
+) -> Result<RoutingDecision, Error> {
+    let current = current.map_err(|error| routing_resolve_error_to_torii_error(app, error))?;
     require_current_transaction_route(&current)?;
     if &current != expected {
         return Err(Error::AppServiceUnavailable {
@@ -180,6 +221,30 @@ pub fn authenticate_lifecycle_certificate(
         );
     }
     Ok(())
+}
+
+/// The physical admission of [`submit`] for one input of a shared admission.
+///
+/// The caller observed `!`[`may_replay_committed_input`] for `accepted` in this admission,
+/// so the committed-replay branch of [`submit`] is not taken. The other checks run in the
+/// same order; the push evaluates against the admission's committed view under its
+/// lifecycle fence.
+pub(crate) fn admit_in_admission(
+    app: &SharedAppState,
+    admission: &mut iroha_core::queue::IngressAdmission<'_, '_>,
+    accepted: iroha_core::tx::AcceptedTransaction<'static>,
+    routing_plan: RoutingPlan,
+) -> Result<RoutingDecision, Error> {
+    require_current_transaction_route(&routing_plan)?;
+    authenticate_lifecycle_certificate(app, accepted.entrypoint(), &routing_plan)
+        .map_err(|message| Error::Query(iroha_data_model::ValidationFail::NotPermitted(message)))?;
+    routing::push_accepted_transaction_in_admission(
+        &app.queue,
+        &app.state,
+        admission,
+        accepted,
+        routing_plan,
+    )
 }
 
 pub async fn submit(

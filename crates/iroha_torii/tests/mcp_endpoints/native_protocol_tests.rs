@@ -110,6 +110,92 @@ async fn mcp_native_2026_discovery_list_and_call_are_self_describing() {
 }
 
 #[tokio::test]
+async fn mcp_tools_list_http_pages_preserve_ids_and_the_exact_wire_budget() {
+    const CAP: usize = 8192;
+    let _data_dir = test_utils::TestDataDirGuard::new();
+    let mut cfg = test_utils::mk_minimal_root_cfg();
+    cfg.torii.mcp.enabled = true;
+    cfg.torii.mcp.allow_tool_prefixes = vec!["iroha.health".into(), "iroha.parameters.get".into()];
+    cfg.torii.mcp.max_tools_per_list = 1;
+    cfg.torii.mcp.max_request_bytes = CAP;
+    let app = build_router(cfg);
+
+    let id = "quoted \"id\" \\ \n\0 🦀";
+    let params = norito::json!({"toolsetVersion": "stale"});
+    let (status, first) =
+        post_mcp_bytes(&app, modern_request(id, "tools/list", params.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut expected: Value = norito::json::from_slice(&first).unwrap();
+    assert_modern_success_metadata(&expected, true);
+    assert_eq!(expected["id"].as_str(), Some(id));
+    assert_eq!(
+        expected
+            .pointer("/result/nextCursor")
+            .and_then(Value::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        expected
+            .pointer("/result/tools/0/name")
+            .and_then(Value::as_str),
+        Some("iroha.health")
+    );
+    assert_eq!(
+        expected
+            .pointer("/result/_meta/iroha/listChanged")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Padding the ID leaves the immutable descriptor unchanged and moves the full
+    // response to the byte cap without requiring a second router or a fixed schema size.
+    let mut padded = format!("{id}{}", "x".repeat(CAP - first.len()));
+    *expected.get_mut("id").unwrap() = Value::from(padded.as_str());
+    let canonical = norito::json::to_vec(&expected).unwrap();
+    assert_eq!(canonical.len(), CAP);
+    let request =
+        current_mcp_http_request(modern_request(&padded, "tools/list", params.clone()), &[]);
+    let response = call_app(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/json; charset=utf-8"
+    );
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert_eq!(
+        read_body_bytes(response).await.as_ref(),
+        canonical.as_slice()
+    );
+
+    padded.push('x');
+    let (status, bytes) = post_mcp_bytes(&app, modern_request(&padded, "tools/list", params)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.len() <= CAP);
+    let error: Value = norito::json::from_slice(&bytes).unwrap();
+    assert_eq!(error["id"].as_str(), Some(padded.as_str()));
+    assert_jsonrpc_error_code(&error, 1_002);
+
+    let mut terminal = modern_request("", "tools/list", norito::json!({"cursor": "2"}));
+    *terminal.get_mut("id").unwrap() = Value::from(u64::MAX);
+    let (status, bytes) = post_mcp_bytes(&app, terminal).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = norito::json::from_slice(&bytes).unwrap();
+    assert_eq!(page["id"].as_u64(), Some(u64::MAX));
+    assert!(page["result"]["tools"].as_array().unwrap().is_empty());
+    assert!(page["result"].get("nextCursor").is_none());
+    assert_eq!(
+        page.pointer("/result/_meta/iroha/listChanged")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_modern_success_metadata(&page, true);
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn mcp_native_2026_batch_requires_request_scoped_extension_negotiation() {
     let _data_dir = test_utils::TestDataDirGuard::new();
     let mut cfg = test_utils::mk_minimal_root_cfg();

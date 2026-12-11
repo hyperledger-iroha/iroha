@@ -6,10 +6,10 @@
 //! `[-2^(c-1), 2^(c-1)]`, so each window needs only `2^(c-1)` buckets and a
 //! negative digit adds the negated base. Buckets are affine; a point is added
 //! to its bucket through a queue that is flushed in batches of up to 1024
-//! additions sharing one field inversion. A bucket already queued in the
-//! current batch receives further points in a projective overflow
-//! accumulator, so adversarial inputs (every scalar equal, repeated bases)
-//! never serialise the batch. Equal-point and opposite-point additions inside
+//! additions sharing one field inversion. Larger queues can park one collision
+//! per bucket for the next batch. Additional collisions accumulate in a
+//! projective overflow point, so adversarial inputs (every scalar equal,
+//! repeated bases) never serialise the batch. Equal-point and opposite-point additions inside
 //! a batch are detected and handled as doublings and cancellations.
 //!
 //! Each window's buckets are reduced by summation by parts, and the windows are
@@ -52,6 +52,10 @@ use zeroize::Zeroizing;
 mod reduction_tests;
 
 #[cfg(test)]
+#[path = "parked_tests.rs"]
+mod parked_tests;
+
+#[cfg(test)]
 #[path = "gap_tests.rs"]
 mod gap_tests;
 
@@ -63,6 +67,10 @@ mod batch_cap_experiment;
 #[path = "finite_rhs_tests.rs"]
 mod finite_rhs_tests;
 
+#[cfg(test)]
+#[path = "inversion_lanes_tests.rs"]
+mod inversion_lanes_tests;
+
 #[cfg(all(
     test,
     target_os = "macos",
@@ -71,6 +79,10 @@ mod finite_rhs_tests;
 ))]
 #[path = "scheduling_experiment.rs"]
 mod scheduling_experiment;
+
+#[cfg(test)]
+#[path = "plan_sweep_experiment.rs"]
+mod plan_sweep_experiment;
 
 /// Largest supported window: digits must fit `i16` with magnitude `2^(c-1)`.
 pub(crate) const MAX_WINDOW: usize = 15;
@@ -81,16 +93,35 @@ pub(crate) const BUCKET_BYTES: usize = 64 + 96 + 1 + 1 + 4;
 /// Largest number of additions sharing one inversion.
 const MAX_BATCH: usize = 1024;
 
+/// The top bit records the second queued addition in a bucket's current epoch.
+const PARKED_MARK: u32 = 1 << 31;
+const EPOCH_MASK: u32 = PARKED_MARK - 1;
+/// Active queue indices, sign, addition kind, denominator, and inversion prefix.
+const ENTRY_BYTES: usize = 2 * size_of::<u32>() + size_of::<bool>() + size_of::<Kind>() + 2 * 32;
+/// Reserve up to one parked collision per two active additions. The combined
+/// storage fits the original affine queue; small queues keep their original
+/// capacity since collisions already spill cheaply at those sizes.
+fn queue_capacities(count: usize, original: usize) -> (usize, usize) {
+    if count < 64 {
+        return (original, 0);
+    }
+    let active = original * ENTRY_BYTES / (ENTRY_BYTES + size_of::<[u32; 3]>() / 2);
+    (active, active / 2)
+}
+
 /// Heap storage of a bucket set, including the bounded addition queue and
 /// batch-inversion buffers. Pasta projective points occupy 96 bytes.
 pub(crate) fn bucket_bytes(count: usize) -> Option<usize> {
     let cap = (count / 4).clamp(16, MAX_BATCH);
-    let queued =
-        cap.checked_mul(2 * size_of::<u32>() + size_of::<bool>() + size_of::<Kind>() + 2 * 32)?;
+    let (active, parked) = queue_capacities(count, cap);
+    let queued = active
+        .checked_mul(ENTRY_BYTES)?
+        .checked_add(parked.checked_mul(size_of::<[u32; 3]>())?)?;
     count.checked_mul(BUCKET_BYTES)?.checked_add(queued)
 }
 
-/// Scratch retained across waves: recoded digits, skip flags and window sums.
+/// Scratch retained for the whole MSM: recoded digits, skip flags and the
+/// merged window sums.
 fn fixed_bytes(n: usize, nw: usize) -> Option<usize> {
     n.checked_mul(nw)?
         .checked_mul(2)?
@@ -98,11 +129,17 @@ fn fixed_bytes(n: usize, nw: usize) -> Option<usize> {
         .checked_add(nw.checked_mul(96)?)
 }
 
-/// One live task's buckets, returned window sums and its slot in the wave.
+/// One live task's buckets, returned window sums and a result slot.
 fn task_bytes(windows: usize, buckets_per_window: usize) -> Option<usize> {
     bucket_bytes(windows.checked_mul(buckets_per_window)?)?
         .checked_add(windows.checked_mul(96)?)?
         .checked_add(size_of::<(usize, Vec<crate::Ep>)>())
+}
+
+/// One claiming loop of the planned kernel: its live task plus the loop's own
+/// accumulator of sums over all `nw` windows.
+fn loop_bytes(nw: usize, windows: usize, buckets_per_window: usize) -> Option<usize> {
+    task_bytes(windows, buckets_per_window)?.checked_add(nw.checked_mul(96)?)
 }
 
 /// Number of windows for scalars of at most `bits` bits with window `c`.
@@ -255,6 +292,9 @@ pub(crate) struct Buckets<'a, C: PastaCurve, const SECRET: bool> {
     overflow: Vec<C>,
     overflow_used: Vec<bool>,
     cap: usize,
+    // Only the first collision in a bucket can park in a given epoch.
+    park_limit: usize,
+    parked: Vec<[u32; 3]>,
     queue_bucket: Vec<u32>,
     queue_point: Vec<u32>,
     queue_neg: Vec<bool>,
@@ -271,6 +311,7 @@ impl<'a, C: PastaCurve, const SECRET: bool> Buckets<'a, C, SECRET> {
         // conservative reservation. Release libraries have no override or knob.
         #[cfg(test)]
         let cap = batch_cap_experiment::cap(count, cap);
+        let (cap, park_limit) = queue_capacities(count, cap);
         Self {
             bases,
             x: vec![C::Base::ZERO; count],
@@ -281,6 +322,8 @@ impl<'a, C: PastaCurve, const SECRET: bool> Buckets<'a, C, SECRET> {
             overflow: vec![C::identity(); count],
             overflow_used: vec![false; count],
             cap,
+            park_limit,
+            parked: Vec::with_capacity(park_limit),
             queue_bucket: Vec::with_capacity(cap),
             queue_point: Vec::with_capacity(cap),
             queue_neg: Vec::with_capacity(cap),
@@ -301,8 +344,13 @@ impl<'a, C: PastaCurve, const SECRET: bool> Buckets<'a, C, SECRET> {
             self.has[b] = true;
             return;
         }
-        if self.mark[b] == self.epoch {
-            // Already queued in this batch: accumulate projectively.
+        if self.mark[b] & EPOCH_MASK == self.epoch {
+            if self.mark[b] == self.epoch && self.parked.len() < self.park_limit {
+                self.mark[b] |= PARKED_MARK;
+                self.parked.push([b as u32, p as u32, u32::from(neg)]);
+                return;
+            }
+            // A further collision or full parked list accumulates projectively.
             let signed = if neg { -*base } else { *base };
             // A newly used overflow is the identity. Construct its first point
             // directly; subsequent complete additions keep the same group sum.
@@ -320,17 +368,25 @@ impl<'a, C: PastaCurve, const SECRET: bool> Buckets<'a, C, SECRET> {
         self.queue_point.push(p as u32);
         self.queue_neg.push(neg);
         if self.queue_bucket.len() == self.cap {
-            self.flush();
+            self.flush_batch();
         }
     }
 
     /// Applies every queued addition with one shared inversion.
     pub(crate) fn flush(&mut self) {
+        self.flush_batch();
+        if !self.queue_bucket.is_empty() {
+            self.flush_batch();
+        }
+    }
+
+    /// Apply one addition per queued bucket, then begin the next epoch with
+    /// the colliding additions that were parked during this one.
+    fn flush_batch(&mut self) {
         let m = self.queue_bucket.len();
         if m == 0 {
             return;
         }
-        let mut acc = C::Base::ONE;
         for k in 0..m {
             let b = self.queue_bucket[k] as usize;
             let base = &self.bases[self.queue_point[k] as usize];
@@ -353,18 +409,10 @@ impl<'a, C: PastaCurve, const SECRET: bool> Buckets<'a, C, SECRET> {
                 self.kind[k] = Kind::Add;
             }
             self.den[k] = d;
-            self.prefix[k] = acc;
-            acc *= d;
         }
-        // Every denominator is nonzero, so `acc` is invertible.
-        let mut inv = if SECRET {
-            acc.invert().unwrap_or(C::Base::ZERO)
-        } else {
-            acc.invert_vartime().unwrap_or(C::Base::ZERO)
-        };
+        invert_queued::<C::Base, SECRET>(&mut self.den[..m], &mut self.prefix[..m]);
         for k in (0..m).rev() {
-            let dinv = inv * self.prefix[k];
-            inv *= self.den[k];
+            let dinv = self.den[k];
             let b = self.queue_bucket[k] as usize;
             let base = &self.bases[self.queue_point[k] as usize];
             match self.kind[k] {
@@ -395,11 +443,16 @@ impl<'a, C: PastaCurve, const SECRET: bool> Buckets<'a, C, SECRET> {
         self.queue_bucket.clear();
         self.queue_point.clear();
         self.queue_neg.clear();
-        if self.epoch == u32::MAX {
+        if self.epoch == EPOCH_MASK {
             self.mark.iter_mut().for_each(|m| *m = 0);
             self.epoch = 1;
         } else {
             self.epoch += 1;
+        }
+        // All parked bucket IDs are distinct. Fewer than cap roll into this
+        // empty epoch, so reinsertion cannot flush or park recursively.
+        while let Some([b, p, negative]) = self.parked.pop() {
+            self.insert(b as usize, p as usize, negative != 0);
         }
     }
 
@@ -466,6 +519,7 @@ impl<'a, C: PastaCurve, const SECRET: bool> Buckets<'a, C, SECRET> {
             self.overflow_used.iter_mut().zeroize();
             // The queues are empty after a flush; `Vec::zeroize` also clears
             // entries left by an unwind and zeroes the spare capacity.
+            self.parked.zeroize();
             self.queue_bucket.zeroize();
             self.queue_point.zeroize();
             self.queue_neg.zeroize();
@@ -474,6 +528,18 @@ impl<'a, C: PastaCurve, const SECRET: bool> Buckets<'a, C, SECRET> {
             self.prefix.iter_mut().zeroize();
         }
     }
+}
+
+/// The queue gives cancellations a unit denominator. The secret path keeps its
+/// constant-time inversion and wipes all scratch through the shared batch kernel.
+fn invert_queued<F: PastaField, const SECRET: bool>(den: &mut [F], prefix: &mut [F]) {
+    crate::field::batch_invert_nonzero(den, prefix, |product| {
+        Some(if SECRET {
+            product.invert().unwrap_or(F::ZERO)
+        } else {
+            product.invert_vartime().unwrap_or(F::ZERO)
+        })
+    });
 }
 
 impl<C: PastaCurve, const SECRET: bool> Drop for Buckets<'_, C, SECRET> {
@@ -544,23 +610,61 @@ pub(crate) struct Plan {
     pub(crate) bytes: usize,
 }
 
-/// Cost of the variable-base MSM with window `c` in multiplication units:
-/// `nw * (n * 6 + 2^(c-1) * 25)` (a batch-affine bucket addition costs about
-/// six multiplications; reducing one bucket about 25).
-fn model_cost(n: usize, bits: usize, c: usize) -> u128 {
-    let nw = num_windows(bits, c) as u128;
-    let n = n as u128;
-    nw * (n * 6 + (1u128 << (c - 1)) * 25)
+/// Cost-model constants in units of one batch-affine bucket addition: one
+/// shared field inversion, and reducing one bucket by summation by parts.
+/// Fitted to a Pixel 6 plan sweep (b04a57, 2026-11-08, `plan_sweep_experiment`,
+/// 497 measured plans over 16 workloads): the planner's picks came within a
+/// geometric mean of 7% of the fastest measured plan (19% before), and no
+/// measured workload became more than 2.2% slower.
+const INVERSION: u128 = 4;
+const REDUCTION: u128 = 3;
+
+/// Window groupings the planner considers, besides the even split across the
+/// workers and all windows in one task (the shapes the sweep measured).
+const GROUPINGS: [usize; 3] = [1, 2, 4];
+
+/// Point splits the planner considers for inputs of at least 8192 points,
+/// besides the split that gives every worker a task.
+const SPLITS: [usize; 3] = [1, 2, 4];
+
+/// Modelled cost of one plan per worker, in 1/1024 of a batch-affine bucket
+/// addition.
+///
+/// A task adds `ceil(n / chunks)` points to each of its windows and then
+/// reduces each window's buckets, so splitting the points repeats the
+/// reductions, and a batch shares one inversion over at most a quarter of the
+/// task's buckets. Claiming loops spread the total over `concurrency` workers.
+fn makespan(
+    n: usize,
+    c: usize,
+    nw: usize,
+    per_group: usize,
+    chunks: usize,
+    concurrency: usize,
+) -> u128 {
+    let nb_per = 1u128 << (c - 1);
+    let cap = (per_group as u128 * nb_per / 4).clamp(16, MAX_BATCH as u128);
+    let insert = 1024 + INVERSION * 1024 / cap;
+    let reduce = REDUCTION * 1024 * nb_per;
+    let total = nw as u128 * (n as u128 * insert + chunks as u128 * reduce);
+    total / concurrency as u128
 }
 
-/// Picks the window and task split for `n` scalars of at most `bits` bits on
-/// `threads` workers within `budget` bytes.
+/// The first occurrence of `value` among `options[..=index]`.
+fn first_of(options: &[usize], index: usize) -> bool {
+    !options[..index].contains(&options[index])
+}
+
+/// Picks the window, window grouping and point split for `n` scalars of at
+/// most `bits` bits on `threads` workers within `budget` bytes.
 ///
-/// For every window width the planner first splits windows across the
-/// workers (keeping one task's buckets near the L2 size), then lowers the
-/// number of concurrently live tasks until the bucket and digit scratch fits
-/// the budget. Among feasible widths it minimises the modelled cost divided by
-/// the achieved concurrency.
+/// For every window width it scores a small set of groupings (a task's buckets
+/// stay near the L2 size) and point splits (only from 8192 points), lowers the
+/// number of live tasks until the scratch fits the budget, and keeps the plan
+/// with the smallest modelled [`makespan`]. A one-window task is always among
+/// the groupings, so a width is feasible exactly when [`min_plan_bytes`] says
+/// so. Ties go to the larger grouping on one worker (fewer tasks) and to the
+/// smaller grouping on several (more tasks to balance unequal cores).
 pub(crate) fn plan(n: usize, bits: usize, threads: usize, budget: usize) -> Option<Plan> {
     let threads = threads.max(1);
     let mut best: Option<(u128, Plan)> = None;
@@ -571,56 +675,67 @@ pub(crate) fn plan(n: usize, bits: usize, threads: usize, budget: usize) -> Opti
         let Some(avail) = budget.checked_sub(fixed) else {
             continue;
         };
-        let max_windows_per_task = ((2usize << 20) / (nb_per * BUCKET_BYTES)).max(1);
-        let mut per_group = nw
-            .div_ceil(threads.min(nw))
-            .min(max_windows_per_task)
-            .max(1);
-        // Shrink tasks to one window if a single task would not fit.
-        while per_group > 1 && task_bytes(per_group, nb_per)? > avail {
-            per_group = per_group.div_ceil(2);
-        }
-        let task_bytes = task_bytes(per_group, nb_per)?;
-        if task_bytes > avail {
-            continue;
-        }
-        let groups = nw.div_ceil(per_group);
-        let chunks = if threads > groups && n >= 8192 {
-            threads.div_ceil(groups)
+        let largest = nw.min(((2usize << 20) / (nb_per * BUCKET_BYTES)).max(1));
+        let even = nw.div_ceil(threads.min(nw));
+        let [g1, g2, g4] = GROUPINGS;
+        let groupings: [usize; 5] = if threads == 1 {
+            [largest, g4, g2, g1, g1]
         } else {
-            1
+            [g1, g2, g4, even, largest]
         };
-        let concurrency = (groups * chunks)
-            .min(threads)
-            .min(avail / task_bytes)
-            .max(1);
-        let bytes = concurrency * task_bytes + fixed;
-        let cost = model_cost(n, bits, c) / (concurrency as u128);
-        if best.is_none_or(|(b, _)| cost < b) {
-            best = Some((
-                cost,
-                Plan {
-                    c,
-                    nw,
-                    groups,
-                    per_group,
-                    chunks,
-                    concurrency,
-                    bytes,
-                },
-            ));
+        for (index, &per_group) in groupings.iter().enumerate() {
+            if per_group > largest || !first_of(&groupings, index) {
+                continue;
+            }
+            let loop_bytes = loop_bytes(nw, per_group, nb_per)?;
+            if loop_bytes > avail {
+                continue;
+            }
+            let groups = nw.div_ceil(per_group);
+            let [s1, s2, s4] = SPLITS;
+            let splits: [usize; 4] = if threads == 1 || n < 8192 {
+                [s1; 4]
+            } else {
+                [s1, s2, s4, threads.div_ceil(groups)]
+            };
+            for (split, &chunks) in splits.iter().enumerate() {
+                if !first_of(&splits, split) || (chunks > 1 && groups * chunks > 4 * threads) {
+                    continue;
+                }
+                let concurrency = (groups * chunks)
+                    .min(threads)
+                    .min(avail / loop_bytes)
+                    .max(1);
+                let cost = makespan(n, c, nw, per_group, chunks, concurrency);
+                if best.is_none_or(|(b, _)| cost < b) {
+                    best = Some((
+                        cost,
+                        Plan {
+                            c,
+                            nw,
+                            groups,
+                            per_group,
+                            chunks,
+                            concurrency,
+                            bytes: concurrency * loop_bytes + fixed,
+                        },
+                    ));
+                }
+            }
         }
     }
     best.map(|(_, p)| p)
 }
 
 /// The smallest budget [`plan`] accepts: over every window width, the digits
-/// of all windows, skip flags and window sums, plus one task holding a single
-/// window's buckets and result, exactly the feasibility test of [`plan`].
+/// of all windows, skip flags and window sums, plus one claiming loop holding a
+/// single window's buckets and result and its accumulator, exactly the
+/// feasibility test of [`plan`].
 pub(crate) fn min_plan_bytes(n: usize, bits: usize) -> usize {
     (MIN_WINDOW..=MAX_WINDOW)
         .filter_map(|c| {
-            fixed_bytes(n, num_windows(bits, c))?.checked_add(task_bytes(1, 1usize << (c - 1))?)
+            let nw = num_windows(bits, c);
+            fixed_bytes(n, nw)?.checked_add(loop_bytes(nw, 1, 1usize << (c - 1))?)
         })
         .min()
         .unwrap_or(usize::MAX)
@@ -652,19 +767,44 @@ pub(crate) fn run_task_cancellable<C: PastaCurve, const SECRET: bool>(
 ) -> (usize, Zeroizing<Vec<C>>) {
     let w0 = group * plan.per_group;
     let w1 = ((group + 1) * plan.per_group).min(plan.nw);
-    if w0 >= w1 || CancellationToken::checkpoint(cancellation).is_err() {
-        return (w0, Zeroizing::new(Vec::new()));
-    }
     let n = bases.len();
-    let nb_per = 1usize << (plan.c - 1);
-    let windows = w1 - w0;
-    let mut buckets = Buckets::<C, SECRET>::new(bases, windows * nb_per);
     let step = n.div_ceil(plan.chunks);
     let i0 = chunk * step;
     let i1 = ((chunk + 1) * step).min(n);
-    for (i, _) in skip.iter().enumerate().take(i1).skip(i0) {
+    let sums = run_range_cancellable::<C, SECRET>(
+        bases,
+        skip,
+        digits,
+        plan.c,
+        w0..w1,
+        i0..i1,
+        cancellation,
+    );
+    (w0, sums)
+}
+
+/// The bucket phase of windows `windows` over points `points`: one bucket set
+/// for those windows, then each window's sum. Returns no sums for an empty
+/// window range or a cancelled run.
+pub(crate) fn run_range_cancellable<C: PastaCurve, const SECRET: bool>(
+    bases: &[C::AffineExt],
+    skip: &[bool],
+    digits: &Digits,
+    c: usize,
+    windows: core::ops::Range<usize>,
+    points: core::ops::Range<usize>,
+    cancellation: Option<&CancellationToken>,
+) -> Zeroizing<Vec<C>> {
+    let (w0, w1) = (windows.start, windows.end);
+    if w0 >= w1 || CancellationToken::checkpoint(cancellation).is_err() {
+        return Zeroizing::new(Vec::new());
+    }
+    let nb_per = 1usize << (c - 1);
+    let count = w1 - w0;
+    let mut buckets = Buckets::<C, SECRET>::new(bases, count * nb_per);
+    for i in points {
         if i % 256 == 0 && CancellationToken::checkpoint(cancellation).is_err() {
-            return (w0, Zeroizing::new(Vec::new()));
+            return Zeroizing::new(Vec::new());
         }
         if skip[i] {
             continue;
@@ -678,11 +818,135 @@ pub(crate) fn run_task_cancellable<C: PastaCurve, const SECRET: bool>(
         }
     }
     buckets.flush();
-    let sums = (0..windows)
+    let sums = (0..count)
         .map(|gw| buckets.reduce(gw * nb_per, nb_per))
         .collect();
     // Dropping `buckets` wipes its scratch in secret mode.
-    (w0, Zeroizing::new(sums))
+    Zeroizing::new(sums)
+}
+
+/// Fewest buckets a claim of a split column covers: a batch inversion then
+/// spans at least 128 additions (a quarter of the buckets), so splitting a
+/// column costs at most about 3% more per insertion (`INVERSION / 128`).
+const MIN_CLAIM_BUCKETS: usize = 512;
+
+/// Scratch per window of a claimed batch besides [`fixed_bytes`]: the
+/// window's sum as its claim returned it, and that claim's share of a result
+/// slot.
+const CLAIM_WINDOW_BYTES: usize = 96 + 64;
+
+/// How one column of a claimed batch is cut into window ranges.
+///
+/// A claim covers `least..=most` consecutive windows of one column: `most`
+/// keeps a claim's buckets near the L2 size (the planner's largest grouping)
+/// and within the per-kernel budget, `least` keeps a batch inversion
+/// amortised. A column whose buckets are few is never split
+/// (`least == most == nw`); a split column has `most >= 2 * least - 1`, so a
+/// claim can always leave either nothing or at least `least` windows behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColumnPlan {
+    /// Window width.
+    pub(crate) c: usize,
+    /// Number of windows.
+    pub(crate) nw: usize,
+    /// Fewest windows in one claim.
+    pub(crate) least: usize,
+    /// Most windows in one claim.
+    pub(crate) most: usize,
+    /// The column's digits, skip flags, window sums and claimed results.
+    pub(crate) fixed: usize,
+    /// One claiming loop's live claim at `most` windows.
+    pub(crate) task: usize,
+}
+
+/// The window width and claim sizes for one column of `n` scalars of at most
+/// `bits` bits in a claimed batch, or `None` when no width fits `budget` (the
+/// per-kernel limit, as for one column's own plan).
+///
+/// Every width is scored by [`makespan`] at its smallest claim, because the
+/// claims of a batch shrink towards `least` windows as its work runs out; a
+/// point split is never used, so no window is reduced twice.
+pub(crate) fn column_plan(n: usize, bits: usize, budget: usize) -> Option<ColumnPlan> {
+    let mut best: Option<(u128, ColumnPlan)> = None;
+    for c in MIN_WINDOW..=MAX_WINDOW {
+        let nw = num_windows(bits, c);
+        let nb_per = 1usize << (c - 1);
+        let fixed = fixed_bytes(n, nw)?.checked_add(nw.checked_mul(CLAIM_WINDOW_BYTES)?)?;
+        let Some(avail) = budget.checked_sub(fixed) else {
+            continue;
+        };
+        let largest = nw.min(((2usize << 20) / (nb_per * BUCKET_BYTES)).max(1));
+        let Some(most) = (1..=largest)
+            .rev()
+            .find(|&windows| task_bytes(windows, nb_per).is_some_and(|bytes| bytes <= avail))
+        else {
+            continue;
+        };
+        let (least, most) = if nw * nb_per <= 2 * MIN_CLAIM_BUCKETS && most == nw {
+            (nw, nw)
+        } else {
+            let least = MIN_CLAIM_BUCKETS.div_ceil(nb_per).min(nw);
+            (least.min(most.div_ceil(2)), most)
+        };
+        let task = task_bytes(most, nb_per)?;
+        let cost = makespan(n, c, nw, least, 1, 1);
+        if best.is_none_or(|(b, _)| cost < b) {
+            best = Some((
+                cost,
+                ColumnPlan {
+                    c,
+                    nw,
+                    least,
+                    most,
+                    fixed,
+                    task,
+                },
+            ));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Claims take about `1 / (GUIDE * loops)` of the windows still unclaimed in a
+/// batch. Early claims are large (fewer, better amortised tasks); the last are
+/// single windows, so a fast worker can finish the batch while a slow one
+/// completes its claim. With 4, a worker's first claim is about 3% of the
+/// batch, which a Pixel 6 little core (about 1/7 of a big core's rate on this
+/// kernel) completes within about half of the batch's time.
+pub(crate) const GUIDE: usize = 4;
+
+/// The claim that starts at window `pos` of a batch whose columns occupy
+/// `starts[j]..starts[j + 1]` (`starts[0] == 0`, the last entry the batch's
+/// total) and cut by `bounds[j] = (least, most)`: its column, first window and
+/// window count.
+///
+/// The count is the guided share of the windows left in the batch, clamped to
+/// the column's claim sizes and the column's end; a claim never leaves fewer
+/// than `least` windows of its column behind. Successive claims from 0
+/// therefore cover every window exactly once.
+pub(crate) fn claim_at(
+    pos: usize,
+    starts: &[usize],
+    bounds: &[(usize, usize)],
+    loops: usize,
+) -> (usize, usize, usize) {
+    let total = starts[starts.len() - 1];
+    let column = starts.partition_point(|&start| start <= pos) - 1;
+    let left = starts[column + 1] - pos;
+    let (least, most) = bounds[column];
+    let guided = (total - pos)
+        .div_ceil(GUIDE * loops.max(1))
+        .clamp(least, most);
+    let count = if guided >= left {
+        left
+    } else if left - guided >= least {
+        guided
+    } else if left <= most {
+        left
+    } else {
+        left - least
+    };
+    (column, pos - starts[column], count)
 }
 
 /// Combines per-window sums: `sum_w 2^(c w) * W_w`.
@@ -748,7 +1012,31 @@ mod tests {
         assert!(min_plan_bytes(1 << 16, 255) > 1000);
         assert_eq!(min_plan_bytes(usize::MAX, 255), usize::MAX);
         assert_eq!(num_windows(255, 15), 18);
-        assert!(model_cost(1000, 255, 8) > 0);
+        assert!(makespan(1000, 8, num_windows(255, 8), 1, 1, 1) > 0);
+    }
+
+    /// The two costs the old model left out, on the shapes the Pixel 6 sweep
+    /// measured: 13-bit rows on one worker planned 7-bit windows whose batches
+    /// shared one inversion over 32 additions (1.32x the fastest plan), and
+    /// 11-bit rows on eight workers split 16,384 points into eight tasks that
+    /// each reduced 2,048 buckets for 2,048 points (2.1x the fastest plan).
+    #[test]
+    fn planner_counts_batch_inversions_and_repeated_reductions() {
+        let budget = crate::msm::MemoryBudget::DEFAULT.bytes();
+        let narrow = plan(16_384, 13, 1, budget).unwrap();
+        let cap = (narrow.per_group << (narrow.c - 1)) / 4;
+        assert!(cap >= 64, "{narrow:?}");
+        let split = plan(16_384, 11, 8, budget).unwrap();
+        assert!(
+            16_384_usize.div_ceil(split.chunks) > 1 << (split.c - 1),
+            "every task should add more points than it has buckets per window: {split:?}"
+        );
+        // Splitting the points repeats every window's reduction.
+        let nw = num_windows(255, 12);
+        assert!(makespan(16_384, 12, nw, 1, 8, 8) > makespan(16_384, 12, nw, 1, 1, 8));
+        // A larger batch amortises the shared inversion over more additions.
+        let nw = num_windows(13, 7);
+        assert!(makespan(16_384, 7, nw, 1, 1, 1) > makespan(16_384, 7, nw, 2, 1, 1));
     }
 
     #[test]
@@ -764,6 +1052,7 @@ mod tests {
                 + bytes(&buckets.mark)
                 + bytes(&buckets.overflow)
                 + bytes(&buckets.overflow_used)
+                + bytes(&buckets.parked)
                 + bytes(&buckets.queue_bucket)
                 + bytes(&buckets.queue_point)
                 + bytes(&buckets.queue_neg)

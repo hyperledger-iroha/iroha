@@ -22,13 +22,14 @@ fn checked_router_proposer_fixture() -> iroha_data_model::account::AccountId {
     )
 }
 #[test]
-fn gov_router_proposer_fixture_uses_checked_ed25519_key_generation() {
+fn gov_router_proposer_fixture_uses_checked_default_key_generation() {
+    // The proposer only names a seeded governance record and signs nothing, so it keeps the
+    // default algorithm.
     let proposer = checked_router_proposer_fixture();
     let algorithm = proposer
-        .expect_single_signatory()
-        .try_algorithm()
-        .expect("fixture governance router proposer public key has a valid algorithm");
-    assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
+        .single_key_algorithm()
+        .expect("fixture governance router proposer is a single-key account");
+    assert_eq!(algorithm, iroha_crypto::Algorithm::default());
 }
 #[tokio::test]
 async fn gov_proposal_get_router_mapping() {
@@ -42,8 +43,13 @@ async fn gov_proposal_get_router_mapping() {
     let mut raw_state = State::new_for_testing(World::default(), kura, query);
     let id_bytes = [0xCDu8; 32];
     let id_hex = hex::encode(id_bytes);
-    let header =
-        iroha_data_model::block::BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, 0, 0);
+    let header = iroha_data_model::block::BlockHeader::new(
+        iroha_primitives::nonzero!(1_u64),
+        None,
+        None,
+        0,
+        0,
+    );
     {
         // Open and immediately drop a state block to set up initial header if required.
         let _ = raw_state.block(header);

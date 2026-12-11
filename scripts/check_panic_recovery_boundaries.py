@@ -55,6 +55,7 @@ NO_BARE_BLOCKING = (
     "crates/irohad/src/runtime_provider_broker/platform_provider_clients_01.rs",
     "crates/irohad/src/runtime_provider_broker/platform_provider_clients_03.rs",
     "crates/irohad/src/sorafs_provider_ingest_finalized_query.rs",
+    "crates/irohad/src/sorafs_provider_ingest_finalized_query/archive_retention.rs",
     "crates/irohad/src/sorafs_provider_ingest_runtime.rs",
     "crates/irohad/src/sorafs_provider_ingest_runtime/https_source.rs",
     "crates/irohad/src/external_software_signer/musubi_attestation.rs",
@@ -76,6 +77,11 @@ NO_BARE_STD_THREAD = (
 )
 
 REQUIRED_SNIPPETS = {
+    "crates/irohad/src/sorafs_provider_ingest_finalized_query/archive_retention.rs": (
+        "spawn_blocking_recoverable(move || worker.tick())",
+        "recover_joined(joined)",
+        "interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip)",
+    ),
     "crates/iroha_panic_hook/src/lib.rs": (
         "pub fn catch_unwind_suppressed",
         "with_hook_suppressed_async",
@@ -109,7 +115,9 @@ REQUIRED_SNIPPETS = {
     "crates/iroha_torii/src/sorafs/api/storage_token_issuance.rs": (
         "let worker_issuer = Arc::clone(&issuer);",
         'sorafs_heavy_blocking_task(&state, "SoraFS token issuance", move ||',
-        "let issuance_result = worker_issuer.issue_token(",
+        "None => worker_issuer.issue_token(",
+        "Some(previous) => worker_issuer.recover_undelivered(previous)",
+        "worker_issuer.issue_paid(",
         "account-read policy changed during token issuance",
     ),
     "crates/iroha_torii/src/sorafs/api/stream_token_enforcement.rs": (
@@ -178,7 +186,10 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
     Path("crates/iroha_core/src") / name
     for name in (
         "executor_tests.rs",
+        "executor_formatting_tests.rs",
         "executor_custody_tests.rs",
+        "executor_restricted_dataspace_read_tests.rs",
+        "executor_content_publish_permission_tests.rs",
         "executor_privacy_occurrence_tests.rs",
         "executor_account_lineage_tests.rs",
         "executor_contract_deployment_tests.rs",
@@ -231,14 +242,23 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor_opaque_sccp_record_tests.rs",
         "executor/fee_sponsor_multisig.rs",
         "executor/fee_sponsor_multisig_tests.rs",
+        "executor/generic_carrier.rs",
+        "executor/generic_carrier/tests.rs",
+        "executor/generic_carrier/integration_tests.rs",
         "executor_runtime_memory_tests.rs",
         "executor_public_pin_admission_tests.rs",
         "executor_opaque_monetary_tests.rs",
+        "executor_runtime_obligation_profile_tests.rs",
         "executor/root_scope/tests/amx_approvals.rs",
         "executor/root_scope/tests/amx_roles.rs",
         "executor/root_scope/tests/contract_permissions.rs",
         "executor/root_scope/tests/role_removal.rs",
+        "executor/root_scope/tests/runtime_history.rs",
         "executor/root_scope/tests/decode_refusal.rs",
+        # Executor dispatch calls this State-owned unwind/restoration scope.
+        # Method calls do not create a textual module edge from executor.rs.
+        "state/trigger_lifecycle.rs",
+        "state/trigger_lifecycle_tests.rs",
     )
 )
 AUDITED_SOURCE_PATHS = (
@@ -1607,47 +1627,106 @@ def _token_issuance_worker_policy_failures(source: str) -> list[str]:
     if function is None:
         return [failure]
     values, _ = function
-    owner = """
+    # This review covers the owned work, including the fast acknowledgement. An
+    # acknowledgement can expose pending status only. Each successful issuance
+    # must complete the physical worker and pass its fresh policy check.
+    protocol = r'''
         let worker_issuer = Arc::clone(&issuer);
         let worker_state = state.state.clone();
-        let issuance_result = match sorafs_heavy_blocking_task(
-            &state, "SoraFS token issuance", move || {
-    """
-    workers = occurrences(owner, values)
-    if len(workers) != 1:
-        return [failure]
-    worker_opening = workers[0] + len(_rust_tokens(owner)) - 1
-    worker = body_after(worker_opening, values)
-    if worker is None:
-        return [failure]
-    body, closing = worker
-    expected_body = """
-        let policy = account.as_ref().map(|account| {
-            current_account_read_policy(&worker_state, account, ProviderId::new(provider_id),)
-        }).transpose()?;
-        let issuance_result = worker_issuer.issue_token(
-            quota_subject, manifest_cid, provider_id, profile_handle, overrides, policy.as_ref(),
-        );
-        if let Some(account) = &account
-            && Some(current_account_read_policy(
+        let (acknowledge, mut accepted) = tokio::sync::oneshot::channel();
+        let pending = if let Some(op) = &req.paid_readback {
+            let Ok(encoded) = norito::json::to_vec(&req) else {
+                return json_error(StatusCode::BAD_REQUEST, "invalid paid account-token request",);
+            };
+            let status = super::token::paid::StatusKey::new(
+                quota_subject, &encoded, &manifest_cid, &profile_handle,
+            );
+            let body = format!(
+                r#"{{"schema":"sorafs.account_token.pending.v1","paid_readback":"{op}","provider":"{}","manifest":"{}"}}"#,
+                req.provider_id_hex, req.manifest_id_hex
+            );
+            if std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .is_ok_and(|now| issuer.paid_work_active(status, now.as_secs()))
+            {
+                return paid_token_pending_response(body, &client_id, &nonce);
+            }
+            Some((body, status))
+        } else { None };
+        let status = pending.as_ref().map(|(_, status)| *status);
+        let workspace = req.paid_readback.as_ref().map(|_| {
+            state.sorafs_node.config().data_dir().join("paid-account-tokens-v1")
+        });
+        let worker = sorafs_heavy_blocking_task(&state, "SoraFS token issuance", move || {
+            let policy = account.as_ref().map(|account| {
+                current_account_read_policy(&worker_state, account, ProviderId::new(provider_id))
+            }).transpose()?;
+            let delivery = policy.as_ref()
+                .filter(|_| req.paid_readback.is_none() && !norito::core::decode_limits_active())
+                .map(|policy| {
+                    super::token::delivery::AccountDelivery::new(
+                        quota_subject, req.manifest_id_hex.clone(), manifest_cid.clone(),
+                        provider_id, profile_handle.clone(), overrides, policy.clone(),
+                    )
+                });
+            let recovered = delivery.as_ref()
+                .and_then(|request| worker_issuer.take_undelivered(request));
+            let issuance_result = if let (Some(operation), Some(path), Some(policy), Some(status)) = (
+                req.paid_readback.as_deref(), workspace.as_deref(), policy.as_ref(), status,
+            ) {
+                worker_issuer.issue_paid(path, super::token::paid::Request {
+                    subject: quota_subject, operation, manifest_id: &req.manifest_id_hex,
+                    manifest_cid: &manifest_cid, provider: provider_id, profile: &profile_handle,
+                    overrides, policy,
+                }, status, acknowledge,)
+            } else {
+                match recovered {
+                    Some(previous) => worker_issuer.recover_undelivered(previous),
+                    None => worker_issuer.issue_token(
+                        quota_subject, manifest_cid, provider_id, profile_handle, overrides,
+                        policy.as_ref(),
+                    ),
+                }
+            };
+            if let Some(account) = &account && Some(current_account_read_policy(
                 &worker_state, account, ProviderId::new(provider_id),
-            )?) != policy
-        {
-            return Err(json_error(
-                StatusCode::FORBIDDEN,
-                "account-read policy changed during token issuance",
-            ));
-        }
-        Ok(issuance_result)
-    """
-    expected = [token.text for token in _rust_tokens(expected_body)]
-    joined = [token.text for token in _rust_tokens("""
-        }).await {
+            )?) != policy {
+                return Err(json_error(StatusCode::FORBIDDEN, "account-read policy changed during token issuance",));
+            }
+            let issuance_result = issuance_result.and_then(|mut issue| {
+                if req.paid_readback.is_some() {
+                    if let Err(error) = worker_issuer.paid_release_time(&issue.token.body) {
+                        iroha_crypto::zeroize_value_for_confidential_discard(&mut issue.token.signature,);
+                        return Err(error);
+                    }
+                }
+                Ok(issue)
+            });
+            Ok(issuance_result.map(|issue| {
+                super::token::delivery::WorkerDelivery::new(worker_issuer, delivery, issue)
+            }))
+        });
+        tokio::pin!(worker);
+        let completed = if let Some((body, _)) = pending {
+            tokio::select! {
+                biased;
+                Ok(()) = &mut accepted => { return paid_token_pending_response(body, &client_id, &nonce) },
+                result = &mut worker => result,
+            }
+        } else { worker.await };
+        let issuance_result = match completed {
             Ok(issuance_result) => issuance_result,
             Err(response) => return response,
         };
-    """)]
-    if body != expected or values[closing:closing + len(joined)] != joined:
+        let token_issue = match issuance_result {
+            Ok(token) => token.receive(),
+    '''
+    starts = occurrences("let worker_issuer =", values)
+    if len(starts) != 1:
+        return [failure]
+    start = starts[0]
+    prior = values[:start]
+    expected = [token.text for token in _rust_tokens(protocol)]
+    if prior.count("{") != prior.count("}") or values[start:start + len(expected)] != expected:
         return [failure]
     return []
 

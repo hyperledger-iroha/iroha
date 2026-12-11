@@ -59,6 +59,9 @@ mod confidential_policy_tests;
 #[path = "table_capture/contract_subject_tests.rs"]
 mod contract_subject_tests;
 #[cfg(test)]
+#[path = "table_capture/native_game_tests.rs"]
+mod native_game_tests;
+#[cfg(test)]
 #[path = "table_capture/native_test_support.rs"]
 mod native_test_support;
 #[path = "table_capture/native_world.rs"]
@@ -66,6 +69,12 @@ mod native_world;
 #[cfg(test)]
 #[path = "table_capture/proof_status_tests.rs"]
 mod proof_status_tests;
+#[cfg(test)]
+#[path = "table_capture/runtime_retirement_tests.rs"]
+mod runtime_retirement_tests;
+#[cfg(test)]
+#[path = "table_capture/sorafs_authority_tests.rs"]
+mod sorafs_authority_tests;
 #[cfg(test)]
 #[path = "table_capture/validation_fee_proposal_tests.rs"]
 mod validation_fee_proposal_tests;
@@ -246,6 +255,146 @@ capture_world_table_once!(
     capture_game_partitions_once,
     game_partitions,
     "world.game_partitions"
+);
+capture_world_table_once!(
+    capture_account_signing_keys_once,
+    account_signing_keys,
+    "world.account_signing_keys"
+);
+capture_world_table_once!(
+    capture_account_signing_key_reservations_once,
+    account_signing_key_reservations,
+    "world.account_signing_key_reservations"
+);
+capture_world_table_once!(
+    capture_private_swap_pools_once,
+    private_swap_pools,
+    "world.private_swap_pools"
+);
+capture_world_table_once!(
+    capture_priced_settlement_bundles_once,
+    priced_settlement_bundles,
+    "world.priced_settlement_bundles"
+);
+capture_world_table_once!(
+    capture_private_swap_head_locks_once,
+    private_swap_head_locks,
+    "world.private_swap_head_locks"
+);
+capture_world_table_once!(
+    capture_private_swap_transitions_once,
+    private_swap_transitions,
+    "world.private_swap_transitions"
+);
+capture_world_table_once!(
+    capture_runtime_obligations_once,
+    runtime_obligations,
+    "world.runtime_obligations"
+);
+capture_world_table_once!(
+    capture_runtime_deferred_consents_once,
+    runtime_deferred_consents,
+    "world.runtime_deferred_consents"
+);
+capture_world_table_once!(
+    capture_runtime_amx_captures_once,
+    runtime_amx_captures,
+    "world.runtime_amx_captures"
+);
+capture_world_table_once!(
+    capture_runtime_game_transfers_once,
+    runtime_game_transfers,
+    "world.runtime_game_transfers"
+);
+capture_world_table_once!(
+    capture_c10_contract_manifests_once,
+    c10_contract_manifests,
+    "world.c10_contract_manifests"
+);
+capture_world_table_once!(
+    capture_c10_contract_profiles_once,
+    c10_contract_profiles,
+    "world.c10_contract_profiles"
+);
+capture_world_table_once!(
+    capture_c10_triggers_once,
+    c10_triggers,
+    "world.c10_triggers"
+);
+capture_world_table_once!(
+    capture_kagemusha_spartan_programs_once,
+    kagemusha_spartan_programs,
+    "world.kagemusha_spartan_programs"
+);
+capture_world_table_once!(
+    capture_runtime_retirements_once,
+    runtime_retirements,
+    "world.runtime_retirements"
+);
+capture_world_table_once!(
+    capture_runtime_generic_artifacts_once,
+    runtime_generic_artifacts,
+    "world.runtime_generic_artifacts"
+);
+capture_world_table_once!(
+    capture_runtime_generic_values_once,
+    runtime_generic_values,
+    "world.runtime_generic_values"
+);
+capture_world_table_once!(
+    capture_runtime_escrow_captures_once,
+    runtime_escrow_captures,
+    "world.runtime_escrow_captures"
+);
+capture_world_table_once!(
+    capture_runtime_migrations_once,
+    runtime_migrations,
+    "world.runtime_migrations"
+);
+capture_world_table_once!(
+    capture_runtime_boundaries_once,
+    runtime_boundaries,
+    "world.runtime_boundaries"
+);
+capture_world_table_once!(
+    capture_sorafs_authority_proposals_once,
+    sorafs_authority_proposals,
+    "world.sorafs_authority_proposals"
+);
+capture_world_table_once!(
+    capture_sorafs_authority_heads_once,
+    sorafs_authority_heads,
+    "world.sorafs_authority_heads"
+);
+capture_world_table_once!(
+    capture_sorafs_authority_leases_once,
+    sorafs_authority_leases,
+    "world.sorafs_authority_leases"
+);
+capture_world_table_once!(
+    capture_parliament_anonymous_attempts_once,
+    parliament_anonymous_attempts,
+    "world.parliament_anonymous_attempts"
+);
+capture_world_table_once!(
+    capture_parliament_anonymous_registrations_once,
+    parliament_anonymous_registrations,
+    "world.parliament_anonymous_registrations"
+);
+capture_world_table_once!(
+    capture_parliament_anonymous_boards_once,
+    parliament_anonymous_boards,
+    "world.parliament_anonymous_boards"
+);
+capture_world_table_once!(
+    capture_parliament_anonymous_due_once,
+    parliament_anonymous_due,
+    "world.parliament_anonymous_due"
+);
+capture_world_table_once!(
+    capture_parliament_anonymous_runtime_enactments_once,
+    parliament_anonymous_runtime_enactments,
+    "world.parliament_anonymous_runtime_enactments"
 );
 capture_world_table_once!(
     capture_nft_sale_offers_once,
@@ -860,6 +1009,34 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_execution_proof_verifications_once::MATERIALIZER,
     capture_game_sessions_once::MATERIALIZER,
     capture_game_partitions_once::MATERIALIZER,
+    capture_account_signing_keys_once::MATERIALIZER,
+    capture_account_signing_key_reservations_once::MATERIALIZER,
+    capture_private_swap_pools_once::MATERIALIZER,
+    capture_priced_settlement_bundles_once::MATERIALIZER,
+    capture_private_swap_head_locks_once::MATERIALIZER,
+    capture_private_swap_transitions_once::MATERIALIZER,
+    capture_runtime_obligations_once::MATERIALIZER,
+    capture_runtime_deferred_consents_once::MATERIALIZER,
+    capture_runtime_amx_captures_once::MATERIALIZER,
+    capture_runtime_game_transfers_once::MATERIALIZER,
+    capture_c10_contract_manifests_once::MATERIALIZER,
+    capture_c10_contract_profiles_once::MATERIALIZER,
+    capture_c10_triggers_once::MATERIALIZER,
+    capture_kagemusha_spartan_programs_once::MATERIALIZER,
+    capture_runtime_retirements_once::MATERIALIZER,
+    capture_runtime_generic_values_once::MATERIALIZER,
+    capture_runtime_generic_artifacts_once::MATERIALIZER,
+    capture_runtime_escrow_captures_once::MATERIALIZER,
+    capture_runtime_migrations_once::MATERIALIZER,
+    capture_runtime_boundaries_once::MATERIALIZER,
+    capture_sorafs_authority_proposals_once::MATERIALIZER,
+    capture_sorafs_authority_heads_once::MATERIALIZER,
+    capture_sorafs_authority_leases_once::MATERIALIZER,
+    capture_parliament_anonymous_attempts_once::MATERIALIZER,
+    capture_parliament_anonymous_registrations_once::MATERIALIZER,
+    capture_parliament_anonymous_boards_once::MATERIALIZER,
+    capture_parliament_anonymous_due_once::MATERIALIZER,
+    capture_parliament_anonymous_runtime_enactments_once::MATERIALIZER,
     capture_nft_sale_offers_once::MATERIALIZER,
     capture_nft_custody_records_once::MATERIALIZER,
     capture_vpn_leases_once::MATERIALIZER,
@@ -1314,6 +1491,34 @@ mod tests {
             "world.execution_proof_verifications",
             "world.game_sessions",
             "world.game_partitions",
+            "world.account_signing_keys",
+            "world.account_signing_key_reservations",
+            "world.private_swap_pools",
+            "world.priced_settlement_bundles",
+            "world.private_swap_head_locks",
+            "world.private_swap_transitions",
+            "world.runtime_obligations",
+            "world.runtime_deferred_consents",
+            "world.runtime_amx_captures",
+            "world.runtime_game_transfers",
+            "world.c10_contract_manifests",
+            "world.c10_contract_profiles",
+            "world.c10_triggers",
+            "world.kagemusha_spartan_programs",
+            "world.runtime_retirements",
+            "world.runtime_generic_values",
+            "world.runtime_generic_artifacts",
+            "world.runtime_escrow_captures",
+            "world.runtime_migrations",
+            "world.runtime_boundaries",
+            "world.sorafs_authority_proposals",
+            "world.sorafs_authority_heads",
+            "world.sorafs_authority_leases",
+            "world.parliament_anonymous_attempts",
+            "world.parliament_anonymous_registrations",
+            "world.parliament_anonymous_boards",
+            "world.parliament_anonymous_due",
+            "world.parliament_anonymous_runtime_enactments",
             "world.nft_sale_offers",
             "world.nft_custody_records",
             "world.vpn_leases",
@@ -2207,12 +2412,15 @@ mod tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = ivm::ProgramMetadata::default().encode();
+        let mut artifact = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
+            ..ivm::ProgramMetadata::default()
+        });
         artifact.extend_from_slice(&interface.encode_section());
         // CNTR's canonical Norito frame need not end on an instruction boundary.
         // A canonical empty LTLB section owns the padding; raw bytes between
         // sections would not be a valid production artifact.
-        let literal_prefix_len = artifact.len() - ivm::HEADER_SIZE + 16;
+        let literal_prefix_len = artifact.len() - ivm_abi::baseline::HEADER_SIZE + 16;
         let post_pad = (4 - literal_prefix_len % 4) % 4;
         artifact.extend_from_slice(b"LTLB");
         artifact.extend_from_slice(&0_u32.to_le_bytes()); // Literal count.
@@ -2220,21 +2428,31 @@ mod tests {
         artifact.extend_from_slice(&0_u32.to_le_bytes()); // Literal data length.
         artifact.resize(artifact.len() + post_pad, 0);
         let executable_offset = artifact.len();
-        let code_bytes = MAX_IMAGE_BYTES - (executable_offset - ivm::HEADER_SIZE);
+        let code_bytes = MAX_IMAGE_BYTES - (executable_offset - ivm_abi::baseline::HEADER_SIZE);
         assert!(code_bytes >= 16 && code_bytes.is_multiple_of(4));
-        artifact.extend_from_slice(&crate::ivm_test_support::unit_return());
-        let filler =
-            ivm::encoding::wide::encode_rr(ivm::instruction::wide::arithmetic::ADD, 3, 1, 2)
-                .to_le_bytes();
+        artifact.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+        let filler = ivm_abi::baseline::encoding::wide::encode_rr(
+            ivm_abi::baseline::instruction::wide::arithmetic::ADD,
+            3,
+            1,
+            2,
+        )
+        .to_le_bytes();
         for _ in 0..((code_bytes - 16) / filler.len()) {
             artifact.extend_from_slice(&filler);
         }
-        assert_eq!(artifact.len() - ivm::HEADER_SIZE, MAX_IMAGE_BYTES);
+        assert_eq!(
+            artifact.len() - ivm_abi::baseline::HEADER_SIZE,
+            MAX_IMAGE_BYTES
+        );
         assert!(norito::codec::encode_adaptive(&artifact).len() > MAX_IMAGE_BYTES);
-        let admitted = ivm::verify_contract_artifact(&artifact)
+        let admitted = ivm::verify_contract_artifact_with_declared_profile(&artifact)
             .expect("ceiling-sized CNTR artifact is production-admitted");
         assert_eq!(admitted.code_offset, executable_offset);
-        assert_eq!((admitted.code_offset - ivm::HEADER_SIZE) % 4, 0);
+        assert_eq!(
+            (admitted.code_offset - ivm_abi::baseline::HEADER_SIZE) % 4,
+            0
+        );
         let id = iroha_data_model::smart_contract::ContractArtifactId::new(
             iroha_model_base::topology::DataSpaceId::new(u64::MAX),
             ivm::contract_code_hash(&artifact),

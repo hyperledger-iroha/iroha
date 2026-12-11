@@ -20,7 +20,7 @@
 //! explain the image best; and each carrier takes the turn whose (slightly wider) template matches
 //! best once its lit neighbours, at their own decided turns, are subtracted.
 
-use std::sync::OnceLock;
+use std::{cell::OnceCell, sync::OnceLock};
 
 use crate::crc::crc32c;
 use crate::decode::{DecodedFrame, LaneResult};
@@ -253,6 +253,8 @@ const BLUR_LIMIT: usize = 4;
 const GRID_HALF: i32 = 6;
 /// Window side in samples.
 const GRID_SIDE: usize = 13;
+/// Samples of one carrier window, in row order.
+type Window = [f64; GRID_SIDE * GRID_SIDE];
 /// σ in canvas units of the Gaussian that weights the window.
 const WINDOW_SIGMA: f64 = 3.6;
 /// σ in canvas units of the Gaussian that follows a carrier's centroid.
@@ -353,18 +355,24 @@ impl Template {
 /// Panics when `blur` is not an index into [`TURN_BLURS`].
 #[must_use]
 pub fn turn_template(blur: usize, along: f64, across: f64) -> f64 {
-    tables().templates[blur].at(along, across)
+    tables().blurs[blur].template.at(along, across)
 }
 
 /// One window sample point: along, across, weight.
 type GridPoint = (f64, f64, f64);
 
-/// The window grid, along the outward direction fastest, and per blur the templates and the
-/// weighted kernel of every turn position on the grid.
+/// On-grid models can be copied into a neighbour fit. Interleaving their weighted kernels
+/// lets the four correlations share a window traversal while each retains its summation order.
+struct TurnFilters {
+    template: Template,
+    models: [Window; TURN_POSITIONS],
+    kernels: [[f64; TURN_POSITIONS]; GRID_SIDE * GRID_SIDE],
+}
+
+/// The window grid, along the outward direction fastest, and the filters for each blur.
 struct Tables {
     grid: Vec<GridPoint>,
-    templates: Vec<Template>,
-    kernels: Vec<[Vec<f64>; TURN_POSITIONS]>,
+    blurs: Vec<TurnFilters>,
 }
 
 fn tables() -> &'static Tables {
@@ -378,23 +386,27 @@ fn tables() -> &'static Tables {
                 grid.push((a, b, weight));
             }
         }
-        let templates: Vec<Template> = TURN_BLURS.iter().map(|&s| Template::new(s)).collect();
-        let kernels = templates
+        let blurs = TURN_BLURS
             .iter()
-            .map(|template| {
-                core::array::from_fn(|k| {
+            .map(|&sigma| {
+                let template = Template::new(sigma);
+                let models: [Window; TURN_POSITIONS] = core::array::from_fn(|k| {
                     let (sin, cos) = turn_angle(k as u8).sin_cos();
-                    grid.iter()
-                        .map(|&(a, b, w)| w * template.at(a * cos + b * sin, -a * sin + b * cos))
-                        .collect()
-                })
+                    core::array::from_fn(|i| {
+                        let (a, b, _) = grid[i];
+                        template.at(a * cos + b * sin, -a * sin + b * cos)
+                    })
+                });
+                let kernels =
+                    core::array::from_fn(|i| core::array::from_fn(|k| grid[i].2 * models[k][i]));
+                TurnFilters {
+                    template,
+                    models,
+                    kernels,
+                }
             })
             .collect();
-        Tables {
-            grid,
-            templates,
-            kernels,
-        }
+        Tables { grid, blurs }
     })
 }
 
@@ -469,8 +481,8 @@ fn sample_window(image: &Luma, pose: &Pose, cell: usize, shift: (f64, f64), out:
 /// Rescales a window so that its 10th percentile (of 169 samples, the 17th smallest) becomes 0 and
 /// its 98th (the 166th smallest) 1 (a span below one grey level counts as one), clamped to
 /// −0.2 … 1.2.
-fn normalise(window: &mut [f64]) {
-    let mut sorted = window.to_vec();
+fn normalise(window: &mut Window) {
+    let mut sorted = *window;
     let n = sorted.len();
     let (low, high) = (n / 10, n * 98 / 100);
     let (_, top, _) = sorted.select_nth_unstable_by(high, f64::total_cmp);
@@ -614,14 +626,15 @@ fn add_neighbour(window: &mut [f64], template: &Template, near: &Near, turn: f64
     }
 }
 
-fn dot(window: &[f64], kernel: &[f64]) -> f64 {
-    window.iter().zip(kernel).map(|(x, k)| x * k).sum()
-}
-
 /// The best turn position for a window and how far its score leads the runner-up's (ties: the
 /// lower position).
-fn decide(window: &[f64], kernels: &[Vec<f64>; TURN_POSITIONS]) -> (u8, f64) {
-    let scores: [f64; TURN_POSITIONS] = core::array::from_fn(|k| dot(window, &kernels[k]));
+fn decide(window: &Window, filters: &TurnFilters) -> (u8, f64) {
+    let mut scores = [-0.0; TURN_POSITIONS];
+    for (&x, kernel) in window.iter().zip(&filters.kernels) {
+        for (score, &weight) in scores.iter_mut().zip(kernel) {
+            *score += x * weight;
+        }
+    }
     let mut best = 0;
     for k in 1..TURN_POSITIONS {
         if scores[k] > scores[best] {
@@ -702,14 +715,12 @@ fn decide_turns(
         return None;
     }
     let tables = tables();
-    let points = GRID_SIDE * GRID_SIDE;
-    let mut windows = vec![0.0f64; carrier_cells.len() * points];
     // the pose's smooth error, from the centroids of a sample of the carriers
     let centres: Vec<(f64, f64)> = carrier_cells.iter().map(|&c| cell_center(c)).collect();
     let mut sampled = Vec::new();
     let mut offsets_x = Vec::new();
     let mut offsets_y = Vec::new();
-    let mut scratch = vec![0.0f64; points];
+    let mut scratch = [0.0; GRID_SIDE * GRID_SIDE];
     for index in (0..carrier_cells.len()).step_by(SAMPLE_STEP) {
         let cell = carrier_cells[index];
         sample_window(image, &frame.pose, cell, (0.0, 0.0), &mut scratch);
@@ -722,14 +733,19 @@ fn decide_turns(
     }
     let fit_x = fit_cubic(&sampled, &offsets_x);
     let fit_y = fit_cubic(&sampled, &offsets_y);
-    for (index, &cell) in carrier_cells.iter().enumerate() {
-        let (x, y) = centres[index];
-        let shift = (eval_cubic(&fit_x, x, y), eval_cubic(&fit_y, x, y));
-        let window = &mut windows[index * points..(index + 1) * points];
-        sample_window(image, &frame.pose, cell, shift, window);
-        normalise(window);
-    }
-    let window_of = |index: usize| &windows[index * points..(index + 1) * points];
+    // The blur fit needs only its sampled carriers and their lit neighbours. Defer the other
+    // windows until the fitted blur shows that the camera can resolve turns.
+    let windows = vec![OnceCell::<Window>::new(); carrier_cells.len()];
+    let window_of = |index: usize| {
+        windows[index].get_or_init(|| {
+            let (x, y) = centres[index];
+            let shift = (eval_cubic(&fit_x, x, y), eval_cubic(&fit_y, x, y));
+            let mut window = [0.0; GRID_SIDE * GRID_SIDE];
+            sample_window(image, &frame.pose, carrier_cells[index], shift, &mut window);
+            normalise(&mut window);
+            window
+        })
+    };
     let mut carrier_of = vec![u32::MAX; FIELD_CELLS];
     for (index, &cell) in carrier_cells.iter().enumerate() {
         carrier_of[cell] = index as u32;
@@ -738,16 +754,15 @@ fn decide_turns(
     // at theirs, explains the windows best
     let mut fitted = 0;
     let mut best_score = f64::NEG_INFINITY;
-    let mut model = vec![0.0f64; points];
-    for index in 0..TURN_BLURS.len() {
-        let (template, kernels) = (&tables.templates[index], &tables.kernels[index]);
-        let turn_of = |carrier: usize| decide(window_of(carrier), kernels).0;
+    let mut turns = vec![None; carrier_cells.len()];
+    for (index, filters) in tables.blurs.iter().enumerate() {
+        turns.fill(None);
+        let mut turn_of = |carrier: usize| {
+            *turns[carrier].get_or_insert_with(|| decide(window_of(carrier), filters).0)
+        };
         let mut score = 0.0;
         for i in (0..carrier_cells.len()).step_by(SAMPLE_STEP) {
-            let (sin, cos) = turn_angle(turn_of(i)).sin_cos();
-            for (m, &(a, b, _)) in model.iter_mut().zip(&tables.grid) {
-                *m = template.at(a * cos + b * sin, -a * sin + b * cos);
-            }
+            let mut model = filters.models[usize::from(turn_of(i))];
             for near in &neighbours()[carrier_cells[i]] {
                 let other = usize::from(near.cell);
                 if !lit[other] {
@@ -757,7 +772,7 @@ fn decide_turns(
                     u32::MAX => 0.0,
                     j => turn_angle(turn_of(j as usize)),
                 };
-                add_neighbour(&mut model, template, near, turn, 1.0);
+                add_neighbour(&mut model, &filters.template, near, turn, 1.0);
             }
             let (mut cross, mut mm, mut xx) = (0.0, 0.0, 0.0);
             for ((&x, &m), &(_, _, w)) in window_of(i).iter().zip(&model).zip(&tables.grid) {
@@ -777,9 +792,9 @@ fn decide_turns(
     }
     // the turns, decided with the next wider blur
     let blur = (fitted + 1).min(TURN_BLURS.len() - 1);
-    let (template, kernels) = (&tables.templates[blur], &tables.kernels[blur]);
+    let filters = &tables.blurs[blur];
     let mut decided: Vec<(u8, f64)> = (0..carrier_cells.len())
-        .map(|i| decide(window_of(i), kernels))
+        .map(|i| decide(window_of(i), filters))
         .collect();
     for (index, &cell) in carrier_cells.iter().enumerate() {
         scratch.copy_from_slice(window_of(index));
@@ -792,9 +807,9 @@ fn decide_turns(
                 u32::MAX => 0.0,
                 j => turn_angle(decided[j as usize].0),
             };
-            add_neighbour(&mut scratch, template, near, turn, -1.0);
+            add_neighbour(&mut scratch, &filters.template, near, turn, -1.0);
         }
-        decided[index] = decide(&scratch, kernels);
+        decided[index] = decide(&scratch, filters);
     }
     Some(Reading {
         headers,
@@ -1145,17 +1160,68 @@ mod tests {
     #[test]
     fn templates_hold_a_unit_petal_and_kernels_tell_the_turns_apart() {
         let tables = tables();
-        let sharp = &tables.templates[0];
+        let sharp = &tables.blurs[0].template;
         assert!(sharp.at(0.0, 0.0) > 0.99);
         assert!(sharp.at(0.0, 6.0) < 0.05 && sharp.at(8.5, 0.0) < 0.01);
         assert!(sharp.at(4.5, 0.0) > sharp.at(0.0, 3.4));
-        for kernels in &tables.kernels {
-            for (k, kernel) in kernels.iter().enumerate() {
+        for filters in &tables.blurs {
+            for k in 0..TURN_POSITIONS {
                 // a window showing exactly the petal at turn k picks turn k
-                let (position, margin) = decide(kernel, kernels);
+                let kernel = filters.kernels.map(|weights| weights[k]);
+                let (position, margin) = decide(&kernel, filters);
                 assert_eq!(usize::from(position), k);
                 assert!(margin > 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn interleaved_turn_scores_match_four_scalar_correlations() {
+        let tables = tables();
+        let mut rng = Xorshift32::new(0x7065_7461);
+        let noisy = core::array::from_fn(|_| f64::from(rng.next_byte()) / 180.0 - 0.2);
+        for filters in &tables.blurs {
+            // Compare the decision and the exact confidence used for Reed–Solomon erasures,
+            // including the four-way tie of an empty window.
+            for window in [&noisy, &[0.0; GRID_SIDE * GRID_SIDE]] {
+                let scores: [f64; TURN_POSITIONS] = core::array::from_fn(|k| {
+                    let (sin, cos) = turn_angle(k as u8).sin_cos();
+                    tables
+                        .grid
+                        .iter()
+                        .zip(window)
+                        .map(|(&(a, b, w), &x)| {
+                            let t = filters.template.at(a * cos + b * sin, -a * sin + b * cos);
+                            x * (w * t)
+                        })
+                        .sum()
+                });
+                let mut order = [0, 1, 2, 3];
+                order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                let (position, margin) = decide(window, filters);
+                assert_eq!(usize::from(position), order[0]);
+                assert_eq!(
+                    margin.to_bits(),
+                    (scores[order[0]] - scores[order[1]]).to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn window_normalisation_matches_sorted_percentiles() {
+        let mut rng = Xorshift32::new(41);
+        for mut window in [
+            [77.0; GRID_SIDE * GRID_SIDE],
+            core::array::from_fn(|_| f64::from(rng.next_byte()) / 2.0),
+        ] {
+            let mut sorted = window;
+            sorted.sort_by(f64::total_cmp);
+            let (bottom, top) = (sorted[16], sorted[165]);
+            let expected =
+                window.map(|v| ((v - bottom) / (top - bottom).max(1.0)).clamp(-0.2, 1.2));
+            normalise(&mut window);
+            assert_eq!(window.map(f64::to_bits), expected.map(f64::to_bits));
         }
     }
 }

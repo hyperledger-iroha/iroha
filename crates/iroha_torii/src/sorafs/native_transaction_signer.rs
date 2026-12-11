@@ -824,7 +824,11 @@ pub(crate) mod tests {
                         &builder.payload_hash_bytes(),
                     )
                     .map_err(|_| ())?;
-                    builder.build_with_signature(signature)
+                    // The witness stays the authority's own key, so the forged
+                    // signature reaches verification.
+                    builder
+                        .try_build_with_signature(signature, self.keypair.public_key())
+                        .map_err(|_| ())?
                 }
                 TestSignOutput::AttachProofSidecar => {
                     let attachments = vec![ProofAttachment::new_ref(

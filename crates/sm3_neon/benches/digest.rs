@@ -1,29 +1,26 @@
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use sm3::{Digest, Sm3};
+//! Compare the NEON and portable SM3 digests on short and sustained workloads.
 use std::hint::black_box;
+
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use sm3::{Digest, Sm3};
+
 fn bench_digest(c: &mut Criterion) {
-    let message = vec![0u8; 1024];
     if !sm3_neon::is_supported() {
-        // Skip gracefully on non-NEON hosts so CI can run the suite everywhere.
         return;
     }
     let mut group = c.benchmark_group("sm3_neon_digest");
-    group.throughput(Throughput::Bytes(message.len() as u64));
-    group.bench_function("neon_1k", |b| {
-        b.iter(|| {
-            let digest =
-                sm3_neon::digest(black_box(message.as_slice())).expect("NEON backend available");
-            black_box(digest);
+    for len in [32, 1024, 1024 * 1024] {
+        let message = vec![0x5a; len];
+        group.throughput(Throughput::Bytes(len as u64));
+        group.bench_with_input(BenchmarkId::new("neon", len), &message, |b, message| {
+            b.iter(|| sm3_neon::digest(black_box(message)).expect("NEON backend available"));
         });
-    });
-    group.bench_function("scalar_1k", |b| {
-        b.iter(|| {
-            let mut hasher = Sm3::new();
-            hasher.update(black_box(message.as_slice()));
-            black_box(hasher.finalize())
+        group.bench_with_input(BenchmarkId::new("scalar", len), &message, |b, message| {
+            b.iter(|| Sm3::digest(black_box(message)));
         });
-    });
+    }
     group.finish();
 }
+
 criterion_group!(sm3_neon_benches, bench_digest);
 criterion_main!(sm3_neon_benches);

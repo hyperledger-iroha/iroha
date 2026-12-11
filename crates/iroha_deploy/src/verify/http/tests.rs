@@ -68,6 +68,31 @@ fn endpoint_policy_only_allows_https_or_numeric_loopback() {
 }
 
 #[test]
+fn generated_discovery_preserves_the_height_selector_under_caller_decode_limits() {
+    let native = iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture::new();
+    let network = native.network_id();
+    let hint = NonZeroU64::new(7).unwrap();
+    let new = || {
+        HttpFinalitySource::new(
+            network,
+            hint,
+            vec![client(network, "https://parent.example/")],
+            vec![],
+            Instant::now() + Duration::from_secs(10),
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        )
+        .unwrap()
+    };
+    let ordinary = new();
+    let metered = new();
+    assert_eq!(ordinary.at_durable_tip().initial_height, None);
+    let limits = norito::canonical_decode_limits(1024);
+    norito::with_decode_limits_scope(limits, || {
+        assert_eq!(metered.at_durable_tip().initial_height, Some(hint));
+    });
+}
+
+#[test]
 fn constructor_binds_network_and_distinct_bls_peers_without_dispatch() {
     let native = iroha_data_model::testing::native_finality::NativeFinalityFixture::start(
         "http-scope-fixture",
@@ -168,13 +193,17 @@ fn constructor_binds_network_and_distinct_bls_peers_without_dispatch() {
 
 #[test]
 fn only_typed_progress_retries_and_every_attempt_shares_one_deadline() {
-    let start = NonZeroU64::new(2).unwrap();
+    let start = NonZeroU64::new(2);
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut heights = vec![];
     let result = read_tip(start, deadline, |height| {
+        let height = height.expect("fixed height");
         heights.push(height.get());
         if height.get() == 2 {
-            Err(TipRead::Progress(8))
+            Err(TipRead::Progress {
+                applied: 8,
+                status: 7,
+            })
         } else {
             Ok(8)
         }
@@ -192,14 +221,20 @@ fn only_typed_progress_retries_and_every_attempt_shares_one_deadline() {
     );
     assert_eq!(calls, 1);
     assert_eq!(
-        read_tip::<()>(start, deadline, |_| Err(TipRead::Progress(0))),
+        read_tip::<()>(start, deadline, |_| Err(TipRead::Progress {
+            applied: 0,
+            status: 1
+        })),
         Err(HttpFinalityError::Read)
     );
     calls = 0;
     assert_eq!(
         read_tip::<()>(start, deadline, |height| {
             calls += 1;
-            Err(TipRead::Progress(height.get() + 1))
+            Err(TipRead::Progress {
+                applied: height.expect("fixed height").get() + 1,
+                status: 2,
+            })
         }),
         Err(HttpFinalityError::MovingTip)
     );
@@ -218,6 +253,64 @@ fn only_typed_progress_retries_and_every_attempt_shares_one_deadline() {
         }),
         Err(HttpFinalityError::Deadline)
     );
+}
+
+#[test]
+fn latest_retries_keep_the_durable_selector_and_original_attempt_limit() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut reads = 0;
+    let result = read_tip(None, deadline, |height| {
+        assert_eq!(height, None);
+        reads += 1;
+        if reads == 1 {
+            Err(TipRead::Progress {
+                applied: 40,
+                status: 41,
+            })
+        } else {
+            Ok(41)
+        }
+    });
+    assert_eq!(result, Ok(41));
+    assert_eq!(reads, 2);
+    reads = 0;
+    assert_eq!(
+        read_tip::<()>(None, deadline, |height| {
+            assert_eq!(height, None);
+            reads += 1;
+            Err(TipRead::Progress {
+                applied: 40,
+                status: 41,
+            })
+        }),
+        Err(HttpFinalityError::MovingTip)
+    );
+    assert_eq!(reads, MAX_TIP_ATTEMPTS);
+}
+
+#[test]
+fn unchanged_latest_mismatch_waits_one_round_trip_before_trying_again() {
+    let mut reads = 0;
+    let mut second_response = None;
+    let result = read_tip(None, Instant::now() + Duration::from_secs(5), |height| {
+        assert!(height.is_none());
+        reads += 1;
+        if reads == 3 {
+            let returned: Instant = second_response.unwrap();
+            assert!(returned.elapsed() >= Duration::from_millis(8));
+            return Ok(42);
+        }
+        if reads == 2 {
+            std::thread::sleep(Duration::from_millis(8));
+            second_response = Some(Instant::now());
+        }
+        Err(TipRead::Progress {
+            applied: 41,
+            status: 42,
+        })
+    });
+    assert_eq!(result, Ok(42));
+    assert_eq!(reads, 3);
 }
 
 #[test]
@@ -274,6 +367,15 @@ impl iroha::http::HttpTransport for CertifiedTipTransport {
                 "data_model_version": (iroha_data_model::DATA_MODEL_VERSION),
                 "signed_transaction_schema_hash_hex": (hex::encode(norito::schema::identity::frame_hash::<iroha_data_model::transaction::SignedTransaction>()))
             })).unwrap(), "application/json")
+        } else if path.starts_with("/v1/bridge/finality/interval/") {
+            assert_eq!(
+                path,
+                format!("/v1/bridge/finality/interval/{0}/{0}", self.proof.height())
+            );
+            (
+                norito::encode_canonical(&vec![self.proof.clone()]).unwrap(),
+                "application/x-norito",
+            )
         } else {
             assert_eq!(path, format!("/v1/bridge/finality/{}", self.proof.height()));
             (
@@ -325,5 +427,43 @@ fn certified_tip_uses_one_public_endpoint_without_claiming_peer_readiness() {
     assert_eq!(
         source.latest_attestation(&peer(99), &[1; 32]).unwrap_err(),
         HttpFinalityError::MissingPeer
+    );
+}
+
+#[test]
+fn only_unmetered_durable_tip_requests_use_the_native_interval_route() {
+    let native = iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture::new();
+    let proof = native.checkpoint().tip().clone();
+    let h = NonZeroU64::new(proof.height()).unwrap();
+    let transport = Arc::new(CertifiedTipTransport {
+        proof: proof.clone(),
+        paths: std::sync::Mutex::new(Vec::new()),
+    });
+    let client = client_with_transport(
+        native.network_id(),
+        "http://127.0.0.1:18080/",
+        Some(transport.clone()),
+    );
+    let source = HttpFinalitySource::new(
+        native.network_id(),
+        h,
+        vec![client.clone()],
+        vec![(peer(31), client)],
+        Instant::now() + Duration::from_secs(30),
+        iroha_data_model::block::consensus::SumeragiRootScope::Global,
+    )
+    .unwrap();
+    assert!(source.finality_interval(h, h).is_none());
+    let source = source.at_durable_tip();
+    let limits = norito::canonical_decode_limits(1024);
+    assert!(norito::with_decode_limits_scope(limits, || source.finality_interval(h, h)).is_none());
+    assert!(transport.paths.lock().unwrap().is_empty());
+    assert_eq!(source.finality_interval(h, h).unwrap(), vec![proof]);
+    assert_eq!(
+        transport.paths.lock().unwrap().as_slice(),
+        [
+            "/v1/node/capabilities".to_owned(),
+            format!("/v1/bridge/finality/interval/{h}/{h}")
+        ]
     );
 }

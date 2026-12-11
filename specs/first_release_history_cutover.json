@@ -30,6 +30,10 @@
   ],
   "test_only_version_impls": [
     {
+      "type": "Payload",
+      "path": "crates/iroha_version/src/error_tests.rs"
+    },
+    {
       "type": "ExactPayload",
       "path": "crates/iroha_version/src/lib.rs"
     },
@@ -90,6 +94,20 @@
       "package": "iroha_core",
       "target": "lib",
       "covers": "block wire version 1 only; the decoder storage and distribution use refuses other versions, headerless payloads and other Norito header layouts"
+    },
+    {
+      "path": "crates/iroha_core/src/sumeragi/node.rs",
+      "test": "restart_refuses_world_only_snapshot_and_replays_the_certified_history",
+      "package": "iroha_core",
+      "target": "lib",
+      "covers": "a World-only snapshot cannot authorize State-level fields; four validators reconstruct their certified history before resuming"
+    },
+    {
+      "path": "crates/iroha_core/src/state/keyed_state/recovery.rs",
+      "test": "keyed_snapshot_successor_replay_reproduces_original_publication",
+      "package": "iroha_core",
+      "target": "lib",
+      "covers": "complete-State authentication precedes certified successor replay; final roots, native tip, serialized State and row-proof custody match original execution"
     },
     {
       "path": "crates/iroha_core/src/sumeragi/node.rs",
@@ -835,7 +853,7 @@
       "anchors": [
         {
           "path": "crates/iroha_core/src/sumeragi/node.rs",
-          "contains": "verify_world_state_accumulator"
+          "contains": "verify_replayed_state_commitment"
         }
       ],
       "regenerate": [
@@ -961,10 +979,27 @@
           "carries": "hex"
         },
         {
+          "artifact": "crates/iroha_core/src/release_identity.rs",
+          "generator": "crates/iroha_core/src/release_identity.rs",
+          "mention": "ironwood_wire_and_ivm_identity_coverage",
+          "carries": "hex"
+        },
+        {
+          "artifact": "specs/ironwood_runtime_transition.md",
+          "generator": "crates/iroha_core/src/release_identity.rs",
+          "mention": "ironwood_wire_and_ivm_identity_coverage",
+          "carries": "hex"
+        },
+        {
           "artifact": "scripts/ivm_artifacts.tsv",
           "generator": "scripts/regenerate_kotodama_goldens.py",
           "mention": "ivm_artifacts.tsv",
-          "carries": "artifact_map"
+          "carries": "artifact_map",
+          "carrier_owners": [
+            "default",
+            "kotodama-standard",
+            "kotodama-zk"
+          ]
         },
         {
           "artifact": "demo/authority_probe.manifest.json",
@@ -1015,32 +1050,27 @@
         {
           "artifact": "fixtures/kotodama/compact_emission/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/compact_emission/native_pairs.rs",
-          "mention": "capture_actual_compact_emission_native_pairs",
-          "carries": "ivm_hex_rows"
+          "mention": "capture_actual_compact_emission_native_pairs"
         },
         {
           "artifact": "fixtures/kotodama/frame_emission/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/frame_emission/native_pairs.rs",
-          "mention": "capture_actual_frame_emission_native_pairs",
-          "carries": "ivm_hex_rows"
+          "mention": "capture_actual_frame_emission_native_pairs"
         },
         {
           "artifact": "fixtures/kotodama/local_emission/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/local_emission/native_pairs.rs",
-          "mention": "capture_actual_local_emission_native_pairs",
-          "carries": "ivm_hex_rows"
+          "mention": "capture_actual_local_emission_native_pairs"
         },
         {
           "artifact": "fixtures/kotodama/numeric_zero/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/numeric_zero/native_pairs.rs",
-          "mention": "capture_actual_numeric_zero_native_pairs",
-          "carries": "ivm_hex_rows"
+          "mention": "capture_actual_numeric_zero_native_pairs"
         },
         {
           "artifact": "fixtures/kotodama/private_single_use/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/single_use_fixtures.rs",
-          "mention": "capture_private_single_use_native_pairs",
-          "carries": "ivm_hex_rows"
+          "mention": "capture_private_single_use_native_pairs"
         },
         {
           "artifact": "crates/ivm_abi/tests/fixtures/axt_golden.rs",
@@ -1133,6 +1163,106 @@
       ]
     }
   ],
+  "declared_cutovers": [
+    {
+      "id": "account_id_commitment",
+      "date": "2026-12-11",
+      "contract": "specs/account_id_commitment.md",
+      "section": "9.1",
+      "surfaces": [
+        {
+          "surface": "wire",
+          "cutover": "fresh_genesis",
+          "change": "AccountId bytes in every transaction, entrypoint, query and block; the SignedTransaction, SignedQuery and SignedSealedTransactionCommitment layouts carry the controller witness, and a MultisigSignature entry carries a member index into the witness policy and a signature in place of the member key."
+        },
+        {
+          "surface": "state_layout",
+          "cutover": "fresh_genesis",
+          "change": "Every storage, event and instruction definition containing AccountId, including world.accounts, so specs/runtime_baseline_catalog.json is regenerated; the new world.account_controllers; NewAccount; MultisigAccountState and MultisigSpec without stored policy fields."
+        },
+        {
+          "surface": "execution_root",
+          "cutover": "fresh_genesis",
+          "change": "World keys, order and root."
+        },
+        {
+          "surface": "genesis",
+          "cutover": "fresh_genesis",
+          "change": "Signed genesis manifests and profile literals name accounts by their I105 commitment literals."
+        },
+        {
+          "surface": "execution_semantics",
+          "cutover": "fresh_genesis",
+          "change": "Account work geometry in the frozen relations; the per-byte fee basis, payload plus witness; the controller-record gas; the admission order and its multisig member rule; the refusal of implicit protocol and multisig creation and of permissionless multisig registration, the removal of MultisigRegister's foreign-anchor rekey, and the Register<Account> refusal order; the stream-token gateway Check refuses two accounts that share a key in roles() (BindingMismatch) instead of the stateless check (Invalid)."
+        },
+        {
+          "surface": "abi",
+          "cutover": "contract_redeployment",
+          "change": "Pointer-ABI AccountId and AssetId payloads, Kotodama literals and the ACCOUNT_RECOVERY_PROPOSE signature, and so the ABI V1 hash; native bridge ABI 33 to 34. Contracts are redeployed inside Taira's fresh genesis and Minamoto's adoption."
+        },
+        {
+          "surface": "proof",
+          "cutover": "fresh_genesis_when_stored",
+          "change": "KAGEMUSHA account digests and enrollment originals digests change value with unchanged circuit shapes; FASTPQ public transfer statements and balance keys encode AccountId, so their values change."
+        }
+      ],
+      "change": "AccountId becomes a fixed 50-byte commitment to its controller: a class header (0x04 single key, 0x0C multisig, 0x14 protocol), a curve byte and a BLAKE2b-384 digest. The ID no longer embeds a key or a multisig policy. Transactions, signed queries and sealed commitments carry the controller as a witness bound to the ID, a multisig signature names its signer by an index into the witness policy's members, and a multisig policy has one stored source, world.account_controllers.",
+      "replacement": "Direct. The embedded-controller layout (account headers 0x02 and 0x0A) and every API that derives a controller from an ID (specs/account_id_commitment.md section 4) are deleted, with no decoder, alias, version dispatch or migration shim. The retired-layout decoder exists afterwards only inside Minamoto's one-time adoption import, under predecessor_ names, and is deleted after the adoption (section 9.3.6).",
+      "series": "A declared series of compiling commits, beginning with the one that adds this entry, carries and checks every witness while the ID still embeds its controller; one commit flips the representation; a final commit regenerates the artifacts below, deletes the retired layout and records the regenerated pinned history's history_sha256 (specs/account_id_commitment.md section 9.4). No series commit is deployable to Taira's current chain.",
+      "regenerate": [
+        "fixtures/account/address_vectors.json (format version 2)",
+        "fixtures/account/multisig_wire_v1.json",
+        "fixtures/account/offchain_signing_vectors.json",
+        "SDK fixtures and bindings",
+        "the provider literals of fixtures/oracle/: the price and twitter-follow fixtures by the ignored regenerate_follow_reference_fixtures in crates/iroha_data_model/tests/oracle_reference_fixtures.rs, the social-follow fixtures by hand",
+        "norito.md where it shows account bytes",
+        "schema identities and OpenAPI",
+        "specs/runtime_baseline_catalog.json",
+        "fixtures/core/first_release_history and pinned_history.history_sha256",
+        "deployment genesis files and profile literals",
+        "Kotodama goldens and fixtures",
+        "the ABI V1 hash golden crates/iroha_data_model/tests/fixtures/abi_v1_hash.rs and every carrier of the abi surface (specs/account_id_commitment.md section 6.6), in the series commit that changes the ABI hash (section 9.4, series step 5) rather than in the regeneration commit",
+        "the SCCP vectors of specs/account_id_commitment.md section 6.8",
+        "FASTPQ transfer-statement and balance-key fixtures",
+        "the Core gas goldens: the gas.rs unit tests and crates/iroha_core/tests/isi_gas_fees.rs (the IVM gas schedule hashes bind the opcode table, the formula parameters, the staged phases and the per-syscall metering registry but no argument string, and no metering record changes, so they do not move)",
+        "the re-measured transaction constants",
+        "specs/zk_resource_contract.json for ACCOUNT_FAUCET_POLICY_MAX_BYTES, MAX_TRANSACTION_SIGNER_BYTES and MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES, checked by scripts/check_zk_resource_contract.py",
+        "the retired-layout account literals in crates/iroha_config/src/parameters/defaults.rs: pipeline::GAS_TECH_ACCOUNT_ID, which nexus::fees::FEE_SINK_ACCOUNT_ID reuses, and nexus::fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID",
+        "the Lean instruction catalog anchors of changed handlers (scripts/formal/isi_catalog.py)",
+        "specs/sumeragi.md Appendix E",
+        "the pinned frames that specs/account_id_commitment.md section 9.1 lists as failing from a series step until regeneration",
+        "what Taira's fresh genesis also invalidates (specs/account_id_commitment.md section 9.2 inventory)"
+      ],
+      "networks": [
+        {
+          "network": "Taira",
+          "path": "fresh_genesis",
+          "statement": "Taira takes a fresh genesis and enters the live-upgrade foundation by genesis, the one exception to its no-reset rule (specs/live_runtime_upgrades.md section 13; specs/account_id_commitment.md section 9.2). Its current history, adoption record and checkpoint become an obsolete history kept as evidence, never as input."
+        },
+        {
+          "network": "Minamoto",
+          "path": "foundation_adoption",
+          "statement": "Minamoto, which has not adopted the foundation, adopts it and this layout together at one governed checkpoint. Its one-time adoption import re-keys its State, its blocks up to the checkpoint stay predecessor history verified only with the archived release, and the import is deleted after the adoption (specs/account_id_commitment.md section 9.3)."
+        }
+      ],
+      "fresh_genesis": true,
+      "fresh_genesis_reason": "Every frame of the pinned history names accounts in the embedded layout, so it does not replay after the flip. The regeneration commit captures a new pinned history and records its history_sha256; until then the pinned history and its digest are those of the previous build.",
+      "pending": [
+        {
+          "field": "declared_abi_cutover.abi_hash and change",
+          "set_by": "the series commit that changes the IVM ABI (specs/account_id_commitment.md section 9.4, phase 2, step 5), together with every carrier the abi surface lists"
+        },
+        {
+          "field": "pinned_history.history_sha256",
+          "set_by": "the regeneration commit (section 9.4, phase 4), after capture_pinned_first_release_history"
+        },
+        {
+          "field": "retired_identifiers",
+          "set_by": "the commits that delete the section 4 APIs and the embedded layout, each listing what it removed"
+        }
+      ]
+    }
+  ],
   "declared_proof_cutovers": [
     {
       "surface": "proof",
@@ -1161,11 +1291,52 @@
       "path": "crates/iroha_data_model/tests/fixtures/abi_v1_hash.rs",
       "prefix": "pub const ABI_V1_HASH_GOLDEN: &str =\n    \""
     },
-    "change": "ABI V1 adds the asset UID and linked-FI syscalls ASSET_UID_HOLDING_QUOTE, TRANSFER_TO_LINKED_FI, ASSET_FI_LINK_REVISION and ASSET_SAME_UID and the waterfall asset-lock drawdown, cancel and expire syscalls (0x010224 through 0x01022A), and ASSET_LOCK_OPEN now returns the derived protocol escrow custody account. The controller-bound native asset-lock open, drawdown, cancel and expire syscalls (0x010220 through 0x010223, ledger-writing and denied to contract-less generic programs), the existing compact CS1 callable schema, declared permission identities, authenticated native event schemas, typed contract-call argument/result tables, generation-bound alias operations and the operation-tagged 0xA0 bridge remain part of the current descriptor. The bridge permits tag 1 for SubmitBallot and tag 2 for SubmitPrivacyZkX509CertificateV1; tag 2 uses original signed attachment custody and returns a queued PendingAction ordinal, not proof success or applied effects. Neither tag permits RecordSccpMessage or arbitrary instructions. The ABI version remains 1; the current complete descriptor determines this hash.",
+    "change": "ABI V1 is the interface profile, the frozen baseline engine (specs/runtime/ivm_baseline_and_c10_profiles.md). Its descriptor binds the 49-byte program header with its vector length and required max_cycles, the baseline instruction encodings and fault layout, and the existing compact CS1 callable schema, declared permissions, authenticated native events, typed contract-call records, generation-bound aliases and asset UID, linked-FI and controller-bound escrow operations. The 0xA0 bridge retains tag 1 for SubmitBallot and tag 2 for SubmitPrivacyZkX509CertificateV1. Independently selecting iroha.ivm.runtime_lifecycle.v1 adds the exact runtime-obligation operations at tags 3 and 4 under its own authenticated C10 descriptor; it does not change the baseline hash or permit arbitrary instructions. The C10 48-byte header and encodings are refused under ABI V1. ABI version 1 remains the only version; the frozen baseline descriptor determines this declared hash, the hash the live baseline selection pins.",
     "redeployment": "Contracts compiled before this surface change carry an obsolete interface or abi_hash and are refused by decoding or admission. Recompile .ko to .to with the current compiler and deploy its manifest. There is no alias for former hashes or compatibility decoder.",
     "fresh_genesis": false,
     "fresh_genesis_reason": "The pinned history holds no contract and no runtime-ABI record: none of its frames contains the ABI hash, which the guard re-checks on every run. A history that holds either needs a fresh genesis with this cutover."
   },
+  "declared_profile_abi_hashes": [
+    {
+      "profile": "iroha.ivm.c10.v1",
+      "engine": "c10",
+      "abi_hash": "bdd5188fba28f664a4c672746934450ef1aa4a2e53fe3f3a5433ea0ff73dd849",
+      "golden": {
+        "path": "crates/ivm_abi/tests/runtime_upgrade_abi_fixture.rs",
+        "prefix": "const C10_ABI_V1_HASH_GOLDEN: &str =\n    \""
+      },
+      "change": "C10's own ABI V1 surface (`IvmProfileId::C10_ABI_V1`), the host profile of the release addition iroha.runtime.ivm_c10.v1 (specs/runtime/ivm_baseline_and_c10_profiles.md). Its descriptor binds the 48-byte C10 program header (a max_cycles trace bound only for ZK artifacts), the C10 instruction encodings and the C10 fault layout. No root selects it until a governed change set activates the addition; every live ABI V1 path admits only the frozen baseline (`declared_abi_cutover`). Its carriers are the fixtures whose tests select the C10 target explicitly: the five Kotodama emission captures and the predecoder rows of the artifact map.",
+      "carriers": [
+        {
+          "artifact": "fixtures/kotodama/compact_emission/native_v1.tsv",
+          "carries": "ivm_hex_rows"
+        },
+        {
+          "artifact": "fixtures/kotodama/frame_emission/native_v1.tsv",
+          "carries": "ivm_hex_rows"
+        },
+        {
+          "artifact": "fixtures/kotodama/local_emission/native_v1.tsv",
+          "carries": "ivm_hex_rows"
+        },
+        {
+          "artifact": "fixtures/kotodama/numeric_zero/native_v1.tsv",
+          "carries": "ivm_hex_rows"
+        },
+        {
+          "artifact": "fixtures/kotodama/private_single_use/native_v1.tsv",
+          "carries": "ivm_hex_rows"
+        },
+        {
+          "artifact": "scripts/ivm_artifacts.tsv",
+          "carries": "artifact_map",
+          "carrier_owners": [
+            "predecoder"
+          ]
+        }
+      ]
+    }
+  ],
   "obsolete_history_evidence": {
     "tool": "scripts/first_release_history_evidence.py",
     "tool_test": "pytests/scripts/first_release_history_evidence_test.py",
@@ -1224,7 +1395,11 @@
       },
       {
         "path": "crates/iroha_core/src/state/deserialize_core.rs",
-        "contains": "authenticate_restored_world(&world, &self.execution_budget, certified)?;"
+        "contains": "(false, Some(_)) => return Err(StateRestoreError::NativeExecutionReplayRequired),"
+      },
+      {
+        "path": "crates/iroha_core/src/state/keyed_state/recovery.rs",
+        "contains": "if captured != claim.certified {"
       },
       {
         "path": "crates/iroha_core/src/state/native_execution_tip.rs",
@@ -1240,7 +1415,7 @@
       }
     ],
     "owner": "outside-zk-plan:consensus",
-    "summary": "Ordinary snapshot resume authenticates the native certified prefix and checks the decoded World against its certified successor parent root before State construction; startup replays the stored suffix. Complete-State checkpoint authority remains open: State-level fields outside World and original native World publication custody are not authenticated or recreated by that World check. The future checkpoint rule still requires an explicit verified suffix and cannot validate discarded history."
+    "summary": "Nonempty World-only snapshots require native certified replay. Keyed snapshot resume authenticates the native prefix and requires a cold capture of the complete selected State to match the certified successor parent root before replaying the suffix. Current-candidate checkpoint and crash/publication qualification remains open. The checkpoint rule still requires an explicit verified suffix and cannot validate discarded history."
   },
   "test_prerequisites": [
     {
@@ -1267,7 +1442,7 @@
       "id": "T1-A02",
       "owner": "I.5",
       "path": "crates/iroha_core/src/executor.rs",
-      "anchor": "if let Ok(verdict) = MigrationUnitPayload::decode(&mut slice_unit)",
+      "anchor": "if let Ok(verdict) = <Result<(), ValidationFail>>::decode(&mut slice_unit)",
       "summary": "executor migrate entrypoint result is decoded as one layout, then as a second one"
     },
     {

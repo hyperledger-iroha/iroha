@@ -26,7 +26,7 @@ pub struct NativeWalletRuntimeV1<F: KagemushaWalletFsV1, P, S> {
     reason = "retained phases own the original provider and challenge without adding a fallible allocation"
 )]
 pub(super) enum RuntimeCustodyV1<F: KagemushaWalletFsV1, P> {
-    Exclusive(crate::kagemusha_wallet_advance_v1::KagemushaWalletProviderV1<F, P>),
+    Exclusive(crate::kagemusha_wallet_state_v1::NativeProviderV1<F, P>),
     // Enrollment retains the same installed proof graph and original source owner.
     Enrollment(Box<enrollment::EnrollmentOwnerV1<F, P>>),
     // Unexpected native references retain custody and cannot confer admission.
@@ -92,7 +92,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
     /// This is not account admission and performs no payment-key or monetary operation.
     #[must_use]
     pub fn new(
-        provider: crate::kagemusha_wallet_advance_v1::KagemushaWalletProviderV1<F, P>,
+        provider: crate::kagemusha_wallet_state_v1::NativeProviderV1<F, P>,
         installed: Arc<InstalledVerifierPackV1>,
         sources: Arc<QualifiedWalletSourcesV1>,
         genesis: Arc<SumeragiFinalityVerifier>,
@@ -109,6 +109,63 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
             read,
             budget,
         }
+    }
+
+    /// Authenticate the explicit future experimental program bundle with this
+    /// Native installation's scheme root and signed genesis, then transfer the
+    /// SAME exclusive journal. A funded current head cannot become a future
+    /// Bootstrap; the future owner requires its exact verified retained head.
+    ///
+    /// # Errors
+    /// Returns this unchanged owner on artifact, finality or custody-phase refusal.
+    pub fn into_spartan(
+        self,
+        bundle: &[u8],
+        manifest: &[u8],
+        signature: [u8; 64],
+    ) -> Result<
+        crate::kagemusha_spartan_native::FutureRuntime<F, P, S>,
+        (Self, zk_spartan::native::Error),
+    >
+    where
+        P: 'static,
+    {
+        let reader =
+            match iroha_data_model::sumeragi_finality::SumeragiCommitVerifierV1::new(&self.genesis)
+            {
+                Ok(reader) => reader,
+                Err(error) => {
+                    return Err((self, zk_spartan::native::Error::Rejected(error.to_string())));
+                }
+            };
+        let parameters = match zk_spartan::native::AuthenticatedParameters::install(
+            bundle,
+            manifest,
+            signature,
+            self.installed.verifier().scheme(),
+            reader,
+        ) {
+            Ok(parameters) => parameters,
+            Err(error) => return Err((self, error)),
+        };
+        if !matches!(&self.custody, RuntimeCustodyV1::Exclusive(_)) {
+            return Err((
+                self,
+                zk_spartan::native::Error::Unavailable("exclusive Native installation custody"),
+            ));
+        }
+        let scheme = *self.installed.verifier().scheme();
+        let Self {
+            custody, originals, ..
+        } = self;
+        let RuntimeCustodyV1::Exclusive(provider) = custody else {
+            unreachable!("checked exclusive custody")
+        };
+        Ok(
+            crate::kagemusha_spartan_native::FutureRuntime::from_installed(
+                provider, parameters, scheme, originals,
+            ),
+        )
     }
 
     /// Move exclusive custody into authenticated enrollment without rebuilding installed sources.
@@ -514,7 +571,7 @@ pub struct NativeInstallationConfigV1 {
 
 /// Failed native startup retains the actual provider and sole original source for retry.
 pub struct NativeStartupFailureV1<F: KagemushaWalletFsV1, P, S> {
-    provider: crate::kagemusha_wallet_advance_v1::KagemushaWalletProviderV1<F, P>,
+    provider: crate::kagemusha_wallet_state_v1::NativeProviderV1<F, P>,
     originals: S,
     error: Error,
 }
@@ -531,7 +588,7 @@ impl<F: KagemushaWalletFsV1, P, S> NativeStartupFailureV1<F, P, S> {
     pub fn into_parts(
         self,
     ) -> (
-        crate::kagemusha_wallet_advance_v1::KagemushaWalletProviderV1<F, P>,
+        crate::kagemusha_wallet_state_v1::NativeProviderV1<F, P>,
         S,
         Error,
     ) {
@@ -556,7 +613,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
     )]
     pub fn load(
         config: &NativeInstallationConfigV1,
-        provider: crate::kagemusha_wallet_advance_v1::KagemushaWalletProviderV1<F, P>,
+        provider: crate::kagemusha_wallet_state_v1::NativeProviderV1<F, P>,
         verifier_pack: &[u8],
         producer_inventory: &[u8],
         mut originals: S,

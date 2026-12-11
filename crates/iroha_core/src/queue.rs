@@ -4,6 +4,7 @@
 //! updates. Lane/dataspace routing is delegated to a pluggable router so the
 //! queue can expose the actual Nexus assignments instead of single-lane
 //! placeholders.
+mod anonymous_ballots;
 mod payload_leases;
 mod pending_order;
 mod sumeragi_wake;
@@ -14,9 +15,11 @@ use sumeragi_wake::SumeragiQueueWake;
 mod forgery_ingress;
 pub use forgery_ingress::ForgeryIngressError;
 use forgery_ingress::SubmissionOrigin;
+mod ingress_admission;
+pub use ingress_admission::{IngressAdmission, IngressAdmissionUnavailable};
 mod resident_owner;
-use resident_owner::QueueResidentLedger;
 pub(crate) use resident_owner::QueuedTransaction;
+use resident_owner::{QueueResidentLedger, ResidentCounters, ResidentPartition};
 mod router;
 use crate::state::LaneLifecycleError;
 #[cfg(feature = "telemetry")]
@@ -45,8 +48,8 @@ use crate::{
     status,
     telemetry::StateTelemetry,
     tx::{
-        CheckedTransaction, allows_unregistered_authority,
-        instructions_allow_multisig_envelope_authority,
+        CheckedTransaction, allows_unregistered_authority_with_selection,
+        instructions_allow_multisig_envelope_authority_with_selection,
     },
 };
 use core::time::Duration;
@@ -444,6 +447,16 @@ pub struct Queue {
     /// Admission keys of every queued fee-exempt SCCP transaction (`specs/sccp.md` §4.19),
     /// maintained atomically with `txs` under `push_remove_lock`.
     pending_sccp_exempt: parking_lot::Mutex<SccpPendingIndexV1>,
+    /// `(scope, nullifier)` of every resident signerless ballot: the verified pending holders
+    /// of the ballot partition (`specs/parliament_private_ballot_design.md` §3.6). Claimed
+    /// after a ballot verified and released when its carrier leaves the queue.
+    pending_ballots: parking_lot::Mutex<anonymous_ballots::PendingBallotIndexV1>,
+    /// Ballot proofs being verified now, bounded by the partition's verifier concurrency.
+    ballot_verifications: AtomicUsize,
+    /// Node-local bounds of the ballot partition (`[queue.anonymous_ballots]`).
+    ballot_bounds: iroha_config::parameters::actual::QueueAnonymousBallots,
+    /// The verification-rate bucket of the ballot partition, filled at its first use.
+    ballot_verification_rate: parking_lot::Mutex<Option<anonymous_ballots::VerificationRateV1>>,
     /// Node-wide SCCP forgery repeat cache (pairings in flight and refused signatures) and
     /// pairing bucket, shared by every ingress handle.
     forgery_ingress: parking_lot::Mutex<Option<forgery_ingress::ForgeryIngressState>>,
@@ -478,6 +491,10 @@ pub struct Queue {
     /// One-shot notification immediately before a pending lookup acquires its State view.
     #[cfg(test)]
     pending_hash_state_view_handoff: parking_lot::Mutex<Option<mpsc::SyncSender<()>>>,
+    /// One-shot handoff while the bounded selector has released the mutation fence between
+    /// candidate chunks: it reports the release and waits for the reply before relocking.
+    #[cfg(test)]
+    selection_fence_handoff: parking_lot::Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     /// The maximum number of transactions in the queue
     capacity: NonZeroUsize,
     /// The maximum number of transactions in the queue per user. Used to apply throttling
@@ -546,6 +563,7 @@ impl fmt::Debug for Queue {
             .field("tx_time_to_live", &self.tx_time_to_live)
             .field("expired_cull_interval", &self.expired_cull_interval)
             .field("expired_cull_batch", &self.expired_cull_batch)
+            .field("ballot_bounds", &self.ballot_bounds)
             .field(
                 "pressure_age_budget_ms",
                 &self.pressure_age_budget_ms.load(Ordering::Relaxed),
@@ -553,6 +571,12 @@ impl fmt::Debug for Queue {
             .finish_non_exhaustive()
     }
 }
+/// Candidates the bounded selector checks per hold of the queue mutation fence.
+///
+/// Each candidate is still checked, and its shell shared, under the fence; between chunks
+/// admission and removal may run, so one selection window never stalls them for its whole
+/// scan.
+const SELECTION_FENCE_CHUNK: usize = 256;
 const QUEUE_PRESSURE_MIN_AGE_BUDGET_MS: u64 = 2_000;
 const QUEUE_PRESSURE_MAX_AGE_BUDGET_MS: u64 = 5_000;
 /// Fixed queue/index overhead charged to every retained transaction.
@@ -565,16 +589,20 @@ const TX_RETAINED_OVERHEAD_BYTES: u64 = 2 * 1024;
 /// bytes kept across queue indexes.
 const TX_RETAINED_DECODE_EXPANSION_FACTOR: u64 = 8;
 /// Snapshot of queue pressure used by Torii admission and status reporting.
+///
+/// It describes the ordinary queue's budgets. The residents of the anonymous-ballot partition
+/// (`specs/parliament_private_ballot_design.md` §3.6) have a count and byte budget of their
+/// own and are in none of its counts, bytes, age or saturation signals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueuePressureSnapshot {
-    /// Number of transactions tracked by the queue (queued, in-flight, or durably owned while
-    /// awaiting exact payload replay).
+    /// Number of ordinary transactions tracked by the queue (queued, in-flight, or durably
+    /// owned while awaiting exact payload replay).
     pub tracked_tx_count: usize,
-    /// Number of transactions still waiting in the queue.
+    /// Number of ordinary transactions still waiting in the queue.
     pub queued_tx_count: usize,
     /// Maximum queue capacity configured for the peer.
     pub capacity: NonZeroUsize,
-    /// Estimated retained bytes for all pending transactions.
+    /// Estimated retained bytes for all pending ordinary transactions.
     pub retained_bytes: u64,
     /// Configured maximum estimated retained bytes for the queue.
     pub max_retained_bytes: NonZeroU64,
@@ -614,19 +642,21 @@ impl QueuePressureSnapshot {
     }
 }
 /// Snapshot of queue occupancy used to coordinate backpressure across Torii,
-/// the gossiper, and consensus.
+/// the gossiper, and consensus. Like [`QueuePressureSnapshot`], it describes the ordinary
+/// queue: anonymous ballots are counted against their partition's own budget only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackpressureState {
     /// Queue has room for new transactions.
     Healthy {
-        /// Number of transactions still waiting in the queue.
+        /// Number of ordinary transactions still waiting in the queue.
         queued: usize,
         /// Maximum queue capacity configured for the peer.
         capacity: NonZeroUsize,
     },
     /// Queue reached capacity; callers should defer submissions.
     Saturated {
-        /// Number of transactions still waiting in the queue when saturation triggered.
+        /// Number of ordinary transactions still waiting in the queue when saturation
+        /// triggered.
         queued: usize,
         /// Maximum queue capacity configured for the peer.
         capacity: NonZeroUsize,
@@ -639,7 +669,7 @@ impl BackpressureState {
         matches!(self, Self::Saturated { .. })
     }
     #[must_use]
-    /// Number of transactions still waiting in the queue in the snapshot.
+    /// Number of ordinary transactions still waiting in the queue in the snapshot.
     pub const fn queued(self) -> usize {
         match self {
             Self::Healthy { queued, .. } | Self::Saturated { queued, .. } => queued,
@@ -786,10 +816,110 @@ fn relay_lease_reservation_maps(
     }
     Ok((relay_lease_charges, relay_lease_remaining))
 }
+#[cfg(test)]
+#[path = "queue/fee_hold_storage_tests.rs"]
+mod fee_hold_storage_tests;
+#[cfg(test)]
+#[path = "queue/fee_total_tests.rs"]
+mod fee_total_tests;
+
+/// Per-resource sum of live positive charges. An unusually wide sum keeps the original
+/// hash-ordered checked fold, including any intermediate decimal range error.
+#[derive(Clone)]
+struct LiveFeeTotals<K>(BTreeMap<K, (usize, Option<Quantity>)>);
+
+impl<K> Default for LiveFeeTotals<K> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<K: Ord + Clone> LiveFeeTotals<K> {
+    fn required<'a>(
+        &self,
+        key: &K,
+        amount: &Quantity,
+        mut originals: impl Iterator<Item = &'a Quantity>,
+        context: &'static str,
+    ) -> Result<Quantity, Error> {
+        let sum = match self.0.get(key) {
+            None => Quantity::zero(),
+            Some((_, Some(total))) => {
+                return FeeAdmissionReservationStore::checked_add(total, amount, context);
+            }
+            Some((_, None)) => originals.try_fold(Quantity::zero(), |total, charge| {
+                FeeAdmissionReservationStore::checked_add(&total, charge, context)
+            })?,
+        };
+        FeeAdmissionReservationStore::checked_add(&sum, amount, context)
+    }
+
+    fn order_independent(total: &Quantity) -> bool {
+        use iroha_primitives::numeric::{MAX_DECIMAL_SCALE, MAX_MANTISSA_BITS};
+        // All charges are nonnegative. If this sum fits at the maximum scale,
+        // every prefix in hash order and every removal fits too. 10^d <= 2^(4d).
+        total.mantissa().bit_len() + 4 * ((MAX_DECIMAL_SCALE - total.scale()) as usize)
+            < MAX_MANTISSA_BITS
+    }
+
+    fn add(&mut self, charges: &BTreeMap<K, Quantity>) {
+        for (key, amount) in charges.iter().filter(|(_, amount)| !amount.is_zero()) {
+            if let Some((count, cached)) = self.0.get_mut(key) {
+                *count += 1;
+                if let Some(sum) = cached {
+                    *cached = sum.checked_add(amount).ok().filter(Self::order_independent);
+                }
+            } else {
+                let cached = Self::order_independent(amount).then(|| amount.clone());
+                self.0.insert(key.clone(), (1, cached));
+            }
+        }
+    }
+
+    fn release<'a>(&mut self, charges: impl IntoIterator<Item = (&'a K, &'a Quantity)>)
+    where
+        K: 'a,
+    {
+        for (key, amount) in charges.into_iter().filter(|(_, amount)| !amount.is_zero()) {
+            let (count, cached) = self.0.get_mut(key).expect("indexed original fee hold");
+            *count -= 1;
+            if *count == 0 {
+                self.0.remove(key);
+            } else if let Some(sum) = cached {
+                *cached = sum.checked_sub(amount).ok();
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct FeeAdmissionReservationStore {
-    live_by_entrypoint: BTreeMap<EntrypointHash, FeeAdmissionReservation>,
+    assets: LiveFeeTotals<FeeReservationAssetSource>,
+    windows: LiveFeeTotals<FeeSponsorBudgetCounterKey>,
+    leases: LiveFeeTotals<Hash>,
+    live_by_entrypoint: BTreeMap<EntrypointHash, LiveFeeHold>,
 }
+
+/// Only the charges need to survive admission. A new quote supplies the current
+/// available balances, window capacities and lease capacities on each attempt.
+#[derive(Clone)]
+struct LiveFeeHold {
+    // Most holds have one asset. Keep entries in their original key order without
+    // retaining the spare key/value slots of a B-tree leaf for every payment.
+    asset_charges: Box<[(FeeReservationAssetSource, Quantity)]>,
+    window_charges: BTreeMap<FeeSponsorBudgetCounterKey, Quantity>,
+    relay_lease_charges: BTreeMap<Hash, Quantity>,
+}
+impl LiveFeeHold {
+    fn asset_charge(&self, source: &FeeReservationAssetSource) -> Option<&Quantity> {
+        let index = self
+            .asset_charges
+            .binary_search_by(|(key, _)| key.cmp(source))
+            .ok()?;
+        Some(&self.asset_charges[index].1)
+    }
+}
+
 impl FeeAdmissionReservationStore {
     fn checked_add(
         lhs: &Quantity,
@@ -804,14 +934,14 @@ impl FeeAdmissionReservationStore {
     }
     fn ensure_capacity(&self, reservation: &FeeAdmissionReservation) -> Result<(), Error> {
         for (source, amount) in &reservation.asset_charges {
-            let already_reserved = self
-                .live_by_entrypoint
-                .values()
-                .filter_map(|existing| existing.asset_charges.get(source))
-                .try_fold(Quantity::zero(), |total, amount| {
-                    Self::checked_add(&total, amount, "payer balance capacity")
-                })?;
-            let required = Self::checked_add(&already_reserved, amount, "payer balance capacity")?;
+            let required = self.assets.required(
+                source,
+                amount,
+                self.live_by_entrypoint
+                    .values()
+                    .filter_map(|r| r.asset_charge(source)),
+                "payer balance capacity",
+            )?;
             let available = reservation
                 .asset_remaining
                 .get(source)
@@ -850,14 +980,14 @@ impl FeeAdmissionReservationStore {
             }
         }
         for (key, amount) in &reservation.window_charges {
-            let already_reserved = self
-                .live_by_entrypoint
-                .values()
-                .filter_map(|existing| existing.window_charges.get(key))
-                .try_fold(Quantity::zero(), |total, amount| {
-                    Self::checked_add(&total, amount, "budget-window capacity")
-                })?;
-            let required = Self::checked_add(&already_reserved, amount, "budget-window capacity")?;
+            let required = self.windows.required(
+                key,
+                amount,
+                self.live_by_entrypoint
+                    .values()
+                    .filter_map(|r| r.window_charges.get(key)),
+                "budget-window capacity",
+            )?;
             let available = reservation
                 .window_remaining
                 .get(key)
@@ -890,15 +1020,14 @@ impl FeeAdmissionReservationStore {
             }
         }
         for (lease_id, amount) in &reservation.relay_lease_charges {
-            let already_reserved = self
-                .live_by_entrypoint
-                .values()
-                .filter_map(|existing| existing.relay_lease_charges.get(lease_id))
-                .try_fold(Quantity::zero(), |total, amount| {
-                    Self::checked_add(&total, amount, "relay spend-lease capacity")
-                })?;
-            let required =
-                Self::checked_add(&already_reserved, amount, "relay spend-lease capacity")?;
+            let required = self.leases.required(
+                lease_id,
+                amount,
+                self.live_by_entrypoint
+                    .values()
+                    .filter_map(|r| r.relay_lease_charges.get(lease_id)),
+                "relay spend-lease capacity",
+            )?;
             let available = reservation
                 .relay_lease_remaining
                 .get(lease_id)
@@ -924,11 +1053,30 @@ impl FeeAdmissionReservationStore {
             return Err(Error::IsInQueue);
         }
         self.ensure_capacity(&reservation)?;
-        self.live_by_entrypoint.insert(hash, reservation);
+        self.assets.add(&reservation.asset_charges);
+        self.windows.add(&reservation.window_charges);
+        self.leases.add(&reservation.relay_lease_charges);
+        self.live_by_entrypoint.insert(
+            hash,
+            LiveFeeHold {
+                asset_charges: reservation.asset_charges.into_iter().collect(),
+                window_charges: reservation.window_charges,
+                relay_lease_charges: reservation.relay_lease_charges,
+            },
+        );
         Ok(())
     }
     fn release(&mut self, hash: &EntrypointHash) {
-        self.live_by_entrypoint.remove(hash);
+        if let Some(reservation) = self.live_by_entrypoint.remove(hash) {
+            self.assets.release(
+                reservation
+                    .asset_charges
+                    .iter()
+                    .map(|(key, amount)| (key, amount)),
+            );
+            self.windows.release(&reservation.window_charges);
+            self.leases.release(&reservation.relay_lease_charges);
+        }
     }
 }
 
@@ -1097,6 +1245,30 @@ pub struct Failure {
     /// Push failure reason
     pub err: Error,
 }
+/// Outcome of [`Queue::admit_gossip_with_state`] for one inbound gossip input.
+#[derive(Debug)]
+pub(crate) enum GossipAdmission {
+    /// No local plan resolved; nothing was admitted.
+    Unrouted(RoutingResolveError),
+    /// The local plan differs from the advertised plan; nothing was admitted.
+    PlanMismatch(RoutingPlan),
+    /// Queue admission ran on the local plan with this result.
+    Pushed(Result<RoutingDecision, Failure>),
+}
+/// A resolved local routing plan and, when the installed router derived it from the
+/// admission view rather than its state-free probe, that router.
+struct LocalRoutingPlan {
+    plan: RoutingPlan,
+    view_router: Option<Arc<dyn LaneRouter>>,
+}
+/// When a successful admission republishes the queue's TEU backlog gauges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TeuBacklogPublication {
+    /// Right after this admission is enqueued.
+    AfterAdmission,
+    /// Once after the caller's whole batch, through [`Queue::publish_teu_backlog_with_state`].
+    AfterBatch,
+}
 /// Exact detached owners retained by the operation which owns the outer guards.
 ///
 /// Each operation supplies a fresh slot for its one possible manifest publication
@@ -1128,6 +1300,11 @@ impl PreparedQueueManifestDiagnostics {
     }
 }
 trait QueueAdmissionStateAccess {
+    /// Committed selection shared by every admission classification.
+    fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1;
+    /// Check the committed payload grammar before any input can enter the queue.
+    fn check_runtime_payload(&mut self, transaction: &AcceptedTransaction<'_>)
+    -> Result<(), Error>;
     /// Original allocation pool retained by this exact committed observation.
     fn execution_budget(&self) -> iroha_allocation::AllocationBudget;
     fn authority_exists(&mut self, authority: &AccountId) -> bool;
@@ -1151,7 +1328,7 @@ trait QueueAdmissionStateAccess {
     fn first_inactive_envelope(
         &mut self,
         transaction: &AcceptedTransaction<'_>,
-    ) -> Option<iroha_data_model::runtime::lifecycle::RuntimeRejectionV1>;
+    ) -> Result<Option<iroha_data_model::runtime::lifecycle::RuntimeRejectionV1>, Error>;
     /// Classify an external signed transaction's SCCP exemption against committed state
     /// (`specs/sccp.md` §4.19).
     fn sccp_exempt_admission(
@@ -1220,6 +1397,29 @@ fn exemption_needs_committed_time(
 }
 
 impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
+    fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1 {
+        self.view.world().runtime_selection()
+    }
+    fn check_runtime_payload(
+        &mut self,
+        transaction: &AcceptedTransaction<'_>,
+    ) -> Result<(), Error> {
+        if let Some(signed) = transaction.external() {
+            crate::runtime::ironwood::admission::transaction(
+                signed,
+                self.view.world().runtime_selection(),
+            )
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {
+                    Error::UnsupportedTransactionAdmission { reason }
+                }
+                crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                    Error::Deferred(original)
+                }
+            })?;
+        }
+        Ok(())
+    }
     fn execution_budget(&self) -> iroha_allocation::AllocationBudget {
         self.view.execution_budget()
     }
@@ -1249,17 +1449,47 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
     fn first_inactive_envelope(
         &mut self,
         transaction: &AcceptedTransaction<'_>,
-    ) -> Option<iroha_data_model::runtime::lifecycle::RuntimeRejectionV1> {
+    ) -> Result<Option<iroha_data_model::runtime::lifecycle::RuntimeRejectionV1>, Error> {
         let signed = match transaction.entrypoint() {
             TransactionEntrypoint::External(signed) => signed,
             TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
             TransactionEntrypoint::SealedCommitment(_)
-            | TransactionEntrypoint::AnonymousBallot(_) => return None,
+            | TransactionEntrypoint::AnonymousBallot(_) => return Ok(None),
         };
-        crate::runtime::envelope::first_unadmitted_envelope(
+        if matches!(transaction.entrypoint(), TransactionEntrypoint::External(_))
+            && (crate::runtime::sorafs_repair::queue_admits(self.view, signed)
+                || crate::runtime::taira_activation::queue_admits(self.view, signed)
+                || crate::runtime::taira_keyed_state::queue_admits(self.view, signed))
+        {
+            return Ok(None);
+        }
+        if matches!(transaction.entrypoint(), TransactionEntrypoint::External(_)) {
+            match crate::runtime::generic_carriers::admission::admit(
+                self.view.world(),
+                self.next_block_height,
+                signed.instructions(),
+            ) {
+                Ok(true) => return Ok(None),
+                Ok(false) => {}
+                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(original)) => {
+                    return Err(Error::Deferred(original));
+                }
+                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Runtime(rejection),
+                    ),
+                )) => return Ok(Some(rejection)),
+                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(rejection)) => {
+                    return Err(Error::UnsupportedTransactionAdmission {
+                        reason: rejection.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(crate::runtime::envelope::first_unadmitted_envelope(
             self.view.world().runtime_selection.get(),
             signed.instructions(),
-        )
+        ))
     }
     fn sccp_exempt_admission(
         &mut self,
@@ -1326,6 +1556,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
                         reason: error.to_string()
                     }
                 )?,
+                self.next_block_height,
             ),
             Some(SccpExemptClassV1::ForgeryEvidence)
         ) {
@@ -1516,16 +1747,19 @@ impl Queue {
     ///
     /// Returns `false`, indexing nothing, when the incarnation or exact frame is already indexed.
     fn insert_pending_order_locked(&self, incarnation: u64, entry: PendingOrderEntry) -> bool {
+        let partition = entry.partition;
         if !self.pending_order.lock().insert(incarnation, entry) {
             return false;
         }
-        self.track_queued_hash();
+        self.track_queued_hash(partition);
         true
     }
     /// Remove one admission's FIFO, expiry and frame entries while holding `push_remove_lock`.
+    /// The entry names the partition its admission counted it in.
     fn remove_pending_order_locked(&self, incarnation: u64) {
-        if self.pending_order.lock().remove(incarnation).is_some() {
-            self.untrack_queued_hash();
+        let removed = self.pending_order.lock().remove(incarnation);
+        if let Some(entry) = removed {
+            self.untrack_queued_hash(entry.partition);
         }
     }
     fn remove_pending_hash_locked(
@@ -1539,15 +1773,14 @@ impl Queue {
             self.remove_pending_order_locked(tx.incarnation());
         }
         self.remove_pending_sccp_exempt_locked(hash);
+        self.pending_ballots.lock().release(&hash);
         self.fee_admission_reservations.lock().release(&hash);
         self.routing_plans.remove(&hash);
         #[cfg(all(test, sumeragi_core_mutation = "HC137"))]
-        if removed.is_some()
+        if let Some(tx) = removed.as_ref()
             && let Some(len) = self.tx_encoded_len.get(&hash)
         {
-            self.resident_accounting
-                .get()
-                .expect("original resident owner")
+            self.resident_counters(ResidentPartition::of(tx.as_accepted()))
                 .retained_bytes
                 .fetch_sub(Self::retained_byte_cost(*len), Ordering::Relaxed);
         }
@@ -1555,7 +1788,7 @@ impl Queue {
         self.tx_gas_cost.remove(&hash);
         self.tx_enqueued_at_ms.remove(&hash);
         if let Some(tx) = removed.as_ref() {
-            self.untrack_active_transaction();
+            self.untrack_active_transaction(ResidentPartition::of(tx.as_accepted()));
             if let Some(authority) = tx.as_ref().authority_opt() {
                 self.decrease_per_user_tx_count(authority);
             }
@@ -1607,10 +1840,18 @@ impl Queue {
                 removed
             },
             |removed| {
-                self.publish_backpressure_state(self.active_len(), telemetry);
+                self.publish_backpressure_state(telemetry);
                 removed
             },
         )
+    }
+    /// Retire fees charged by these entries under the State publication generation.
+    /// Queue ownership, gossip and notifications remain with normal committed cleanup.
+    pub(crate) fn release_published_fees(&self, hashes: &[EntrypointHash]) {
+        let mut fees = self.fee_admission_reservations.lock();
+        for hash in hashes {
+            fees.release(hash);
+        }
     }
     /// Clear local pending inputs and gossip when this node stops accepting work.
     pub fn clear_all(&self) {
@@ -1622,7 +1863,7 @@ impl Queue {
                 }
                 while self.tx_gossip.pop().is_some() {}
             },
-            |()| self.publish_backpressure_state(self.active_len(), None),
+            |()| self.publish_backpressure_state(None),
         )
     }
 
@@ -1672,25 +1913,18 @@ impl Queue {
                 for _ in 0..txs.len() {
                     retired.push_reserved(QueuePrivacyRetirements::default());
                 }
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                let view = state.view();
-                let mut accepted = 0;
-                for ((tx, plan), retired) in txs.into_iter().zip(retired.as_mut_slice()) {
-                    if let Err(original) = self.sync_nexus_routing_with_view(&view, retired) {
-                        return Err(Failure {
-                            tx: Box::new(tx),
-                            err: Error::Deferred(original),
-                        });
-                    }
-                    if matches!(tx.entrypoint(), TransactionEntrypoint::AnonymousBallot(_)) {
-                        return Err(Failure {
-                            tx: Box::new(tx),
-                            err: Error::Deferred(crate::tx::anonymous_ballot_unavailable()),
-                        });
-                    }
-
-                    let plan =
-                        match self.resolve_precomputed_routing_plan_with_view(&tx, &view, plan) {
+                state.with_lane_admission_view(|view| {
+                    let mut accepted = 0;
+                    for ((tx, plan), retired) in txs.into_iter().zip(retired.as_mut_slice()) {
+                        if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
+                            return Err(Failure {
+                                tx: Box::new(tx),
+                                err: Error::Deferred(original),
+                            });
+                        }
+                        let plan = match self
+                            .resolve_precomputed_routing_plan_with_view(&tx, view, plan)
+                        {
                             Ok(plan) => plan,
                             Err(error) => {
                                 return Err(Failure {
@@ -1699,17 +1933,25 @@ impl Queue {
                                 });
                             }
                         };
-                    self.admit_in_view(tx, plan, &view, retired, SubmissionOrigin::Remote)?;
-                    accepted += 1;
-                }
-                Ok(accepted)
+                        self.admit_in_view(
+                            tx,
+                            plan,
+                            view,
+                            retired,
+                            SubmissionOrigin::Remote,
+                            TeuBacklogPublication::AfterAdmission,
+                        )?;
+                        accepted += 1;
+                    }
+                    Ok(accepted)
+                })
             })
     }
-    /// Number of locally pending signed inputs.
+    /// Number of locally pending inputs, anonymous ballots included.
     pub fn active_len(&self) -> usize {
         self.resident_accounting
             .get()
-            .map_or(0, |ledger| ledger.active_count.load(Ordering::Relaxed))
+            .map_or(0, |ledger| ledger.active_count())
     }
     /// Whether local admission must wait for recovery of its original index owner.
     pub fn admission_faulted(&self) -> bool {
@@ -1730,10 +1972,12 @@ impl Queue {
         self.accepted_work_validation_fault
             .store(true, Ordering::Release);
         iroha_logger::error!(tx = %hash, stage, reason = %reason, "queue admission identity is inconsistent");
-        self.publish_backpressure_state(self.active_len(), telemetry);
+        self.publish_backpressure_state(telemetry);
     }
     fn pending_status(&self, tx: &CheckedTransaction<'static>, state_view: &StateView<'_>) -> bool {
-        !tx.is_in_blockchain(state_view) && !self.is_expired(tx.as_accepted())
+        !tx.is_in_blockchain(state_view)
+            && !self.is_expired(tx.as_accepted())
+            && !self.anonymous_ballot_decided(&tx.hash_as_entrypoint(), state_view)
     }
 
     /// The signed transaction whose SCCP exemption admission classifies: the transaction of an
@@ -1832,6 +2076,10 @@ impl Queue {
     pub(crate) fn holds_entrypoint_frame(&self, frame_digest: &Hash) -> bool {
         self.pending_order.lock().holds_frame(frame_digest)
     }
+    /// The admitted identity of a resident input with this exact canonical frame digest.
+    pub(crate) fn resident_hash_for_frame(&self, frame: &Hash) -> Option<EntrypointHash> {
+        self.pending_order.lock().resident_hash_for_frame(frame)
+    }
     /// Privacy projection of this manifest identity in the observed State pool.
     /// A refusal leaves the accepted source and owner unchanged.
     fn admission_privacy_registry_for(
@@ -1923,11 +2171,10 @@ impl Queue {
         zk_gas: &ConfidentialGas,
     ) -> Result<u64, crate::execution_attempt::ExecutionAttemptError<ProposalGasCostError>> {
         match tx.entrypoint() {
-            TransactionEntrypoint::AnonymousBallot(_) => {
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
-                    crate::tx::anonymous_ballot_unavailable(),
-                ))
-            }
+            // A signerless ballot pays no fee and spends no ordinary gas: the per-block ballot
+            // budget (`B_work` reservations, `B_bytes` verifier-input bytes) bounds it instead
+            // (`specs/parliament_private_ballot_design.md` §3.6).
+            TransactionEntrypoint::AnonymousBallot(_) => Ok(0),
             iroha_data_model::transaction::TransactionEntrypoint::External(signed) => {
                 Self::signed_executable_proposal_gas_cost(signed, zk_gas)
             }
@@ -2259,9 +2506,13 @@ impl Queue {
         alias: &str,
         rules: &GovernanceRules,
         tx: &CheckedTransaction<'_>,
+        selection: &iroha_data_model::runtime::definition::RootSelectionV1,
     ) -> Result<(), Error> {
         if let Some(Executable::Instructions(instructions)) = tx.as_accepted().executable()
-            && instructions_allow_multisig_envelope_authority(instructions)
+            && instructions_allow_multisig_envelope_authority_with_selection(
+                instructions,
+                selection,
+            )
         {
             return Ok(());
         }
@@ -2349,7 +2600,9 @@ impl Queue {
                         contract_targets_seen = true;
                     } else {
                         let any = instruction.as_any();
-                        if any.is::<RegisterSmartContractCode>()
+                        if (any.is::<RegisterSmartContractCode>()
+                            || any
+                                .is::<iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1>())
                             || any.is::<RegisterSmartContractBytes>()
                             || any.is::<UploadSmartContractCodeChunk>()
                             || any.is::<FinalizeSmartContractCodeUpload>()
@@ -2384,7 +2637,7 @@ impl Queue {
                                 contract_targets_seen = true;
                             } else {
                                 let any = instruction.as_any();
-                                if any.is::<RegisterSmartContractCode>()
+                                if (any.is::<RegisterSmartContractCode>() || any.is::<iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1>())
                                     || any.is::<RegisterSmartContractBytes>()
                                     || any.is::<UploadSmartContractCodeChunk>()
                                     || any.is::<FinalizeSmartContractCodeUpload>()
@@ -2579,7 +2832,7 @@ impl Queue {
                     } else {
                         let modifies_contract_code = {
                             let any = instruction.as_any();
-                            any.is::<RegisterSmartContractCode>()
+                            (any.is::<RegisterSmartContractCode>() || any.is::<iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1>())
                                 || any.is::<RegisterSmartContractBytes>()
                                 || any.is::<UploadSmartContractCodeChunk>()
                                 || any.is::<FinalizeSmartContractCodeUpload>()
@@ -2621,7 +2874,7 @@ impl Queue {
                                 contract_targets.insert(deactivate.contract_address().clone());
                             } else {
                                 let any = instruction.as_any();
-                                if any.is::<RegisterSmartContractCode>()
+                                if (any.is::<RegisterSmartContractCode>() || any.is::<iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1>())
                                     || any.is::<RegisterSmartContractBytes>()
                                     || any.is::<UploadSmartContractCodeChunk>()
                                     || any.is::<FinalizeSmartContractCodeUpload>()
@@ -2790,6 +3043,7 @@ impl Queue {
             transaction_time_to_live,
             expired_cull_interval,
             expired_cull_batch,
+            anonymous_ballots,
         }: Config,
         events_sender: EventsSender,
         router: Arc<dyn LaneRouter>,
@@ -2804,6 +3058,7 @@ impl Queue {
                 transaction_time_to_live,
                 expired_cull_interval,
                 expired_cull_batch,
+                anonymous_ballots,
             },
             events_sender,
             router,
@@ -2822,6 +3077,7 @@ impl Queue {
             transaction_time_to_live,
             expired_cull_interval,
             expired_cull_batch,
+            anonymous_ballots,
         }: Config,
         events_sender: EventsSender,
         router: Arc<dyn LaneRouter>,
@@ -2838,6 +3094,7 @@ impl Queue {
                 transaction_time_to_live,
                 expired_cull_interval,
                 expired_cull_batch,
+                anonymous_ballots,
             },
             events_sender,
             router,
@@ -2856,6 +3113,7 @@ impl Queue {
             transaction_time_to_live,
             expired_cull_interval,
             expired_cull_batch,
+            anonymous_ballots,
         }: Config,
         events_sender: EventsSender,
         router: Arc<dyn LaneRouter>,
@@ -2884,6 +3142,12 @@ impl Queue {
                 pending_order: parking_lot::Mutex::new(PendingOrderIndex::default()),
                 txs: DashMap::new(),
                 pending_sccp_exempt: parking_lot::Mutex::new(SccpPendingIndexV1::default()),
+                pending_ballots: parking_lot::Mutex::new(
+                    anonymous_ballots::PendingBallotIndexV1::default(),
+                ),
+                ballot_verifications: AtomicUsize::new(0),
+                ballot_bounds: anonymous_ballots,
+                ballot_verification_rate: parking_lot::Mutex::new(None),
                 forgery_ingress: parking_lot::Mutex::new(None),
                 txs_per_user: DashMap::new(),
                 routing_plans: DashMap::new(),
@@ -2900,6 +3164,8 @@ impl Queue {
                 nexus_revalidation_lock: parking_lot::Mutex::new(()),
                 #[cfg(test)]
                 pending_hash_state_view_handoff: parking_lot::Mutex::new(None),
+                #[cfg(test)]
+                selection_fence_handoff: parking_lot::Mutex::new(None),
                 capacity,
                 capacity_per_user,
                 max_retained_bytes,
@@ -2911,7 +3177,13 @@ impl Queue {
                 expired_cull_interval,
                 expired_cull_batch,
                 last_expired_cull_ms: AtomicU64::new(0),
-                tx_gossip: ArrayQueue::new(capacity.get()),
+                // One gossip slot per possible resident: the ordinary capacity and the
+                // ballot partition's own limit, so neither partition takes the other's.
+                tx_gossip: ArrayQueue::new(
+                    capacity
+                        .get()
+                        .saturating_add(anonymous_ballots.pending_limit.get()),
+                ),
                 backpressure_tx,
                 pressure_age_budget_ms: AtomicU64::new(Self::default_pressure_age_budget_ms()),
                 sumeragi_wake: parking_lot::Mutex::new(None),
@@ -2954,7 +3226,7 @@ impl Queue {
             let _ = lane_catalog;
             let _ = dataspace_catalog;
         }
-        queue.publish_backpressure_state(0, None);
+        queue.publish_backpressure_state(None);
         queue
     }
     /// Reserve one native startup before any executor attachment or driver launch.
@@ -3071,14 +3343,16 @@ impl Queue {
     }
     /// Checks if the transaction is expired at a specific time.
     fn is_expired_at(&self, tx: &AcceptedTransaction<'static>, now: Duration) -> bool {
-        let enqueue_timestamp_ms =
-            if matches!(tx.entrypoint(), TransactionEntrypoint::SealedCommitment(_)) {
-                self.tx_enqueued_at_ms
-                    .get(&tx.hash_as_entrypoint())
-                    .map(|entry| *entry.value())
-            } else {
-                None
-            };
+        let enqueue_timestamp_ms = if matches!(
+            tx.entrypoint(),
+            TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_)
+        ) {
+            self.tx_enqueued_at_ms
+                .get(&tx.hash_as_entrypoint())
+                .map(|entry| *entry.value())
+        } else {
+            None
+        };
         self.is_expired_at_with_enqueue_timestamp(tx, now, enqueue_timestamp_ms)
     }
     /// Check expiry against an explicitly bound queue-admission timestamp.
@@ -3101,14 +3375,19 @@ impl Queue {
     /// residence expires once the integer millisecond age since the bound admission timestamp
     /// exceeds the queue TTL. Reveal-height validation remains the consensus rule after
     /// inclusion, but cannot reclaim a commitment that never reaches a block; a commitment
-    /// checked before admission has no residence yet. The expiry index, payload leases and
-    /// [`Self::is_expired_at`] all use this one deadline.
+    /// checked before admission has no residence yet. A signerless ballot carries no creation
+    /// time or TTL either and resides by the same rule; its casting window, not this
+    /// deadline, decides it. The expiry index, payload leases and [`Self::is_expired_at`] all
+    /// use this one deadline.
     fn expiry_deadline_with_enqueue_timestamp(
         &self,
         tx: &AcceptedTransaction<'_>,
         enqueue_timestamp_ms: Option<u64>,
     ) -> Option<Duration> {
-        if matches!(tx.entrypoint(), TransactionEntrypoint::SealedCommitment(_)) {
+        if matches!(
+            tx.entrypoint(),
+            TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_)
+        ) {
             return enqueue_timestamp_ms?
                 .checked_add(Self::duration_to_millis(self.tx_time_to_live))?
                 .checked_add(1)
@@ -3168,17 +3447,21 @@ impl Queue {
             return Ok(None);
         };
         let observation_time_ms = self.nexus_fee_admission_observation_time_ms(tx);
-        let quote = quote_external_nexus_fee_admission(
-            world,
-            nexus,
-            pipeline,
-            zk_gas,
-            transaction,
-            observation_time_ms,
-            sccp_committed_time_ms,
-            next_block_height,
-            route_dataspace_id,
-        )
+        // Every policy step of one quote reads the same immutable root metadata of `world`.
+        use crate::sumeragi::lanes::routing::{RootScopeReadScope, with_reused_root_scope_reads};
+        let quote = with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, || {
+            quote_external_nexus_fee_admission(
+                world,
+                nexus,
+                pipeline,
+                zk_gas,
+                transaction,
+                observation_time_ms,
+                sccp_committed_time_ms,
+                next_block_height,
+                route_dataspace_id,
+            )
+        })
         .map_err(Self::map_nexus_fee_admission_error)?;
         quote
             .map(|quote| {
@@ -3421,15 +3704,33 @@ impl Queue {
         if self.admission_faulted() {
             return None;
         }
-        let queue_guard = self.push_remove_lock.lock();
+        let mut queue_guard = self.push_remove_lock.lock();
         if self.admission_faulted() {
             return None;
         }
         let (window, more) = self.pending_order.lock().next_window(max_scan.get());
         let mut sccp_budget = SccpExemptBlockBudgetV1::new(state_view.world());
         let mut sccp_committed_time_ms = None;
+        let mut ballots = anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
+            self.time_source.get_unix_time(),
+        ));
         let mut pending = Vec::with_capacity(window.len());
-        for (incarnation, hash) in window {
+        for (index, (incarnation, hash)) in window.into_iter().enumerate() {
+            if index != 0 && index % SELECTION_FENCE_CHUNK == 0 {
+                // Each check below reads only this candidate under the fence. Entries removed
+                // or readmitted meanwhile fail their lookup or incarnation; later admissions
+                // are outside this window.
+                drop(queue_guard);
+                #[cfg(test)]
+                if let Some((released, resume)) = self.selection_fence_handoff.lock().take() {
+                    let _ = released.send(());
+                    let _ = resume.recv();
+                }
+                queue_guard = self.push_remove_lock.lock();
+                if self.admission_faulted() {
+                    return None;
+                }
+            }
             let Some(tx) = self.txs.get(&hash) else {
                 continue;
             };
@@ -3437,6 +3738,15 @@ impl Queue {
                 || tx.is_in_blockchain(state_view)
                 || self.is_expired(tx.as_accepted())
             {
+                continue;
+            }
+            // A signerless ballot is offered only while committed State keeps its casting
+            // window open and the block's ballot budget has room; any other stays resident.
+            if let TransactionEntrypoint::AnonymousBallot(envelope) = tx.as_accepted().entrypoint()
+            {
+                if self.offer_anonymous_ballot(&hash, envelope, state_view, &mut ballots) {
+                    pending.push(tx.value().clone());
+                }
                 continue;
             }
             // Ordinary work and sealed commitments cannot claim this exemption.
@@ -3460,6 +3770,7 @@ impl Queue {
                     state_view.world(),
                     tx.as_accepted().entrypoint(),
                     committed_time_ms,
+                    state_view_height_for_routing(state_view).saturating_add(1),
                 )
             } else {
                 None
@@ -3491,6 +3802,11 @@ impl Queue {
     ) -> Option<Vec<AcceptedTransaction<'static>>> {
         self.bounded_pending_snapshot_for_testing(state_view, max_scan)
     }
+    /// Whether this poll has candidates to inspect, including deferred resends already released.
+    pub(crate) fn has_gossip_candidates(&self) -> bool {
+        !self.tx_gossip.is_empty()
+    }
+
     /// Returns `n` transactions in a batch for gossiping
     pub fn gossip_batch(&self, n: u32, state_view: &StateView) -> Vec<GossipBatchEntry> {
         if self.admission_faulted() {
@@ -3502,10 +3818,12 @@ impl Queue {
         let backpressure_telemetry: Option<&StateTelemetry> = None;
         self.gossip_batch_inner(
             n,
-            |_, tracked| {
+            |hash, tracked| {
                 if self.is_expired(tracked.as_accepted()) {
                     GossipEntryState::Other
-                } else if tracked.is_in_blockchain(state_view) {
+                } else if tracked.is_in_blockchain(state_view)
+                    || self.anonymous_ballot_decided(&hash, state_view)
+                {
                     GossipEntryState::Committed
                 } else {
                     GossipEntryState::Pending
@@ -3683,6 +4001,10 @@ impl Queue {
         Ok(())
     }
     /// Resolve a full routing plan for an inbound gossip transaction with the current state.
+    ///
+    /// Gossip admission routes inside [`Self::admit_gossip_with_state`]; fixtures use this to
+    /// observe the same local plan.
+    #[cfg(test)]
     pub(crate) fn route_plan_for_gossip_with_state(
         &self,
         tx: &AcceptedTransaction<'_>,
@@ -3807,61 +4129,129 @@ impl Queue {
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
                 let _lifecycle_guard = state.lock_lane_lifecycle_work_admission();
-                self.sync_nexus_routing_with_state(state, &mut retired_state)?;
-                let state_view = state.view();
-                self.sync_nexus_routing_with_view(&state_view, &mut retired_view)?;
-                let hash = tx.hash_as_entrypoint();
-                if let Some(tracked) = self.txs.get(&hash).map(|entry| entry.value().clone()) {
-                    // The identity lookup matched the canonical hash. Byte-identical canonical frames
-                    // are exactly the same entrypoint, including its exact signed identity.
-                    if tracked.as_accepted().entrypoint_bytes() != tx.entrypoint_bytes() {
-                        return Err(RoutingResolveError::StaleRoutingPlan);
-                    }
-                    let resident = {
-                        let _guard = self.push_remove_lock.lock();
-                        self.queued_routing_owner_locked(hash, &tracked)
-                    };
-                    let result = match resident {
-                        Ok(true) => self.fresh_queued_routing_plan(
-                            &tracked,
-                            &state_view,
-                            state_view.nexus(),
-                            state_view_height_for_routing(&state_view),
-                        ),
-                        Ok(false) => return Err(RoutingResolveError::StaleRoutingPlan),
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = result.as_ref()
-                        && !matches!(
-                            error,
-                            RoutingResolveError::OrdinaryRouteUnavailable { .. }
-                                | RoutingResolveError::Deferred(_)
-                        )
-                    {
-                        self.mark_accepted_work_validation_fault(
-                            hash,
-                            "queued_route_lookup",
-                            error,
-                            None,
-                        );
-                    }
-                    if self.admission_faulted() {
-                        return Err(RoutingResolveError::StaleRoutingPlan);
-                    }
-                    return result;
-                }
-                let plan = {
-                    let router = self.router.read();
-                    match router.try_route_plan_without_state(tx)? {
-                        Some(plan) => plan,
-                        None => router.try_route_plan_with_view(tx, &state_view)?,
-                    }
-                };
-                resolve_routing_plan_for_queue_admission(
-                    plan,
+                let state_view =
+                    self.synced_routing_view(state, &mut retired_state, &mut retired_view)?;
+                self.local_routing_plan_in_view(tx, &state_view)
+                    .map(|local| local.plan)
+            })
+    }
+    /// Align routing with `state`, then acquire one committed view and align routing with it.
+    ///
+    /// Callers hold the lane-lifecycle admission fence for as long as they use the view.
+    fn synced_routing_view<'state>(
+        &self,
+        state: &'state State,
+        retired_state: &mut QueuePrivacyRetirements,
+        retired_view: &mut QueuePrivacyRetirements,
+    ) -> Result<StateView<'state>, RoutingResolveError> {
+        self.sync_nexus_routing_with_state(state, retired_state)?;
+        let state_view = state.view();
+        self.sync_nexus_routing_with_view(&state_view, retired_view)?;
+        Ok(state_view)
+    }
+    /// Derive the resolved local plan of `tx` from a view that routing was aligned with.
+    ///
+    /// A resident input keeps its queued route. Callers hold the lane-lifecycle admission fence.
+    fn local_routing_plan_in_view(
+        &self,
+        tx: &AcceptedTransaction<'_>,
+        state_view: &StateView<'_>,
+    ) -> Result<LocalRoutingPlan, RoutingResolveError> {
+        let hash = tx.hash_as_entrypoint();
+        if let Some(tracked) = self.txs.get(&hash).map(|entry| entry.value().clone()) {
+            // The identity lookup matched the canonical hash. Byte-identical canonical frames
+            // are exactly the same entrypoint, including its exact signed identity.
+            if tracked.as_accepted().entrypoint_bytes() != tx.entrypoint_bytes() {
+                return Err(RoutingResolveError::StaleRoutingPlan);
+            }
+            let resident = {
+                let _guard = self.push_remove_lock.lock();
+                self.queued_routing_owner_locked(hash, &tracked)
+            };
+            let result = match resident {
+                Ok(true) => self.fresh_queued_routing_plan(
+                    &tracked,
+                    state_view,
                     state_view.nexus(),
-                    state_view_height_for_routing(&state_view),
+                    state_view_height_for_routing(state_view),
+                ),
+                Ok(false) => return Err(RoutingResolveError::StaleRoutingPlan),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result.as_ref()
+                && !matches!(
+                    error,
+                    RoutingResolveError::OrdinaryRouteUnavailable { .. }
+                        | RoutingResolveError::Deferred(_)
                 )
+            {
+                self.mark_accepted_work_validation_fault(hash, "queued_route_lookup", error, None);
+            }
+            if self.admission_faulted() {
+                return Err(RoutingResolveError::StaleRoutingPlan);
+            }
+            return result.map(|plan| LocalRoutingPlan {
+                plan,
+                view_router: None,
+            });
+        }
+        let router = Arc::clone(&*self.router.read());
+        let (plan, view_router) = match router.try_route_plan_without_state(tx)? {
+            Some(plan) => (plan, None),
+            None => (
+                router.try_route_plan_with_view(tx, state_view)?,
+                Some(router),
+            ),
+        };
+        let plan = resolve_routing_plan_for_queue_admission(
+            plan,
+            state_view.nexus(),
+            state_view_height_for_routing(state_view),
+        )?;
+        Ok(LocalRoutingPlan { plan, view_router })
+    }
+    /// Route one inbound gossip input and, when its local plan equals `advertised`, admit it.
+    ///
+    /// This is [`Self::route_plan_with_state`] followed by
+    /// [`Self::push_with_lane_with_state_and_routing_plan`] inside one lane-lifecycle fence.
+    /// The push therefore validates against the routing view itself rather than a second
+    /// view, and it skips re-deriving a plan that this view's installed router derived.
+    /// Every other routing and admission check runs exactly as in that sequence. The TEU
+    /// backlog gauges are left to the caller's one [`Self::publish_teu_backlog_with_state`]
+    /// per gossip batch.
+    pub(crate) fn admit_gossip_with_state(
+        &self,
+        tx: AcceptedTransaction<'static>,
+        state: &State,
+        advertised: &RoutingPlan,
+    ) -> GossipAdmission {
+        let mut retired_state = QueuePrivacyRetirements::default();
+        let mut retired_view = QueuePrivacyRetirements::default();
+        let mut retired = QueuePrivacyRetirements::default();
+        state
+            .ivm_execution_budget()
+            .with_deferred_refund_notifications(|_| {
+                let _lifecycle = state.lock_lane_lifecycle_work_admission();
+                let view =
+                    match self.synced_routing_view(state, &mut retired_state, &mut retired_view) {
+                        Ok(view) => view,
+                        Err(error) => return GossipAdmission::Unrouted(error),
+                    };
+                let local = match self.local_routing_plan_in_view(&tx, &view) {
+                    Ok(local) => local,
+                    Err(error) => return GossipAdmission::Unrouted(error),
+                };
+                if local.plan != *advertised {
+                    return GossipAdmission::PlanMismatch(local.plan);
+                }
+                GossipAdmission::Pushed(self.push_in_fenced_view(
+                    tx,
+                    &view,
+                    Some(local),
+                    &mut retired,
+                    SubmissionOrigin::Remote,
+                    TeuBacklogPublication::AfterBatch,
+                ))
             })
     }
     /// Resolve the complete routing plan for an exact unsigned payload.
@@ -3909,9 +4299,11 @@ impl Queue {
         }
         let view = state.view();
         let _guard = self.push_remove_lock.lock();
-        self.txs
-            .get(&hash)
-            .is_some_and(|tx| !tx.is_in_blockchain(&view) && !self.is_expired(tx.as_accepted()))
+        self.txs.get(&hash).is_some_and(|tx| {
+            !tx.is_in_blockchain(&view)
+                && !self.is_expired(tx.as_accepted())
+                && !self.anonymous_ballot_decided(&hash, &view)
+        })
     }
     /// Whether the byte-identical input still has healthy local pending custody.
     ///
@@ -3922,17 +4314,21 @@ impl Queue {
         transaction: &AcceptedTransaction<'_>,
         state: &State,
     ) -> bool {
+        let hash = transaction.hash_as_entrypoint();
+        // A missing resident cannot acknowledge a retry. Release the shard
+        // before acquiring State, then recheck any hit under the queue fence.
+        if !self.contains_entrypoint_hash(hash) {
+            return false;
+        }
         let view = state.view();
         let _guard = self.push_remove_lock.lock();
         !self.admission_faulted()
-            && self
-                .txs
-                .get(&transaction.hash_as_entrypoint())
-                .is_some_and(|tracked| {
-                    tracked.as_accepted().entrypoint_bytes() == transaction.entrypoint_bytes()
-                        && !tracked.is_in_blockchain(&view)
-                        && !self.is_expired(tracked.as_accepted())
-                })
+            && self.txs.get(&hash).is_some_and(|tracked| {
+                tracked.as_accepted().entrypoint_bytes() == transaction.entrypoint_bytes()
+                    && !tracked.is_in_blockchain(&view)
+                    && !self.is_expired(tracked.as_accepted())
+                    && !self.anonymous_ballot_decided(&hash, &view)
+            })
     }
     /// Return transactions back to the gossip backlog by their hashes.
     pub fn requeue_gossip_hashes(&self, hashes: impl IntoIterator<Item = EntrypointHash>) {
@@ -3973,12 +4369,6 @@ impl Queue {
         state_view: &StateView<'_>,
     ) -> Result<RoutingDecision, Failure> {
         let mut retired = QueuePrivacyRetirements::default();
-        if matches!(tx.entrypoint(), TransactionEntrypoint::AnonymousBallot(_)) {
-            return Err(Failure {
-                tx: Box::new(tx),
-                err: Error::Deferred(crate::tx::anonymous_ballot_unavailable()),
-            });
-        }
         if let Err(err) = self.check_startup_admission() {
             return Err(Failure {
                 tx: Box::new(tx),
@@ -4005,7 +4395,14 @@ impl Queue {
                 });
             }
         };
-        self.admit_in_view(tx, plan, state_view, &mut retired, SubmissionOrigin::Remote)
+        self.admit_in_view(
+            tx,
+            plan,
+            state_view,
+            &mut retired,
+            SubmissionOrigin::Remote,
+            TeuBacklogPublication::AfterAdmission,
+        )
     }
     fn push_with_lane_internal_with_state_and_routing(
         &self,
@@ -4018,46 +4415,72 @@ impl Queue {
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                if matches!(tx.entrypoint(), TransactionEntrypoint::AnonymousBallot(_)) {
-                    return Err(Failure {
-                        tx: Box::new(tx),
-                        err: Error::Deferred(crate::tx::anonymous_ballot_unavailable()),
+                state.with_lane_admission_view(|view| {
+                    let routing_plan = routing_plan.map(|plan| LocalRoutingPlan {
+                        plan,
+                        view_router: None,
                     });
-                }
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                let view = state.view();
-                if let Err(err) = self.check_startup_admission() {
-                    return Err(Failure {
-                        tx: Box::new(tx),
-                        err,
-                    });
-                }
-                if let Err(original) = self.sync_nexus_routing_with_view(&view, &mut retired) {
-                    return Err(Failure {
-                        tx: Box::new(tx),
-                        err: Error::Deferred(original),
-                    });
-                }
-                let plan = routing_plan.map_or_else(
-                    || {
-                        self.router
-                            .read()
-                            .try_route_plan_with_view(&tx, &view)
-                            .and_then(|plan| Self::resolve_view_routing_plan(plan, &view))
-                    },
-                    |plan| self.resolve_precomputed_routing_plan_with_view(&tx, &view, plan),
-                );
-                let plan = match plan {
-                    Ok(plan) => plan,
-                    Err(error) => {
-                        return Err(Failure {
-                            tx: Box::new(tx),
-                            err: error.into(),
-                        });
-                    }
-                };
-                self.admit_in_view(tx, plan, &view, &mut retired, origin)
+                    self.push_in_fenced_view(
+                        tx,
+                        view,
+                        routing_plan,
+                        &mut retired,
+                        origin,
+                        TeuBacklogPublication::AfterAdmission,
+                    )
+                })
             })
+    }
+    /// Admit `tx` against `view`, validating any supplied plan against the current router.
+    ///
+    /// A plan that the installed router derived from this same view is that validation's
+    /// own result, so only such a plan is not derived again. Callers hold the lane-lifecycle
+    /// admission fence and acquired `view` under it.
+    fn push_in_fenced_view(
+        &self,
+        tx: AcceptedTransaction<'static>,
+        view: &StateView<'_>,
+        routing_plan: Option<LocalRoutingPlan>,
+        retired: &mut QueuePrivacyRetirements,
+        origin: SubmissionOrigin,
+        teu_backlog: TeuBacklogPublication,
+    ) -> Result<RoutingDecision, Failure> {
+        if let Err(err) = self.check_startup_admission() {
+            return Err(Failure {
+                tx: Box::new(tx),
+                err,
+            });
+        }
+        if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
+            return Err(Failure {
+                tx: Box::new(tx),
+                err: Error::Deferred(original),
+            });
+        }
+        let plan = match routing_plan {
+            Some(LocalRoutingPlan {
+                plan,
+                view_router: Some(router),
+            }) if Arc::ptr_eq(&router, &*self.router.read()) => Ok(plan),
+            Some(LocalRoutingPlan { plan, .. }) => {
+                self.resolve_precomputed_routing_plan_with_view(&tx, view, plan)
+            }
+            None => self
+                .router
+                .read()
+                .try_route_plan_with_view(&tx, view)
+                .and_then(|plan| Self::resolve_view_routing_plan(plan, view)),
+        };
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Err(Failure {
+                    tx: Box::new(tx),
+                    err: error.into(),
+                });
+            }
+        };
+        self.admit_in_view(tx, plan, view, retired, origin, teu_backlog)
     }
     fn admit_in_view(
         &self,
@@ -4066,15 +4489,15 @@ impl Queue {
         view: &StateView<'_>,
         retired: &mut QueuePrivacyRetirements,
         origin: SubmissionOrigin,
+        teu_backlog: TeuBacklogPublication,
     ) -> Result<RoutingDecision, Failure> {
         // Preacceptance belongs to the original signed security domain. It cannot
         // authorize another State's queue, fee reservations, indexes or gossip.
         let actual = match tx.entrypoint() {
+            // A signerless ballot has no signed domain, authority, fee or manifest step:
+            // its own partition admits it by its proof, against its scope's board.
             TransactionEntrypoint::AnonymousBallot(_) => {
-                return Err(Failure {
-                    tx: Box::new(tx),
-                    err: Error::Deferred(crate::tx::anonymous_ballot_unavailable()),
-                });
+                return self.admit_anonymous_ballot_in_view(tx, routing_plan, view, teu_backlog);
             }
             TransactionEntrypoint::External(signed) => *signed.domain(),
             TransactionEntrypoint::SealedCommitment(commitment) => {
@@ -4125,6 +4548,12 @@ impl Queue {
         match self.enqueue_prepared_admissions(vec![prepared], telemetry, &view.execution_budget())
         {
             Ok(notifications) => {
+                #[cfg(feature = "telemetry")]
+                if teu_backlog == TeuBacklogPublication::AfterAdmission {
+                    self.publish_teu_backlog_metrics(telemetry);
+                }
+                #[cfg(not(feature = "telemetry"))]
+                let _ = teu_backlog;
                 self.publish_admission_notifications(&notifications);
                 Ok(route)
             }
@@ -4149,6 +4578,9 @@ impl Queue {
         retired: &mut QueuePrivacyRetirements,
         #[cfg(feature = "telemetry")] telemetry_handle: &StateTelemetry,
     ) -> Result<PreparedQueueAdmission, Failure> {
+        if let Err(error) = state_access.check_runtime_payload(checked.as_accepted()) {
+            return Err(Self::refused(error, checked));
+        }
         if let Err(err) = validate_current_admission_route(&routing_plan) {
             return Err(Self::refused(err, checked));
         }
@@ -4172,8 +4604,12 @@ impl Queue {
         // Honest proposers never carry an envelope the committed selection does not admit; it
         // would only commit `definition_inactive` or `malformed_payload`
         // (`specs/live_runtime_upgrades.md` §5.2).
-        if let Some(rejection) = state_access.first_inactive_envelope(checked.as_accepted()) {
-            return Err(Self::refused(Error::RuntimeRejected(rejection), checked));
+        match state_access.first_inactive_envelope(checked.as_accepted()) {
+            Ok(Some(rejection)) => {
+                return Err(Self::refused(Error::RuntimeRejected(rejection), checked));
+            }
+            Err(original) => return Err(Self::refused(original, checked)),
+            Ok(None) => {}
         }
         // Reclaim bounded stale work and reject cheap saturation/duplication cases before fee,
         // manifest, privacy-proof, compliance, and gas analysis.
@@ -4187,8 +4623,9 @@ impl Queue {
             })
         } else if self.txs.contains_key(&hash) {
             Some(Error::IsInQueue)
-        } else if self.active_len() >= self.capacity.get()
-            || self.retained_bytes().saturating_add(retained_cost) > self.max_retained_bytes.get()
+        } else if self.ordinary_active_len() >= self.capacity.get()
+            || self.ordinary_retained_bytes().saturating_add(retained_cost)
+                > self.max_retained_bytes.get()
         {
             Some(Error::Full)
         } else {
@@ -4206,7 +4643,11 @@ impl Queue {
         if let Some(transaction) = checked.as_accepted().external() {
             let authority = transaction.authority();
             if !state_access.authority_exists(authority)
-                && !allows_unregistered_authority(transaction.instructions(), authority)
+                && !allows_unregistered_authority_with_selection(
+                    transaction.instructions(),
+                    authority,
+                    state_access.runtime_selection(),
+                )
             {
                 return Err(Self::refused(
                     Error::UnregisteredAuthority {
@@ -4297,7 +4738,10 @@ impl Queue {
             let alias = status.alias.clone();
             let allows_multisig_envelope_authority = match checked.as_accepted().executable() {
                 Some(Executable::Instructions(instructions)) => {
-                    instructions_allow_multisig_envelope_authority(instructions)
+                    instructions_allow_multisig_envelope_authority_with_selection(
+                        instructions,
+                        state_access.runtime_selection(),
+                    )
                 }
                 Some(
                     Executable::ContractCall(_)
@@ -4373,8 +4817,12 @@ impl Queue {
                 let quorum_required = !allows_multisig_envelope_authority
                     && authority_rules.quorum.unwrap_or(0).saturating_sub(1) > 0
                     && !authority_rules.validators.is_empty();
-                let quorum_result =
-                    Self::enforce_manifest_quorum(&alias, authority_rules, &checked);
+                let quorum_result = Self::enforce_manifest_quorum(
+                    &alias,
+                    authority_rules,
+                    &checked,
+                    state_access.runtime_selection(),
+                );
                 if quorum_required {
                     match quorum_result {
                         Ok(()) => {
@@ -4643,11 +5091,14 @@ impl Queue {
                 if self.is_expired(checked.as_accepted()) {
                     return Err((notifications, Self::refused(Error::Expired, checked)));
                 }
-                if self.active_len() >= self.capacity.get()
-                    || self
-                        .retained_bytes()
-                        .saturating_add(Self::retained_byte_cost(encoded_len))
-                        > self.max_retained_bytes.get()
+                // A signerless ballot was admitted against its partition's own budget.
+                let partition = ResidentPartition::of(checked.as_accepted());
+                if partition == ResidentPartition::Ordinary
+                    && (self.ordinary_active_len() >= self.capacity.get()
+                        || self
+                            .ordinary_retained_bytes()
+                            .saturating_add(Self::retained_byte_cost(encoded_len))
+                            > self.max_retained_bytes.get())
                 {
                     return Err((notifications, Self::refused(Error::Full, checked)));
                 }
@@ -4668,10 +5119,11 @@ impl Queue {
                         Self::refused(Self::sccp_pending_claim_error(error), checked),
                     ));
                 }
-                let original_shell = match QueuedTransaction::reserve(ledger, encoded_len) {
-                    Ok(shell) => shell,
-                    Err(err) => return Err((notifications, Self::refused(err, checked))),
-                };
+                let original_shell =
+                    match QueuedTransaction::reserve(ledger, encoded_len, partition) {
+                        Ok(shell) => shell,
+                        Err(err) => return Err((notifications, Self::refused(err, checked))),
+                    };
                 let Some(incarnation) = self.advance_pending_ownership_generation(hash) else {
                     return Err((
                         notifications,
@@ -4696,6 +5148,7 @@ impl Queue {
                         enqueued_at_ms,
                         expires_at,
                         frame: frame_digest,
+                        partition,
                     },
                 ) {
                     self.fee_admission_reservations.lock().release(&hash);
@@ -4722,7 +5175,7 @@ impl Queue {
                     hash,
                     QueuedTransaction::initialize(original_shell, checked, incarnation),
                 );
-                self.track_active_transaction();
+                self.track_active_transaction(partition);
                 self.routing_plans.insert(hash, routing_plan.clone());
                 self.tx_enqueued_at_ms.insert(hash, enqueued_at_ms);
                 self.insert_tx_encoded_len(hash, encoded_len);
@@ -4750,9 +5203,8 @@ impl Queue {
                 });
                 drop(guard);
             }
-            #[cfg(feature = "telemetry")]
-            self.publish_teu_backlog_metrics(telemetry);
-            self.publish_backpressure_state(self.active_len(), telemetry);
+            // The admitting caller republishes the TEU backlog gauges after this enqueue.
+            self.publish_backpressure_state(telemetry);
             Ok(notifications)
         })
     }
@@ -4907,22 +5359,48 @@ impl Queue {
     pub fn queued_len(&self) -> usize {
         self.pending_order.lock().len()
     }
-    /// Estimated residence of original accepted owners, including detached last readers.
+    /// Estimated residence of original accepted owners, including detached last readers, of
+    /// the ordinary queue and the anonymous-ballot partition together.
     /// Nested decoded graph allocations remain a separate physical-funding boundary.
     pub fn retained_bytes(&self) -> u64 {
         if let Some(ledger) = self.resident_accounting.get() {
-            return ledger.retained_bytes.load(Ordering::Relaxed);
+            return ledger.retained_bytes();
         }
         #[cfg(test)]
         return self.retained_bytes_before_admission.load(Ordering::Relaxed);
         #[cfg(not(test))]
         0
     }
-    /// Override retained-byte accounting in tests and return the resulting pressure snapshot.
+    /// The residents that count against the ordinary capacity: every one but a ballot.
+    fn ordinary_active_len(&self) -> usize {
+        self.resident_accounting.get().map_or(0, |ledger| {
+            ledger.ordinary.active_count.load(Ordering::Relaxed)
+        })
+    }
+    /// The admission-FIFO entries of ordinary residents.
+    fn ordinary_queued_len(&self) -> usize {
+        self.resident_accounting.get().map_or(0, |ledger| {
+            ledger.ordinary.queued_count.load(Ordering::Relaxed)
+        })
+    }
+    /// The retained bytes that count against the ordinary byte budget: every resident's but
+    /// a ballot's, including detached last readers.
+    fn ordinary_retained_bytes(&self) -> u64 {
+        if let Some(ledger) = self.resident_accounting.get() {
+            return ledger.ordinary.retained_bytes.load(Ordering::Relaxed);
+        }
+        #[cfg(test)]
+        return self.retained_bytes_before_admission.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        0
+    }
+    /// Override the ordinary retained-byte accounting in tests and return the resulting
+    /// pressure snapshot.
     #[cfg(test)]
     pub fn set_retained_bytes_for_tests(&self, retained_bytes: u64) -> QueuePressureSnapshot {
         if let Some(ledger) = self.resident_accounting.get() {
             ledger
+                .ordinary
                 .retained_bytes
                 .store(retained_bytes, Ordering::Relaxed);
         } else {
@@ -4931,37 +5409,32 @@ impl Queue {
         }
         self.pressure_snapshot()
     }
-    fn track_active_transaction(&self) {
+    /// The resident counters of `partition`, once admission initialized the ledger.
+    fn resident_counters(&self, partition: ResidentPartition) -> &ResidentCounters {
         self.resident_accounting
             .get()
             .expect("admitted original resident ledger")
+            .counters(partition)
+    }
+    fn track_active_transaction(&self, partition: ResidentPartition) {
+        self.resident_counters(partition)
             .active_count
             .fetch_add(1, Ordering::Relaxed);
     }
-    fn untrack_active_transaction(&self) {
+    fn untrack_active_transaction(&self, partition: ResidentPartition) {
         Self::decrement_atomic_count(
-            &self
-                .resident_accounting
-                .get()
-                .expect("admitted original resident ledger")
-                .active_count,
+            &self.resident_counters(partition).active_count,
             "active transaction",
         );
     }
-    fn track_queued_hash(&self) {
-        self.resident_accounting
-            .get()
-            .expect("admitted original resident ledger")
+    fn track_queued_hash(&self, partition: ResidentPartition) {
+        self.resident_counters(partition)
             .queued_count
             .fetch_add(1, Ordering::Relaxed);
     }
-    fn untrack_queued_hash(&self) {
+    fn untrack_queued_hash(&self, partition: ResidentPartition) {
         Self::decrement_atomic_count(
-            &self
-                .resident_accounting
-                .get()
-                .expect("admitted original resident ledger")
-                .queued_count,
+            &self.resident_counters(partition).queued_count,
             "queued transaction",
         );
     }
@@ -4972,13 +5445,46 @@ impl Queue {
             self.txs.len(),
             "active transaction counter must match tracked transactions"
         );
+        let counts = |partition| {
+            self.resident_accounting.get().map_or((0, 0), |ledger| {
+                let counters: &ResidentCounters = ledger.counters(partition);
+                (
+                    counters.active_count.load(Ordering::Relaxed),
+                    counters.queued_count.load(Ordering::Relaxed),
+                )
+            })
+        };
+        let (ballots, ballots_queued) = counts(ResidentPartition::Ballot);
+        let (_, ordinary_queued) = counts(ResidentPartition::Ordinary);
+        assert_eq!(
+            ballots,
+            self.txs
+                .iter()
+                .filter(|entry| {
+                    ResidentPartition::of(entry.value().as_accepted()) == ResidentPartition::Ballot
+                })
+                .count(),
+            "the ballot partition's counter must match its tracked residents"
+        );
+        assert_eq!(
+            ballots,
+            self.pending_ballots.lock().len(),
+            "every resident ballot holds its identity in the partition index"
+        );
         let index = self.pending_order.lock();
         assert_eq!(
-            self.resident_accounting
-                .get()
-                .map_or(0, |ledger| ledger.queued_count.load(Ordering::Relaxed)),
+            ordinary_queued + ballots_queued,
             index.len(),
-            "queued transaction counter must match the admission FIFO"
+            "queued transaction counters must match the admission FIFO"
+        );
+        assert_eq!(
+            ballots_queued,
+            index
+                .entries()
+                .iter()
+                .filter(|(_, entry)| entry.partition == ResidentPartition::Ballot)
+                .count(),
+            "the ballot partition's queued counter must match its FIFO entries"
         );
         assert_eq!(
             index.len(),
@@ -4996,6 +5502,11 @@ impl Queue {
                 .get(&entry.hash)
                 .expect("admission FIFO entry belongs to a tracked transaction");
             assert_eq!(tracked.incarnation(), incarnation);
+            assert_eq!(
+                entry.partition,
+                ResidentPartition::of(tracked.as_accepted()),
+                "the FIFO entry records its resident's partition"
+            );
             assert_eq!(
                 entry.frame,
                 Self::entrypoint_frame_digest(tracked.as_accepted()),
@@ -5062,22 +5573,24 @@ impl Queue {
         )
     }
     fn oldest_queued_tx_age_ms(&self) -> u64 {
+        // A resident ballot waits for its window and its block budget, not for ordinary
+        // capacity: its age never saturates ordinary admission.
         let Some(enqueued_at_ms) = self
             .pending_order
             .lock()
-            .front()
+            .front_where(|entry| entry.partition == ResidentPartition::Ordinary)
             .map(|entry| entry.enqueued_at_ms)
         else {
             return 0;
         };
         Self::duration_to_millis(self.time_source.get_unix_time()).saturating_sub(enqueued_at_ms)
     }
-    fn pressure_snapshot_with_tracked_count(
-        &self,
-        tracked_tx_count: usize,
-    ) -> QueuePressureSnapshot {
-        let queued_tx_count = self.queued_len();
-        let retained_bytes = self.retained_bytes();
+    /// The ordinary queue's pressure, from the resident ledger's ordinary counters. The
+    /// ballot partition has its own count and byte budget: no ballot is in these counts.
+    fn ordinary_pressure_snapshot(&self) -> QueuePressureSnapshot {
+        let tracked_tx_count = self.ordinary_active_len();
+        let queued_tx_count = self.ordinary_queued_len();
+        let retained_bytes = self.ordinary_retained_bytes();
         let max_retained_bytes = self.max_retained_bytes;
         let oldest_queued_tx_age_ms = self.oldest_queued_tx_age_ms();
         // An inconsistent original admission index remains unavailable until recovery.
@@ -5100,12 +5613,8 @@ impl Queue {
             saturated_by_age,
         }
     }
-    fn refresh_backpressure_state(
-        &self,
-        tracked_tx_count: usize,
-        telemetry: Option<&StateTelemetry>,
-    ) -> BackpressureState {
-        let snapshot = self.pressure_snapshot_with_tracked_count(tracked_tx_count);
+    fn refresh_backpressure_state(&self, telemetry: Option<&StateTelemetry>) -> BackpressureState {
+        let snapshot = self.ordinary_pressure_snapshot();
         let state = self.resident_accounting.get().map_or_else(
             || {
                 let state = snapshot.into_backpressure();
@@ -5202,7 +5711,7 @@ impl Queue {
                     let _ = self.events_sender.send(event.into());
                 }
                 if removed > 0 {
-                    self.publish_backpressure_state(self.active_len(), None);
+                    self.publish_backpressure_state(None);
                 }
                 removed
             },
@@ -5235,8 +5744,8 @@ impl Queue {
             .or_insert(1);
     }
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
-    fn publish_backpressure_state(&self, queued: usize, telemetry: Option<&StateTelemetry>) {
-        let _ = self.refresh_backpressure_state(queued, telemetry);
+    fn publish_backpressure_state(&self, telemetry: Option<&StateTelemetry>) {
+        let _ = self.refresh_backpressure_state(telemetry);
     }
     /// Preserve the admitted quote across route refresh. Missing metadata is an accepted-work
     /// invariant, never a zero-cost input or permission to decode/reprice for telemetry.
@@ -5300,6 +5809,14 @@ impl Queue {
             [info.lane_id],
             [(info.lane_id, info.dataspace_id)],
         );
+    }
+    /// Republish the TEU backlog gauges once after a batch of admissions that deferred them
+    /// ([`TeuBacklogPublication::AfterBatch`]). Admission decisions never read these gauges.
+    pub(crate) fn publish_teu_backlog_with_state(&self, state: &State) {
+        #[cfg(feature = "telemetry")]
+        self.publish_teu_backlog_metrics(Some(&state.telemetry));
+        #[cfg(not(feature = "telemetry"))]
+        let _ = state;
     }
     #[cfg(feature = "telemetry")]
     fn publish_teu_backlog_metrics(&self, telemetry: Option<&crate::telemetry::StateTelemetry>) {
@@ -5528,13 +6045,13 @@ impl Queue {
     /// Snapshot current load without subscribing to updates.
     #[must_use]
     pub fn current_backpressure(&self) -> BackpressureState {
-        self.refresh_backpressure_state(self.active_len(), None)
+        self.refresh_backpressure_state(None)
     }
-    /// Compute the richer queue pressure snapshot without subscribing to the
-    /// watch channel.
+    /// Compute the richer queue pressure snapshot of the ordinary queue without subscribing
+    /// to the watch channel.
     #[must_use]
     pub fn pressure_snapshot(&self) -> QueuePressureSnapshot {
-        self.pressure_snapshot_with_tracked_count(self.active_len())
+        self.ordinary_pressure_snapshot()
     }
     /// Refresh the queue age budget from the effective block time and return
     /// the latest pressure snapshot.
@@ -5546,7 +6063,7 @@ impl Queue {
         let budget_ms = Self::pressure_age_budget_ms_from_block_time(block_time);
         self.pressure_age_budget_ms
             .store(budget_ms, Ordering::Relaxed);
-        self.refresh_backpressure_state(self.active_len(), None);
+        self.refresh_backpressure_state(None);
         self.pressure_snapshot()
     }
     /// Set the age budget used by queue pressure snapshots in tests.
@@ -5554,7 +6071,7 @@ impl Queue {
     pub fn set_pressure_age_budget_for_tests(&self, budget: Duration) -> QueuePressureSnapshot {
         self.pressure_age_budget_ms
             .store(Self::duration_to_millis(budget), Ordering::Relaxed);
-        self.refresh_backpressure_state(self.active_len(), None);
+        self.refresh_backpressure_state(None);
         self.pressure_snapshot()
     }
     /// Backdate queued transaction residence timestamps in tests.
@@ -5578,7 +6095,7 @@ impl Queue {
                 (enqueued_at_ms, expires_at)
             });
         }
-        self.refresh_backpressure_state(self.active_len(), None);
+        self.refresh_backpressure_state(None);
         self.pressure_snapshot()
     }
     fn router_for_nexus(
@@ -5884,12 +6401,12 @@ pub mod tests {
     use iroha_model_base::name::Name;
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
     use iroha_primitives::json::Json;
+    use iroha_primitives::nonzero;
     use iroha_schema::Ident;
     #[cfg(feature = "telemetry")]
     use iroha_telemetry::metrics::Metrics;
     use iroha_test_samples::{ALICE_KEYPAIR, gen_account_in};
     use mv::storage::StorageReadOnly;
-    use nonzero_ext::nonzero;
     use std::{
         borrow::Cow,
         collections::{BTreeMap, BTreeSet},
@@ -6266,14 +6783,17 @@ pub mod tests {
         let suffix = NEXT_TEST_DOMAIN_SUFFIX.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}{suffix}")
     }
+    /// A random Ed25519 key pair. The queue test admission policy admits Ed25519 and Secp256k1
+    /// but not the default ML-DSA, which would refuse every transaction these keys sign.
     fn checked_random_queue_keypair() -> KeyPair {
-        KeyPair::try_random().expect("queue fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("queue fixture key generation should succeed")
     }
     #[test]
-    fn queue_fixture_key_generation_preserves_default_algorithm() {
+    fn queue_fixture_key_generation_uses_an_admitted_algorithm() {
         assert_eq!(
             checked_random_queue_keypair().public_key().algorithm(),
-            Algorithm::default()
+            Algorithm::Ed25519
         );
     }
     #[test]
@@ -9252,7 +9772,86 @@ pub mod tests {
         )
     }
     #[test]
-    fn anonymous_ballot_cannot_enter_account_queue_without_the_state_adapter() {
+    fn ironwood_payloads_are_refused_before_queue_custody() {
+        let mut state = State::new(
+            world_with_test_domains(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let (_, time_source) = TimeSource::new_mock(Duration::default());
+        let queue = Queue::test(config_factory(), &time_source);
+        let (_, proof, bootstrap) =
+            crate::runtime::catalog::tests::privacy_resolution_instructions();
+        for instruction in [proof, bootstrap] {
+            let accepted = accepted_tx_with(
+                AccountId::new(ALICE_KEYPAIR.public_key().clone()),
+                &ALICE_KEYPAIR,
+                &time_source,
+                vec![instruction],
+                Metadata::default(),
+            );
+            register_accepted_tx_authority_for_queue_test(&mut state, &accepted);
+            let original = norito::encode_canonical(accepted.external().unwrap()).unwrap();
+            let failure = queue.push(accepted, state.view()).unwrap_err();
+            assert!(
+                matches!(failure.err, Error::UnsupportedTransactionAdmission { ref reason } if reason.contains("inactive Ironwood payload grammar")),
+                "{:?}",
+                failure.err
+            );
+            assert_eq!(
+                norito::encode_canonical(failure.tx.external().unwrap()).unwrap(),
+                original
+            );
+            assert_eq!(queue.active_len(), 0);
+            assert!(queue.txs_per_user.is_empty());
+        }
+    }
+    #[test]
+    fn ironwood_multisig_admission_reaches_committed_state_before_and_after_activation() {
+        use iroha_executor_data_model::isi::multisig::{MultisigProposalNonce, MultisigPropose};
+        for active in [false, true] {
+            for bootstrap in [false, true] {
+                let mut world = world_with_test_domains();
+                if active {
+                    crate::runtime::ironwood::install_for_test(&mut world);
+                }
+                let mut state = State::new(
+                    world,
+                    Kura::blank_kura_for_testing(),
+                    LiveQueryStore::start_test(),
+                );
+                let (_, time_source) = TimeSource::new_mock(Duration::default());
+                let queue = Queue::test(config_factory(), &time_source);
+                let (_, proof, pool) =
+                    crate::runtime::catalog::tests::privacy_resolution_instructions();
+                let authority = AccountId::new(ALICE_KEYPAIR.public_key().clone());
+                let proposal: InstructionBox = MultisigPropose::new(
+                    authority.clone(),
+                    MultisigProposalNonce::new([0x91; 32]).unwrap(),
+                    vec![if bootstrap { pool } else { proof }],
+                    None,
+                )
+                .into();
+                let accepted = accepted_tx_with(
+                    authority,
+                    &ALICE_KEYPAIR,
+                    &time_source,
+                    vec![proposal],
+                    Metadata::default(),
+                );
+                register_accepted_tx_authority_for_queue_test(&mut state, &accepted);
+                // Torii/gossip resolve the plan before queue custody. Test that full path,
+                // including ConfigLaneRouter's state-free probe and the selected fallback.
+                queue
+                    .route_plan_with_state(&accepted, &state)
+                    .expect("opaque proposal routes under committed grammar");
+                queue.push(accepted, state.view()).expect("admission preserves the predecessor opaque carrier and permits active Ironwood proposals");
+                assert_eq!(queue.active_len(), 1);
+            }
+        }
+    }
+    #[test]
+    fn an_anonymous_ballot_is_refused_where_the_root_carries_none() {
         let state = State::new(
             world_with_test_domains(),
             Kura::blank_kura_for_testing(),
@@ -9268,14 +9867,21 @@ pub mod tests {
                 .expiry_deadline_with_enqueue_timestamp(&accepted, None)
                 .is_none()
         );
+        // This World commits no global root scope and installs no ballot entrypoint: the
+        // submission is refused with a verdict before any ballot work, and nothing is kept.
         let failure = queue
             .push(accepted, state.view())
-            .expect_err("the State adapter is locally unavailable");
-        assert!(matches!(failure.err, Error::Deferred(reason)
-            if reason.reason() == ivm::error::ExecutionDeferral::VerifierInitializationUnavailable));
+            .expect_err("this root carries no anonymous ballots");
+        assert!(
+            matches!(&failure.err, Error::UnsupportedTransactionAdmission { reason }
+                if reason.starts_with("anonymous_ballot_not_admitted")),
+            "{:?}",
+            failure.err
+        );
         assert_eq!(failure.tx.entrypoint(), &entry);
         assert_eq!(queue.active_len(), 0);
         assert!(queue.txs_per_user.is_empty());
+        assert_eq!(queue.pending_ballots.lock().len(), 0);
     }
 
     fn register_accepted_tx_authority_for_queue_test(
@@ -9560,10 +10166,41 @@ pub mod tests {
         use super::*;
         include!("queue/resident_owner_tests.rs");
     }
+    mod anonymous_ballot_pressure_tests {
+        use super::*;
+        include!("queue/anonymous_ballot_pressure_tests.rs");
+    }
     include!("queue/current_admission_tests.rs");
     include!("queue/runtime_envelope_admission_tests.rs");
     include!("queue/keepalive_tests.rs");
     include!("queue/domain_admission_tests.rs");
+
+    /// Reserve one unit of the same authority asset using an externally observed State balance.
+    pub(crate) fn reserve_unit_fee_for_visibility_test(
+        queue: &Queue,
+        hash: EntrypointHash,
+        available: u32,
+    ) -> Result<(), Error> {
+        let payer = iroha_test_samples::ALICE_ID.clone();
+        let definition = AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::try_new("fees", "universal").unwrap(),
+            "unit".parse().unwrap(),
+        );
+        let asset = FeeReservationAssetSource::Authority(AssetId::of(definition, payer.clone()));
+        queue.fee_admission_reservations.lock().reserve(
+            hash,
+            FeeAdmissionReservation {
+                program_revision: None,
+                beneficiary: payer,
+                asset_charges: BTreeMap::from([(asset.clone(), Quantity::one())]),
+                asset_remaining: BTreeMap::from([(asset, available.into())]),
+                window_charges: BTreeMap::new(),
+                window_remaining: BTreeMap::new(),
+                relay_lease_charges: BTreeMap::new(),
+                relay_lease_remaining: BTreeMap::new(),
+            },
+        )
+    }
     include!("queue/resource_contract_tests.rs");
     #[test]
     fn push_wakes_sumeragi_when_configured() {
@@ -9759,6 +10396,9 @@ pub mod tests {
                     transaction.entrypoint(),
                     crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                         .expect("original fixture time"),
+                    u64::try_from(view.height())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1),
                 )
             })
             .collect::<Vec<_>>();
@@ -9961,10 +10601,13 @@ pub mod tests {
         let hash = tx.hash_as_entrypoint();
         let frame = Hash::new(tx.entrypoint_bytes().as_slice());
         assert!(!queue.holds_entrypoint_frame(&frame));
+        assert_eq!(queue.resident_hash_for_frame(&frame), None);
         queue.push(tx, state.view()).expect("push input");
         assert!(queue.holds_entrypoint_frame(&frame));
+        assert_eq!(queue.resident_hash_for_frame(&frame), Some(hash));
         assert!(!queue.holds_entrypoint_frame(&Hash::new(b"another canonical frame")));
         assert_eq!(queue.remove_committed_hashes([hash], None), 1);
+        assert_eq!(queue.resident_hash_for_frame(&frame), None);
         assert!(
             !queue.holds_entrypoint_frame(&frame),
             "removal retires the frame digest with its admission"
@@ -10506,6 +11149,8 @@ pub mod tests {
     include!("queue/queue_metadata_and_admission_tests.rs");
     include!("queue/instruction_and_state_routing_tests.rs");
     include!("queue/routing_batch_admission_tests.rs");
+    include!("queue/gossip_admission_tests.rs");
+    include!("queue/ingress_admission_tests.rs");
     include!("queue/config_factory_test_support.rs");
     /// Author the exact four zero rates selected by routing-only component fixtures.
     fn zero_rate_routing_fees() -> iroha_data_model::block::consensus::RootFeePolicy {

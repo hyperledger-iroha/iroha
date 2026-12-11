@@ -16,9 +16,9 @@
 //! privacy profile under which one maximal action and this context no longer fit, using the
 //! per-signer and framing bytes that `maximal_action_context_constants_are_the_measured_worst_case`
 //! derives here from actual signed transactions. When last measured, the largest required context
-//! at the defaults (the full statement with sixteen ML-DSA signers and the largest admissible fee
-//! intent and the flag-required metadata) made a 9,938,306-byte transaction, 547,454 bytes below
-//! the cap. The tests print every
+//! at the defaults (the full statement with sixteen ML-DSA-87 signers and the largest admissible
+//! fee intent and the flag-required metadata) made a 9,982,792-byte transaction, 502,968 bytes
+//! below the cap. The tests print every
 //! measurement (`MAXIMUM_PROOF_ENVELOPE`, `MAXIMUM_STATEMENT_ENVELOPE`, `ACTION_CONTEXT`) and
 //! assert the caps and the derived constants.
 //!
@@ -46,8 +46,9 @@ use iroha_data_model::{
     },
     privacy::{
         IrohaZkAmsProofV1, PrivacyConsensusLimitsV1, PrivacyProofBytesV1, PrivacyProofEnvelopeV1,
-        PrivacyProofV1, PrivacyStatementV1, PrivacyStatementValidationError,
-        TAIRA_PRIVACY_MAX_ACTION_BYTES_V1, TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1,
+        PrivacyRuntimeProofEnvelopeV1, PrivacyRuntimeProofV1, PrivacyRuntimeStatementV1,
+        PrivacyStatementValidationError, TAIRA_PRIVACY_MAX_ACTION_BYTES_V1,
+        TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1,
         TAIRA_PRIVACY_PROOF_ENVELOPE_METADATA_ALLOWANCE_BYTES_V1,
         privacy_exact12_fixture_bundle_v1,
     },
@@ -148,7 +149,7 @@ fn num_bigint_max_mantissa() -> String {
 
 /// Build the single canonical execution carrier for this protocol; synthetic bytes remain signed.
 fn transport_builder(
-    envelope: &PrivacyProofEnvelopeV1,
+    envelope: &PrivacyRuntimeProofEnvelopeV1,
     authority: AccountId,
 ) -> (TransactionBuilder, usize) {
     use iroha_data_model::transaction::signed_attachments::*;
@@ -158,7 +159,7 @@ fn transport_builder(
         maximal_fee_intent(),
     )
     .with_metadata(flag_required_metadata());
-    if let PrivacyStatementV1::IrohaZkX509StarkP256V1(inputs) = &envelope.statement {
+    if let PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(inputs) = &envelope.statement {
         let mut inputs = inputs.clone();
         inputs.wallet_account = authority;
         inputs.context.transaction_intent_digest =
@@ -198,7 +199,11 @@ fn transport_builder(
                 .unwrap(),
         )
     } else {
-        let instruction = SubmitPrivacyProofV1::new(envelope.clone());
+        let instruction = SubmitPrivacyProofV1::new(
+            (envelope.clone())
+                .try_into()
+                .expect("frozen Exact12 test input"),
+        );
         let bytes = norito::canonical_frame_len(&instruction).unwrap();
         (builder.with_instructions([instruction]), bytes)
     }
@@ -207,7 +212,7 @@ fn transport_builder(
 /// A complete signed transaction carrying `envelope` from `count` signers of `algorithm`,
 /// with the maximal admissible fee intent, lifetime and nonce.
 fn signed_with_required_context(
-    envelope: &PrivacyProofEnvelopeV1,
+    envelope: &PrivacyRuntimeProofEnvelopeV1,
     algorithm: Algorithm,
     count: usize,
 ) -> SignedTransaction {
@@ -227,12 +232,12 @@ fn signed_with_required_context(
             .collect(),
     )
     .expect("signature policy");
-    let (mut builder, _) = transport_builder(envelope, AccountId::new_multisig(policy));
+    let (mut builder, _) = transport_builder(envelope, AccountId::new_multisig(policy.clone()));
     builder.set_creation_time(CREATION_TIME);
     builder.set_nonce(NonZeroU32::MAX);
     builder.set_ttl(admissible_ttl());
     let signed = builder
-        .try_sign_multisig(keys.iter().map(KeyPair::private_key))
+        .try_sign_multisig_with_policy(&policy, keys.iter().map(KeyPair::private_key))
         .expect("sign the measured transaction");
     signed
         .verify_signature()
@@ -245,7 +250,7 @@ fn signed_with_required_context(
 /// A complete signed transaction carrying `envelope` from a single-key authority of `algorithm`,
 /// with the maximal admissible fee intent, lifetime and nonce.
 fn signed_by_single_key(
-    envelope: &PrivacyProofEnvelopeV1,
+    envelope: &PrivacyRuntimeProofEnvelopeV1,
     algorithm: Algorithm,
 ) -> SignedTransaction {
     let key = KeyPair::from_seed(
@@ -267,26 +272,37 @@ fn signed_by_single_key(
     signed
 }
 
+/// One fixture row's envelope. The Exact12 bundle carries the frozen wire envelope
+/// (`PrivacyProofEnvelopeV1`); its runtime projection keeps every value and digest.
+fn fixture_envelope(envelope_norito: &[u8]) -> PrivacyRuntimeProofEnvelopeV1 {
+    norito::decode_canonical::<PrivacyProofEnvelopeV1>(envelope_norito)
+        .expect("fixture envelope")
+        .into()
+}
+
 /// The PQ-MASP fixture envelope with its statement saturated to the aggregate statement cap.
-fn full_statement_envelope(limits: &PrivacyConsensusLimitsV1) -> PrivacyProofEnvelopeV1 {
+fn full_statement_envelope(limits: &PrivacyConsensusLimitsV1) -> PrivacyRuntimeProofEnvelopeV1 {
     let statement_cap = limits.max_statement_and_encrypted_output_bytes_per_transaction as usize;
     let fixtures = privacy_exact12_fixture_bundle_v1().expect("typed fixtures");
     let mut envelope = fixtures
         .rows
         .iter()
         .find_map(|row| {
-            let envelope: PrivacyProofEnvelopeV1 =
-                norito::decode_canonical(&row.envelope_norito).expect("fixture envelope");
-            matches!(envelope.statement, PrivacyStatementV1::PqMaspStarkV1(_)).then_some(envelope)
+            let envelope = fixture_envelope(&row.envelope_norito);
+            matches!(
+                envelope.statement,
+                PrivacyRuntimeStatementV1::PqMaspStarkV1(_)
+            )
+            .then_some(envelope)
         })
         .expect("PQ-MASP fixture");
-    let PrivacyStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
+    let PrivacyRuntimeStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
         unreachable!("selected exact statement variant")
     };
     statement.encrypted_outputs[0].ciphertext = vec![0x5a; statement_cap];
     let oversized = norito::canonical_frame_len(&envelope.statement).expect("statement frame");
     let ciphertext_len = statement_cap - (oversized - statement_cap);
-    let PrivacyStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
+    let PrivacyRuntimeStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
         unreachable!("selected exact statement variant")
     };
     statement.encrypted_outputs[0]
@@ -310,11 +326,12 @@ fn zk_ams_action_variants_have_the_same_proof_frame_size() {
         0x5a;
         TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1 as usize
     ]);
-    let batch = PrivacyProofV1::IrohaZkAmsV1(
+    let batch = PrivacyRuntimeProofV1::IrohaZkAmsV1(
         IrohaZkAmsProofV1::MaskedRelaxedSpartanBatchAdmission(bytes.clone()),
     );
-    let provision =
-        PrivacyProofV1::IrohaZkAmsV1(IrohaZkAmsProofV1::Ristretto255LsagProvisionAccount(bytes));
+    let provision = PrivacyRuntimeProofV1::IrohaZkAmsV1(
+        IrohaZkAmsProofV1::Ristretto255LsagProvisionAccount(bytes),
+    );
     assert_eq!(
         norito::canonical_frame_len(&batch).expect("batch proof frame"),
         norito::canonical_frame_len(&provision).expect("provision proof frame"),
@@ -340,7 +357,7 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
         .iter()
         .max_by_key(|algorithm| algorithm.signature_payload_len())
         .expect("at least one supported signature algorithm");
-    assert_eq!(largest, Algorithm::MlDsa);
+    assert_eq!(largest, Algorithm::MlDsa87);
     let count = usize::try_from(parameters.transaction().max_signatures().get())
         .expect("signature ceiling fits usize");
     let fixtures = privacy_exact12_fixture_bundle_v1().expect("typed fixtures");
@@ -361,11 +378,12 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
                 .collect(),
         )
         .expect("sixteen-member signature policy");
-        let authority = AccountId::new_multisig(policy);
+        let authority = AccountId::new_multisig(policy.clone());
         for row in &fixtures.rows {
-            let mut envelope: PrivacyProofEnvelopeV1 =
-                norito::decode_canonical(&row.envelope_norito).expect("fixture envelope");
-            if let PrivacyStatementV1::IrohaZkX509StarkP256V1(statement) = &mut envelope.statement {
+            let mut envelope = fixture_envelope(&row.envelope_norito);
+            if let PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement) =
+                &mut envelope.statement
+            {
                 statement.wallet_account = authority.clone();
                 envelope.statement_digest = envelope.statement.digest().unwrap();
             }
@@ -403,7 +421,7 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
                 .expect("intrinsic envelope bounds and bindings, not native proof validity");
             let x509 = matches!(
                 envelope.statement,
-                PrivacyStatementV1::IrohaZkX509StarkP256V1(_)
+                PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(_)
             );
             let (mut builder, action_bytes) = transport_builder(&envelope, authority.clone());
             if x509 {
@@ -419,7 +437,7 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
             builder.set_nonce(NonZeroU32::MAX);
             builder.set_ttl(admissible_ttl());
             let signed = builder
-                .try_sign_multisig(keys.iter().map(KeyPair::private_key))
+                .try_sign_multisig_with_policy(&policy, keys.iter().map(KeyPair::private_key))
                 .expect("sign maximum bundle");
             signed
                 .verify_signature()
@@ -460,9 +478,7 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
                     .expect("exact signed X509 occurrence");
                 assert_eq!(
                     signed
-                        .payload()
-                        .attachments
-                        .as_ref()
+                        .attachments()
                         .unwrap()
                         .occurrence(0)
                         .unwrap()
@@ -492,18 +508,21 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
         .rows
         .iter()
         .find_map(|row| {
-            let envelope: PrivacyProofEnvelopeV1 =
-                norito::decode_canonical(&row.envelope_norito).expect("fixture envelope");
-            matches!(envelope.statement, PrivacyStatementV1::PqMaspStarkV1(_)).then_some(envelope)
+            let envelope = fixture_envelope(&row.envelope_norito);
+            matches!(
+                envelope.statement,
+                PrivacyRuntimeStatementV1::PqMaspStarkV1(_)
+            )
+            .then_some(envelope)
         })
         .expect("PQ-MASP fixture");
-    let PrivacyStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
+    let PrivacyRuntimeStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
         unreachable!("selected exact statement variant")
     };
     statement.encrypted_outputs[0].ciphertext = vec![0x5a; statement_cap];
     let oversized = norito::canonical_frame_len(&envelope.statement).expect("statement frame");
     let ciphertext_len = statement_cap - (oversized - statement_cap);
-    let PrivacyStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
+    let PrivacyRuntimeStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
         unreachable!("selected exact statement variant")
     };
     statement.encrypted_outputs[0]
@@ -516,7 +535,7 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
     assert_eq!(envelope.statement.validate(&limits), Ok(()));
 
     let mut one_over = envelope.statement.clone();
-    let PrivacyStatementV1::PqMaspStarkV1(statement) = &mut one_over else {
+    let PrivacyRuntimeStatementV1::PqMaspStarkV1(statement) = &mut one_over else {
         unreachable!("selected exact statement variant")
     };
     statement.encrypted_outputs[0].ciphertext.push(0x5a);
@@ -544,7 +563,8 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
     envelope
         .validate_with_limits(&limits)
         .expect("intrinsic maximum envelope, not native proof validity");
-    let instruction = SubmitPrivacyProofV1::new(envelope);
+    let instruction =
+        SubmitPrivacyProofV1::new((envelope).try_into().expect("frozen Exact12 test input"));
     let submit_bytes = norito::canonical_frame_len(&instruction).expect("submit frame");
     assert_eq!(submit_bytes - envelope_bytes, 4);
     let parameters = Parameters::default();
@@ -555,7 +575,7 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
         .map(|index| {
             KeyPair::from_seed(
                 vec![u8::try_from(index + 1).expect("sixteen distinct signer seeds"); 32],
-                Algorithm::MlDsa,
+                Algorithm::MlDsa87,
             )
         })
         .collect();
@@ -568,7 +588,7 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
     .expect("sixteen-member policy");
     let mut builder = TransactionBuilder::new(
         instruction.envelope().statement.context().network_id,
-        AccountId::new_multisig(policy),
+        AccountId::new_multisig(policy.clone()),
         maximal_fee_intent(),
     )
     .with_instructions([instruction])
@@ -577,7 +597,7 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
     builder.set_nonce(NonZeroU32::MAX);
     builder.set_ttl(admissible_ttl());
     let signed = builder
-        .try_sign_multisig(keys.iter().map(KeyPair::private_key))
+        .try_sign_multisig_with_policy(&policy, keys.iter().map(KeyPair::private_key))
         .expect("sign sixteen-member bundle");
     signed
         .verify_signature()
@@ -638,14 +658,15 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
     ceiling.proof.bytes_mut().bytes = vec![0x5a; limits.max_proof_bytes_per_action as usize];
     let mut small = ceiling.clone();
     small.proof.bytes_mut().bytes = vec![0x5a];
-    let remainder = |envelope: &PrivacyProofEnvelopeV1, algorithm: Algorithm, count: usize| {
-        let signed = signed_with_required_context(envelope, algorithm, count);
-        let total = norito::encode_canonical(&signed)
-            .expect("canonical transaction")
-            .len();
-        u64::try_from(total - norito::canonical_frame_len(envelope).expect("envelope frame"))
-            .expect("remainder fits u64")
-    };
+    let remainder =
+        |envelope: &PrivacyRuntimeProofEnvelopeV1, algorithm: Algorithm, count: usize| {
+            let signed = signed_with_required_context(envelope, algorithm, count);
+            let total = norito::encode_canonical(&signed)
+                .expect("canonical transaction")
+                .len();
+            u64::try_from(total - norito::canonical_frame_len(envelope).expect("envelope frame"))
+                .expect("remainder fits u64")
+        };
     let signer = MAX_TRANSACTION_SIGNER_BYTES;
     let framing = MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES;
     let algorithms: Vec<_> = (0..=u8::MAX)
@@ -674,9 +695,10 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
             algorithm.as_static_str(),
             second - first
         );
-        // Consecutive counts with the small envelope; ML-DSA also crosses the larger
-        // length-prefix boundaries of its signer vectors and of the whole transaction.
-        let counts: Vec<usize> = if algorithm == Algorithm::MlDsa {
+        // Consecutive counts with the small envelope; both ML-DSA parameter sets also cross
+        // the larger length-prefix boundaries of their signer vectors and of the whole
+        // transaction.
+        let counts: Vec<usize> = if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
             (1..=6).chain([16, 17, 64, 128, 200]).collect()
         } else {
             (1..=6).chain([16, 17]).collect()
@@ -691,6 +713,11 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
             if let Some((last, before)) = previous
                 && last + 1 == count
             {
+                println!(
+                    "ACTION_CONTEXT_STEP algorithm={} signers={count} step={}",
+                    algorithm.as_static_str(),
+                    measured - before
+                );
                 largest_step = largest_step.max(measured - before);
             }
             previous = Some((count, measured));

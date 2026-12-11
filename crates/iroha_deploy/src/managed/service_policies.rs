@@ -173,6 +173,9 @@ impl GeneratedServicePolicies {
             let role = |role| -> Result<&iroha_data_model::account::AccountId> {
                 Ok(&inventory.authority(role)?.account)
             };
+            // TODO(account-id cutover): the role account no longer carries its key;
+            // the generated policy takes it from the role's credential, bound to
+            // the account with `bind_signer_key`.
             let key = |selected| {
                 role(selected)?
                     .try_signatory()

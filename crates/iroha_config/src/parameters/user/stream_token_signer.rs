@@ -551,7 +551,9 @@ impl SorafsStreamTokenNativeConfig {
                 return None;
             }
             let operator = self.operator.clone()?;
-            operator.try_signatory()?;
+            if operator.class() != iroha_data_model::account::AccountClass::SingleKey {
+                return None;
+            }
             let fee_payment: iroha_data_model::transaction::FeePaymentIntent =
                 norito::json::from_str(self.fee_payment_json.as_deref()?).ok()?;
             fee_payment.validate().ok()?;
@@ -598,6 +600,50 @@ mod native_runtime_tests {
                 .is_none()
         );
         assert!(emitter.into_result().is_err());
+    }
+    #[test]
+    fn native_runtime_operator_must_be_a_single_key_account() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let root = if cfg!(windows) {
+            "C:/runtime/native"
+        } else {
+            "/runtime/native"
+        };
+        let key = KeyPair::from_seed(vec![0x61; 32], Algorithm::Ed25519);
+        let single = AccountId::new(key.public_key().clone());
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(key.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        let fee_payment_json = norito::json::to_json(
+            &iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .expect("fee JSON");
+        let config = |operator: AccountId| SorafsStreamTokenNativeConfig {
+            signer_credential: Some(PathBuf::from(format!("{root}/signer.key"))),
+            custody_record: Some(PathBuf::from(format!("{root}/custody.record"))),
+            receipt_journal: Some(PathBuf::from(format!("{root}/receipts"))),
+            operator: Some(operator),
+            operator_credential: Some(PathBuf::from(format!("{root}/operator.key"))),
+            observer_credential: Some(PathBuf::from(format!("{root}/observer.key"))),
+            fee_payment_json: Some(fee_payment_json.clone()),
+            timeout_ms: Some(1000),
+        };
+        let parse = |config: SorafsStreamTokenNativeConfig| {
+            let mut emitter = Emitter::new();
+            let parsed = config
+                .parse(&mut Parser {
+                    emitter: &mut emitter,
+                })
+                .map(|parsed| parsed.operator);
+            (parsed, emitter.into_result().is_ok())
+        };
+        assert_eq!(parse(config(single.clone())), (Some(single), true));
+        assert_eq!(parse(config(multisig)), (None, false));
     }
     #[test]
     fn absent_native_runtime_preserves_explicit_external_selection() {

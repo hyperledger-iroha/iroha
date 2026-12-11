@@ -113,8 +113,11 @@ fn log_instruction() -> InstructionBox {
 }
 
 fn halt_blob() -> IvmBytecode {
-    let mut program = ivm::ProgramMetadata::default().encode();
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
+        ..ivm::ProgramMetadata::default()
+    });
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     IvmBytecode::from_compiled(program)
 }
 
@@ -330,21 +333,16 @@ fn semantic_trigger_reader_rejects_changed_action_and_omitted_row() {
 
 #[test]
 fn borrowed_contract_commits_only_bytecode_and_rejects_stale_derived_hash() {
-    #[derive(Encode)]
-    struct OriginalContractOnly {
-        original_contract: IvmBytecode,
-    }
-
     let blob = halt_blob();
     let entry = IvmBytecodeEntry {
         code_hash: ivm::contract_code_hash(blob.as_ref()),
-        original_contract: blob,
+        original_contract: blob.into(),
         count: NonZeroU64::MIN,
     };
     assert_eq!(
         BorrowedWorldContract::from(&entry).encode(),
-        OriginalContractOnly {
-            original_contract: entry.original_contract.clone(),
+        WorldContractDto {
+            original_contract: entry.original_contract.bytecode().clone(),
         }
         .encode()
     );
@@ -366,7 +364,7 @@ fn borrowed_contract_commits_only_bytecode_and_rejects_stale_derived_hash() {
     let different_blob = IvmBytecode::from_compiled(vec![1, 2, 3]);
     let different_bytecode = IvmBytecodeEntry {
         code_hash: ivm::contract_code_hash(different_blob.as_ref()),
-        original_contract: different_blob,
+        original_contract: different_blob.into(),
         ..entry
     };
     assert_ne!(hash_world_contract(&different_bytecode).unwrap(), original);

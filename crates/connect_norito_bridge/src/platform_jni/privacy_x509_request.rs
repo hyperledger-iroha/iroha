@@ -56,6 +56,8 @@ fn create_request(statement: &[u8], attachment_action_index: i64) -> Option<Vec<
     {
         return None;
     }
+    // The SDK boundary uses the frozen Exact12 statement schema, as do its
+    // shared fixtures and Kotlin consumers. It does not accept the runtime enum.
     let tagged = norito::decode_canonical_with_limits::<PrivacyStatementV1>(
         statement,
         decode_limits(statement.len()),

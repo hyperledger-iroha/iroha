@@ -727,8 +727,11 @@ mod tests {
         path::PathBuf,
         time::Duration,
     };
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("Kiso fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("Kiso fixture key generation should succeed")
     }
     fn checked_soranet_transport_keypair() -> KeyPair {
         KeyPair::try_from_seed(
@@ -741,8 +744,11 @@ mod tests {
         checked_keypair().public_key().clone()
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
     }
     #[test]
     fn pow_updates_reject_unbounded_costs_before_mutating_state() {
@@ -1027,6 +1033,7 @@ mod tests {
                 )),
             },
             torii: Torii {
+                runtime_checkpoint: Default::default(),
                 address: WithOrigin::inline(socket_addr!(127.0.0.1:0)),
                 cors: iroha_config::parameters::actual::ToriiCors::default(),
                 max_content_len: 1_048_576u64.into(),
@@ -1160,6 +1167,8 @@ mod tests {
                     iroha_config::parameters::defaults::torii::IVM_TOOLING_TIMEOUT_MS,
                 transaction_ingress:
                     iroha_config::parameters::actual::TransactionIngress::default(),
+                anonymous_ballot_ingress:
+                    iroha_config::parameters::actual::AnonymousBallotIngress::default(),
                 da_ingest: iroha_config::parameters::actual::DaIngest::default(),
                 connect: Connect {
                     enabled: false,
@@ -1447,8 +1456,7 @@ mod tests {
                     iroha_config::parameters::defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
                 gas: iroha_config::parameters::actual::Gas {
                     tech_account_id:
-                        iroha_config::parameters::defaults::pipeline::GAS_TECH_ACCOUNT_ID
-                            .to_string(),
+                        iroha_config::parameters::defaults::pipeline::gas_tech_account(),
                     accepted_assets: Vec::new(),
                     units_per_gas: Vec::new(),
                 },
@@ -1460,8 +1468,8 @@ mod tests {
                     iroha_config::parameters::defaults::pipeline::IVM_MAX_DECODED_BYTES,
                 quarantine_max_txs_per_block:
                     iroha_config::parameters::defaults::pipeline::QUARANTINE_MAX_TXS_PER_BLOCK,
-                quarantine_tx_max_cycles:
-                    iroha_config::parameters::defaults::pipeline::QUARANTINE_TX_MAX_CYCLES,
+                quarantine_tx_max_gas:
+                    iroha_config::parameters::defaults::pipeline::QUARANTINE_TX_MAX_GAS,
                 query_default_cursor_mode:
                     iroha_config::parameters::actual::QueryCursorMode::Ephemeral,
                 query_max_fetch_size:
@@ -1533,7 +1541,6 @@ mod tests {
                 max_path_len: iroha_config::parameters::defaults::content::MAX_PATH_LEN,
                 max_retention_blocks: iroha_config::parameters::defaults::content::MAX_RETENTION_BLOCKS,
                 chunk_size_bytes: iroha_config::parameters::defaults::content::CHUNK_SIZE_BYTES,
-                publish_allow_accounts: Vec::new(),
                 limits: iroha_config::parameters::actual::ContentLimits {
                     max_requests_per_second: std::num::NonZeroU32::new(
                         iroha_config::parameters::defaults::content::MAX_REQUESTS_PER_SECOND
@@ -1558,7 +1565,6 @@ mod tests {
                     iroha_config::parameters::defaults::content::DEFAULT_CACHE_MAX_AGE_SECS,
                 max_cache_max_age_secs: iroha_config::parameters::defaults::content::MAX_CACHE_MAX_AGE_SECS,
                 immutable_bundles: iroha_config::parameters::defaults::content::IMMUTABLE_BUNDLES,
-                default_auth_mode: iroha_data_model::content::ContentAuthMode::Public,
                 slo: iroha_config::parameters::actual::ContentSlo {
                     target_p50_latency_ms: std::num::NonZeroU32::new(
                         iroha_config::parameters::defaults::content::TARGET_P50_LATENCY_MS

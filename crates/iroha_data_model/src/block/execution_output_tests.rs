@@ -3,6 +3,9 @@
 #[path = "execution_output_ballot_tests.rs"]
 mod anonymous_ballot;
 
+#[path = "execution_output_governance_tests.rs"]
+mod governance_start;
+
 use super::*;
 use crate::{
     NetworkId, ValidationFail,
@@ -179,7 +182,7 @@ fn execution_output_roundtrips_all_owners_diagnostics_and_exact_receipts() {
         );
         assert_eq!(
             row.result().batch_transfer_outcomes(),
-            row.result().1.as_slice()
+            row.result().batch_transfer_outcomes()
         );
         assert_eq!(
             row.completions().len(),
@@ -551,7 +554,9 @@ fn rejected_internal_output_retains_only_the_whole_invocation_root_failure() {
                 ExecutionOutputV1::Network(_)
                 | ExecutionOutputV1::NetworkWithLifecycle(_)
                 | ExecutionOutputV1::PipelineWithLifecycle(_)
-                | ExecutionOutputV1::TimeWithLifecycle(_) => unreachable!("internal fixture"),
+                | ExecutionOutputV1::TimeWithLifecycle(_)
+                | ExecutionOutputV1::C10(_)
+                | ExecutionOutputV1::GovernanceBlockStart(_) => unreachable!("internal fixture"),
             };
             *result = rejected();
             *failure_root = Some(diagnostic);
@@ -569,7 +574,11 @@ fn rejected_internal_output_retains_only_the_whole_invocation_root_failure() {
                     ExecutionOutputV1::Network(_)
                     | ExecutionOutputV1::NetworkWithLifecycle(_)
                     | ExecutionOutputV1::PipelineWithLifecycle(_)
-                    | ExecutionOutputV1::TimeWithLifecycle(_) => unreachable!("internal fixture"),
+                    | ExecutionOutputV1::TimeWithLifecycle(_)
+                    | ExecutionOutputV1::C10(_)
+                    | ExecutionOutputV1::GovernanceBlockStart(_) => {
+                        unreachable!("internal fixture")
+                    }
                 };
                 match mutation {
                     0 => completions[0].outcome = TriggerCompletedOutcome::Success,
@@ -984,7 +993,9 @@ fn bounded_terminals_roundtrip_maximum_trigger_name_and_scalar_positions() {
             ExecutionOutputV1::Network(_)
             | ExecutionOutputV1::NetworkWithLifecycle(_)
             | ExecutionOutputV1::PipelineWithLifecycle(_)
-            | ExecutionOutputV1::TimeWithLifecycle(_) => unreachable!(),
+            | ExecutionOutputV1::TimeWithLifecycle(_)
+            | ExecutionOutputV1::C10(_)
+            | ExecutionOutputV1::GovernanceBlockStart(_) => unreachable!(),
         }
         assert_eq!(
             norito::encode_canonical(&changed).unwrap().len(),
@@ -1005,7 +1016,9 @@ fn omitted_internal_rejection(mut row: ExecutionOutputV1) -> ExecutionOutputV1 {
         ExecutionOutputV1::Network(_)
         | ExecutionOutputV1::NetworkWithLifecycle(_)
         | ExecutionOutputV1::PipelineWithLifecycle(_)
-        | ExecutionOutputV1::TimeWithLifecycle(_) => panic!("internal fixture"),
+        | ExecutionOutputV1::TimeWithLifecycle(_)
+        | ExecutionOutputV1::C10(_)
+        | ExecutionOutputV1::GovernanceBlockStart(_) => panic!("internal fixture"),
     };
     *result = TransactionResult::new(Err(TransactionRejectionReason::LimitCheck(
         crate::transaction::error::TransactionLimitError {
@@ -1076,7 +1089,9 @@ fn omitted_internal_rejection_refuses_tampered_result_root_completion_and_receip
                 ExecutionOutputV1::Network(_)
                 | ExecutionOutputV1::NetworkWithLifecycle(_)
                 | ExecutionOutputV1::PipelineWithLifecycle(_)
-                | ExecutionOutputV1::TimeWithLifecycle(_) => unreachable!(),
+                | ExecutionOutputV1::TimeWithLifecycle(_)
+                | ExecutionOutputV1::C10(_)
+                | ExecutionOutputV1::GovernanceBlockStart(_) => unreachable!(),
             };
             match fault {
                 0 => *result = rejected(),
@@ -1277,7 +1292,11 @@ fn lifecycle_mut(row: &mut ExecutionOutputV1) -> &mut TriggerLifecycleEffectsV1 
         ExecutionOutputV1::TimeWithLifecycle(row) => &mut row.trigger_lifecycle,
         ExecutionOutputV1::Network(_)
         | ExecutionOutputV1::Pipeline(_)
-        | ExecutionOutputV1::Time(_) => panic!("explicit successor fixture required"),
+        | ExecutionOutputV1::Time(_)
+        | ExecutionOutputV1::C10(_)
+        | ExecutionOutputV1::GovernanceBlockStart(_) => {
+            panic!("explicit successor fixture required")
+        }
     }
 }
 
@@ -2248,4 +2267,77 @@ fn lifecycle_retry_json_requires_both_exact_fields_and_rejects_unknowns() {
         norito::json::from_str::<TriggerLifecycleRetryStateV1>(&json).unwrap(),
         actual
     );
+}
+
+#[test]
+fn lifecycle_range_budget_survives_block_boundaries_and_latches_shape_failures() {
+    let rows = vec![lifecycle_network(), lifecycle_pipeline(), lifecycle_time()];
+    let mut limits = lifecycle_fixture_limits();
+    limits.max_frames = 2;
+    let mut budget = TriggerLifecycleActionFrameBudgetV1::new(limits);
+    let mut oracle = LifecycleActionCodecOracle::default();
+    validate_execution_outputs_with_lifecycle_budget_v1(
+        &rows,
+        proposal(),
+        8,
+        &[input()],
+        &mut budget,
+        &mut oracle,
+    )
+    .unwrap();
+    assert!(!budget.is_refused());
+    assert!(
+        validate_execution_outputs_with_lifecycle_budget_v1(
+            &rows,
+            proposal(),
+            8,
+            &[input()],
+            &mut budget,
+            &mut oracle,
+        )
+        .is_err()
+    );
+    assert!(budget.is_refused());
+    assert_eq!(oracle.calls, 2);
+    assert!(
+        validate_execution_outputs_with_lifecycle_budget_v1(
+            &[],
+            proposal(),
+            8,
+            &Vec::<TransactionEntrypoint>::new(),
+            &mut budget,
+            &mut oracle,
+        )
+        .is_err()
+    );
+
+    for malformed in [
+        vec![network()],
+        vec![lifecycle_pipeline(), lifecycle_network()],
+    ] {
+        let mut budget = TriggerLifecycleActionFrameBudgetV1::new(lifecycle_fixture_limits());
+        assert!(
+            validate_execution_outputs_with_lifecycle_budget_v1(
+                &malformed,
+                proposal(),
+                8,
+                &[input()],
+                &mut budget,
+                &mut oracle,
+            )
+            .is_err()
+        );
+        assert!(budget.is_refused());
+        assert!(
+            validate_execution_outputs_with_lifecycle_budget_v1(
+                &[lifecycle_network()],
+                proposal(),
+                8,
+                &[input()],
+                &mut budget,
+                &mut oracle,
+            )
+            .is_err()
+        );
+    }
 }

@@ -7,20 +7,12 @@ mod cases;
 
 fn abort_tail() -> [u32; 6] {
     [
-        enc::encode_sys(
-            wide::system::SCALL,
-            u8::try_from(syscalls::SYSCALL_INPUT_PUBLISH_TLV)
-                .expect("fixed syscall fits compact opcode"),
-        ),
+        enc::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV),
         enc::encode_ri(wide::arithmetic::ADDI, 12, 0, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 13, 0, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 14, 0, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 15, 0, 0),
-        enc::encode_sys(
-            wide::system::SCALL,
-            u8::try_from(syscalls::SYSCALL_CONTRACT_ABORT)
-                .expect("fixed syscall fits compact opcode"),
-        ),
+        enc::encode_scall(syscalls::SYSCALL_CONTRACT_ABORT),
     ]
 }
 fn ops(words: &[u32]) -> Vec<DecodedOp> {
@@ -47,14 +39,19 @@ fn graph_roots(decoded: &[DecodedOp], entries: &BTreeSet<u64>) -> BTreeSet<u64> 
     roots.extend(
         decoded
             .iter()
-            .filter(|op| is_direct_call(op))
-            .map(|op| direct_control_flow_target(op).unwrap()),
+            .filter(|op| is_direct_call(ivm_abi::IvmEngine::C10, op))
+            .map(|op| direct_control_flow_target(ivm_abi::IvmEngine::C10, op).unwrap()),
     );
     roots
 }
 fn proven(decoded: &[DecodedOp], entries: &BTreeSet<u64>) -> BTreeSet<u64> {
     let instructions = decoded.iter().map(|op| (op.pc, op)).collect();
-    shared_nominal_abort_tail_pcs(decoded, &instructions, &graph_roots(decoded, entries))
+    shared_nominal_abort_tail_pcs(
+        ivm_abi::IvmEngine::C10,
+        decoded,
+        &instructions,
+        &graph_roots(decoded, entries),
+    )
 }
 fn assert_shared_refusal(words: &[u32], roots: &BTreeSet<u64>) {
     let decoded = ops(words);
@@ -62,7 +59,7 @@ fn assert_shared_refusal(words: &[u32], roots: &BTreeSet<u64>) {
         proven(&decoded, roots).is_empty(),
         "mutation must not acquire a shared suffix proof"
     );
-    let error = validate_nonrecursive_direct_calls(&decoded, roots)
+    let error = validate_nonrecursive_direct_calls(ivm_abi::IvmEngine::C10, &decoded, roots)
         .expect_err("original ownership rule rejects unproven sharing");
     assert!(
         error.to_string().contains("ordinary control flow"),
@@ -78,10 +75,16 @@ fn exact_terminal_abort_suffix_alone_may_be_shared_without_call_or_return() {
         proven(&decoded, &roots),
         BTreeSet::from([8, 12, 16, 20, 24, 28])
     );
-    validate_bytecode_security(&decoded, false, ValidationProfile::Production).unwrap();
-    validate_nonrecursive_direct_calls(&decoded, &roots).unwrap();
+    validate_bytecode_security(
+        ivm_abi::IvmEngine::C10,
+        &decoded,
+        false,
+        ValidationProfile::Production,
+    )
+    .unwrap();
+    validate_nonrecursive_direct_calls(ivm_abi::IvmEngine::C10, &decoded, &roots).unwrap();
     for root in roots {
-        let reach = reachable_syscalls(&decoded, root, "source").unwrap();
+        let reach = reachable_syscalls(ivm_abi::IvmEngine::C10, &decoded, root, "source").unwrap();
         assert_eq!(
             reach.syscalls,
             BTreeSet::from([
@@ -103,10 +106,7 @@ fn shared_abort_suffix_rejects_every_substituted_word_effect_return_and_reserved
         assert_shared_refusal(&mutated, &roots);
     }
     for replacement in [
-        enc::encode_sys(
-            wide::system::SCALL,
-            u8::try_from(syscalls::SYSCALL_STATE_SET).expect("fixed syscall fits compact opcode"),
-        ),
+        enc::encode_scall(syscalls::SYSCALL_STATE_SET),
         enc::encode_rr(wide::control::JALR, 0, 1, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 12, 1, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 13, 0, 0),
@@ -119,16 +119,10 @@ fn shared_abort_suffix_rejects_every_substituted_word_effect_return_and_reserved
     noncanonical_publish[2] |= 0x100;
     assert_shared_refusal(&noncanonical_publish, &roots);
     let mut substituted_terminal = words.clone();
-    substituted_terminal[7] = enc::encode_syscallx(syscalls::SYSCALL_CONTRACT_ABORT);
+    substituted_terminal[7] = enc::encode_halt();
     assert_shared_refusal(&substituted_terminal, &roots);
     let mut inserted_effect = words.clone();
-    inserted_effect.insert(
-        2,
-        enc::encode_sys(
-            wide::system::SCALL,
-            u8::try_from(syscalls::SYSCALL_STATE_SET).expect("fixed syscall fits compact opcode"),
-        ),
-    );
+    inserted_effect.insert(2, enc::encode_scall(syscalls::SYSCALL_STATE_SET));
     assert_shared_refusal(&inserted_effect, &roots);
 }
 
@@ -161,7 +155,7 @@ fn shared_abort_suffix_rejects_middle_targets_and_any_callable_root() {
 fn shared_abort_suffix_rejects_conditional_entry_fallthrough_and_arbitrary_body_sharing() {
     let roots = BTreeSet::from([0, 4]);
     for replacement in [
-        enc::encode_rr(wide::control::BEQ, 0, 0, 1),
+        enc::encode_branch(wide::control::BEQ, 0, 0, 1),
         enc::encode_ri(wide::arithmetic::ADDI, 2, 0, 0),
     ] {
         let mut words = shared_words();
@@ -191,50 +185,55 @@ fn terminal_abort_suffix_does_not_relax_original_direct_recursion_or_unknown_sys
     let decoded = ops(&words);
     let roots = BTreeSet::from([0, 8]);
     assert!(!proven(&decoded, &roots).is_empty());
-    let error = validate_nonrecursive_direct_calls(&decoded, &roots).unwrap_err();
+    let error =
+        validate_nonrecursive_direct_calls(ivm_abi::IvmEngine::C10, &decoded, &roots).unwrap_err();
     assert!(error.to_string().contains("recursive direct-call cycle"));
     let unknown = ops(&[
-        enc::encode_sys(
-            wide::system::SCALL,
-            u8::try_from(syscalls::SYSCALL_CONTRACT_ABORT)
-                .expect("fixed syscall fits compact opcode"),
-        ),
-        enc::encode_syscallx(0x00ff_ffff),
+        enc::encode_scall(syscalls::SYSCALL_CONTRACT_ABORT),
+        enc::encode_scall(0x00ff_ffff),
     ]);
     assert_eq!(
-        reachable_syscalls(&unknown, 0, "source").unwrap().pcs,
+        reachable_syscalls(ivm_abi::IvmEngine::C10, &unknown, 0, "source")
+            .unwrap()
+            .pcs,
         BTreeSet::from([0])
     );
     assert!(
-        validate_bytecode_security(&unknown, false, ValidationProfile::Production)
-            .unwrap_err()
-            .to_string()
-            .contains("disallowed syscall")
+        validate_bytecode_security(
+            ivm_abi::IvmEngine::C10,
+            &unknown,
+            false,
+            ValidationProfile::Production
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("disallowed syscall")
     );
 }
 
 #[test]
 fn terminal_abort_reachability_keeps_prior_effects_and_stops_before_following_entrypoint() {
-    let abort = enc::encode_sys(
-        wide::system::SCALL,
-        u8::try_from(syscalls::SYSCALL_CONTRACT_ABORT).expect("fixed syscall fits compact opcode"),
-    );
-    let write = enc::encode_sys(
-        wide::system::SCALL,
-        u8::try_from(syscalls::SYSCALL_STATE_SET).expect("fixed syscall fits compact opcode"),
-    );
+    let abort = enc::encode_scall(syscalls::SYSCALL_CONTRACT_ABORT);
+    let write = enc::encode_scall(syscalls::SYSCALL_STATE_SET);
     let after = ops(&[abort, write, enc::encode_halt()]);
-    let reach = reachable_syscalls(&after, 0, "source").unwrap();
+    let reach = reachable_syscalls(ivm_abi::IvmEngine::C10, &after, 0, "source").unwrap();
     assert_eq!(reach.pcs, BTreeSet::from([0]));
     assert_eq!(
         reach.syscalls,
         BTreeSet::from([syscalls::SYSCALL_CONTRACT_ABORT])
     );
     validate_view_effects("source", &reach.syscalls).unwrap();
-    validate_bytecode_security(&after, false, ValidationProfile::Production).unwrap();
-    validate_nonrecursive_direct_calls(&after, &BTreeSet::from([0, 4])).unwrap();
+    validate_bytecode_security(
+        ivm_abi::IvmEngine::C10,
+        &after,
+        false,
+        ValidationProfile::Production,
+    )
+    .unwrap();
+    validate_nonrecursive_direct_calls(ivm_abi::IvmEngine::C10, &after, &BTreeSet::from([0, 4]))
+        .unwrap();
     let before = ops(&[write, abort, enc::encode_halt()]);
-    let reach = reachable_syscalls(&before, 0, "source").unwrap();
+    let reach = reachable_syscalls(ivm_abi::IvmEngine::C10, &before, 0, "source").unwrap();
     assert_eq!(reach.pcs, BTreeSet::from([0, 4]));
     assert!(validate_view_effects("source", &reach.syscalls).is_err());
 }
@@ -255,7 +254,6 @@ fn genuine_complete_scalar_and_compact_artifacts_both_pass_canonical_admission_w
                 metadata.version_major,
                 metadata.version_minor,
                 metadata.mode,
-                metadata.vector_length,
                 metadata.max_cycles,
                 metadata.abi_version,
             )
@@ -351,7 +349,7 @@ fn genuine_complete_scalar_and_compact_artifacts_both_pass_canonical_admission_w
 fn current_compiler_complete_cross_function_nominal_abort_artifact_is_admissible() {
     use kotodama_lang::session::{CompileRequest, CompilerSession};
     let source = include_str!("../../../../fixtures/kotodama/compact_emission/abort_second.ko");
-    let output = CompilerSession::default()
+    let output = CompilerSession::c10()
         .build(CompileRequest {
             source,
             source_name: Some("compact_emission.ko"),
@@ -372,7 +370,7 @@ fn current_compiler_complete_cross_function_nominal_abort_artifact_is_admissible
     assert!(
         decoded
             .iter()
-            .filter(|op| direct_control_flow_target(op) == Some(start))
+            .filter(|op| direct_control_flow_target(ivm_abi::IvmEngine::C10, op) == Some(start))
             .count()
             >= 2
     );
@@ -388,7 +386,8 @@ fn current_compiler_complete_cross_function_nominal_abort_artifact_is_admissible
         .iter()
         .find(|entry| entry.name == "hajimari")
         .unwrap();
-    let reach = reachable_syscalls(&decoded, main.entry_pc, "main").unwrap();
+    let reach =
+        reachable_syscalls(ivm_abi::IvmEngine::C10, &decoded, main.entry_pc, "main").unwrap();
     assert!(tail.is_subset(&reach.pcs));
     assert!(!reach.pcs.contains(&hajimari.entry_pc));
     let owners = output
@@ -404,7 +403,7 @@ fn current_compiler_complete_cross_function_nominal_abort_artifact_is_admissible
 #[test]
 fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_isolation() {
     let source = include_str!("../../../../fixtures/kotodama/compact_emission/abort_second.ko");
-    let artifact = kotodama_lang::compiler::Compiler::new()
+    let artifact = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(source)
         .unwrap();
     let parsed = ProgramMetadata::parse(&artifact).unwrap();
@@ -415,6 +414,7 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
         &interface,
         &decoded,
         ValidationProfile::Production,
+        ivm_abi::IvmEngine::C10,
     )
     .unwrap();
     let main = interface
@@ -438,7 +438,8 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
             &parsed.metadata,
             &unauthenticated,
             &decoded,
-            ValidationProfile::Production
+            ValidationProfile::Production,
+            ivm_abi::IvmEngine::C10,
         )
         .unwrap_err()
         .to_string()
@@ -451,7 +452,8 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
             &parsed.metadata,
             &view,
             &decoded,
-            ValidationProfile::Production
+            ValidationProfile::Production,
+            ivm_abi::IvmEngine::C10,
         )
         .unwrap_err()
         .to_string()
@@ -460,14 +462,15 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
     let main_pc = interface.entrypoints[main].entry_pc;
     let mut bypass = decoded.clone();
     let index = bypass.iter().position(|op| op.pc == main_pc).unwrap();
-    let offset = i16::try_from((i128::from(hajimari) - i128::from(main_pc)) / 4).unwrap();
+    let offset = i32::try_from((i128::from(hajimari) - i128::from(main_pc)) / 4).unwrap();
     bypass[index].inst = enc::encode_jump(wide::control::JAL, 0, offset);
     assert!(
         validate_contract_interface(
             &parsed.metadata,
             &interface,
             &bypass,
-            ValidationProfile::Production
+            ValidationProfile::Production,
+            ivm_abi::IvmEngine::C10,
         )
         .is_err()
     );
@@ -484,7 +487,8 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
             &parsed.metadata,
             &exported_tail,
             &decoded,
-            ValidationProfile::Production
+            ValidationProfile::Production,
+            ivm_abi::IvmEngine::C10,
         )
         .is_err()
     );

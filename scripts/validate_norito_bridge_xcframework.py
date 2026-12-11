@@ -138,6 +138,9 @@ EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_encode_transfer_signed_transaction",
     "connect_norito_encode_governance_update_plain_conviction_signed_transaction_alg",
     "connect_norito_encode_transfer_instruction_box",
+    "connect_norito_decode_signed_transaction_json_v1",
+    "connect_norito_sign_transaction_payload_v1",
+    "connect_norito_transcode_instruction_v1",
     "connect_norito_detached_transaction_scaffold_inspect_v1",
     "connect_norito_detached_transaction_scaffold_finalize_ed25519_v1",
     "connect_norito_canonical_json_blake3_v1",
@@ -164,8 +167,26 @@ EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_private_settlement_committee_proof_response_verify_v1",
     "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
     "connect_norito_private_settlement_audit_approval_response_verify_v1",
+    "connect_norito_private_settlement_audit_approval_signature_domain_v1",
     "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json",
     "connect_norito_kagemusha_wallet_revision_v1",
+    "connect_norito_kagemusha_spartan_install_v1",
+    "connect_norito_kagemusha_spartan_begin_account_v1",
+    "connect_norito_kagemusha_spartan_authorize_account_v1",
+    "connect_norito_kagemusha_spartan_prepare_v1",
+    "connect_norito_kagemusha_spartan_credit_status_v1",
+    "connect_norito_kagemusha_spartan_epoch_v1",
+    "connect_norito_kagemusha_spartan_activation_settlement_v1",
+    "connect_norito_kagemusha_spartan_prepare_ledger_load_v1",
+    "connect_norito_kagemusha_spartan_unload_settlement_v1",
+    "connect_norito_kagemusha_spartan_issue_open_request_v1",
+    "connect_norito_kagemusha_spartan_install_blacklist_v1",
+    "connect_norito_kagemusha_spartan_confirm_v1",
+    "connect_norito_kagemusha_spartan_time_v1",
+    "connect_norito_kagemusha_spartan_execute_v1",
+    "connect_norito_kagemusha_spartan_output_v1",
+    "connect_norito_kagemusha_spartan_verify_payment_v1",
+    "connect_norito_kagemusha_spartan_discard_v1",
     "connect_norito_kagemusha_wallet_open_begin_v1",
     "connect_norito_kagemusha_wallet_open_finish_v1",
     "connect_norito_kagemusha_wallet_open_cancel_v1",
@@ -184,6 +205,14 @@ EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_kagemusha_wallet_snapshot_v1",
     "connect_norito_kagemusha_wallet_review_v1",
     "connect_norito_kagemusha_wallet_execute_reviewed_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_status_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_prepare_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_resume_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_execute_reviewed_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_instruction_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_attempt_outcome_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_ingest_finality_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_signed_wire_v1",
     "connect_norito_kagemusha_wallet_discard_review_v1",
     "connect_norito_kagemusha_wallet_installation_begin_v1",
     "connect_norito_kagemusha_wallet_installation_register_v1",
@@ -196,6 +225,7 @@ EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_kagemusha_wallet_enrollment_refusal_v1",
 ]
 EXPECTED_FORBIDDEN_SYMBOLS = [
+    "connect_norito_decode_signed_transaction_json",
     "connect_norito_kagemusha_v1_payment_request_validate",
     "connect_norito_kagemusha_v1_payment_validate",
     "connect_norito_kagemusha_v1_acknowledgement_validate",
@@ -332,7 +362,7 @@ def _validate_build_environment(root: Path, environment: object) -> None:
             f"(missing={sorted(EXPECTED_BUILD_ENVIRONMENT_FIELDS - actual)}, "
             f"unexpected={sorted(actual - EXPECTED_BUILD_ENVIRONMENT_FIELDS)})"
         )
-    if not isinstance(environment["wallet_runtime_authority"], str) or environment["wallet_runtime_authority"] not in {"bpng-taira-v7", "cbsi-release-v1", "application-release-v1"}:
+    if not isinstance(environment["wallet_runtime_authority"], str) or environment["wallet_runtime_authority"] not in {"bpng-taira-v7", "boi-taira-v1", "cbsi-release-v1", "application-release-v1"}:
         raise ValidationError("artifact Native runtime authority is not exact")
     public_root = environment["wallet_runtime_trust_ed25519_hex"]
     if not isinstance(public_root, str) or SHA256.fullmatch(public_root) is None or public_root == "0" * 64:
@@ -970,6 +1000,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-link-target", required=True)
     parser.add_argument("--swift-loader", type=Path)
     parser.add_argument("--verify-repository-provenance", action="store_true")
+    parser.add_argument("--inspect-native-exports", action="store_true",
+                        help="check the actual native symbol table for every declared architecture")
     parser.add_argument("--allow-dirty-source", action="store_true")
     parser.add_argument("--local-integration", action="store_true")
     return parser
@@ -990,6 +1022,11 @@ def main() -> int:
             allow_dirty_source=arguments.allow_dirty_source,
             local_integration=arguments.local_integration,
         )
+        if arguments.inspect_native_exports:
+            inspector = _load_repository_module(
+                Path(__file__).resolve().parents[1], "archive_norito_xcframework.py", "native_archive_inspector"
+            )
+            inspector._validate_native_binaries(arguments.xcframework, sys.modules[__name__])
     except (OSError, UnicodeError, ValidationError) as error:
         print(f"[-] {error}", file=sys.stderr)
         return 1

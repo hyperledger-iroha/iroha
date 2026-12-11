@@ -11,7 +11,7 @@ use super::sidecar_store::{
 };
 use crate::privacy_engines::atomic_private_settlement::validate_audit_openings_v1;
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::audit::open_private_settlement_audit_capsule_v1;
-use iroha_crypto::{Algorithm, HybridPublicKey, HybridSecretKey, KeyPair, PublicKey, SignatureOf};
+use iroha_crypto::{Algorithm, HybridPublicKey, HybridSecretKey, KeyPair, PublicKey, Signature};
 use iroha_data_model::{
     account::AccountId,
     nexus::{
@@ -106,6 +106,16 @@ pub trait PrivateSettlementAuditorCredentialProviderV1: Send + Sync {
 
     /// Open one exact governed capsule into its canonical plaintext bytes.
     ///
+    /// The runtime receives only the extracted plaintext, so it cannot inspect
+    /// the padded frame. After AEAD authentication succeeds, an implementation
+    /// must apply every rule of `open_private_settlement_audit_capsule_v1` in
+    /// `iroha_core_privacy`: the frame is exactly the class plaintext length,
+    /// begins with the `APC1` magic, declares a nonzero length that fits the
+    /// class, carries only zero bytes after the declared plaintext, and matches
+    /// the AAD plaintext commitment. A frame with any nonzero inactive byte
+    /// must fail. The two software adapters in this module call that opener
+    /// directly.
+    ///
     /// # Errors
     ///
     /// Returns a redacted provider failure without leaking backend or plaintext
@@ -117,7 +127,12 @@ pub trait PrivateSettlementAuditorCredentialProviderV1: Send + Sync {
         auditor_id: &AccountId,
     ) -> Result<Zeroizing<Vec<u8>>, PrivateSettlementAuditorCredentialErrorV1>;
 
-    /// Sign the exact runtime-constructed, purpose-separated approval body.
+    /// Sign the exact runtime-constructed approval body.
+    ///
+    /// The signed message is
+    /// [`PrivateSettlementAuditApprovalBodyV1::signature_preimage`]: the
+    /// approval-signature purpose domain, the canonical body length, and the
+    /// canonical body. Providers must sign exactly those bytes.
     ///
     /// # Errors
     ///
@@ -126,10 +141,19 @@ pub trait PrivateSettlementAuditorCredentialProviderV1: Send + Sync {
     fn sign_approval(
         &self,
         body: &PrivateSettlementAuditApprovalBodyV1,
-    ) -> Result<
-        SignatureOf<PrivateSettlementAuditApprovalBodyV1>,
-        PrivateSettlementAuditorCredentialErrorV1,
-    >;
+    ) -> Result<Signature, PrivateSettlementAuditorCredentialErrorV1>;
+}
+
+/// Sign an approval body's purpose-separated preimage with a software key.
+fn sign_approval_with_key_pair_v1(
+    signing_key: &KeyPair,
+    body: &PrivateSettlementAuditApprovalBodyV1,
+) -> Result<Signature, PrivateSettlementAuditorCredentialErrorV1> {
+    let preimage = body
+        .signature_preimage()
+        .map_err(|_| PrivateSettlementAuditorCredentialErrorV1)?;
+    Signature::try_new(signing_key.private_key(), &preimage)
+        .map_err(|_| PrivateSettlementAuditorCredentialErrorV1)
 }
 
 /// Runtime-only software adapter for an auditor's two purpose-separated keys.
@@ -191,12 +215,8 @@ impl PrivateSettlementAuditorCredentialProviderV1
     fn sign_approval(
         &self,
         body: &PrivateSettlementAuditApprovalBodyV1,
-    ) -> Result<
-        SignatureOf<PrivateSettlementAuditApprovalBodyV1>,
-        PrivateSettlementAuditorCredentialErrorV1,
-    > {
-        SignatureOf::try_new(self.signing_key.private_key(), body)
-            .map_err(|_| PrivateSettlementAuditorCredentialErrorV1)
+    ) -> Result<Signature, PrivateSettlementAuditorCredentialErrorV1> {
+        sign_approval_with_key_pair_v1(self.signing_key, body)
     }
 }
 
@@ -296,12 +316,8 @@ impl PrivateSettlementAuditorCredentialProviderV1
     fn sign_approval(
         &self,
         body: &PrivateSettlementAuditApprovalBodyV1,
-    ) -> Result<
-        SignatureOf<PrivateSettlementAuditApprovalBodyV1>,
-        PrivateSettlementAuditorCredentialErrorV1,
-    > {
-        SignatureOf::try_new(self.signing_key.private_key(), body)
-            .map_err(|_| PrivateSettlementAuditorCredentialErrorV1)
+    ) -> Result<Signature, PrivateSettlementAuditorCredentialErrorV1> {
+        sign_approval_with_key_pair_v1(self.signing_key, body)
     }
 }
 
@@ -438,6 +454,10 @@ pub fn approve_private_settlement_leg_with_provider_v1<
         return Err(PrivateSettlementAuditorApprovalErrorV1::PolicyRejected);
     }
 
+    let statement_digest = view
+        .statement
+        .digest()
+        .map_err(|_| PrivateSettlementAuditorApprovalErrorV1::InvalidView)?;
     let capsule_digest = view
         .audit_capsule
         .digest()
@@ -446,20 +466,27 @@ pub fn approve_private_settlement_leg_with_provider_v1<
         .delta
         .digest()
         .map_err(|_| PrivateSettlementAuditorApprovalErrorV1::InvalidView)?;
+    let authority_digest = view
+        .authority
+        .digest()
+        .map_err(|_| PrivateSettlementAuditorApprovalErrorV1::InvalidView)?;
     let body = PrivateSettlementAuditApprovalBodyV1 {
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: view.statement.network_id,
         bundle_id: view.statement.bundle_id,
         leg_ordinal: view.statement.leg_ordinal,
-        dataspace_id: view.statement.route.dataspace_id,
+        route: view.statement.route,
         auditor_id: auditor_id.clone(),
         audit_policy_digest: view.policy.policy_digest,
         audit_key_epoch: view.policy.body.key_epoch,
+        statement_digest,
         proof_digest: view.delta.proof_digest,
         capsule_digest,
         delta_digest,
         old_root: view.delta.old_root,
         new_root: view.delta.new_root,
+        authority_digest,
+        authority_context_height: view.statement.authority_context_height,
         expiry_height: view.statement.expiry_height,
     };
     let approval = PrivateSettlementAuditApprovalV1 {
@@ -523,6 +550,16 @@ fn validate_auditor_view_v1(
         .delta
         .digest()
         .map_err(|_| PrivateSettlementAuditorApprovalErrorV1::InvalidView)?;
+    let authority_digest = view
+        .authority
+        .digest()
+        .map_err(|_| PrivateSettlementAuditorApprovalErrorV1::InvalidView)?;
+    let availability_digest = view
+        .availability
+        .digest()
+        .map_err(|_| PrivateSettlementAuditorApprovalErrorV1::InvalidView)?;
+    let aad = &view.audit_capsule.aad;
+    let availability = &view.availability.body;
     if view.statement.network_id != view.manifest.network_id
         || view.statement.bundle_id != view.manifest.bundle_id
         || view.statement.route != leg.route
@@ -546,12 +583,25 @@ fn validate_auditor_view_v1(
             .retirement_height
             .is_some_and(|retirement| view.manifest.expiry_height >= retirement)
         || view.authority.route != view.statement.route
+        || aad.network_id != view.statement.network_id
+        || aad.bundle_id != view.statement.bundle_id
+        || aad.leg_ordinal != view.statement.leg_ordinal
+        || aad.route != view.statement.route
+        || aad.authority_digest != authority_digest
+        || aad.authority_context_height != view.statement.authority_context_height
         || capsule_digest != view.statement.audit_capsule_digest
         || delta_digest != leg.delta_digest
-        || view.availability.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
-        || view.availability.body.payload_digest != leg.payload_digest
-        || view.availability.body.payload_bytes == 0
-        || view.availability.body.retention_until_height < view.manifest.expiry_height
+        || availability_digest != leg.availability_certificate_digest
+        || availability.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
+        || availability.network_id != view.manifest.network_id
+        || availability.bundle_id != view.manifest.bundle_id
+        || availability.leg_ordinal != view.statement.leg_ordinal
+        || availability.route != view.statement.route
+        || availability.authority_digest != authority_digest
+        || availability.authority_context_height != view.manifest.authority_context_height
+        || availability.payload_digest != leg.payload_digest
+        || availability.payload_bytes == 0
+        || availability.retention_until_height < view.manifest.expiry_height
     {
         return Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView);
     }
@@ -566,12 +616,7 @@ fn validate_auditor_view_v1(
             validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
                 || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
         })
-        || view.policy.body.auditors.iter().any(|auditor| {
-            view.authority
-                .validators
-                .iter()
-                .any(|validator| validator.public_key() == &auditor.signing_key)
-        })
+        || !view.policy.signing_keys_are_disjoint_from(&view.authority)
     {
         return Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView);
     }
@@ -591,6 +636,7 @@ mod tests {
         capsule_key_override: Option<&'a HybridPublicKey>,
         plaintext_override: Option<&'a [u8]>,
         signing_key_override: Option<&'a KeyPair>,
+        sign_retired_bare_body_hash: bool,
         fail_open: bool,
         fail_sign: bool,
     }
@@ -605,6 +651,7 @@ mod tests {
                 capsule_key_override: None,
                 plaintext_override: None,
                 signing_key_override: None,
+                sign_retired_bare_body_hash: false,
                 fail_open: false,
                 fail_sign: false,
             }
@@ -639,16 +686,22 @@ mod tests {
         fn sign_approval(
             &self,
             body: &PrivateSettlementAuditApprovalBodyV1,
-        ) -> Result<
-            SignatureOf<PrivateSettlementAuditApprovalBodyV1>,
-            PrivateSettlementAuditorCredentialErrorV1,
-        > {
+        ) -> Result<Signature, PrivateSettlementAuditorCredentialErrorV1> {
             if self.fail_sign {
                 return Err(PrivateSettlementAuditorCredentialErrorV1);
             }
             if let Some(signing_key) = self.signing_key_override {
-                return SignatureOf::try_new(signing_key.private_key(), body)
-                    .map_err(|_| PrivateSettlementAuditorCredentialErrorV1);
+                return sign_approval_with_key_pair_v1(signing_key, body);
+            }
+            if self.sign_retired_bare_body_hash {
+                // The retired first-draft message: the bare typed-body hash
+                // with no purpose domain or length frame.
+                return iroha_crypto::SignatureOf::try_new(
+                    self.software.signing_key.private_key(),
+                    body,
+                )
+                .map(Signature::from)
+                .map_err(|_| PrivateSettlementAuditorCredentialErrorV1);
             }
             self.software.sign_approval(body)
         }
@@ -700,6 +753,32 @@ mod tests {
         approval
             .verify(&fixture.sidecar.policy, 12)
             .expect("signature");
+        let payload = &fixture.sidecar.payload;
+        assert_eq!(approval.body.route, payload.statement.route);
+        assert_eq!(
+            approval.body.statement_digest,
+            payload.statement.digest().expect("statement digest")
+        );
+        assert_eq!(
+            approval.body.authority_digest,
+            view.authority.digest().expect("authority digest")
+        );
+        assert_eq!(
+            approval.body.authority_digest,
+            payload.audit_capsule.aad.authority_digest
+        );
+        assert_eq!(
+            approval.body.authority_context_height,
+            payload.statement.authority_context_height
+        );
+        assert_eq!(approval.body.expiry_height, payload.statement.expiry_height);
+        approval
+            .signature
+            .verify(
+                fixture.signing.public_key(),
+                &approval.body.signature_preimage().expect("preimage"),
+            )
+            .expect("software provider signs the purpose-separated preimage");
         iroha_data_model::nexus::validate_private_settlement_audit_approvals_v1(
             core::slice::from_ref(&approval),
             &fixture.sidecar.policy,
@@ -787,6 +866,22 @@ mod tests {
                 &must_not_evaluate,
             ),
             Err(PrivateSettlementAuditorApprovalErrorV1::InvalidPlaintext)
+        );
+
+        let mut retired_preimage =
+            TestCredentialProviderV1::exact(fixture.hybrid.secret(), &fixture.signing);
+        retired_preimage.sign_retired_bare_body_hash = true;
+        assert_eq!(
+            approve_private_settlement_leg_with_provider_v1(
+                &view,
+                &fixture.pool_governance,
+                12,
+                &fixture.auditor,
+                &retired_preimage,
+                &approve_all,
+            ),
+            Err(PrivateSettlementAuditorApprovalErrorV1::SigningFailed),
+            "a governed key signing the retired bare-body-hash message is rejected"
         );
 
         let wrong_signing = KeyPair::from_seed(vec![0xD2; 32], Algorithm::Ed25519);
@@ -1035,5 +1130,339 @@ mod tests {
             ),
             Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView)
         );
+    }
+
+    /// The online auditor neither evaluates nor approves a leg whose capsule is falsely
+    /// labelled with another class than its policy fixes, with the ciphertext sized for that
+    /// class and every dependent digest and the availability certificate rebound; nor a leg
+    /// whose self-consistent policy of another class is not the pool's committed revision.
+    /// Both are refused as an invalid view before the capsule is opened. The same rebinding
+    /// with the policy's class reproduces the stored view, which is approved, and the
+    /// substitute's leg is approved under its own governance.
+    #[test]
+    fn wrong_class_capsule_or_substituted_policy_is_rejected_before_opening() {
+        use crate::private_settlement::sidecar_store::tests::{
+            other_capsule_padding, relabelled_sidecar, sidecar_fixture_with_padding,
+        };
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("auditor-wrong-class"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        store.store(fixture.sidecar.clone()).expect("upload");
+        let view = store
+            .fetch_for_auditor(digest, &fixture.auditor, 12)
+            .expect("auditor view");
+        let class = view.policy.body.capsule_padding;
+        let rebound_view = |class| {
+            let relabelled = relabelled_sidecar(&fixture.sidecar, &fixture.validator_keys, class);
+            let mut rebound = view.clone();
+            rebound.manifest = relabelled.manifest;
+            rebound.statement = relabelled.payload.statement;
+            rebound.delta = relabelled.payload.delta;
+            rebound.audit_capsule = relabelled.payload.audit_capsule;
+            rebound.availability = relabelled.payload.availability;
+            rebound
+        };
+        assert_eq!(rebound_view(class), view);
+
+        let relabelled = rebound_view(other_capsule_padding(class));
+        assert_eq!(
+            relabelled
+                .audit_capsule
+                .validate_against(&relabelled.policy),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            approve_private_settlement_leg_v1(
+                &relabelled,
+                &fixture.pool_governance,
+                12,
+                &fixture.auditor,
+                fixture.hybrid.secret(),
+                &fixture.signing,
+                &must_not_evaluate,
+            ),
+            Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView)
+        );
+        let approval = approve_private_settlement_leg_v1(
+            &view,
+            &fixture.pool_governance,
+            12,
+            &fixture.auditor,
+            fixture.hybrid.secret(),
+            &fixture.signing,
+            &approve_all,
+        )
+        .expect("the stored view is approved");
+        approval
+            .verify(&view.policy, 12)
+            .expect("the approval verifies");
+
+        // A self-consistent policy of another class, same lineage, not the committed revision.
+        let substitute = sidecar_fixture_with_padding(other_capsule_padding(class));
+        let substitute_digest = substitute.sidecar.payload_digest();
+        let substitute_store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("auditor-substituted-policy"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        substitute_store
+            .store(substitute.sidecar.clone())
+            .expect("upload");
+        let substitute_view = substitute_store
+            .fetch_for_auditor(substitute_digest, &substitute.auditor, 12)
+            .expect("auditor view");
+        assert_eq!(
+            (
+                substitute_view.policy.body.policy_id,
+                substitute_view.policy.body.revision,
+                substitute_view.policy.body.key_epoch
+            ),
+            (
+                view.policy.body.policy_id,
+                view.policy.body.revision,
+                view.policy.body.key_epoch
+            )
+        );
+        assert_ne!(
+            substitute_view.policy.policy_digest,
+            view.policy.policy_digest
+        );
+        assert_eq!(
+            approve_private_settlement_leg_v1(
+                &substitute_view,
+                &fixture.pool_governance,
+                12,
+                &substitute.auditor,
+                substitute.hybrid.secret(),
+                &substitute.signing,
+                &must_not_evaluate,
+            ),
+            Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView)
+        );
+        approve_private_settlement_leg_v1(
+            &substitute_view,
+            &substitute.pool_governance,
+            12,
+            &substitute.auditor,
+            substitute.hybrid.secret(),
+            &substitute.signing,
+            &approve_all,
+        )
+        .expect("the substitute is approved under its own governance");
+    }
+
+    /// The approval path reaches plaintext only through the credential provider's capsule
+    /// opening. For a view whose capsule is relabelled to another class, with the ciphertext
+    /// sized for it and every dependent binding and the availability certificate rebound, the
+    /// provider is never asked to open the capsule, nothing is evaluated and no approval is
+    /// produced; the stored view opens exactly once and is approved.
+    #[test]
+    fn wrong_class_view_is_refused_without_opening_the_capsule() {
+        use crate::private_settlement::sidecar_store::tests::{
+            other_capsule_padding, relabelled_sidecar,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProviderV1<'a> {
+            inner: TestCredentialProviderV1<'a>,
+            opened: AtomicUsize,
+        }
+
+        impl PrivateSettlementAuditorCredentialProviderV1 for CountingProviderV1<'_> {
+            fn approval_public_key(&self) -> &PublicKey {
+                self.inner.approval_public_key()
+            }
+
+            fn capsule_public_key(&self) -> &HybridPublicKey {
+                self.inner.capsule_public_key()
+            }
+
+            fn open_capsule(
+                &self,
+                capsule: &PrivateSettlementAuditCapsuleV1,
+                policy: &PrivateSettlementAuditPolicyV1,
+                auditor_id: &AccountId,
+            ) -> Result<Zeroizing<Vec<u8>>, PrivateSettlementAuditorCredentialErrorV1> {
+                self.opened.fetch_add(1, Ordering::SeqCst);
+                self.inner.open_capsule(capsule, policy, auditor_id)
+            }
+
+            fn sign_approval(
+                &self,
+                body: &PrivateSettlementAuditApprovalBodyV1,
+            ) -> Result<Signature, PrivateSettlementAuditorCredentialErrorV1> {
+                self.inner.sign_approval(body)
+            }
+        }
+
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("auditor-unopened-capsule"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        store.store(fixture.sidecar.clone()).expect("upload");
+        let view = store
+            .fetch_for_auditor(digest, &fixture.auditor, 12)
+            .expect("auditor view");
+        let relabelled_parts = relabelled_sidecar(
+            &fixture.sidecar,
+            &fixture.validator_keys,
+            other_capsule_padding(view.policy.body.capsule_padding),
+        );
+        let mut relabelled = view.clone();
+        relabelled.manifest = relabelled_parts.manifest;
+        relabelled.statement = relabelled_parts.payload.statement;
+        relabelled.delta = relabelled_parts.payload.delta;
+        relabelled.audit_capsule = relabelled_parts.payload.audit_capsule;
+        relabelled.availability = relabelled_parts.payload.availability;
+        let provider = CountingProviderV1 {
+            inner: TestCredentialProviderV1::exact(fixture.hybrid.secret(), &fixture.signing),
+            opened: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            approve_private_settlement_leg_with_provider_v1(
+                &relabelled,
+                &fixture.pool_governance,
+                12,
+                &fixture.auditor,
+                &provider,
+                &must_not_evaluate,
+            ),
+            Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView)
+        );
+        assert_eq!(
+            provider.opened.load(Ordering::SeqCst),
+            0,
+            "the capsule is never opened"
+        );
+        approve_private_settlement_leg_with_provider_v1(
+            &view,
+            &fixture.pool_governance,
+            12,
+            &fixture.auditor,
+            &provider,
+            &approve_all,
+        )
+        .expect("the stored view is approved");
+        assert_eq!(provider.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn valid_alternate_availability_certificate_is_rejected_before_policy() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("auditor-alternate-certificate"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        store.store(fixture.sidecar.clone()).expect("upload");
+        let view = store
+            .fetch_for_auditor(digest, &fixture.auditor, 12)
+            .expect("auditor view");
+
+        // Re-certify the identical body with another genuine three-of-four
+        // signer set. The certificate verifies against the committee, but it
+        // is not the certificate the manifest leg commits to.
+        let mut alternate = view.clone();
+        let preimage = alternate
+            .availability
+            .signature_preimage()
+            .expect("availability preimage");
+        let signatures = fixture.validator_keys[1..]
+            .iter()
+            .map(|key| {
+                Signature::try_new(key.private_key(), &preimage)
+                    .expect("alternate availability signature")
+                    .payload()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        alternate.availability.signers_bitmap = 0b1110;
+        alternate.availability.aggregate_signature =
+            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
+                .expect("alternate availability aggregate");
+        assert_ne!(alternate.availability, view.availability);
+        verify_private_settlement_availability_certificate_v1(
+            &alternate.availability,
+            &alternate.authority,
+        )
+        .expect("the alternate certificate is genuine");
+        assert_eq!(
+            approve_private_settlement_leg_v1(
+                &alternate,
+                &fixture.pool_governance,
+                12,
+                &fixture.auditor,
+                fixture.hybrid.secret(),
+                &fixture.signing,
+                &must_not_evaluate,
+            ),
+            Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView)
+        );
+    }
+
+    #[test]
+    fn resigned_approval_for_another_route_statement_authority_or_expiry_is_rejected() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("auditor-binding-sidecars"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        store.store(fixture.sidecar.clone()).expect("upload");
+        let view = store
+            .fetch_for_auditor(digest, &fixture.auditor, 12)
+            .expect("auditor view");
+        let approval = approve_private_settlement_leg_v1(
+            &view,
+            &fixture.pool_governance,
+            12,
+            &fixture.auditor,
+            fixture.hybrid.secret(),
+            &fixture.signing,
+            &approve_all,
+        )
+        .expect("approval");
+        let mutations: [fn(&mut PrivateSettlementAuditApprovalBodyV1); 5] = [
+            |body| body.route.lane_incarnation = iroha_crypto::Hash::new([0xC1]),
+            |body| body.statement_digest = iroha_crypto::Hash::new([0xC2]),
+            |body| body.authority_digest = iroha_crypto::Hash::new([0xC3]),
+            |body| body.authority_context_height += 1,
+            |body| body.expiry_height += 1,
+        ];
+        for mutate in mutations {
+            let mut body = approval.body.clone();
+            mutate(&mut body);
+            let resigned =
+                PrivateSettlementAuditApprovalV1::sign(body, fixture.signing.private_key())
+                    .expect("governed key re-signs");
+            resigned
+                .verify(&fixture.sidecar.policy, 12)
+                .expect("the re-signed signature itself is valid");
+            assert_eq!(
+                iroha_data_model::nexus::validate_private_settlement_audit_approval_v1(
+                    &resigned,
+                    &fixture.sidecar.policy,
+                    &fixture.sidecar.payload,
+                    12,
+                ),
+                Err(iroha_data_model::nexus::PrivateSettlementValidationError::AuditApprovalBindingMismatch)
+            );
+        }
     }
 }

@@ -34,6 +34,47 @@ final class ConnectEnvelopeCodecTests: XCTestCase {
         }
     }
 
+    func testMlDsaSignResultMatchesRustEnvelopeAndFrame() throws {
+        try requireConnectBridge()
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        func fixture(_ file: String) throws -> [String: Any] {
+            let bytes = try Data(contentsOf: root.appendingPathComponent("fixtures/connect/\(file)"))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        }
+        func hex(_ fields: [String: Any], _ name: String) throws -> Data {
+            let text = try XCTUnwrap(fields[name] as? String)
+            return try XCTUnwrap(Data(hexString: text))
+        }
+
+        let result = try fixture("sign_result_ok_v1.json")
+        let session = try fixture("session_vectors.json")
+        let seq = try XCTUnwrap(result["seq"] as? UInt64)
+        let algorithm = try XCTUnwrap(result["algorithm"] as? String)
+        let signature = try hex(result, "signature_hex")
+        let walletKey = try hex(session, "k_wallet_hex")
+        let sid = try hex(session, "sid_hex")
+        let envelope = try ConnectEnvelopeCodec.encodeSignResultOk(sequence: seq,
+                                                                 algorithm: algorithm,
+                                                                 signature: signature)
+        XCTAssertEqual(envelope.base64EncodedString(), try XCTUnwrap(result["envelope_base64"] as? String))
+        let frame = try ConnectEnvelopeCodec.encryptSignResultOk(sequence: seq,
+                                                                signature: signature,
+                                                                algorithm: algorithm,
+                                                                key: walletKey,
+                                                                sessionID: sid,
+                                                                direction: .walletToApp)
+        let encoded = try XCTUnwrap(result["frame_base64"] as? String)
+        XCTAssertEqual(frame.base64EncodedString(), encoded)
+        let original = try ConnectCodec.decode(XCTUnwrap(Data(base64Encoded: encoded)))
+        XCTAssertEqual(original.sessionID, sid)
+        XCTAssertEqual(original.direction, .walletToApp)
+        let decrypted = try ConnectEnvelope.decrypt(frame: original, symmetricKey: walletKey)
+        XCTAssertEqual(decrypted.sequence, seq)
+        XCTAssertEqual(decrypted.payload, .signResultOk(signature: ConnectWalletSignature(
+            algorithm: algorithm, signature: signature)))
+    }
+
     func testEncryptControlRejectRoundTrip() throws {
         try requireConnectBridge()
 
@@ -67,7 +108,7 @@ final class ConnectEnvelopeCodecTests: XCTestCase {
             "ED25519",
             " Ed25519 ",
             "ed25519 ",
-            "secp256k1",
+            "Secp256k1",
             "ed\t25519",
             "ed\u{200B}25519",
             "\u{0435}d25519",

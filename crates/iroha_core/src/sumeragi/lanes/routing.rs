@@ -16,6 +16,7 @@ use iroha_data_model::{
     sumeragi_lanes::{SumeragiLanePolicy, SumeragiLaneState},
 };
 use iroha_model_base::topology::LaneId;
+use iroha_primitives::json::Json;
 use norito::codec::Encode as _;
 
 use crate::{
@@ -137,7 +138,18 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         height: u64,
     ) -> Result<Option<LaneId>, crate::execution_attempt::ExecutionDeferred> {
         if tx.is_anonymous_ballot() {
-            return Err(crate::tx::anonymous_ballot_unavailable());
+            // A signerless ballot executes only on lane zero of the global chain, on a root
+            // whose selection installs its entrypoint. Everywhere else it has no route: a
+            // private root, a native lane and a root without the entrypoint carry none.
+            // Routing reads the selection alone, never the State the ballot is decided on.
+            let global = matches!(
+                self.root_scope.filter(|scope| scope.validate().is_ok()),
+                Some(SumeragiRootScope::Global)
+            );
+            // SPEC: §13.4 HC814 — a root that does not install the family routes no ballot.
+            let installed = crate::tx::anonymous_ballot_entrypoint_installed(self.world)
+                || cfg!(all(test, sumeragi_core_mutation = "HC814"));
+            return Ok((global && installed).then_some(GLOBAL_LANE));
         }
         let Some(scope) = self.root_scope.filter(|scope| scope.validate().is_ok()) else {
             return Ok(None);
@@ -181,6 +193,11 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
             .filter(|dataspace| *dataspace != iroha_model_base::topology::DataSpaceId::UNIVERSAL)
         {
             if self.dataspaces.by_id(dataspace).is_none() {
+                return Ok(None);
+            }
+            // A retired dataspace keeps its catalog descriptor, so its namespace still
+            // resolves here, but it has no parent execution route.
+            if crate::state::dataspace_retirement::routing_retired(self.world, dataspace)? {
                 return Ok(None);
             }
             // Physical dataspace routing selects its first admitted fixed lane. The
@@ -345,14 +362,109 @@ pub(crate) fn read_committed_root_scope(
     else {
         return Ok(None);
     };
-    let metadata: ConsensusHandshakeMetadata =
-        norito::json::from_str(metadata.payload().get().as_str())?;
-    if metadata.validate().is_err()
-        || metadata.wire_protocol_version != u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION)
-    {
-        return Ok(None);
+    let payload = metadata.payload();
+    reuse_or_decode_root_scope(payload, || {
+        let metadata: ConsensusHandshakeMetadata = norito::json::from_str(payload.get())?;
+        if metadata.validate().is_err()
+            || metadata.wire_protocol_version
+                != u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION)
+        {
+            return Ok(None);
+        }
+        Ok(Some(metadata.sumeragi_context.root_scope))
+    })
+}
+
+/// One completed root-scope decode and the exact metadata JSON it decoded.
+struct CompletedRootScopeRead {
+    payload: Json,
+    scope: Option<SumeragiRootScope>,
+}
+
+/// The operation that owns a completed metadata decode.
+pub(crate) enum RootScopeReadScope {
+    /// Reuse the completed decode across the policy steps of this single fee quote.
+    FeeQuote,
+    /// Share unmetered reads across ordered block inputs. A scoped read still pays its charges.
+    NetworkExecution,
+}
+
+/// Whether this thread reuses completed root-scope decodes.
+enum RootScopeReads {
+    /// Outside [`with_reused_root_scope_reads`]: every read decodes.
+    Decode,
+    /// Inside a reuse scope, holding its latest completed decode once one exists.
+    Reuse(RootScopeReadScope, Option<CompletedRootScopeRead>),
+}
+
+thread_local! {
+    static ROOT_SCOPE_READS: core::cell::RefCell<RootScopeReads> =
+        const { core::cell::RefCell::new(RootScopeReads::Decode) };
+}
+
+/// Run `operation` reusing completed root-scope decodes of byte-identical metadata JSON.
+///
+/// The root scope is a pure function of that JSON, so inside `operation` a read of the same
+/// metadata returns the first completed decode instead of parsing it again. The first read
+/// still decodes under the caller's limits and keeps its local refusal; a failed decode is
+/// never reused. Network execution also retains every read under an enclosing codec budget.
+/// Reads outside such a scope always decode.
+pub(crate) fn with_reused_root_scope_reads<R>(
+    scope: RootScopeReadScope,
+    operation: impl FnOnce() -> R,
+) -> R {
+    struct RestoreOuterScope(Option<RootScopeReads>);
+    impl Drop for RestoreOuterScope {
+        fn drop(&mut self) {
+            if let Some(outer) = self.0.take() {
+                ROOT_SCOPE_READS.with(|reads| *reads.borrow_mut() = outer);
+            }
+        }
     }
-    Ok(Some(metadata.sumeragi_context.root_scope))
+    let outer = ROOT_SCOPE_READS.with(|reads| {
+        core::mem::replace(&mut *reads.borrow_mut(), RootScopeReads::Reuse(scope, None))
+    });
+    let _restore = RestoreOuterScope(Some(outer));
+    operation()
+}
+
+/// Return the reused decode of `payload` inside a reuse scope, otherwise run `decode`.
+/// Only a completed decode is remembered, and only inside a reuse scope.
+fn reuse_or_decode_root_scope(
+    payload: &Json,
+    decode: impl FnOnce() -> Result<Option<SumeragiRootScope>, norito::json::Error>,
+) -> Result<Option<SumeragiRootScope>, norito::json::Error> {
+    let (remember, reused) = ROOT_SCOPE_READS.with(|reads| match &*reads.borrow() {
+        RootScopeReads::Decode => (false, None),
+        RootScopeReads::Reuse(RootScopeReadScope::NetworkExecution, _)
+            if norito::core::decode_limits_active()
+                || norito::core::encode_work_accounting_active() =>
+        {
+            (false, None)
+        }
+        RootScopeReads::Reuse(_, latest) => (
+            true,
+            latest
+                .as_ref()
+                .filter(|read| read.payload.ptr_eq(payload) || read.payload.get() == payload.get())
+                .map(|read| read.scope),
+        ),
+    });
+    if let Some(scope) = reused {
+        return Ok(scope);
+    }
+    let scope = decode()?;
+    if remember {
+        ROOT_SCOPE_READS.with(|reads| {
+            if let RootScopeReads::Reuse(_, latest) = &mut *reads.borrow_mut() {
+                *latest = Some(CompletedRootScopeRead {
+                    payload: payload.clone(),
+                    scope,
+                });
+            }
+        });
+    }
+    Ok(scope)
 }
 
 #[cfg(test)]
@@ -574,16 +686,35 @@ mod tests {
         );
     }
     #[test]
-    fn anonymous_ballot_route_is_unavailable_before_default_or_missing_scope() {
-        let world = test_support::world(SumeragiRootScope::Global);
-        let view = world.view();
+    fn an_anonymous_ballot_routes_to_lane_zero_only_where_the_global_root_installs_the_family() {
         let dataspaces = DataSpaceCatalog::default();
         let lanes = lanes(Vec::new());
         let entry = crate::tx::anonymous_ballot_tests::entrypoint();
         let accepted = crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
             std::borrow::Cow::Borrowed(&entry),
         );
-        for root_scope in [None, Some(SumeragiRootScope::Global)] {
+        let private = SumeragiRootScope::Dataspace {
+            parent_network_id: NetworkId::from_genesis_hash(
+                iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"private-root")),
+            ),
+            dataspace_id: DataSpaceId::new((1_u64 << 40) + 7),
+        };
+        // (the family installed, the routing root scope) -> the ballot's lane.
+        for (installed, root_scope, expected) in [
+            (false, Some(SumeragiRootScope::Global), None),
+            (true, None, None),
+            (true, Some(private), None),
+            (true, Some(SumeragiRootScope::Global), Some(GLOBAL_LANE)),
+        ] {
+            let world = test_support::world(SumeragiRootScope::Global);
+            if installed {
+                crate::runtime::activate_additions_for_testing(
+                    &world,
+                    crate::runtime::catalog::additions::PARLIAMENT_ANONYMOUS.module,
+                )
+                .expect("activate the anonymous family");
+            }
+            let view = world.view();
             let inputs = RoutingInputs {
                 root_scope,
                 policy: None,
@@ -592,21 +723,28 @@ mod tests {
                 world: &view,
                 ledger_time_ms: 0,
             };
-            for result in [
-                inputs.route(&accepted, 1).map(|_| ()),
-                inputs.execution_route(&accepted, 1).map(|_| ()),
-            ] {
-                assert_eq!(
-                    result.unwrap_err().reason(),
-                    ivm::error::ExecutionDeferral::VerifierInitializationUnavailable
-                );
-            }
+            assert_eq!(
+                inputs.route(&accepted, 1).expect("a committed answer"),
+                expected,
+                "installed: {installed}, scope: {root_scope:?}"
+            );
+            assert_eq!(
+                inputs
+                    .execution_route(&accepted, 1)
+                    .expect("a committed answer"),
+                expected.map(|lane| {
+                    crate::queue::RoutingDecision::new(lane, DataSpaceId::UNIVERSAL)
+                }),
+                "installed: {installed}, scope: {root_scope:?}"
+            );
         }
-        assert!(
-            matches!(native_execution_target(&accepted, &dataspaces, &view, 0),
-            Err(crate::queue::RoutingResolveError::Deferred(reason))
-                if reason.reason() == ivm::error::ExecutionDeferral::VerifierInitializationUnavailable)
-        );
+        // Its native target is the global chain, with no concrete dataspace of its own.
+        let world = test_support::world(SumeragiRootScope::Global);
+        let view = world.view();
+        let target = native_execution_target(&accepted, &dataspaces, &view, 0)
+            .expect("a ballot has a native target");
+        assert!(target.global);
+        assert_eq!(target.dataspace, None);
     }
 
     #[test]
@@ -848,6 +986,96 @@ mod tests {
             .execution_route(&upload, 2)
             .expect("completed routing read"),
             None
+        );
+    }
+
+    #[test]
+    fn root_scope_reads_reuse_completed_decodes_only_inside_a_reuse_scope() {
+        let global = test_support::world(SumeragiRootScope::Global);
+        let global_view = global.view();
+        let refusing = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        let refused_read =
+            |view| norito::with_decode_limits_scope(refusing, || read_routing_root_scope(view));
+        assert!(
+            refused_read(&global_view).is_err(),
+            "outside a reuse scope every read decodes"
+        );
+        let private_scope = SumeragiRootScope::Dataspace {
+            parent_network_id: NetworkId::from_genesis_hash(
+                iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"root-scope-reuse")),
+            ),
+            dataspace_id: DataSpaceId::new(7),
+        };
+        let private = test_support::world(private_scope);
+        with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, || {
+            assert!(
+                refused_read(&global_view).is_err(),
+                "the first read decodes and keeps its local refusal"
+            );
+            assert_eq!(
+                read_routing_root_scope(&global_view).unwrap(),
+                Some(SumeragiRootScope::Global)
+            );
+            assert_eq!(
+                refused_read(&global_view).unwrap(),
+                Some(SumeragiRootScope::Global),
+                "a later read of identical metadata reuses the completed decode"
+            );
+            assert_eq!(
+                read_routing_root_scope(&private.view()).unwrap(),
+                Some(private_scope),
+                "different metadata decodes on its own"
+            );
+            assert_eq!(
+                read_routing_root_scope(&global_view).unwrap(),
+                Some(SumeragiRootScope::Global)
+            );
+        });
+        assert!(
+            refused_read(&global_view).is_err(),
+            "the reuse scope ends with its operation"
+        );
+    }
+
+    #[test]
+    fn network_root_scope_reads_reuse_immutable_metadata_and_preserve_scoped_refusals() {
+        let payload = Json::new("original");
+        let equal_payload = Json::new("original");
+        let changed = Json::new("changed");
+        let global = Some(SumeragiRootScope::Global);
+        let unmetered = || panic!("a completed byte-identical unmetered read must be reused");
+
+        with_reused_root_scope_reads(RootScopeReadScope::NetworkExecution, || {
+            assert_eq!(
+                reuse_or_decode_root_scope(&payload, || Ok(global)).unwrap(),
+                global
+            );
+            assert_eq!(
+                reuse_or_decode_root_scope(&payload.clone(), unmetered).unwrap(),
+                global
+            );
+            assert_eq!(
+                reuse_or_decode_root_scope(&equal_payload, unmetered).unwrap(),
+                global
+            );
+
+            let world = test_support::world(SumeragiRootScope::Global);
+            let view = world.view();
+            assert_eq!(read_routing_root_scope(&view).unwrap(), global);
+            let refusing = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+            assert!(
+                norito::with_decode_limits_scope(refusing, || read_routing_root_scope(&view))
+                    .is_err()
+            );
+            assert_eq!(read_routing_root_scope(&view).unwrap(), global);
+            assert_eq!(
+                reuse_or_decode_root_scope(&changed, || Ok(None)).unwrap(),
+                None
+            );
+        });
+        assert_eq!(
+            reuse_or_decode_root_scope(&changed, || Ok(global)).unwrap(),
+            global
         );
     }
 

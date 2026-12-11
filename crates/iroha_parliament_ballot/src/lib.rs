@@ -4,8 +4,10 @@
 //! byte-level construction in `specs/parliament_ballot_proof_profile.md` §6, and the
 //! production integration decisions of 2026-10-18 fix the envelope, the admission order,
 //! the corpus, the stamp, the encodings and the full-verification interface. This crate is
-//! the one implementation of those rules. No crate depends on it yet: its integration into
-//! Core, Torii, the CLI, the Rust client and the native bridge is P.8 work still to come.
+//! the one implementation of those rules. Core calls it for credential registration and
+//! sealing, for the board of every sealed binding jury, for queue admission and for the
+//! block execution of signerless ballots; the Rust SDK example `parliament_ballot_wallet`
+//! composes its wallet with the public board read and signerless submission.
 //! It sits between the data-model wire types
 //! ([`iroha_data_model::governance::anonymous_ballot`]) and the state-free proof relations
 //! ([`iroha_parliament_ballot_proof`]):
@@ -17,25 +19,32 @@
 //! - [`registration`]: the registration statement and its verification;
 //! - [`ballot`]: the vote statement, proof verification, the seven ordered admission
 //!   checks and the block-execution decision used by the full verifier;
+//! - [`board`]: the node's authoritative board: the registration ledger of an election
+//!   attempt, its seal (list, mapping and roster binding), and one sealed body's ballot from
+//!   opening through the casting clock and block execution to the closure record;
 //! - [`stamp`]: the admission-stamp nonce search;
 //! - [`corpus`]: the incremental accepted corpus and the closure-record builder;
 //! - [`replay`]: the streaming core of independent full verification;
 //! - [`wallet`]: native credential handling, disclosure, the choice lock, proving and
 //!   relaying.
 //!
+//! The `test-fixtures` feature adds `fixtures`: reproducible fixed-tape ballots for the tests
+//! of dependent crates. No shipped build enables it.
+//!
 //! # Status
 //!
 //! **Nothing here is qualified.** The data-model launch gate
-//! [`PARLIAMENT_BALLOT_QUALIFICATION_V1`] is `None`. No Core path reads that gate or this
-//! crate. Core and Torii recognize the wire entrypoint but defer its admission and execution
-//! because the authenticated State/context adapter is unavailable. Registration, sealing,
-//! casting and closure integration remain P.8 work, so no node accepts a binding anonymous
-//! ballot. This crate neither reads nor changes the gate: its real candidate proofs and
-//! protocol rules are available for engineering tests now. Run
-//! `scripts/test_parliament_ballot_local.sh` for registration, wallet admission/execution,
-//! corpus closure and replay, or add `--full` for the complete crate suite. These tests use
-//! an in-memory board with fixture authority and anchors; they do not establish network
-//! finality or qualification. No verification step is a placeholder.
+//! [`PARLIAMENT_BALLOT_QUALIFICATION_V1`] is `None`, so no attempt has the production
+//! purpose and binding production use stays disabled. Core runs these rules only on a root
+//! whose selection installs the anonymous Parliament definition family
+//! (`specs/parliament_private_ballot_design.md` §12.3), for attempts of the candidate-testing
+//! purpose a genesis selected; no live network has activated the family. This crate neither
+//! reads nor changes the gate: its real candidate proofs and protocol rules are available
+//! for engineering tests now. Run `scripts/test_parliament_ballot_local.sh` for
+//! registration, wallet admission/execution, corpus closure and replay, or add `--full` for
+//! the complete crate suite. These tests use an in-memory board with fixture authority and
+//! anchors; they do not establish network finality or qualification. No verification step
+//! is a placeholder.
 //!
 //! # One row
 //!
@@ -45,7 +54,7 @@
 //! [`ProofProfileIdV1::V1`]. This crate depends on the proof crate without its
 //! `diagnostics` feature, so the comparator row (integration decision 6: test and
 //! diagnostic support only) is not compiled into it, nor into any build that depends on it
-//! (no node, wallet or native-bridge build does yet).
+//! (the node and the standalone Rust wallet example use the candidate row).
 //!
 //! # Determinism and secrets
 //!
@@ -62,12 +71,17 @@
 #![forbid(unsafe_code)]
 
 pub mod ballot;
+pub mod board;
 pub mod context;
 pub mod corpus;
 mod entropy;
+pub mod finalized_interval;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 pub mod inputs;
 pub mod registration;
 pub mod replay;
+pub mod selective;
 pub mod stamp;
 pub mod wallet;
 

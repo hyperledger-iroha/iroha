@@ -194,3 +194,183 @@ fn executed_identity_rejects_archive_cap_in_isolated_process() {
             if length == payload_len && limit == payload_len - 1));
     assert_eq!(norito::core::get_decode_flags(), 0);
 }
+
+/// Both identities stream the immutable frame: they equal the ordinary streaming owner and
+/// the materialized wire, without a complete encoded buffer of their own.
+#[test]
+fn immutable_identities_match_streaming_owners_and_materialized_wire() {
+    let fixture = crate::sumeragi_finality::test_fixtures::NativeFinalityFixture::new();
+    let certified = decode_framed_signed_block(&fixture.latest().block_wire).unwrap();
+    for block in [executed_fixture(), certified] {
+        let candidate = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&block.signatures),
+            payload: OutputFieldRef(&block.payload),
+            result: block.result.as_ref().map(OutputFieldRef),
+            commit_certificate: None,
+        };
+        let streamed = SignedBlock::hash_executed_projection(&candidate).unwrap();
+        assert_eq!(
+            SignedBlock::hash_immutable_block(&candidate, u64::MAX).unwrap(),
+            streamed
+        );
+        assert_eq!(block.executed_block_wire_identity().unwrap(), streamed);
+        let stored = SignedBlock::hash_immutable_block(&block, u64::MAX).unwrap();
+        assert_eq!(block.canonical_wire_identity().unwrap(), stored);
+        let wire = block.encode_wire().unwrap();
+        assert_eq!(
+            stored,
+            (u64::try_from(wire.len()).unwrap(), Hash::new(&wire))
+        );
+    }
+}
+
+#[test]
+fn output_leaf_hash_equals_the_streaming_typed_hash_and_keeps_metered_charges() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let fixture = crate::sumeragi_finality::test_fixtures::NativeFinalityFixture::new();
+    let certified = decode_framed_signed_block(&fixture.latest().block_wire).unwrap();
+    let executed = executed_fixture();
+    let rows: Vec<&ExecutionOutputV1> = executed
+        .execution_outputs()
+        .iter()
+        .chain(certified.execution_outputs())
+        .collect();
+    assert!(rows.len() >= 3);
+    for flags in [0, norito::core::header_flags::COMPACT_LEN] {
+        let _ambient = norito::core::DecodeFlagsGuard::enter(flags);
+        for row in &rows {
+            assert_eq!(payload::output_leaf_hash(row), HashOf::new(*row));
+        }
+    }
+    // Bounded encode work keeps the streaming owner: equal leaf and equal charges.
+    let charged = |buffered: bool, row: &ExecutionOutputV1| {
+        let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        let leaf = with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(
+                EncodeWorkLimits {
+                    max_frame_bytes: 1 << 20,
+                    max_byte_visits: usize::MAX,
+                    max_operations: usize::MAX,
+                    max_depth: 256,
+                },
+                || {
+                    Ok::<_, norito::Error>(if buffered {
+                        payload::output_leaf_hash(row)
+                    } else {
+                        HashOf::new(row)
+                    })
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+        (
+            leaf,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    for row in &rows {
+        assert_eq!(charged(true, row), charged(false, row));
+    }
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || {
+            for row in &rows {
+                assert_eq!(payload::output_leaf_hash(row), HashOf::new(*row));
+            }
+        },
+    );
+    // Trees built by the setter from these leaves pass the complete cache validation.
+    executed.validate_output_merkle_cache().unwrap();
+    if certified.result.is_some() {
+        certified.validate_output_merkle_cache().unwrap();
+    }
+}
+
+#[test]
+fn measured_output_installation_returns_the_installed_identity_and_original_refusals() {
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+    let rows = |block: &SignedBlock| {
+        vec![
+            output_test_support::network(0, Ok(Vec::new())),
+            output_test_support::network(1, Ok(Vec::new())),
+            output_test_support::simple_time(block, 0),
+        ]
+    };
+    let install = |block: &mut SignedBlock, limits: &output_budget::ExecutionOutputLimits| {
+        let outputs = rows(block);
+        block.set_execution_outputs_measured(
+            outputs,
+            3,
+            BTreeMap::default(),
+            vec![],
+            crate::nexus::AxtPolicySnapshot::default(),
+            BTreeSet::default(),
+            limits,
+        )
+    };
+    let reference = executed_fixture();
+    let identity = reference.executed_block_wire_identity().unwrap();
+    // Unmetered: the installed block equals the ordinary setter's and its identity is returned.
+    let mut block = output_test_support::proposal(2);
+    assert_eq!(
+        install(&mut block, &output_test_support::limits()),
+        Ok(Some(identity))
+    );
+    assert_eq!(
+        block.encode_wire().unwrap(),
+        reference.encode_wire().unwrap()
+    );
+    assert_eq!(block.executed_block_wire_identity().unwrap(), identity);
+    // The complete-wire limit refuses with the original values and leaves the block unchanged.
+    for cap in [identity.0 - 1, identity.0] {
+        let mut limits = output_test_support::limits();
+        limits.max_executed_wire_bytes = cap;
+        limits.max_total_output_bytes = limits.max_total_output_bytes.min(cap);
+        limits.max_output_bytes = limits.max_output_bytes.min(cap);
+        let mut measured = output_test_support::proposal(2);
+        let mut ordinary = output_test_support::proposal(2);
+        let before = measured.encode_wire().unwrap();
+        let outputs = rows(&ordinary);
+        let expected = ordinary.set_execution_outputs(
+            outputs,
+            3,
+            BTreeMap::default(),
+            vec![],
+            crate::nexus::AxtPolicySnapshot::default(),
+            BTreeSet::default(),
+            &limits,
+        );
+        let result = install(&mut measured, &limits);
+        assert_eq!(result.clone().map(drop), expected);
+        if cap < identity.0 {
+            assert_eq!(
+                result,
+                Err(SetExecutionOutputsError::ExecutedWireTooLarge {
+                    actual: identity.0,
+                    limit: cap
+                })
+            );
+            assert_eq!(measured.encode_wire().unwrap(), before);
+        } else {
+            assert_eq!(result, Ok(Some(identity)));
+        }
+    }
+    // Metered callers keep the counting pass and measure the identity themselves.
+    let mut metered = output_test_support::proposal(2);
+    let result = with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        },
+        || Ok::<_, norito::Error>(install(&mut metered, &output_test_support::limits())),
+    )
+    .unwrap();
+    assert_eq!(result, Ok(None));
+    assert_eq!(metered.executed_block_wire_identity().unwrap(), identity);
+}

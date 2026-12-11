@@ -2,6 +2,7 @@
 
 use super::*;
 use iroha_allocation::{AllocationBudget, AllocationRefusal, release::ReleaseFuture};
+use ivm_abi::error::VmDeferral;
 use std::{
     future::Future,
     pin::Pin,
@@ -49,7 +50,10 @@ fn restore_performs_static_admission_without_a_vm_or_funding_owner() {
         pool.execution_budget.is_none()
     }));
     for program in [vec![0], {
-        let mut program = ivm::ProgramMetadata::default().encode();
+        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+            max_cycles: 1_000,
+            ..ivm::ProgramMetadata::default()
+        });
         program.extend_from_slice(&[0xff; 4]);
         program
     }] {
@@ -69,9 +73,9 @@ fn executor_refuses_zero_and_exhausted_original_pool_then_retries() {
     let budget = AllocationBudget::new(0);
     assert!(matches!(
         loaded.checkout_runtime_for_gas_limit(GAS, HEAP, &budget),
-        Err(VMError::AllocationDeferred(
+        Err(VMError::Deferred(VmDeferral::AllocationDeferred(
             AllocationRefusal::ExceedsLimit { limit_bytes: 0, .. }
-        ))
+        )))
     ));
     assert_eq!(budget.peak_reserved_bytes(), 0);
     assert_eq!(loaded.runtime_pool_snapshot().0.program_loads, 0);
@@ -79,9 +83,9 @@ fn executor_refuses_zero_and_exhausted_original_pool_then_retries() {
     let occupied = budget.try_reserve_bytes(LIMIT).unwrap();
     assert!(matches!(
         loaded.checkout_runtime_for_gas_limit(GAS, HEAP, &budget),
-        Err(VMError::AllocationDeferred(
+        Err(VMError::Deferred(VmDeferral::AllocationDeferred(
             AllocationRefusal::Capacity { .. }
-        ))
+        )))
     ));
     assert_eq!(budget.reserved_bytes(), LIMIT);
     drop(occupied);
@@ -110,7 +114,7 @@ fn executor_template_refusal_releases_unpublished_vm_before_retry() {
     budget.set_limit_bytes(vm_bytes);
     assert!(matches!(
         loaded.checkout_runtime_for_gas_limit(GAS, HEAP, &budget),
-        Err(VMError::AllocationDeferred(_))
+        Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
     ));
     assert_eq!(budget.reserved_bytes(), 0);
     assert_eq!(loaded.runtime_pool_snapshot().0.template_builds, 0);
@@ -179,9 +183,9 @@ fn foreign_state_cannot_borrow_or_refund_original_pool_credit() {
     let foreign = AllocationBudget::new(0);
     assert!(matches!(
         loaded.checkout_runtime_for_gas_limit(GAS, HEAP, &foreign),
-        Err(VMError::AllocationDeferred(
+        Err(VMError::Deferred(VmDeferral::AllocationDeferred(
             AllocationRefusal::ExceedsLimit { limit_bytes: 0, .. }
-        ))
+        )))
     ));
     assert_eq!(original.reserved_bytes(), reserved);
     foreign.set_limit_bytes(LIMIT);
@@ -233,7 +237,7 @@ fn validation_and_migration_preserve_local_original_pool_refusal() {
     let budget = AllocationBudget::new(0);
     let context = ExecutorContext {
         authority: iroha_test_samples::ALICE_ID.clone(),
-        curr_block: BlockHeader::new(nonzero_ext::nonzero!(1_u64), None, None, 0, 0),
+        curr_block: BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0),
     };
     let payload = ValidatePayload {
         context: context.clone(),

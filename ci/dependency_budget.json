@@ -154,9 +154,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -273,9 +271,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -311,9 +307,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -357,9 +351,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -403,9 +395,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -449,9 +439,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -495,9 +483,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -556,9 +542,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -599,9 +583,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -642,9 +624,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -685,9 +665,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -728,9 +706,7 @@
           "iroha_core_zk": [
             "default",
             "halo2-dev-tests",
-            "proofs-stark",
             "test-utils",
-            "zk-stark",
             "zk-tests"
           ],
           "iroha_zkp_halo2": [
@@ -860,7 +836,7 @@
     "schema_version": 1
   },
   "baseline": {
-    "manifest_fingerprint": "sha256:a4d1e02f3ce7a045d07e709a9e06dc2c618a3088b57f3672017e227deaaa16d4",
+    "manifest_fingerprint": "sha256:a46b366ea006b236496720f4ba0e24143c5f125a3abd93e2397e35b342a8039f",
     "refresh_command": "python3 scripts/check_dependency_budget.py --config ci/dependency_budget.json --write-baseline"
   },
   "denied_required_packages": [
@@ -887,18 +863,18 @@
     "iroha-cli-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1062,
-        "declared_external_dependency_edges": 613,
-        "declared_external_packages": 155,
-        "declared_local_packages": 83,
-        "declared_path_packages": 1,
-        "declared_workspace_packages": 82,
-        "required_dependency_edges": 925,
-        "required_external_dependency_edges": 503,
-        "required_external_packages": 115,
-        "required_local_packages": 80,
-        "required_path_packages": 1,
-        "required_workspace_packages": 79
+        "declared_dependency_edges": 1127,
+        "declared_external_dependency_edges": 639,
+        "declared_external_packages": 153,
+        "declared_local_packages": 97,
+        "declared_path_packages": 4,
+        "declared_workspace_packages": 93,
+        "required_dependency_edges": 981,
+        "required_external_dependency_edges": 521,
+        "required_external_packages": 111,
+        "required_local_packages": 92,
+        "required_path_packages": 3,
+        "required_workspace_packages": 89
       },
       "roots": [
         "iroha_cli"
@@ -907,18 +883,18 @@
     "iroha-data-model-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 264,
-        "declared_external_dependency_edges": 197,
-        "declared_external_packages": 88,
-        "declared_local_packages": 29,
-        "declared_path_packages": 1,
-        "declared_workspace_packages": 28,
-        "required_dependency_edges": 207,
-        "required_external_dependency_edges": 146,
+        "declared_dependency_edges": 274,
+        "declared_external_dependency_edges": 203,
+        "declared_external_packages": 89,
+        "declared_local_packages": 32,
+        "declared_path_packages": 2,
+        "declared_workspace_packages": 30,
+        "required_dependency_edges": 209,
+        "required_external_dependency_edges": 145,
         "required_external_packages": 61,
-        "required_local_packages": 26,
-        "required_path_packages": 1,
-        "required_workspace_packages": 25
+        "required_local_packages": 28,
+        "required_path_packages": 2,
+        "required_workspace_packages": 26
       },
       "roots": [
         "iroha_data_model"
@@ -927,18 +903,18 @@
     "iroha-model-base-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 178,
-        "declared_external_dependency_edges": 144,
-        "declared_external_packages": 80,
-        "declared_local_packages": 21,
+        "declared_dependency_edges": 171,
+        "declared_external_dependency_edges": 135,
+        "declared_external_packages": 76,
+        "declared_local_packages": 23,
         "declared_path_packages": 1,
-        "declared_workspace_packages": 20,
-        "required_dependency_edges": 118,
-        "required_external_dependency_edges": 90,
-        "required_external_packages": 50,
-        "required_local_packages": 17,
+        "declared_workspace_packages": 22,
+        "required_dependency_edges": 116,
+        "required_external_dependency_edges": 87,
+        "required_external_packages": 46,
+        "required_local_packages": 19,
         "required_path_packages": 1,
-        "required_workspace_packages": 16
+        "required_workspace_packages": 18
       },
       "roots": [
         "iroha_model_base"
@@ -947,18 +923,18 @@
     "iroha-sdk-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 342,
-        "declared_external_dependency_edges": 243,
-        "declared_external_packages": 100,
-        "declared_local_packages": 38,
-        "declared_path_packages": 1,
-        "declared_workspace_packages": 37,
-        "required_dependency_edges": 281,
-        "required_external_dependency_edges": 189,
-        "required_external_packages": 74,
-        "required_local_packages": 35,
-        "required_path_packages": 1,
-        "required_workspace_packages": 34
+        "declared_dependency_edges": 356,
+        "declared_external_dependency_edges": 248,
+        "declared_external_packages": 105,
+        "declared_local_packages": 41,
+        "declared_path_packages": 2,
+        "declared_workspace_packages": 39,
+        "required_dependency_edges": 286,
+        "required_external_dependency_edges": 186,
+        "required_external_packages": 76,
+        "required_local_packages": 37,
+        "required_path_packages": 2,
+        "required_workspace_packages": 35
       },
       "roots": [
         "iroha"
@@ -967,18 +943,18 @@
     "iroha3d-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1061,
-        "declared_external_dependency_edges": 622,
-        "declared_external_packages": 164,
-        "declared_local_packages": 81,
-        "declared_path_packages": 1,
-        "declared_workspace_packages": 80,
-        "required_dependency_edges": 894,
-        "required_external_dependency_edges": 506,
-        "required_external_packages": 124,
-        "required_local_packages": 76,
-        "required_path_packages": 1,
-        "required_workspace_packages": 75
+        "declared_dependency_edges": 1126,
+        "declared_external_dependency_edges": 649,
+        "declared_external_packages": 162,
+        "declared_local_packages": 94,
+        "declared_path_packages": 4,
+        "declared_workspace_packages": 90,
+        "required_dependency_edges": 947,
+        "required_external_dependency_edges": 524,
+        "required_external_packages": 120,
+        "required_local_packages": 86,
+        "required_path_packages": 3,
+        "required_workspace_packages": 83
       },
       "roots": [
         "irohad"
@@ -987,18 +963,18 @@
     "workspace-all-targets": {
       "include_root_dev_dependencies": true,
       "limits": {
-        "declared_dependency_edges": 2106,
-        "declared_external_dependency_edges": 1130,
-        "declared_external_packages": 222,
-        "declared_local_packages": 124,
-        "declared_path_packages": 1,
-        "declared_workspace_packages": 123,
-        "required_dependency_edges": 1944,
-        "required_external_dependency_edges": 1007,
-        "required_external_packages": 186,
-        "required_local_packages": 124,
-        "required_path_packages": 1,
-        "required_workspace_packages": 123
+        "declared_dependency_edges": 2224,
+        "declared_external_dependency_edges": 1156,
+        "declared_external_packages": 201,
+        "declared_local_packages": 143,
+        "declared_path_packages": 4,
+        "declared_workspace_packages": 139,
+        "required_dependency_edges": 2041,
+        "required_external_dependency_edges": 1018,
+        "required_external_packages": 160,
+        "required_local_packages": 142,
+        "required_path_packages": 3,
+        "required_workspace_packages": 139
       },
       "roots": [
         "*"

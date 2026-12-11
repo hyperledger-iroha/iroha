@@ -135,11 +135,11 @@ Types: `Mint<O, D: Identifiable>` and `Burn<O, D: Identifiable>`, boxed as `Mint
 - Asset (Quantity) mint/burn: adjusts balances and definition’s `total_quantity`.
   - Preconditions: `Quantity` value must satisfy `AssetDefinition.spec()`; mint allowed by `mintable`:
     - `Infinitely`: always allowed.
-    - `Once`: allowed exactly once; the first mint flips `mintable` to `Not` and emits `AssetDefinitionEvent::MintabilityChanged`, plus a detailed `AssetDefinitionEvent::MintabilityChangedDetailed { asset_definition, minted_amount, authority }` for auditability.
-    - `Limited(n)`: allows `n` additional mint operations. Each successful mint decrements the counter; when it reaches zero the definition flips to `Not` and emits the same `MintabilityChanged` events as above.
+    - `Once` allows one mint.
+    - `Limited(n)` requires a positive 32-bit unsigned count on every input path, including Norito and JSON. Each successful mint consumes one operation regardless of quantity. Rolling back a transaction restores the count. Burning units preserves the count.
     - `Not`: error `MintabilityError::MintUnmintable`.
   - State changes: creates asset if missing on mint; removes asset entry if balance becomes zero on burn.
-  - Events: `AssetEvent::Added`/`AssetEvent::Removed`, `AssetDefinitionEvent::MintabilityChanged` (when `Once` or `Limited(n)` exhausts its allowance).
+  - An ordinary mint emits `TotalQuantityChanged` followed by `AssetEvent::Added`. The final permitted mint changes the policy to `Not` and appends `AssetDefinitionEvent::MintabilityChangedDetailed` with the definition, minted quantity and authority. A burn emits the supply change and `AssetEvent::Removed`.
   - Errors: `TypeError::AssetNumericSpec(Mismatch)`, `MathError::Overflow`/`NotEnoughQuantity`. Code: `core/.../isi/asset.rs`.
 
 - Trigger repetitions mint/burn: changes `action.repeats` count for a trigger.
@@ -189,6 +189,61 @@ recheck the current permission before source capture and before egress. It grant
 no generic private query, full-block carrier, event-stream, SoraFS publication,
 or write authority. `CanReadAllLedgerData` remains genesis-only and nondelegable.
 
+The governed keyed State profile introduces `CanReadStateRow`. Its exact
+payload is a registry `table` and a lowercase `key_hex` containing bare
+Norito key bytes. A current all-ledger reader may issue or revoke a direct
+account grant. This grant authorizes reading that key's value or absence
+on the signed Global State row proof route; it grants no other row or write
+authority. Activation rejects pre-existing direct grants carrying that name.
+
+A subsequent permission-only change selects `CanReadStateScope` on a keyed
+root. The issuer is a holder of the genesis-only `CanReadAllLedgerData`
+permission. The grant and revoke instructions target the reader account directly.
+Selecting or removing the definition requires an empty account and role
+inventory for that name. Any restriction closes new grants and reads while
+the issuer retains revocation authority. Issuing a new grant also requires an executable
+revocation binding.
+
+The [direct permission schema](runtime/state_scope_grant.schema.json) describes the
+`Grant.Permission.object`. Its payload contains one `scope` object with fields
+`kind` and `value`.
+The value uses the ordinary Norito JSON representation of the type below.
+
+| Kind | Value | Authorized position in the certified cut |
+| --- | --- | --- |
+| `AssetBalances` | `AssetDefinitionId` | `world.assets` for any canonical `AssetId` of that definition, including an absent balance. |
+| `ContractStatePrefix` | `StatePath` | Keys in `world.smart_contract_state` beginning with the specified slash-terminated path of nonempty segments. |
+| `AssetEscrows` | `AssetDefinitionId` | A present `world.asset_escrows` record whose ID matches the requested key and whose asset definition matches the grant. |
+| `IdentifierClaims` | `IdentifierPolicyId` | A present `world.identifier_claims` record whose opaque ID matches the requested key and whose policy matches the grant. |
+| `MultisigRecords` | `AccountId` | Canonical approval-outcome and proposal-terminal-execution keys in `world.smart_contract_state` for that account, across entrypoint and proposal IDs, including absence. |
+
+For example, the payload
+`{"scope":{"kind":"ContractStatePrefix","value":"sc/native/asset_escrow_scope_v1/0011/"}}`
+selects descendants of that exact path. The issuer supplies the selected asset's
+complete ID segment when provisioning a real escrow namespace.
+Absence under an opaque escrow or claim ID needs a direct exact-row grant or
+global authority, since there is no certified record to establish its scope.
+
+`CanPublishContentBundle` has the exact unit (`null`) payload and carries
+authority only on a root whose selection activates its governed Permission
+definition (`content_hosting.md`, "Publishers"). There it is a direct account
+grant: registering a role with it, or granting it to a role, fails with an
+invariant violation for every executor. Only a `CanSetParameters` holder may
+grant or revoke it; a recipient cannot delegate it and may renounce its own
+grant. Any restriction on the definition refuses new grants. A change set that
+activates the definition lapses while any account or role holds a permission
+of that name, and one that retires it lapses while any account or role holds
+it or any content bundle published after genesis remains. A root that has not
+activated it treats the name as the frozen baseline treats any unknown
+permission.
+
+The direct permission table is sparse. An account with no direct grants has no
+`world.account_permissions` row. A first grant creates its row. Revoking its last
+grant deletes the row, so a grant followed by its revocation restores the original
+permission commitment. Fees, events and transaction history retain their own
+commitments. The storage operations report whether the account held the exact
+permission before the operation.
+
 - Grant Permission to Account: adds `Permission` unless already inherent. Events: `AccountEvent::PermissionAdded`. Errors: `Repetition(Grant, Permission)` if duplicate. Code: `core/.../isi/account.rs`.
 - Revoke Permission from Account: removes if present. Events: `AccountEvent::PermissionRemoved`. Errors: `FindError::Permission` if absent. Code: `core/.../isi/account.rs`.
 - Grant Role to Account: inserts `(account, role)` mapping if absent. Events: `AccountEvent::RoleGranted`. Errors: `Repetition(Grant, RoleId)`. Code: `core/.../isi/account.rs`.
@@ -203,7 +258,7 @@ Type: `ExecuteTrigger { trigger: TriggerId, args: Json }`.
 
 ### Upgrade and Log
 - `Upgrade { executor }`: migrates the executor using provided `Executor` bytecode, updates executor and its data model, emits `ExecutorEvent::Upgraded`. Errors: wrapped as `InvalidParameterError::SmartContract` on migration failure. Code: `core/.../isi/world.rs`.
-- `Log { level, msg }`: emits a node log with the given level; no state changes. Code: `core/.../isi/world.rs`.
+- An ordinary `Log { level, msg }` emits a node log at the requested level and preserves ledger state. The reserved retail-fee assessment marker has a transaction-local effect. It must be a canonical TRACE marker matching the pending assessment in authenticated deferred multisig execution. Acceptance consumes the pending marker before emitting the log. A malformed marker, an unmatched assessment, or a second consumption fails the instruction. [Execution rule](../crates/iroha_core/src/retail_fee.rs) and [Lean model](../formal/lean/Iroha/Isi/Kernel.lean).
 
 ### Error Model
 Common envelope: `InstructionExecutionError` with variants for evaluation errors, query failures, conversions, entity not found, repetition, mintability, math, invalid parameter, and invariant violation. Enumerations and helpers are in `crates/iroha_data_model/src/isi/mod.rs` under `pub mod error`.

@@ -925,11 +925,11 @@ impl StreamingHandle {
         }
         Ok(())
     }
-    /// Builder-style variant of [`apply_codec_config`].
+    /// Builder-style variant of [`Self::apply_codec_config`].
     ///
     /// # Errors
     ///
-    /// Propagates errors emitted by [`apply_codec_config`].
+    /// Propagates errors emitted by [`Self::apply_codec_config`].
     pub fn with_codec_config(
         mut self,
         config: &actual::StreamingCodec,
@@ -3491,8 +3491,8 @@ mod tests {
     }
     #[test]
     fn publisher_viewer_gck_roundtrip() {
-        let publisher_keys = checked_random_keypair();
-        let viewer_keys = checked_random_keypair();
+        let publisher_keys = checked_random_ed25519_keypair();
+        let viewer_keys = checked_random_ed25519_keypair();
         let publisher_peer = make_peer(&publisher_keys, 12001);
         let viewer_peer = make_peer(&viewer_keys, 12002);
         let session_id = hash_with(0x11);

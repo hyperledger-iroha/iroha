@@ -379,6 +379,7 @@ fn readiness_preserves_unavailable_authority_and_original_pool_refusals() {
     use iroha_sccp::api::SccpGovernanceReadinessV1;
     let mut state = blank_state();
     state.gov.rules_committee_size = 19;
+    state.gov.citizenship_bond_amount = 5_u64.into();
     let mut block = state.block(header(40));
     let mut stx = block.transaction();
     let pool = AllocationBudget::new(4096);
@@ -390,7 +391,7 @@ fn readiness_preserves_unavailable_authority_and_original_pool_refusals() {
     ));
     drop(held);
     let ready = readiness(&stx, &stx.gov, &pool, control(&stop)).unwrap();
-    assert_eq!(ready.data().eligible_citizens, None);
+    assert_eq!(ready.data().eligible_citizens, Some(0));
     assert_eq!(ready.data().attempt_latency_ms, None);
     assert_eq!(ready.data().body_sizes.rules_committee, 19);
     assert_eq!(
@@ -417,7 +418,15 @@ fn readiness_preserves_unavailable_authority_and_original_pool_refusals() {
     stx.world
         .global_beacon_active_session
         .insert(crate::state::GLOBAL_THRESHOLD_BEACON_SINGLETON_KEY, [7; 32]);
+    for (index, bond) in [(1, 4_u64), (2, 5), (3, 6)] {
+        let owner = authority(index);
+        stx.world.citizens.insert(
+            owner.clone(),
+            crate::state::CitizenshipRecord::new(owner, bond.into(), 1),
+        );
+    }
     let missing = readiness(&stx, &stx.gov, &pool, control(&stop)).unwrap();
+    assert_eq!(missing.data().eligible_citizens, Some(2));
     assert_eq!(missing.data().active_beacon_session, Some([7; 32]));
     assert!(!missing.data().beacon_matches_current_roster);
     drop(missing);

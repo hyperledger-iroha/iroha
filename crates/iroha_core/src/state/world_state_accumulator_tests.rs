@@ -21,6 +21,86 @@ fn sample(index: u8) -> [u8; LANE_BYTES] {
     )
 }
 
+#[test]
+fn ironwood_partial_storage_composition_is_refused_by_cold_capture() {
+    use iroha_data_model::runtime::definition::DefinitionDescriptorV1;
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let successor = catalog.ironwood.as_ref().unwrap();
+    for (field, replacement) in &successor.world_storage {
+        let mut partial = catalog.baseline.clone();
+        partial.bindings.clear();
+        partial.active.retain(|id| {
+            !matches!(
+                catalog.definitions[id],
+                DefinitionDescriptorV1::Implementation(_) | DefinitionDescriptorV1::Interface(_)
+            )
+        });
+        partial
+            .installed_storage
+            .retain(|id| *id != catalog.world_storage[field]);
+        partial.installed_storage.push(*replacement);
+        partial.installed_storage.sort_unstable();
+        partial.check_closure(&catalog.definitions).unwrap();
+        let mut world = World::default();
+        world.runtime_selection = mv::cell::Cell::new(partial);
+        let error = WorldStateAccumulator::capture(&world.block()).unwrap_err();
+        assert!(
+            error.to_string().contains("complete successor"),
+            "{field}: {error}"
+        );
+    }
+}
+
+#[test]
+fn ironwood_cutover_preserves_nonempty_predecessor_bytes_and_both_root_rules() {
+    use iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1;
+    use iroha_data_model::privacy::{PrivacyProtocolPolicyV1, PrivacyRuntimeProtocolIdV1};
+    let mut world = World::default();
+    let protocol = PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1;
+    let key = PrivacyProtocolPolicyKeyV1::new(protocol);
+    let policy = PrivacyProtocolPolicyV1::canonical_default_v1(protocol);
+    world.privacy_protocol_policies.insert(key, policy.clone());
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let successor = catalog.ironwood.as_ref().unwrap();
+    let mut block = world.block();
+    let before = WorldStateAccumulator::capture(&block).unwrap();
+    let old_root = before.root(&catalog.baseline).unwrap();
+    for id in &successor.definitions {
+        block
+            .runtime_definitions
+            .insert(*id, catalog.definitions[id].clone());
+    }
+    *block.runtime_selection.get_mut() = successor.selection.clone();
+    assert_eq!(
+        norito::encode_canonical(block.privacy_protocol_policies.get(&key).unwrap()).unwrap(),
+        norito::encode_canonical(&policy).unwrap()
+    );
+    let after = before.apply_block(&block).unwrap();
+    assert_eq!(after, WorldStateAccumulator::capture(&block).unwrap());
+    assert_eq!(
+        old_root,
+        WorldStateAccumulator::capture_predecessor(&block)
+            .unwrap()
+            .root(&catalog.baseline)
+            .unwrap()
+    );
+    assert_ne!(old_root, after.root(&successor.selection).unwrap());
+    assert!(
+        crate::runtime::ironwood::validate_cutover(
+            &successor.selection,
+            &catalog.baseline,
+            &catalog.definitions
+        )
+        .is_err()
+    );
+    let mut duplicate = successor.selection.clone();
+    duplicate
+        .installed_storage
+        .push(catalog.world_storage["world.privacy_protocol_policies"]);
+    duplicate.installed_storage.sort_unstable();
+    assert!(installed_slots(field_index().as_ref().unwrap(), &duplicate).is_err());
+}
+
 /// Independent restatement of the documented element formula and lane arithmetic.
 fn documented_sum(entries: &[(Hash, Option<Hash>, Hash)]) -> [u16; LANES] {
     let mut lanes = [0_u16; LANES];
@@ -605,6 +685,11 @@ fn derived_index_changes_do_not_create_independent_world_authority() {
         ),
         (),
     );
+    let bundle = Hash::new(b"derived lock owner");
+    block.private_settlement_lock_counts.insert(bundle, 19);
+    block
+        .private_settlement_lock_expiries
+        .insert((10, bundle), ());
     let current = WorldStateAccumulator::capture(&block).unwrap();
     assert_eq!(current.baseline_root(), parent.baseline_root());
     assert_eq!(
@@ -1001,4 +1086,208 @@ fn selection_schema_folds_its_profile_and_installed_storage() {
             .to_le_bytes(),
     ]);
     assert_eq!(selection_schema(&selection).unwrap(), reference);
+}
+
+#[test]
+fn ironwood_accumulator_uses_process_wide_storage_validation_cache() {
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let mut selection = catalog.ironwood.as_ref().unwrap().selection.clone();
+    // A distinct, closure-valid identity avoids relying on other tests' cache entries.
+    selection.completion_closures =
+        vec![iroha_data_model::runtime::definition::CompletionClosureV1 {
+            obligation: Hash::new(b"ironwood-accumulator-global-cache-selection").into(),
+            definitions: vec![selection.services_profile],
+        }];
+    selection.check_closure(&catalog.definitions).unwrap();
+    let before = crate::runtime::ironwood::STORAGE_VALIDATION_MISSES.with(|v| v.get());
+    let index = field_index().as_ref().unwrap();
+    for _ in 0..3 {
+        installed_slots(index, &selection).unwrap();
+    }
+    let after = crate::runtime::ironwood::STORAGE_VALIDATION_MISSES.with(|v| v.get());
+    assert_eq!(
+        after - before,
+        1,
+        "all accumulator passes use the real global cache"
+    );
+}
+
+#[test]
+fn sorafs_authority_storage_preserves_old_root_and_binds_every_selected_table() {
+    use crate::smartcontracts::isi::sorafs_authority::{
+        SorafsAuthorityHeadV1, SorafsAuthorityLeaseV1, SorafsAuthorityProposalRecordV1,
+    };
+    use iroha_data_model::{
+        governance::types::{GovernanceAttemptId, GovernanceCertificateId},
+        isi::sorafs_authority::{
+            SorafsAuthorityActionV1, SorafsAuthorityProposalV1, SorafsAuthorityTermGridV1,
+            SorafsOperatingAuthorityV1,
+        },
+        runtime::lifecycle::RootScopeV1,
+    };
+    let world = World::default();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let mut block = world.block();
+    let before = WorldStateAccumulator::capture(&block).unwrap();
+    let old_root = before.root(&catalog.baseline).unwrap();
+    let proposal = SorafsAuthorityProposalV1 {
+        grid: SorafsAuthorityTermGridV1 {
+            epoch_length_blocks: 100,
+        },
+        term: 1,
+        network: iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed([0x71; 32])),
+        ),
+        root: RootScopeV1::Universal,
+        account: iroha_test_samples::ALICE_ID.clone(),
+        authority: SorafsOperatingAuthorityV1::SetReservePolicy,
+        action: SorafsAuthorityActionV1::Grant,
+        expected_revision: 0,
+        completion_policy: None,
+    };
+    // Canonical storage rows exercise commitment ownership only. The fabricated
+    // receipt identifiers here never authorize execution or satisfy restore.
+    let content = proposal.proposal_content_id();
+    let record = SorafsAuthorityProposalRecordV1 {
+        proposer: proposal.account.clone(),
+        proposal: proposal.clone(),
+        created_height: 1,
+        status: crate::state::GovernanceProposalStatus::Proposed,
+        deadline_closure: None,
+    };
+    let head = SorafsAuthorityHeadV1 {
+        plan_id: proposal.plan_id(),
+        term: 1,
+        expires_at_height: 12_801,
+        authority: proposal.authority,
+        account: proposal.account.clone(),
+        revision: 2,
+        granted: false,
+        proposal_content_id: content,
+        governance_attempt_id: GovernanceAttemptId::derive_v1(content, 0),
+        certificate_id: GovernanceCertificateId::new([0x71; 32]),
+        enacted_at_height: 1,
+    };
+    let lease = SorafsAuthorityLeaseV1 {
+        plan: proposal.clone(),
+        grant_approval: None,
+        terminal_approval: None,
+        activation: None,
+        completion: None,
+        start_processed: false,
+    };
+    let fields = [
+        "world.sorafs_authority_proposals",
+        "world.sorafs_authority_heads",
+        "world.sorafs_authority_leases",
+    ];
+    let index = field_index().as_ref().unwrap();
+    let old_slots = installed_slots(index, &catalog.baseline).unwrap();
+    for field in fields {
+        assert!(!old_slots[index.ids.binary_search(&field).unwrap()]);
+    }
+    let published = crate::runtime::change_set::PublishedDefinitions(&block.runtime_definitions);
+    let change = catalog
+        .activation(
+            crate::runtime::catalog::additions::SORAFS_AUTHORITY.module,
+            block.runtime_selection.get(),
+            &published,
+            proposal.network,
+            1,
+            [0x71; 32],
+        )
+        .unwrap();
+    let applied = change
+        .apply(block.runtime_selection.get(), &published)
+        .unwrap();
+    for (id, descriptor) in applied.published {
+        block.runtime_definitions.insert(id, descriptor);
+    }
+    *block.runtime_selection.get_mut() = applied.selection;
+    let selected_slots = installed_slots(index, block.runtime_selection.get()).unwrap();
+    for field in fields {
+        assert!(selected_slots[index.ids.binary_search(&field).unwrap()]);
+    }
+    let selected_empty = WorldStateAccumulator::capture(&block).unwrap();
+    for (which, field) in fields.iter().enumerate() {
+        let key = [0x71; 32];
+        match which {
+            0 => {
+                block.sorafs_authority_proposals.insert(key, record.clone());
+            }
+            1 => {
+                block.sorafs_authority_heads.insert(key, head.clone());
+            }
+            2 => {
+                block.sorafs_authority_leases.insert(key, lease.clone());
+            }
+            _ => unreachable!(),
+        }
+        let after = before.apply_block(&block).unwrap();
+        assert_eq!(after, WorldStateAccumulator::capture(&block).unwrap());
+        assert_ne!(after, selected_empty, "selected {field} is committed");
+        assert_eq!(
+            old_root,
+            WorldStateAccumulator::capture_predecessor(&block)
+                .unwrap()
+                .root(&catalog.baseline)
+                .unwrap()
+        );
+        match which {
+            0 => {
+                block.sorafs_authority_proposals.remove(key);
+            }
+            1 => {
+                block.sorafs_authority_heads.remove(key);
+            }
+            2 => {
+                block.sorafs_authority_leases.remove(key);
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(selected_empty, before.apply_block(&block).unwrap());
+    assert_eq!(old_root, before.root(&catalog.baseline).unwrap());
+}
+
+#[test]
+fn drained_storage_leaves_the_commitment_and_populated_storage_cannot() {
+    let world = World::default();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let table = catalog.world_storage["world.viral_bonus_paid"];
+    let cell = catalog.world_storage["world.soracloud_sequence_watermark"];
+    let mut block = world.block();
+    let before = WorldStateAccumulator::capture(&block).unwrap();
+    // A migration drained the table in earlier blocks; this block retires it and the cell.
+    let mut successor = catalog.baseline.clone();
+    successor
+        .installed_storage
+        .retain(|storage| *storage != table && *storage != cell);
+    *block.runtime_selection.get_mut() = successor.clone();
+    let retired = before.apply_block(&block).unwrap();
+    assert_eq!(
+        retired,
+        WorldStateAccumulator::capture(&block).unwrap(),
+        "the incremental commitment equals a cold capture without the retired fields"
+    );
+    assert_ne!(
+        retired.root(&successor).unwrap(),
+        before.root(&catalog.baseline).unwrap()
+    );
+
+    // A table that still holds a row, or changes in the retiring block, is not retired.
+    block
+        .viral_bonus_paid
+        .insert(Hash::prehashed([0x31; 32]), true);
+    let error = before.apply_block(&block).unwrap_err();
+    assert!(
+        error.contains("is retired while it holds or changes entries"),
+        "{error}"
+    );
+    block.viral_bonus_paid.remove(Hash::prehashed([0x31; 32]));
+    let error = before.apply_block(&block).unwrap_err();
+    assert!(
+        error.contains("is retired while it holds or changes entries"),
+        "a row removed in the retiring block still changes the field: {error}"
+    );
 }

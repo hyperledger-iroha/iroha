@@ -211,7 +211,11 @@ pub fn ensure_instruction_scope(
 ) -> Result<(), ValidationFail> {
     let scope = execution_root_scope(state)?;
     let SumeragiRootScope::Dataspace { dataspace_id, .. } = scope else {
-        return Ok(());
+        // Global roots refuse only work scoped to a dataspace retired from parent execution.
+        return crate::state::dataspace_retirement::ensure_instruction_outside_retired_dataspaces(
+            instruction,
+            state,
+        );
     };
     if state.current_dataspace_id != Some(dataspace_id)
         || state.world.current_dataspace_id != Some(dataspace_id)
@@ -243,6 +247,9 @@ fn ensure_private_instruction(
         return Err(denied(
             "AMX coordinator requires the authenticated global root",
         ));
+    }
+    if let Some(result) = crate::runtime::child_admin::review_scope(instruction, state) {
+        return result;
     }
     let bootstrap = state.genesis_execution_scope.is_some();
     if !bootstrap
@@ -283,7 +290,10 @@ fn ensure_private_instruction(
         // bootstrap initializes its own alias registry, never a foreign dataspace or parent registry.
         return Ok(());
     }
-    let multisig = match MultisigInstructionBox::try_from(instruction) {
+    let multisig = match crate::runtime::ironwood::admission::multisig_instruction(
+        instruction,
+        state.world.runtime_selection.get(),
+    ) {
         Ok(multisig) => Some(multisig),
         Err(error) => {
             match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
@@ -322,7 +332,10 @@ fn ensure_private_instruction(
         }
         return Ok(());
     }
-    if target.dataspace == Some(dataspace) || is_reviewed_root_local_instruction(instruction) {
+    if target.dataspace == Some(dataspace)
+        || is_reviewed_root_local_instruction(instruction)
+        || is_selected_root_history_instruction(instruction, state)
+    {
         return Ok(());
     }
     // TODO: Extend this typed private-root profile only with an explicit scope owner
@@ -396,6 +409,28 @@ fn is_reviewed_root_local_instruction(instruction: &InstructionBox) -> bool {
             any.downcast_ref::<iroha_data_model::isi::UnregisterBox>(),
             Some(iroha_data_model::isi::UnregisterBox::Role(_))
         ))
+}
+
+/// A startup floor and a permanent retirement receipt are the executing root's own history:
+/// their instructions name no data space, so routing resolves no target for them. A private root
+/// owns each once its committed selection installs the State it writes, the lifecycle boundaries
+/// for a floor and the retirement producer for a receipt; until then it refuses them as before.
+/// This classifies scope only. A floor still needs the statement of every current validator of
+/// this root over its own network and committed block, and a receipt its governed exclusion,
+/// drained dependants and effective floor.
+fn is_selected_root_history_instruction(
+    instruction: &InstructionBox,
+    state: &StateTransaction<'_, '_>,
+) -> bool {
+    use iroha_data_model::isi::{
+        runtime_boundary::RaiseRuntimeStartupFloorV1, runtime_retirement::RetireRuntimeDefinitionV1,
+    };
+    let any = instruction.as_any();
+    let selection = state.world.runtime_selection.get();
+    (any.is::<RaiseRuntimeStartupFloorV1>()
+        && crate::runtime::migration::lifecycle_installed(selection))
+        || (any.is::<RetireRuntimeDefinitionV1>()
+            && crate::runtime::retirement::service_enabled(selection).unwrap_or(false))
 }
 
 fn denied(message: &'static str) -> ValidationFail {

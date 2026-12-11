@@ -290,7 +290,21 @@ fn transaction_account_context_matrix_preserves_wire_and_all_envelope_paths() {
                 &[0x51; 32],
             )
             .unwrap();
-        let external = external.build_with_signature(&ordinary.signature).unwrap();
+        let mut foreign_key = external.clone();
+        let external = external
+            .build_with_signature(&ordinary.signature, &ordinary.public_key)
+            .unwrap();
+        // The key must control the authority before the signature is checked.
+        let other = PublicKey::from(parse_private_key(&[0x52; 32]).unwrap());
+        let (_, other_key) = other.to_bytes();
+        let Err(refused) = foreign_key.build_with_signature(&ordinary.signature, other_key) else {
+            panic!("a key that does not control the authority is refused");
+        };
+        assert!(
+            refused
+                .to_string()
+                .contains("public_key does not control the transaction authority")
+        );
         assert_eq!(ordinary.authority, context_account(0x51, prefix));
         assert_eq!(
             ordinary.signed_transaction_versioned,

@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn wide_payload_construction_and_loading_share_the_complete_address_range() {
         let width = ivm_abi::call::MAX_CALL_WORDS_V1;
-        let payload_type = Type::Tuple(vec![Type::Bool; width]);
+        let payload_type = Type::Tuple(vec![Type::Bool; width].into());
         for sum_type in [
             Type::Option(Box::new(payload_type.clone())),
             Type::Result(

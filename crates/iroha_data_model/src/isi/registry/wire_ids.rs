@@ -24,7 +24,11 @@ pub(super) struct BuiltInWireId {
     /// baseline instruction.
     #[cfg(test)]
     pub(super) layout: fn() -> String,
+    #[cfg(test)]
+    pub(super) static_frame_identity: fn() -> Option<&'static str>,
     register: Registrar,
+    validate: fn(&[u8], norito::core::EncodeWorkLimits) -> Result<(), norito::Error>,
+    decode: fn(&[u8]) -> Result<InstructionBox, norito::Error>,
 }
 macro_rules! built_in_wire_id_with_scope {
     ($ty:ty => $wire_id:literal, governance_only = $governance_only:literal, tolerant = $tolerant:literal, register = $register:expr) => {
@@ -40,7 +44,11 @@ macro_rules! built_in_wire_id_with_scope {
             tolerant: $tolerant,
             #[cfg(test)]
             layout: super::payload_layout::<$ty>,
+            #[cfg(test)]
+            static_frame_identity: <$ty as norito::NoritoSchema>::static_frame_name,
             register: $register,
+            validate: crate::isi::validate_instruction_frame_for_lifecycle::<$ty>,
+            decode: crate::isi::decode_instruction_frame_for_lifecycle::<$ty>,
         }
     };
 }
@@ -54,7 +62,7 @@ macro_rules! built_in_wire_id_with_scope {
     not(test),
     allow(
         unused_macro_rules,
-        reason = "no instruction is added after the frozen baseline yet; the first addition uses the tolerant forms"
+        reason = "each form serves the payload shape of a future registration; the slice-tolerant form has no user yet"
     )
 )]
 macro_rules! built_in_wire_id {
@@ -111,8 +119,13 @@ macro_rules! governance_wire_id {
 }
 /// Complete canonical wire-ID inventory for built-in instructions.
 pub(super) const ALL: &[BuiltInWireId] = &[
+    built_in_wire_id!(crate::isi::sorafs_authority::ProposeSorafsAuthorityGovernanceV1 => "iroha.sorafs.authority.propose.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::sorafs_authority::CreateSorafsAuthorityParliamentAttemptV1 => "iroha.sorafs.authority.attempt.create.v1", register, tolerant),
     built_in_wire_id!(RegisterBox => "iroha.register"),
     built_in_wire_id!(crate::isi::register_dataspace_asset_definition::RegisterDataspaceAssetDefinition => "iroha.asset_definition.dataspace.register.v1"),
+    built_in_wire_id!(crate::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1 => "iroha.kagemusha.spartan.programs.install.v1", tolerant),
+    built_in_wire_id!(crate::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1 => "iroha.kagemusha.spartan.activate.v1", tolerant),
+    built_in_wire_id!(crate::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1 => "iroha.kagemusha.spartan.unload.v1", tolerant),
     built_in_wire_id!(crate::isi::kagemusha_wallet::KagemushaWalletLedgerV1 => "iroha.kagemusha.wallet.ledger.v1", register),
     built_in_wire_id!(UnregisterBox => "iroha.unregister"),
     built_in_wire_id!(MintBox => "iroha.mint"),
@@ -137,12 +150,44 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(asset_fi_context::AssertAssetFiTransferReceiptV1 => "iroha.asset.fi.transfer_receipt.assert.v1"),
     built_in_wire_id!(retail_daily_limit::BindRetailIdentityV1 => "iroha.asset.retail_day.identity.bind.v1"),
     built_in_wire_id!(retail_daily_limit::RetailMonetaryMovementV1 => "iroha.asset.retail_day.monetary_movement.v1"),
-    built_in_wire_id!(crate::isi::game_partition::InstallGamePartitionV1 => "iroha.game_partition.install.v1", register),
-    built_in_wire_id!(crate::isi::game_partition::RegisterGamePartitionPeerV1 => "iroha.game_partition.register_peer.v1", register),
-    built_in_wire_id!(crate::isi::game_partition::SeedGameUnitV1 => "iroha.game_partition.seed.v1", register),
-    built_in_wire_id!(crate::isi::game_partition::AdvanceGameUnitV1 => "iroha.game_partition.advance.v1", register),
-    built_in_wire_id!(crate::isi::game_partition::ExportGameUnitV1 => "iroha.game_partition.export.v1", register),
-    built_in_wire_id!(crate::isi::game_partition::ImportGameUnitV1 => "iroha.game_partition.import.v1", register),
+    // Added after the frozen baseline by the `iroha.game_partition.v1` addition.
+    built_in_wire_id!(crate::isi::game_partition::InstallGamePartitionV1 => "iroha.game_partition.install.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::RegisterGamePartitionPeerV1 => "iroha.game_partition.register_peer.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::SeedGameUnitV1 => "iroha.game_partition.seed.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::AdvanceGameUnitV1 => "iroha.game_partition.advance.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::ExportGameUnitV1 => "iroha.game_partition.export.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::ImportGameUnitV1 => "iroha.game_partition.import.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::ReserveGameUnitImportV1 => "iroha.game_partition.reserve_import.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::RequestGameUnitExportV1 => "iroha.game_partition.request_export.v1", register, tolerant),
+    built_in_wire_id!(crate::ivm_c10::RegisterSmartContractCodeC10V1 => "iroha.smart_contract.code.c10.register.v1", register, tolerant),
+    built_in_wire_id!(crate::ivm_c10::RegisterTriggerC10V1 => "iroha.trigger.c10.register.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::runtime_retirement::RetireRuntimeDefinitionV1 => "iroha.runtime.retirement.finalize.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::ExportReservedGameUnitV1 => "iroha.game_partition.export_reserved.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::ImportReservedGameUnitV1 => "iroha.game_partition.import_reserved.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::AcknowledgeGameUnitImportV1 => "iroha.game_partition.acknowledge_import.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::CancelGameUnitExportRequestV1 => "iroha.game_partition.cancel_export_request.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::game_partition::CancelReservedGameUnitImportV1 => "iroha.game_partition.cancel_import_reservation.v1", register, tolerant),
+    // Added after the frozen baseline by the `iroha.account.signing_key.v1` addition.
+    built_in_wire_id!(crate::isi::account_signing_key::SetAccountSigningKeyV1 => "iroha.account.signing_key.set.v1", register, tolerant),
+    // Added after the frozen baseline by the `iroha.private_swap.v1` addition.
+    built_in_wire_id!(crate::isi::private_swap::RegisterPrivateSwapPoolV1 => "iroha.private_swap.register_pool.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::private_swap::UpdatePrivateSwapPoolV1 => "iroha.private_swap.update_pool.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::private_swap::RegisterPricedSettlementPrepareV1 => "iroha.private_swap.register_priced_prepare.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::private_swap::RecordPricedSettlementCommitV1 => "iroha.private_swap.record_priced_commit.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::private_swap::ReleaseExpiredPricedSettlementV1 => "iroha.private_swap.release_expired.v1", register, tolerant),
+    // Added after the frozen baseline by the `iroha.governance.parliament.anonymous.v1` addition.
+    built_in_wire_id!(crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1 => "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1", register, tolerant),
+    built_in_wire_id!(crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1 => "iroha.governance.parliament.anonymous.attempt.create.v1", register, tolerant),
+    built_in_wire_id!(crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1 => "iroha.governance.parliament.anonymous.transition.submit.v1", register, tolerant),
+    built_in_wire_id!(crate::governance::anonymous_ballot::RegisterParliamentCredentialV1 => "iroha.governance.parliament.credential.register.v1", register, tolerant),
+    // Added after the frozen baseline by the `iroha.runtime.lifecycle.v1` addition.
+    built_in_wire_id!(crate::isi::runtime_obligation::RegisterContractRuntimeObligationV1 => "iroha.runtime.obligation.contract.register.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::runtime_obligation::RegisterRuntimeObligationV1 => "iroha.runtime.obligation.register.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::runtime_obligation::CompleteRuntimeObligationV1 => "iroha.runtime.obligation.complete.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::runtime_deferred::RegisterCurrentBindingTriggerV1 => "iroha.runtime.consent.trigger.current.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::runtime_deferred::ProposeCurrentBindingMultisigV1 => "iroha.runtime.consent.multisig.current.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1 => "iroha.runtime.boundary.anchor.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::runtime_boundary::RaiseRuntimeStartupFloorV1 => "iroha.runtime.boundary.floor.v1", register, tolerant),
     built_in_wire_id!(crate::isi::sumeragi_amx::RegisterAmxDataspaceV1 => "iroha.sumeragi.amx.register_dataspace.v1", register),
     built_in_wire_id!(crate::isi::private_dataspace::RegisterPrivateDataspace => "iroha.private_dataspace.register.v1", register),
     built_in_wire_id!(crate::isi::private_dataspace::AnchorPrivateDataspace => "iroha.private_dataspace.anchor.v1", register),
@@ -303,6 +348,14 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(consensus_keys::RotateConsensusKey => "consensus::RotateConsensusKey"),
     built_in_wire_id!(consensus_keys::DisableConsensusKey => "consensus::DisableConsensusKey"),
     built_in_wire_id!(consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 => "iroha.consensus.threshold-key-lifecycle.apply.v1"),
+    built_in_wire_id!(crate::isi::sorafs_repair::ApplySorafsRepairV1 => "iroha.sorafs.bootstrap.repair.apply.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::taira_activation::ScheduleTairaTimeIronwoodV1 => "iroha.runtime.taira_time_ironwood.schedule.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1 => "iroha.runtime.taira_keyed_state.schedule.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::taira_read_scope::ScheduleTairaReadScopeV1 => "iroha.runtime.taira_read_scope.schedule.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1 => "iroha.runtime.taira_parliament_bootstrap.schedule.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1 => "iroha.runtime.child_admin.authorize.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::child_runtime::AttestChildRuntimeSupportV1 => "iroha.runtime.child_admin.attest.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1 => "iroha.runtime.generic_carrier.stage_artifact.v1", register, tolerant),
     built_in_wire_id!(endorsement::RegisterDomainCommittee => "nexus::RegisterDomainCommittee"),
     built_in_wire_id!(endorsement::SetDomainEndorsementPolicy => "nexus::SetDomainEndorsementPolicy"),
     built_in_wire_id!(endorsement::SubmitDomainEndorsement => "nexus::SubmitDomainEndorsement"),
@@ -445,6 +498,9 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(privacy::SchedulePrivacyProtocolLimitsUpdateV1 => "iroha.privacy.schedule_protocol_limits_update.v1"),
     built_in_wire_id!(privacy::PublishPrivacyRootV1 => "iroha.privacy.publish_root.v1"),
     built_in_wire_id!(privacy::BootstrapPrivacyOrchardPoolV1 => "iroha.privacy.bootstrap_orchard_pool.v1"),
+    built_in_wire_id!(privacy::BootstrapPrivacyIronwoodPoolV1 => "iroha.privacy.bootstrap_ironwood_pool.v1", tolerant),
+    built_in_wire_id!(privacy::SubmitPrivacyIronwoodProofV1 => "iroha.privacy.submit_ironwood_proof.v1", tolerant),
+    built_in_wire_id!(privacy::SchedulePrivacyIronwoodLimitsUpdateV1 => "iroha.privacy.schedule_ironwood_limits_update.v1", tolerant),
     built_in_wire_id!(privacy::BootstrapPrivacyProofManagedPoolV1 => "iroha.privacy.bootstrap_proof_managed_pool.v1"),
     built_in_wire_id!(privacy::BootstrapPrivacyPgcAccountsV1 => "iroha.privacy.bootstrap_pgc_accounts.v1"),
     built_in_wire_id!(privacy::BootstrapPrivacyZkAmsRegistryV1 => "iroha.privacy.bootstrap_zk_ams_registry.v1"),
@@ -589,20 +645,57 @@ mod tests {
     }
 
     #[test]
-    fn the_baseline_inventory_is_strict_and_well_formed() {
-        // Every current entry belongs to the frozen baseline; a later addition registers
-        // tolerantly. Every wire ID satisfies the envelope wire-ID rule, so the release-independent
-        // framing check never refuses a registered instruction.
+    fn the_inventory_registers_as_declared_and_is_well_formed() {
+        // A baseline entry registers strictly and an addition's entry tolerantly
+        // (`instruction_wire_ids_match_v1_golden_inventory_hash` names the additions). Every wire
+        // ID satisfies the envelope wire-ID rule, so the release-independent framing check never
+        // refuses a registered instruction.
         let registry = register_all();
         for entry in ALL {
-            assert!(!entry.tolerant, "{}", entry.wire_id);
-            assert!(!registry.is_tolerant(entry.wire_id), "{}", entry.wire_id);
+            assert_eq!(
+                registry.is_tolerant(entry.wire_id),
+                entry.tolerant,
+                "{}",
+                entry.wire_id
+            );
             assert!(
                 crate::isi::is_well_formed_wire_id(entry.wire_id),
                 "{}",
                 entry.wire_id
             );
         }
-        assert!(super::super::built_in_instruction_schemas().all(|schema| !schema.tolerant));
+        assert!(
+            super::super::built_in_instruction_schemas()
+                .zip(ALL)
+                .all(|(schema, entry)| schema.tolerant == entry.tolerant)
+        );
     }
+}
+
+/// Static dispatch for transient lifecycle validation; no lazy HashMap allocation.
+pub(super) fn validate_lifecycle_frame(
+    wire_id: &str,
+    frame: &[u8],
+    limits: norito::core::EncodeWorkLimits,
+) -> Result<(), norito::Error> {
+    let entry =
+        ALL.iter()
+            .find(|entry| entry.wire_id == wire_id)
+            .ok_or(norito::Error::InvalidValue {
+                context: "instruction wire identifier",
+            })?;
+    (entry.validate)(frame, limits)
+}
+
+pub(super) fn decode_lifecycle_frame(
+    wire_id: &str,
+    frame: &[u8],
+) -> Result<InstructionBox, norito::Error> {
+    let entry =
+        ALL.iter()
+            .find(|entry| entry.wire_id == wire_id)
+            .ok_or(norito::Error::InvalidValue {
+                context: "instruction wire identifier",
+            })?;
+    (entry.decode)(frame)
 }

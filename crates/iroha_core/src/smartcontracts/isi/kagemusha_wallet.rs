@@ -1,7 +1,9 @@
 //! KAGEMUSHA's closed instruction boundary. Foreign callers never supply a proof verdict.
 //! All ledger effects use the original WSV transaction and canonical asset movement owner.
 use super::*;
-use crate::kagemusha_wallet_v1::{self as wallet, NativePackageVerifier, wsv::WsvLedger};
+use crate::kagemusha_wallet_v1::{
+    self as wallet, NativePackageVerifier, SuffixUnloadVerifier, suffix::StageId, wsv::WsvLedger,
+};
 use iroha_data_model::{
     block::consensus::SumeragiRootScope,
     isi::kagemusha_wallet::{KagemushaWalletLedgerActionV1 as Action, KagemushaWalletLedgerV1},
@@ -24,6 +26,142 @@ where
     }
     norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(max))
         .map_err(|_| wallet::Error::Binding)
+}
+
+/// The governed successor preserves every original action and fixes verifier selection
+/// for schemes whose reserve already chose the new proof family.
+pub(crate) fn dispatch_spartan_ledger(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    let original = instruction
+        .as_any()
+        .downcast_ref::<KagemushaWalletLedgerV1>()?;
+    if matches!(
+        original.action,
+        Action::InstallVerifierPack { .. } | Action::Activate(_) | Action::Unload(_)
+    ) && state
+        .world
+        .kagemusha_spartan_programs
+        .get(&original.scheme)
+        .is_some()
+    {
+        return Some(Err(error(wallet::Error::Conflict)));
+    }
+    if matches!(original.action, Action::IssueLoad { .. })
+        && state
+            .world
+            .kagemusha_spartan_programs
+            .get(&original.scheme)
+            .is_some()
+        && !wallet::spartan::redemption_available(&*state.world)
+    {
+        return Some(Err(error(wallet::Error::Lifecycle)));
+    }
+    Some(original.clone().execute(authority, state))
+}
+
+fn spartan_result(
+    result: wallet::Result<()>,
+    state: &StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    match result {
+        Err(wallet::Error::ArtifactsUnavailable) => {
+            Err(state.world.attempt_error_to_instruction_error(
+                crate::execution_attempt::ExecutionAttemptError::Deferred(
+                    ivm::error::ExecutionDeferral::VerifierArtifactsUnavailable.into(),
+                ),
+            ))
+        }
+        other => other.map_err(error),
+    }
+}
+
+pub(super) trait SpartanDispatch {
+    fn execute_spartan(
+        &self,
+        authority: &AccountId,
+        state: &mut StateTransaction<'_, '_>,
+    ) -> wallet::Result<()>;
+}
+
+pub(super) fn dispatch_spartan<T: SpartanDispatch + 'static>(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    let original = instruction.as_any().downcast_ref::<T>()?;
+    let result = original.execute_spartan(authority, state);
+    Some(spartan_result(result, state))
+}
+
+impl SpartanDispatch
+    for iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1
+{
+    fn execute_spartan(
+        &self,
+        authority: &AccountId,
+        state: &mut StateTransaction<'_, '_>,
+    ) -> wallet::Result<()> {
+        wallet::spartan::install(state, authority, self)
+    }
+}
+impl SpartanDispatch
+    for iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1
+{
+    fn execute_spartan(
+        &self,
+        authority: &AccountId,
+        state: &mut StateTransaction<'_, '_>,
+    ) -> wallet::Result<()> {
+        wallet::spartan::unload(state, authority, self).map(|_| ())
+    }
+}
+
+impl Execute
+    for iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1
+{
+    fn execute(
+        self,
+        authority: &AccountId,
+        state: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        let result = self.execute_spartan(authority, state);
+        spartan_result(result, state)
+    }
+}
+impl Execute for iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1 {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        let result = self.execute_spartan(authority, state);
+        spartan_result(result, state)
+    }
+}
+
+impl SpartanDispatch
+    for iroha_data_model::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1
+{
+    fn execute_spartan(
+        &self,
+        authority: &AccountId,
+        state: &mut StateTransaction<'_, '_>,
+    ) -> wallet::Result<()> {
+        wallet::spartan::activate(state, authority, self)
+    }
+}
+impl Execute for iroha_data_model::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1 {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        let result = self.execute_spartan(authority, state);
+        spartan_result(result, state)
+    }
 }
 
 impl Execute for KagemushaWalletLedgerV1 {
@@ -52,8 +190,25 @@ pub(crate) fn execute_with_verifier(
     instruction: KagemushaWalletLedgerV1,
     authority: &AccountId,
     state: &mut StateTransaction<'_, '_>,
-    verifier: &impl NativePackageVerifier,
+    verifier: &(impl NativePackageVerifier + SuffixUnloadVerifier),
 ) -> wallet::Result<()> {
+    // The active ledger implementation admits the original proof-first actions only.
+    // Retain the suffix implementation for review, but do not activate its distinct
+    // payout semantics merely by installing this executable or the SoraFS repair.
+    if matches!(
+        &instruction.action,
+        Action::SuffixUnloadBegin { .. }
+            | Action::SuffixUnloadAppend { .. }
+            | Action::SuffixUnloadFinalize { .. }
+    ) {
+        return Err(Error::InvalidParameter(
+            iroha_data_model::isi::error::InvalidParameterError::SmartContract(
+                "KAGEMUSHA suffix Unload is not admitted by the active ledger implementation"
+                    .into(),
+            ),
+        )
+        .into());
+    }
     let scheme_id = instruction.scheme;
     if scheme_id == [0; 32] {
         return Err(wallet::Error::Binding);
@@ -195,5 +350,62 @@ pub(crate) fn execute_with_verifier(
             }
             ledger.retain_request(request)
         }
+        Action::SuffixUnloadBegin {
+            wallet: wallet_id,
+            authority: suffix_authority,
+            account,
+            ordinal,
+            header,
+            anchor,
+        } => wallet::suffix::begin(
+            &mut ledger,
+            verifier,
+            &StageId {
+                scheme: scheme_id,
+                wallet: wallet_id,
+                authority: suffix_authority,
+                account: &account,
+                ordinal,
+            },
+            &header,
+            &anchor,
+        ),
+        Action::SuffixUnloadAppend {
+            wallet: wallet_id,
+            authority: suffix_authority,
+            account,
+            ordinal,
+            chunk,
+        } => wallet::suffix::append(
+            &mut ledger,
+            verifier,
+            &StageId {
+                scheme: scheme_id,
+                wallet: wallet_id,
+                authority: suffix_authority,
+                account: &account,
+                ordinal,
+            },
+            &chunk,
+        ),
+        Action::SuffixUnloadFinalize {
+            wallet: wallet_id,
+            authority: suffix_authority,
+            account,
+            ordinal,
+            unload,
+        } => wallet::suffix::finalize(
+            &mut ledger,
+            verifier,
+            &StageId {
+                scheme: scheme_id,
+                wallet: wallet_id,
+                authority: suffix_authority,
+                account: &account,
+                ordinal,
+            },
+            &unload,
+        )
+        .map(|_| ()),
     }
 }

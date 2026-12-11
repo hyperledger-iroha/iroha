@@ -1,8 +1,12 @@
 //! SoraFS-related helpers exposed by Torii.
+/// HTTP response header identifying content served by a SoraFS gateway.
+pub(crate) const HEADER_SORA_CONTENT_CID: &str = "sora-content-cid";
+
 pub mod admission;
 pub mod alias_cache;
 #[cfg(feature = "app_api")]
 pub mod api;
+mod authority_auth;
 pub mod blinded;
 #[cfg(all(test, feature = "app_api"))]
 pub mod concurrency;
@@ -160,5 +164,187 @@ pub(crate) fn retained_transaction_digest(
         .then_some(retained_digest)
 }
 
+/// Live admission of a transaction that one of SoraFS's own forwarders signed and submits.
+#[cfg(feature = "app_api")]
+pub(crate) enum ForwardedAdmission {
+    /// Admitted; the forwarder routes and submits it.
+    Accepted(iroha_core::tx::AcceptedTransaction<'static>),
+    /// Core's completed verdict on the transaction itself: the forwarder may mark its
+    /// operation rejected durably.
+    Rejected,
+    /// The verdict is still open (this node cannot read a committed crypto policy, its
+    /// network time is unhealthy, ingress is closed): the operation stays as it is and is
+    /// retried.
+    Deferred,
+}
+
+/// Admit a transaction a SoraFS forwarder signed and classify a refusal.
+///
+/// Only [`ForwardedAdmission::Rejected`] lets a forwarder mark its operation rejected
+/// (`specs/account_id_commitment.md` section 5.3; review round 3B, F1).
+#[cfg(feature = "app_api")]
+pub(crate) fn admit_forwarded_transaction(
+    state: &crate::SharedAppState,
+    transaction: iroha_data_model::transaction::SignedTransaction,
+) -> ForwardedAdmission {
+    match crate::routing::accept_transaction_for_ingress(
+        &state.state,
+        transaction,
+        &state.telemetry,
+    ) {
+        Ok(accepted) => ForwardedAdmission::Accepted(accepted),
+        Err(error) if forwarded_refusal_is_final(&error) => ForwardedAdmission::Rejected,
+        Err(_) => ForwardedAdmission::Deferred,
+    }
+}
+
+/// Whether an ingress refusal is Core's completed verdict on the transaction itself.
+///
+/// Unhealthy network time and a creation time in the future describe this node's clock,
+/// not the transaction; every error outside `Error::AcceptTransaction` (a deferred
+/// admission, closed ingress) leaves the verdict open.
+#[cfg(feature = "app_api")]
+pub(crate) fn forwarded_refusal_is_final(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::AcceptTransaction(failure)
+            if !matches!(
+                failure,
+                iroha_core::tx::AcceptTransactionFail::NetworkTimeUnhealthy { .. }
+                    | iroha_core::tx::AcceptTransactionFail::TransactionInTheFuture { .. }
+            )
+    )
+}
+
+#[cfg(all(test, feature = "app_api"))]
+static FORWARDED_REJECTIONS_FOR_TEST: std::sync::Mutex<Vec<(usize, [u8; 32])>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Record that a forwarder entered its durable-rejection branch for `operation_id`.
+#[cfg(all(test, feature = "app_api"))]
+pub(crate) fn note_forwarded_rejection_for_test(
+    state: &crate::SharedAppState,
+    operation_id: [u8; 32],
+) {
+    FORWARDED_REJECTIONS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((std::sync::Arc::as_ptr(state).addr(), operation_id));
+}
+
+/// Whether a forwarder on `state` entered its durable-rejection branch for `operation_id`.
+#[cfg(all(test, feature = "app_api"))]
+pub(crate) fn forwarded_rejection_noted_for_test(
+    state: &crate::SharedAppState,
+    operation_id: [u8; 32],
+) -> bool {
+    FORWARDED_REJECTIONS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(std::sync::Arc::as_ptr(state).addr(), operation_id))
+}
+
+/// One open and one final admission for a forwarder regression: a current transaction on
+/// an app without a committed crypto policy, and a correctly signed but long expired
+/// transaction on an app that has one.
+#[cfg(all(test, feature = "app_api"))]
+pub(crate) struct ForwardedAdmissionFixture {
+    pub(crate) pristine: crate::SharedAppState,
+    pub(crate) deferred: iroha_data_model::transaction::SignedTransaction,
+    pub(crate) ready: crate::SharedAppState,
+    pub(crate) refused: iroha_data_model::transaction::SignedTransaction,
+}
+
+#[cfg(all(test, feature = "app_api"))]
+impl ForwardedAdmissionFixture {
+    pub(crate) fn new(seed: u8) -> Self {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::{
+            account::AccountId,
+            isi::Log,
+            level::Level,
+            transaction::{FeePaymentIntent, TransactionBuilder},
+        };
+        let pristine = crate::tests_runtime_handlers::mk_app_state_for_tests_with_pre_genesis_world(
+            iroha_core::state::World::default(),
+        );
+        let ready = crate::mk_app_state_for_tests();
+        let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+        let builder = |app: &crate::SharedAppState| {
+            TransactionBuilder::new(
+                *app.state.network_id_ref(),
+                AccountId::new(key.public_key().clone()),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "forwarded".to_owned())])
+        };
+        let deferred = builder(&pristine).sign(key.private_key());
+        let mut expired = builder(&ready);
+        expired
+            .set_creation_time(std::time::Duration::from_secs(1))
+            .set_ttl(std::time::Duration::from_secs(1));
+        let refused = expired.sign(key.private_key());
+        assert!(deferred.verify_signature().is_ok() && refused.verify_signature().is_ok());
+        assert!(matches!(
+            admit_forwarded_transaction(&pristine, deferred.clone()),
+            ForwardedAdmission::Deferred
+        ));
+        assert!(matches!(
+            admit_forwarded_transaction(&ready, refused.clone()),
+            ForwardedAdmission::Rejected
+        ));
+        Self {
+            pristine,
+            deferred,
+            ready,
+            refused,
+        }
+    }
+}
+
 /// Authenticated chunks for current finalized native repair leases.
 pub(crate) mod repair_source;
+
+#[cfg(all(test, feature = "app_api"))]
+mod forwarded_admission_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_completed_verdict_on_the_transaction_is_final() {
+        use iroha_core::tx::AcceptTransactionFail;
+        let fixture = ForwardedAdmissionFixture::new(0xB6);
+        let final_error = crate::routing::accept_transaction_for_ingress(
+            &fixture.ready.state,
+            fixture.refused.clone(),
+            &fixture.ready.telemetry,
+        )
+        .expect_err("an expired transaction is refused");
+        assert!(matches!(final_error, crate::Error::AcceptTransaction(_)));
+        assert!(forwarded_refusal_is_final(&final_error));
+        let open_error = crate::routing::accept_transaction_for_ingress(
+            &fixture.pristine.state,
+            fixture.deferred.clone(),
+            &fixture.pristine.telemetry,
+        )
+        .expect_err("no committed crypto policy");
+        assert!(matches!(
+            open_error,
+            crate::Error::TransactionAdmissionDeferred(_)
+        ));
+        assert!(!forwarded_refusal_is_final(&open_error));
+        for clock in [
+            AcceptTransactionFail::NetworkTimeUnhealthy {
+                reason: "unhealthy".to_owned(),
+            },
+            AcceptTransactionFail::TransactionInTheFuture {
+                creation_time_ms: 2,
+                now_ms: 1,
+                max_clock_drift_ms: 0,
+            },
+        ] {
+            assert!(!forwarded_refusal_is_final(
+                &crate::Error::AcceptTransaction(clock)
+            ));
+        }
+    }
+}

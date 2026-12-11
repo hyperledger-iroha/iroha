@@ -520,6 +520,7 @@ seiyaku Hidden {}
                 Path("specs/kotodama_grammar.md"),
                 Path("specs/kotodama_examples.md"),
                 Path("specs/kotodama_numeric_v1.md"),
+                Path("specs/kotodama_verification.md"),
             },
         )
         self.assertTrue(set(document_set.documents).issubset(fence_documents))

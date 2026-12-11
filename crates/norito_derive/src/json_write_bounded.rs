@@ -1,5 +1,5 @@
 //! Checked JSON writer code-generation helpers.
-use super::{ContainerAttr, FieldAttr, add_bound};
+use super::{ContainerAttr, FieldAttr, add_bound, add_type_param_bound};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Attribute, Generics, Path, meta::ParseNestedMeta};
@@ -87,12 +87,12 @@ impl FieldAttr {
     }
     pub(super) fn require_json_serialize_bound(&self, generics: &mut Generics, ty: &syn::Type) {
         if self.with.is_none() {
-            add_bound(generics, ty, quote!(norito::json::JsonSerialize));
+            add_type_param_bound(generics, ty, || quote!(norito::json::JsonSerialize));
         }
     }
     pub(super) fn require_json_deserialize_bound(&self, generics: &mut Generics, ty: &syn::Type) {
         if self.with.is_none() {
-            add_bound(generics, ty, quote!(norito::json::JsonDeserialize));
+            add_bound(generics, ty, || quote!(norito::json::JsonDeserialize));
         }
     }
     pub(super) fn deserializer_call(&self, ty: &syn::Type, parser: TokenStream2) -> TokenStream2 {
@@ -114,11 +114,27 @@ impl FieldAttr {
             #call
         }}
     }
+    pub(super) fn named_field_writer(&self, key: &str, value: TokenStream2) -> TokenStream2 {
+        if self.with.is_none() && self.bounded_with.is_none() {
+            return quote! {
+                norito::json::write_json_named_field(out, &mut __norito_first, #key, #value)?;
+            };
+        }
+        let call = self.bounded_serializer_call(value, quote!(out));
+        quote! {
+            norito::json::write_json_field_prefix(out, &mut __norito_first, #key)?;
+            #call?;
+        }
+    }
+
     pub(super) fn bounded_serializer_call(
         &self,
         value: TokenStream2,
         out: TokenStream2,
     ) -> TokenStream2 {
+        if self.with.is_none() && self.bounded_with.is_none() {
+            return quote! { norito::json::write_json_field_value(#value, #out) };
+        }
         let ordinary = if let Some(path) = &self.with {
             quote! { #path::serialize(#value, __norito_unbounded_output); }
         } else {
@@ -131,12 +147,10 @@ impl FieldAttr {
         };
         let bounded = if let Some(path) = &self.bounded_with {
             quote! { #path(#value, #out) }
-        } else if self.with.is_some() {
+        } else {
             quote! {
                 ::core::result::Result::Err(norito::json::BoundedJsonError::Unsupported)
             }
-        } else {
-            quote! { norito::json::JsonSerialize::json_serialize_to(#value, #out) }
         };
         quote! {{
             if let ::core::option::Option::Some(__norito_unbounded_output) =

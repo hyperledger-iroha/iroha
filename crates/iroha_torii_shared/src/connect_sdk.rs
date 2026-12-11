@@ -1,24 +1,38 @@
 //! Iroha Connect SDK helpers: key derivation, AAD, sealing/opening frames.
 use crate::connect::{
-    ConnectCiphertextV1, ConnectFrameV1, ConnectPayloadV1, ConnectRelayEnvelopeV1, Constraints,
-    Dir, EnvelopeV1, FrameKind, PermissionsV1, Role, SignInProofV1, WalletSignatureV1,
-    decode_connect_envelope_framed, encode_connect_envelope_framed,
+    AppPublicKey, ConnectCiphertextV1, ConnectFrameV1, ConnectPayloadV1, ConnectRelayEnvelopeV1,
+    Constraints, Dir, EnvelopeV1, FrameKind, PermissionsV1, Role, SignInProofV1, WalletCiphertext,
+    WalletSignatureV1, decode_connect_envelope_framed, encode_connect_envelope_framed,
 };
 use hkdf::Hkdf;
+use soranet_pq::{MlKemError, MlKemKeyPair, MlKemSharedSecret, MlKemSuite};
+const KEM: MlKemSuite = MlKemSuite::MlKem768;
 use iroha_crypto::{
-    PublicKey, SessionKey,
+    PublicKey,
     blake2::{Blake2b, digest::consts::U32},
     encryption::{ChaCha20Poly1305, SymmetricEncryptor},
-    kex::{KeyExchangeScheme as _, X25519Sha256},
 };
-use iroha_data_model::NetworkId;
+use iroha_data_model::{
+    NetworkId,
+    account::{
+        AccountId,
+        signing_key::{
+            AccountSigningKeyV1, OffchainSignaturePurposeV1, OffchainSigningContextV1,
+            OffchainSigningError,
+        },
+    },
+};
 use norito::codec::Encode;
 use sha2::{Digest, Sha256};
 /// Derive the canonical Connect session identifier for one exact deployment.
 #[must_use]
-pub fn derive_session_id(network_id: &NetworkId, app_pk: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
+pub fn derive_session_id(
+    network_id: &NetworkId,
+    app_pk: &AppPublicKey,
+    nonce: &[u8; 16],
+) -> [u8; 32] {
     let mut b2 = Blake2b::<U32>::new();
-    b2.update(b"iroha-connect|sid|");
+    b2.update(b"iroha-connect|sid|ml-kem-768|");
     b2.update(network_id.as_bytes());
     b2.update(app_pk);
     b2.update(nonce);
@@ -43,13 +57,16 @@ impl TokenKind {
         }
     }
 }
-/// Derive per-direction keys from a `SessionKey` using HKDF-SHA256 with a BLAKE2b(sid) salt.
-pub fn derive_direction_keys(session_key: &SessionKey, sid: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+/// Derive per-direction keys from the ML-KEM shared secret using HKDF-SHA256 with a session-bound salt.
+pub fn derive_direction_keys(
+    shared_secret: &MlKemSharedSecret,
+    sid: &[u8; 32],
+) -> ([u8; 32], [u8; 32]) {
     let mut b2 = Blake2b::<U32>::new();
-    b2.update(b"iroha-connect|salt|");
+    b2.update(b"iroha-connect|salt|ml-kem-768|");
     b2.update(sid);
     let salt = b2.finalize();
-    let h = Hkdf::<Sha256>::new(Some(&salt), session_key.payload());
+    let h = Hkdf::<Sha256>::new(Some(&salt), shared_secret.as_bytes());
     let mut k_app = [0u8; 32];
     let mut k_wallet = [0u8; 32];
     h.expand(b"iroha-connect|k_app", &mut k_app).expect("ok");
@@ -57,24 +74,64 @@ pub fn derive_direction_keys(session_key: &SessionKey, sid: &[u8; 32]) -> ([u8; 
         .expect("ok");
     (k_app, k_wallet)
 }
-/// Compute X25519 shared secret and derive direction keys.
+/// Generate the application’s ephemeral ML-KEM-768 key pair from OS entropy.
 ///
 /// # Errors
+/// Returns an error if key generation or entropy acquisition fails.
+pub fn mlkem_keypair() -> Result<MlKemKeyPair, MlKemError> {
+    soranet_pq::generate_mlkem_keypair_from_os(KEM)
+}
+
+/// Validate an application encapsulation key before accepting a session.
 ///
-/// Returns an error when the peer public key is invalid or the shared secret
-/// fails contributory checks.
-pub fn x25519_derive_keys(
-    local_sk: &[u8; 32],
-    peer_pk: &[u8; 32],
+/// # Errors
+/// Returns an error for invalid length, inert material or noncanonical coefficients.
+pub fn validate_app_public_key(app_pk: &[u8]) -> Result<(), MlKemError> {
+    KEM.validate_public_key(app_pk)
+}
+
+/// Recover the public encapsulation key from a validated application decapsulation key.
+///
+/// # Errors
+/// Returns an error if the decapsulation key is malformed.
+pub fn mlkem_public_key(local_sk: &[u8]) -> Result<AppPublicKey, MlKemError> {
+    Ok(KEM
+        .public_key_from_secret_key(local_sk)?
+        .try_into()
+        .expect("validated ML-KEM-768 key width"))
+}
+
+/// Encapsulate to the app and return the ciphertext and both direction keys.
+///
+/// # Errors
+/// Returns an error for invalid public key material or unavailable entropy.
+pub fn mlkem_encapsulate_keys(
+    app_pk: &[u8],
     sid: &[u8; 32],
-) -> Result<([u8; 32], [u8; 32]), iroha_crypto::Error> {
-    let x = X25519Sha256::new();
-    let peer = X25519Sha256::decode_public_key(peer_pk)?;
-    let (_pk, sk) = x.keypair(iroha_crypto::KeyGenOption::FromPrivateKey(
-        (*local_sk).into(),
-    ));
-    let sess = x.compute_shared_secret(&sk, &peer)?;
-    Ok(derive_direction_keys(&sess, sid))
+) -> Result<(WalletCiphertext, [u8; 32], [u8; 32]), MlKemError> {
+    let (shared, ciphertext) = soranet_pq::encapsulate_mlkem_from_os(KEM, app_pk)?;
+    let (app, wallet) = derive_direction_keys(&shared, sid);
+    Ok((
+        ciphertext
+            .as_bytes()
+            .try_into()
+            .expect("ML-KEM-768 ciphertext width"),
+        app,
+        wallet,
+    ))
+}
+
+/// Decapsulate the wallet ciphertext and return both direction keys.
+///
+/// # Errors
+/// Returns an error for malformed decapsulation keys or invalid ciphertext encodings.
+pub fn mlkem_decapsulate_keys(
+    local_sk: &[u8],
+    wallet_ct: &[u8],
+    sid: &[u8; 32],
+) -> Result<([u8; 32], [u8; 32]), MlKemError> {
+    let shared = soranet_pq::decapsulate_mlkem(KEM, local_sk, wallet_ct)?;
+    Ok(derive_direction_keys(&shared, sid))
 }
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     const BLOCK_LEN: usize = 64;
@@ -339,15 +396,16 @@ pub fn hash_constraints_current(constraints: &Constraints) -> [u8; 32] {
 pub fn build_approve_preimage(
     constraints: &Constraints,
     sid: &[u8; 32],
-    app_pk: &[u8; 32],
-    wallet_pk: &[u8; 32],
+    app_pk: &AppPublicKey,
+    wallet_ct: &WalletCiphertext,
     account_id: &str,
     perms: Option<&PermissionsV1>,
     proof: Option<&SignInProofV1>,
     relay_auth: &[u8; 32],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + 32 * 7 + account_id.len());
+    let mut out = Vec::with_capacity(app_pk.len() + wallet_ct.len() + 256 + account_id.len());
     push_tagged(&mut out, b"domain", b"iroha-connect|approve|v1");
+    push_tagged(&mut out, b"kem", b"ml-kem-768");
     push_tagged(&mut out, b"network_id", constraints.network_id.as_bytes());
     push_tagged(
         &mut out,
@@ -356,7 +414,7 @@ pub fn build_approve_preimage(
     );
     push_tagged(&mut out, b"sid", sid);
     push_tagged(&mut out, b"app_pk", app_pk);
-    push_tagged(&mut out, b"wallet_pk", wallet_pk);
+    push_tagged(&mut out, b"wallet_ct", wallet_ct);
     push_tagged(&mut out, b"account_id", account_id.as_bytes());
     if let Some(p) = perms {
         push_tagged(&mut out, b"permissions", &hash_permissions_current(p));
@@ -381,14 +439,17 @@ pub fn verify_wallet_approval_signature(
     account_signatory: &PublicKey,
     constraints: &Constraints,
     sid: &[u8; 32],
-    app_pk: &[u8; 32],
-    wallet_pk: &[u8; 32],
+    app_pk: &AppPublicKey,
+    wallet_ct: &WalletCiphertext,
     account_id: &str,
     perms: Option<&PermissionsV1>,
     proof: Option<&SignInProofV1>,
     relay_auth: &[u8; 32],
     signature: &WalletSignatureV1,
 ) -> Result<(), &'static str> {
+    validate_app_public_key(app_pk).map_err(|_| "connect_app_public_key_invalid")?;
+    KEM.validate_ciphertext(wallet_ct)
+        .map_err(|_| "connect_wallet_ciphertext_invalid")?;
     if account_signatory
         .try_algorithm()
         .map_err(|_| "connect_wallet_account_key_invalid")?
@@ -396,11 +457,14 @@ pub fn verify_wallet_approval_signature(
     {
         return Err("connect_wallet_signature_algorithm_mismatch");
     }
+    if AccountId::new(account_signatory.clone()).to_string() != account_id {
+        return Err("connect_wallet_account_key_mismatch");
+    }
     let preimage = build_approve_preimage(
         constraints,
         sid,
         app_pk,
-        wallet_pk,
+        wallet_ct,
         account_id,
         perms,
         proof,
@@ -409,6 +473,80 @@ pub fn verify_wallet_approval_signature(
     signature
         .signature
         .verify(account_signatory, &preimage)
+        .map_err(|_| "connect_wallet_signature_invalid")
+}
+/// The off-chain signing context of a Connect `SignRequestRaw` for `domain_tag`.
+///
+/// The wallet chooses the purpose from the tag
+/// ([`OffchainSignaturePurposeV1::for_connect_raw_tag`]); the requesting dApp never does.
+fn raw_request_context<'a>(
+    network_id: &'a NetworkId,
+    account: &'a AccountId,
+    generation: u32,
+    domain_tag: &'a str,
+) -> OffchainSigningContextV1<'a> {
+    OffchainSigningContextV1 {
+        purpose: OffchainSignaturePurposeV1::for_connect_raw_tag(domain_tag),
+        network_id,
+        account,
+        generation,
+        domain_tag,
+    }
+}
+/// Sign a Connect `SignRequestRaw` with the account's off-chain signing key.
+///
+/// A wallet never signs a raw request's bytes with the account's transaction key. It signs
+/// the off-chain envelope (`iroha_data_model::account::signing_key`) of `domain_tag` and
+/// `bytes` with the separate key registered for the account at `generation`, so no raw
+/// request can yield a transaction or query signature. For
+/// `iroha:torii:canonical-request:v1` the envelope is a Torii canonical-request signature: the
+/// wallet must check that `bytes` are a canonical request and show it before calling this.
+///
+/// # Errors
+/// The envelope cannot be built or the key cannot sign.
+pub fn sign_raw_request(
+    signing_key: &iroha_crypto::KeyPair,
+    network_id: &NetworkId,
+    account: &AccountId,
+    generation: u32,
+    domain_tag: &str,
+    bytes: &[u8],
+) -> Result<WalletSignatureV1, OffchainSigningError> {
+    let algorithm = signing_key
+        .public_key()
+        .try_algorithm()
+        .map_err(|error| OffchainSigningError::Signing(error.to_string()))?;
+    let signature = raw_request_context(network_id, account, generation, domain_tag)
+        .sign(signing_key.private_key(), bytes)?;
+    Ok(WalletSignatureV1::new(algorithm, signature))
+}
+/// Verify a wallet's `SignRequestRaw` result against the account's registered signing key.
+///
+/// `signing_key` must come from committed state (Torii
+/// `GET /v1/accounts/{account_id}/signing-key`), never from the wallet's reply. A signature
+/// of the account's transaction key never verifies here.
+///
+/// # Errors
+/// `connect_wallet_signature_algorithm_mismatch` when the reply names another algorithm,
+/// `connect_wallet_signature_invalid` when the signature does not verify.
+pub fn verify_raw_request_signature(
+    signing_key: &AccountSigningKeyV1,
+    network_id: &NetworkId,
+    account: &AccountId,
+    domain_tag: &str,
+    bytes: &[u8],
+    signature: &WalletSignatureV1,
+) -> Result<(), &'static str> {
+    if signing_key
+        .public_key
+        .try_algorithm()
+        .map_err(|_| "connect_wallet_account_key_invalid")?
+        != signature.algorithm
+    {
+        return Err("connect_wallet_signature_algorithm_mismatch");
+    }
+    raw_request_context(network_id, account, signing_key.generation, domain_tag)
+        .verify(&signing_key.public_key, &signature.signature, bytes)
         .map_err(|_| "connect_wallet_signature_invalid")
 }
 fn push_tagged(out: &mut Vec<u8>, tag: &[u8], value: &[u8]) {
@@ -476,8 +614,170 @@ fn parse_canonical_network_id_literal(literal: &str) -> NetworkId {
 }
 
 #[cfg(test)]
+mod raw_request_signing_tests {
+    use super::*;
+    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+
+    fn key(seed: u8) -> KeyPair {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("fixture key")
+    }
+
+    fn network() -> NetworkId {
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x5A; 32])))
+    }
+
+    #[test]
+    fn raw_requests_verify_only_under_the_registered_signing_key() {
+        let transaction_key = key(1);
+        let signing_key = key(2);
+        let account = AccountId::new(transaction_key.public_key().clone());
+        let network_id = network();
+        let registered = AccountSigningKeyV1 {
+            public_key: signing_key.public_key().clone(),
+            generation: 3,
+        };
+        let signature = sign_raw_request(
+            &signing_key,
+            &network_id,
+            &account,
+            3,
+            "iroha-connect/v1/login",
+            b"nonce",
+        )
+        .unwrap();
+        verify_raw_request_signature(
+            &registered,
+            &network_id,
+            &account,
+            "iroha-connect/v1/login",
+            b"nonce",
+            &signature,
+        )
+        .unwrap();
+        for (tag, bytes) in [
+            ("iroha-connect/v1/other", &b"nonce"[..]),
+            ("iroha-connect/v1/login", &b"other"[..]),
+            (
+                iroha_data_model::account::signing_key::TORII_CANONICAL_REQUEST_DOMAIN_TAG_V1,
+                &b"nonce"[..],
+            ),
+        ] {
+            assert_eq!(
+                verify_raw_request_signature(
+                    &registered,
+                    &network_id,
+                    &account,
+                    tag,
+                    bytes,
+                    &signature
+                ),
+                Err("connect_wallet_signature_invalid")
+            );
+        }
+        let rotated = AccountSigningKeyV1 {
+            generation: 4,
+            ..registered.clone()
+        };
+        assert_eq!(
+            verify_raw_request_signature(
+                &rotated,
+                &network_id,
+                &account,
+                "iroha-connect/v1/login",
+                b"nonce",
+                &signature
+            ),
+            Err("connect_wallet_signature_invalid")
+        );
+    }
+
+    #[test]
+    fn a_raw_transaction_hash_is_signed_only_inside_the_envelope() {
+        let transaction_key = key(1);
+        let signing_key = key(2);
+        let account = AccountId::new(transaction_key.public_key().clone());
+        let network_id = network();
+        let transaction_hash = Hash::new(b"a transaction payload");
+        let signature = sign_raw_request(
+            &signing_key,
+            &network_id,
+            &account,
+            1,
+            "iroha-connect/v1/verify",
+            transaction_hash.as_ref(),
+        )
+        .unwrap();
+        // The reply is neither the transaction key's signature nor a signature of the hash.
+        assert!(
+            signature
+                .signature
+                .verify(transaction_key.public_key(), transaction_hash.as_ref())
+                .is_err()
+        );
+        assert!(
+            signature
+                .signature
+                .verify(signing_key.public_key(), transaction_hash.as_ref())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_reply_of_another_algorithm_is_refused() {
+        let signing_key = key(2);
+        let account = AccountId::new(key(1).public_key().clone());
+        let network_id = network();
+        let mut signature =
+            sign_raw_request(&signing_key, &network_id, &account, 1, "tag", b"x").unwrap();
+        signature.algorithm = Algorithm::Secp256k1;
+        assert_eq!(
+            verify_raw_request_signature(
+                &AccountSigningKeyV1 {
+                    public_key: signing_key.public_key().clone(),
+                    generation: 1
+                },
+                &network_id,
+                &account,
+                "tag",
+                b"x",
+                &signature
+            ),
+            Err("connect_wallet_signature_algorithm_mismatch")
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wallet_encapsulation_and_app_decapsulation_agree_only_on_the_same_session() {
+        let pair = mlkem_keypair().expect("OS application key");
+        let app = mlkem_public_key(pair.secret_key()).unwrap();
+        assert_eq!(app.as_slice(), pair.public_key());
+        assert!(validate_app_public_key(&app).is_ok());
+        assert!(validate_app_public_key(&[0xff; 1184]).is_err());
+        assert!(mlkem_public_key(&[1; 32]).is_err());
+        let sid = [8; 32];
+        let (mut ct, app_dir, wallet_dir) = mlkem_encapsulate_keys(&app, &sid).unwrap();
+        assert_ne!(app_dir, wallet_dir);
+        let keys = (app_dir, wallet_dir);
+        assert_eq!(
+            mlkem_decapsulate_keys(pair.secret_key(), &ct, &sid).unwrap(),
+            keys
+        );
+        assert_ne!(
+            mlkem_decapsulate_keys(pair.secret_key(), &ct, &[9; 32]).unwrap(),
+            keys
+        );
+        ct[17] ^= 1;
+        assert_ne!(
+            mlkem_decapsulate_keys(pair.secret_key(), &ct, &sid).unwrap(),
+            keys
+        );
+        assert!(mlkem_decapsulate_keys(pair.secret_key(), &ct[..32], &sid).is_err());
+        assert!(mlkem_encapsulate_keys(&app[..32], &sid).is_err());
+    }
     #[test]
     fn aead_bind_header_and_seq() {
         let key = [7u8; 32];
@@ -598,7 +898,7 @@ mod tests {
                 .and_then(norito::json::Value::as_str)
                 .expect("network_id_hex")
         );
-        let app_pk: [u8; 32] = hex::decode(
+        let app_pk: AppPublicKey = hex::decode(
             fixture
                 .get("app_pk_hex")
                 .and_then(norito::json::Value::as_str)
@@ -623,6 +923,15 @@ mod tests {
         let sid_vec = hex::decode(sid_hex).expect("sid hex");
         let sid: [u8; 32] = sid_vec.try_into().expect("sid length");
         assert_eq!(derive_session_id(&network_id, &app_pk, &nonce), sid);
+        let bytes = |name: &str| hex::decode(fixture[name].as_str().unwrap()).unwrap();
+        let sk = bytes("app_sk_hex");
+        let ct = hex::decode(fixture["approval"]["wallet_ct_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(mlkem_public_key(&sk).unwrap(), app_pk);
+        let shared = soranet_pq::decapsulate_mlkem(KEM, &sk, &ct).unwrap();
+        assert_eq!(shared.as_bytes(), bytes("shared_secret_hex"));
+        let (app, wallet) = mlkem_decapsulate_keys(&sk, &ct, &sid).unwrap();
+        assert_eq!(app.as_slice(), bytes("k_app_hex"));
+        assert_eq!(wallet.as_slice(), bytes("k_wallet_hex"));
         let tokens = fixture
             .get("tokens")
             .and_then(norito::json::Value::as_object)
@@ -687,6 +996,72 @@ mod approve_preimage_tests {
         )))
     }
     #[test]
+    fn signed_wallet_reply_matches_the_shared_rust_and_sdk_vector() {
+        use crate::connect::{decode_connect_frame_bare, encode_connect_frame_bare};
+        use base64::prelude::{BASE64_STANDARD, Engine as _};
+
+        let session: norito::json::Value = norito::json::from_str(include_str!(
+            "../../../fixtures/connect/session_vectors.json"
+        ))
+        .unwrap();
+        let reply: norito::json::Value = norito::json::from_str(include_str!(
+            "../../../fixtures/connect/sign_result_ok_v1.json"
+        ))
+        .unwrap();
+        let frame_bytes = BASE64_STANDARD
+            .decode(reply["frame_base64"].as_str().unwrap())
+            .unwrap();
+        let frame = decode_connect_frame_bare(&frame_bytes).unwrap();
+        let sid: [u8; 32] = hex::decode(session["sid_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let key: [u8; 32] = hex::decode(session["k_wallet_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(frame.sid, sid);
+        assert_eq!(frame.dir, Dir::WalletToApp);
+        assert_eq!(frame.seq, 2);
+        let envelope = open_envelope(&key, &frame).unwrap();
+        let encoded = encode_connect_envelope_framed(&envelope).unwrap();
+        assert_eq!(
+            BASE64_STANDARD.encode(encoded),
+            reply["envelope_base64"].as_str().unwrap()
+        );
+        let ConnectPayloadV1::SignResultOk { signature } = &envelope.payload else {
+            panic!("expected a successful signing reply");
+        };
+        let signer = iroha_crypto::PublicKey::from_bytes(
+            Algorithm::MlDsa,
+            &hex::decode(
+                session["approval"]["account_public_key_hex"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            signature.algorithm.as_static_str(),
+            reply["algorithm"].as_str().unwrap()
+        );
+        assert_eq!(
+            hex::encode(signature.bytes()),
+            reply["signature_hex"].as_str().unwrap()
+        );
+        signature
+            .signature
+            .verify(
+                &signer,
+                &hex::decode(reply["message_hex"].as_str().unwrap()).unwrap(),
+            )
+            .unwrap();
+        let sealed = seal_envelope(&key, &sid, Dir::WalletToApp, envelope.seq, envelope.payload);
+        assert_eq!(encode_connect_frame_bare(&sealed).unwrap(), frame_bytes);
+    }
+
+    #[test]
     fn canonical_approval_fixture_verifies_end_to_end() {
         let fixture: norito::json::Value = norito::json::from_str(include_str!(
             "../../../fixtures/connect/session_vectors.json"
@@ -721,10 +1096,11 @@ mod approve_preimage_tests {
         let sid: [u8; 32] = decode(fixture.as_object().expect("fixture object"), "sid_hex")
             .try_into()
             .expect("sid length");
-        let app_pk: [u8; 32] = decode(fixture.as_object().expect("fixture object"), "app_pk_hex")
-            .try_into()
-            .expect("app key length");
-        let wallet_pk: [u8; 32] = decode(approval, "wallet_pk_hex")
+        let app_pk: AppPublicKey =
+            decode(fixture.as_object().expect("fixture object"), "app_pk_hex")
+                .try_into()
+                .expect("app key length");
+        let wallet_ct: WalletCiphertext = decode(approval, "wallet_ct_hex")
             .try_into()
             .expect("wallet key length");
         let relay_auth: [u8; 32] = decode(
@@ -741,7 +1117,7 @@ mod approve_preimage_tests {
             &constraints,
             &sid,
             &app_pk,
-            &wallet_pk,
+            &wallet_ct,
             account_id,
             None,
             None,
@@ -756,7 +1132,7 @@ mod approve_preimage_tests {
         );
         let key_pair = KeyPair::try_from_seed(
             decode(approval, "account_private_key_seed_hex"),
-            Algorithm::Ed25519,
+            Algorithm::MlDsa,
         )
         .expect("fixture approval keypair");
         assert_eq!(
@@ -770,34 +1146,64 @@ mod approve_preimage_tests {
             AccountId::new(key_pair.public_key().clone()).to_string(),
             account_id
         );
-        let signature = Signature::try_new(key_pair.private_key(), &preimage)
-            .expect("fixture approval signature");
+        let signature = WalletSignatureV1::from_algorithm_bytes(
+            Algorithm::MlDsa,
+            &decode(approval, "signature_hex"),
+        )
+        .expect("canonical ML-DSA-65 signature");
         assert_eq!(
-            hex::encode(signature.payload()),
-            approval
-                .get("signature_hex")
-                .and_then(norito::json::Value::as_str)
-                .expect("signature_hex")
+            approval["signature_algorithm"].as_str(),
+            Some(signature.algorithm.as_static_str())
         );
         verify_wallet_approval_signature(
             key_pair.public_key(),
             &constraints,
             &sid,
             &app_pk,
-            &wallet_pk,
+            &wallet_ct,
             account_id,
             None,
             None,
             &relay_auth,
-            &WalletSignatureV1::new(Algorithm::Ed25519, signature),
+            &signature,
         )
         .expect("canonical fixture approval verifies");
     }
     #[test]
+    fn approval_signature_uses_each_accounts_declared_algorithm() {
+        let constraints = Constraints {
+            network_id: network_id(b"connect-account-algorithms"),
+        };
+        let (sid, app, ct, relay) = ([1; 32], [2; 1184], [3; 1088], [4; 32]);
+        for &algorithm in Algorithm::ALL {
+            let key = KeyPair::try_from_seed(vec![7; 32], algorithm).expect("account key");
+            let account = AccountId::new(key.public_key().clone()).to_string();
+            let preimage =
+                build_approve_preimage(&constraints, &sid, &app, &ct, &account, None, None, &relay);
+            let signed =
+                Signature::try_new(key.private_key(), &preimage).expect("approval signature");
+            let signature =
+                WalletSignatureV1::from_algorithm_bytes(algorithm, signed.payload()).unwrap();
+            verify_wallet_approval_signature(
+                key.public_key(),
+                &constraints,
+                &sid,
+                &app,
+                &ct,
+                &account,
+                None,
+                None,
+                &relay,
+                &signature,
+            )
+            .unwrap();
+        }
+    }
+    #[test]
     fn approval_signature_binds_exact_network_constraints_and_relay() {
         let sid = [1u8; 32];
-        let app = [2u8; 32];
-        let wal = [3u8; 32];
+        let app = [2; 1184];
+        let wal = [3; 1088];
         let key_pair = KeyPair::try_from_seed(vec![0x44; 32], Algorithm::Ed25519)
             .expect("approval fixture keypair");
         let acc = AccountId::new(key_pair.public_key().clone()).to_string();
@@ -844,6 +1250,37 @@ mod approve_preimage_tests {
             &signature,
         )
         .expect("exact approval verifies");
+        let mislabeled = WalletSignatureV1::new(Algorithm::MlDsa, signature.signature.clone());
+        assert_eq!(
+            verify_wallet_approval_signature(
+                key_pair.public_key(),
+                &constraints,
+                &sid,
+                &app,
+                &wal,
+                &acc,
+                Some(&perms),
+                Some(&proof),
+                &relay,
+                &mislabeled
+            ),
+            Err("connect_wallet_signature_algorithm_mismatch")
+        );
+        assert_eq!(
+            verify_wallet_approval_signature(
+                key_pair.public_key(),
+                &constraints,
+                &sid,
+                &app,
+                &wal,
+                "different account",
+                Some(&perms),
+                Some(&proof),
+                &relay,
+                &signature
+            ),
+            Err("connect_wallet_account_key_mismatch")
+        );
         let wrong_constraints = Constraints {
             network_id: network_id(b"connect-approval-genesis-b"),
         };
@@ -884,14 +1321,14 @@ mod approve_preimage_tests {
                 .any(|w| w == constraints.network_id.as_bytes())
         );
         assert!(img.windows(32).any(|w| w == sid));
-        assert!(img.windows(32).any(|w| w == app));
-        assert!(img.windows(32).any(|w| w == wal));
+        assert!(img.windows(app.len()).any(|w| w == app));
+        assert!(img.windows(wal.len()).any(|w| w == wal));
         assert!(img.windows(32).any(|w| w == relay));
         assert!(std::str::from_utf8(&img).is_err(), "binary tail included");
     }
     #[test]
     fn session_id_rejects_same_label_different_genesis() {
-        let app = [7u8; 32];
+        let app = [7; 1184];
         let nonce = [8u8; 16];
         assert_ne!(
             derive_session_id(&network_id(b"same-label-genesis-a"), &app, &nonce),

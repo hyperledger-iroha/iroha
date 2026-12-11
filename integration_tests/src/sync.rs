@@ -6,6 +6,7 @@ use iroha_test_network::{BlockHeight, Network};
 use iroha_torii_shared::status::Status;
 use std::{
     env,
+    path::Path,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -15,6 +16,60 @@ use tokio::runtime::Runtime;
 // Torii is unreachable, but allow env overrides for slower hosts.
 const STATUS_RETRY_DELAY: Duration = Duration::from_millis(100);
 const STATUS_RETRY_DEFAULT: Duration = Duration::from_secs(120);
+
+/// Read the block height of a complete, published snapshot generation.
+///
+/// This observes publication for restart tests. The restarting daemon verifies
+/// the signed generation against its configured trust root.
+///
+/// # Errors
+/// Returns an error for unreadable metadata, malformed pointers or invalid snapshot data.
+pub fn published_snapshot_height(snapshot_dir: &Path) -> Result<Option<u64>> {
+    let pointer = match std::fs::read_to_string(snapshot_dir.join("current")) {
+        Ok(pointer) => pointer,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let generation = pointer.strip_suffix('\n').unwrap_or(&pointer);
+    eyre::ensure!(
+        generation.len() == 64
+            && generation
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "snapshot current pointer is not a canonical generation digest"
+    );
+    let directory = snapshot_dir.join("generations").join(generation);
+    for artifact in [
+        "snapshot.data",
+        "snapshot.sha256",
+        "snapshot.sig",
+        "snapshot.merkle.json",
+    ] {
+        if !directory.join(artifact).is_file() {
+            return Ok(None);
+        }
+    }
+    let bytes = std::fs::read(directory.join("snapshot.data"))?;
+    let value: norito::json::Value = norito::json::from_slice(&bytes)?;
+    let hashes = value
+        .get("block_hashes")
+        .and_then(norito::json::Value::as_array)
+        .ok_or_else(|| eyre::eyre!("published snapshot omits block hashes"))?;
+    Ok(Some(u64::try_from(hashes.len())?))
+}
+
+/// Run a synchronous fixture operation without inheriting a Tokio runtime.
+///
+/// Keep operation results nested so a test can distinguish an expected SDK
+/// rejection from a worker failure, just as it does with a task join result.
+///
+/// # Errors
+/// Returns a thread-spawn failure or a reported worker panic.
+pub async fn run_on_dedicated_thread<T: Send + 'static>(
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    iroha_test_network::read_on_dedicated_thread(move || Ok(operation())).await
+}
 
 /// Check one complete observation of the peers a Sumeragi progress wait selected.
 ///
@@ -318,6 +373,27 @@ mod tests {
         collections::HashMap,
         sync::{Mutex, MutexGuard, OnceLock},
     };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dedicated_operation_preserves_rejection_and_worker_failure() -> Result<()> {
+        assert_eq!(
+            run_on_dedicated_thread(|| {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                7u8
+            })
+            .await?,
+            7
+        );
+        let rejected = run_on_dedicated_thread(|| Err::<(), _>(eyre::eyre!("expected rejection")))
+            .await?
+            .expect_err("operation rejection must remain the inner result");
+        assert_eq!(rejected.to_string(), "expected rejection");
+        let worker = run_on_dedicated_thread(|| -> Result<()> { panic!("worker failed") })
+            .await
+            .expect_err("worker panic must remain an outer failure");
+        assert!(worker.to_string().contains("worker failed"));
+        Ok(())
+    }
 
     fn native_status(height: u64) -> SumeragiStatus {
         SumeragiStatus {

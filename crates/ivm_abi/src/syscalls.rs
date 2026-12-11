@@ -62,7 +62,7 @@ pub const SYSCALL_TRANSFER_V1: u32 = 0x24;
 pub const SYSCALL_TRANSFER_V1_BATCH_BEGIN: u32 = 0x29;
 /// End the current FASTPQ transfer batch scope.
 pub const SYSCALL_TRANSFER_V1_BATCH_END: u32 = 0x2A;
-/// Submit a pre-baked FASTPQ batch via a Norito-encoded [`TransferAssetBatch`].
+/// Submit a pre-baked FASTPQ batch via a Norito-encoded `TransferAssetBatch`.
 pub const SYSCALL_TRANSFER_V1_BATCH_APPLY: u32 = 0x2B;
 /// Transfer a numeric asset balance within an explicit dataspace scope.
 pub const SYSCALL_TRANSFER_ASSET_SCOPED: u32 = 0x2C;
@@ -99,7 +99,7 @@ pub const SYSCALL_STATE_LEN: u32 = 0x01_0032;
 pub const SYSCALL_STATE_COUNT: u32 = 0x01_0033;
 /// Decode one canonical Kotodama `StateMap` key from a page returned by [`SYSCALL_STATE_SCAN`].
 ///
-/// Args: r10 = &NoritoBytes(Vec<StatePath>), r11 = &Name(base), r12 = index
+/// Args: r10 = `&NoritoBytes(Vec<StatePath>)`, r11 = &Name(base), r12 = index
 /// Ret:  r10 = &NoritoBytes(canonical key), or 0 when index is out of range
 pub const SYSCALL_STATE_MAP_KEY_AT: u32 = 0x01_0034;
 /// Encode one compiler-flattened typed durable value.
@@ -121,7 +121,7 @@ pub const SYSCALL_STATE_PATH_FROM_NAME: u32 = 0x01_0037;
 ///
 /// Args: r10 = &NoritoBytes(StatePath map), r11 = &NoritoBytes(StateCursorV1) or 0,
 /// r12 = limit (1..=64), r13 = r14 = r15 = 0.
-/// Ret: r10 = &NoritoBytes(Vec<StatePath>), r11 = next cursor or 0,
+/// Ret: r10 = `&NoritoBytes(Vec<StatePath>)`, r11 = next cursor or 0,
 /// r12 = selected keys, r13 = examined positions. No count or lookahead is performed.
 pub const SYSCALL_STATE_SCAN: u32 = 0x01_0038;
 /// Maximum distinct current positions examined by one live map page, including tombstones.
@@ -217,7 +217,7 @@ pub const SYSCALL_JSON_DECODE: u32 = 0x58;
 pub const SYSCALL_SCHEMA_ENCODE: u32 = 0x59;
 /// Schema-based Norito decode: r10 = &Name schema, r11 = &NoritoBytes -> r10 = &Json
 pub const SYSCALL_SCHEMA_DECODE: u32 = 0x5A;
-/// Schema info: r10 = &Name schema -> r10 = &Json {"id":"<hex>", "version":N}
+/// Schema info: r10 = &Name schema -> r10 = `&Json {"id":"<hex>", "version":N}`
 pub const SYSCALL_SCHEMA_INFO: u32 = 0x5B;
 /// Decode a canonical Norito-framed `Name` from `NoritoBytes` and return a host-owned `&Name` TLV.
 ///
@@ -227,17 +227,18 @@ pub const SYSCALL_NAME_DECODE: u32 = 0x5C;
 ///
 /// Numeric Int, Decimal, and Quantity frames are checked before publication.
 ///
-/// Args: r10 = &PointerType::<T>
+/// Args: r10 = `&PointerType::<T>`
 /// Ret:  r10 = &NoritoBytes(payload = complete TLV bytes)
 pub const SYSCALL_POINTER_TO_NORITO: u32 = 0x5D;
 /// Decode a NoritoBytes payload produced by [`SYSCALL_POINTER_TO_NORITO`] back into the
 /// original pointer-ABI TLV. Expects the payload to begin with the canonical TLV header
 /// `(type_id, version, len, payload…)`. Numeric frames must be canonical and
 /// within their nominal V1 domains. Expected numeric types require a matching
-/// envelope and reject null input.
+/// envelope and reject null input. The expected type must be zero (wildcard) or
+/// a registered u16 type id even for null. Unknown and out-of-range ids trap.
 ///
 /// Args: r10 = &NoritoBytes, r11 = expected pointer type id (u16)
-/// Ret:  r10 = &PointerType::<T>
+/// Ret:  r10 = `&PointerType::<T>`
 pub const SYSCALL_POINTER_FROM_NORITO: u32 = 0x5E;
 /// Compare two pointer-ABI TLVs for deep equality by content (header + payload).
 ///
@@ -830,7 +831,7 @@ pub const fn is_koto_test_syscall(number: u32) -> bool {
 /// This function centralizes the mapping between `ProgramMetadata.abi_version` and the set of
 /// syscalls available to programs compiled against that ABI. Hosts should call this before
 /// attempting to handle a syscall to ensure stable first-release behavior; unknown or disallowed
-/// numbers must be rejected with `VMError::UnknownSyscall`.
+/// numbers must be rejected with `VmTrap::UnknownSyscall`.
 pub fn is_syscall_allowed(policy: crate::SyscallPolicy, number: u32) -> bool {
     syscalls_for_policy(policy).binary_search(&number).is_ok()
 }
@@ -882,9 +883,12 @@ pub const GENERIC_PROGRAM_DENIED_SYSCALLS_V1: &[u32] = &[
 pub fn is_generic_program_syscall_allowed(policy: crate::SyscallPolicy, number: u32) -> bool {
     is_syscall_allowed(policy, number)
         && match policy {
-            crate::SyscallPolicy::AbiV1 => GENERIC_PROGRAM_DENIED_SYSCALLS_V1
-                .binary_search(&number)
-                .is_err(),
+            crate::SyscallPolicy::AbiV1GenericCarrier => true,
+            crate::SyscallPolicy::AbiV1 | crate::SyscallPolicy::AbiV1RuntimeLifecycle => {
+                GENERIC_PROGRAM_DENIED_SYSCALLS_V1
+                    .binary_search(&number)
+                    .is_err()
+            }
         }
 }
 /// Host-state access conservatively implied by an ABI syscall.
@@ -1497,8 +1501,12 @@ const fn abi_v1_syscall_numbers() -> [u32; ABI_V1_SYSCALL_COUNT] {
 const ABI_V1_SYSCALL_NUMBERS: [u32; ABI_V1_SYSCALL_COUNT] = abi_v1_syscall_numbers();
 /// Return the canonical syscall list for the first-release ABI policy.
 pub fn syscalls_for_policy(policy: crate::SyscallPolicy) -> &'static [u32] {
-    let crate::SyscallPolicy::AbiV1 = policy;
-    &ABI_V1_SYSCALL_NUMBERS
+    match policy {
+        crate::SyscallPolicy::AbiV1 | crate::SyscallPolicy::AbiV1RuntimeLifecycle => {
+            &ABI_V1_SYSCALL_NUMBERS
+        }
+        crate::SyscallPolicy::AbiV1GenericCarrier => generic_carrier::SYSCALLS,
+    }
 }
 /// Return a symbolic name for a syscall number, when known.
 /// This is used for documentation/tests; hosts should match on numbers directly.
@@ -1586,7 +1594,17 @@ pub fn render_abi_hashes_markdown_table() -> String {
         }
         s
     }
-    let items: &[(&str, crate::SyscallPolicy)] = &[("ABI v1", crate::SyscallPolicy::AbiV1)];
+    let items: &[(&str, crate::SyscallPolicy)] = &[
+        ("ABI v1", crate::SyscallPolicy::AbiV1),
+        (
+            RUNTIME_LIFECYCLE_HOST_PROFILE,
+            crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+        ),
+        (
+            GENERIC_CARRIER_HOST_PROFILE,
+            crate::SyscallPolicy::AbiV1GenericCarrier,
+        ),
+    ];
     let mut out = String::new();
     out.push_str("| Policy | abi_hash (hex) |\n");
     out.push_str("|---|---|\n");
@@ -1598,9 +1616,13 @@ pub fn render_abi_hashes_markdown_table() -> String {
     out
 }
 const ABI_V1_SURFACE_DOMAIN: &[u8] = b"IVM_ABI_V1_FULL_SURFACE\0";
-const ABI_SURFACE_DESCRIPTOR_FORMAT_VERSION: u16 = 10;
+const ABI_SURFACE_DESCRIPTOR_FORMAT_VERSION: u16 = 11;
 const ABI_V1_NORITO_ENCODE_FLAGS: u8 = norito::core::header_flags::COMPACT_LEN;
-const PROGRAM_HEADER_LAYOUT_V1: &str = "49-bytes:magic[4]=IVM\\0;version_major:u8=1;version_minor:u8=1;mode:u8;vector_length:u8;max_cycles:u64le;abi_version:u8;abi_hash[32]=Iroha-Hash-v1(canonical-ABI-descriptor-for-abi_version;Blake2b-256-with-final-byte-LSB-set-to-1);abi-hash-validated-before-prefix-or-instruction-decode";
+const PROGRAM_HEADER_LAYOUT_V1: &str = "48-bytes:magic[4]=IVM\\0;version_major:u8=1;version_minor:u8=1;mode:u8(ZK=0x01-only);max_cycles:u64le(ZK-trace-bound,nonzero-iff-ZK;gas-is-the-sole-budget-and-caller-owned);abi_version:u8;abi_hash[32]=Iroha-Hash-v1(canonical-ABI-descriptor-for-abi_version;Blake2b-256-with-final-byte-LSB-set-to-1);abi-hash-validated-before-prefix-or-instruction-decode";
+/// ZK privacy-tag propagation rule bound into the ABI descriptor.
+const ISA_TAG_RULE_V1: &str = "zk-mode-only;tag=public|private-per-register-and-per-memory-byte;r0-always-public;non-ZK-execution-has-no-private-state;three-register-ALU-compare-MIN-MAX-MUL-GCD-MEAN-dest=OR(rs1-tag,rs2-tag);immediate-and-unary-dest=rs1-tag;CMOV-condition-public,taken-copies-source-tag,false-keeps-destination-and-tag;CMOVI-condition-public,taken-writes-public-immediate;DIV-DIVU-REM-REMU-DIV_CEIL-ABS-operands-public;branch-operands-public;LOAD64-STORE64-base-public;LOAD64-dest=private-iff-any-loaded-byte-private;STORE64-private-value-only-into-stack;JALR-base-public;JAL-JALR-JALS-link-public;LDLIT-LDI64-dest-public;SCALL-arguments-public-except-declared-private-input-syscalls;tags-never-declassify-except-PRIVATE_NUMERIC_VALCOM-commitment";
+/// Deterministic instruction fault mapping bound into the ABI descriptor.
+const ISA_FAULT_SEMANTICS_V1: &str = "admission:unassigned-opcode=InvalidOpcode,reserved-operand-bit=DecodeError;execution:gas-debited-before-effects,insufficient-gas=OutOfGas;DIV-DIVU-REM-REMU-DIV_CEIL-zero-divisor=Numeric(DivisionByZero);DIV-REM-i64-MIN-by-minus-one=Numeric(RegisterIntegerOverflow);ABS-i64-MIN=Numeric(RegisterIntegerOverflow);DIV_CEIL-quotient-overflow=Numeric(RegisterIntegerOverflow);ADD-SUB-MUL-NEG-shifts-rotates-wrap-without-fault;GCD-MEAN-ISQRT-total;private-operand-where-public-required=PrivacyViolation;protected-contract:direct-call-depth-beyond-limit=CallDepthExceeded,return-to-untrusted-pc-or-indirect-JALR-or-HALT=ControlFlowViolation;end-of-code-without-terminator=MissingHalt";
 const NUMERIC_MANTISSA_BITS_V1: u16 = 512;
 const DECIMAL_MAX_SCALE_V1: u8 = 28;
 const NUMERIC_WIRE_FORMAT_VERSION_V1: u8 = 1;
@@ -1909,11 +1931,45 @@ struct AbiGenericProgramSurface {
     durable_state: &'static str,
     reserved_transaction_metadata: &'static str,
 }
+/// One admitted opcode and its operand layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AbiOpcodeSurface {
+    opcode: u8,
+    layout: &'static str,
+}
+/// Instruction-set architecture bound into the ABI descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AbiIsaSurface {
+    word_layout: &'static str,
+    register_count: u8,
+    opcodes: Vec<AbiOpcodeSurface>,
+    tag_rule: &'static str,
+    fault_semantics: &'static str,
+}
+fn isa_surface_v1() -> Result<AbiIsaSurface, AbiSurfaceError> {
+    use crate::instruction::wide;
+    Ok(AbiIsaSurface {
+        word_layout: wide::WORD_LAYOUT,
+        register_count: u8::try_from(wide::REGISTER_COUNT)
+            .map_err(|_| AbiSurfaceError::SurfaceTooLarge)?,
+        opcodes: (0..=u8::MAX)
+            .filter_map(|opcode| {
+                wide::operand_format(opcode).map(|format| AbiOpcodeSurface {
+                    opcode,
+                    layout: format.layout(),
+                })
+            })
+            .collect(),
+        tag_rule: ISA_TAG_RULE_V1,
+        fault_semantics: ISA_FAULT_SEMANTICS_V1,
+    })
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AbiSurface {
     descriptor_format_version: u16,
     policy_tag: u8,
     program_header_layout: &'static str,
+    isa: AbiIsaSurface,
     syscalls: Vec<AbiSyscallSurface>,
     pointer_type_ids: Vec<u16>,
     core_query_projections: Vec<AbiCoreQueryProjectionSurface>,
@@ -2125,6 +2181,18 @@ fn collect_abi_syscall_surface(
     Ok(surface)
 }
 fn encode_abi_surface(surface: &AbiSurface) -> Result<Vec<u8>, AbiSurfaceError> {
+    encode_abi_surface_with(surface, IsaRecord::Present)
+}
+/// Whether a descriptor binds the instruction-set record. The baseline descriptor predates it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IsaRecord {
+    Present,
+    Absent,
+}
+fn encode_abi_surface_with(
+    surface: &AbiSurface,
+    isa_record: IsaRecord,
+) -> Result<Vec<u8>, AbiSurfaceError> {
     if surface.syscalls.is_empty() {
         return Err(AbiSurfaceError::EmptySyscallSurface);
     }
@@ -2167,6 +2235,18 @@ fn encode_abi_surface(surface: &AbiSurface) -> Result<Vec<u8>, AbiSurfaceError> 
     )?;
     descriptor.u8("policy_tag", surface.policy_tag)?;
     descriptor.text("program_header_layout", surface.program_header_layout)?;
+    if isa_record == IsaRecord::Present {
+        descriptor.record("isa", |isa| {
+            isa.text("word_layout", surface.isa.word_layout)?;
+            isa.u8("register_count", surface.isa.register_count)?;
+            isa.sequence("opcodes", &surface.isa.opcodes, |record, opcode| {
+                record.u8("opcode", opcode.opcode)?;
+                record.text("layout", opcode.layout)
+            })?;
+            isa.text("tag_rule", surface.isa.tag_rule)?;
+            isa.text("fault_semantics", surface.isa.fault_semantics)
+        })?;
+    }
     descriptor.record("generic_program", |generic| {
         generic.u8(
             "semantics_version",
@@ -3037,7 +3117,6 @@ fn typed_state_value_surface_v1() -> Result<AbiTypedStateValueSurface, AbiSurfac
     })
 }
 fn collect_abi_surface(policy: crate::SyscallPolicy) -> Result<AbiSurface, AbiSurfaceError> {
-    let crate::SyscallPolicy::AbiV1 = policy;
     let syscalls =
         collect_abi_syscall_surface(syscalls_for_policy(policy), syscalls_doc_gen::DOCS)?;
     let mut pointer_type_ids = crate::pointer_abi::policy_pointer_types(policy)
@@ -3147,6 +3226,7 @@ fn collect_abi_surface(policy: crate::SyscallPolicy) -> Result<AbiSurface, AbiSu
         descriptor_format_version: ABI_SURFACE_DESCRIPTOR_FORMAT_VERSION,
         policy_tag: 1,
         program_header_layout: PROGRAM_HEADER_LAYOUT_V1,
+        isa: isa_surface_v1()?,
         syscalls,
         pointer_type_ids,
         core_query_projections,
@@ -3159,19 +3239,47 @@ fn collect_abi_surface(policy: crate::SyscallPolicy) -> Result<AbiSurface, AbiSu
         durable_state,
     })
 }
+mod generic_carrier;
+mod runtime_lifecycle;
+pub use generic_carrier::GENERIC_CARRIER_HOST_PROFILE;
+pub use runtime_lifecycle::{
+    RUNTIME_LIFECYCLE_HOST_PROFILE, SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION,
+    SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION,
+};
+
 fn build_abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<Vec<u8>, AbiSurfaceError> {
-    encode_abi_surface(&collect_abi_surface(policy)?)
+    match policy {
+        crate::SyscallPolicy::AbiV1 => encode_abi_surface(&collect_abi_surface(policy)?),
+        crate::SyscallPolicy::AbiV1RuntimeLifecycle => runtime_lifecycle::descriptor(),
+        crate::SyscallPolicy::AbiV1GenericCarrier => generic_carrier::descriptor(),
+    }
 }
 fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8], AbiSurfaceError> {
     use std::sync::OnceLock;
     static ABI_V1: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
-    let crate::SyscallPolicy::AbiV1 = policy;
-    match ABI_V1.get_or_init(|| build_abi_surface_descriptor(policy)) {
+    static RUNTIME_LIFECYCLE: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
+    static GENERIC_CARRIER: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
+    let cached = match policy {
+        crate::SyscallPolicy::AbiV1 => &ABI_V1,
+        crate::SyscallPolicy::AbiV1RuntimeLifecycle => &RUNTIME_LIFECYCLE,
+        crate::SyscallPolicy::AbiV1GenericCarrier => &GENERIC_CARRIER,
+    };
+    match cached.get_or_init(|| build_abi_surface_descriptor(policy)) {
         Ok(descriptor) => Ok(descriptor.as_slice()),
         Err(error) => Err(*error),
     }
 }
-/// Compute the stable first-release ABI hash for the complete allowed surface.
+/// ABI descriptor hash of a named host policy: the hash of the profile
+/// [`crate::IvmProfileId::of_policy`] binds it to.
+///
+/// [`crate::SyscallPolicy::AbiV1`] is the frozen baseline profile (`7531b45d…`,
+/// [`compute_baseline_abi_hash`]); the runtime-lifecycle policy is a C10 surface
+/// ([`compute_c10_abi_hash`]).
+#[must_use]
+pub fn compute_abi_hash(policy: crate::SyscallPolicy) -> [u8; 32] {
+    crate::IvmProfileId::of_policy(policy).abi_hash()
+}
+/// Compute the ABI hash of one named policy's surface on the C10 engine.
 ///
 /// The domain-separated, versioned, length-prefixed descriptor binds the ABI-v1 policy tag;
 /// indexed-literal opcodes, table kinds, and payload layouts; every sorted syscall signature and
@@ -3188,12 +3296,80 @@ fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8],
 /// phase tags remain bound independently by the gas-schedule hash. A malformed compiled registry
 /// returns a diagnostic sentinel with an invalid Iroha-hash marker; release tests require that path
 /// to be unreachable, and a valid Iroha hash can never equal such a sentinel.
-pub fn compute_abi_hash(policy: crate::SyscallPolicy) -> [u8; 32] {
+#[must_use]
+pub fn compute_c10_abi_hash(policy: crate::SyscallPolicy) -> [u8; 32] {
     match abi_surface_descriptor(policy) {
         Ok(descriptor) => *iroha_crypto::Hash::new(descriptor).as_ref(),
         Err(error) => invalid_abi_surface_hash(error),
     }
 }
+/// Program-header layout bound by the baseline descriptor (anchor `77600a4840`).
+const BASELINE_PROGRAM_HEADER_LAYOUT_V1: &str = "49-bytes:magic[4]=IVM\\0;version_major:u8=1;version_minor:u8=1;mode:u8;vector_length:u8;max_cycles:u64le;abi_version:u8;abi_hash[32]=Iroha-Hash-v1(canonical-ABI-descriptor-for-abi_version;Blake2b-256-with-final-byte-LSB-set-to-1);abi-hash-validated-before-prefix-or-instruction-decode";
+/// Descriptor format version of the baseline descriptor.
+const BASELINE_ABI_SURFACE_DESCRIPTOR_FORMAT_VERSION: u16 = 10;
+/// Fault layout bound by the baseline descriptor: the original `IvmFaultKindV1` tags.
+const BASELINE_FAULT_LAYOUT_V1: &str = "IvmFaultV1={kind:IvmFaultKindV1,site:IvmFaultSiteV1};IvmFaultSiteV1={code_hash:Hash,selector:IvmInvocationSelectorV1,position:IvmFaultPositionV1};selector=Generic0|Entrypoint1(u32-CNTR-ordinal);position=Initialization0|Execute1{pc_offset:u64-executable-relative}|ReturnValidation2;kind=OutOfGas0|MemoryLimitExceeded1|MemoryAccessViolation2|MisalignedAccess3|MemoryOutOfBounds4|DecodeError5|InvalidOpcode6|UnknownSyscall7|UnsupportedSyscall8|GasCostOverflow9|Numeric10(NumericFaultV1)|PointerAbi11(PointerAbiFaultV1)|AssertionFailed12|ExceededMaxCycles13|InvalidMetadata14|InvalidVectorLength15|MissingHalt16|VectorExtensionDisabled17|ZkExtensionDisabled18|NullifierAlreadyUsed19|PermissionDenied20|PrivacyViolation21|RegisterOutOfBounds22|NoritoInvalid23|AbiTypeNotAllowed24|HostOutputItemsExceeded25|HostOutputBytesExceeded26|AmxBudgetExceeded27|ReentrantCall28|CallDepthExceeded29;numeric-and-pointer-tags=canonical-numeric-surface;JSON-enums=kind+value;structs=closed-required-fields";
+/// Surface of the frozen baseline profile.
+///
+/// The baseline descriptor is the anchor's: the same syscall, pointer, query, durable-state,
+/// entrypoint, numeric and private-input surface as ABI V1 today, with the original header layout,
+/// fault tags, numeric fault list (no `register_integer_overflow`) and descriptor format version,
+/// and without the instruction-set record that C10 added.
+fn collect_baseline_abi_surface() -> Result<AbiSurface, AbiSurfaceError> {
+    let mut surface = collect_abi_surface(crate::SyscallPolicy::AbiV1)?;
+    surface.descriptor_format_version = BASELINE_ABI_SURFACE_DESCRIPTOR_FORMAT_VERSION;
+    surface.program_header_layout = BASELINE_PROGRAM_HEADER_LAYOUT_V1;
+    surface.entrypoint.fault_layout = BASELINE_FAULT_LAYOUT_V1;
+    let register_overflow = crate::numeric::C10_REGISTER_INTEGER_OVERFLOW_TAG;
+    surface
+        .numeric
+        .faults
+        .retain(|fault| fault.tag != register_overflow);
+    Ok(surface)
+}
+/// Canonical ABI descriptor bytes of the frozen baseline profile.
+///
+/// Returns `None` only for a malformed compiled registry, which release tests rule out.
+#[must_use]
+pub fn baseline_abi_surface_descriptor() -> Option<&'static [u8]> {
+    use std::sync::OnceLock;
+    static BASELINE: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
+    BASELINE
+        .get_or_init(|| {
+            encode_abi_surface_with(&collect_baseline_abi_surface()?, IsaRecord::Absent)
+        })
+        .as_ref()
+        .ok()
+        .map(Vec::as_slice)
+}
+/// ABI hash of the frozen baseline profile (`7531b45d…`).
+#[must_use]
+pub fn compute_baseline_abi_hash() -> [u8; 32] {
+    use std::sync::OnceLock;
+    static HASH: OnceLock<[u8; 32]> = OnceLock::new();
+    *HASH.get_or_init(|| {
+        let descriptor = encode_abi_surface_with(
+            &match collect_baseline_abi_surface() {
+                Ok(surface) => surface,
+                Err(error) => return invalid_abi_surface_hash(error),
+            },
+            IsaRecord::Absent,
+        );
+        match descriptor {
+            Ok(descriptor) => *iroha_crypto::Hash::new(descriptor).as_ref(),
+            Err(error) => invalid_abi_surface_hash(error),
+        }
+    })
+}
+/// Resolve an exact implemented ABI V1 host identity. Unknown identities never select a fallback.
+#[must_use]
+pub fn policy_for_abi_hash(hash: &[u8; 32]) -> Option<crate::SyscallPolicy> {
+    crate::IvmProfileId::IMPLEMENTED
+        .into_iter()
+        .map(crate::IvmProfileId::policy)
+        .find(|policy| compute_abi_hash(*policy) == *hash)
+}
+
 #[cfg(test)]
 #[path = "syscalls/access_profile_tests.rs"]
 mod access_profile_tests;
@@ -3489,7 +3665,7 @@ mod tests {
         assert_eq!(surface.len(), allowed.len());
         assert!(build_abi_surface_descriptor(crate::SyscallPolicy::AbiV1).is_ok());
         assert!(abi_surface_descriptor(crate::SyscallPolicy::AbiV1).is_ok());
-        let hash = compute_abi_hash(crate::SyscallPolicy::AbiV1);
+        let hash = compute_c10_abi_hash(crate::SyscallPolicy::AbiV1);
         assert_ne!(hash, INVALID_ABI_SURFACE_HASH);
         assert_eq!(hash[hash.len() - 1] & 1, 1, "valid Iroha hash marker");
     }
@@ -3509,6 +3685,86 @@ mod tests {
         }
         assert_surface_mutation_changes_hash(|candidate| {
             candidate.entrypoint.invocation_outcome = "commit-error-returns-and-allow-reentry";
+        });
+    }
+    #[test]
+    fn baseline_descriptor_is_the_anchor_surface_without_the_isa_record() {
+        let baseline = collect_baseline_abi_surface().unwrap();
+        let current = canonical_surface();
+        assert_eq!(baseline.descriptor_format_version, 10);
+        assert!(baseline.program_header_layout.starts_with("49-bytes:"));
+        assert!(baseline.program_header_layout.contains("vector_length:u8"));
+        assert!(
+            baseline
+                .entrypoint
+                .fault_layout
+                .contains("InvalidVectorLength15|MissingHalt16")
+        );
+        assert_eq!(
+            baseline.numeric.faults.len() + 1,
+            current.numeric.faults.len()
+        );
+        assert_eq!(baseline.syscalls, current.syscalls);
+        assert_eq!(baseline.pointer_type_ids, current.pointer_type_ids);
+        let descriptor = baseline_abi_surface_descriptor().unwrap();
+        assert_eq!(
+            *iroha_crypto::Hash::new(descriptor).as_ref(),
+            compute_baseline_abi_hash()
+        );
+        assert_ne!(
+            compute_baseline_abi_hash(),
+            compute_c10_abi_hash(crate::SyscallPolicy::AbiV1)
+        );
+        // The baseline descriptor never contains the C10 instruction-set record.
+        let isa_name = b"isa";
+        let mut with_isa = Vec::new();
+        append_abi_field(&mut with_isa, isa_name).unwrap();
+        assert!(
+            !descriptor
+                .windows(with_isa.len())
+                .any(|window| window == with_isa.as_slice())
+        );
+        assert_eq!(
+            compute_baseline_abi_hash(),
+            hex_literal::hex!("7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7"),
+            "the frozen baseline ABI hash of the installed selection"
+        );
+    }
+    #[test]
+    fn abi_hash_binds_isa_layout_registers_tag_rule_and_fault_semantics() {
+        let surface = canonical_surface();
+        assert_eq!(surface.isa.register_count, 32);
+        assert_eq!(surface.isa.opcodes.len(), 58);
+        assert!(
+            surface
+                .isa
+                .opcodes
+                .windows(2)
+                .all(|pair| pair[0].opcode < pair[1].opcode)
+        );
+        assert!(surface.isa.opcodes.iter().any(|opcode| {
+            opcode.opcode == crate::instruction::wide::system::SCALL
+                && opcode.layout == "number24[23:0]"
+        }));
+        assert!(surface.isa.tag_rule.contains("dest=OR(rs1-tag,rs2-tag)"));
+        assert!(
+            surface
+                .isa
+                .fault_semantics
+                .contains("Numeric(RegisterIntegerOverflow)")
+        );
+        assert_surface_mutation_changes_hash(|candidate| candidate.isa.register_count = 31);
+        assert_surface_mutation_changes_hash(|candidate| {
+            candidate.isa.opcodes[0].layout = "rd[23:16]+rs1[15:8]+rs2[7:0]";
+        });
+        assert_surface_mutation_changes_hash(|candidate| {
+            candidate.isa.tag_rule = "binary-operands-require-equal-tags";
+        });
+        assert_surface_mutation_changes_hash(|candidate| {
+            candidate.isa.fault_semantics = "division-by-zero=AssertionFailed";
+        });
+        assert_surface_mutation_changes_hash(|candidate| {
+            candidate.isa.word_layout = "registers=256";
         });
     }
     #[test]
@@ -3534,8 +3790,9 @@ mod tests {
             "Execute1{pc_offset:u64-executable-relative}",
             "Numeric10(NumericFaultV1)",
             "PointerAbi11(PointerAbiFaultV1)",
-            "ReentrantCall28",
-            "CallDepthExceeded29",
+            "ReentrantCall25",
+            "CallDepthExceeded26",
+            "ControlFlowViolation27",
         ] {
             assert!(surface.entrypoint.fault_layout.contains(layout));
         }
@@ -3608,7 +3865,7 @@ mod tests {
     fn abi_hash_descriptor_binds_every_semantic_surface_component() {
         let surface = canonical_surface();
         let canonical = descriptor_hash(&surface);
-        assert_eq!(canonical, compute_abi_hash(crate::SyscallPolicy::AbiV1));
+        assert_eq!(canonical, compute_c10_abi_hash(crate::SyscallPolicy::AbiV1));
         assert_surface_mutation_changes_hash(|changed| {
             changed.descriptor_format_version += 1;
         });
@@ -3662,7 +3919,7 @@ mod tests {
     fn abi_hash_uses_the_documented_iroha_hash_v1_commitment() {
         let descriptor = abi_surface_descriptor(crate::SyscallPolicy::AbiV1)
             .expect("the canonical ABI-v1 descriptor must be available");
-        let hash = compute_abi_hash(crate::SyscallPolicy::AbiV1);
+        let hash = compute_c10_abi_hash(crate::SyscallPolicy::AbiV1);
         assert_eq!(hash, *iroha_crypto::Hash::new(descriptor).as_ref());
         assert_ne!(
             hash,
@@ -4840,6 +5097,7 @@ mod tests {
                 ("invalid_failure_mode", 11),
                 ("reserved_register_nonzero", 12),
                 ("negative_square_root", 13),
+                ("register_integer_overflow", 14),
             ]
         );
         assert_eq!(

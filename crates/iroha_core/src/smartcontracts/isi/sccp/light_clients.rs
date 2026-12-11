@@ -402,7 +402,7 @@ fn activate_profile_in(
 }
 
 /// Apply an enacted `ActivateLightClientProfile` against this release's compiled profiles; see
-/// [`activate_profile_in`].
+/// `activate_profile_in`.
 ///
 /// # Errors
 ///
@@ -1553,6 +1553,7 @@ mod tests {
             ethereum: &LATER_ETHEREUM[..count],
             bsc: BSC_MAINNET_VERSIONS,
             ton: TON_MAINNET_VERSIONS,
+            ton_testnet: iroha_sccp::light_client::profile::TON_TESTNET_VERSIONS,
         }
     }
 

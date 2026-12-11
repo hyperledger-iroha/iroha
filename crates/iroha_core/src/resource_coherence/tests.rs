@@ -744,6 +744,14 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
         &mut original_private.private_settlement_staged_locks,
     );
     std::mem::swap(
+        &mut config.world.private_settlement_lock_counts,
+        &mut original_private.private_settlement_lock_counts,
+    );
+    std::mem::swap(
+        &mut config.world.private_settlement_lock_expiries,
+        &mut original_private.private_settlement_lock_expiries,
+    );
+    std::mem::swap(
         &mut config.world.private_settlement_receipts,
         &mut original_private.private_settlement_receipts,
     );
@@ -764,15 +772,14 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
     let keys: Vec<_> = (0..3)
         .map(|i| KeyPair::from_seed(vec![0x72 + i; 32], Algorithm::Ed25519))
         .collect();
-    let sponsor = AccountId::new_multisig(
-        MultisigPolicy::new(
-            2,
-            keys.iter()
-                .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
-                .collect(),
-        )
-        .unwrap(),
-    );
+    let policy = MultisigPolicy::new(
+        2,
+        keys.iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let sponsor = AccountId::new_multisig(policy.clone());
     let mut manifest = bundle.manifest;
     manifest.sponsor = sponsor.clone();
     manifest.bundle_id = manifest.computed_bundle_id().unwrap();
@@ -785,7 +792,10 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
         manifest,
         PrivateSettlementAbortReasonV1::Expired,
     )])
-    .sign_multisig(keys[..2].iter().map(iroha_crypto::KeyPair::private_key));
+    .sign_multisig_with_policy(
+        &policy,
+        keys[..2].iter().map(iroha_crypto::KeyPair::private_key),
+    );
     cleanup.verify_signature().unwrap();
     assert_eq!(cleanup.signature_count(), 2);
     let update = chain.sign(
@@ -826,8 +836,8 @@ fn signed_genesis_installs_initial_private_policy_at_the_first_successor() {
     use iroha_data_model::{
         isi::privacy::SchedulePrivacyProtocolLimitsUpdateV1,
         privacy::{
-            IvmPrivateNoteLimitsV1, PrivacyProtocolIdV1, PrivacyProtocolLimitsV1,
-            PrivacyProtocolPolicyKeyV1,
+            IvmPrivateNoteLimitsV1, PrivacyProtocolPolicyKeyV1, PrivacyRuntimeProtocolIdV1,
+            PrivacyRuntimeProtocolLimitsV1,
         },
     };
     // The reduced generic transaction cap needs its own privacy-policy successor;
@@ -847,15 +857,17 @@ fn signed_genesis_installs_initial_private_policy_at_the_first_successor() {
         .to_custom_parameter()
         .unwrap(),
     ));
-    let protocol = PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
+    let protocol = PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
     config.genesis_instructions.push(
         SchedulePrivacyProtocolLimitsUpdateV1::new(
-            protocol,
+            (protocol).try_into().expect("frozen Exact12 test input"),
             2,
-            PrivacyProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(IvmPrivateNoteLimitsV1 {
+            (PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(IvmPrivateNoteLimitsV1 {
                 max_input_count: 1,
                 max_output_count: 1,
-            }),
+            }))
+            .try_into()
+            .expect("frozen Exact12 test input"),
         )
         .into(),
     );
@@ -933,6 +945,14 @@ fn native_cleanup_reservation_uses_only_the_matching_cuts_outstanding_locks() {
     std::mem::swap(
         &mut world.private_settlement_staged_locks,
         &mut prepared.private_settlement_staged_locks,
+    );
+    std::mem::swap(
+        &mut world.private_settlement_lock_counts,
+        &mut prepared.private_settlement_lock_counts,
+    );
+    std::mem::swap(
+        &mut world.private_settlement_lock_expiries,
+        &mut prepared.private_settlement_lock_expiries,
     );
     for result in [
         validate_final_policy(&world.view(), 2),

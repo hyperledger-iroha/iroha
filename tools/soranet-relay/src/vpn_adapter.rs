@@ -5,10 +5,12 @@
 //! tested without a full tunnel implementation.
 use crate::vpn::{
     CoverFrameMeta, PaddedCell, VpnFrameBuildError, VpnFrameIoError, VpnOverlay, VpnSession,
-    VpnSessionStateError, read_frame as read_padded_frame, schedule_frames,
+    VpnSessionStateError, read_frame as read_padded_frame, read_frame_into, schedule_frames,
     send_scheduled_frames_with_adapter, write_frame as write_padded_frame,
 };
-use iroha_data_model::soranet::vpn::{VpnCellClassV1, VpnCellFlagsV1, VpnCellV1, VpnFlowLabelV1};
+use iroha_data_model::soranet::vpn::{
+    VpnCellClassV1, VpnCellFlagsV1, VpnCellV1, VpnCellViewV1, VpnFlowLabelV1, VpnPaddedCellV1,
+};
 use rand::{TryRng as _, rngs::SysRng};
 use std::{fmt, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -153,14 +155,28 @@ impl VpnAdapter {
         expected_circuit_id: [u8; 16],
         expected_flow_label: VpnFlowLabelV1,
     ) -> Result<VpnCellV1, VpnFrameIoError> {
-        let cell = read_padded_frame(&self.overlay, reader).await?;
+        let mut frame = VpnPaddedCellV1::zeroed();
+        self.read_bound_ingress_into(reader, &mut frame, expected_circuit_id, expected_flow_label)
+            .await
+            .map(VpnCellV1::from)
+    }
+    /// Read a cell into the caller's buffer and check its session binding before accounting.
+    pub(crate) async fn read_bound_ingress_into<'a, R: AsyncRead + Unpin>(
+        &self,
+        reader: &mut R,
+        frame: &'a mut VpnPaddedCellV1,
+        expected_circuit_id: [u8; 16],
+        expected_flow_label: VpnFlowLabelV1,
+    ) -> Result<VpnCellViewV1<'a>, VpnFrameIoError> {
+        let cell = read_frame_into(&self.overlay, reader, frame).await?;
         if cell.header.circuit_id != expected_circuit_id
             || cell.header.flow_label != expected_flow_label
         {
             return Err(VpnFrameIoError::SessionBindingMismatch);
         }
         self.session.record_ingress_sequence(cell.header.sequence)?;
-        self.session.record_parsed_ingress(&cell);
+        self.session
+            .record_classified_ingress(cell.header.class, u64::from(cell.header.payload_len));
         Ok(cell)
     }
     /// Pad, write, and account for an egress VPN frame to an async writer.
@@ -329,7 +345,25 @@ impl VpnBridge {
         writer: &mut W,
         payloads: &[Vec<u8>],
     ) -> Result<VpnBridgeSendOutcome, VpnFrameIoError> {
-        if payloads.is_empty() {
+        self.send_chunks(writer, payloads.iter().map(Vec::as_slice))
+            .await
+    }
+    /// Fragment and send a single buffer as one or more data frames.
+    pub async fn send_buffer<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        buffer: &[u8],
+    ) -> Result<VpnBridgeSendOutcome, VpnFrameIoError> {
+        self.send_chunks(writer, buffer.chunks(VpnCellV1::max_payload_len()))
+            .await
+    }
+    async fn send_chunks<'a, W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        chunks: impl ExactSizeIterator<Item = &'a [u8]>,
+    ) -> Result<VpnBridgeSendOutcome, VpnFrameIoError> {
+        let data_frames = chunks.len();
+        if data_frames == 0 {
             return Ok(VpnBridgeSendOutcome {
                 data_frames: 0,
                 cover_frames: 0,
@@ -337,15 +371,15 @@ impl VpnBridge {
         }
         let start_sequence = self.next_sequence;
         let overlay = self.adapter.overlay();
-        let mut data_cells = Vec::with_capacity(payloads.len());
-        for payload in payloads {
+        let mut data_cells = Vec::with_capacity(data_frames);
+        for chunk in chunks {
             data_cells.push(overlay.data_cell(
                 self.circuit_id,
                 self.flow_label,
                 0,
                 self.ack,
                 self.flags,
-                payload.clone(),
+                chunk.to_vec(),
             )?);
         }
         let mut cover_flags = self.cover_flags;
@@ -364,12 +398,13 @@ impl VpnBridge {
             &self.circuit_id,
             self.flow_label,
             start_sequence,
-            payloads.len(),
+            data_frames,
         )?;
         let schedule_result = schedule_frames(overlay, data_cells, cover_meta, batch_seed);
         zeroize::Zeroize::zeroize(&mut batch_seed);
         let schedule = schedule_result.map_err(VpnFrameIoError::Build)?;
-        let cover_frames = schedule.iter().filter(|frame| frame.is_cover).count();
+        // Each data cell occupies exactly one non-cover slot in the schedule.
+        let cover_frames = schedule.len() - data_frames;
         let frame_count =
             u64::try_from(schedule.len()).map_err(|_| VpnFrameBuildError::SequenceExhausted)?;
         let next_sequence = start_sequence
@@ -387,27 +422,9 @@ impl VpnBridge {
         )
         .await?;
         Ok(VpnBridgeSendOutcome {
-            data_frames: payloads.len(),
+            data_frames,
             cover_frames,
         })
-    }
-    /// Fragment and send a single buffer as one or more data frames.
-    pub async fn send_buffer<W: AsyncWrite + Unpin>(
-        &mut self,
-        writer: &mut W,
-        buffer: &[u8],
-    ) -> Result<VpnBridgeSendOutcome, VpnFrameIoError> {
-        if buffer.is_empty() {
-            return Ok(VpnBridgeSendOutcome {
-                data_frames: 0,
-                cover_frames: 0,
-            });
-        }
-        let mut payloads = Vec::new();
-        for chunk in buffer.chunks(VpnCellV1::max_payload_len()) {
-            payloads.push(chunk.to_vec());
-        }
-        self.send_payloads(writer, &payloads).await
     }
     /// Pump bytes from a TUN-like reader into VPN frames written to `vpn_writer`.
     pub async fn pump_tun_to_vpn<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -446,14 +463,15 @@ impl VpnBridge {
         vpn_reader: &mut R,
         tun_writer: &mut W,
     ) -> Result<(), VpnFrameIoError> {
+        let mut frame = VpnPaddedCellV1::zeroed();
         match self
             .adapter
-            .read_bound_ingress_frame(vpn_reader, self.circuit_id, self.flow_label)
+            .read_bound_ingress_into(vpn_reader, &mut frame, self.circuit_id, self.flow_label)
             .await
         {
             Ok(cell) => match cell.header.class {
                 VpnCellClassV1::Data => tun_writer
-                    .write_all(&cell.payload)
+                    .write_all(cell.payload)
                     .await
                     .map_err(VpnFrameIoError::Io),
                 VpnCellClassV1::Cover | VpnCellClassV1::KeepAlive | VpnCellClassV1::Control => {
@@ -710,7 +728,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bound_ingress_rejects_foreign_session_before_accounting() {
+    async fn bound_ingress_borrows_payload_and_accounts_only_for_accepted_sequences() {
         let metrics = Arc::new(Metrics::new());
         metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
         let overlay = VpnOverlay::from_config(Default::default());
@@ -747,5 +765,33 @@ mod tests {
         let snapshot = metrics.snapshot();
         assert_eq!(0, snapshot.vpn_ingress_frames);
         assert_eq!(0, snapshot.vpn_ingress_bytes);
+
+        let mut frame = VpnPaddedCellV1::zeroed();
+        let view = adapter
+            .read_bound_ingress_into(&mut padded.frame.as_ref(), &mut frame, [0x44; 16], flow)
+            .await
+            .expect("accept the same sequence for the bound session");
+        assert_eq!(view.payload, &[0xCD; 8]);
+        let payload_ptr = view.payload.as_ptr();
+        assert_eq!(
+            payload_ptr,
+            frame.as_ref()[VpnCellHeaderV1::serialized_len()..].as_ptr()
+        );
+        let replay = adapter
+            .read_bound_ingress_into(&mut padded.frame.as_ref(), &mut frame, [0x44; 16], flow)
+            .await
+            .expect_err("reject previously accepted sequence");
+        assert!(matches!(
+            replay,
+            VpnFrameIoError::SessionState(VpnSessionStateError::Cell(
+                iroha_data_model::soranet::vpn::VpnCellError::NonMonotonicSequence {
+                    last: 3,
+                    actual: 3
+                }
+            ))
+        ));
+        let snapshot = metrics.snapshot();
+        assert_eq!(1, snapshot.vpn_ingress_frames);
+        assert_eq!(8, snapshot.vpn_ingress_bytes);
     }
 }

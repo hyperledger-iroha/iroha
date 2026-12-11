@@ -147,17 +147,22 @@ impl<'a> DeepPolynomialSource<'a> {
     /// The checked pair retains the trace generator supplied by the geometry
     /// owner. This step does not establish commitment or AIR consistency.
     pub(super) fn prepare(self, points: OodPair) -> PreparedDeepPolynomial<'a> {
-        let trace_answers = points.points().map(|point| {
-            core::array::from_fn(|column| {
-                (0..self.trace.extent(column))
-                    .rev()
-                    .fold(F::ZERO, |value, degree| {
-                        value
-                            .mul(point)
-                            .add(F::embed_base(self.trace.coefficient(column, degree)))
+        let pairs = match self.trace {
+            TraceCoefficients::VanishingReplay(replay) => replay.evaluate_trace_at(points.points()),
+            #[cfg(test)]
+            TraceCoefficients::Dense(columns) => columns
+                .iter()
+                .map(|column| {
+                    points.points().map(|point| {
+                        column.iter().rev().fold(F::ZERO, |sum, &coefficient| {
+                            sum.mul(point).add(F::embed_base(coefficient))
+                        })
                     })
-            })
-        });
+                })
+                .collect(),
+        };
+        let trace_answers =
+            core::array::from_fn(|point| core::array::from_fn(|column| pairs[column][point]));
         let quotient_answers = self.quotient_halves().map(|half| {
             half.iter().rev().fold(F::ZERO, |value, &coefficient| {
                 value.mul(points.points()[0]).add(coefficient)

@@ -1,4 +1,4 @@
-//! Authenticated, immutable E1 expiry before any Slot or enrollment phase selection.
+//! Authenticated, immutable E1 expiry before any Slot selection.
 
 use super::{prekey_owner::Pending, *};
 
@@ -94,7 +94,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                 return Err(Error::Original("pre-key expiry dispatch binding"));
             }
         }
-        self.require_expiry_unselected(&id)?;
+        self.require_expiry_unselected(&id, &client, accepted, &permit)?;
         // A lost Slot/Phase association must not release actual custody. Missing intents are
         // not absence either, except for the already terminal provider no-marker form.
         for slot in self.provider.slots()? {
@@ -103,13 +103,18 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                     return Err(Error::Original("selected pre-key slot lost"));
                 }
                 Some(_) => {}
+                None if self.provider.foreign_enrollment_without_intent(&slot)? => {}
                 None if self.provider.is_abandoned_without_marker(&slot)? => {}
+                None if self.provider.is_key_only_orphan_of_another_challenge(
+                    &slot,
+                    &permit.body.challenge.challenge_digest(),
+                )? => {}
                 None => return Err(Error::Original("unselected custody intent lost")),
             }
         }
         self.provider
             .prekey_adopt(&id, &[PreKeyRecordV1::Client, PreKeyRecordV1::Accepted])?;
-        self.require_expiry_unselected(&id)?;
+        self.require_expiry_unselected(&id, &client, accepted, &permit)?;
         if self
             .provider
             .prekey_read(&id, PreKeyRecordV1::Client)?
@@ -126,17 +131,76 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         Ok(())
     }
 
-    fn require_expiry_unselected(&self, id: &[u8; 32]) -> Result<(), Error> {
-        for role in [
-            PreKeyRecordV1::Slot,
-            PreKeyRecordV1::Phase,
-            PreKeyRecordV1::Cancelled,
-        ] {
+    /// No Slot selection, no cancellation, and no Phase that could have permitted a key effect.
+    ///
+    /// The Phase is published before the Slot it names, so an authorization interrupted between
+    /// the two leaves exactly this attempt's `PreIntent` Phase. No intent exists and no key can
+    /// have been generated while the Phase is `PreIntent`, and only a live permit could still
+    /// publish the Slot. That Phase is durably adopted and is accepted only if it names exactly
+    /// these originals and its slot holds no custody at all. A later Phase without its Slot is
+    /// a lost selection and refuses like a present one.
+    fn require_expiry_unselected(
+        &self,
+        id: &[u8; 32],
+        client: &[u8],
+        accepted: &[u8],
+        permit: &KagemushaEnrollmentPermitV1,
+    ) -> Result<(), Error> {
+        for role in [PreKeyRecordV1::Slot, PreKeyRecordV1::Cancelled] {
             if self.provider.prekey_read(id, role)?.is_some() {
                 return Err(Error::Phase);
             }
         }
-        Ok(())
+        let Some(state) = self.provider.enrollment_phase(id)? else {
+            return Ok(());
+        };
+        // Exactly the Slot selection the interrupted authorization was about to publish.
+        let permit_digest = kagemusha_wallet_prekey_permit_digest_v1(accepted);
+        let named = PreKeySlotSelectionV1 {
+            version: 1,
+            client_nonce: permit.body.client_nonce,
+            permit_digest,
+            slot: state.binding.slot,
+            generation_policy: state.binding.generation_policy,
+        };
+        let authenticated = self.require_enrollment_phase(
+            id,
+            &named,
+            client,
+            permit_digest,
+            &permit.body.challenge,
+            KagemushaWalletEnrollmentDatesV1 {
+                issued_at_ms: permit.body.created_at_ms,
+                expires_at_ms: permit.body.expires_at_ms,
+            },
+        )?;
+        if !matches!(
+            authenticated.phase,
+            KagemushaWalletEnrollmentPhaseV1::PreIntent
+        ) {
+            return Err(Error::Phase);
+        }
+        let slot = KagemushaWalletSlotIdV1(named.slot);
+        if self.provider.slots()?.contains(&slot) {
+            return Err(KagemushaWalletProviderErrorV1::UnavailableCustodyData {
+                object: "selected pre-key slot",
+            }
+            .into());
+        }
+        // Android lists slot directories but cannot enumerate hardware-only keys. The
+        // authenticated Phase gives us the exact slot to check even after directory loss.
+        match self.provider.probe_payment_key(&slot)? {
+            KagemushaWalletProbeV1::Absent => Ok(()),
+            KagemushaWalletProbeV1::Present(_) => {
+                Err(KagemushaWalletProviderErrorV1::UnavailableCustodyData {
+                    object: "selected pre-key slot",
+                }
+                .into())
+            }
+            KagemushaWalletProbeV1::Unavailable(reason) => {
+                Err(KagemushaWalletProviderErrorV1::Unavailable(reason).into())
+            }
+        }
     }
 
     /// Fresh publication binds the exact current dispatch. Retry adopts the already signed

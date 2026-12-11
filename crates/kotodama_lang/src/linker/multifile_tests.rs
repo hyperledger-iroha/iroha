@@ -456,7 +456,7 @@ fn included_contract_fragment_cannot_export_declarations() {
 fn splitting_declarations_preserves_artifact_and_durable_interface() {
     let declarations = "error enum Failure { #[message(\"Balance too low\")] Low = 1001; } state int funds; hajimari() { funds = 0; }";
     let functions = "fn read_balance() -> int { funds } view fn balance() authorize(anyone) -> int { read_balance() } view fn failure() authorize(anyone) -> Failure { Failure::Low }";
-    let session = crate::session::CompilerSession::new(crate::compiler::CompilerOptions::default());
+    let session = crate::session::CompilerSession::new(crate::compiler::CompilerOptions::c10());
     let single = session
         .build_source_bundle(project(
             &format!("seiyaku Wallet {{ {declarations} {functions} }}"),
@@ -536,7 +536,7 @@ fn standalone_test_source_catalog_is_retained() {
     let tests = crate::session::TestSourceUnit { source_name: "tests.ko".into(), source: r#"module Tests { koto_test { target: "app.ko" } error enum Failure { #[message("A test failure")] Bad = 1; } #[test] fn ok() { require(value() == 1, Failure::Bad); } }"#.into() };
     let session = crate::session::CompilerSession::new(crate::compiler::CompilerOptions {
         mode: crate::compiler::CompilerMode::Test,
-        ..crate::compiler::CompilerOptions::default()
+        ..crate::compiler::CompilerOptions::c10()
     });
     let output = session.build_test_sources(&target, &[tests]).unwrap();
     assert!(
@@ -846,7 +846,7 @@ fn event_payloads_resolve_imported_nominal_types_and_included_declarations() {
 
 #[test]
 fn compiled_contract_imports_admit_exact_owner_artifacts() {
-    let artifact = crate::compiler::Compiler::new()
+    let artifact = crate::compiler::Compiler::new_c10()
         .compile_source("seiyaku Pool { view fn quote() authorize(anyone) -> int { 7 } }")
         .unwrap();
     let expected = ivm_artifact_admission::verify_contract_artifact(&artifact).unwrap();
@@ -915,7 +915,7 @@ fn compiled_contract_imports_reject_invalid_bytes_and_alias_collisions() {
             .iter()
             .any(|code| code == "E_CONTRACT_IMPORT_INVALID")
     );
-    let artifact = crate::compiler::Compiler::new()
+    let artifact = crate::compiler::Compiler::new_c10()
         .compile_source("seiyaku Pool { view fn quote() authorize(anyone) -> int { 7 } }")
         .unwrap();
     let mut request = project(
@@ -1029,4 +1029,174 @@ fn unused_empty_artifacts_reject_in_root_package_and_dependency_inventories() {
         ModuleBuildGraph::fingerprint(&root).unwrap_err(),
         "local/library@1",
     );
+}
+
+#[test]
+fn compiled_contract_import_accepts_exact_named_profile_without_selecting_its_caller_profile() {
+    let mut artifact =
+        crate::compiler::Compiler::new_with_options(crate::compiler::CompilerOptions {
+            host_policy: crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+            ..crate::compiler::CompilerOptions::c10()
+        })
+        .compile_source("seiyaku Pool { view fn quote() authorize(anyone) -> int { 7 } }")
+        .unwrap();
+    let expected =
+        ivm_artifact_admission::verify_contract_artifact_with_declared_profile(&artifact).unwrap();
+    let mut request = project(
+        r#"seiyaku App { import seiyaku "./pool.to" as Pool; view fn value() authorize(anyone) -> int { 1 } }"#,
+        &[],
+    );
+    request.artifacts.push(SourceContractArtifact {
+        source_name: "pool.to".into(),
+        artifact: artifact.clone(),
+    });
+    let resolved = ModuleBuildGraph::default()
+        .resolve_sources(request.clone())
+        .unwrap();
+    assert_eq!(
+        resolved.root.contracts["Pool"].code_hash,
+        expected.code_hash
+    );
+    assert_eq!(
+        *resolved.root.contracts["Pool"].interface,
+        expected.contract_interface
+    );
+    artifact[crate::metadata::HEADER_ABI_HASH_OFFSET] ^= 1;
+    request.artifacts[0].artifact = artifact;
+    assert!(
+        codes(request)
+            .iter()
+            .any(|code| code == "E_CONTRACT_IMPORT_INVALID")
+    );
+}
+#[test]
+fn specifications_span_fragments_and_linked_modules() {
+    let typed = link(project(
+        r#"seiyaku App {
+            include "state.ko";
+            import "math.ko" as arithmetic;
+            error enum E { Bad = 1 }
+            permission P;
+            hajimari() { total = 0; }
+            kotoage fn add(int amount) authorize(P)
+                requires(arithmetic::positive(amount), E::Bad)
+                ensures(total == arithmetic::twice(amount) - amount + old(total))
+            {
+                for i in range(1) invariant(arithmetic::positive(i + 1)) { prove(arithmetic::positive(i + 1)); }
+                total = total + arithmetic::twice(amount) - amount;
+            }
+        }"#,
+        &[
+            (
+                "state.ko",
+                "state int total; fn nonnegative(int a) -> bool { a >= 0 } invariant backed(nonnegative(total) || total < 0);",
+            ),
+            (
+                "math.ko",
+                "module Math { export fn positive(int a) -> bool { a > 0 } export fn twice(int a) -> int requires(positive(a)) ensures(result == a + a) { a + a } }",
+            ),
+        ],
+    ));
+    assert_eq!(typed.invariants.len(), 1);
+    assert_eq!(
+        typed.invariants[0].clause.text,
+        "nonnegative(total) || total < 0"
+    );
+    let functions = typed
+        .items
+        .iter()
+        .map(|item| {
+            let crate::semantic::TypedItem::Function(function) = item;
+            (function.name.as_str(), function)
+        })
+        .collect::<BTreeMap<_, _>>();
+    // Every call in a specification names a linked function.
+    let mut specified = 0;
+    for function in functions.values() {
+        for clause in function.spec.clauses() {
+            specified += 1;
+            crate::semantic::visit_expressions(&clause.condition, &mut |expression| {
+                if let crate::semantic::ExprKind::Call { target, .. } = expression.kind()
+                    && let Some(name) = target.user_name()
+                {
+                    assert!(functions.contains_key(name), "{name}");
+                }
+            });
+            assert!(!clause.text.is_empty());
+            assert!(
+                clause
+                    .source
+                    .is_some_and(|source| typed.source_files.contains_key(&source.source))
+            );
+        }
+    }
+    assert_eq!(specified, 4);
+}
+#[test]
+fn linked_specifications_stay_effect_free_and_acyclic() {
+    let library = "module Library { export fn pay(AccountId from, AccountId to, AssetDefinitionId asset) -> int { ledger::asset::transfer(source: from, destination: to, asset_definition: asset, amount: 1); 1 } export fn read(int a) -> int { a } }";
+    let effectful = codes(project(
+        r#"seiyaku App {
+            import "library.ko" as library;
+            kotoage fn run(AccountId a, AccountId b, AssetDefinitionId d) authorize(anyone)
+                ensures(library::pay(a, b, d) == 1)
+            {}
+        }"#,
+        &[("library.ko", library)],
+    ));
+    assert!(
+        effectful.iter().any(|code| code == "E_SPEC_IMPURE"),
+        "{effectful:?}"
+    );
+    let module_invariant = codes(project(
+        r#"seiyaku App { import "library.ko" as library; view fn run() authorize(anyone) -> int { library::read(1) } }"#,
+        &[
+            (
+                "library.ko",
+                "module Library { include \"part.ko\"; export fn read(int a) -> int { a } }",
+            ),
+            ("part.ko", "invariant held(true);"),
+        ],
+    ));
+    assert!(
+        module_invariant
+            .iter()
+            .any(|code| code == "E_SPEC_POSITION" || code == "E_INVALID_MODULE_ITEM"),
+        "{module_invariant:?}"
+    );
+}
+#[test]
+fn a_prove_statement_is_ambiguous_beside_an_included_prove_function() {
+    let ambiguous = codes(project(
+        r#"seiyaku App { include "part.ko"; view fn run() authorize(anyone) -> int { prove(true); 1 } }"#,
+        &[("part.ko", "fn prove(bool a) {}")],
+    ));
+    assert!(
+        ambiguous.iter().any(|code| code == "E_SPEC_POSITION"),
+        "{ambiguous:?}"
+    );
+}
+#[test]
+fn a_clause_never_changes_an_exported_interface() {
+    let plain = "module Library { export fn read(int a) -> int { a } }";
+    let specified = "module Library { #[verified] export fn read(int a) -> int requires(a > 0) ensures(result == a) { a } }";
+    let interface = |library: &str| {
+        let root = r#"seiyaku App { import "library.ko" as library; view fn run() authorize(anyone) -> int { library::read(1) } }"#;
+        let program = link(project(root, &[("library.ko", library)]));
+        program
+            .items
+            .iter()
+            .map(|item| {
+                let crate::semantic::TypedItem::Function(function) = item;
+                (
+                    function.name.clone(),
+                    function.param_types.clone(),
+                    function.ret_ty.clone(),
+                    function.modifiers.clone(),
+                    function.body.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(interface(plain), interface(specified));
 }

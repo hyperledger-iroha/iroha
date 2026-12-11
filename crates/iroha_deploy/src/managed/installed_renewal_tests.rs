@@ -105,7 +105,7 @@ struct Ledger {
 impl Ledger {
     fn new(prepared: &PreparedLocalnet) -> TestResult<Self> {
         let config = prepared.context.load_client_config()?;
-        let (anchor, _, peers) = original_parent(prepared)?;
+        let (anchor, _, peers) = original_parent(prepared, false)?;
         let scope = iroha_genesis::signed_genesis_consensus_metadata(&anchor.genesis)?
             .sumeragi_context
             .root_scope;
@@ -318,13 +318,13 @@ impl Ledger {
                         inventory
                             .authority(StreamTokenAuthorityRole::TokenSigner)?
                             .account
-                            .try_signatory()
-                            == Some(&policy.binding.public_key)
+                            .bind_signer_key(&policy.binding.public_key)
+                            .is_ok()
                             && inventory
                                 .authority(StreamTokenAuthorityRole::CustodyAttester)?
                                 .account
-                                .try_signatory()
-                                == Some(&policy.attester_public_key),
+                                .bind_signer_key(&policy.attester_public_key)
+                                .is_ok(),
                         "configured custody keys differ from the signed-genesis provider roles"
                     );
                     ensure!(

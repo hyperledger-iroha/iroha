@@ -323,7 +323,7 @@ impl Expansion<'_> {
 
 /// The transactions a global block may execute at most: the on-chain transaction cap and the
 /// execution output's network input capacity.
-fn block_capacity(world: &impl WorldReadOnly) -> usize {
+pub(super) fn block_capacity(world: &impl WorldReadOnly) -> usize {
     let parameters = world.parameters().block();
     let inputs = parameters
         .fastpq_source()
@@ -380,14 +380,6 @@ fn expand_from_view<'state>(
     let policy = routing.policy();
     let inputs = routing.inputs(view.world());
     let own = proposal.external_entrypoints_slice();
-    if own
-        .iter()
-        .any(|input| matches!(input, TransactionEntrypoint::AnonymousBallot(_)))
-    {
-        return Err(MergeError::ResourceDeferred(
-            crate::tx::anonymous_ballot_unavailable(),
-        ));
-    }
     let mut step = LaneStepInput {
         time_ms,
         ..LaneStepInput::default()
@@ -473,11 +465,9 @@ fn expand_from_view<'state>(
         step,
     };
     for (index, (lane, tx)) in candidates.into_iter().enumerate() {
-        if matches!(tx, TransactionEntrypoint::AnonymousBallot(_)) {
-            return Err(MergeError::ResourceDeferred(
-                crate::tx::anonymous_ballot_unavailable(),
-            ));
-        }
+        // A signerless ballot routes to lane zero of the global chain only, so one a lane
+        // block carried fails the route check below and is dropped like any other
+        // inadmissible merged input (`specs/parliament_private_ballot_design.md` §3.6).
         let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(&tx));
         let cached = identities.candidates.as_slice()[index];
         let hash = cached.carrier;
@@ -678,10 +668,12 @@ pub fn propose<V: StateReadOnly>(
     let mut merges = Vec::new();
     for offset in 0..active.len() {
         let record = active[(start + offset) % active.len()];
+        let Some(from) = record.merged.height.checked_add(1) else {
+            continue;
+        };
         let Some(tip) = source.tip(record.lane, &record.incarnation)? else {
             continue;
         };
-        let from = record.merged.height.saturating_add(1);
         let last = tip.min(
             record
                 .merged
@@ -766,7 +758,7 @@ fn load(
         if height <= record.active_from {
             return Err(invalid(lane, "the lane is not active yet"));
         }
-        if merge.from != record.merged.height.saturating_add(1) || merge.is_empty() {
+        if record.merged.height.checked_add(1) != Some(merge.from) || merge.is_empty() {
             return Err(invalid(
                 lane,
                 "the range does not continue the merged frontier",
@@ -851,11 +843,6 @@ impl<'policy> Admissibility<'policy> {
             false,
         ) {
             Ok(_) => {}
-            Err(crate::tx::AcceptTransactionFail::AnonymousBallotUnavailable) => {
-                return Err(MergeError::ResourceDeferred(
-                    crate::tx::anonymous_ballot_unavailable(),
-                ));
-            }
             Err(error) => match error.into_execution_deferred() {
                 Ok(original) => return Err(MergeError::RoutingDeferred(original)),
                 Err(_completed) => return Ok(false),
@@ -866,9 +853,8 @@ impl<'policy> Admissibility<'policy> {
                 Ok(commitment.payload().reveal_after_height > block.header().height().get())
             }
             TransactionEntrypoint::External(_) | TransactionEntrypoint::SealedReveal(_) => Ok(true),
-            TransactionEntrypoint::AnonymousBallot(_) => Err(MergeError::ResourceDeferred(
-                crate::tx::anonymous_ballot_unavailable(),
-            )),
+            // No lane carries a ballot: a merged one is never admitted.
+            TransactionEntrypoint::AnonymousBallot(_) => Ok(false),
         }
     }
 }

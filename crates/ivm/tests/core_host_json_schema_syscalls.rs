@@ -10,9 +10,9 @@ use iroha_model_base::topology::DataSpaceId;
 use iroha_primitives::{numeric::Quantity, numeric_abi::QuantityValueV1};
 use ivm::{
     CoreHost, EmbeddedContractInterfaceV1, EmbeddedEntrypointDescriptor, EmbeddedStateDescriptor,
-    EmbeddedStateType, IVM, IVMHost, PointerType, ProgramMetadata, encoding, instruction::wide,
-    syscalls,
+    EmbeddedStateType, IVM, IVMHost, PointerType, ProgramMetadata, encoding, syscalls,
 };
+use ivm_abi::error::VmTrap;
 fn tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
     let payload = common::payload_for_type(pty, payload);
     let mut v = Vec::with_capacity(7 + payload.len() + 32);
@@ -38,7 +38,7 @@ fn state_map_interface(name: &str, key: EmbeddedStateType) -> EmbeddedContractIn
         callables: vec![common::unit_callable(0)],
         seiyaku_name: "DirectMapKeyFixture".to_owned(),
         compiler_fingerprint: "ivm-integration-tests".to_owned(),
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        abi_hash: ivm::IvmProfileId::C10_ABI_V1.abi_hash(),
         features_bitmap: 0,
         access_set_hints: None,
         kotoba: Vec::new(),
@@ -148,7 +148,7 @@ fn unwrap_some_word(vm: &IVM) -> u64 {
 }
 fn checked_contract_authority_fixture() -> AccountId {
     AccountId::new(
-        KeyPair::try_random()
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
             .expect("generate checked JSON contract-authority fixture keypair")
             .public_key()
             .clone(),
@@ -158,9 +158,8 @@ fn checked_contract_authority_fixture() -> AccountId {
 fn contract_authority_fixture_uses_checked_ed25519_key_generation() {
     let authority = checked_contract_authority_fixture();
     let algorithm = authority
-        .expect_single_signatory()
-        .try_algorithm()
-        .expect("fixture authority public key has a valid algorithm");
+        .single_key_algorithm()
+        .expect("fixture authority is a single-key account with an assigned curve");
     assert_eq!(algorithm, Algorithm::Ed25519);
 }
 #[test]
@@ -172,13 +171,8 @@ fn json_encode_decode_roundtrip() {
     // ENCODE
     let enc_prog = common::assemble(
         &[
-            encoding::wide::encode_sys(
-                wide::system::SCALL,
-                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-            )
-            .to_le_bytes(),
-            encoding::wide::encode_sys(wide::system::SCALL, syscalls::SYSCALL_JSON_ENCODE as u8)
-                .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_JSON_ENCODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -192,13 +186,8 @@ fn json_encode_decode_roundtrip() {
     // DECODE
     let dec_prog = common::assemble(
         &[
-            encoding::wide::encode_sys(
-                wide::system::SCALL,
-                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-            )
-            .to_le_bytes(),
-            encoding::wide::encode_sys(wide::system::SCALL, syscalls::SYSCALL_JSON_DECODE as u8)
-                .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_JSON_DECODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -218,20 +207,18 @@ fn json_decode_rejects_retired_blob_carrier() {
     let p_blob = vm.alloc_input_tlv(&tlv(PointerType::Blob, json)).unwrap();
     let dec_prog = common::assemble(
         &[
-            encoding::wide::encode_sys(
-                wide::system::SCALL,
-                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-            )
-            .to_le_bytes(),
-            encoding::wide::encode_sys(wide::system::SCALL, syscalls::SYSCALL_JSON_DECODE as u8)
-                .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_JSON_DECODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
     );
     vm.set_register(10, p_blob);
     vm.load_program(&dec_prog).unwrap();
-    assert!(matches!(vm.run(), Err(ivm::VMError::NoritoInvalid)));
+    assert!(matches!(
+        vm.run(),
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+    ));
     assert_eq!(vm.register(10), p_blob);
 }
 #[test]
@@ -247,7 +234,7 @@ fn json_get_blob_hex_accepts_canonical_lowercase_hex() {
     let p_key = vm
         .alloc_input_tlv(&tlv(PointerType::Name, b"settlement_hash"))
         .unwrap();
-    let prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_GET_BLOB_HEX as u8]);
+    let prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_GET_BLOB_HEX]);
     vm.set_register(10, p_json);
     vm.set_register(11, p_key);
     vm.load_program(&prog).unwrap();
@@ -269,12 +256,12 @@ fn json_get_blob_hex_rejects_noncanonical_and_malformed_spellings() {
         let p_key = vm
             .alloc_input_tlv(&tlv(PointerType::Name, b"value"))
             .expect("allocate JSON key");
-        let program = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_GET_BLOB_HEX as u8]);
+        let program = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_GET_BLOB_HEX]);
         vm.set_register(10, p_json);
         vm.set_register(11, p_key);
         vm.load_program(&program).expect("load blob getter");
         assert!(
-            matches!(vm.run(), Err(ivm::VMError::DecodeError)),
+            matches!(vm.run(), Err(ivm::VMError::Trap(VmTrap::DecodeError))),
             "`{invalid}` must not decode as canonical bytes or read as absent"
         );
     }
@@ -288,7 +275,7 @@ fn json_get_asset_definition_id_reads_address_literals() {
     let p_key = vm
         .alloc_input_tlv(&tlv(PointerType::Name, b"asset_definition_id"))
         .unwrap();
-    let prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_GET_ASSET_DEFINITION_ID as u8]);
+    let prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_GET_ASSET_DEFINITION_ID]);
     vm.set_register(10, p_json);
     vm.set_register(11, p_key);
     vm.load_program(&prog).unwrap();
@@ -313,8 +300,7 @@ fn schema_encode_decode_roundtrip() {
     // ENCODE (inputs are already in INPUT via alloc_input_tlv)
     let enc = common::assemble(
         &[
-            encoding::wide::encode_sys(wide::system::SCALL, syscalls::SYSCALL_SCHEMA_ENCODE as u8)
-                .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_SCHEMA_ENCODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -329,8 +315,7 @@ fn schema_encode_decode_roundtrip() {
     // DECODE (inputs are already in INPUT via alloc_input_tlv)
     let dec = common::assemble(
         &[
-            encoding::wide::encode_sys(wide::system::SCALL, syscalls::SYSCALL_SCHEMA_DECODE as u8)
-                .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_SCHEMA_DECODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -353,8 +338,7 @@ fn schema_decode_rejects_blob() {
     let p_json = vm.alloc_input_tlv(&tlv(PointerType::Json, json)).unwrap();
     let enc = common::assemble(
         &[
-            encoding::wide::encode_sys(wide::system::SCALL, syscalls::SYSCALL_SCHEMA_ENCODE as u8)
-                .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_SCHEMA_ENCODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -370,8 +354,7 @@ fn schema_decode_rejects_blob() {
         .unwrap();
     let dec = common::assemble(
         &[
-            encoding::wide::encode_sys(wide::system::SCALL, syscalls::SYSCALL_SCHEMA_DECODE as u8)
-                .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_SCHEMA_DECODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -380,7 +363,7 @@ fn schema_decode_rejects_blob() {
     vm.set_register(11, p_blob_alt);
     vm.load_program(&dec).unwrap();
     let err = vm.run().unwrap_err();
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
 }
 #[test]
 fn schema_unknown_and_malformed_inputs_fail_closed() {
@@ -400,11 +383,7 @@ fn schema_unknown_and_malformed_inputs_fail_closed() {
             .unwrap();
         let dec = common::assemble(
             &[
-                encoding::wide::encode_sys(
-                    wide::system::SCALL,
-                    syscalls::SYSCALL_SCHEMA_DECODE as u8,
-                )
-                .to_le_bytes(),
+                encoding::wide::encode_scall(syscalls::SYSCALL_SCHEMA_DECODE).to_le_bytes(),
                 encoding::wide::encode_halt().to_le_bytes(),
             ]
             .concat(),
@@ -412,7 +391,10 @@ fn schema_unknown_and_malformed_inputs_fail_closed() {
         vm.set_register(10, p_schema);
         vm.set_register(11, p_bytes);
         vm.load_program(&dec).unwrap();
-        assert!(matches!(vm.run(), Err(ivm::VMError::NoritoInvalid)));
+        assert!(matches!(
+            vm.run(),
+            Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+        ));
         assert_eq!(vm.register(10), p_schema);
         assert_eq!(vm.register(11), p_bytes);
     }
@@ -426,8 +408,7 @@ fn schema_unknown_and_malformed_inputs_fail_closed() {
         .unwrap();
     let enc = common::assemble(
         &[
-            encoding::wide::encode_sys(wide::system::SCALL, syscalls::SYSCALL_SCHEMA_ENCODE as u8)
-                .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_SCHEMA_ENCODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -435,7 +416,10 @@ fn schema_unknown_and_malformed_inputs_fail_closed() {
     vm.set_register(10, p_schema);
     vm.set_register(11, p_json);
     vm.load_program(&enc).unwrap();
-    assert!(matches!(vm.run(), Err(ivm::VMError::NoritoInvalid)));
+    assert!(matches!(
+        vm.run(),
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+    ));
     assert_eq!(vm.register(10), p_schema);
     assert_eq!(vm.register(11), p_json);
 }
@@ -486,7 +470,10 @@ fn schema_info_resolves_only_explicit_families() {
         let program = common::assemble_syscalls(&[syscalls::SYSCALL_SCHEMA_INFO]);
         vm.set_register(10, p_schema);
         vm.load_program(&program).expect("load schema info program");
-        assert!(matches!(vm.run(), Err(ivm::VMError::NoritoInvalid)));
+        assert!(matches!(
+            vm.run(),
+            Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+        ));
         assert_eq!(vm.register(10), p_schema);
     }
 }
@@ -566,7 +553,7 @@ fn json_get_quantity_accepts_input_heap_and_literal_pointers() {
 #[test]
 fn schema_info_accepts_input_heap_and_literal_pointers() {
     let schema_tlv = tlv(PointerType::Name, b"Order");
-    let canonical_prog = common::assemble_syscalls(&[syscalls::SYSCALL_SCHEMA_INFO as u8]);
+    let canonical_prog = common::assemble_syscalls(&[syscalls::SYSCALL_SCHEMA_INFO]);
     let decode_schema_info = |vm: &IVM| {
         let tlv = vm
             .memory
@@ -595,7 +582,7 @@ fn schema_info_accepts_input_heap_and_literal_pointers() {
     vm.run().unwrap();
     decode_schema_info(&vm);
     let (literal_prog, literal_ptrs) = common::assemble_syscalls_with_literal_section(
-        &[syscalls::SYSCALL_SCHEMA_INFO as u8],
+        &[syscalls::SYSCALL_SCHEMA_INFO],
         &[schema_tlv.as_slice()],
     );
     let schema_addr = literal_ptrs[0];
@@ -610,7 +597,7 @@ fn schema_info_accepts_input_heap_and_literal_pointers() {
 fn json_set_i64_accepts_input_heap_and_literal_pointers() {
     let json_tlv = tlv(PointerType::Json, br#"{}"#);
     let key_tlv = tlv(PointerType::Name, b"bucket_id");
-    let canonical_prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_SET_I64 as u8]);
+    let canonical_prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_SET_I64]);
     let decode_bucket_id = |vm: &IVM| {
         let tlv = vm
             .memory
@@ -645,7 +632,7 @@ fn json_set_i64_accepts_input_heap_and_literal_pointers() {
     vm.run().unwrap();
     decode_bucket_id(&vm);
     let (literal_prog, literal_ptrs) = common::assemble_syscalls_with_literal_section(
-        &[syscalls::SYSCALL_JSON_SET_I64 as u8],
+        &[syscalls::SYSCALL_JSON_SET_I64],
         &[json_tlv.as_slice(), key_tlv.as_slice()],
     );
     let json_addr = literal_ptrs[0];
@@ -668,7 +655,7 @@ fn json_set_account_id_accepts_input_heap_and_literal_pointers() {
     let json_tlv = tlv(PointerType::Json, br#"{}"#);
     let key_tlv = tlv(PointerType::Name, b"owner");
     let owner_tlv = tlv(PointerType::AccountId, owner_literal.as_bytes());
-    let canonical_prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_SET_ACCOUNT_ID as u8]);
+    let canonical_prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_SET_ACCOUNT_ID]);
     let decode_owner = |vm: &IVM| {
         let tlv = vm
             .memory
@@ -705,7 +692,7 @@ fn json_set_account_id_accepts_input_heap_and_literal_pointers() {
     vm.run().unwrap();
     decode_owner(&vm);
     let (literal_prog, literal_ptrs) = common::assemble_syscalls_with_literal_section(
-        &[syscalls::SYSCALL_JSON_SET_ACCOUNT_ID as u8],
+        &[syscalls::SYSCALL_JSON_SET_ACCOUNT_ID],
         &[
             json_tlv.as_slice(),
             key_tlv.as_slice(),
@@ -791,17 +778,15 @@ fn json_object_builders_roundtrip_i64_and_account_id() {
     let p_owner = vm
         .alloc_input_tlv(&tlv(PointerType::AccountId, owner_literal.as_bytes()))
         .unwrap();
-    vm.load_program(&common::assemble_syscalls(&[
-        syscalls::SYSCALL_JSON_OBJECT as u8
-    ]))
-    .unwrap();
+    vm.load_program(&common::assemble_syscalls(&[syscalls::SYSCALL_JSON_OBJECT]))
+        .unwrap();
     vm.run().unwrap();
     let p_payload = vm.register(10);
     vm.set_register(10, p_payload);
     vm.set_register(11, p_bucket_key);
     vm.set_register(12, 2);
     vm.load_program(&common::assemble_syscalls(&[
-        syscalls::SYSCALL_JSON_SET_I64 as u8,
+        syscalls::SYSCALL_JSON_SET_I64,
     ]))
     .unwrap();
     vm.run().unwrap();
@@ -810,7 +795,7 @@ fn json_object_builders_roundtrip_i64_and_account_id() {
     vm.set_register(11, p_owner_key);
     vm.set_register(12, p_owner);
     vm.load_program(&common::assemble_syscalls(&[
-        syscalls::SYSCALL_JSON_SET_ACCOUNT_ID as u8,
+        syscalls::SYSCALL_JSON_SET_ACCOUNT_ID,
     ]))
     .unwrap();
     vm.run().unwrap();
@@ -818,7 +803,7 @@ fn json_object_builders_roundtrip_i64_and_account_id() {
     vm.set_register(10, p_payload);
     vm.set_register(11, p_owner_key);
     vm.load_program(&common::assemble_syscalls(&[
-        syscalls::SYSCALL_JSON_GET_ACCOUNT_ID as u8,
+        syscalls::SYSCALL_JSON_GET_ACCOUNT_ID,
     ]))
     .unwrap();
     vm.run().unwrap();
@@ -851,11 +836,14 @@ fn json_get_account_id_rejects_noncanonical_contract_address_literal() {
     let p_key = vm
         .alloc_input_tlv(&tlv(PointerType::Name, b"controller"))
         .unwrap();
-    let prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_GET_ACCOUNT_ID as u8]);
+    let prog = common::assemble_syscalls(&[syscalls::SYSCALL_JSON_GET_ACCOUNT_ID]);
     vm.set_register(10, p_json);
     vm.set_register(11, p_key);
     vm.load_program(&prog).unwrap();
     // A present field that is not a canonical AccountId literal traps instead
     // of reading as an absent field.
-    assert!(matches!(vm.run(), Err(ivm::VMError::DecodeError)));
+    assert!(matches!(
+        vm.run(),
+        Err(ivm::VMError::Trap(VmTrap::DecodeError))
+    ));
 }

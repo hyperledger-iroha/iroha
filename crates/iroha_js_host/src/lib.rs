@@ -13,8 +13,13 @@
 mod authenticated_block_proofs;
 mod privacy_x509_transaction;
 mod transaction_attachment_context;
+mod transaction_codec;
 pub use transaction_attachment_context::{
     JsTransactionAttachmentContextV1, inspect_transaction_attachment_context_v1,
+};
+use transaction_codec::Options as TransactionCodecOptions;
+pub use transaction_codec::{
+    encode_signed_transaction_json, encode_transaction_payload_json, sign_transaction_payload,
 };
 mod kaigi_authorization_v1;
 mod kaigi_proof_v1;
@@ -68,7 +73,7 @@ use iroha_crypto::{
 use iroha_data_model::{
     HasMetadata, NetworkId,
     account::{
-        AccountId,
+        AccountAlgorithmError, AccountId, AuthorityWitnessRef,
         address::{AccountAddress, AccountAddressError, ChainDiscriminantGuard},
     },
     asset::id::{AssetDefinitionId, AssetId},
@@ -87,8 +92,8 @@ use iroha_data_model::{
     },
     privacy::{
         PRIVACY_BRIDGE_ABI_VERSION_V1, PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1,
-        PrivacyCompiledProfileCatalogV1, PrivacyExact12CapabilityManifestV1, PrivacyProtocolIdV1,
-        validate_privacy_capability_archive_v1,
+        PrivacyCompiledProfileCatalogV1, PrivacyExact12CapabilityManifestV1,
+        PrivacyRuntimeProtocolIdV1, validate_privacy_capability_archive_v1,
     },
     proof::ProofAttachment,
     smart_contract::ContractAddress,
@@ -159,7 +164,7 @@ use iroha_primitives::{
     },
 };
 use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy, WriteModeHint};
-use kotodama_lang::{encoding, instruction, metadata::ProgramMetadata, syscalls};
+use kotodama_lang::{metadata::ProgramMetadata, syscalls};
 use napi::{
     ValueType,
     bindgen_prelude::{
@@ -378,19 +383,7 @@ pub fn validation_fee_verify_current_policy_proof_v1(
             .map_err(|error| napi::Error::from_reason(error.to_string()))?,
     })
 }
-const SUPPORTED_CRYPTO_ALGORITHMS: &[Algorithm] = &[
-    Algorithm::Ed25519,
-    Algorithm::Secp256k1,
-    Algorithm::BlsNormal,
-    Algorithm::BlsSmall,
-    Algorithm::MlDsa,
-    Algorithm::Gost3410_2012_256ParamSetA,
-    Algorithm::Gost3410_2012_256ParamSetB,
-    Algorithm::Gost3410_2012_256ParamSetC,
-    Algorithm::Gost3410_2012_512ParamSetA,
-    Algorithm::Gost3410_2012_512ParamSetB,
-    Algorithm::Sm2,
-];
+const SUPPORTED_CRYPTO_ALGORITHMS: &[Algorithm] = Algorithm::ALL;
 const MAX_KOTODAMA_SOURCE_NAME_BYTES: usize = 4096;
 /// Bounded canonical Kotodama compiler request accepted by the Node binding.
 #[napi(object)]
@@ -999,6 +992,24 @@ pub fn account_address_render(
         i105: rendered.i105,
     })
 }
+/// Admit one account controller key without building an account.
+///
+/// `curve_id` is the account curve identifier and `key` the algorithm's
+/// canonical public-key bytes. A refusal carries the account-address error code
+/// as its message prefix, as the address parser's refusals do. This replaces
+/// validating a key by wrapping it in an account address
+/// (`specs/account_id_commitment.md` section 6.7).
+#[allow(clippy::needless_pass_by_value)] // napi binding prefers owned typed arrays
+#[napi]
+pub fn account_public_key_admit(curve_id: u32, key: Uint8Array) -> napi::Result<()> {
+    let curve_id = u8::try_from(curve_id).map_err(|_| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("ERR_UNKNOWN_CURVE: curve identifier {curve_id} is outside 0..=255"),
+        )
+    })?;
+    iroha_js_codec::account_public_key_admit(curve_id, key.as_ref()).map_err(codec_to_napi)
+}
 fn parse_account_id(input: &str, label: &str) -> napi::Result<AccountId> {
     iroha_js_codec::parse_account_id(input, label).map_err(codec_to_napi)
 }
@@ -1074,15 +1085,31 @@ pub fn ed25519_keypair(seed: Option<Uint8Array>) -> napi::Result<JsKeyPair> {
         distid: None,
     })
 }
-/// Parse an exact canonical `iroha_crypto` algorithm label; `None` selects Ed25519.
+/// Parse an exact canonical `iroha_crypto` algorithm label; `None` selects the default signing algorithm.
 fn parse_crypto_algorithm(value: Option<&str>) -> napi::Result<Algorithm> {
-    let value = value.unwrap_or(iroha_crypto::ED_25519);
+    let Some(value) = value else {
+        return Ok(Algorithm::default());
+    };
     value.parse::<Algorithm>().map_err(|_| {
         napi::Error::new(
             napi::Status::InvalidArg,
             format!("unsupported crypto algorithm: {value}"),
         )
     })
+}
+/// A single-key authority already identifies its signing algorithm on the wire.
+fn transaction_signing_algorithm(
+    authority: &AccountId,
+    requested: Option<&str>,
+) -> napi::Result<Algorithm> {
+    if requested.is_none() {
+        match authority.single_key_algorithm() {
+            Ok(algorithm) => return Ok(algorithm),
+            Err(AccountAlgorithmError::NotSingleKey) => {}
+            Err(error) => return Err(norito_to_napi(error)),
+        }
+    }
+    parse_crypto_algorithm(requested)
 }
 fn checked_public_key_payload(public_key: &PublicKey) -> napi::Result<&[u8]> {
     public_key
@@ -1180,19 +1207,8 @@ pub fn crypto_verify(
     let algorithm = parse_crypto_algorithm(Some(&algorithm))?;
     let public_key =
         PublicKey::from_bytes(algorithm, public_key.as_ref()).map_err(norito_to_napi)?;
-    let signature = match algorithm {
-        Algorithm::Ed25519 => match iroha_crypto::ed25519_parse_signature(signature.as_ref()) {
-            Ok(signature) => signature,
-            Err(_) => return Ok(false),
-        },
-        Algorithm::MlDsa => match iroha_crypto::mldsa65_parse_signature(signature.as_ref()) {
-            Ok(signature) => signature,
-            Err(_) => return Ok(false),
-        },
-        _ => match Signature::try_from_bytes(signature.as_ref()) {
-            Ok(signature) => signature,
-            Err(_) => return Ok(false),
-        },
+    let Ok(signature) = iroha_crypto::parse_account_signature(algorithm, signature.as_ref()) else {
+        return Ok(false);
     };
     Ok(signature.verify(&public_key, message.as_ref()).is_ok())
 }
@@ -1352,47 +1368,58 @@ pub fn sm2_verify(
 pub fn norito_encode_instruction(
     json_payload: String,
     network_prefix: f64,
+    layout: Option<String>,
 ) -> napi::Result<Buffer> {
+    let selected_layout = transaction_codec::layout(layout.as_deref())?;
     let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
-    iroha_js_codec::encode_instruction_frame(&json_payload, prefix)
+    iroha_js_codec::encode_instruction_frame_with_layout(&json_payload, prefix, selected_layout)
         .map(Buffer::from)
         .map_err(codec_to_napi)
 }
-/// Encode strict instruction JSON as a canonical compact transaction archive.
+/// Encode strict instruction JSON as a bare archive in the explicitly selected layout.
 #[napi]
 pub fn norito_encode_instruction_box_archive(
     json_payload: String,
     network_prefix: f64,
+    layout: Option<String>,
 ) -> napi::Result<Buffer> {
+    let selected_layout = transaction_codec::layout(layout.as_deref())?;
     let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
-    iroha_js_codec::encode_instruction_archive(&json_payload, prefix)
+    iroha_js_codec::encode_instruction_archive_with_layout(&json_payload, prefix, selected_layout)
         .map(Buffer::from)
         .map_err(codec_to_napi)
 }
 
-/// Decode one exact canonical compact transaction instruction archive into JSON.
+/// Decode one exact bare instruction archive using the explicitly selected layout.
 #[napi]
 pub fn norito_decode_instruction_box_archive(
     bytes: Uint8Array,
     network_prefix: f64,
+    layout: Option<String>,
 ) -> napi::Result<String> {
+    let selected_layout = transaction_codec::layout(layout.as_deref())?;
     let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
-    iroha_js_codec::decode_instruction_archive(bytes.as_ref(), prefix).map_err(codec_to_napi)
+    iroha_js_codec::decode_instruction_archive_with_layout(bytes.as_ref(), prefix, selected_layout)
+        .map_err(codec_to_napi)
 }
+/// The exact first-release subscription program: one 8-bit `SCALL` and `HALT` under the frozen
+/// baseline header of the interface profile, declaring `max_cycles` (Torii's program).
 fn subscription_syscall_program_bytes(syscall: u32, max_cycles: NonZeroU64) -> Vec<u8> {
+    use ivm_abi::baseline::{encoding::wide, instruction::wide::system};
     let opcode = u8::try_from(syscall).expect("subscription syscall opcode fits in u8");
-    let mut code = Vec::new();
-    code.extend_from_slice(
-        &encoding::wide::encode_sys(instruction::wide::system::SCALL, opcode).to_le_bytes(),
-    );
-    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let mut artifact = ProgramMetadata {
         max_cycles: max_cycles.get(),
         ..ProgramMetadata::default()
     }
-    .encode();
-    artifact.extend_from_slice(&code);
+    .encode_for_profile(subscription_program_profile(), 0);
+    artifact.extend_from_slice(&wide::encode_sys(system::SCALL, opcode).to_le_bytes());
+    artifact.extend_from_slice(&wide::encode_halt().to_le_bytes());
     artifact
+}
+/// Subscription triggers are registered through the interface, whose profile runs the frozen
+/// baseline engine.
+fn subscription_program_profile() -> ivm_abi::IvmProfileId {
+    ivm_abi::IvmProfileId::of_policy(ivm_abi::SyscallPolicy::AbiV1)
 }
 /// Inspect and fail closed on one subscription trigger action returned inside
 /// a Torii unsigned mutation draft.
@@ -1421,7 +1448,9 @@ pub fn inspect_subscription_trigger_action(
             "subscription trigger executable must be exact IVM bytecode",
         ));
     };
-    let parsed = ProgramMetadata::parse(bytecode.as_ref()).map_err(norito_to_napi)?;
+    let parsed =
+        ProgramMetadata::parse_for_profile(bytecode.as_ref(), subscription_program_profile())
+            .map_err(norito_to_napi)?;
     let max_cycles = NonZeroU64::new(parsed.metadata.max_cycles).ok_or_else(|| {
         napi::Error::new(
             napi::Status::InvalidArg,
@@ -1565,9 +1594,15 @@ pub fn inspect_subscription_trigger_action(
 /// Decode canonical Norito bytes for an instruction back into JSON form.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned typed arrays for `#[napi]` bindings
-pub fn norito_decode_instruction(bytes: Uint8Array, network_prefix: f64) -> napi::Result<String> {
+pub fn norito_decode_instruction(
+    bytes: Uint8Array,
+    network_prefix: f64,
+    layout: Option<String>,
+) -> napi::Result<String> {
+    let selected_layout = transaction_codec::layout(layout.as_deref())?;
     let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
-    iroha_js_codec::decode_instruction_frame(bytes.as_ref(), prefix).map_err(codec_to_napi)
+    iroha_js_codec::decode_instruction_frame_with_layout(bytes.as_ref(), prefix, selected_layout)
+        .map_err(codec_to_napi)
 }
 /// Compute the canonical native fingerprint for one validation-fee policy proposal.
 #[napi]
@@ -6266,6 +6301,7 @@ fn assemble_executable_transaction(
     nonce: Option<u32>,
     secret: &[u8],
     algorithm: Option<String>,
+    codec_options: TransactionCodecOptions,
 ) -> napi::Result<JsSignedTransaction> {
     let builder = configure_transaction_builder(
         TransactionBuilder::new(network_id, authority, fee_payment).with_executable(executable),
@@ -6275,15 +6311,11 @@ fn assemble_executable_transaction(
         ttl_ms,
         nonce,
     )?;
-    let algorithm = parse_crypto_algorithm(algorithm.as_deref())?;
+    let algorithm =
+        transaction_signing_algorithm(&builder.payload().authority, algorithm.as_deref())?;
     let private_key = PrivateKey::from_bytes(algorithm, secret).map_err(norito_to_napi)?;
-    let signed = sign_js_transaction(builder, &private_key, "JavaScript host assembled")?;
-    let signed_bytes = encode_canonical_signed_transaction_v1(&signed)?;
-    let hash = Buffer::from(signed.hash().as_ref().to_vec());
-    Ok(JsSignedTransaction {
-        signed_transaction: Buffer::from(signed_bytes),
-        hash,
-    })
+    let signed = transaction_codec::sign(builder, &private_key, codec_options.layout)?;
+    transaction_codec::signed_result(&signed, codec_options)
 }
 #[allow(clippy::too_many_arguments)] // mirrors TransactionBuilder inputs for clarity
 fn assemble_transaction(
@@ -6297,6 +6329,7 @@ fn assemble_transaction(
     nonce: Option<u32>,
     secret: &[u8],
     algorithm: Option<String>,
+    codec_options: TransactionCodecOptions,
 ) -> napi::Result<JsSignedTransaction> {
     if instructions.is_empty() {
         return Err(napi::Error::new(
@@ -6316,6 +6349,7 @@ fn assemble_transaction(
         nonce,
         secret,
         algorithm,
+        codec_options,
     )
 }
 fn checked_batch_executable(
@@ -6337,21 +6371,33 @@ fn checked_batch_executable(
     }
     Ok(executable)
 }
-/// Compute the canonical pipeline hash for an exact `VersionedSignedTransaction` V1 wire.
+/// Compute the external intent hash for an explicitly selected signed archive.
+///
+/// The default is current version-1 wire. Dense archives have no governed submission mapping.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // N-API typed arrays require ownership at the boundary
-pub fn hash_signed_transaction(bytes: Uint8Array) -> napi::Result<Buffer> {
-    let tx = decode_canonical_signed_transaction_v1(bytes.as_ref())?;
-    let hash = tx.hash();
+pub fn hash_signed_transaction(
+    bytes: Uint8Array,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<Buffer> {
+    let options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let tx = transaction_codec::decode_signed(bytes.as_ref(), options)?;
+    let hash = transaction_codec::signed_hash(&tx, options.layout)?;
     Ok(Buffer::from(hash.as_ref().to_vec()))
 }
 /// Compute the detached-signature preimage used by Torii for a signed
 /// transaction scaffold: `HashOf::new(tx.payload())`.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // N-API typed arrays require ownership at the boundary
-pub fn hash_signed_transaction_payload(bytes: Uint8Array) -> napi::Result<Buffer> {
-    let tx = decode_canonical_signed_transaction_v1(bytes.as_ref())?;
-    let hash = iroha_crypto::HashOf::new(tx.payload());
+pub fn hash_signed_transaction_payload(
+    bytes: Uint8Array,
+    layout: Option<String>,
+    format: Option<String>,
+) -> napi::Result<Buffer> {
+    let options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let tx = transaction_codec::decode_signed(bytes.as_ref(), options)?;
+    let hash = transaction_codec::payload_hash(tx.payload(), options.layout)?;
     Ok(Buffer::from(hash.as_ref().to_vec()))
 }
 /// Compute the canonical identity of an authorized instruction batch. Torii
@@ -6367,16 +6413,21 @@ pub fn hash_instruction_batch(
     let hash = iroha_crypto::HashOf::new(&instructions);
     Ok(Buffer::from(hash.as_ref().to_vec()))
 }
-/// Decode an exact canonical `VersionedSignedTransaction` V1 wire into JSON.
+/// Decode an explicitly selected signed archive into model JSON.
+///
+/// The default is current version-1 wire; bare and framed layouts require explicit options.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
 pub fn decode_signed_transaction_json(
     bytes: Uint8Array,
     network_prefix: f64,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<String> {
     let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
     let _chain_guard = ChainDiscriminantGuard::enter(prefix);
-    let tx = decode_canonical_signed_transaction_v1(bytes.as_ref())?;
+    let options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let tx = transaction_codec::decode_signed(bytes.as_ref(), options)?;
     json::to_json(&tx).map_err(norito_to_napi)
 }
 /// Encode one JSON contract-call payload with the exact Kotodama entrypoint
@@ -6424,8 +6475,7 @@ pub fn encode_transaction_payload_batch(payloads: Vec<Buffer>) -> napi::Result<B
     let encoded = norito::to_bytes(&payloads).map_err(norito_to_napi)?;
     Ok(Buffer::from(encoded))
 }
-/// Re-sign an exact canonical `VersionedSignedTransaction` V1 wire with the provided Ed25519 private key
-/// and return the updated signed transaction bytes.
+/// Re-sign an explicitly selected signed archive with the private key of its single-key authority.
 ///
 /// The caller must provide the exact expected genesis-derived network identity;
 /// foreign-network and genesis-domain payloads are rejected before signing.
@@ -6435,20 +6485,23 @@ pub fn sign_transaction(
     network_id: Uint8Array,
     bytes: Uint8Array,
     secret: Uint8Array,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<Buffer> {
     let expected_network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
-    let tx = decode_canonical_signed_transaction_v1(bytes.as_ref())?;
+    let options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let tx = transaction_codec::decode_signed(bytes.as_ref(), options)?;
     require_expected_transaction_network_id(
         tx.network_id(),
         &expected_network_id,
         "JavaScript transaction re-signer",
     )?;
     let builder = TransactionBuilder::from_payload(tx.payload().clone()).map_err(norito_to_napi)?;
-    let private_key =
-        PrivateKey::from_bytes(Algorithm::Ed25519, secret.as_ref()).map_err(norito_to_napi)?;
-    let signed = sign_js_transaction(builder, &private_key, "JavaScript host re-signed")?;
-    Ok(Buffer::from(encode_canonical_signed_transaction_v1(
-        &signed,
+    let algorithm = transaction_signing_algorithm(&builder.payload().authority, None)?;
+    let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
+    let signed = transaction_codec::sign(builder, &private_key, options.layout)?;
+    Ok(Buffer::from(transaction_codec::encode_signed(
+        &signed, options,
     )?))
 }
 fn privacy_compiled_profile_catalog() -> napi::Result<PrivacyCompiledProfileCatalogV1> {
@@ -6458,13 +6511,16 @@ fn privacy_compiled_profile_catalog() -> napi::Result<PrivacyCompiledProfileCata
             format!("build local privacy compiled-profile catalog: {error}"),
         )
     })?;
-    debug_assert_eq!(catalog.protocols.len(), PrivacyProtocolIdV1::ALL.len());
+    debug_assert_eq!(
+        catalog.protocols.len(),
+        PrivacyRuntimeProtocolIdV1::ALL.len()
+    );
     debug_assert!(
         catalog
             .protocols
             .iter()
             .map(|row| row.protocol_id)
-            .eq(PrivacyProtocolIdV1::ALL)
+            .eq(PrivacyRuntimeProtocolIdV1::ALL)
     );
     Ok(catalog)
 }
@@ -6569,7 +6625,7 @@ pub fn privacy_require_exact12_capability_tuple_v1(
     expected_network_id: Uint8Array,
 ) -> napi::Result<bool> {
     let expected_network_id = parse_transaction_network_id_bytes(expected_network_id.as_ref())?;
-    let protocol_id = PrivacyProtocolIdV1::from_canonical_label(&protocol_id).ok_or_else(|| {
+    let protocol_id = PrivacyRuntimeProtocolIdV1::from_canonical_label(&protocol_id).ok_or_else(|| {
         napi::Error::new(
             napi::Status::InvalidArg,
             "protocol_id must be one exact retained Exact12 identifier; aliases and retired identifiers are rejected",
@@ -6970,7 +7026,9 @@ pub fn build_transfer_asset_payload(
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
+    layout: Option<String>,
 ) -> napi::Result<JsTransactionPayload> {
+    let codec_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     if authority.trim() != authority || destination_account_id.trim() != destination_account_id {
         return Err(napi::Error::new(
@@ -7010,17 +7068,17 @@ pub fn build_transfer_asset_payload(
     }
     let _chain_guard = ChainDiscriminantGuard::enter(authority_discriminant);
     let authority = parse_account_id(&authority, "authority account id")?;
-    let authority_signatory = authority.try_signatory().ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            "transparent browser transfer requires a single-key authority",
-        )
-    })?;
-    if authority_signatory
-        .try_algorithm()
-        .map_err(norito_to_napi)?
-        != Algorithm::Ed25519
-    {
+    let authority_algorithm = match authority.single_key_algorithm() {
+        Ok(algorithm) => algorithm,
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "transparent browser transfer requires a single-key authority",
+            ));
+        }
+        Err(error) => return Err(norito_to_napi(error)),
+    };
+    if authority_algorithm != Algorithm::Ed25519 {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "transparent browser transfer supports only Ed25519 authorities",
@@ -7062,7 +7120,7 @@ pub fn build_transfer_asset_payload(
         ttl_ms,
         nonce,
     )?;
-    let payload_bytes = builder.encode_payload();
+    let payload_bytes = transaction_codec::encode_payload(builder.payload(), codec_options)?;
     if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
@@ -7070,7 +7128,9 @@ pub fn build_transfer_asset_payload(
         ));
     }
     Ok(JsTransactionPayload {
-        payload_hash: Buffer::from(builder.payload_hash_bytes().to_vec()),
+        payload_hash: Buffer::from(
+            transaction_codec::payload_hash(builder.payload(), codec_options.layout)?.to_vec(),
+        ),
         payload_bytes: Buffer::from(payload_bytes),
     })
 }
@@ -7100,7 +7160,11 @@ fn parse_positive_transfer_quantity(source: &str) -> napi::Result<Quantity> {
 #[allow(clippy::needless_pass_by_value)]
 pub fn finalize_signed_transaction(
     input: JsExternalTransactionSignature,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
+    let payload_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&input.authority)?;
     let expected_authority = parse_account_id(&input.authority, "asserted authority account id")?;
     let expected_network_id = parse_transaction_network_id_bytes(input.network_id.as_ref())?;
@@ -7112,8 +7176,8 @@ pub fn finalize_signed_transaction(
             "payloadBytes must contain 1..=1048576 bytes",
         ));
     }
-    let builder =
-        TransactionBuilder::decode_payload(input.payload_bytes.as_ref()).map_err(|err| {
+    let builder = transaction_codec::decode_payload(input.payload_bytes.as_ref(), payload_options)
+        .map_err(|err| {
             napi::Error::new(
                 napi::Status::InvalidArg,
                 format!("invalid canonical transaction payload: {err}"),
@@ -7125,7 +7189,7 @@ pub fn finalize_signed_transaction(
         "JavaScript external transaction finalizer",
     )?;
 
-    let payload_hash = builder.payload_hash_bytes();
+    let payload_hash = transaction_codec::payload_hash(builder.payload(), codec_options.layout)?;
     if let Some(expected) = input.payload_hash_hex {
         let normalized = expected.strip_prefix("0x").unwrap_or(&expected);
         let decoded = hex::decode(normalized).map_err(|_| {
@@ -7141,29 +7205,53 @@ pub fn finalize_signed_transaction(
             ));
         }
     }
-    let public_key = PublicKey::from_bytes(Algorithm::Ed25519, input.public_key.as_ref())
-        .map_err(norito_to_napi)?;
-    let signature =
-        iroha_crypto::ed25519_parse_signature(input.signature.as_ref()).map_err(norito_to_napi)?;
-    let tx = builder.build_with_signature(signature);
-    if tx.authority().try_signatory() != Some(&public_key) {
+    let algorithm = match expected_authority.single_key_algorithm() {
+        Ok(algorithm) => algorithm,
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "expected a single-key transaction authority",
+            ));
+        }
+        Err(error) => return Err(norito_to_napi(error)),
+    };
+    // The carried key must be the single key of the authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2); its bytes are checked before any key is decoded.
+    let witness = AuthorityWitnessRef::Single {
+        algorithm,
+        key: input.public_key.as_ref(),
+    };
+    if expected_authority.bind_signer_witness(witness).is_err() {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "publicKey does not control the transaction authority",
         ));
     }
-    if tx.authority() != &expected_authority {
+    let signature = iroha_crypto::parse_account_signature(algorithm, input.signature.as_ref())
+        .map_err(norito_to_napi)?;
+    if builder.payload().authority != expected_authority {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "asserted authority does not match payloadBytes",
         ));
     }
-    tx.verify_signature().map_err(norito_to_napi)?;
-    let signed_transaction = encode_canonical_signed_transaction_v1(&tx)?;
-    Ok(JsSignedTransaction {
-        signed_transaction: Buffer::from(signed_transaction),
-        hash: Buffer::from(tx.hash().as_ref().to_vec()),
-    })
+    let public_key = witness.single_public_key().map_err(norito_to_napi)?;
+    // The key controls the authority (checked above), so the transaction
+    // carries it as its witness (`specs/account_id_commitment.md` section 5.2).
+    let tx = builder
+        .try_build_with_signature(signature, &public_key)
+        .map_err(|_| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                "publicKey does not control the transaction authority",
+            )
+        })?;
+    tx.signature()
+        .payload()
+        .verify(&public_key, &payload_hash)
+        .map_err(norito_to_napi)?;
+    transaction_codec::signed_result(&tx, codec_options)
 }
 /// Build and sign a single-instruction `RegisterDomain` transaction.
 #[napi]
@@ -7179,7 +7267,10 @@ pub fn build_register_domain_transaction(
     nonce: Option<u32>,
     secret: Uint8Array,
     private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "authority account id")?;
@@ -7204,6 +7295,7 @@ pub fn build_register_domain_transaction(
         nonce,
         secret.as_ref(),
         private_key_algorithm,
+        codec_options,
     )
 }
 #[allow(clippy::too_many_arguments)] // helper mirrors the JS surface for clarity
@@ -7218,6 +7310,7 @@ fn build_transaction_from_instructions_json(
     nonce: Option<u32>,
     secret: &[u8],
     private_key_algorithm: Option<String>,
+    codec_options: TransactionCodecOptions,
 ) -> napi::Result<JsSignedTransaction> {
     let instructions = parse_instruction_payloads(instructions_json)?;
     let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
@@ -7233,6 +7326,7 @@ fn build_transaction_from_instructions_json(
         nonce,
         secret,
         private_key_algorithm,
+        codec_options,
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -7245,6 +7339,7 @@ fn build_transaction_payload_from_instructions_json(
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
+    codec_options: TransactionCodecOptions,
 ) -> napi::Result<JsTransactionPayloadDraft> {
     let instructions = parse_instruction_payloads(instructions_json)?;
     if instructions.is_empty() {
@@ -7263,7 +7358,7 @@ fn build_transaction_payload_from_instructions_json(
         ttl_ms,
         nonce,
     )?;
-    let payload_bytes = builder.encode_payload();
+    let payload_bytes = transaction_codec::encode_payload(builder.payload(), codec_options)?;
     if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
@@ -7274,7 +7369,9 @@ fn build_transaction_payload_from_instructions_json(
     Ok(JsTransactionPayloadDraft {
         payload_json,
         payload_bytes: Buffer::from(payload_bytes),
-        payload_hash: Buffer::from(builder.payload_hash_bytes().to_vec()),
+        payload_hash: Buffer::from(
+            transaction_codec::payload_hash(builder.payload(), codec_options.layout)?.to_vec(),
+        ),
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -7287,6 +7384,7 @@ fn build_transaction_payload_from_batch_json(
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
+    codec_options: TransactionCodecOptions,
 ) -> napi::Result<JsTransactionPayloadDraft> {
     let entries = parse_executable_batch_payloads(entries_json)?;
     let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
@@ -7300,7 +7398,7 @@ fn build_transaction_payload_from_batch_json(
         ttl_ms,
         nonce,
     )?;
-    let payload_bytes = builder.encode_payload();
+    let payload_bytes = transaction_codec::encode_payload(builder.payload(), codec_options)?;
     if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
@@ -7311,7 +7409,9 @@ fn build_transaction_payload_from_batch_json(
     Ok(JsTransactionPayloadDraft {
         payload_json,
         payload_bytes: Buffer::from(payload_bytes),
-        payload_hash: Buffer::from(builder.payload_hash_bytes().to_vec()),
+        payload_hash: Buffer::from(
+            transaction_codec::payload_hash(builder.payload(), codec_options.layout)?.to_vec(),
+        ),
     })
 }
 /// Build, but do not sign, the exact arbitrary-instruction payload sent to fee quoting.
@@ -7326,7 +7426,9 @@ pub fn build_transaction_payload(
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
+    layout: Option<String>,
 ) -> napi::Result<JsTransactionPayloadDraft> {
+    let codec_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "authority account id")?;
@@ -7339,6 +7441,7 @@ pub fn build_transaction_payload(
         creation_time_ms,
         ttl_ms,
         nonce,
+        codec_options,
     )
 }
 /// Build, but do not sign, an exact ordered mixed executable-batch payload.
@@ -7353,7 +7456,9 @@ pub fn build_executable_batch_transaction_payload(
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
+    layout: Option<String>,
 ) -> napi::Result<JsTransactionPayloadDraft> {
+    let codec_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "authority account id")?;
@@ -7366,6 +7471,7 @@ pub fn build_executable_batch_transaction_payload(
         creation_time_ms,
         ttl_ms,
         nonce,
+        codec_options,
     )
 }
 fn same_fee_payer_selection(draft: &FeePaymentIntent, quoted: &FeePaymentIntent) -> bool {
@@ -7402,7 +7508,10 @@ pub fn sign_quoted_transaction_payload(
     quoted_fee_payment_json: String,
     secret: Uint8Array,
     private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
     let _chain_guard = scoped_chain_discriminant_for_transaction_payload(&payload_json)?;
     let expected_network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let mut payload: TransactionPayload = json::from_json(&payload_json).map_err(|err| {
@@ -7425,20 +7534,19 @@ pub fn sign_quoted_transaction_payload(
     }
     payload.fee_payment = quoted_fee_payment;
     let builder = TransactionBuilder::from_payload(payload).map_err(norito_to_napi)?;
-    let algorithm = parse_crypto_algorithm(private_key_algorithm.as_deref())?;
+    let algorithm = transaction_signing_algorithm(
+        &builder.payload().authority,
+        private_key_algorithm.as_deref(),
+    )?;
     let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
-    let signed = sign_js_transaction(builder, &private_key, "quoted JavaScript payload")?;
-    let signed_bytes = encode_canonical_signed_transaction_v1(&signed)?;
-    Ok(JsSignedTransaction {
-        signed_transaction: Buffer::from(signed_bytes),
-        hash: Buffer::from(signed.hash().as_ref().to_vec()),
-    })
+    let signed = transaction_codec::sign(builder, &private_key, codec_options.layout)?;
+    transaction_codec::signed_result(&signed, codec_options)
 }
 /// Replace only an unsigned proved-IVM payload's fee limits, reattach its proof, and sign it.
 /// The payload must bind the caller's exact expected `NetworkId` and cannot use the genesis domain.
 /// Its required authority selects the network prefix for all account literals.
 #[napi]
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)] // explicit N-API input and codec options
 pub fn sign_quoted_ivm_proved_transaction_payload(
     network_id: Uint8Array,
     payload_json: String,
@@ -7446,7 +7554,10 @@ pub fn sign_quoted_ivm_proved_transaction_payload(
     quoted_fee_payment_json: String,
     secret: Uint8Array,
     private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
     let _chain_guard = scoped_chain_discriminant_for_transaction_payload(&payload_json)?;
     let expected_network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let mut payload: TransactionPayload = json::from_json(&payload_json).map_err(|err| {
@@ -7484,18 +7595,13 @@ pub fn sign_quoted_ivm_proved_transaction_payload(
         .map_err(norito_to_napi)?
         .with_attachment_plan(ivm_proved_execution_plan(&attachment)?)
         .map_err(norito_to_napi)?;
-    let algorithm = parse_crypto_algorithm(private_key_algorithm.as_deref())?;
-    let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
-    let signed = sign_js_transaction(
-        builder,
-        &private_key,
-        "quoted proved-IVM JavaScript payload",
+    let algorithm = transaction_signing_algorithm(
+        &builder.payload().authority,
+        private_key_algorithm.as_deref(),
     )?;
-    let signed_bytes = encode_canonical_signed_transaction_v1(&signed)?;
-    Ok(JsSignedTransaction {
-        signed_transaction: Buffer::from(signed_bytes),
-        hash: Buffer::from(signed.hash().as_ref().to_vec()),
-    })
+    let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
+    let signed = transaction_codec::sign(builder, &private_key, codec_options.layout)?;
+    transaction_codec::signed_result(&signed, codec_options)
 }
 /// Build and sign a transaction from an array of instruction JSON payloads.
 #[napi]
@@ -7511,7 +7617,10 @@ pub fn build_transaction(
     nonce: Option<u32>,
     secret: Uint8Array,
     private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "authority account id")?;
@@ -7526,6 +7635,7 @@ pub fn build_transaction(
         nonce,
         secret.as_ref(),
         private_key_algorithm,
+        codec_options,
     )
 }
 /// Build and sign a transaction from ordered instruction and contract-call entries.
@@ -7542,7 +7652,10 @@ pub fn build_executable_batch_transaction(
     nonce: Option<u32>,
     secret: Uint8Array,
     private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "authority account id")?;
@@ -7562,6 +7675,7 @@ pub fn build_executable_batch_transaction(
         nonce,
         secret.as_ref(),
         private_key_algorithm,
+        codec_options,
     )
 }
 /// Build, but do not sign, an `Executable::IvmProved` payload and its proof attachment.
@@ -7580,7 +7694,9 @@ pub fn build_ivm_proved_transaction_payload(
     creation_time_ms: Option<i64>,
     ttl_ms: Option<i64>,
     nonce: Option<u32>,
+    layout: Option<String>,
 ) -> napi::Result<JsTransactionPayloadDraft> {
+    let codec_options = TransactionCodecOptions::payload(layout.as_deref(), None)?;
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "authority account id")?;
@@ -7607,7 +7723,7 @@ pub fn build_ivm_proved_transaction_payload(
         ttl_ms,
         nonce,
     )?;
-    let payload_bytes = builder.encode_payload();
+    let payload_bytes = transaction_codec::encode_payload(builder.payload(), codec_options)?;
     if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
@@ -7618,7 +7734,9 @@ pub fn build_ivm_proved_transaction_payload(
     Ok(JsTransactionPayloadDraft {
         payload_json,
         payload_bytes: Buffer::from(payload_bytes),
-        payload_hash: Buffer::from(builder.payload_hash_bytes().to_vec()),
+        payload_hash: Buffer::from(
+            transaction_codec::payload_hash(builder.payload(), codec_options.layout)?.to_vec(),
+        ),
     })
 }
 /// Build and sign a transaction carrying an `Executable::IvmProved` payload and its proof attachment.
@@ -7636,7 +7754,10 @@ pub fn build_ivm_proved_transaction(
     nonce: Option<u32>,
     secret: Uint8Array,
     private_key_algorithm: Option<String>,
+    layout: Option<String>,
+    format: Option<String>,
 ) -> napi::Result<JsSignedTransaction> {
+    let codec_options = TransactionCodecOptions::signed(layout.as_deref(), format.as_deref())?;
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&authority)?;
     let authority = parse_account_id(&authority, "authority account id")?;
@@ -7666,6 +7787,7 @@ pub fn build_ivm_proved_transaction(
         nonce,
         secret.as_ref(),
         private_key_algorithm,
+        codec_options,
     )
 }
 /// Build a Norito-encoded trigger action that executes on a time schedule.
@@ -7762,7 +7884,11 @@ mod tests {
     fn crypto_algorithm_parser_accepts_exact_canonical_labels() {
         assert_eq!(
             parse_crypto_algorithm(None).expect("default crypto algorithm"),
-            Algorithm::Ed25519
+            Algorithm::MlDsa
+        );
+        assert_eq!(
+            parse_crypto_algorithm(None).expect("default crypto algorithm"),
+            Algorithm::default()
         );
         for expected in SUPPORTED_CRYPTO_ALGORITHMS {
             let label = expected.as_static_str();
@@ -8455,7 +8581,6 @@ mod tests {
     };
     use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy};
     use norito::{
-        DeserializePayload,
         codec::{Decode as NoritoDecode, Encode as NoritoEncode},
         from_bytes,
         json::{self, Value},
@@ -8870,12 +8995,14 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             sources: Some(vec![
                 JsKotodamaSourceFile {
                     source_name: "parts/view.ko".into(),
-                    source: "view fn value() authorize(anyone) -> int { return arith::value(); }"
+                    source: "view fn value(int input) authorize(anyone) -> int { return arith::value(input: input); }"
                         .into(),
                 },
                 JsKotodamaSourceFile {
                     source_name: "math.ko".into(),
-                    source: "module Math { export fn value() -> int { return 7; } }".into(),
+                    // Source maps describe emitted instructions; keep the helper's work
+                    // dependent on a runtime argument so literal folding cannot remove it.
+                    source: "module Math { export fn value(int input) -> int { return input + 7; } }".into(),
                 },
             ]),
             imports: None,
@@ -8893,7 +9020,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         let mut request = JsKotodamaCompileRequest {
             artifacts: Vec::new(),
             source:
-                "seiyaku App { view fn value() authorize(anyone) -> int { return calc::value(); } }"
+                "seiyaku App { view fn value(int input) authorize(anyone) -> int { return calc::value(input: input); } }"
                     .into(),
             source_name: Some("app.ko".into()),
             sources: None,
@@ -8910,7 +9037,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                 }],
                 sources: Some(vec![JsKotodamaSourceFile {
                     source_name: "src/body.ko".into(),
-                    source: "export fn value() -> int { return 7; }".into(),
+                    // Keep emitted work in the companion for its source-map assertion.
+                    source: "export fn value(int input) -> int { return input + 7; }".into(),
                 }]),
                 exports: vec!["value".into()],
                 imports: None,
@@ -8926,7 +9054,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             .sources
             .as_mut()
             .expect("companions")[0]
-            .source = "export fn value() -> int { return missing; }".into();
+            .source = "export fn value(int input) -> int { return missing; }".into();
         let invalid = compile_kotodama_request(&request).expect("bounded invalid source");
         assert!(!invalid.ok);
         let diagnostics = invalid.diagnostics_json.expect("native package diagnostic");
@@ -8969,13 +9097,13 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         catalog
             .validate()
             .expect("canonical compiled-profile catalog");
-        assert_eq!(catalog.protocols.len(), PrivacyProtocolIdV1::COUNT);
+        assert_eq!(catalog.protocols.len(), PrivacyRuntimeProtocolIdV1::COUNT);
         assert!(
             catalog
                 .protocols
                 .iter()
                 .map(|row| row.protocol_id)
-                .eq(PrivacyProtocolIdV1::ALL)
+                .eq(PrivacyRuntimeProtocolIdV1::ALL)
         );
     }
     #[test]
@@ -8991,7 +9119,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         let catalog: PrivacyCompiledProfileCatalogV1 =
             norito::decode_from_bytes(&bytes).expect("decode N-API compiled-profile catalog");
         catalog.validate().expect("N-API compiled-profile catalog");
-        assert_eq!(catalog.protocols.len(), PrivacyProtocolIdV1::COUNT);
+        assert_eq!(catalog.protocols.len(), PrivacyRuntimeProtocolIdV1::COUNT);
         assert!(
             norito::decode_from_bytes::<iroha_data_model::privacy::PrivacyCapabilitySnapshotV1>(
                 &bytes
@@ -9041,12 +9169,12 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                 .code()
         );
     }
-    fn available_exact12_capability_manifest_archive() -> (PrivacyProtocolIdV1, Vec<u8>) {
+    fn available_exact12_capability_manifest_archive() -> (PrivacyRuntimeProtocolIdV1, Vec<u8>) {
         use iroha_data_model::privacy::{
             PRIVACY_CAPABILITY_SNAPSHOT_VERSION_V1, PrivacyCapabilityRowV1,
             PrivacyCapabilitySnapshotV1, PrivacyConsensusPolicyV1,
         };
-        let active_protocol = PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1;
+        let active_protocol = PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1;
         let catalog = privacy_compiled_profile_catalog().expect("compiled-profile catalog");
         let protocols = catalog
             .protocols
@@ -9076,8 +9204,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
     #[test]
     fn privacy_exact12_optional_policy_preserves_native_availability_and_tuple_binding() {
         use iroha_data_model::privacy::{
-            PrivacyCompiledProfileResultV1, PrivacyParameterDigestV1, PrivacyProtocolLimitsV1,
-            PrivacyProtocolPolicyV1,
+            PrivacyCompiledProfileResultV1, PrivacyParameterDigestV1, PrivacyProtocolPolicyV1,
+            PrivacyRuntimeProtocolLimitsV1,
         };
         let (protocol, archive) = available_exact12_capability_manifest_archive();
         let mut manifest = decode_privacy_exact12_capability_manifest_v1(&archive).unwrap();
@@ -9088,7 +9216,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             .find(|row| row.protocol_id == protocol)
             .unwrap();
         let mut limits = row.effective_protocol_limits_v1().unwrap();
-        let PrivacyProtocolLimitsV1::AnonymousPgcKOutOfNV1(ref mut pgc) = limits else {
+        let PrivacyRuntimeProtocolLimitsV1::AnonymousPgcKOutOfNV1(ref mut pgc) = limits else {
             panic!("selected PGC limits")
         };
         pgc.max_recipient_count = 1;
@@ -9158,7 +9286,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         assert!(
             privacy_require_exact12_capability_tuple_v1(
                 Uint8Array::from(archive.clone()),
-                PrivacyProtocolIdV1::IrohaZkX509StarkP256V1
+                PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1
                     .canonical_label()
                     .to_owned(),
                 test_network_id_bytes(b"privacy-exact12-network"),
@@ -9215,6 +9343,38 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         }
     }
     #[test]
+    fn single_key_transaction_uses_the_authoritys_algorithm_when_omitted() {
+        for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa] {
+            let pair = KeyPair::try_from_seed(vec![0x41; 32], algorithm).unwrap();
+            let authority = AccountId::new(pair.public_key().clone());
+            assert_eq!(
+                transaction_signing_algorithm(&authority, None).unwrap(),
+                algorithm
+            );
+            assert!(transaction_signing_algorithm(&authority, Some("invalid")).is_err());
+        }
+        // A multisig authority names no algorithm; the request or the default selects it.
+        let member = iroha_data_model::account::MultisigMember::new(
+            KeyPair::try_from_seed(vec![0x41; 32], Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .clone(),
+            1,
+        )
+        .unwrap();
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(1, vec![member]).unwrap(),
+        );
+        assert_eq!(
+            transaction_signing_algorithm(&multisig, None).unwrap(),
+            Algorithm::default()
+        );
+        assert_eq!(
+            transaction_signing_algorithm(&multisig, Some("secp256k1")).unwrap(),
+            Algorithm::Secp256k1
+        );
+    }
+    #[test]
     fn crypto_keypair_exports_checked_public_key_payload() {
         let seed = vec![0xA5; 32];
         let expected =
@@ -9256,10 +9416,12 @@ seiyaku Privacy { permission CanCommitPrivateInput;
     }
     #[test]
     fn crypto_keypair_random_path_uses_checked_generation() {
-        let keypair = crypto_keypair(Some("ed25519".to_owned()), None)
-            .expect("checked random keypair generation");
-        assert_eq!(keypair.algorithm, Algorithm::Ed25519.as_static_str());
-        assert_eq!(keypair.public_key.len(), 32);
+        let keypair = crypto_keypair(None, None).expect("checked random keypair generation");
+        assert_eq!(keypair.algorithm, Algorithm::MlDsa.as_static_str());
+        assert_eq!(
+            keypair.public_key.len(),
+            iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES
+        );
     }
     #[test]
     fn crypto_public_key_from_private_exports_checked_payload() {
@@ -10431,6 +10593,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             let native = norito_encode_instruction(
                 json::to_json(&value).unwrap(),
                 f64::from(iroha_data_model::account::address::chain_discriminant()),
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -12670,6 +12833,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             Some(1_700_000_000_000),
             Some(60_000),
             Some(7),
+            None,
         )
         .expect("unsigned transaction draft");
         let mut expected: TransactionPayload = {
@@ -12696,6 +12860,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             quoted_intent_json.clone(),
             Uint8Array::from(secret.clone()),
             Some("ed25519".to_owned()),
+            None,
+            None,
         )
         .expect("sign quoted payload");
         assert_eq!(iroha_data_model::account::address::chain_discriminant(), 42);
@@ -12712,6 +12878,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             quoted_intent_json,
             Uint8Array::from(secret.clone()),
             Some("ed25519".to_owned()),
+            None,
+            None,
         )
         .err()
         .expect("quoted signer must reject a foreign NetworkId");
@@ -12726,6 +12894,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             authority_fee_payment_json(),
             Uint8Array::from(secret.clone()),
             Some("ed25519".to_owned()),
+            None,
+            None,
         )
         .err()
         .expect("quoted signer must reject the genesis domain");
@@ -12736,6 +12906,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             authority_fee_payment_json_with_gas(1),
             Uint8Array::from(secret.clone()),
             Some("ed25519".to_owned()),
+            None,
+            None,
         )
         .err()
         .expect("quote must not substitute the signed gas bound");
@@ -12758,6 +12930,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             },
             Uint8Array::from(secret),
             Some("ed25519".to_owned()),
+            None,
+            None,
         )
         .err()
         .expect("quote must not substitute the selected payer");
@@ -12800,6 +12974,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             Some(1_700_000_000_000),
             Some(5_000),
             Some(42),
+            None,
         )
         .expect("build external transfer payload");
         assert!(!built.payload_bytes.is_empty());
@@ -12819,14 +12994,18 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             .public_key()
             .try_to_bytes()
             .expect("raw Ed25519 public key");
-        let finalized = finalize_signed_transaction(JsExternalTransactionSignature {
-            network_id: Buffer::from(network_id.as_bytes().to_vec()),
-            payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
-            payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
-            signature: Buffer::from(signature.payload().to_vec()),
-            public_key: Buffer::from(public_key_bytes.to_vec()),
-            authority: authority_i105,
-        })
+        let finalized = finalize_signed_transaction(
+            JsExternalTransactionSignature {
+                network_id: Buffer::from(network_id.as_bytes().to_vec()),
+                payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
+                payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
+                signature: Buffer::from(signature.payload().to_vec()),
+                public_key: Buffer::from(public_key_bytes.to_vec()),
+                authority: authority_i105,
+            },
+            None,
+            None,
+        )
         .expect("finalize externally signed transaction");
         assert_eq!(iroha_data_model::account::address::chain_discriminant(), 42);
         let transaction =
@@ -12841,6 +13020,95 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             transaction.encode_wire_v1().expect("canonical V1 wire")
         );
         assert_eq!(finalized.hash.as_ref(), transaction.hash().as_ref());
+    }
+    #[test]
+    fn external_transfer_and_finalizer_require_a_single_key_ed25519_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let authority_key =
+            KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("authority key");
+        let destination = AccountId::new(
+            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
+                .expect("destination key")
+                .public_key()
+                .clone(),
+        );
+        let i105 = |account: &AccountId| {
+            AccountAddress::from_account_id(account)
+                .expect("account address")
+                .to_i105_for_discriminant(0x02F1)
+                .expect("account I105")
+        };
+        let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
+            .parse()
+            .expect("asset definition address");
+        let network_id = test_network_id(b"browser-native-authority-class");
+        let build = |authority: &AccountId| {
+            build_transfer_asset_payload(
+                Uint8Array::from(network_id.as_bytes().to_vec()),
+                i105(authority),
+                AssetId::new(definition.clone(), authority.clone()).canonical_literal(),
+                "1".to_owned(),
+                i105(&destination),
+                authority_fee_payment_json(),
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+            )
+        };
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(authority_key.public_key().clone(), 1).unwrap()],
+            )
+            .unwrap(),
+        );
+        let secp256k1 = AccountId::new(
+            KeyPair::try_from_seed(vec![0x52; 32], Algorithm::Secp256k1)
+                .expect("secp256k1 key")
+                .public_key()
+                .clone(),
+        );
+        for (authority, reason) in [
+            (
+                &multisig,
+                "transparent browser transfer requires a single-key authority",
+            ),
+            (
+                &secp256k1,
+                "transparent browser transfer supports only Ed25519 authorities",
+            ),
+        ] {
+            let error = build(authority)
+                .err()
+                .expect("the authority class must reject");
+            assert_eq!(error.reason, reason);
+        }
+        let authority = AccountId::new(authority_key.public_key().clone());
+        let built = build(&authority).expect("single-key Ed25519 baseline payload");
+        let signature =
+            Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref())
+                .expect("baseline signature");
+        let (_, public_key_bytes) = authority_key
+            .public_key()
+            .try_to_bytes()
+            .expect("authority public key bytes");
+        let error = finalize_signed_transaction(
+            JsExternalTransactionSignature {
+                network_id: Buffer::from(network_id.as_bytes().to_vec()),
+                payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
+                payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
+                signature: Buffer::from(signature.payload().to_vec()),
+                public_key: Buffer::from(public_key_bytes.to_vec()),
+                authority: i105(&multisig),
+            },
+            None,
+            None,
+        )
+        .err()
+        .expect("a multisig asserted authority must reject");
+        assert_eq!(error.reason, "expected a single-key transaction authority");
     }
     #[test]
     fn external_transfer_builder_and_finalizer_reject_adversarial_inputs() {
@@ -12880,6 +13148,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                 Some(1),
                 None,
                 None,
+                None
             )
             .is_err()
         );
@@ -12902,6 +13171,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                     Some(1),
                     None,
                     None,
+                    None
                 )
                 .is_err(),
                 "external transfer must reject invalid quantity spelling {invalid_quantity:?}",
@@ -12919,6 +13189,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                 Some(1),
                 None,
                 None,
+                None
             )
             .is_err()
         );
@@ -12934,6 +13205,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                 Some(1),
                 None,
                 None,
+                None
             )
             .is_err()
         );
@@ -12946,6 +13218,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             authority_fee_payment_json(),
             None,
             Some(1),
+            None,
             None,
             None,
         )
@@ -12992,7 +13265,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         retired.payload_bytes = Buffer::from(retired_bytes);
         retired.payload_hash_hex = Some(hex::encode(retired_hash.as_ref()));
         retired.signature = Buffer::from(retired_signature.payload().to_vec());
-        let error = finalize_signed_transaction(retired)
+        let error = finalize_signed_transaction(retired, None, None)
             .err()
             .expect("retired transaction layout must reject");
         assert!(
@@ -13002,19 +13275,29 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         );
         let mut missing_authority = valid_input();
         missing_authority.authority.clear();
-        assert!(finalize_signed_transaction(missing_authority).is_err());
+        assert!(finalize_signed_transaction(missing_authority, None, None).is_err());
         let mut different_authority = valid_input();
         different_authority.authority = other.to_i105_for_discriminant(0x02F1).unwrap();
-        assert!(finalize_signed_transaction(different_authority).is_err());
+        assert!(finalize_signed_transaction(different_authority, None, None).is_err());
         let mut mismatched_hash = valid_input();
         mismatched_hash.payload_hash_hex = Some("00".repeat(Hash::LENGTH));
-        assert!(finalize_signed_transaction(mismatched_hash).is_err());
+        assert!(finalize_signed_transaction(mismatched_hash, None, None).is_err());
         let mut wrong_public_key = valid_input();
         wrong_public_key.public_key = Buffer::from(other_public_key_bytes.to_vec());
-        assert!(finalize_signed_transaction(wrong_public_key).is_err());
+        let mut short_public_key = valid_input();
+        short_public_key.public_key = Buffer::from(public_key_bytes[..31].to_vec());
+        for input in [wrong_public_key, short_public_key] {
+            let error = finalize_signed_transaction(input, None, None)
+                .err()
+                .expect("a key that does not bind the authority must reject");
+            assert_eq!(
+                error.reason,
+                "publicKey does not control the transaction authority"
+            );
+        }
         let mut bad_signature = valid_input();
         bad_signature.signature[0] ^= 0x80;
-        assert!(finalize_signed_transaction(bad_signature).is_err());
+        assert!(finalize_signed_transaction(bad_signature, None, None).is_err());
         let mut overlong_payload = valid_input();
         let canonical = overlong_payload.payload_bytes.as_ref();
         assert!(
@@ -13026,14 +13309,14 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         overlong.extend_from_slice(&canonical[1..]);
         overlong_payload.payload_bytes = Buffer::from(overlong);
         overlong_payload.payload_hash_hex = None;
-        assert!(finalize_signed_transaction(overlong_payload).is_err());
+        assert!(finalize_signed_transaction(overlong_payload, None, None).is_err());
         let mut foreign_network = valid_input();
         foreign_network.network_id = Buffer::from(
             test_network_id(b"foreign-browser-network")
                 .as_bytes()
                 .to_vec(),
         );
-        let error = finalize_signed_transaction(foreign_network)
+        let error = finalize_signed_transaction(foreign_network, None, None)
             .err()
             .expect("external finalizer must reject a foreign NetworkId");
         assert!(error.reason.contains("does not match"));
@@ -13045,14 +13328,18 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         let genesis_signature =
             Signature::try_new(authority_key.private_key(), genesis_payload_hash.as_slice())
                 .expect("genesis payload signature");
-        let result = finalize_signed_transaction(JsExternalTransactionSignature {
-            network_id: Buffer::from(network_id.as_bytes().to_vec()),
-            payload_bytes: Buffer::from(genesis_builder.encode_payload()),
-            payload_hash_hex: Some(hex::encode(genesis_payload_hash)),
-            signature: Buffer::from(genesis_signature.payload().to_vec()),
-            public_key: Buffer::from(public_key_bytes.to_vec()),
-            authority: authority_i105.clone(),
-        });
+        let result = finalize_signed_transaction(
+            JsExternalTransactionSignature {
+                network_id: Buffer::from(network_id.as_bytes().to_vec()),
+                payload_bytes: Buffer::from(genesis_builder.encode_payload()),
+                payload_hash_hex: Some(hex::encode(genesis_payload_hash)),
+                signature: Buffer::from(genesis_signature.payload().to_vec()),
+                public_key: Buffer::from(public_key_bytes.to_vec()),
+                authority: authority_i105.clone(),
+            },
+            None,
+            None,
+        );
         let error = result.err().expect("genesis domain must fail");
         assert!(
             error.reason.contains(
@@ -13061,7 +13348,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             "ordinary payload decoding must reject the genesis domain: {}",
             error.reason
         );
-        assert!(finalize_signed_transaction(valid_input()).is_ok());
+        assert!(finalize_signed_transaction(valid_input(), None, None).is_ok());
     }
     #[test]
     fn signed_transaction_codec_accepts_only_exact_canonical_v1_bytes() {
@@ -13134,7 +13421,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         let instruction: InstructionBox =
             Mint::asset_quantity("10".parse::<Quantity>().expect("valid quantity"), asset_id)
                 .into();
-        let tx = sign_js_transaction(
+        let tx = transaction_codec::sign(
             TransactionBuilder::new(
                 network_id,
                 authority.clone(),
@@ -13142,7 +13429,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             )
             .with_instructions([instruction]),
             keypair.private_key(),
-            "test",
+            norito::core::WireLayout::Compact,
         )
         .expect("checked signing should succeed");
         assert_eq!(tx.authority(), &authority);
@@ -13177,6 +13464,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                     .expect("canonical original transaction"),
             ),
             Uint8Array::from(secret),
+            None,
+            None,
         )
         .expect("re-sign transaction");
         let decoded = decode_canonical_signed_transaction_v1(resigned.as_ref())
@@ -13210,6 +13499,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                     .expect("canonical foreign transaction"),
             ),
             Uint8Array::from(secret.clone()),
+            None,
+            None,
         )
         .err()
         .expect("JavaScript host must reject a foreign NetworkId");
@@ -13222,6 +13513,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                     .expect("canonical genesis transaction"),
             ),
             Uint8Array::from(secret),
+            None,
+            None,
         )
         .err()
         .expect("JavaScript host must reject the genesis transaction domain");
@@ -13438,7 +13731,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         .sign(keypair.private_key());
         let bytes = encode_canonical_signed_transaction_v1(&transaction)
             .expect("encode canonical signed transaction V1");
-        let decoded = decode_signed_transaction_json(Uint8Array::from(bytes), 369.0)
+        let decoded = decode_signed_transaction_json(Uint8Array::from(bytes), 369.0, None, None)
             .expect("decode signed transaction JSON");
         let value: json::Value = json::from_str(&decoded).expect("parse decoder JSON");
         let expected_code_hash_literal =
@@ -13482,6 +13775,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             Some(42),
             &secret_bytes,
             None,
+            TransactionCodecOptions::signed(None, None).unwrap(),
         )
         .expect("transaction built");
         let tx = decode_canonical_signed_transaction_v1(result.signed_transaction.as_ref())
@@ -13543,6 +13837,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             Some(42),
             Uint8Array::from(secret),
             Some("ed25519".to_owned()),
+            None,
+            None,
         )
         .expect("mixed batch transaction");
         let tx = decode_canonical_signed_transaction_v1(result.signed_transaction.as_ref())
@@ -13615,6 +13911,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             Some(1_700_000_000_000),
             Some(5_000),
             Some(42),
+            None,
         )
         .expect("unsigned transaction built");
         let draft_payload: TransactionPayload = {
@@ -13650,6 +13947,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             json::to_json(&quoted).expect("quote json"),
             Uint8Array::from(secret_bytes.clone()),
             None,
+            None,
+            None,
         )
         .err()
         .expect("proved-IVM signer must reject a foreign NetworkId");
@@ -13663,6 +13962,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             json::to_json(&quoted).expect("quote json"),
             Uint8Array::from(secret_bytes.clone()),
             None,
+            None,
+            None,
         )
         .err()
         .expect("proved-IVM signer must reject the genesis domain");
@@ -13673,6 +13974,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             attachment_json.clone(),
             json::to_json(&quoted).expect("quote json"),
             Uint8Array::from(secret_bytes.clone()),
+            None,
+            None,
             None,
         )
         .expect("quoted transaction signed");
@@ -13706,6 +14009,8 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             Some(5_000),
             Some(42),
             Uint8Array::from(secret_bytes.to_vec()),
+            None,
+            None,
             None,
         )
         .expect("transaction built");
@@ -13763,6 +14068,21 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         assert_eq!(i105_discriminant_hint("n"), None);
         assert_eq!(i105_discriminant_hint("nabc"), None);
         assert_eq!(i105_discriminant_hint("n65536payload"), None);
+    }
+    #[test]
+    fn account_public_key_admit_keeps_the_address_error_prefix() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let (_, key) = keypair.public_key().to_bytes();
+        account_public_key_admit(1, Uint8Array::from(key.to_vec())).expect("admitted key");
+        for (curve_id, bytes, code) in [
+            (255, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+            (256, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+            (1, vec![0_u8; 32], "ERR_INVALID_PUBLIC_KEY: "),
+        ] {
+            let error = account_public_key_admit(curve_id, Uint8Array::from(bytes)).unwrap_err();
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.starts_with(code), "{}", error.reason);
+        }
     }
     #[test]
     fn account_address_parse_encoded_reports_embedded_numeric_prefix() {
@@ -13853,6 +14173,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             None,
             &secret_bytes,
             None,
+            TransactionCodecOptions::signed(None, None).unwrap(),
         );
         assert!(result.is_err());
     }
@@ -14199,7 +14520,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         .expect("time trigger action");
         let bytes = STANDARD.decode(encoded).expect("base64");
         let archived = from_bytes::<Action>(&bytes).expect("decode action");
-        let action = Action::try_deserialize(archived).expect("action value");
+        let action = archived.try_deserialize().expect("action value");
         assert_eq!(action.authority(), &authority_id);
         assert!(matches!(action.repeats(), Repeats::Exactly(2)));
         match action.filter() {
@@ -14231,7 +14552,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         .expect("pre-commit action");
         let bytes = STANDARD.decode(encoded).expect("base64");
         let archived = from_bytes::<Action>(&bytes).expect("decode action");
-        let action = Action::try_deserialize(archived).expect("action value");
+        let action = archived.try_deserialize().expect("action value");
         assert_eq!(action.authority(), &authority_id);
         assert!(matches!(action.repeats(), Repeats::Indefinitely));
         match action.filter() {

@@ -4,6 +4,11 @@ on:
   pull_request:
     paths:
       - ".github/workflows/numeric_v1_fuzz.yml"
+      - "ci/provision_hosted_build_swap.py"
+      - "crates/iroha_crypto/Cargo.toml"
+      - "crates/iroha_derive/src/**"
+      - "crates/iroha_data_model_derive/src/**"
+      - "crates/iroha_schema_derive/src/**"
       - "crates/iroha_primitives/src/bigint.rs"
       - "crates/iroha_primitives/src/numeric.rs"
       - "crates/iroha_primitives/src/numeric/**"
@@ -44,9 +49,7 @@ concurrency:
 jobs:
   numeric_v1_fuzz:
     name: Numeric V1 libFuzzer gate
-    # Sanitizing the complete IVM dependency graph is memory intensive; use
-    # the same managed Linux pool as the repository's full workspace gates.
-    runs-on: [self-hosted, Linux, iroha2]
+    runs-on: ubuntu-24.04
     # A clean sanitizer build of the IVM graph can exceed 45 minutes even
     # though the libFuzzer execution itself is capped at 60 seconds.
     timeout-minutes: 120
@@ -63,6 +66,14 @@ jobs:
 
       - name: Verify exact source commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Reserve capacity for the sanitized IVM build
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          python3 -I -S ci/provision_hosted_build_swap.py
 
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:

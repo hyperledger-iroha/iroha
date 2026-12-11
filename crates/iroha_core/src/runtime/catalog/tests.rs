@@ -13,6 +13,52 @@ const PINNED: &str = concat!(
     "/../../specs/runtime_baseline_catalog.json"
 );
 
+/// The installed baseline host profile is built from frozen constants, which are the frozen
+/// baseline engine's own descriptors and the phase-1 descriptor fixture.
+#[test]
+fn baseline_host_profile_is_the_frozen_engine_descriptor() {
+    const HOST_PROFILE_DESCRIPTOR: &[u8] = include_bytes!(
+        "../../../../ivm/tests/fixtures/baseline_v1/descriptors/host_profile_abi_v1.descriptor.bin"
+    );
+    assert_eq!(
+        BASELINE_HOST_PROFILE_ABI_HASH,
+        ivm::syscalls::compute_baseline_abi_hash(),
+        "the frozen ABI hash is the baseline engine's descriptor"
+    );
+    assert_eq!(
+        BASELINE_HOST_PROFILE_ABI_HASH,
+        ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        "the interface policy runs the baseline engine"
+    );
+    assert_eq!(
+        BASELINE_HOST_PROFILE_METERING,
+        <[u8; 32]>::from(ivm::gas::baseline::schedule_hash()),
+        "the frozen metering hash is the baseline engine's schedule"
+    );
+    let descriptor = DefinitionDescriptorV1::HostProfile(HostProfileDescriptorV1 {
+        abi_version: 1,
+        abi_hash: BASELINE_HOST_PROFILE_ABI_HASH,
+        metering: BASELINE_HOST_PROFILE_METERING,
+    });
+    assert_eq!(
+        descriptor.canonical_bytes().expect("encode host profile"),
+        HOST_PROFILE_DESCRIPTOR,
+        "the descriptor bytes are the anchor's"
+    );
+    let catalog = release_catalog().expect("catalog");
+    let id = descriptor.id().expect("host profile id");
+    assert_eq!(
+        hex::encode(id.0),
+        "d50c38a8d0d0a229f54a43f9f7568fd45561774cb58f40668eb703ae79611b99"
+    );
+    assert!(catalog.baseline.active.contains(&id));
+    assert!(catalog.baseline_definitions.contains(&id));
+    assert_eq!(
+        hex::encode(catalog.baseline_id.0),
+        "56c2328657d63a48e18c7d1bac5ae8f2406e6e71249a630ece7b504d0f9cd491"
+    );
+}
+
 /// The baseline's identities and names in kind, name and identity order, as pinned. Additions
 /// after the baseline are not pinned here: they change with each release until activated.
 fn inventory(catalog: &ReleaseCatalog) -> String {
@@ -68,7 +114,7 @@ fn inventory(catalog: &ReleaseCatalog) -> String {
 }
 
 #[test]
-fn the_baseline_is_closed_and_binds_every_built_in_instruction() {
+fn the_baseline_is_closed_and_binds_every_foundation_instruction() {
     let catalog = release_catalog().expect("release catalog");
     catalog
         .baseline
@@ -84,6 +130,7 @@ fn the_baseline_is_closed_and_binds_every_built_in_instruction() {
     let wire_ids: BTreeSet<&str> = iroha_data_model::isi::registry::built_in_instruction_schemas()
         .map(|instruction| instruction.wire_id)
         .filter(|wire_id| !added.contains(wire_id))
+        .filter(|wire_id| is_baseline_instruction(wire_id))
         .collect();
     let bound: BTreeSet<&str> = catalog
         .baseline
@@ -109,6 +156,260 @@ fn the_baseline_is_closed_and_binds_every_built_in_instruction() {
         &implementation.code,
         ImplementationCodeV1::Native { module, .. } if module == BASELINE_MODULE
     ));
+}
+
+pub(crate) fn privacy_resolution_instructions() -> (
+    iroha_data_model::isi::InstructionBox,
+    iroha_data_model::isi::InstructionBox,
+    iroha_data_model::isi::InstructionBox,
+) {
+    use iroha_data_model::{
+        isi::privacy::{
+            BootstrapPrivacyIronwoodPoolV1, SubmitPrivacyIronwoodProofV1, SubmitPrivacyProofV1,
+        },
+        privacy::{
+            PrivacyActionRoleV1, PrivacyIronwoodActionsStatementV1, PrivacyIronwoodPoolBootstrapV1,
+            PrivacyIronwoodProofEnvelopeV1, PrivacyProofEnvelopeV1, PrivacyStatementV1,
+            privacy_action_role_samples_v1,
+        },
+    };
+    let old: PrivacyProofEnvelopeV1 = privacy_action_role_samples_v1()
+        .unwrap()
+        .into_iter()
+        .find(|sample| sample.role == PrivacyActionRoleV1::OrchardActions)
+        .unwrap()
+        .envelope
+        .try_into()
+        .unwrap();
+    let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = old.statement.clone() else {
+        unreachable!()
+    };
+    let bootstrap = PrivacyIronwoodPoolBootstrapV1::new(
+        statement.pool_id,
+        statement.asset_definition_id.clone(),
+        statement.public_balance_scope,
+        iroha_test_samples::ALICE_ID.clone(),
+    )
+    .unwrap();
+    let new = PrivacyIronwoodProofEnvelopeV1::bind_v1(
+        PrivacyIronwoodActionsStatementV1::from(statement),
+        old.proof.bytes().clone(),
+    )
+    .unwrap();
+    (
+        SubmitPrivacyProofV1::new(old).into(),
+        SubmitPrivacyIronwoodProofV1::new(new).into(),
+        BootstrapPrivacyIronwoodPoolV1::new(bootstrap).into(),
+    )
+}
+
+#[test]
+fn ironwood_storage_transition_is_required_for_every_native_admission() {
+    use iroha_data_model::{
+        isi::{
+            InstructionBox,
+            error::{InstructionExecutionError, InvalidParameterError},
+            privacy::SchedulePrivacyIronwoodLimitsUpdateV1,
+        },
+        privacy::{OrchardLimitsV1, PrivacyProtocolIdV1, PrivacyRuntimeProtocolIdV1},
+        runtime::lifecycle::RuntimeRejectionV1,
+    };
+    let catalog = release_catalog().unwrap();
+    assert!(catalog.definitions.len() > catalog.baseline_definitions.len());
+    let successor = &catalog.ironwood.as_ref().unwrap().selection;
+    successor.check_closure(&catalog.definitions).unwrap();
+    let (old, new, bootstrap) = privacy_resolution_instructions();
+    assert_eq!(
+        crate::runtime::resolve(&old, &catalog.baseline, 1, || None),
+        Ok(Some(catalog.baseline.bindings[0].implementation))
+    );
+    let limits: InstructionBox = SchedulePrivacyIronwoodLimitsUpdateV1::new(
+        2,
+        OrchardLimitsV1 {
+            max_action_count: 2,
+        },
+    )
+    .into();
+    for instruction in [&new, &bootstrap, &limits] {
+        let wire_id = iroha_data_model::isi::instruction_wire_id(instruction).unwrap();
+        assert_eq!(
+            crate::runtime::resolve(instruction, &catalog.baseline, 1, || None),
+            Err(InstructionExecutionError::Runtime(
+                RuntimeRejectionV1::DefinitionInactive {
+                    wire_id: wire_id.into()
+                },
+            )),
+            "each additive wire is absent from the baseline"
+        );
+        let mut forged = catalog.baseline.clone();
+        let mut binding = forged.bindings[0].clone();
+        binding.wire_id = wire_id.into();
+        forged.bindings.retain(|old| old.wire_id != wire_id);
+        forged.bindings.push(binding);
+        forged.bindings.sort_by(|a, b| a.wire_id.cmp(&b.wire_id));
+        assert_eq!(
+            crate::runtime::resolve(instruction, &forged, 1, || None),
+            Err(InstructionExecutionError::InvalidParameter(
+                InvalidParameterError::SmartContract(format!(
+                    "Ironwood protocol storage is inactive for {wire_id}; the committed selection does not admit ironwood-halo2-actions-v1",
+                )),
+            )),
+            "binding a known native handler cannot authorize successor storage"
+        );
+    }
+    for protocol in PrivacyProtocolIdV1::ALL {
+        assert_eq!(
+            crate::runtime::ensure_privacy_protocol_storage_v1(
+                protocol.into(),
+                &catalog.baseline,
+                iroha_data_model::isi::privacy::SubmitPrivacyProofV1::WIRE_ID
+            ),
+            Ok(())
+        );
+    }
+    assert!(
+        crate::runtime::ensure_privacy_protocol_storage_v1(
+            PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1,
+            &catalog.baseline,
+            iroha_data_model::isi::privacy::SubmitPrivacyIronwoodProofV1::WIRE_ID,
+        )
+        .is_err()
+    );
+    for instruction in [&old, &new, &bootstrap, &limits] {
+        crate::runtime::resolve(instruction, successor, 1, || None).unwrap();
+    }
+}
+
+#[test]
+fn every_canonical_world_field_has_a_snapshot_member_a_selection_can_leave_out() {
+    let mut fields = Vec::new();
+    flatten(WORLD_FIELDS, &mut fields);
+    let empty = norito::json::to_json(&crate::state::World::default()).expect("empty World");
+    let world = crate::state::deserialize::json_object_members(&empty).expect("World object");
+    let mut beside_the_world = Vec::new();
+    for field in fields {
+        let canonical = matches!(
+            field.role,
+            Role::Canonical(Canonical::Table { .. } | Canonical::Cell(_))
+        );
+        let member = crate::runtime::world_snapshot_member(field.id);
+        assert_eq!(member.is_some(), canonical, "{}", field.id);
+        let Some((top, child)) = member else {
+            continue;
+        };
+        let Some((_, raw)) = world.iter().find(|(key, _)| *key == top) else {
+            beside_the_world.push(field.id);
+            continue;
+        };
+        if let Some(child) = child {
+            assert_eq!(child, field.member);
+            assert!(
+                crate::state::deserialize::json_object_members(raw)
+                    .expect("a nested owner is one object")
+                    .iter()
+                    .any(|(key, _)| *key == child),
+                "{} is written as member {child} of {top}",
+                field.id
+            );
+        } else {
+            assert_eq!(top, field.member);
+        }
+    }
+    // The State snapshot writes some baseline fields beside the World object. No selection can
+    // leave one of those out: `uninstalled_world_members` refuses a selection that does not
+    // install it, a release that retires one first moves its writer into the World object, and
+    // every field an addition adds is a member of the World object.
+    assert!(beside_the_world.contains(&"world.space_directory_manifests"));
+    let catalog = release_catalog().expect("release catalog");
+    for addition in crate::runtime::catalog::additions::ADDITIONS {
+        for entry in addition.storage {
+            assert!(
+                !beside_the_world.contains(&entry.field()),
+                "{} adds {}, which no snapshot can leave out",
+                addition.module,
+                entry.field()
+            );
+        }
+    }
+    let mut without = catalog.baseline.clone();
+    let storage = catalog.world_storage["world.space_directory_manifests"];
+    without.installed_storage.retain(|id| *id != storage);
+    assert!(
+        crate::runtime::uninstalled_world_members(&without)
+            .is_err_and(|reason| reason.contains("world.space_directory_manifests"))
+    );
+}
+
+#[test]
+fn every_nested_world_owner_reads_snapshots_through_the_selection() {
+    let owners: Vec<&str> = WORLD_FIELDS
+        .iter()
+        .filter(|field| matches!(field.role, Role::Canonical(Canonical::Owner(_))))
+        .map(|field| field.member)
+        .collect();
+    assert_eq!(owners, crate::runtime::SELECTION_AWARE_OWNERS);
+    for field in WORLD_FIELDS {
+        let Role::Canonical(Canonical::Owner(children)) = field.role else {
+            continue;
+        };
+        assert!(
+            children
+                .iter()
+                .all(|child| !matches!(child.role, Role::Canonical(Canonical::Owner(_)))),
+            "{} nests another owner, which a snapshot cannot leave a member out of",
+            field.id
+        );
+    }
+}
+
+#[test]
+fn an_addition_adds_a_field_inside_a_nested_world_owner() {
+    use super::additions::test_additions::{NESTED, NESTED_MEMBER, NESTED_TABLE};
+    let catalog = ReleaseCatalog::build_from(&[NESTED]).expect("a nested field is added storage");
+    let storage = catalog.world_storage[NESTED_TABLE];
+    assert!(
+        catalog
+            .baseline
+            .installed_storage
+            .binary_search(&storage)
+            .is_err(),
+        "the baseline leaves the added nested field uninstalled"
+    );
+    assert_eq!(catalog.additions[0].storage[NESTED_TABLE], storage);
+    super::test_catalog::with_additions(&[NESTED], || {
+        let catalog = release_catalog().expect("test catalog");
+        let before = crate::runtime::uninstalled_world_members(&catalog.baseline).unwrap();
+        assert_eq!(before.members, ["runtime_generic_values"]);
+        assert_eq!(before.nested, [("triggers", vec![NESTED_MEMBER])]);
+        assert_eq!(before.nested_in("triggers"), [NESTED_MEMBER]);
+        assert!(before.nested_in("accounts").is_empty());
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([3; 32])),
+        );
+        let change = catalog
+            .activation(
+                NESTED.module,
+                &catalog.baseline,
+                &catalog.definitions,
+                network,
+                9,
+                [0; 32],
+            )
+            .expect("draft the nested addition");
+        let after = change
+            .apply(&catalog.baseline, &catalog.definitions)
+            .expect("the activation applies")
+            .selection;
+        let uninstalled = crate::runtime::uninstalled_world_members(&after).unwrap();
+        assert!(
+            uninstalled.nested.is_empty(),
+            "the nested field returns to snapshots"
+        );
+        assert_eq!(uninstalled.members, ["runtime_generic_values"]);
+        let backing = catalog.generic_carriers.unwrap().backing;
+        assert!(!after.installed_storage.contains(&backing));
+        assert!(!catalog.executes_definition(&backing));
+    });
 }
 
 #[test]
@@ -140,7 +441,19 @@ fn every_canonical_world_field_is_founded_or_added_storage() {
         .iter()
         .flat_map(|addition| addition.storage.values())
         .collect();
+    let carrier_backing = catalog.generic_carriers.unwrap().backing;
     for (field, storage) in &catalog.world_storage {
+        if *field == super::generic_carriers::STORAGE_OWNER {
+            assert_eq!(*storage, carrier_backing);
+            assert!(!installed.contains(storage));
+            assert!(!added.contains(storage));
+            assert!(!catalog.executes_definition(storage));
+            assert_eq!(
+                catalog.definitions[storage],
+                iroha_data_model::runtime::carrier::keyed::backing_descriptor()
+            );
+            continue;
+        }
         if added.contains(storage) {
             assert!(
                 !installed.contains(storage),
@@ -234,10 +547,147 @@ mod addition_tests {
         for addition in &catalog.additions {
             expected.extend(addition.definitions());
         }
-        assert_eq!(
-            catalog.definitions.keys().copied().collect::<BTreeSet<_>>(),
-            expected,
-            "every definition is the baseline's or an addition's"
+        let ironwood = catalog.ironwood.as_ref().unwrap();
+        expected.extend(ironwood.definitions.iter().copied());
+        let mut composed = catalog.clone();
+        for predecessor in [&catalog.baseline, &ironwood.selection] {
+            let selected = composed.lifecycle_successor(predecessor).unwrap();
+            expected.insert(selected.services_profile);
+            expected.extend(selected.active);
+        }
+        // Restricted-read delegation and the kernel's lifecycle State compile one composition
+        // per predecessor family they support; each is published, never selected.
+        for composition in catalog
+            .restricted_read_compositions
+            .values()
+            .chain(catalog.runtime_lifecycle_compositions.values())
+        {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.deferred_consent_compositions.values() {
+            expected.insert(composition.services);
+            expected.extend(composition.replacements.values().copied());
+            expected.extend(composition.addition.definitions());
+        }
+        // Native escrow custody compiles one services profile per supported predecessor profile,
+        // with its replacement implementations and opening interfaces; each is published, never
+        // selected.
+        for composition in catalog.native_escrow_capture_compositions.values() {
+            expected.insert(composition.services);
+            expected.extend(composition.replacements.values().copied());
+            expected.extend(composition.addition.definitions());
+        }
+        for composition in catalog.native_amx_capture_compositions.values() {
+            expected.insert(composition.services);
+            expected.extend(composition.replacements.values().copied());
+            expected.extend(composition.addition.definitions());
+        }
+        for composition in catalog.native_game_capture_compositions.values() {
+            expected.insert(composition.services);
+            expected.extend(composition.replacements.values().copied());
+            expected.extend(composition.addition.definitions());
+            for prerequisite in &composition.prerequisites {
+                expected.extend(prerequisite.definitions());
+            }
+        }
+        for composition in catalog
+            .retirement_compositions
+            .values()
+            .chain(catalog.c10_compositions.values())
+            .chain(catalog.parliament_anonymous_compositions.values())
+            .chain(catalog.child_admin_compositions.values())
+        {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.contract_lifecycle_compositions.values() {
+            expected.extend([composition.host, composition.registry]);
+            expected.extend(composition.addition.definitions());
+        }
+        // Every native bundle that answers `iroha.custom` has one multisig registration successor.
+        for composition in catalog.multisig_registration_compositions.values() {
+            expected.extend(composition.definitions());
+        }
+        // Spartan publishes a distinct native ledger implementation for each supported
+        // predecessor owner, retaining that owner's services and storage dependencies, and one
+        // set of interfaces per predecessor family.
+        for composition in catalog.spartan_predecessors.values() {
+            expected.extend(composition.definitions());
+        }
+        // The typed committed parameters are published, never part of a founded selection.
+        expected.extend(catalog.parameter_definitions());
+        // The keyed State profile publishes storage for the State-level owners it adopts, its
+        // adoption kernel, its commitment profile and the State-row permission; a governed
+        // change set selects them.
+        expected.extend(catalog.keyed_storage.iter().copied());
+        for descriptor in [
+            iroha_data_model::runtime::keyed_state::adoption_kernel(&catalog.keyed_storage),
+            crate::runtime::keyed_state::descriptor(),
+            crate::runtime::state_row_permission::descriptor(),
+            crate::runtime::state_scope_permission::descriptor(),
+        ] {
+            expected.insert(descriptor.id().expect("keyed State identity"));
+        }
+        // The content-publishing permission is published alone; a governed change set selects it.
+        expected.insert(
+            crate::runtime::content_publish_permission::descriptor()
+                .id()
+                .expect("content-publishing permission identity"),
+        );
+        // The dormant carrier profile owns exactly these four definitions independently
+        // of native additions. Catalog presence cannot select or advertise any of them.
+        let carrier = catalog.generic_carriers.unwrap();
+        for id in [
+            carrier.kernel,
+            carrier.host,
+            carrier.backing,
+            carrier.commitment,
+        ] {
+            assert!(!catalog.baseline_definitions.contains(&id));
+            assert!(!catalog.executes_definition(&id));
+            assert!(
+                expected.insert(id),
+                "the carrier profile is the sole definition owner"
+            );
+        }
+        assert!(
+            !crate::runtime::attestation::release_host_profiles(catalog).contains(&carrier.host)
+        );
+        // The authority service adds only its exact compiled profile and native owners
+        // composed with that profile; its declared interfaces/storage are counted above.
+        for (id, descriptor) in &catalog.definitions {
+            let profile = match descriptor {
+                DefinitionDescriptorV1::ServicesProfile(_) => *id,
+                DefinitionDescriptorV1::Implementation(implementation) => {
+                    implementation.services_profile
+                }
+                _ => continue,
+            };
+            if catalog.service_enabled(
+                profile,
+                crate::runtime::sorafs_authority::SERVICE,
+                iroha_crypto::Hash::new(crate::runtime::sorafs_authority::SERVICE_CLOSURE).into(),
+            ) == Ok(true)
+            {
+                expected.insert(*id);
+            }
+        }
+        let actual = catalog.definitions.keys().copied().collect::<BTreeSet<_>>();
+        assert!(
+            actual == expected,
+            "every definition belongs to the baseline or an explicitly compiled addition; \
+             {} unowned and {} missing definitions (first eight each): {:?}; {:?}",
+            actual.difference(&expected).count(),
+            expected.difference(&actual).count(),
+            actual
+                .difference(&expected)
+                .take(8)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            expected
+                .difference(&actual)
+                .take(8)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -256,21 +706,10 @@ mod addition_tests {
         for instruction in iroha_data_model::isi::registry::built_in_instruction_schemas() {
             assert_eq!(
                 registry.is_tolerant(instruction.wire_id),
-                added.contains(instruction.wire_id),
+                added.contains(instruction.wire_id)
+                    || !is_baseline_instruction(instruction.wire_id),
                 "{} must be registered tolerantly exactly when an addition adds it",
                 instruction.wire_id
-            );
-        }
-    }
-
-    #[test]
-    fn no_release_adds_a_world_field_before_snapshots_follow_the_selection() {
-        for addition in crate::runtime::catalog::additions::ADDITIONS {
-            assert!(
-                addition.storage.is_empty(),
-                "addition {} adds World fields; first make snapshot writers omit and readers \
-                 default uninstalled fields (TODO at `additions::ADDITIONS`)",
-                addition.module
             );
         }
     }
@@ -426,13 +865,15 @@ mod addition_tests {
             }
         );
         assert_eq!(catalog.unsupported(&applied.selection), None);
-        let missing = release_catalog()
-            .expect("release catalog")
+        // The same release without the addition: it compiles the field the addition claims as
+        // baseline storage, under another definition.
+        let missing = build(&[])
             .unsupported(&applied.selection)
             .expect("a release without the addition stops before it activates");
         assert!(
             addition.definitions().contains(&missing),
-            "it names one of the addition's definitions"
+            "it names one of the addition's definitions, not {missing}: {:?}",
+            catalog.definitions.get(&missing)
         );
 
         let mut after = published.clone();
@@ -588,6 +1029,24 @@ mod addition_tests {
                 )],
             ),
             (
+                "a derived member of a nested owner",
+                vec![addition(
+                    "iroha.test.a",
+                    &[LOG_WIRE_ID],
+                    &[],
+                    &[StorageAddition::Table("triggers.ids")],
+                )],
+            ),
+            (
+                "a nested owner itself",
+                vec![addition(
+                    "iroha.test.a",
+                    &[LOG_WIRE_ID],
+                    &[],
+                    &[StorageAddition::Table("world.triggers")],
+                )],
+            ),
+            (
                 "rebinds what nothing before it answers",
                 vec![addition("iroha.test.a", &[], &[LOG_WIRE_ID], &[]), LOG],
             ),
@@ -611,4 +1070,244 @@ mod addition_tests {
             "rebinding a baseline wire ID leaves the baseline intact"
         );
     }
+}
+
+#[test]
+fn lifecycle_successor_preserves_baseline_and_requires_committed_services() {
+    let catalog = release_catalog().unwrap();
+    catalog
+        .lifecycle
+        .check_closure(&catalog.definitions)
+        .unwrap();
+    assert_ne!(catalog.lifecycle_id, catalog.baseline_id);
+    // Count the standalone lifecycle delta, not unrelated compiled Ironwood
+    // definitions. Its builder must preserve every frozen baseline preimage and
+    // add exactly the reviewed services profile and native bundle.
+    let mut lifecycle_only = catalog.clone();
+    lifecycle_only
+        .definitions
+        .retain(|id, _| catalog.baseline_definitions.contains(id));
+    let frozen_baseline = lifecycle_only.definitions.clone();
+    let successor = lifecycle_only
+        .lifecycle_successor(&catalog.baseline)
+        .unwrap();
+    assert_eq!(successor, catalog.lifecycle);
+    let expected_added = BTreeSet::from([
+        catalog.lifecycle.services_profile,
+        catalog.lifecycle.bindings[0].implementation,
+    ]);
+    assert_eq!(expected_added.len(), 2);
+    assert_eq!(
+        lifecycle_only.definitions.len(),
+        frozen_baseline.len() + expected_added.len()
+    );
+    assert_eq!(
+        lifecycle_only
+            .definitions
+            .keys()
+            .filter(|id| !frozen_baseline.contains_key(*id))
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        expected_added
+    );
+    for (id, descriptor) in &frozen_baseline {
+        assert_eq!(lifecycle_only.definitions.get(id), Some(descriptor));
+    }
+    assert!(
+        !catalog
+            .baseline_definitions
+            .contains(&catalog.lifecycle.services_profile)
+    );
+    assert!(catalog.unsupported(&catalog.lifecycle).is_none());
+    assert_eq!(inventory(catalog), std::fs::read_to_string(PINNED).unwrap());
+    assert!(!super::super::trigger_lifecycle_enabled(&catalog.baseline).unwrap());
+    assert!(super::super::trigger_lifecycle_enabled(&catalog.lifecycle).unwrap());
+}
+
+#[test]
+fn lifecycle_services_reject_unknown_or_incompletely_rebound_selection() {
+    let catalog = release_catalog().unwrap();
+    let mut selection = catalog.baseline.clone();
+    selection.services_profile = DefinitionId([0xa3; 32]);
+    assert!(super::super::trigger_lifecycle_enabled(&selection).is_err());
+    selection.services_profile = catalog.lifecycle.services_profile;
+    assert!(selection.check_closure(&catalog.definitions).is_err());
+}
+
+#[test]
+fn lifecycle_successor_composes_with_current_ironwood_owners_in_both_orders() {
+    use super::super::{ironwood::activation_change_set_for_selection, lifecycle_activation};
+
+    let catalog = release_catalog().unwrap();
+    let baseline = catalog.baseline.clone();
+    let baseline_published: BTreeMap<_, _> = catalog
+        .baseline_definitions
+        .iter()
+        .map(|id| (*id, catalog.definitions[id].clone()))
+        .collect();
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x22; 32])),
+    );
+
+    // Publish only what the actual Ironwood transition adds to the committed
+    // baseline. Being compiled into this release does not publish future rows.
+    let ironwood_change = activation_change_set_for_selection(
+        network,
+        99,
+        [0x32; 32],
+        &baseline,
+        &baseline_published,
+    )
+    .unwrap();
+    let installed = ironwood_change
+        .apply(&baseline, &baseline_published)
+        .unwrap();
+    let ironwood = installed.selection;
+    assert_eq!(ironwood, catalog.ironwood.as_ref().unwrap().selection);
+    let mut published = baseline_published.clone();
+    published.extend(installed.published);
+    ironwood.check_closure(&published).unwrap();
+
+    let mut first = catalog.clone();
+    let compiled = first.definitions.clone();
+    first.compile_lifecycle_compositions().unwrap();
+    let composed = first.lifecycle_successor(&ironwood).unwrap();
+    assert_eq!(
+        first.definitions, compiled,
+        "composition must be compiled before governance proposes it"
+    );
+    assert_eq!(composed.installed_storage, ironwood.installed_storage);
+    assert_eq!(
+        composed
+            .bindings
+            .iter()
+            .map(|b| (&b.wire_id, b.interface))
+            .collect::<Vec<_>>(),
+        ironwood
+            .bindings
+            .iter()
+            .map(|b| (&b.wire_id, b.interface))
+            .collect::<Vec<_>>()
+    );
+    assert_ne!(composed.installed_storage, baseline.installed_storage);
+    let change = lifecycle_activation::from_selection(
+        first.clone(),
+        &ironwood,
+        &published,
+        network,
+        100,
+        [0x33; 32],
+    )
+    .unwrap();
+    assert_eq!(change.predecessor, ironwood.id().unwrap());
+    assert_eq!(
+        change
+            .publish
+            .iter()
+            .map(|descriptor| descriptor.id().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            composed.services_profile,
+            composed.bindings[0].implementation,
+        ]),
+        "the actual network still needs the exact compiled lifecycle pair published"
+    );
+    let applied = change.apply(&ironwood, &published).unwrap();
+    assert_eq!(applied.selection, composed);
+    assert_eq!(
+        applied.selection.installed_storage,
+        ironwood.installed_storage
+    );
+    published.extend(applied.published);
+    composed.check_closure(&published).unwrap();
+
+    // Reverse order uses the same production constructors and its own actual
+    // publication history, never the complete compiled inventory as network State.
+    let reverse = catalog.clone();
+    let lifecycle_change = lifecycle_activation::from_selection(
+        reverse.clone(),
+        &baseline,
+        &baseline_published,
+        network,
+        99,
+        [0x34; 32],
+    )
+    .unwrap();
+    let lifecycle_applied = lifecycle_change
+        .apply(&baseline, &baseline_published)
+        .unwrap();
+    let lifecycle = lifecycle_applied.selection;
+    assert_eq!(lifecycle, catalog.lifecycle);
+    let mut reverse_published = baseline_published.clone();
+    reverse_published.extend(lifecycle_applied.published);
+    lifecycle.check_closure(&reverse_published).unwrap();
+    let reverse_change = activation_change_set_for_selection(
+        network,
+        100,
+        [0x35; 32],
+        &lifecycle,
+        &reverse_published,
+    )
+    .unwrap();
+    assert_eq!(reverse_change.predecessor, lifecycle.id().unwrap());
+    let reverse_applied = reverse_change
+        .apply(&lifecycle, &reverse_published)
+        .unwrap();
+    let reverse_composed = reverse_applied.selection;
+    reverse_published.extend(reverse_applied.published);
+    reverse_composed.check_closure(&reverse_published).unwrap();
+    assert_eq!(composed, reverse_composed);
+    assert!(first.unsupported(&composed).is_none());
+    assert!(reverse.unsupported(&reverse_composed).is_none());
+    assert_eq!(reverse.definitions, compiled);
+    for (id, descriptor) in &baseline_published {
+        assert_eq!(published.get(id), Some(descriptor));
+        assert_eq!(reverse_published.get(id), Some(descriptor));
+    }
+}
+
+#[test]
+fn lifecycle_successor_preserves_retained_restrictions_and_consumes_retired_bundle_restriction() {
+    use iroha_data_model::runtime::definition::{RestrictionEntryV1, RestrictionV1};
+    let mut catalog = release_catalog().unwrap().clone();
+    let mut current = catalog.baseline.clone();
+    let old = current.bindings[0].implementation;
+    let interface = current.bindings[0].interface;
+    current.restrictions = vec![
+        RestrictionEntryV1 {
+            definition: old,
+            restriction: RestrictionV1::AdmissionClosed(2),
+        },
+        RestrictionEntryV1 {
+            definition: interface,
+            restriction: RestrictionV1::AdmissionClosed(3),
+        },
+    ];
+    current.restrictions.sort_by_key(|entry| entry.definition);
+    let successor = catalog.lifecycle_successor(&current).unwrap();
+    assert_eq!(
+        successor.restrictions,
+        vec![RestrictionEntryV1 {
+            definition: interface,
+            restriction: RestrictionV1::AdmissionClosed(3)
+        }]
+    );
+    let change = super::super::lifecycle_activation::from_selection(
+        catalog.clone(),
+        &current,
+        &catalog.definitions,
+        iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x22; 32])),
+        ),
+        100,
+        [0x33; 32],
+    )
+    .unwrap();
+    assert_eq!(
+        change
+            .apply(&current, &catalog.definitions)
+            .unwrap()
+            .selection,
+        successor
+    );
 }

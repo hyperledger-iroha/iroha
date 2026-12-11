@@ -1,7 +1,9 @@
 use super::{
     SignedBlock,
     execution_context::BlockExecutionContextBundle,
-    execution_output::{ExecutionOutputV1, NetworkExecutionOutputV1},
+    execution_output::{
+        ExecutionOutputV1, NetworkExecutionOutputV1, TransactionRejectionRef, TransactionResultRef,
+    },
     header::BlockHeader,
 };
 use crate::{
@@ -12,10 +14,7 @@ use crate::{
     },
     events::data::prelude::AssetBatchTransferOutcome,
     fastpq::TransferTranscript,
-    transaction::{
-        error::TransactionRejectionReason,
-        signed::{SignedTransaction, TransactionEntrypoint, TransactionResult},
-    },
+    transaction::signed::{SignedTransaction, TransactionEntrypoint},
     trigger::DataTriggerSequence,
 };
 use iroha_crypto::{Hash, HashOf, MerkleError, MerkleProof, MerkleTree, MerkleTreeCommitment};
@@ -104,6 +103,17 @@ mod model {
         /// This sticky set authenticates transient same-block rotations that the
         /// final policy snapshot alone cannot reconstruct during Kura replay.
         pub axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
+        /// Original local allocation custody; never encoded or part of identity.
+        #[norito(skip)]
+        #[codec(skip)]
+        #[cfg_attr(
+            not(any(test, feature = "transparent_api")),
+            expect(
+                dead_code,
+                reason = "Client builds retain this drop-owning custody field; only the transparent API attaches custody."
+            )
+        )]
+        pub(crate) lifecycle_custody: super::super::LifecycleOutputCustody,
     }
 }
 pub use self::model::{BlockPayload, BlockResult};
@@ -225,7 +235,7 @@ impl SignedBlock {
         self.payload.external_entrypoints.get(index)
     }
     /// Return error for an OUTPUT index.
-    pub fn output_error(&self, tx: usize) -> Option<&TransactionRejectionReason> {
+    pub fn output_error(&self, tx: usize) -> Option<TransactionRejectionRef<'_>> {
         self.result
             .as_ref()
             .and_then(|result| result.outputs.get(tx))
@@ -493,27 +503,81 @@ impl SignedBlock {
             .result
             .as_ref()
             .ok_or_else(|| MerkleError::InvalidLayout("block outputs are missing".into()))?;
-        self.validate_execution_result_structure()
+        self.validate_proposal_commitments()
+            .map_err(MerkleError::InvalidLayout)?;
+        self.validate_attached_output_merkle(result)
+    }
+
+    fn validate_attached_output_merkle(&self, result: &BlockResult) -> Result<(), MerkleError> {
+        self.validate_attached_result_structure(result)
             .map_err(MerkleError::InvalidLayout)?;
         result
             .output_merkle
-            .validate_leaves(result.outputs.iter().map(HashOf::new))
+            .validate_leaves(result.outputs.iter().map(output_leaf_hash))
     }
+
+    /// Validate proposal commitments, output structure and every cached output node.
+    /// Call the returned reader at the input commitment comparison, in the same codec scope.
+    /// Ordinary callers reuse the root just checked against all actual network entries.
+    /// Metered callers retain the original traversals, including the conditional last one.
+    ///
+    /// # Errors
+    /// Returns the original proposal error first, then any missing or invalid output error.
+    pub fn validate_finality_merkle_commitments(
+        &self,
+    ) -> Result<
+        impl FnOnce() -> Option<MerkleTreeCommitment<TransactionEntrypoint>> + '_,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        self.validate_proposal_commitments()?;
+        let metered =
+            norito::core::decode_limits_active() || norito::core::encode_work_accounting_active();
+        if metered {
+            self.validate_output_merkle_cache()?;
+        } else {
+            let result = self
+                .result
+                .as_ref()
+                .ok_or_else(|| MerkleError::InvalidLayout("block outputs are missing".into()))?;
+            self.validate_attached_output_merkle(result)?;
+        }
+        Ok(move || {
+            if metered {
+                return self.network_input_merkle_commitment();
+            }
+            let count =
+                std::num::NonZeroU64::new(u64::try_from(self.network_entrypoint_count()).ok()?)?;
+            Some(MerkleTreeCommitment::new(
+                self.header().merkle_root()?,
+                count,
+            ))
+        })
+    }
+
     /// Proof for one typed output position, independently of network-input positions.
     pub fn output_proof(&self, index: u32) -> Option<MerkleProof<ExecutionOutputV1>> {
         self.result.as_ref()?.output_merkle.get_proof(index)
     }
-    /// Locate the explicit Network source join, never infer it from a result index.
+    /// Locate the explicit Network source join, never infer it from a result index. The
+    /// returned output index follows the block's leading governance block-start rows.
     pub fn network_output_at(&self, input_index: u32) -> Option<(u32, &NetworkExecutionOutputV1)> {
-        let output = self
-            .execution_outputs()
-            .get(usize::try_from(input_index).ok()?)?;
-        match output {
-            ExecutionOutputV1::Network(row) if row.input_index == input_index => {
-                Some((input_index, row))
-            }
-            _ => None,
-        }
+        let outputs = self.execution_outputs();
+        let output_index = super::execution_output::governance_start_row_count_v1(outputs)
+            .checked_add(usize::try_from(input_index).ok()?)?;
+        let row = outputs.get(output_index)?.network()?;
+        (row.input_index == input_index).then_some((u32::try_from(output_index).ok()?, row))
+    }
+    /// Borrow the complete output for a canonical network input, retaining its result family.
+    pub fn network_execution_output_at(
+        &self,
+        input_index: u32,
+    ) -> Option<(u32, &ExecutionOutputV1)> {
+        let outputs = self.execution_outputs();
+        let output_index = super::execution_output::governance_start_row_count_v1(outputs)
+            .checked_add(usize::try_from(input_index).ok()?)?;
+        let row = outputs.get(output_index)?;
+        (row.network_index() == Some(input_index))
+            .then_some((u32::try_from(output_index).ok()?, row))
     }
     /// Canonical full typed-output hashes, independently of the network-input tree.
     pub fn output_hashes(
@@ -524,7 +588,7 @@ impl SignedBlock {
     /// Full transaction results projected from the one output owner. Indices are OUTPUT indices.
     pub fn output_results(
         &self,
-    ) -> impl ExactSizeIterator<Item = &TransactionResult> + DoubleEndedIterator {
+    ) -> impl ExactSizeIterator<Item = TransactionResultRef<'_>> + DoubleEndedIterator {
         self.execution_outputs()
             .iter()
             .map(ExecutionOutputV1::result)
@@ -549,8 +613,8 @@ impl SignedBlock {
         self.network_input_hashes()
             .position(|hash| hash == *entrypoint_hash)
             .and_then(|index| u32::try_from(index).ok())
-            .and_then(|index| self.network_output_at(index))
-            .map_or(&[], |(_, output)| output.result.batch_transfer_outcomes())
+            .and_then(|index| self.network_execution_output_at(index))
+            .map_or(&[], |(_, output)| output.result().batch_transfer_outcomes())
     }
     /// AXT policy snapshot captured during execution, when results are present.
     #[inline]
@@ -575,11 +639,23 @@ impl SignedBlock {
             .filter_map(|(i, result)| result.as_ref().ok().map(|ok| (i as u64, ok)))
     }
     /// Failed OUTPUT indices and rejection reasons.
-    pub fn failed_outputs(&self) -> impl Iterator<Item = (u64, &TransactionRejectionReason)> {
+    pub fn failed_outputs(&self) -> impl Iterator<Item = (u64, TransactionRejectionRef<'_>)> {
         self.output_results()
             .enumerate()
             .filter_map(|(i, result)| result.as_ref().err().map(|err| (i as u64, err)))
     }
+}
+/// Typed output-tree leaf, equal to [`HashOf::new`] of the same row.
+///
+/// Unmetered callers hash one buffered fixed-V1 bare encoding of the row; the
+/// bytes are the ones the streaming owner feeds its hasher, so the leaf is equal.
+/// A decode-limit scope or any bounded encode work/count scope keeps the
+/// original streaming owner, so its charges and refusals are unchanged.
+pub(super) fn output_leaf_hash(output: &ExecutionOutputV1) -> HashOf<ExecutionOutputV1> {
+    if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+        return HashOf::new(output);
+    }
+    HashOf::from_untyped_unchecked(Hash::new(norito::codec::encode_adaptive(output)))
 }
 struct ExternalTransactionIterator<'a> {
     entrypoints: &'a [TransactionEntrypoint],

@@ -51,6 +51,8 @@ macro_rules! schema_types {
             iroha_data_model::sumeragi_finality::SumeragiCommitCheckpointV1,
             iroha_data_model::sumeragi_finality::SumeragiFinalityBundle,
             iroha_data_model::sumeragi_finality::SumeragiFinalityAttestation,
+            // Body-independent checkpoint ancestry, authenticated by original signed rows.
+            iroha_data_model::sumeragi_finality::PortablePrefixFrameV1,
             // Explicit genesis testing policy has an opaque custom-parameter payload.
             iroha_data_model::governance::anonymous_ballot::ParliamentCandidateTestingPolicyV1,
             // Committed fraud admission custom parameter has an opaque payload.
@@ -89,6 +91,16 @@ macro_rules! schema_types {
             // Native publication recovery checks retain authority-wide absence and exact row presence.
             iroha_data_model::isi::musubi::AdvanceMusubiPinOutboxV1,
             iroha_data_model::isi::musubi::CheckMusubiPinOutboxV1,
+            // Separate immutable SoraFS repair wire; its full all-four plan is public review material.
+            iroha_data_model::isi::sorafs_repair::ApplySorafsRepairV1,
+            // Separate immutable Taira activation wire; its full all-four plan is public review
+            // material.
+            iroha_data_model::isi::taira_activation::ScheduleTairaTimeIronwoodV1,
+            // Separate immutable Taira keyed State wire; each step's full all-four plan is public
+            // review material.
+            iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1,
+            iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1,
+            iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
             iroha_data_model::smart_contract::ContractArtifactId,
             // Current finalized provider authority and signed discovery material.
             iroha_data_model::sorafs::provider_admission::discovery::ProviderDiscoveryProofV1,
@@ -436,6 +448,19 @@ mod tests {
         let schemas = super::build_schemas();
         assert!(schemas.contains_key::<StoredDaReceipt>());
         assert!(schemas.contains_key::<DaIngestReceipt>());
+    }
+    #[test]
+    fn sorafs_repair_schema_includes_exact_plan_certificate_and_payload() {
+        use iroha_data_model::{
+            isi::sorafs_repair::ApplySorafsRepairV1,
+            runtime::sorafs_repair::{SorafsRepairCertificateV1, SorafsRepairPlanV1},
+            sorafs::bootstrap::SorafsBootstrapPayloadV1,
+        };
+        let schemas = super::build_schemas();
+        assert!(schemas.contains_key::<ApplySorafsRepairV1>());
+        assert!(schemas.contains_key::<SorafsRepairCertificateV1>());
+        assert!(schemas.contains_key::<SorafsRepairPlanV1>());
+        assert!(schemas.contains_key::<SorafsBootstrapPayloadV1>());
     }
     #[test]
     fn no_extra_or_missing_schemas() {

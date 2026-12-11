@@ -264,7 +264,7 @@ enum ToriiPreparedAccountProtocolV1 {
   ) throws {
     let exactAuthority = try canonicalAccountId(expectedAuthority, field: "expectedAuthority")
     let address = try AccountAddress.parseEncoded(exactAuthority)
-    guard let controller = address.singleControllerInfo(),
+    guard let controller = AccountIdCodec.singleKey(of: address),
       controller.algorithm == .ed25519,
       Ed25519PublicKeyAdmission.isValidPublicKey(controller.publicKey),
       let signature = Data(hexString: try exactSignature(serverSignature)),
@@ -288,9 +288,9 @@ enum ToriiPreparedAccountProtocolV1 {
   ) throws {
     let exactAuthority = try canonicalAccountId(expectedAuthority, field: "expectedAuthority")
     let address = try AccountAddress.parseEncoded(exactAuthority)
-    let expectedAuthorityWire = try address.compactNoritoAccountControllerPayload()
+    let expectedAuthorityWire = try AccountIdCodec.encode(address)
     let expectedFeePayment = try feePayment.compactNorito()
-    guard let controller = address.singleControllerInfo(),
+    guard let controller = AccountIdCodec.singleKey(of: address),
       controller.algorithm == .ed25519,
       controller.publicKey == transaction.signerPublicKey,
       transaction.payload.authority == expectedAuthorityWire,
@@ -1206,7 +1206,7 @@ public struct ToriiAccountFaucetPolicyV1: Equatable, Sendable {
       field: "faucetPolicy.faucetAuthority"
     )
     let address = try AccountAddress.parseEncoded(exactAuthority)
-    guard let controller = address.singleControllerInfo(),
+    guard let controller = AccountIdCodec.singleKey(of: address),
       controller.algorithm == .ed25519,
       Ed25519PublicKeyAdmission.isValidPublicKey(controller.publicKey)
     else {

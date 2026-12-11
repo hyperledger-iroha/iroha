@@ -776,7 +776,7 @@ impl RateLimiter {
     /// Provisionally and atomically consume token counts for every supplied key.
     ///
     /// Duplicate keys are combined and zero-count entries are ignored. The returned reservation
-    /// protects its buckets from bounded-capacity eviction. Calling [`RateLimitReservation::commit`]
+    /// protects its buckets from bounded-capacity eviction. Calling `commit` on the reservation
     /// finalizes the charge; dropping it refunds every key as one atomic operation. If any charge
     /// cannot be reserved, no bucket is changed.
     pub fn reserve_many_repeated<I, K>(
@@ -791,7 +791,7 @@ impl RateLimiter {
     }
 
     /// Reserve every charge immediately; see [`Self::reserve_many_repeated`].
-    fn reserve_many_repeated_now<I, K>(&self, charges: I) -> Option<RateLimitReservation>
+    pub(crate) fn reserve_many_repeated_now<I, K>(&self, charges: I) -> Option<RateLimitReservation>
     where
         I: IntoIterator<Item = (K, usize)>,
         K: AsRef<str>,

@@ -27,7 +27,7 @@ fn get_public_input_rejects_registry_type_mismatch() {
     let err = host
         .syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &mut vm)
         .expect_err("mismatched registry entry should error");
-    assert!(matches!(err, VMError::PermissionDenied));
+    assert!(matches!(err, VMError::Trap(VmTrap::PermissionDenied)));
 }
 #[test]
 fn set_account_detail_rejects_tlv_with_bad_hash() {
@@ -54,19 +54,19 @@ fn set_account_detail_rejects_tlv_with_bad_hash() {
     // SCALL SET_ACCOUNT_DETAIL; HALT
     let mut code = Vec::new();
     code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_SET_ACCOUNT_DETAIL).expect("syscall id fits in u8"),
-        )
-        .to_le_bytes(),
+        &encoding::wide::encode_scall(ivm_sys::SYSCALL_SET_ACCOUNT_DETAIL).to_le_bytes(),
     );
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let program = build_program(&code, 4);
+    let program = build_program(&code);
     vm.set_host(CoreHost::with_accounts(
         authority.clone(),
         Arc::new(vec![authority]),
     ));
-    vm.load_program(&program).expect("load program");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load program");
     vm.set_register(10, ivm::Memory::INPUT_START);
     vm.set_register(11, ivm::Memory::INPUT_START + 256);
     vm.set_register(12, ivm::Memory::INPUT_START + 512);
@@ -74,7 +74,7 @@ fn set_account_detail_rejects_tlv_with_bad_hash() {
         .run()
         .expect_err("invalid TLV hash should reject the syscall");
     assert!(
-        matches!(err, ivm::VMError::NoritoInvalid),
+        matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)),
         "expected NoritoInvalid when TLV hash is tampered, got {err:?}"
     );
 }
@@ -96,7 +96,7 @@ fn decode_tlv_typed_respects_pointer_policy_guard() {
     assert!(
         matches!(
             err,
-            ivm::VMError::AbiTypeNotAllowed { abi, type_id }
+            ivm::VMError::Trap(VmTrap::AbiTypeNotAllowed { abi, type_id })
                 if abi == 9 && type_id == PointerType::DomainId as u16
         ),
         "expected AbiTypeNotAllowed with annotated abi/type, got {err:?}"
@@ -131,7 +131,11 @@ fn decode_tlv_blob_accepts_code_region_literal() {
     program.extend(std::iter::repeat_n(0_u8, post_pad));
     program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let mut vm = ivm::IVM::new(1_000_000);
-    vm.load_program(&program).expect("load abi v1 program");
+    vm.load_program_for_profile(
+        &program,
+        crate::ivm_test_support::declared_profile(&program),
+    )
+    .expect("load abi v1 program");
     let decoded = CoreHost::decode_tlv_blob(
         &vm,
         u64::try_from(literal_data_offset).expect("literal pointer fits u64"),
@@ -218,9 +222,12 @@ fn pointer_abi_transfer_availability_packs_flags_and_preserves_reason() {
                 ivm_sys::SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY,
                 &mut invalid_vm,
             )),
-            &(ivm::VMError::DecodeError)
+            &(ivm::VMError::Trap(VmTrap::DecodeError))
         ),
-        (Err(ivm::VMError::DecodeError), ivm::VMError::DecodeError)
+        (
+            Err(ivm::VMError::Trap(VmTrap::DecodeError)),
+            ivm::VMError::Trap(VmTrap::DecodeError)
+        )
     ));
 }
 #[test]

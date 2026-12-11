@@ -248,7 +248,7 @@ docs-cli:
 
 docs-kagami-cli:
 	@echo "Regenerating kagami CLI Markdown help..."
-	@cargo run -p iroha_kagami -- advanced markdown-help > crates/iroha_kagami/CommandLineHelp.md
+	@cargo run -p iroha_kagami --bin kagami -- advanced markdown-help > crates/iroha_kagami/CommandLineHelp.md
 	@echo "Done: crates/iroha_kagami/CommandLineHelp.md"
 
 # Run GOST perf benchmark + tolerance check.
@@ -316,7 +316,7 @@ kotlin-reflection-guard:
 	@bash scripts/check_kotlin_no_reflection.sh
 
 android-codegen-docs:
-	@scripts/sumeragi_release_cargo_proxy.sh run --locked --offline -p norito_codegen_exporter --features dev-tools -- --out target-codex/android_codegen
+	@scripts/sumeragi_release_cargo_proxy.sh run --locked --offline -p norito_codegen_exporter --bin norito_codegen_exporter --features dev-tools -- --out target-codex/android_codegen
 	@python3 scripts/android_codegen_docs.py \
 		--manifest target-codex/android_codegen/instruction_manifest.json \
 		--builders target-codex/android_codegen/builder_index.json \

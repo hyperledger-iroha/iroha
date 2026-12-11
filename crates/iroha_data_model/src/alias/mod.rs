@@ -4,7 +4,8 @@
 //! attestation tracking, and Merkle snapshot bookkeeping. Iroha v1 does not
 //! define or expose an OPRF/VOPRF protocol for alias lookup.
 pub use self::model::*;
-use iroha_crypto::{Hash, HashOf, Signature};
+use crate::account::SignerKeyError;
+use iroha_crypto::{Hash, HashOf, PublicKey, Signature};
 use iroha_data_model_derive::model;
 use iroha_schema::IntoSchema;
 use norito::{Decode, codec::Encode};
@@ -130,6 +131,26 @@ impl AliasAttestation {
             context,
         }
     }
+    /// The attester's key, once it is bound to [`Self::attester`]
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// After the alias and context checks a verifier maps the error to
+    /// `AliasError::InvalidAttestation("attester key does not match the
+    /// attester")` before it verifies the signature.
+    ///
+    /// TODO(account-id cutover): checks the carried `attester_key` field with
+    /// [`AccountId::bind_signer_key`](crate::account::AccountId::bind_signer_key).
+    /// Until then the key is the one embedded in the attester ID, so only the
+    /// class can fail.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol attester,
+    /// and from the cutover [`SignerKeyError::KeyMismatch`] for a key that is
+    /// not the attester's.
+    pub fn attester_key(&self) -> Result<&PublicKey, SignerKeyError> {
+        self.attester.embedded_signer_key()
+    }
 }
 /// Domain separation tag for alias frontier hashing.
 pub const ALIAS_FRONTIER_HASH_DOMAIN: &[u8] = b"iroha:alias:frontier:v1|";
@@ -222,6 +243,38 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
+    }
+    #[test]
+    fn alias_attestation_attester_key_is_the_single_key_of_the_attester() {
+        let key_pair = checked_random_keypair();
+        let signature = Signature::try_from_bytes(&[0xAA_u8; 64])
+            .expect("alias attestation fixture signature passes admission");
+        let mut attestation = AliasAttestation::new(
+            Name::from_str("demo").expect("valid alias"),
+            AccountId::new(key_pair.public_key().clone()),
+            signature,
+            Vec::new(),
+        );
+        assert_eq!(attestation.attester_key(), Ok(key_pair.public_key()));
+
+        let second = checked_random_keypair();
+        let policy = crate::account::MultisigPolicy::new(
+            2,
+            vec![
+                crate::account::MultisigMember::new(key_pair.public_key().clone(), 1)
+                    .expect("member"),
+                crate::account::MultisigMember::new(second.public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy");
+        attestation.attester = AccountId::new_multisig(policy);
+        assert_eq!(
+            attestation.attester_key(),
+            Err(SignerKeyError::NotSingleKey(
+                crate::account::AccountClass::Multisig
+            ))
+        );
     }
     #[test]
     fn frontier_digest_is_order_independent_and_height_scoped() {

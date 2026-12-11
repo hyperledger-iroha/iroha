@@ -3,7 +3,7 @@
 //! World execution. Direct verification against a wallet's selected epoch is covered by the
 //! shared outcome tests; here originals are verified by an independent genesis reader.
 use super::super::super::ledger_outcome::tests::{
-    bytes, certify, genesis, original, rejected, signed_action, verified,
+    bytes, certify, forged_witness_wire, genesis, original, rejected, signed_action, verified,
 };
 use super::*;
 use crate::kagemusha_wallet_state_v1::tests::{Wallet, bootstrap, field, fixture, wallet};
@@ -736,4 +736,27 @@ impl Wallet {
         let (_, manifest) = self.sync_manifest().unwrap();
         self.require_ledger_activation(&manifest).unwrap();
     }
+}
+
+/// An Activate signed by another key and carrying that key as its witness names the account it
+/// does not bind: no original is read from it, before any algorithm, key or signature check.
+#[test]
+fn signed_activate_reads_no_original_from_a_witness_that_does_not_bind_the_account() {
+    let ledger = NativeFinalityFixture::start("activation-forged-witness");
+    let key = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
+    let attacker = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+    let owner =
+        kagemusha_wallet_account_digest_v1(&AccountId::new(key.public_key().clone())).unwrap();
+    let original = vec![7; 96];
+    let forged = forged_witness_wire(
+        &ledger,
+        &key,
+        &attacker,
+        [1; 32],
+        KagemushaWalletLedgerActionV1::Activate(original.clone()),
+    );
+    assert!(matches!(
+        signed_activate(&forged, &ledger.network_id(), &[1; 32], &owner, &original),
+        Err(Error::Invalid("activation single account key"))
+    ));
 }

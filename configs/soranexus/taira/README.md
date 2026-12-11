@@ -679,6 +679,28 @@ no other Parliament proposal kind can pass either. A fresh Taira therefore
 seats the Parliament in genesis, and the reset tooling, `scripts/taira_devnet.py`
 and `iroha taira doctor` refuse or flag a network that cannot seat it.
 
+### Thirty-minute Parliament voting on public Taira
+
+Public Taira (`fc56984b-2be7-431d-840e-21514d1883f0`) adopted the ballot, lifecycle and runtime settings together on 9 December 2026 at 08:18:58 UTC. Transaction `08abf697155281f006f0c833a6d8332734aefca395a42704cdb36397e95dc221` reached global `Applied` at height 17,133. The public endpoint and all four validators returned the values below. To verify a later change, query the three typed custom parameters and the transaction's global status. Each newly admitted attempt freezes its policy. [Ballot payload](parliament_ballot_v1.json) · [Lifecycle payload](parliament_lifecycle_v1.json) · [Runtime notice payload](runtime_upgrade_policy_v1.json)
+
+Runtime activation and disable each require 30 minutes of committed time from proposal and one block after approval. A later approval carries no additional wall-clock delay. The notice starts at proposal admission, so it can elapse while Parliament is considering the motion. [Runtime notice implementation](../../../crates/iroha_data_model/src/parameter/runtime_upgrade_policy.rs)
+
+A binding jury gets 60 seconds of publication notice from its roster seal. Casting can open once that notice and the start of Reflection are reached. The successor of the opening block establishes the deadline from its committed timestamp plus 1,800,000 ms. A ballot at the deadline is outside the window. Late blocks can delay closure processing. Each public-finding body also gets a 30-minute submission window. The qualification, invitation, orientation, evidence, questions, responses and deliberation windows are each one minute. The lifecycle adds zero milliseconds after certification. Authentic sortition, turnout, decision thresholds and a required Confirmation Jury still apply. Each required body has its own schedule, so the 30 minutes measure one voting window. [Native board clock](../../../crates/iroha_parliament_ballot/src/board.rs) · [Lifecycle scheduling](../../../crates/iroha_core/src/governance/parliament_anonymous/schedule.rs)
+
+| Capacity at admission | Retained public Taira | Fresh public Taira template |
+| --- | ---: | ---: |
+| Committed block cadence | 1,000 ms | 4,000 ms |
+| Concurrent attempts | 4 | 3 |
+| Ballot reservations per block | 3 | 7 |
+| Verifier-input budget per block | 1,277,952 bytes | 2,981,888 bytes |
+| Ballot wire reservation per block | 789,504 bytes | 1,842,176 bytes |
+| Opportunities under the protocol formula | 1,799 | 449 |
+| Capacity / required | 5,397 / 4,000 | 3,143 / 3,000 |
+
+The protocol caps reservations at eight per block. Four attempts at the fresh template cadence would require nine. The packing calculation provides capacity for the largest allowed roster, while inclusion also depends on actual blocks, available resources and votes. The standalone referendum uses inclusive block heights. An automatically scheduled ZK referendum under the retained service configuration starts after 50 blocks and spans 100 blocks. Plain voting tallies in the first block after the inclusive end height. A standalone ZK election also checks its explicit start and end timestamps, permits a verified tally at or after that end timestamp, and requires an authenticated final tally for its result. A standalone referendum cannot enact a typed SCCP proposal. [Capacity rule](../../../crates/iroha_data_model/src/parameter/parliament_ballot.rs) · [Standalone voting](../../../crates/iroha_core/src/smartcontracts/isi/world.rs)
+
+The SCCP launch gate requires qualified production Parliament ballot authority and a genuine finalized certificate. The retained implementation keeps that authority unavailable. The ordinary SCCP proposal requires seven public findings, a Policy Jury decision and, for a narrow approval, a Confirmation Jury. The first eligible block can perform the atomic effect after a valid certificate. A successful parameter write changes the schedule. The separate test-network operator enactment exists only when the original authenticated global genesis selected its exact account. The ordinary permission to set parameters cannot add that identity after genesis. [SCCP Parliament interface](../../../crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs) · [SCCP enactment](../../../crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs)
+
 ### Recommended profile
 
 `config.toml` carries the recommended `[gov]` profile. It is part of the
@@ -788,7 +810,14 @@ private key is published in `defaults/client.toml`, and the sample escrow in
 genesis-only `CanProposeSccpRouteGovernance` only to the account of
 `--sccp-proposer-public-key` (off by default for the public reset;
 `scripts/taira_devnet.py` grants it to its client account). Nobody receives
-`CanManageParliament`.
+`CanManageParliament`. A test-network reset that must run SCCP before the
+Parliament's binding ballot exists can add `--sccp-operator-public-key`: the
+command seats that registered account in the structured genesis parameters
+under `sccp_test_network_operator`. The payload is the canonical I105 account
+address as a JSON string. Core enacts that account's `iroha sccp governance
+propose` immediately (§4.14.8 of `specs/sccp.md`). The operator is fixed for
+the life of the network and visible in the `custom` map at `/v1/parameters`.
+Production genesis omits this parameter.
 
 The keys are runtime secrets: the command writes them to a fresh owner-only
 directory, by default `<network>/runtime/taira-parliament-citizens/`
@@ -920,10 +949,31 @@ target/release/iroha \
 The public doctor defaults to `--scope basic` for essential network and MCP
 connectivity. Valid local-clock fallback is reported as a warning; malformed
 time or MCP responses fail. `--scope full` adds advanced product readiness and
-synchronized-time requirements. Public-reset selects the doctor scope from its
-signed qualification scope.
+synchronized-time requirements. The doctor is an independently invoked diagnostic;
+deployment completion uses the actual validator cohort, retained state and readiness.
 The public doctor remains non-mutating and does not impersonate an operator.
-It requires the exact two-field operator-signature `401` from
+Both scopes check `/v1/runtime/release` and `/v1/runtime/upgrades` for the exact
+operator-signature challenge. A missing release route fails the doctor check; a passing
+challenge proves only that the protected route is mounted, not the deployed
+release or committed selection. Both reads require a dedicated allow-listed
+operator key, independently of account permissions. Use the native signed reads
+with runtime-only inputs:
+
+```bash
+iroha --config /absolute/runtime/client.toml \
+  --operator-private-key-file /absolute/runtime/operator.key ops runtime release
+iroha --config /absolute/runtime/client.toml \
+  --operator-private-key-file /absolute/runtime/operator.key ops runtime upgrade list
+```
+
+For `route_not_found` on release metadata, compare `/status` build identities and
+the release route on each validator with the candidate source. An older serving
+binary that lacks the route needs a qualified, history-preserving rollout; an
+API token or account grant cannot add it. An `operator_signature_missing` reply
+on upgrade state requires the signed read above. Keep operator authentication,
+Parliament authorization and provider-owner completion policy intact.
+
+The doctor also requires the exact two-field operator-signature `401` from
 `/v1/sumeragi/status` and, in full scope, the exact two-field canonical-account
 `401` from `/v1/soracloud/status`; arbitrary gateway challenges fail closed. Exact runtime
 topology and four-replica Inrou convergence belong to the signed Inrou canary,
@@ -998,6 +1048,31 @@ inventory and never from a prepared response.
 
 Do not persist signing keys, onboarding tokens, bearer tokens, or forwarded
 authorization headers in this repository.
+
+## SoraFS on Taira
+
+Taira validators do not run the embedded SoraFS storage provider. The
+`iroha3d_taira` launcher refuses `sorafs.storage.enabled = true`, and Inrou V1
+hosting, which every Taira validator runs, requires the provider to stay
+disabled. The SoraFS routes are present, but the storage-backed ones (for
+example `/v1/sorafs/capacity/state`) answer `feature_disabled` with HTTP 404.
+
+Serving SoraFS content on Taira therefore needs separate provider nodes and:
+
+- provider admission in finalized chain state, either the genesis
+  `InitializeSorafsProviderAdmissionV1` instruction or Parliament
+  `ConfigureCouncil` and `Admit` effects;
+- holders for the SoraFS reserve-policy, provider-credit and
+  replication-completion permissions and for the gateway-compliance operator
+  role, none of which the current Taira genesis grants;
+- DNS and a TLS certificate for the CID host suffix. Use a dedicated
+  registrable domain on the Public Suffix List rather than a `sora.org`
+  subdomain, so hosted content cannot set cookies for other `sora.org` sites.
+
+Publishing needs no granted permission. Any account that pays the pin and
+transaction fees can register a manifest and receives compact finality
+evidence (commit certificates and Merkle paths, no block bodies) for its own
+publication assertions.
 
 ## Retained source-coupled assets
 

@@ -1,6 +1,8 @@
 // pub(crate) for inner modules it is not redundant, the contents of `signature` module get re-exported at root
 #![allow(clippy::redundant_pub_crate)]
 pub(crate) mod admission;
+#[cfg(feature = "pqc")]
+pub(crate) mod aigis;
 mod allocation;
 mod borrowed_payload;
 mod encoding;
@@ -12,7 +14,7 @@ pub use bls::BlsSigningError;
 pub use borrowed_payload::{BorrowedSignaturePayload, BorrowedSignaturePayloadError};
 pub use encoding::{
     SignatureEncodingError, ed25519_validate_signature_encoding,
-    mldsa65_validate_signature_encoding,
+    mldsa65_validate_signature_encoding, mldsa87_validate_signature_encoding,
 };
 #[cfg(feature = "bls")]
 pub(crate) mod bls;
@@ -28,7 +30,6 @@ use crate::{
     error::ParseError, hex_decode,
 };
 use core::marker::PhantomData;
-use derive_more::{Deref, DerefMut};
 use iroha_primitives::const_vec::ConstVec;
 use iroha_schema::{IntoSchema, TypeId};
 use norito::core::{self as ncore, DecodeFromSlice};
@@ -37,23 +38,27 @@ use norito::json::{self, FastJsonWrite, JsonDeserialize};
 use std::{cell::RefCell, format, string::String, vec, vec::Vec};
 use zeroize::Zeroize;
 /// Represents a signature of the data (`Block` or `Transaction` for example).
-#[derive(
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    getset::Getters,
-    derive_more::Debug,
-    Hash,
-    IntoSchema,
-    norito::NoritoSchema,
-)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, IntoSchema, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::signature::Signature")]
 #[repr(transparent)]
-#[debug("{{ {} }}", hex::encode_upper(payload))]
 pub struct Signature {
     payload: ConstVec<u8>,
+}
+impl core::fmt::Debug for Signature {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("{ ")?;
+        // Public signature bytes can be large; keep formatting scratch space bounded.
+        let mut buffer = [0; 256];
+        for chunk in self.payload.chunks(buffer.len() / 2) {
+            let encoded = &mut buffer[..chunk.len() * 2];
+            hex::encode_to_slice(chunk, encoded)
+                .expect("signature hex buffer has exactly twice the chunk length");
+            encoded.make_ascii_uppercase();
+            let text = core::str::from_utf8(encoded).expect("hex encoding contains only ASCII");
+            f.write_str(text)?;
+        }
+        f.write_str(" }")
+    }
 }
 
 impl Zeroize for Signature {
@@ -64,135 +69,14 @@ impl Zeroize for Signature {
     }
 }
 const PUBLIC_KEY_FULL_CACHE_LIMIT: usize = 128;
-const ED25519_PUBLIC_KEY_FULL_FAST_CACHE_SIZE: usize = 16_384;
 struct PublicKeyFullCacheEntry {
     algorithm: u8,
     payload: Vec<u8>,
     full: PublicKeyFull,
 }
-#[derive(Clone, Copy)]
-struct Ed25519PublicKeyFullFastEntry {
-    payload: [u8; 32],
-    full: ed25519::PublicKey,
-}
-struct PublicKeyFullFastCache {
-    ed25519: Box<[Option<Ed25519PublicKeyFullFastEntry>]>,
-    #[cfg(test)]
-    ed25519_hits: usize,
-    #[cfg(test)]
-    ed25519_misses: usize,
-    #[cfg(test)]
-    ed25519_inserts: usize,
-}
-impl PublicKeyFullFastCache {
-    fn new() -> Self {
-        Self {
-            ed25519: vec![None; ED25519_PUBLIC_KEY_FULL_FAST_CACHE_SIZE].into_boxed_slice(),
-            #[cfg(test)]
-            ed25519_hits: 0,
-            #[cfg(test)]
-            ed25519_misses: 0,
-            #[cfg(test)]
-            ed25519_inserts: 0,
-        }
-    }
-    fn get_ed25519(&mut self, payload: &[u8]) -> Option<ed25519::PublicKey> {
-        let payload: [u8; 32] = payload.try_into().ok()?;
-        let slot = ed25519_public_key_full_fast_index(&payload);
-        if let Some(entry) = self.ed25519[slot]
-            && entry.payload == payload
-        {
-            #[cfg(test)]
-            {
-                self.ed25519_hits = self.ed25519_hits.saturating_add(1);
-            }
-            return Some(entry.full);
-        }
-        #[cfg(test)]
-        {
-            self.ed25519_misses = self.ed25519_misses.saturating_add(1);
-        }
-        None
-    }
-    fn insert_ed25519(&mut self, payload: [u8; 32], full: ed25519::PublicKey) {
-        let slot = ed25519_public_key_full_fast_index(&payload);
-        self.ed25519[slot] = Some(Ed25519PublicKeyFullFastEntry { payload, full });
-        #[cfg(test)]
-        {
-            self.ed25519_inserts = self.ed25519_inserts.saturating_add(1);
-        }
-    }
-    #[cfg(test)]
-    fn reset(&mut self) {
-        self.ed25519.fill(None);
-        self.ed25519_hits = 0;
-        self.ed25519_misses = 0;
-        self.ed25519_inserts = 0;
-    }
-    #[cfg(test)]
-    fn stats(&self) -> PublicKeyFullFastCacheStats {
-        PublicKeyFullFastCacheStats {
-            hits: self.ed25519_hits,
-            misses: self.ed25519_misses,
-            inserts: self.ed25519_inserts,
-        }
-    }
-}
-#[cfg(test)]
-#[derive(Debug, Default, PartialEq, Eq)]
-struct PublicKeyFullFastCacheStats {
-    hits: usize,
-    misses: usize,
-    inserts: usize,
-}
 thread_local! {
-    static PUBLIC_KEY_FULL_FAST_CACHE: RefCell<PublicKeyFullFastCache> =
-        RefCell::new(PublicKeyFullFastCache::new());
     static PUBLIC_KEY_FULL_CACHE: RefCell<Vec<PublicKeyFullCacheEntry>> =
         const { RefCell::new(Vec::new()) };
-}
-#[inline]
-fn ed25519_public_key_full_fast_index(payload: &[u8; 32]) -> usize {
-    ed25519_public_key_full_fast_index_for_size(payload, ED25519_PUBLIC_KEY_FULL_FAST_CACHE_SIZE)
-}
-#[inline]
-fn ed25519_public_key_full_fast_index_for_size(payload: &[u8; 32], cache_size: usize) -> usize {
-    let Some(a) = le_u64_chunk(payload, 0) else {
-        return 0;
-    };
-    let Some(b) = le_u64_chunk(payload, 8) else {
-        return 0;
-    };
-    let Some(c) = le_u64_chunk(payload, 16) else {
-        return 0;
-    };
-    let Some(d) = le_u64_chunk(payload, 24) else {
-        return 0;
-    };
-    let Some(mask) = cache_size
-        .checked_sub(1)
-        .and_then(|mask| u64::try_from(mask).ok())
-    else {
-        return 0;
-    };
-    let mixed = a ^ b.rotate_left(17) ^ c.rotate_left(31) ^ d.rotate_left(47);
-    usize::try_from(mixed & mask).unwrap_or(0)
-}
-#[inline]
-fn le_u64_chunk(payload: &[u8; 32], start: usize) -> Option<u64> {
-    let end = start.checked_add(8)?;
-    let chunk = payload.get(start..end)?;
-    let mut bytes = [0_u8; 8];
-    bytes.copy_from_slice(chunk);
-    Some(u64::from_le_bytes(bytes))
-}
-#[cfg(test)]
-fn reset_public_key_full_fast_cache_for_tests() {
-    PUBLIC_KEY_FULL_FAST_CACHE.with(|cache| cache.borrow_mut().reset());
-}
-#[cfg(test)]
-fn public_key_full_fast_cache_stats_for_tests() -> PublicKeyFullFastCacheStats {
-    PUBLIC_KEY_FULL_FAST_CACHE.with(|cache| cache.borrow().stats())
 }
 #[cfg(all(test, feature = "bls"))]
 thread_local! {
@@ -206,7 +90,10 @@ pub(crate) fn bls_full_key_cache_accesses_for_tests() -> usize {
 
 fn public_key_material_cached(public_key: &PublicKey) -> Result<PublicKeyMaterial<'_>, Error> {
     let (algorithm, payload) = public_key.try_to_bytes()?;
-    if algorithm == Algorithm::MlDsa {
+    if matches!(
+        algorithm,
+        Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3
+    ) {
         return crate::parse_public_key_material(algorithm, payload).map_err(Error::from);
     }
     #[cfg(feature = "sm")]
@@ -229,18 +116,10 @@ fn public_key_material_cached(public_key: &PublicKey) -> Result<PublicKeyMateria
         BLS_FULL_KEY_CACHE_ACCESSES.with(|count| count.set(count.get() + 1));
     }
     if algorithm == Algorithm::Ed25519 {
-        if let Some(full) =
-            PUBLIC_KEY_FULL_FAST_CACHE.with(|cache| cache.borrow_mut().get_ed25519(payload))
-        {
-            return Ok(PublicKeyMaterial::Decoded(PublicKeyFull::Ed25519(full)));
-        }
-        let payload_bytes: [u8; 32] = payload
+        let payload_bytes: &[u8; 32] = payload
             .try_into()
             .map_err(|_| ParseError::Invalid("invalid Ed25519 public key length".to_owned()))?;
-        let full = ed25519::Ed25519Sha512::parse_public_key(&payload_bytes)?;
-        PUBLIC_KEY_FULL_FAST_CACHE.with(|cache| {
-            cache.borrow_mut().insert_ed25519(payload_bytes, full);
-        });
+        let full = crate::Ed25519ParsedPublicKey::parse_cached(payload_bytes)?;
         return Ok(PublicKeyMaterial::Decoded(PublicKeyFull::Ed25519(full)));
     }
     let algorithm_tag = algorithm as u8;
@@ -306,6 +185,13 @@ impl Signature {
             crate::PrivateKeyInner::Secp256k1(sk) => {
                 reject_unsupported_signing_context(context, Algorithm::Secp256k1)?;
                 secp256k1::EcdsaSecp256k1Sha256::try_sign(payload, sk)?
+            }
+            #[cfg(feature = "pqc")]
+            crate::PrivateKeyInner::AigisSig2Sm3(key) => {
+                reject_unsupported_signing_context(context, Algorithm::AigisSig2Sm3)?;
+                iroha_aigis::sign(&key.seed, payload)
+                    .ok_or_else(|| Error::Signing("Aigis-Sig2-SM3 sampling exhausted".into()))?
+                    .to_vec()
             }
             #[cfg(feature = "pqc")]
             crate::PrivateKeyInner::MlDsa(sk) if context.is_empty() => sk.try_sign(payload)?,
@@ -436,8 +322,9 @@ impl Signature {
     /// # Errors
     /// If passed string is not a valid hex.
     pub fn from_hex(payload: impl AsRef<str>) -> Result<Self, ParseError> {
-        let payload: Vec<u8> = hex_decode(payload.as_ref())?;
-        Ok(Self::from_bytes(&payload))
+        Ok(Self {
+            payload: ConstVec::from(hex_decode(payload.as_ref())?),
+        })
     }
     /// Fallibly create a signature from hex received from an external boundary.
     ///
@@ -448,8 +335,30 @@ impl Signature {
     /// Returns [`ParseError`] when the string is not valid hex, or when the
     /// decoded payload is empty or all zero.
     pub fn try_from_hex(payload: impl AsRef<str>) -> Result<Self, ParseError> {
-        let payload: Vec<u8> = hex_decode(payload.as_ref())?;
-        Self::try_from_bytes(&payload)
+        let signature = Self::from_hex(payload)?;
+        validate_signature_payload_for_admission(signature.payload())?;
+        Ok(signature)
+    }
+    /// Verify a message with its FIPS 204 signing context.
+    ///
+    /// An empty context uses the ordinary verification path for every algorithm.
+    ///
+    /// # Errors
+    /// Returns an error for malformed keys, a failed signature, an unavailable
+    /// verifier, or a nonempty context with an algorithm lacking context support.
+    pub fn verify_with_context(
+        &self,
+        public_key: &PublicKey,
+        context: &[u8],
+        payload: &[u8],
+    ) -> Result<(), Error> {
+        if context.is_empty() {
+            return self.verify(public_key, payload);
+        }
+        let (algorithm, bytes) = public_key.try_to_bytes()?;
+        let parameters = mldsa::Parameters::for_algorithm(algorithm).ok_or(Error::BadSignature)?;
+        mldsa::verify_with_context(parameters, bytes, context, &self.payload, payload)
+            .map_err(mldsa::Rejection::into_error)
     }
     /// Verify `payload` using signed data and [`crate::KeyPair::public_key`].
     ///
@@ -457,7 +366,7 @@ impl Signature {
     /// Fails if the message doesn't pass verification
     pub fn verify(&self, public_key: &PublicKey, payload: &[u8]) -> Result<(), Error> {
         let algorithm = public_key.try_algorithm()?;
-        if algorithm != Algorithm::MlDsa {
+        if !matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
             algorithm
                 .require_implementation(crate::CryptoOperation::VerifySignature)
                 .map_err(Error::UnsupportedImplementation)?;
@@ -471,8 +380,12 @@ impl Signature {
         }
         let material = public_key_material_cached(public_key)?;
         let public_key_full = match material {
-            PublicKeyMaterial::MlDsa(bytes) => {
-                return mldsa::verify(bytes, &self.payload, payload)
+            PublicKeyMaterial::AigisSig2Sm3(_) => {
+                return admission::verify_signature_borrowed(self, public_key, payload)
+                    .map_err(admission::SignatureVerificationError::into_error);
+            }
+            PublicKeyMaterial::MlDsa(parameters, bytes) => {
+                return mldsa::verify(parameters, bytes, &self.payload, payload)
                     .map_err(mldsa::Rejection::into_error);
             }
             #[cfg(feature = "sm")]
@@ -487,9 +400,7 @@ impl Signature {
             return Err(Error::BadSignature);
         }
         match &public_key_full {
-            PublicKeyFull::Ed25519(pk) => {
-                ed25519::Ed25519Sha512::verify(payload, &self.payload, pk)
-            }
+            PublicKeyFull::Ed25519(pk) => pk.verify(payload, &self.payload),
             PublicKeyFull::Secp256k1(pk) => {
                 secp256k1::EcdsaSecp256k1Sha256::verify(payload, &self.payload, pk)
             }
@@ -610,6 +521,20 @@ fn visit_signature_payload_elements(
     count: usize,
     mut visit: impl FnMut(usize, u8),
 ) -> Result<(), ncore::Error> {
+    if ncore::dense_layout_active() {
+        // A dense signature is its raw bytes after the count.
+        let end = offset
+            .checked_add(count)
+            .ok_or(ncore::Error::LengthMismatch)?;
+        let raw = bytes.get(offset..end).ok_or(ncore::Error::LengthMismatch)?;
+        for (index, &byte) in raw.iter().enumerate() {
+            visit(index, byte);
+        }
+        if end != bytes.len() {
+            return Err(ncore::Error::LengthMismatch);
+        }
+        return Ok(());
+    }
     for index in 0..count {
         let (elem_len, header_len) = ncore::inspect_len_from_slice(
             bytes.get(offset..).ok_or(ncore::Error::LengthMismatch)?,
@@ -677,15 +602,24 @@ impl<T> From<SignatureOf<T>> for Signature {
 /// Represents signature of the data (`Block` or `Transaction` for example).
 // Lint triggers when expanding #[codec(skip)]
 #[allow(clippy::default_trait_access, clippy::unsafe_derive_deserialize)]
-#[derive(Deref, DerefMut, TypeId)]
+#[derive(TypeId)]
 // Transmute guard
 #[repr(transparent)]
-pub struct SignatureOf<T>(
-    #[deref]
-    #[deref_mut]
-    Signature,
-    PhantomData<T>,
-);
+pub struct SignatureOf<T>(Signature, PhantomData<T>);
+impl<T> core::ops::Deref for SignatureOf<T> {
+    type Target = Signature;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<T> core::ops::DerefMut for SignatureOf<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 impl<T> core::fmt::Debug for SignatureOf<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple(core::any::type_name::<Self>())
@@ -760,7 +694,7 @@ impl<'de> ncore::DeserializePayload<'de> for Signature {
         Self::try_deserialize(archived).expect("Signature decode")
     }
     fn try_deserialize(archived: &'de ncore::Archived<Self>) -> Result<Self, ncore::Error> {
-        let bytes = ncore::payload_slice_from_ptr(core::ptr::from_ref(archived).cast::<u8>())?;
+        let bytes = ncore::payload_slice(archived)?;
         let payload = decode_signature_payload_unpacked(bytes)?;
         ncore::note_payload_access(bytes, bytes.len());
         validate_signature_payload_for_decode(&payload)?;
@@ -907,12 +841,41 @@ impl<T: norito::codec::Encode> SignatureOf<T> {
     pub fn verify(&self, public_key: &PublicKey, value: &T) -> Result<(), Error> {
         self.verify_hash(public_key, HashOf::new(value))
     }
+    /// Sign `value`'s typed hash in an explicit Norito layout ([`HashOf::try_new_with_layout`]).
+    ///
+    /// [`norito::core::WireLayout::Compact`] signs exactly what [`Self::try_new`] signs.
+    ///
+    /// # Errors
+    /// Returns the payload's codec error or [`Error::Signing`] from the signing backend.
+    pub fn try_new_with_layout(
+        private_key: &PrivateKey,
+        value: &T,
+        layout: norito::core::WireLayout,
+    ) -> Result<Self, Error> {
+        let hash = HashOf::try_new_with_layout(value, layout)
+            .map_err(|error| Error::Signing(error.to_string()))?;
+        Self::try_from_hash(private_key, hash)
+    }
+    /// Verify this signature over `value`'s typed hash in an explicit Norito layout.
+    ///
+    /// # Errors
+    /// Fails if the payload cannot be encoded or the signature does not verify.
+    pub fn verify_with_layout(
+        &self,
+        public_key: &PublicKey,
+        value: &T,
+        layout: norito::core::WireLayout,
+    ) -> Result<(), Error> {
+        let hash = HashOf::try_new_with_layout(value, layout)
+            .map_err(|error| Error::Other(error.to_string()))?;
+        self.verify_hash(public_key, hash)
+    }
 }
 // Provide slice-based decoding for Signature as well (used by hybrid decoders)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Algorithm, KeyGenOption, KeyPair, PublicKeyCompact};
+    use crate::{Algorithm, KeyPair, PublicKeyCompact};
     #[cfg(feature = "rand")]
     fn checked_random_keypair(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm).expect("generate checked random keypair")
@@ -1094,47 +1057,6 @@ mod tests {
         signature.verify(key_one.public_key(), message).unwrap();
     }
     #[test]
-    fn ed25519_public_key_full_fast_cache_hits_after_first_lookup() {
-        let (raw_public, _) = ed25519::Ed25519Sha512::keypair(KeyGenOption::UseSeed(vec![7u8; 32]));
-        let public_key = PublicKey::new(PublicKeyFull::Ed25519(raw_public));
-        reset_public_key_full_fast_cache_for_tests();
-        let first = public_key_material_cached(&public_key).expect("public key parses");
-        assert!(matches!(
-            first,
-            PublicKeyMaterial::Decoded(PublicKeyFull::Ed25519(_))
-        ));
-        assert_eq!(
-            public_key_full_fast_cache_stats_for_tests(),
-            PublicKeyFullFastCacheStats {
-                hits: 0,
-                misses: 1,
-                inserts: 1,
-            }
-        );
-        let second = public_key_material_cached(&public_key).expect("public key parses");
-        assert!(matches!(
-            second,
-            PublicKeyMaterial::Decoded(PublicKeyFull::Ed25519(_))
-        ));
-        assert_eq!(
-            public_key_full_fast_cache_stats_for_tests(),
-            PublicKeyFullFastCacheStats {
-                hits: 1,
-                misses: 1,
-                inserts: 1,
-            }
-        );
-    }
-    #[test]
-    fn ed25519_public_key_full_fast_index_is_total() {
-        let payload = [0xA5; 32];
-        assert_eq!(ed25519_public_key_full_fast_index_for_size(&payload, 0), 0);
-        assert_eq!(ed25519_public_key_full_fast_index_for_size(&payload, 1), 0);
-        let index = ed25519_public_key_full_fast_index(&payload);
-        assert!(index < ED25519_PUBLIC_KEY_FULL_FAST_CACHE_SIZE);
-        assert_eq!(index, ed25519_public_key_full_fast_index(&payload));
-    }
-    #[test]
     fn signature_verify_rejects_malformed_cached_ed25519_public_key_without_panic() {
         let malformed = PublicKey(PublicKeyCompact::new(Algorithm::Ed25519, &[]));
         let signature = Signature::from_bytes(&[0u8; 64]);
@@ -1250,7 +1172,8 @@ mod tests {
         let framed = norito::core::to_bytes(&signature).expect("frame empty signature");
         let archived =
             norito::from_bytes::<Signature>(&framed).expect("archive empty signature fixture");
-        let err = <Signature as norito::core::DeserializePayload>::try_deserialize(archived)
+        let err = archived
+            .try_deserialize()
             .expect_err("empty Norito signature must fail closed");
         assert!(
             err.to_string().contains("empty"),
@@ -1263,7 +1186,8 @@ mod tests {
         let framed = norito::core::to_bytes(&signature).expect("frame all-zero signature");
         let archived =
             norito::from_bytes::<Signature>(&framed).expect("archive all-zero signature fixture");
-        let err = <Signature as norito::core::DeserializePayload>::try_deserialize(archived)
+        let err = archived
+            .try_deserialize()
             .expect_err("all-zero Norito signature must fail closed");
         assert!(
             err.to_string().contains("all zero"),
@@ -1366,11 +1290,11 @@ mod tests {
 
         let archived = norito::core::archived_from_slice::<Signature>(&bytes)
             .expect("sized canonical unpacked signature marker");
-        let context = norito::core::PayloadCtxGuard::enter(archived.bytes());
-        let error = norito::core::with_decode_limits(sequence_limited, || {
-            <Signature as norito::core::DeserializePayload<'_>>::try_deserialize(archived.as_ref())
-        })
-        .expect_err("canonical unpacked pointer decode must enforce the sequence-element ceiling");
+        let error =
+            norito::core::with_decode_limits(sequence_limited, || archived.try_deserialize())
+                .expect_err(
+                    "canonical unpacked pointer decode must enforce the sequence-element ceiling",
+                );
         assert!(matches!(
             error,
             norito::core::Error::SequenceLengthExceeded {
@@ -1379,7 +1303,6 @@ mod tests {
             }
         ));
 
-        drop(context);
         let mut raw = Vec::with_capacity(8 + payload.len());
         raw.extend_from_slice(&u64::try_from(payload.len()).unwrap().to_le_bytes());
         raw.extend_from_slice(&payload);
@@ -1389,10 +1312,8 @@ mod tests {
         );
         let archived = norito::core::archived_from_slice::<Signature>(&raw)
             .expect("sized raw signature marker");
-        let _context = norito::core::PayloadCtxGuard::enter(archived.bytes());
         assert!(
-            <Signature as norito::core::DeserializePayload<'_>>::try_deserialize(archived.as_ref())
-                .is_err(),
+            archived.try_deserialize().is_err(),
             "pointer decoding must reject raw length-plus-payload signature bytes"
         );
     }
@@ -1502,7 +1423,6 @@ mod tests {
     #[test]
     fn signature_norito_roundtrip_preserves_payload() {
         use norito::{
-            DeserializePayload,
             codec::{Decode, Encode},
             core::DecodeFromSlice as _,
         };
@@ -1514,7 +1434,7 @@ mod tests {
         assert_eq!(decoded_codec, signature);
         let framed = norito::core::to_bytes(&signature).expect("frame signature payload");
         let archived = norito::from_bytes::<Signature>(&framed).expect("archived signature");
-        let decoded = Signature::deserialize(archived);
+        let decoded = archived.deserialize();
         assert_eq!(decoded, signature);
         let inner_payload = &framed[std::mem::size_of::<norito::core::Header>()..];
         let (decoded_from_slice, used) =
@@ -1530,9 +1450,7 @@ mod tests {
         let framed = norito::core::to_bytes(&typed).expect("frame typed signature");
         let archived =
             norito::from_bytes::<SignatureOf<()>>(&framed).expect("archived typed signature");
-        let decoded =
-            <SignatureOf<()> as norito::core::DeserializePayload>::try_deserialize(archived)
-                .expect("typed signature decodes");
+        let decoded = archived.try_deserialize().expect("typed signature decodes");
         assert_eq!(decoded, typed);
         norito::core::reset_decode_state();
     }
@@ -1542,7 +1460,8 @@ mod tests {
         let framed = norito::core::to_bytes(&typed).expect("frame empty typed signature");
         let archived =
             norito::from_bytes::<SignatureOf<()>>(&framed).expect("archived typed signature");
-        let err = <SignatureOf<()> as norito::core::DeserializePayload>::try_deserialize(archived)
+        let err = archived
+            .try_deserialize()
             .expect_err("empty typed signature must fail closed");
         assert!(
             err.to_string().contains("empty"),
@@ -1556,7 +1475,8 @@ mod tests {
         let framed = norito::core::to_bytes(&typed).expect("frame all-zero typed signature");
         let archived =
             norito::from_bytes::<SignatureOf<()>>(&framed).expect("archived typed signature");
-        let err = <SignatureOf<()> as norito::core::DeserializePayload>::try_deserialize(archived)
+        let err = archived
+            .try_deserialize()
             .expect_err("all-zero typed signature must fail closed");
         assert!(
             err.to_string().contains("all zero"),
@@ -1597,7 +1517,6 @@ mod tests {
     }
     #[test]
     fn signature_vec_roundtrip_via_norito() {
-        use norito::DeserializePayload;
         let payload = (0u8..16).collect::<Vec<_>>();
         let signature = Signature::from_bytes(&payload);
         let values = vec![signature.clone()];
@@ -1605,7 +1524,7 @@ mod tests {
         println!("signature vec encoded bytes {bytes:02X?}");
         let archived = norito::core::from_bytes::<Vec<Signature>>(&bytes)
             .expect("decode signature vec header");
-        let decoded = Vec::<Signature>::deserialize(archived);
+        let decoded = archived.deserialize();
         let payload = decoded[0].payload();
         println!("decoded signature payload {payload:02X?}");
         assert_eq!(decoded, values);

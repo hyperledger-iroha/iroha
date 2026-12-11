@@ -45,3 +45,7 @@ sha2 = { version = "0.11.1", default-features = false, features = ["alloc"], opt
 
 [target.'cfg(all(target_arch = "aarch64", not(target_os = "windows")))'.dev-dependencies]
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+
+[[test]]
+name = "lean_conformance"
+required-features = ["sim"]

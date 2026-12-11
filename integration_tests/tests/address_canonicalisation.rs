@@ -4,23 +4,38 @@ use integration_tests::sandbox::{
     self, start_network_async_or_skip as sandbox_start_network_async_or_skip,
 };
 use iroha::data_model::{
-    isi::{SetKeyValue, repo::RepoIsi},
+    isi::{
+        SetKeyValue,
+        kaigi::{CreateKaigi, RegisterKaigiRelay, ReportKaigiRelayHealth},
+        repo::RepoIsi,
+    },
     kaigi::{
-        KaigiId, KaigiRelayFeedback, KaigiRelayHealthStatus, KaigiRelayHpkeSuiteV1,
-        KaigiRelayRegistration, encode_kaigi_relay_hpke_key_v1, kaigi_relay_feedback_key,
-        kaigi_relay_metadata_key,
+        KaigiId, KaigiRecord, KaigiRelayHealthStatus, KaigiRelayHop, KaigiRelayHpkeSuiteV1,
+        KaigiRelayManifest, KaigiRelayRegistration, NewKaigi, encode_kaigi_relay_hpke_key_v1,
+        kaigi_metadata_key,
     },
     prelude::*,
     repo::{RepoAgreementId, RepoCashLeg, RepoCollateralLeg, RepoGovernance},
 };
 use iroha_data_model::account::address::AccountAddress;
+use iroha_data_model::alias_setup::{
+    AccountAliasRoleV1, AccountProvisionV1, ResolvedAccountAliasV1,
+};
 use iroha_data_model::prelude::RepoInstructionBox;
+use iroha_executor_data_model::permission::account::{
+    AccountAliasPermissionScope, CanManageAccountAlias,
+};
+use iroha_executor_data_model::permission::settlement::CanExecuteSettlement;
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
-use iroha_primitives::json::Json;
-use iroha_test_network::{NetworkBuilder, init_instruction_registry};
-use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, SAMPLE_GENESIS_ACCOUNT_ID};
+use iroha_test_network::{
+    NetworkBuilder, account_alias_setup_instruction, init_instruction_registry,
+};
+use iroha_test_samples::{
+    ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR,
+    SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR,
+};
 use reqwest::Client;
 use std::{
     env,
@@ -192,10 +207,7 @@ fn extract_holder_account_ids(value: &norito::json::Value) -> Vec<String> {
         })
         .unwrap_or_default()
 }
-async fn find_asset_definition_with_holders(
-    http: &Client,
-    base: &reqwest::Url,
-) -> Result<Option<String>> {
+async fn find_asset_definition_with_holders(http: &Client, base: &reqwest::Url) -> Result<String> {
     let definitions_url = base
         .join("/v1/assets/definitions?limit=64")
         .expect("join asset definitions url");
@@ -228,7 +240,6 @@ async fn find_asset_definition_with_holders(
                 .collect()
         })
         .unwrap_or_default();
-    let mut first_successful_definition: Option<String> = None;
     for definition_id in definition_ids {
         let mut holders_url = base.clone();
         {
@@ -236,7 +247,7 @@ async fn find_asset_definition_with_holders(
                 .path_segments_mut()
                 .expect("torii_url must allow path segments");
             path.clear();
-            path.push("v2");
+            path.push("v1");
             path.push("assets");
             path.push(definition_id.as_str());
             path.push("holders");
@@ -247,26 +258,21 @@ async fn find_asset_definition_with_holders(
             .header("Accept", "application/json")
             .send()
             .await?;
-        if holders_resp.status() == reqwest::StatusCode::NOT_FOUND {
-            continue;
-        }
-        if !holders_resp.status().is_success() {
-            continue;
-        }
-        if first_successful_definition.is_none() {
-            first_successful_definition = Some(definition_id.clone());
-        }
+        let status = holders_resp.status();
         let holders_body = holders_resp.text().await?;
+        eyre::ensure!(
+            status.is_success(),
+            "failed to list holders for {definition_id}: {status} body={holders_body}"
+        );
         let holders_json: norito::json::Value = norito::json::from_str(&holders_body)?;
         let holder_ids = extract_holder_account_ids(&holders_json);
         if !holder_ids.is_empty() {
-            return Ok(Some(definition_id));
+            return Ok(definition_id);
         }
     }
-    if let Some(definition_id) = first_successful_definition {
-        return Ok(Some(definition_id));
-    }
-    Ok(None)
+    Err(eyre!(
+        "test genesis must expose an asset definition with holders"
+    ))
 }
 fn extract_explorer_authorities(value: &norito::json::Value) -> Vec<String> {
     value
@@ -515,7 +521,8 @@ async fn accounts_listing_filter_rejects_dotted_i105_literals() -> Result<()> {
         .expect_err("dotted I105 literal must fail strict parsing")
         .code_str()
         .to_string();
-    let filter = format!(r#"{{"op":"eq","args":["id","{literal}"]}}"#);
+    // GET filters use the textual grammar; JSON filter trees belong to POST queries.
+    let filter = format!(r#"id == "{literal}""#);
     let http = http_client();
     let mut url = network
         .client()
@@ -837,19 +844,15 @@ async fn asset_holders_get_supports_i105_response() -> Result<()> {
     };
     network.ensure_blocks(1).await?;
     let http = http_client();
-    let Some(definition_literal) =
-        find_asset_definition_with_holders(&http, network.client().client().endpoint()).await?
-    else {
-        eprintln!("Skipping asset holder GET I105 coverage: holders endpoint unavailable.");
-        return Ok(());
-    };
+    let definition_literal =
+        find_asset_definition_with_holders(&http, network.client().client().endpoint()).await?;
     let mut url = network.client().client().endpoint().clone();
     {
         let mut path = url
             .path_segments_mut()
             .expect("torii_url must allow path segments");
         path.clear();
-        path.push("v2");
+        path.push("v1");
         path.push("assets");
         path.push(definition_literal.as_str());
         path.push("holders");
@@ -896,19 +899,15 @@ async fn asset_holders_query_rejects_dotted_i105_filter_literals() -> Result<()>
         .to_string();
     let body = format!(r#"{{"filter":{{"op":"eq","args":["account_id","{literal}"]}},"limit":4}}"#);
     let http = http_client();
-    let Some(definition_literal) =
-        find_asset_definition_with_holders(&http, network.client().client().endpoint()).await?
-    else {
-        eprintln!("Skipping asset holder query I105 coverage: holders endpoint unavailable.");
-        return Ok(());
-    };
+    let definition_literal =
+        find_asset_definition_with_holders(&http, network.client().client().endpoint()).await?;
     let mut url = network.client().client().endpoint().clone();
     {
         let mut path = url
             .path_segments_mut()
             .expect("torii_url must allow path segments");
         path.clear();
-        path.push("v2");
+        path.push("v1");
         path.push("assets");
         path.push(definition_literal.as_str());
         path.push("holders");
@@ -933,6 +932,51 @@ async fn asset_holders_query_rejects_dotted_i105_filter_literals() -> Result<()>
     );
     Ok(())
 }
+async fn submit_account_history_fixture(
+    network: &sandbox::SerializedNetwork,
+    metadata_label: &str,
+) -> Result<()> {
+    let client = network.client();
+    let account = client.account_client();
+    let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+        [SetKeyValue::account(
+            ALICE_ID.clone(),
+            metadata_label.parse::<Name>()?,
+            norito::json!(metadata_label),
+        )],
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        Metadata::default(),
+    ))?;
+    let quote = account
+        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
+        .await?;
+    eyre::ensure!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent),
+        "history fee quote must preserve the selected payer and gas bound"
+    );
+    payload.fee_payment = quote.intent;
+    let transaction = account.sign_transaction(payload)?;
+    let mut submitted = false;
+    let mut last_err: Option<eyre::Report> = None;
+    for peer in network.peers() {
+        let peer_client = peer.client();
+        match peer_client
+            .account_client()
+            .submit_transaction(&transaction)
+            .await
+        {
+            Ok(_) => submitted = true,
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if submitted {
+        Ok(())
+    } else {
+        Err(last_err.unwrap_or_else(|| eyre!("failed to submit transaction")))
+    }
+}
 #[tokio::test]
 async fn account_transactions_get_returns_i105_literals() -> Result<()> {
     let Some(network) = Box::pin(start_network_async_or_skip(
@@ -945,50 +989,7 @@ async fn account_transactions_get_returns_i105_literals() -> Result<()> {
     };
     network.ensure_blocks(1).await?;
     // Ensure the account has at least one external transaction to format.
-    let client = network.client();
-    let peer_clients: Vec<_> = network
-        .peers()
-        .iter()
-        .map(iroha_test_network::NetworkPeer::client)
-        .collect();
-    tokio::task::spawn_blocking({
-        let client = client.clone();
-        move || -> Result<()> {
-            let key: Name = "addrfmtget".parse().expect("metadata key");
-            let transaction = {
-                let account = client.account_client();
-                account
-                    .prepare_transaction(iroha::client::AccountTransactionDraft::new(
-                        [SetKeyValue::account(
-                            ALICE_ID.clone(),
-                            key,
-                            norito::json!("addrfmtget"),
-                        )],
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                        Metadata::default(),
-                    ))
-                    .and_then(|payload| account.sign_transaction(payload))
-            }
-            .expect("build integration-test transaction");
-            let mut submitted = false;
-            let mut last_err: Option<eyre::Report> = None;
-            for peer_client in peer_clients {
-                match peer_client.submit_transaction(&transaction) {
-                    Ok(_) => submitted = true,
-                    Err(err) => last_err = Some(err),
-                }
-            }
-            if submitted {
-                Ok(())
-            } else {
-                Err(last_err.unwrap_or_else(|| eyre!("failed to submit transaction")))
-            }
-        }
-    })
-    .await??;
+    submit_account_history_fixture(&network, "addrfmtget").await?;
     let http = http_client();
     let account_literal = ALICE_ID.to_string();
     let i105_literal = account_literal.clone();
@@ -1084,50 +1085,7 @@ async fn account_transactions_query_returns_i105_literals() -> Result<()> {
     };
     network.ensure_blocks(1).await?;
     // Ensure the account has at least one external transaction to format.
-    let client = network.client();
-    let peer_clients: Vec<_> = network
-        .peers()
-        .iter()
-        .map(iroha_test_network::NetworkPeer::client)
-        .collect();
-    tokio::task::spawn_blocking({
-        let client = client.clone();
-        move || -> Result<()> {
-            let key: Name = "addrfmtquery".parse().expect("metadata key");
-            let transaction = {
-                let account = client.account_client();
-                account
-                    .prepare_transaction(iroha::client::AccountTransactionDraft::new(
-                        [SetKeyValue::account(
-                            ALICE_ID.clone(),
-                            key,
-                            norito::json!("addrfmtquery"),
-                        )],
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                        Metadata::default(),
-                    ))
-                    .and_then(|payload| account.sign_transaction(payload))
-            }
-            .expect("build integration-test transaction");
-            let mut submitted = false;
-            let mut last_err: Option<eyre::Report> = None;
-            for peer_client in peer_clients {
-                match peer_client.submit_transaction(&transaction) {
-                    Ok(_) => submitted = true,
-                    Err(err) => last_err = Some(err),
-                }
-            }
-            if submitted {
-                Ok(())
-            } else {
-                Err(last_err.unwrap_or_else(|| eyre!("failed to submit transaction")))
-            }
-        }
-    })
-    .await??;
+    submit_account_history_fixture(&network, "addrfmtquery").await?;
     let http = http_client();
     let account_literal = ALICE_ID.to_string();
     let i105_literal = account_literal.clone();
@@ -1204,8 +1162,17 @@ async fn account_transactions_query_returns_i105_literals() -> Result<()> {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn explorer_transactions_emit_i105_literals() -> Result<()> {
+    let fee_asset_id: AssetDefinitionId =
+        iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
+    let builder = NetworkBuilder::new().with_genesis_post_bootstrap_isi(vec![
+        Mint::asset_quantity(
+            1_000_000_u32,
+            AssetId::new(fee_asset_id, SAMPLE_GENESIS_ACCOUNT_ID.clone()),
+        )
+        .into(),
+    ]);
     let Some(network) = Box::pin(start_network_async_or_skip(
-        NetworkBuilder::new(),
+        builder,
         stringify!(explorer_transactions_emit_i105_literals),
     ))
     .await?
@@ -1213,11 +1180,25 @@ async fn explorer_transactions_emit_i105_literals() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
+    // Explorer history projects external submissions, not genesis setup instructions.
+    let client = network.peer().client_for(
+        &SAMPLE_GENESIS_ACCOUNT_ID,
+        SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
+    );
+    submit_account_fixture_instruction(
+        client.account_client(),
+        SetKeyValue::account(
+            SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+            "addrexplorertx".parse()?,
+            norito::json!("canonical explorer authority"),
+        )
+        .into(),
+    )
+    .await?;
     let http = http_client();
     let account_literal = SAMPLE_GENESIS_ACCOUNT_ID.to_string();
     let i105_literal = account_literal.clone();
-    let base = network
-        .client()
+    let base = client
         .client()
         .endpoint()
         .join("/v1/explorer/transactions")
@@ -1226,9 +1207,8 @@ async fn explorer_transactions_emit_i105_literals() -> Result<()> {
         let mut url = base.clone();
         {
             let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &account_literal);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
+            qp.append_pair("filter", &format!(r#"authority == "{account_literal}""#));
+            qp.append_pair("limit", "8");
         }
         url
     };
@@ -1237,16 +1217,17 @@ async fn explorer_transactions_emit_i105_literals() -> Result<()> {
         .header("Accept", "application/json")
         .send()
         .await?;
+    let status = resp.status();
+    let body = resp.text().await?;
     assert!(
-        resp.status().is_success(),
-        "expected explorer transactions to succeed (I105 default), got {}",
-        resp.status()
+        status.is_success(),
+        "expected explorer transactions to succeed (I105 default), got {status}: {body}"
     );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
+    let parsed: norito::json::Value = norito::json::from_str(&body)?;
     let authorities = extract_explorer_authorities(&parsed);
     assert!(
         !authorities.is_empty(),
-        "expected explorer transactions for Genesis account"
+        "expected explorer transactions for Genesis account, got {body}"
     );
     assert!(
         authorities
@@ -1258,9 +1239,8 @@ async fn explorer_transactions_emit_i105_literals() -> Result<()> {
         let mut url = base.clone();
         {
             let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &account_literal);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
+            qp.append_pair("filter", &format!(r#"authority == "{account_literal}""#));
+            qp.append_pair("limit", "8");
         }
         url
     };
@@ -1269,12 +1249,13 @@ async fn explorer_transactions_emit_i105_literals() -> Result<()> {
         .header("Accept", "application/json")
         .send()
         .await?;
+    let status = resp.status();
+    let body = resp.text().await?;
     assert!(
-        resp.status().is_success(),
-        "expected explorer transactions with I105 response to succeed, got {}",
-        resp.status()
+        status.is_success(),
+        "expected explorer transactions with I105 response to succeed, got {status}: {body}"
     );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
+    let parsed: norito::json::Value = norito::json::from_str(&body)?;
     let authorities = extract_explorer_authorities(&parsed);
     assert!(
         !authorities.is_empty(),
@@ -1289,9 +1270,8 @@ async fn explorer_transactions_emit_i105_literals() -> Result<()> {
         let mut url = base;
         {
             let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &dotted_i105_filter);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
+            qp.append_pair("filter", &format!(r#"authority == "{dotted_i105_filter}""#));
+            qp.append_pair("limit", "8");
         }
         url
     };
@@ -1319,8 +1299,17 @@ async fn explorer_transactions_emit_i105_literals() -> Result<()> {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn explorer_instructions_emit_i105_literals() -> Result<()> {
+    let fee_asset_id: AssetDefinitionId =
+        iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
+    let builder = NetworkBuilder::new().with_genesis_post_bootstrap_isi(vec![
+        Mint::asset_quantity(
+            1_000_000_u32,
+            AssetId::new(fee_asset_id, SAMPLE_GENESIS_ACCOUNT_ID.clone()),
+        )
+        .into(),
+    ]);
     let Some(network) = Box::pin(start_network_async_or_skip(
-        NetworkBuilder::new(),
+        builder,
         stringify!(explorer_instructions_emit_i105_literals),
     ))
     .await?
@@ -1328,11 +1317,25 @@ async fn explorer_instructions_emit_i105_literals() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
+    // Explorer history projects external submissions, not genesis setup instructions.
+    let client = network.peer().client_for(
+        &SAMPLE_GENESIS_ACCOUNT_ID,
+        SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
+    );
+    submit_account_fixture_instruction(
+        client.account_client(),
+        SetKeyValue::account(
+            SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+            "addrexplorerisi".parse()?,
+            norito::json!("canonical explorer authority"),
+        )
+        .into(),
+    )
+    .await?;
     let http = http_client();
     let account_literal = SAMPLE_GENESIS_ACCOUNT_ID.to_string();
     let i105_literal = account_literal.clone();
-    let base = network
-        .client()
+    let base = client
         .client()
         .endpoint()
         .join("/v1/explorer/instructions")
@@ -1341,9 +1344,8 @@ async fn explorer_instructions_emit_i105_literals() -> Result<()> {
         let mut url = base.clone();
         {
             let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &account_literal);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
+            qp.append_pair("filter", &format!(r#"authority == "{account_literal}""#));
+            qp.append_pair("limit", "8");
         }
         url
     };
@@ -1352,16 +1354,17 @@ async fn explorer_instructions_emit_i105_literals() -> Result<()> {
         .header("Accept", "application/json")
         .send()
         .await?;
+    let status = resp.status();
+    let body = resp.text().await?;
     assert!(
-        resp.status().is_success(),
-        "expected explorer instructions to succeed (I105 default), got {}",
-        resp.status()
+        status.is_success(),
+        "expected explorer instructions to succeed (I105 default), got {status}: {body}"
     );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
+    let parsed: norito::json::Value = norito::json::from_str(&body)?;
     let authorities = extract_explorer_authorities(&parsed);
     assert!(
         !authorities.is_empty(),
-        "expected explorer instructions for Genesis account"
+        "expected explorer instructions for Genesis account, got {body}"
     );
     assert!(
         authorities
@@ -1373,9 +1376,8 @@ async fn explorer_instructions_emit_i105_literals() -> Result<()> {
         let mut url = base.clone();
         {
             let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &account_literal);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
+            qp.append_pair("filter", &format!(r#"authority == "{account_literal}""#));
+            qp.append_pair("limit", "8");
         }
         url
     };
@@ -1384,12 +1386,13 @@ async fn explorer_instructions_emit_i105_literals() -> Result<()> {
         .header("Accept", "application/json")
         .send()
         .await?;
+    let status = resp.status();
+    let body = resp.text().await?;
     assert!(
-        resp.status().is_success(),
-        "expected explorer instructions with I105 response to succeed, got {}",
-        resp.status()
+        status.is_success(),
+        "expected explorer instructions with I105 response to succeed, got {status}: {body}"
     );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
+    let parsed: norito::json::Value = norito::json::from_str(&body)?;
     let authorities = extract_explorer_authorities(&parsed);
     assert!(
         !authorities.is_empty(),
@@ -1404,9 +1407,8 @@ async fn explorer_instructions_emit_i105_literals() -> Result<()> {
         let mut url = base;
         {
             let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &dotted_i105_filter);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
+            qp.append_pair("filter", &format!(r#"authority == "{dotted_i105_filter}""#));
+            qp.append_pair("limit", "8");
         }
         url
     };
@@ -1623,24 +1625,33 @@ async fn accounts_query_rejects_public_key_filter_literals() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
-async fn accounts_query_accepts_alias_and_rejects_dotted_i105_filter_literals() -> Result<()> {
+async fn accounts_query_requires_canonical_ids_for_aliased_accounts() -> Result<()> {
     let domain_id: DomainId = DomainId::try_new("aliases", "universal")?;
-    let label = AccountAlias::new(
-        "primary".parse()?,
-        Some(iroha_data_model::account::rekey::AccountAliasDomain::new(
-            domain_id.name().clone(),
-        )),
+    let alias_literal = format!("primary@{domain_id}");
+    let alias = ResolvedAccountAliasV1::new(
+        alias_literal.parse()?,
         iroha_model_base::topology::DataSpaceId::UNIVERSAL,
     );
     let account_id = checked_random_account_id();
-    let account = Account::new(account_id.clone()).with_label(Some(label.clone()));
     let builder = NetworkBuilder::new()
         .with_min_peers(4)
         .with_genesis_instruction(Register::domain(Domain::new(domain_id.clone())))
-        .with_genesis_instruction(Register::account(account));
+        .with_genesis_instruction(Register::account(Account::new(account_id.clone())))
+        .with_genesis_instruction(Grant::account_permission(
+            Permission::from(CanManageAccountAlias {
+                scope: AccountAliasPermissionScope::Alias(alias),
+            }),
+            SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+        ))
+        .with_genesis_instruction(account_alias_setup_instruction(
+            &alias_literal,
+            &account_id,
+            AccountProvisionV1::Existing,
+            AccountAliasRoleV1::Primary,
+        )?);
     let Some(network) = Box::pin(start_network_async_or_skip(
         builder,
-        stringify!(accounts_query_accepts_alias_and_rejects_dotted_i105_filter_literals),
+        stringify!(accounts_query_requires_canonical_ids_for_aliased_accounts),
     ))
     .await?
     else {
@@ -1656,8 +1667,9 @@ async fn accounts_query_accepts_alias_and_rejects_dotted_i105_filter_literals() 
     let expected = account_id.to_string();
     let http = http_client();
     wait_for_account_in_query(&http, url.clone(), &expected).await?;
-    let alias_literal = format!("{}@{}", label.label, domain_id);
     let i105_literal = dotted_i105_literal(&account_id.to_string());
+    // Generic account filters require canonical IDs. Resolving an alias is a
+    // separate caller-aware operation with its own resolution permission.
     let alias_body =
         format!(r#"{{"filter":{{"op":"eq","args":["id","{alias_literal}"]}},"limit":4}}"#);
     let alias_resp = http
@@ -1671,18 +1683,35 @@ async fn accounts_query_accepts_alias_and_rejects_dotted_i105_filter_literals() 
     let alias_body = alias_resp.text().await?;
     assert_eq!(
         alias_status,
-        reqwest::StatusCode::OK,
-        "alias literal should resolve to the canonical account id, got {alias_status} body={alias_body}"
+        reqwest::StatusCode::BAD_REQUEST,
+        "generic filters must reject even a bound alias, got {alias_status} body={alias_body}"
     );
     let alias_doc: norito::json::Value = norito::json::from_str(&alias_body)?;
-    let alias_ids = extract_account_ids(&alias_doc);
-    assert!(
-        alias_ids.iter().any(|id| id == &expected),
-        "alias literal should resolve to canonical account id {expected}, got {alias_ids:?}"
+    assert_eq!(
+        alias_doc.get("code").and_then(norito::json::Value::as_str),
+        Some("invalid_filter"),
+        "alias rejection must identify the invalid filter: {alias_doc:?}"
     );
     assert!(
-        alias_ids.iter().all(|id| !id.contains('@')),
-        "alias query should still return canonical ids, got {alias_ids:?}"
+        alias_body.contains("account filter requires a canonical I105 literal"),
+        "alias rejection must explain the canonical-ID requirement: {alias_body}"
+    );
+    let canonical_body =
+        format!(r#"{{"filter":{{"op":"eq","args":["id","{expected}"]}},"limit":4}}"#);
+    let canonical_resp = http
+        .post(url.clone())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(canonical_body)
+        .send()
+        .await?;
+    assert_eq!(canonical_resp.status(), reqwest::StatusCode::OK);
+    let canonical_doc = norito::json::from_str(&canonical_resp.text().await?)?;
+    let canonical_ids = extract_account_ids(&canonical_doc);
+    assert_eq!(
+        canonical_ids,
+        vec![expected],
+        "canonical filter must return exactly the bound account as a canonical ID"
     );
     let body = format!(r#"{{"filter":{{"op":"eq","args":["id","{i105_literal}"]}},"limit":4}}"#);
     let resp = http
@@ -1771,18 +1800,56 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    // Issue the repo agreement after genesis to avoid initial-executor restrictions. Some
-    // environments may not ship repo instructions; skip gracefully if the binary rejects them.
+    // Bob's consent binds both of his debits to this exact settlement and each intended movement.
+    let cash_consent = Permission::from(CanExecuteSettlement {
+        debited_asset: AssetId::new(cash_def_id, BOB_ID.clone()),
+        settlement_id: repo_instruction.settlement_id(),
+        intent_hash: repo_instruction.initiation_intent_hash(),
+    });
+    let collateral_consent = Permission::from(CanExecuteSettlement {
+        debited_asset: AssetId::new(collateral_def_id, BOB_ID.clone()),
+        settlement_id: repo_instruction.settlement_id(),
+        intent_hash: repo_instruction.maturity_intent_hash(),
+    });
     let repo_instruction_box: InstructionBox = RepoInstructionBox::from(repo_instruction).into();
     let client = network.client();
-    if let Err(err) = client.submit::<InstructionBox>(
-        repo_instruction_box,
+    integration_tests::sync::run_on_dedicated_thread({
+        let client = client.clone();
+        move || -> Result<()> {
+            let bob_client = integration_tests::sync::rebind_blocking_client(&client, |builder| {
+                builder.account = BOB_ID.clone();
+                builder.key_pair = BOB_KEYPAIR.clone();
+            });
+            bob_client.submit_all(
+                [
+                    Grant::account_permission(cash_consent, ALICE_ID.clone()),
+                    Grant::account_permission(collateral_consent, ALICE_ID.clone()),
+                ],
+                iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )?;
+            Ok(())
+        }
+    })
+    .await??;
+    let account = client.account_client();
+    let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+        [repo_instruction_box],
         iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    ) {
-        eprintln!("Skipping repo i105 literal coverage: {err}");
-        return Ok(());
-    }
-    network.ensure_blocks(2).await?;
+        Metadata::default(),
+    ))?;
+    let quote = account
+        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
+        .await?;
+    assert!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent),
+        "repo fee quote must preserve the selected payer and gas bound"
+    );
+    payload.fee_payment = quote.intent;
+    let transaction = account.sign_transaction(payload)?;
+    account.submit_transaction_and_wait(&transaction).await?;
+    network.ensure_blocks(3).await?;
     let http = http_client();
     let base = client.client().endpoint().clone();
     let i105_alice = ALICE_ID.to_string();
@@ -1806,14 +1873,8 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
         resp.status()
     );
     let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let entry = if let Some(entry) = find_repo_entry(&parsed, agreement_literal.as_str()) {
-        entry
-    } else {
-        eprintln!(
-            "Skipping repo i105 literal coverage: repo agreement not observed after submission."
-        );
-        return Ok(());
-    };
+    let entry = find_repo_entry(&parsed, agreement_literal.as_str())
+        .expect("repo listing must include the applied fixture agreement");
     let initiator = entry
         .get("initiator")
         .and_then(norito::json::Value::as_str)
@@ -1867,8 +1928,43 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
     let query_url = base.join("/v1/repo/agreements/query")?;
     let query_body =
         format!(r#"{{"filter":{{"op":"eq","args":["id","{agreement_literal}"]}},"limit":4}}"#);
+    let unsigned = http
+        .post(query_url.clone())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(query_body.clone())
+        .send()
+        .await?;
+    assert_eq!(
+        unsigned.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "repo agreement queries require a canonical account signature"
+    );
+    let timestamp_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let nonce = format!("address-canonicalisation-repo-query-{timestamp_ms}");
+    let query_uri: iroha_torii::Uri = query_url.path().parse()?;
+    let message = iroha_torii::canonical_network_request_signature_message(
+        client.client().network_id(),
+        &iroha_torii::Method::POST,
+        &query_uri,
+        query_body.as_bytes(),
+        timestamp_ms,
+        &nonce,
+    )?;
+    let signature =
+        iroha_crypto::Signature::try_new(client.client().key_pair().private_key(), &message)?;
     let resp = http
         .post(query_url)
+        .header(
+            iroha_torii::HEADER_ACCOUNT,
+            client.account_client().authority().to_canonical_hex()?,
+        )
+        .header(
+            iroha_torii::HEADER_SIGNATURE,
+            iroha_torii::signature_header_value(&signature)?,
+        )
+        .header(iroha_torii::HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
+        .header(iroha_torii::HEADER_NONCE, nonce)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .body(query_body)
@@ -1900,43 +1996,64 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
     );
     Ok(())
 }
+async fn submit_account_fixture_instruction(
+    account: &iroha::client::AccountClient,
+    instruction: InstructionBox,
+) -> Result<()> {
+    let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+        [instruction],
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        Metadata::default(),
+    ))?;
+    let quote = account
+        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
+        .await?;
+    eyre::ensure!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent),
+        "fixture fee quote must preserve the selected payer and gas bound"
+    );
+    payload.fee_payment = quote.intent;
+    let transaction = account.sign_transaction(payload)?;
+    account.submit_transaction_and_wait(&transaction).await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // integration coverage requires full scenario setup
 async fn kaigi_endpoints_emit_i105_literals() -> Result<()> {
     let relay_id = BOB_ID.clone();
     let reporter_id = ALICE_ID.clone();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal")?;
-    let registration = KaigiRelayRegistration {
-        relay_id: relay_id.clone(),
-        hpke_public_key: encode_kaigi_relay_hpke_key_v1(
-            KaigiRelayHpkeSuiteV1::MlKem768AuthPsk,
-            &[0xAA; 1_184],
-        )
-        .wrap_err("frame the relay HPKE key")?,
-        bandwidth_class: 5,
-    };
-    let registration_key =
-        kaigi_relay_metadata_key(&relay_id).wrap_err("kaigi relay metadata key")?;
-    let registration_value = Json::try_new(registration)
-        .map_err(|err| eyre!("serialize Kaigi relay registration: {err}"))?;
-    let set_registration =
-        SetKeyValue::domain(domain_id.clone(), registration_key, registration_value);
-    let call_name: Name = "integration-demo".parse()?;
-    let feedback = KaigiRelayFeedback {
-        relay_id: relay_id.clone(),
-        call: KaigiId::new(domain_id.clone(), call_name),
-        reported_by: reporter_id.clone(),
-        status: KaigiRelayHealthStatus::Healthy,
-        reported_at_ms: 1_735_000,
-        notes: Some("integration test coverage".to_owned()),
-    };
-    let feedback_key = kaigi_relay_feedback_key(&relay_id).wrap_err("kaigi relay feedback key")?;
-    let feedback_value =
-        Json::try_new(feedback).map_err(|err| eyre!("serialize Kaigi relay feedback: {err}"))?;
-    let set_feedback = SetKeyValue::domain(domain_id, feedback_key, feedback_value);
-    let mut builder = NetworkBuilder::new();
-    builder = builder.with_genesis_instruction(set_registration);
-    builder = builder.with_genesis_instruction(set_feedback);
+    let domain_id = DomainId::try_new("kaigiaddress", "universal")?;
+    let relay_accounts = [BOB_ID.clone(), CARPENTER_ID.clone(), ALICE_ID.clone()];
+    let mut builder = NetworkBuilder::new()
+        .with_genesis_instruction(Register::domain(Domain::new(domain_id.clone())));
+    for (index, account) in relay_accounts.iter().enumerate() {
+        let alias_literal = format!("relay{index}@{domain_id}");
+        let alias = ResolvedAccountAliasV1::new(
+            alias_literal.parse()?,
+            iroha_model_base::topology::DataSpaceId::UNIVERSAL,
+        );
+        builder = builder
+            .with_genesis_instruction(Grant::account_permission(
+                Permission::from(CanManageAccountAlias {
+                    scope: AccountAliasPermissionScope::Alias(alias),
+                }),
+                SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+            ))
+            .with_genesis_instruction(account_alias_setup_instruction(
+                &alias_literal,
+                account,
+                AccountProvisionV1::Existing,
+                AccountAliasRoleV1::Primary,
+            )?);
+    }
+    builder = builder.with_genesis_instruction(Transfer::domain(
+        SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+        domain_id.clone(),
+        reporter_id.clone(),
+    ));
     let Some(network) = Box::pin(start_network_async_or_skip(
         builder,
         stringify!(kaigi_endpoints_emit_i105_literals),
@@ -1946,11 +2063,81 @@ async fn kaigi_endpoints_emit_i105_literals() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
+    let peer = network.peer();
+    let keys = [&*BOB_KEYPAIR, &*CARPENTER_KEYPAIR, &*ALICE_KEYPAIR];
+    let mut hops = Vec::new();
+    for (index, (account_id, key)) in relay_accounts.iter().zip(keys).enumerate() {
+        let hpke_public_key = encode_kaigi_relay_hpke_key_v1(
+            KaigiRelayHpkeSuiteV1::MlKem768AuthPsk,
+            &[0xAA + u8::try_from(index)?; 1_184],
+        )
+        .wrap_err("frame the relay HPKE key")?;
+        let relay_client = peer.client_for(account_id, key.private_key().clone());
+        submit_account_fixture_instruction(
+            relay_client.account_client(),
+            RegisterKaigiRelay {
+                relay: KaigiRelayRegistration {
+                    relay_id: account_id.clone(),
+                    hpke_public_key: hpke_public_key.clone(),
+                    bandwidth_class: 5,
+                },
+            }
+            .into(),
+        )
+        .await?;
+        hops.push(KaigiRelayHop {
+            relay_id: account_id.clone(),
+            hpke_public_key,
+            weight: 1,
+        });
+    }
+    let client = peer.client();
+    let call_name: Name = "integration-demo".parse()?;
+    let call_id = KaigiId::new(domain_id.clone(), call_name.clone());
+    let mut call = NewKaigi::with_defaults(call_id.clone(), reporter_id.clone());
+    call.relay_manifest = Some(KaigiRelayManifest {
+        hops,
+        expiry_ms: u64::try_from(
+            (SystemTime::now().duration_since(UNIX_EPOCH)? + Duration::from_secs(300)).as_millis(),
+        )?,
+    });
+    submit_account_fixture_instruction(
+        client.account_client(),
+        CreateKaigi {
+            call,
+            commitment: None,
+            nullifier: None,
+            roster_root: None,
+            proof: None,
+        }
+        .into(),
+    )
+    .await?;
+    let domain = client
+        .account_client()
+        .query_single(FindDomainById::new(domain_id))
+        .await?;
+    let record: KaigiRecord = domain
+        .metadata()
+        .get(&kaigi_metadata_key(&call_name)?)
+        .ok_or_else(|| eyre!("native Kaigi creation must retain its record"))?
+        .try_into_any()?;
+    submit_account_fixture_instruction(
+        client.account_client(),
+        ReportKaigiRelayHealth {
+            call_id,
+            relay_id: relay_id.clone(),
+            status: KaigiRelayHealthStatus::Healthy,
+            reported_at_ms: record.created_at_ms,
+            notes: Some("integration test coverage".to_owned()),
+        }
+        .into(),
+    )
+    .await?;
     let seed = KaigiRelaySeed {
         relay_i105: relay_id.to_string(),
         reporter_i105: reporter_id.to_string(),
     };
-    let client = network.client();
     let http = kaigi_operator_http_client();
     let summary_resp = kaigi_operator_get(&http, &client, "/v1/kaigi/relays").await?;
     assert!(

@@ -26,16 +26,21 @@ pub(super) fn new_vm(
         .map_err(|error| vm_error("ivm.new", error))
 }
 
-/// Raw selector preparation uses the same funded canonical artifact path as
-/// later execution; no private untracked artifact copy or second cache exists.
-pub(super) fn prepare(
+/// Raw selector preparation, bound to the root's named contract host profile, uses the same
+/// funded canonical artifact path as later execution; no private untracked artifact copy or
+/// second cache exists.
+pub(super) fn prepare_in_world(
     cache: &PreparedContractCache,
+    world: &impl crate::state::WorldReadOnly,
     bytecode: &[u8],
 ) -> Result<ivm::PreparedContract, ExecutionAttemptError<String>> {
     cache
-        .get_or_prepare(ivm::contract_code_hash(bytecode), bytecode)
+        .get_or_prepare_for_profile(
+            ivm::contract_code_hash(bytecode),
+            bytecode,
+            crate::smartcontracts::ivm::profile::resolve_raw_artifact(world, bytecode).id(),
+        )
         .map_err(|error| vm_error("failed to prepare raw contract artifact", error))
 }
-
 #[cfg(test)]
 mod tests;

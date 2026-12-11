@@ -315,6 +315,9 @@ fn write_account_i105_json(
     out: &mut dyn norito::json::JsonWriteSink,
 ) -> Result<(), norito::json::BoundedJsonError> {
     let mut canonical = FixedAccountAddress::new();
+    // TODO(account-id cutover): write the commitment literal of the ID bytes
+    // (`specs/account_id_commitment.md` section 3); this encoder of the
+    // retired controller layout is deleted.
     match account.controller() {
         AccountController::Single(key) => {
             canonical.push(0b0000_0010)?;

@@ -1147,6 +1147,12 @@ fn hash_canonical_account_i105(
     }
     Ok(())
 }
+// TODO(account-id cutover): this mirrors the data model's canonical address encoding of the
+// embedded controller so the scratch can be metered before it is allocated. After the
+// cutover the canonical address is the fixed-size ID bytes, and this reads them instead.
+// Before then it can delegate once the data model exposes its bounded canonical-byte
+// emitter for an `AccountId` (length and chunked emission without allocating); the
+// I105 text regression below pins this copy to the data model meanwhile.
 fn pop_account_address_len(authority: &AccountId) -> Result<usize, InstructionExecutionError> {
     let controller_bytes = match authority.controller() {
         AccountController::Single(key) => {
@@ -2267,7 +2273,7 @@ mod tests {
         },
     };
     use iroha_primitives::json::Json;
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use sorafs_manifest::pop_credentials::{
         POP_COMMITMENT_ROOT_VERSION_V1, POP_CREDENTIAL_TREE_DEPTH_V1,
         POP_REVOCATION_LIST_VERSION_V1, POP_REVOCATION_TREE_DEPTH_V1, PopCommitmentRootV1,

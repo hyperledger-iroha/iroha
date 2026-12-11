@@ -1,7 +1,7 @@
 import { kaigiScalarBytesV1, sampleKaigiBlindingV1 } from "../src/kaigiScalarV1.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +17,8 @@ import {
   recoveryPhraseToEntropy,
   deriveEd25519SeedFromRecoveryPhrase,
   ed25519SeedToRecoveryPhrase,
+  sign,
+  verify,
   signEd25519,
   verifyEd25519,
   deriveConfidentialKeyset,
@@ -79,22 +81,25 @@ function withNativeDirectory(directory, fn) {
   }
 }
 
-test("generateKeyPair produces unique keys and valid lengths", () => {
+nativeTest("generateKeyPair defaults to distinct ML-DSA-65 key pairs", () => {
   const kp1 = generateKeyPair();
   const kp2 = generateKeyPair();
 
-  assert.equal(kp1.algorithm, "ed25519");
-  assert.equal(kp1.publicKey.length, 32);
-  assert.equal(kp1.privateKey.length, 32);
+  assert.equal(kp1.algorithm, "ml-dsa");
+  assert.equal(kp1.publicKey.length, 1952);
+  assert.equal(kp1.privateKey.length, 4032);
 
-  assert.equal(kp2.publicKey.length, 32);
-  assert.equal(kp2.privateKey.length, 32);
+  assert.equal(kp2.publicKey.length, 1952);
+  assert.equal(kp2.privateKey.length, 4032);
 
   assert.notDeepEqual(kp1.privateKey, kp2.privateKey);
   assert.notDeepEqual(kp1.publicKey, kp2.publicKey);
+  const signature = sign(MESSAGE, kp1.privateKey);
+  assert.equal(verify(MESSAGE, signature, kp1.publicKey), true);
+  assert.equal(verify(MESSAGE, signature, kp2.publicKey), false);
 });
 
-test("generateKeyPair is deterministic with a seed", () => {
+nativeTest("default ML-DSA-65 generation is deterministic with a seed", () => {
   const seed = Buffer.alloc(32, 0x11);
   const kp1 = generateKeyPair({ seed });
   const kp2 = generateKeyPair({ seed });
@@ -120,16 +125,17 @@ test("generateKeyPair rejects non-32-byte seed material", () => {
 test("Ed25519 key generation and derivation remain available without the native host", () => {
   const seed = Buffer.from(Array.from({ length: 32 }, (_, index) => index + 1));
   const crypto = cryptoApiWithBinding(Object.create(null));
-  const generated = crypto.generateKeyPair({ seed });
+  const generated = crypto.generateKeyPair({ algorithm: "ed25519", seed });
   const expectedPublicKey = Buffer.from(ed25519.getPublicKey(seed));
 
   assert.deepEqual(crypto.supportedCryptoAlgorithms(), ["ed25519"]);
+  assert.throws(() => crypto.generateKeyPair(), /requires the iroha_js_host native binding/);
   assert.equal(generated.algorithm, "ed25519");
   assert.deepEqual(generated.privateKey, seed);
   assert.deepEqual(generated.publicKey, expectedPublicKey);
-  assert.deepEqual(crypto.publicKeyFromPrivate(seed), expectedPublicKey);
+  assert.deepEqual(crypto.publicKeyFromPrivate(seed, { algorithm: "ed25519" }), expectedPublicKey);
   assert.deepEqual(
-    crypto.publicKeyFromPrivate(Buffer.concat([seed, expectedPublicKey])),
+    crypto.publicKeyFromPrivate(Buffer.concat([seed, expectedPublicKey]), { algorithm: "ed25519" }),
     expectedPublicKey,
   );
 
@@ -139,6 +145,7 @@ test("Ed25519 key generation and derivation remain available without the native 
     () =>
       crypto.publicKeyFromPrivate(
         Buffer.concat([seed, Buffer.alloc(32, 0xff)]),
+        { algorithm: "ed25519" },
       ),
     /mismatched public key/u,
   );
@@ -149,9 +156,9 @@ test("missing native files use the portable Ed25519 path", () => {
   try {
     withNativeDirectory(directory, (crypto) => {
       const seed = Buffer.alloc(32, 0x5a);
-      const generated = crypto.generateKeyPair({ seed });
+      const generated = crypto.generateKeyPair({ algorithm: "ed25519", seed });
       assert.deepEqual(generated.publicKey, Buffer.from(ed25519.getPublicKey(seed)));
-      assert.deepEqual(crypto.publicKeyFromPrivate(seed), generated.publicKey);
+      assert.deepEqual(crypto.publicKeyFromPrivate(seed, { algorithm: "ed25519" }), generated.publicKey);
     });
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -212,7 +219,7 @@ test("a present native file with a bad checksum never falls back", () => {
 
 test("signEd25519 and verifyEd25519 round-trip", () => {
   const seed = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
-  const { privateKey, publicKey } = generateKeyPair({ seed });
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed });
   const signature = signEd25519(MESSAGE, privateKey);
 
   assert.equal(signature.length, 64);
@@ -269,10 +276,10 @@ test("Ed25519 verification matches Rust strict rejection semantics", () => {
 
 test("publicKeyFromPrivate round-trips generated keys", () => {
   const seed = Buffer.alloc(32, 0x22);
-  const { publicKey, privateKey } = generateKeyPair({ seed });
+  const { publicKey, privateKey } = generateKeyPair({ algorithm: "ed25519", seed });
 
-  const derivedFromPrivate = publicKeyFromPrivate(privateKey);
-  const derivedFromKeypair = publicKeyFromPrivate(Buffer.concat([privateKey, publicKey]));
+  const derivedFromPrivate = publicKeyFromPrivate(privateKey, { algorithm: "ed25519" });
+  const derivedFromKeypair = publicKeyFromPrivate(Buffer.concat([privateKey, publicKey]), { algorithm: "ed25519" });
 
   assert.deepEqual(derivedFromPrivate, publicKey);
   assert.deepEqual(derivedFromKeypair, publicKey);
@@ -280,13 +287,13 @@ test("publicKeyFromPrivate round-trips generated keys", () => {
 
 test("invalid key lengths throw helpful errors", () => {
   assert.throws(
-    () => publicKeyFromPrivate(Buffer.alloc(10)),
+    () => publicKeyFromPrivate(Buffer.alloc(10), { algorithm: "ed25519" }),
     /(payload size is incorrect|private key must be 32-byte seed)/,
   );
   const seed = Buffer.alloc(32, 0x33);
-  const { privateKey } = generateKeyPair({ seed });
+  const { privateKey } = generateKeyPair({ algorithm: "ed25519", seed });
   const mismatched = Buffer.concat([privateKey, Buffer.alloc(32, 0x00)]);
-  assert.throws(() => publicKeyFromPrivate(mismatched), /mismatched public key/);
+  assert.throws(() => publicKeyFromPrivate(mismatched, { algorithm: "ed25519" }), /mismatched public key/);
   assert.throws(() => verifyEd25519(MESSAGE, Buffer.alloc(64), Buffer.alloc(10)), /public key must be 32 bytes/);
 });
 
@@ -365,6 +372,8 @@ test("crypto algorithm labels cover every known Rust signing algorithm", () => {
     "bls_normal",
     "bls_small",
     "ml-dsa",
+    "ml-dsa-87",
+    "aigis-sig2-sm3",
     "gost3410-2012-256-paramset-a",
     "gost3410-2012-256-paramset-b",
     "gost3410-2012-256-paramset-c",
@@ -432,6 +441,22 @@ test("crypto algorithm labels reject every noncanonical alias and Unicode confus
       );
     }
   }
+});
+
+test("Aigis-Sig2-SM3 signs and verifies the PQMagic reference fixture", () => {
+  const fixture = readFileSync(new URL(
+    "../../../crates/iroha_aigis/tests/fixtures/empty-context.bin", import.meta.url,
+  ));
+  const publicKey = fixture.subarray(0, 1312);
+  const signature = fixture.subarray(1312);
+  const seed = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
+  const message = Buffer.from("Iroha Aigis-Sig2 SM3");
+  const options = { algorithm: CRYPTO_ALGORITHMS.AIGIS_SIG2_SM3 };
+
+  assert.deepEqual(publicKeyFromPrivate(seed, options), publicKey);
+  assert.deepEqual(sign(message, seed, options), signature);
+  assert.equal(verify(message, signature, publicKey, options), true);
+  assert.equal(verify(Buffer.alloc(0), signature, publicKey, options), false);
 });
 
 test("generic crypto helpers delegate non-Ed25519 algorithms to native binding", () => {
@@ -532,8 +557,8 @@ test("runtime-bound crypto APIs isolate parallel clients and snapshot nested dep
   assert.equal(Object.isFrozen(apiB), true);
   const seed = Buffer.alloc(32, 0x5c);
   const [loadedA, loadedB] = await Promise.all([
-    Promise.resolve().then(() => apiA.loadKeyPair(seed)),
-    Promise.resolve().then(() => apiB.loadKeyPair(seed)),
+    Promise.resolve().then(() => apiA.loadKeyPair(seed, { algorithm: "ed25519" })),
+    Promise.resolve().then(() => apiB.loadKeyPair(seed, { algorithm: "ed25519" })),
   ]);
   assert.deepEqual(loadedA.publicKey, Buffer.alloc(32, 0x11));
   assert.deepEqual(loadedB.publicKey, Buffer.alloc(32, 0x22));

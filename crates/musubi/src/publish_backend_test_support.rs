@@ -17,7 +17,7 @@ struct CompleteBackend {
     finality_pending_once: bool,
     substitute_readback: bool,
     substitute_all_readbacks: bool,
-    readback_backend_failure: Option<(ProviderId, PublicationBackendError)>,
+    readback_backend_failures: Vec<(ProviderId, PublicationBackendError)>,
     readback_providers: Vec<ProviderId>,
     submissions: usize,
 }
@@ -300,8 +300,10 @@ impl PublicationBackend for CompleteBackend {
         provider: ProviderId,
     ) -> Result<PublicationReadbackEvidenceV1, PublicationBackendError> {
         self.readback_providers.push(provider);
-        if let Some((failed_provider, error)) = &self.readback_backend_failure
-            && *failed_provider == provider
+        if let Some((_, error)) = self
+            .readback_backend_failures
+            .iter()
+            .find(|(p, _)| *p == provider)
         {
             return Err(error.clone());
         }
@@ -1020,13 +1022,12 @@ fn maximum_multisig_release_transaction(
             MultisigMember::new(signer.public_key().clone(), 1).expect("multisig fixture member")
         })
         .collect::<Vec<_>>();
-    request.publisher = AccountId::new_multisig(
-        MultisigPolicy::new(
-            u16::try_from(MUSUBI_MAX_RELEASE_SIGNATURES_V1).expect("signature maximum fits u16"),
-            members,
-        )
-        .expect("multisig fixture policy"),
-    );
+    let policy = MultisigPolicy::new(
+        u16::try_from(MUSUBI_MAX_RELEASE_SIGNATURES_V1).expect("signature maximum fits u16"),
+        members,
+    )
+    .expect("multisig fixture policy");
+    request.publisher = AccountId::new_multisig(policy.clone());
     let mut builder = TransactionBuilder::new(
         request.network_id(),
         request.publisher.clone(),
@@ -1034,7 +1035,8 @@ fn maximum_multisig_release_transaction(
     )
     .with_instructions([request.publish_instruction()]);
     builder.set_creation_time(std::time::Duration::from_millis(2_000));
-    let signed = builder.sign_multisig(signers.iter().map(KeyPair::private_key));
+    let signed =
+        builder.sign_multisig_with_policy(&policy, signers.iter().map(KeyPair::private_key));
     (request, signed)
 }
 fn release_preparation_fixture(

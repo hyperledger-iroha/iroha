@@ -53,8 +53,25 @@ pub(super) fn fixture() -> (CertifiedTestChain, NativeReplaySeed, AssetId) {
 pub(super) fn fixture_with_seeds(
     seed_count: usize,
 ) -> (CertifiedTestChain, Vec<NativeReplaySeed>, AssetId) {
+    fixture_with_world(World::new(), seed_count)
+}
+
+/// [`fixture`] on a chain whose genesis selects the keyed commitment profile. Only its
+/// certified parent root binds the complete published State, so only such a chain's
+/// snapshot can be restored without replaying from signed genesis.
+pub(super) fn keyed_fixture() -> (CertifiedTestChain, NativeReplaySeed, AssetId) {
+    let mut world = World::new();
+    crate::runtime::keyed_state::install_for_test(&mut world);
+    let (chain, mut seeds, asset) = fixture_with_world(world, 1);
+    (chain, seeds.pop().unwrap(), asset)
+}
+
+fn fixture_with_world(
+    world: World,
+    seed_count: usize,
+) -> (CertifiedTestChain, Vec<NativeReplaySeed>, AssetId) {
     assert!(seed_count > 0);
-    let mut config = TestChainConfig::new(World::new(), 1_000);
+    let mut config = TestChainConfig::new(world, 1_000);
     config.clock_bootstrap_in_genesis = true;
     let genesis_account = AccountId::new(config.genesis_key.public_key().clone());
     let domain =
@@ -371,6 +388,41 @@ fn replay_preserves_original_target_and_expired_deadline() {
             completed.into_for(&newer),
             Err(IsolatedReplayError::Identity(_))
         ));
+    });
+}
+
+#[test]
+fn isolated_replay_respects_a_boundary_learned_before_or_during_reconstruction() {
+    run(|| {
+        let (chain, seed, _) = fixture();
+        let target = native(&chain, 2);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut replay = seed.begin(&target, deadline).unwrap();
+        let boundary = crate::state::upgrade_checkpoint::UpgradeCheckpointV1 {
+            height: 2,
+            block_hash: chain
+                .kura()
+                .get_durable_block_hash(NonZeroUsize::new(2).unwrap())
+                .unwrap(),
+        };
+        chain.kura().record_history_boundary(&boundary).unwrap();
+        let files = inventory(&chain.kura().store_root());
+        assert!(matches!(
+            replay.advance(&target, deadline, 64),
+            Err(IsolatedReplayError::BelowHistoryBoundary {
+                next: 2,
+                boundary: 2
+            })
+        ));
+        assert_eq!(replay.next, 2);
+        assert!(matches!(
+            seed.begin(&target, deadline),
+            Err(IsolatedReplayError::BelowHistoryBoundary {
+                next: 1,
+                boundary: 2
+            })
+        ));
+        assert_eq!(inventory(&chain.kura().store_root()), files);
     });
 }
 

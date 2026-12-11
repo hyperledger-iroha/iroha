@@ -82,6 +82,23 @@ APPROVED_PRIVACY_C_EXPORTS = (
 )
 KAGEMUSHA_WALLET_C_EXPORTS = (
     "connect_norito_kagemusha_wallet_revision_v1",
+    "connect_norito_kagemusha_spartan_install_v1",
+    "connect_norito_kagemusha_spartan_begin_account_v1",
+    "connect_norito_kagemusha_spartan_authorize_account_v1",
+    "connect_norito_kagemusha_spartan_prepare_v1",
+    "connect_norito_kagemusha_spartan_credit_status_v1",
+    "connect_norito_kagemusha_spartan_epoch_v1",
+    "connect_norito_kagemusha_spartan_activation_settlement_v1",
+    "connect_norito_kagemusha_spartan_prepare_ledger_load_v1",
+    "connect_norito_kagemusha_spartan_unload_settlement_v1",
+    "connect_norito_kagemusha_spartan_issue_open_request_v1",
+    "connect_norito_kagemusha_spartan_install_blacklist_v1",
+    "connect_norito_kagemusha_spartan_confirm_v1",
+    "connect_norito_kagemusha_spartan_time_v1",
+    "connect_norito_kagemusha_spartan_execute_v1",
+    "connect_norito_kagemusha_spartan_output_v1",
+    "connect_norito_kagemusha_spartan_verify_payment_v1",
+    "connect_norito_kagemusha_spartan_discard_v1",
     "connect_norito_kagemusha_wallet_open_begin_v1",
     "connect_norito_kagemusha_wallet_open_finish_v1",
     "connect_norito_kagemusha_wallet_open_cancel_v1",
@@ -100,6 +117,14 @@ KAGEMUSHA_WALLET_C_EXPORTS = (
     "connect_norito_kagemusha_wallet_snapshot_v1",
     "connect_norito_kagemusha_wallet_review_v1",
     "connect_norito_kagemusha_wallet_execute_reviewed_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_status_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_prepare_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_resume_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_execute_reviewed_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_instruction_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_attempt_outcome_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_ingest_finality_v1",
+    "connect_norito_kagemusha_wallet_suffix_unload_signed_wire_v1",
     "connect_norito_kagemusha_wallet_discard_review_v1",
     "connect_norito_kagemusha_wallet_installation_begin_v1",
     "connect_norito_kagemusha_wallet_installation_register_v1",
@@ -113,6 +138,22 @@ KAGEMUSHA_WALLET_C_EXPORTS = (
 )
 KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_revision",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_install",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccount",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccount",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_prepare",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_creditStatus",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_epoch",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_activationSettlement",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_unloadSettlement",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_issueOpenRequest",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_installBlacklist",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_confirm",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_time",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_execute",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_output",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_verifyPayment",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_discard",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBegin",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinish",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openCancel",
@@ -133,6 +174,14 @@ KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletObservationNativeV1_observe",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_review",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_executeReviewed",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_suffixUnloadStatus",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_suffixUnloadPrepare",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_suffixUnloadResume",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_executeReviewedSuffixUnload",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_suffixUnloadInstruction",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_suffixUnloadAttemptOutcome",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_suffixUnloadIngestFinality",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_suffixUnloadSignedWire",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_discardReview",
 )
 KAGEMUSHA_LOAD_ORIGINAL_JNI_EXPORTS = (
@@ -152,6 +201,7 @@ RETIRED_KAGEMUSHA_EXPORT_PREFIXES = (
     "Java_org_hyperledger_iroha_sdk_offline_Kagemusha",
     "Java_org_hyperledger_iroha_sdk_offline_probe_Kagemusha",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_Kagemusha",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_",
     "Java_org_hyperledger_iroha_sdk_offline_probe_Pixel6TestnetDiagnosticSelectionJniV1_",
 )
 STALE_PRIVACY_ABI_MARKER_RE = re.compile(
@@ -210,6 +260,15 @@ PRIVACY_BRIDGE_JNI_EXPORTS = tuple(
     )
 )
 
+# Typed instruction bodies in an explicit Norito layout (C# and Kotlin dense envelopes).
+INSTRUCTION_LAYOUT_C_EXPORTS = ("connect_norito_transcode_instruction_v1",)
+INSTRUCTION_LAYOUT_JNI_EXPORTS = (
+    "Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeBridgeAbiVersion",
+    "Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeTranscodeInstruction",
+)
+# Superseded by the explicit-layout `connect_norito_decode_signed_transaction_json_v1`.
+RETIRED_TRANSACTION_LAYOUT_C_EXPORTS = ("connect_norito_decode_signed_transaction_json",)
+
 ZK_X509_TRANSACTION_C_EXPORTS = (
     "connect_norito_zk_x509_transaction_prepare_v1",
     "connect_norito_zk_x509_transaction_projection_v1",
@@ -227,6 +286,8 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         *KAGEMUSHA_WALLET_JNI_EXPORTS,
         *KAGEMUSHA_LOAD_ORIGINAL_JNI_EXPORTS,
         *PRIVACY_BRIDGE_JNI_EXPORTS,
+        *INSTRUCTION_LAYOUT_C_EXPORTS,
+        *INSTRUCTION_LAYOUT_JNI_EXPORTS,
         "connect_norito_bridge_abi_version",
         "connect_norito_domain_id_validate_v1",
         "connect_norito_name_validate_v1",
@@ -243,10 +304,12 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "connect_norito_private_settlement_committee_proof_response_verify_v1",
         "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
         "connect_norito_private_settlement_audit_approval_response_verify_v1",
+        "connect_norito_private_settlement_audit_approval_signature_domain_v1",
         "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeBridgeAbiVersion",
         "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyCommitteeProofResponseV1",
         "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyAuditorCapsuleResponseWithRequestV1",
         "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyAuditApprovalResponseV1",
+        "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeAuditApprovalSignatureDomainMatchesV1",
         "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json",
     ),
     "csharp": (
@@ -259,6 +322,7 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "connect_norito_confidential_owner_tag_derive_v3",
         "connect_norito_confidential_note_commitment_derive_v3",
         "connect_norito_confidential_merkle_path_derive_v3",
+        *INSTRUCTION_LAYOUT_C_EXPORTS,
         "connect_norito_bridge_abi_version",
         "connect_norito_domain_id_validate_v1",
         "connect_norito_name_validate_v1",
@@ -271,6 +335,7 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "connect_norito_private_settlement_committee_proof_response_verify_v1",
         "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
         "connect_norito_private_settlement_audit_approval_response_verify_v1",
+        "connect_norito_private_settlement_audit_approval_signature_domain_v1",
         "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json",
         *APPROVED_PRIVACY_C_EXPORTS,
     ),
@@ -322,9 +387,11 @@ RETIRED_PROTOCOL_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         *RETIRED_FIRST_DEVICE_AUTH_JNI_EXPORTS,
         *RETIRED_TIMED_OVN_C_EXPORTS,
         *RETIRED_TIMED_OVN_JNI_EXPORTS,
+        *RETIRED_TRANSACTION_LAYOUT_C_EXPORTS,
     ),
     "csharp": (
         *RETIRED_TIMED_OVN_C_EXPORTS,
+        *RETIRED_TRANSACTION_LAYOUT_C_EXPORTS,
         "connect_norito_validation_fee_hijiri_quote_request_v1",
         "connect_norito_validation_fee_hijiri_quote_response_verify_v1",
         "connect_norito_kagemusha_device_response_authenticator_v1_verify",

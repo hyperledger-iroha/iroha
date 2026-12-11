@@ -46,8 +46,14 @@ from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 
-MAX_CYCLES = 1_000_000
+# The default `abi-v1` target is the frozen baseline engine of the installed baseline selection:
+# a 49-byte header with a logical vector length after the mode byte.
 HEADER_SIZE = 49
+HEADER_VECTOR_LENGTH_OFFSET = 7
+HEADER_BUDGET_OFFSET = 8
+HEADER_ABI_VERSION_OFFSET = 16
+# Every baseline artifact carries the compiler's default cycle limit, ZK or not.
+BASELINE_MAX_CYCLES = 1_000_000
 ZK_MODE_BIT = 0x01
 VECTOR_MODE_BIT = 0x02
 KNOWN_CONTRACT_MODE_BITS = ZK_MODE_BIT | VECTOR_MODE_BIT
@@ -607,18 +613,21 @@ def validate_artifact(path: Path, mode: str, expected_abi_hash: bytes) -> None:
         raise GoldenError(f"{path} is not an IVM artifact")
     if artifact[4:6] != b"\x01\x01":
         raise GoldenError(f"{path} does not use canonical IVM 1.1")
-    if artifact[16] != 1:
+    if artifact[HEADER_ABI_VERSION_OFFSET] != 1:
         raise GoldenError(f"{path} does not use ABI v1")
-    if len(expected_abi_hash) != 32 or artifact[17:HEADER_SIZE] != expected_abi_hash:
+    abi_hash = artifact[HEADER_ABI_VERSION_OFFSET + 1 : HEADER_SIZE]
+    if len(expected_abi_hash) != 32 or abi_hash != expected_abi_hash:
         raise GoldenError(f"{path} does not authenticate the compiler ABI hash")
-    if struct.unpack_from("<Q", artifact, 8)[0] != MAX_CYCLES:
-        raise GoldenError(f"{path} does not embed the {MAX_CYCLES}-cycle ceiling")
     header_mode = artifact[6]
     if header_mode & ~KNOWN_CONTRACT_MODE_BITS:
         raise GoldenError(f"{path} contains unknown execution-mode bits")
-    if artifact[7] != 0:
-        raise GoldenError(f"{path} contains a noncanonical vector-length override")
     is_zk = bool(header_mode & ZK_MODE_BIT)
+    if artifact[HEADER_VECTOR_LENGTH_OFFSET] != 0:
+        raise GoldenError(f"{path} must leave the logical vector length at the runtime default")
+    # Every baseline header declares the compiler's default cycle limit.
+    max_cycles = struct.unpack_from("<Q", artifact, HEADER_BUDGET_OFFSET)[0]
+    if max_cycles != BASELINE_MAX_CYCLES:
+        raise GoldenError(f"{path} must declare the {BASELINE_MAX_CYCLES}-cycle limit")
     if is_zk != (mode == "zk"):
         raise GoldenError(f"{path} has the wrong ZK execution bit for mode {mode}")
     if artifact[HEADER_SIZE : HEADER_SIZE + 4] != b"CNTR":
@@ -862,8 +871,6 @@ def build_command(
         "release",
         "--target-dir",
         str(stage),
-        "--max-cycles",
-        str(MAX_CYCLES),
     ]
     if mode == "zk":
         command.append("--zk")

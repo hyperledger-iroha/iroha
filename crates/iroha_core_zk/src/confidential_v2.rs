@@ -1,9 +1,39 @@
 //! Shared confidential note, tree, and verifier-key primitives.
 //!
 //! Wallet applications construct proofs through
-//! [`super::confidential::ConfidentialProver`], which owns secret inputs and
+//! [`crate::confidential::ConfidentialProver`], which owns secret inputs and
 //! selects the canonical relation and key. Circuit-specific proof builders are
 //! restricted to this ZK module so callers cannot bypass that workflow.
+//!
+//! Transfer proof builders remain private for both tree and caller-supplied paths.
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_transfer_proof_v2;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_transfer_proof_v2_with_paths;
+//! ```
+//!
+//! Full-unshield proof builders use the same visibility for both path sources.
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v2;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v2_with_paths;
+//! ```
+//!
+//! The V3 unshield builders also require the public prover workflow.
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v3;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v3_with_paths;
+//! ```
 
 use blake3::Hasher as Blake3Hasher;
 use ff::{Field as _, PrimeField as _};
@@ -30,15 +60,16 @@ pub const CONFIDENTIAL_TRANSFER_V2_IPA_K: u32 = 13;
 pub const CONFIDENTIAL_UNSHIELD_V2_IPA_K: u32 = 13;
 /// IPA domain exponent for confidential unshield V3.
 pub const CONFIDENTIAL_UNSHIELD_V3_IPA_K: u32 = 13;
-/// Reviewed digest of the canonical full-unshield verifier key.
+/// Reviewed digest of the canonical full-unshield verifier key, under the PLONK-IPA V1
+/// normalized lookup and permutation degree rules (`specs/plonk_ipa_v1.md`).
 pub const CONFIDENTIAL_UNSHIELD_V2_VK_DIGEST_V1: [u8; 32] = [
-    0x29, 0xb9, 0xab, 0xd2, 0x7a, 0x25, 0xf2, 0x90, 0xac, 0xa4, 0x7d, 0x25, 0x52, 0x3a, 0x7a, 0x16,
-    0x85, 0x1f, 0xda, 0xde, 0x9b, 0x49, 0x5e, 0xc4, 0xe8, 0x2f, 0x54, 0x6e, 0x28, 0x18, 0xf8, 0x0d,
+    0xc9, 0xcb, 0x16, 0x35, 0x3e, 0x99, 0xf2, 0x7f, 0xa5, 0xa9, 0xfa, 0x77, 0x3c, 0x60, 0xb2, 0x9a,
+    0x3c, 0xc6, 0x5f, 0x50, 0xe8, 0x86, 0xaa, 0xc5, 0xfd, 0x74, 0x58, 0x13, 0xaf, 0xf2, 0x9c, 0xff,
 ];
-/// Reviewed digest of the canonical change-unshield verifier key.
+/// Reviewed digest of the canonical change-unshield verifier key, under the same rules.
 pub const CONFIDENTIAL_UNSHIELD_V3_VK_DIGEST_V1: [u8; 32] = [
-    0x11, 0x2e, 0xff, 0x63, 0x4e, 0xc4, 0x22, 0x71, 0x5a, 0xcf, 0x9c, 0x81, 0x0f, 0x33, 0xab, 0xda,
-    0x93, 0xdc, 0x9f, 0x0d, 0x67, 0xb0, 0x5c, 0xec, 0xb4, 0x39, 0x93, 0x61, 0xe4, 0x7f, 0x60, 0xe3,
+    0x61, 0x30, 0xae, 0x01, 0x2f, 0xd1, 0x50, 0x59, 0x66, 0xef, 0x4d, 0xba, 0x88, 0xf2, 0xea, 0x1b,
+    0x8b, 0xc9, 0x4f, 0xa1, 0x31, 0x16, 0xb8, 0xa1, 0x33, 0xbf, 0x58, 0x12, 0x5b, 0xbe, 0xde, 0xe9,
 ];
 /// Fixed depth of the confidential commitment tree.
 pub const CONFIDENTIAL_TREE_DEPTH_V2: usize = 16;
@@ -1219,7 +1250,25 @@ fn validate_confidential_tree_len_v3(commitments: &[[u8; 32]]) -> Result<(), Str
     Ok(())
 }
 fn merkle_parent_v3(left: Scalar, right: Scalar) -> Scalar {
+    #[cfg(test)]
+    CONFIDENTIAL_MERKLE_PARENT_HASH_CALLS_V3.with(|calls| {
+        calls.set(calls.get().saturating_add(1));
+    });
     confidential_poseidon_hash_v3(CONFIDENTIAL_POSEIDON_MERKLE_NODE_DOMAIN_V3, &[left, right])
+}
+#[cfg(test)]
+std::thread_local! {
+    #[cfg(test)]
+    static CONFIDENTIAL_MERKLE_PARENT_HASH_CALLS_V3: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn reset_confidential_merkle_parent_hash_calls_v3() {
+    CONFIDENTIAL_MERKLE_PARENT_HASH_CALLS_V3.with(|calls| calls.set(0));
+}
+#[cfg(test)]
+fn confidential_merkle_parent_hash_calls_v3() -> usize {
+    CONFIDENTIAL_MERKLE_PARENT_HASH_CALLS_V3.with(std::cell::Cell::get)
 }
 fn confidential_empty_subtree_roots_v3() -> [Scalar; CONFIDENTIAL_TREE_DEPTH_V2 + 1] {
     static ROOTS: std::sync::OnceLock<[Scalar; CONFIDENTIAL_TREE_DEPTH_V2 + 1]> =
@@ -1299,14 +1348,104 @@ fn confidential_subtree_root_v3(
 }
 /// Compute the fixed-tree root using V3 leaf and internal-node domains.
 ///
+/// The result is the last root of [`compute_confidential_prefix_roots_v2`] (the
+/// canonical empty root for no commitments), computed in linear time: every
+/// commitment but the last only updates the incremental frontier, and the last
+/// one is appended across every level to produce the root.
+///
 /// # Errors
 ///
 /// Returns an error if the commitment prefix exceeds the fixed tree capacity,
 /// contains a zero or noncanonical commitment, or its incremental frontier
 /// cannot be constructed.
 pub fn compute_confidential_root_v3(commitments: &[[u8; 32]]) -> Result<[u8; 32], String> {
-    let roots = compute_confidential_prefix_roots_v3(commitments)?;
-    Ok(roots.last().copied().unwrap_or_else(poseidon_empty_root_v2))
+    validate_confidential_tree_len_v3(commitments)?;
+    let Some((last, earlier)) = commitments.split_last() else {
+        return Ok(poseidon_empty_root_v2());
+    };
+    let empty_roots = confidential_empty_subtree_roots_v3();
+    let mut frontier = [None; CONFIDENTIAL_TREE_DEPTH_V2];
+    for (leaf_index, commitment) in earlier.iter().copied().enumerate() {
+        let node = confidential_commitment_leaf_v3(commitment, leaf_index)?;
+        push_confidential_tree_leaf_v3(leaf_index, node, &mut frontier)?;
+    }
+    let last_index = earlier.len();
+    let node = confidential_commitment_leaf_v3(*last, last_index)?;
+    let root = append_confidential_tree_leaf_v3(last_index, node, &mut frontier, &empty_roots)?;
+    Ok(scalar_to_repr_bytes(root))
+}
+/// Fold one leaf into the incremental frontier without computing its prefix root.
+///
+/// This makes exactly the frontier updates and frontier check of
+/// `append_confidential_tree_leaf_v3` at the same position: while the leaf's
+/// subtree is a right child it merges with the stored left sibling and clears
+/// that slot, then stores the subtree at the first level where it is a left
+/// child. The hashes above that level only produce the prefix root, which the
+/// append returns and this fold omits.
+fn push_confidential_tree_leaf_v3(
+    mut position: usize,
+    mut node: Scalar,
+    frontier: &mut [Option<Scalar>; CONFIDENTIAL_TREE_DEPTH_V2],
+) -> Result<(), String> {
+    for (level, slot) in frontier.iter_mut().enumerate() {
+        if position & 1 == 0 {
+            *slot = Some(node);
+            return Ok(());
+        }
+        let left = slot
+            .take()
+            .ok_or_else(|| format!("missing confidential tree frontier at level {level}"))?;
+        node = merkle_parent_v3(left, node);
+        position >>= 1;
+    }
+    Ok(())
+}
+/// Compute the canonical root after each requested non-empty commitment prefix.
+///
+/// `prefix_lengths` must be strictly increasing and within the commitment
+/// count. Entry `i` of the result is entry `prefix_lengths[i] - 1` of
+/// [`compute_confidential_prefix_roots_v2`]. Every commitment is validated and
+/// folded into the incremental frontier once, and only a requested prefix walks
+/// every level to produce its root, so the work is linear in the commitment
+/// count plus the fixed depth per requested root.
+///
+/// # Errors
+///
+/// Returns an error if the commitment prefix exceeds the fixed tree capacity,
+/// the requested lengths are not strictly increasing within the commitment
+/// count, or any commitment (requested or not) is zero or noncanonical.
+/// Capacity and commitment errors are those of
+/// [`compute_confidential_prefix_roots_v2`].
+pub fn compute_confidential_prefix_roots_at_v2(
+    commitments: &[[u8; 32]],
+    prefix_lengths: &[usize],
+) -> Result<Vec<[u8; 32]>, String> {
+    validate_confidential_tree_len_v3(commitments)?;
+    let mut previous = 0;
+    for &length in prefix_lengths {
+        if length <= previous || length > commitments.len() {
+            return Err(format!(
+                "confidential prefix lengths must be strictly increasing within 1..={}",
+                commitments.len()
+            ));
+        }
+        previous = length;
+    }
+    let empty_roots = confidential_empty_subtree_roots_v3();
+    let mut frontier = [None; CONFIDENTIAL_TREE_DEPTH_V2];
+    let mut requested = prefix_lengths.iter().copied().peekable();
+    let mut roots = Vec::with_capacity(prefix_lengths.len());
+    for (leaf_index, commitment) in commitments.iter().copied().enumerate() {
+        let node = confidential_commitment_leaf_v3(commitment, leaf_index)?;
+        if requested.next_if_eq(&(leaf_index + 1)).is_some() {
+            let root =
+                append_confidential_tree_leaf_v3(leaf_index, node, &mut frontier, &empty_roots)?;
+            roots.push(scalar_to_repr_bytes(root));
+        } else {
+            push_confidential_tree_leaf_v3(leaf_index, node, &mut frontier)?;
+        }
+    }
+    Ok(roots)
 }
 fn append_confidential_tree_leaf_v3(
     mut position: usize,
@@ -2429,11 +2568,6 @@ pub(super) struct ConfidentialProofContext<'a> {
 /// Build a confidential transfer proof, deriving input paths from the tree.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_transfer_proof_v2;
-/// ```
 pub(super) fn build_confidential_transfer_proof_v2(
     context: ConfidentialProofContext<'_>,
     tree_commitments: &[[u8; 32]],
@@ -2543,11 +2677,6 @@ fn normalize_confidential_transfer_paths_v3(
 /// An absent second input is padded internally and needs no caller-supplied path.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_transfer_proof_v2_with_paths;
-/// ```
 pub(super) fn build_confidential_transfer_proof_v2_with_paths(
     context: ConfidentialProofContext<'_>,
     input_paths: &[ConfidentialMerklePathV2],
@@ -2717,11 +2846,6 @@ fn build_confidential_unshield_proof_v2_resolved_paths(
 /// Build a full confidential unshield proof from an in-memory tree.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v2;
-/// ```
 pub(super) fn build_confidential_unshield_proof_v2(
     context: ConfidentialProofContext<'_>,
     tree_commitments: &[[u8; 32]],
@@ -2829,11 +2953,6 @@ fn normalize_confidential_unshield_full_paths_v3(
 /// invented and no change-preserving circuit is selected.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v2_with_paths;
-/// ```
 pub(super) fn build_confidential_unshield_proof_v2_with_paths(
     context: ConfidentialProofContext<'_>,
     input_paths: &[ConfidentialMerklePathV2],
@@ -3092,11 +3211,6 @@ fn build_confidential_unshield_proof_v3_resolved_paths(
 /// Build a terminal-full or change-preserving V3 unshield proof, deriving input paths.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v3;
-/// ```
 pub(super) fn build_confidential_unshield_proof_v3(
     context: ConfidentialProofContext<'_>,
     tree_commitments: &[[u8; 32]],
@@ -3211,11 +3325,6 @@ fn normalize_confidential_unshield_change_paths_v4(
 /// An absent second input is padded internally and needs no caller-supplied path.
 ///
 /// Wallet callers use [`super::confidential::ConfidentialProver`].
-/// This circuit-specific entrypoint is internal:
-///
-/// ```compile_fail,E0603
-/// use iroha_core_zk::confidential_v2::build_confidential_unshield_proof_v3_with_paths;
-/// ```
 pub(super) fn build_confidential_unshield_proof_v3_with_paths(
     context: ConfidentialProofContext<'_>,
     input_paths: &[ConfidentialMerklePathV2],

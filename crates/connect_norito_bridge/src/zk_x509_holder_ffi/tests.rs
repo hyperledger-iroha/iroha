@@ -16,7 +16,7 @@ fn statement() -> IrohaZkX509StarkP256StatementV1 {
     let row = bundle
         .rows
         .into_iter()
-        .find(|row| row.protocol_id == PrivacyProtocolIdV1::IrohaZkX509StarkP256V1)
+        .find(|row| row.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1)
         .expect("X509 row");
     let PrivacyStatementV1::IrohaZkX509StarkP256V1(statement) =
         norito::decode_canonical(&row.statement_norito).expect("statement")
@@ -165,12 +165,17 @@ fn canonical_input_admission_and_failure_outputs_are_bounded() {
     through_c(&changed, NON_CANONICAL);
     let bundle = privacy_exact12_fixture_bundle_v1().unwrap();
     for row in bundle.rows {
-        if row.protocol_id != PrivacyProtocolIdV1::IrohaZkX509StarkP256V1 {
+        if row.protocol_id != PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 {
             through_c(&row.statement_norito, WRONG_PROTOCOL);
         }
     }
     // A correctly encoded different root schema cannot enter the statement path.
     through_c(&norito::encode_canonical(&42_u64).unwrap(), NON_CANONICAL);
+    let runtime = norito::encode_canonical(&PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(
+        statement(),
+    ))
+    .unwrap();
+    through_c(&runtime, NON_CANONICAL);
 }
 
 #[test]

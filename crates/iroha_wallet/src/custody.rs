@@ -9,7 +9,7 @@ use iroha::{
         account::{AccountId, address::ChainDiscriminantGuard},
     },
 };
-use iroha_crypto::{ExposedPrivateKey, KeyPair, PrivateKey, PublicKey};
+use iroha_crypto::{ExposedPrivateKey, KeyPair, MAX_PRIVATE_KEY_FILE_BYTES, PrivateKey, PublicKey};
 use iroha_fs::PublishMode;
 use iroha_model_base::chain::ChainId;
 use norito::json;
@@ -22,7 +22,6 @@ use url::Url;
 use zeroize::Zeroizing;
 
 const TAIRA_CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
-const MAX_KEY_BYTES: usize = 4096;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_INFO_BYTES: usize = 8192;
 const MAX_WALLETS: usize = 1024;
@@ -300,7 +299,7 @@ impl WalletStore {
     ) -> Result<WalletInfo> {
         validate_name(name)?;
         network.validate()?;
-        let bytes = read_external(&absolute_input(path)?, MAX_KEY_BYTES, true)?;
+        let bytes = read_external(&absolute_input(path)?, MAX_PRIVATE_KEY_FILE_BYTES, true)?;
         let key = parse_key(&bytes)?;
         self.install(name, network, &key)
     }
@@ -581,7 +580,7 @@ fn resolve_import_sources(table: &mut toml::Table, path: &Path) -> Result<()> {
         let file = value
             .as_str()
             .ok_or_else(|| eyre!("private key file must be a path"))?;
-        let bytes = read_external(&relative(file)?, MAX_KEY_BYTES, true)?;
+        let bytes = read_external(&relative(file)?, MAX_PRIVATE_KEY_FILE_BYTES, true)?;
         let key = parse_key(&bytes)?;
         account.insert(
             "private_key".to_owned(),

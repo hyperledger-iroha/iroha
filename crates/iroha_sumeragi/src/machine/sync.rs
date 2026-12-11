@@ -636,14 +636,11 @@ impl Core {
             .collect()
     }
 
-    /// `on_body` (§6.9 rule 6): only wanted custody of the exact independently selected
-    /// full authority and original pool (SR20); a held body is never replaced. Then the
-    /// `pending_apply` flush (with its parent-link check) and whatever waited for the body.
-    pub(super) fn on_body(&mut self, block: AvailableBody) {
+    /// Hash of a completed body that the current want, height authority and pool accept.
+    /// The driver uses this same check when a completion is already queued for Core.
+    pub fn wanted_body_hash(&self, block: &AvailableBody) -> Option<Hash32> {
         let bh = block.hash(&*self.crypto);
-        let Some(want) = self.wants.get(&bh) else {
-            return;
-        };
+        let want = self.wants.get(&bh)?;
         if block.header().height != want.height
             || !block.admitted_to(&self.body_budget)
             || block.source().instance() != self.instance
@@ -651,8 +648,17 @@ impl Core {
                 .config(want.height)
                 .is_none_or(|config| block.source().config() != config)
         {
-            return;
+            return None;
         }
+        Some(bh)
+    }
+
+    /// `on_body` (§6.9 rule 6): accept the exact authenticated custody once, then flush
+    /// `pending_apply` (including its parent-link check) and resume work waiting on it.
+    pub(super) fn on_body(&mut self, block: AvailableBody) {
+        let Some(bh) = self.wanted_body_hash(&block) else {
+            return;
+        };
         self.put_body(bh, block);
         self.after_body(bh);
     }

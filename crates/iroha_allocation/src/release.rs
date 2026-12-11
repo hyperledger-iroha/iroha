@@ -277,6 +277,11 @@ impl ReleaseNotification {
         ErasedShared::ptr_eq(&self.state, &batch.notification.state)
     }
 
+    /// Whether `wait` observes this exact notification source.
+    pub(crate) fn observed_by(&self, wait: &ReleaseWait) -> bool {
+        ErasedShared::ptr_eq(&self.state, &wait.state)
+    }
+
     /// Bind a physical guard to notification after its actual release.
     /// Read guards and locks without poisoning use this form: their unwind does
     /// not turn later ordinary contention into a poisoned-writer failure.
@@ -375,6 +380,10 @@ impl ReleaseNotification {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.sequence = state.sequence.saturating_add(1);
             state.poisoned |= poisoned;
+            // Late registrations check the sequence under this same lock.
+            if state.waiters.first.is_none() && state.threads.first.is_none() {
+                return;
+            }
             (state.sequence, state.capacity_sequence.is_none())
         };
         if physical_threads {

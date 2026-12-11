@@ -9,7 +9,7 @@ final class TransactionInputValidatorTests: XCTestCase {
     }
 
     private func i105(seed: UInt8 = 1) throws -> String {
-        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: seed))
+        let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: seed), algorithm: "ed25519")
         return try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
     }
 
@@ -272,7 +272,7 @@ final class TransactionInputValidatorTests: XCTestCase {
 
     func testValidateAcceptsI105Authority() throws {
         let publicKey = try validEd25519PublicKey(seed: 0xAB)
-        let i105 = try AccountId.makeI105(publicKey: publicKey)
+        let i105 = try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519")
         let ids = try TransactionInputValidator.validate(networkId: TestNetworkIds.canonical,
                                                          authorityId: i105)
         XCTAssertEqual(ids.authorityId, i105)
@@ -280,7 +280,7 @@ final class TransactionInputValidatorTests: XCTestCase {
 
     func testValidateAcceptsSoraSentinelAuthority() throws {
         let address = try AccountAddress.fromAccount(
-            publicKey: validEd25519PublicKey(seed: 0xAD)
+            publicKey: validEd25519PublicKey(seed: 0xAD), algorithm: "ed25519"
         )
         let i105 = try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         let ids = try TransactionInputValidator.validate(networkId: TestNetworkIds.canonical,
@@ -290,10 +290,10 @@ final class TransactionInputValidatorTests: XCTestCase {
 
     func testValidatePreservesTairaAuthorityAndDestinationDiscriminants() throws {
         let authority = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xB1))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xB1), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let destination = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xB2))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xB2), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
 
         let ids = try TransactionInputValidator.validate(
@@ -313,10 +313,10 @@ final class TransactionInputValidatorTests: XCTestCase {
 
     func testTransferRejectsCrossChainAuthorityAndDestination() throws {
         let authority = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xC1))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xC1), algorithm: "ed25519")
             .toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         let destination = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xC2))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xC2), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
 
         XCTAssertThrowsError(
@@ -337,7 +337,7 @@ final class TransactionInputValidatorTests: XCTestCase {
 
     func testCanonicalNoritoAccountEncodersPreserveTairaLiteral() throws {
         let address = try AccountAddress.fromAccount(
-            publicKey: validEd25519PublicKey(seed: 0xB3)
+            publicKey: validEd25519PublicKey(seed: 0xB3), algorithm: "ed25519"
         )
         let taira = try address.toI105(
             networkPrefix: TairaTestnetProfile.i105Discriminant
@@ -364,7 +364,7 @@ final class TransactionInputValidatorTests: XCTestCase {
 
     func testValidateRejectsI105WithDomainSuffix() throws {
         let publicKey = try validEd25519PublicKey(seed: 0xAC)
-        let i105 = try AccountId.makeI105(publicKey: publicKey)
+        let i105 = try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519")
         let literal = "\(i105)@banka.dataspace"
         XCTAssertThrowsError(
             try TransactionInputValidator.validate(networkId: TestNetworkIds.canonical,

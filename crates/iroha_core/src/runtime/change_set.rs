@@ -11,6 +11,8 @@
 
 use std::collections::BTreeMap;
 
+pub(crate) mod anonymous;
+
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     isi::error::InstructionExecutionError as Error,
@@ -97,6 +99,25 @@ where
         })
         .collect();
     due.sort_by_key(|(id, record)| (record.change_set.effective_height, **id));
+    project_ordered_records(current, &due, published)
+}
+
+// The baseline owner retains its existing collection and sorting above. New callers may fund
+// their own borrowed ordered index without cloning every historical record and its payload.
+fn project_ordered_records<S>(
+    current: &RootSelectionV1,
+    due: &[(&ChangeSetId, &ChangeSetRecordV1)],
+    published: &PublishedDefinitions<'_, S>,
+) -> Result<
+    (
+        RootSelectionV1,
+        BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    ),
+    Error,
+>
+where
+    S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
+{
     let mut selection = current.clone();
     let mut added = BTreeMap::new();
     for (id, record) in due {
@@ -112,7 +133,7 @@ where
                     format!("scheduled change set {id} no longer applies: {error}").into(),
                 )
             })?;
-        check_transition_support(&record.change_set, &applied, &lookup)?;
+        check_transition_support(&record.change_set, current, &selection, &applied, &lookup)?;
         added.extend(applied.published);
         selection = applied.selection;
     }
@@ -161,8 +182,8 @@ where
         ));
     }
     if change_set.root != RootScopeV1::Universal {
-        // TODO(live_runtime_upgrades.md §11): independently rooted data spaces own their own
-        // selections; this release implements only the universal root.
+        // Preserve the installed Parliament admission contract. The separately selected
+        // child-admin handler authenticates its own root and invokes successor resolution.
         return Err(Error::InvariantViolation(
             "this release implements change sets of the universal root only".into(),
         ));
@@ -198,8 +219,97 @@ pub fn successor<S>(
 where
     S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
 {
+    successor_with_definitions(change_set, id, current, scheduled, published)
+        .map(|projection| projection.selection)
+}
+
+/// The original scheduled and target publications retained for selection-aware support.
+pub(super) struct SuccessorProjection {
+    pub(super) selection: RootSelectionV1,
+    staged: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    added: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+}
+impl SuccessorProjection {
+    pub(super) fn definitions<'a>(
+        &'a self,
+        published: &'a impl DefinitionLookup,
+    ) -> impl DefinitionLookup + 'a {
+        struct Original<'a, L> {
+            published: &'a L,
+            staged: &'a BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+            added: &'a BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+        }
+        impl<L: DefinitionLookup> DefinitionLookup for Original<'_, L> {
+            fn definition(&self, id: &DefinitionId) -> Option<&DefinitionDescriptorV1> {
+                self.added
+                    .get(id)
+                    .or_else(|| self.staged.get(id))
+                    .or_else(|| self.published.definition(id))
+            }
+        }
+        Original {
+            published,
+            staged: &self.staged,
+            added: &self.added,
+        }
+    }
+}
+
+pub(super) fn successor_with_definitions<S>(
+    change_set: &ChangeSetV1,
+    id: ChangeSetId,
+    current: &RootSelectionV1,
+    scheduled: &BTreeMap<ChangeSetId, ChangeSetRecordV1>,
+    published: &PublishedDefinitions<'_, S>,
+) -> Result<SuccessorProjection, Error>
+where
+    S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
+{
     let (meets, staged) =
         projected_selection(current, scheduled, change_set.effective_height, published)?;
+    successor_at_projection(change_set, id, current, meets, staged, published)
+}
+
+/// New owners may supply a funded borrowed index instead of cloning the scheduled table.
+/// The index must contain only due scheduled records, strictly ordered by height then identity.
+/// Completeness remains the original committed-table reader's responsibility.
+pub(super) fn successor_from_ordered_records<S>(
+    change_set: &ChangeSetV1,
+    id: ChangeSetId,
+    current: &RootSelectionV1,
+    due: &[(&ChangeSetId, &ChangeSetRecordV1)],
+    published: &PublishedDefinitions<'_, S>,
+) -> Result<RootSelectionV1, Error>
+where
+    S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
+{
+    if due.iter().any(|(_, record)| {
+        record.status != ChangeSetStatusV1::Scheduled
+            || record.change_set.effective_height >= change_set.effective_height
+    }) || due.windows(2).any(|pair| {
+        (pair[0].1.change_set.effective_height, *pair[0].0)
+            >= (pair[1].1.change_set.effective_height, *pair[1].0)
+    }) {
+        return Err(Error::InvariantViolation(
+            "scheduled record index is not canonical".into(),
+        ));
+    }
+    let (meets, staged) = project_ordered_records(current, due, published)?;
+    successor_at_projection(change_set, id, current, meets, staged, published)
+        .map(|projection| projection.selection)
+}
+
+fn successor_at_projection<S>(
+    change_set: &ChangeSetV1,
+    id: ChangeSetId,
+    current: &RootSelectionV1,
+    meets: RootSelectionV1,
+    staged: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    published: &PublishedDefinitions<'_, S>,
+) -> Result<SuccessorProjection, Error>
+where
+    S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
+{
     let lookup = Staged {
         published,
         added: &staged,
@@ -207,53 +317,131 @@ where
     let applied = change_set
         .apply(&meets, &lookup)
         .map_err(|error| Error::InvariantViolation(format!("change set {id}: {error}").into()))?;
-    check_transition_support(change_set, &applied, &lookup)?;
-    Ok(applied.selection)
+    check_transition_support(change_set, current, &meets, &applied, &lookup)?;
+    let projection = SuccessorProjection {
+        selection: applied.selection,
+        staged,
+        added: applied.published,
+    };
+    // Keep the same immutable publications in a borrowed layered lookup. No second complete
+    // descriptor map is constructed just to check the admitted successor.
+    if super::ironwood::enabled_with_definitions(
+        &meets,
+        &Staged {
+            published,
+            added: &projection.staged,
+        },
+    ) {
+        super::ironwood::validate_admitted_successor(
+            &projection.selection,
+            &projection.definitions(published),
+        )
+        .map_err(|error| Error::InvariantViolation(format!("change set {id}: {error}").into()))?;
+    }
+    Ok(projection)
 }
 
-/// Reject transitions whose effects this lifecycle engine cannot perform (§14.8).
+/// Reject transitions whose effects the lifecycle engine of this root cannot perform (§14.8).
 ///
 /// The engine installs storage: a table starts empty and a cell starts at the initial bytes its
-/// published definition declares ([`install_cells`]). Merely recognizing every successor
-/// definition does not implement a migration cutover, a storage retirement or a retained
-/// completion capability. The rule depends only on the change set, never on this release, so
-/// proposal, attestation and activation reject the same transitions on every node; whether a
-/// node's release implements the successor is decided separately, when it attests and at
-/// activation, where an unsupported node stops instead of executing.
+/// published definition declares ([`install_cells`]). It runs migrations and retires drained
+/// storage once the root has activated the kernel's lifecycle State
+/// ([`super::migration::lifecycle_installed`], judged on `committed`, the selection the root
+/// executes now), under the structural rules of [`super::migration::unsupported_transition`].
+/// It keeps no completion closure in the selection: the kernel's registry holds the closure of
+/// every registered obligation ([`super::obligations::registry`]), so retaining or releasing one
+/// by a transition stays refused.
+///
+/// The rule depends only on the change set, the selections and the published definitions, never
+/// on this release, so proposal, attestation and activation reject the same transitions on
+/// every node; whether a node's release implements the successor is decided separately, when it
+/// attests and at activation, where an unsupported node stops instead of executing.
 fn check_transition_support(
     change_set: &ChangeSetV1,
+    committed: &RootSelectionV1,
+    previous: &RootSelectionV1,
     applied: &AppliedChangeSet,
     published: &impl DefinitionLookup,
 ) -> Result<(), Error> {
-    let descriptor = |id| {
-        applied
-            .published
-            .get(id)
-            .or_else(|| published.definition(id))
-    };
-    for transition in &change_set.transitions {
-        let unsupported = match transition {
-            SelectionTransitionV1::RetireStorage(_) => Some("storage migration cutover"),
-            SelectionTransitionV1::RetainCompletion(_)
-            | SelectionTransitionV1::ReleaseCompletion(_) => {
-                Some("kernel-registered completion capabilities")
-            }
-            SelectionTransitionV1::Activate(id)
-                if matches!(descriptor(id), Some(DefinitionDescriptorV1::Migration(_))) =>
-            {
-                Some("migration execution")
-            }
-            _ => None,
-        };
-        if let Some(operation) = unsupported {
-            // TODO(§5.4): implement certified cursors, write barriers and atomic cutover before
-            // admitting transitions that require these effects.
-            return Err(Error::InvariantViolation(
-                format!("runtime transition requires unimplemented {operation}").into(),
-            ));
+    /// Published definitions with those the change set itself publishes.
+    struct WithPublished<'a, L> {
+        published: &'a L,
+        added: &'a BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    }
+    impl<L: DefinitionLookup> DefinitionLookup for WithPublished<'_, L> {
+        fn definition(&self, id: &DefinitionId) -> Option<&DefinitionDescriptorV1> {
+            self.added.get(id).or_else(|| self.published.definition(id))
         }
     }
-    Ok(())
+    super::catalog::ivm_c10::validate_transition(previous, &applied.selection)
+        .map_err(|reason| Error::InvariantViolation(reason.into()))?;
+    super::keyed_state::validate_transition_with_definitions(
+        previous,
+        &applied.selection,
+        &WithPublished {
+            published,
+            added: &applied.published,
+        },
+    )
+    .map_err(|reason| Error::InvariantViolation(reason.into()))?;
+    check_transition_support_after_keyed(change_set, committed, previous, applied, published)
+}
+
+// The same post-keyed rules serve the new typed admission owner. No encoding occurs here.
+fn check_transition_support_after_keyed(
+    change_set: &ChangeSetV1,
+    committed: &RootSelectionV1,
+    previous: &RootSelectionV1,
+    applied: &AppliedChangeSet,
+    published: &impl DefinitionLookup,
+) -> Result<(), Error> {
+    /// Published definitions with those the change set itself publishes.
+    struct WithPublished<'a, L> {
+        published: &'a L,
+        added: &'a BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    }
+    impl<L: DefinitionLookup> DefinitionLookup for WithPublished<'_, L> {
+        fn definition(&self, id: &DefinitionId) -> Option<&DefinitionDescriptorV1> {
+            self.added.get(id).or_else(|| self.published.definition(id))
+        }
+    }
+    if change_set.transitions.iter().any(|transition| {
+        matches!(
+            transition,
+            SelectionTransitionV1::RetainCompletion(_)
+                | SelectionTransitionV1::ReleaseCompletion(_)
+        )
+    }) {
+        return Err(Error::InvariantViolation(
+            "runtime transition requires unimplemented selection-level completion closures; the \
+             kernel registry holds every completion closure"
+                .into(),
+        ));
+    }
+    // The fixed Ironwood migration preserves every original row and undo byte: an identity
+    // cutover replaces storage definitions over the same physical fields and moves no row, so
+    // it needs no cursor. A superficially identical codec does not prove another invariant or
+    // migration contract; every other retirement is the retirement of a drained migration.
+    let identity_cutover = super::ironwood::supports_identity_cutover(
+        previous,
+        &applied.selection,
+        published,
+        &applied.published,
+    );
+    match super::migration::unsupported_transition(
+        change_set,
+        identity_cutover,
+        committed,
+        previous,
+        &applied.selection,
+        &WithPublished {
+            published,
+            added: &applied.published,
+        },
+    ) {
+        Some(reason) => Err(Error::InvariantViolation(reason.into())),
+        None => Ok(()),
+    }
 }
 
 /// Write the initial value of every cell `change_set` installs (§4, "Add storage"): the bytes
@@ -266,7 +454,7 @@ fn check_transition_support(
 /// # Errors
 /// The release's installer refuses the published bytes: a defect of the release, since the
 /// catalog published exactly those bytes.
-fn install_cells(
+pub(super) fn install_cells(
     wtx: &mut crate::state::WorldTransaction<'_, '_>,
     change_set: &ChangeSetV1,
     catalog: &crate::runtime::ReleaseCatalog,
@@ -408,23 +596,50 @@ pub fn activate_due(
     let live = if due.is_empty() {
         super::obligations::LiveObligations::default()
     } else {
-        super::obligations::LiveObligations::of(wtx)
+        super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms)
     };
     for (_, id) in due {
         let Some(mut record) = wtx.runtime_change_sets.get(&id).cloned() else {
             continue;
         };
+        let current = wtx.runtime_selection.get().clone();
+        let mut support_refusal = None;
         let applied = if ready(&record, id, height, now_ms, committee) {
-            let current = wtx.runtime_selection.get().clone();
             record
                 .change_set
                 .apply(&current, &PublishedDefinitions(&wtx.runtime_definitions))
                 .ok()
                 .filter(|applied| {
+                    // A permanent census cannot make a supported activation exceed its
+                    // unchanged capacity. Lapse before publishing any descriptor or cell.
+                    if let Err(reason) = super::retirement::check_publication_capacity(
+                        &*wtx,
+                        &applied.selection,
+                        &applied.published,
+                        &record.change_set.transitions,
+                    ) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
                     if let Err(reason) = check_transition_support(
                         &record.change_set,
+                        &current,
+                        &current,
                         applied,
                         &PublishedDefinitions(&wtx.runtime_definitions),
+                    ) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    // A cutover waits for its staged copy and a retirement for its drain (§5.4).
+                    if let Some(reason) = super::migration::blocked(
+                        wtx,
+                        &record.change_set,
+                        &current,
+                        &Staged {
+                            published: &PublishedDefinitions(&wtx.runtime_definitions),
+                            added: &applied.published,
+                        },
                     ) {
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
@@ -441,15 +656,148 @@ pub fn activate_due(
                     }
                     stranded.is_none()
                 })
+                .filter(|applied| {
+                    // A fully attested future release owns unknown codec semantics. Preserve
+                    // the foundation's UnsupportedRuntime stop below; never turn another
+                    // release's successful activation into a locally invented lapse.
+                    match super::attestation::release_support_with_definitions(
+                        catalog, &applied.selection,
+                        &Staged { published: &PublishedDefinitions(&wtx.runtime_definitions), added: &applied.published },
+                    ) {
+                        Ok(super::attestation::ReleaseSupport::Missing(_)) => return true,
+                        Ok(super::attestation::ReleaseSupport::Supported) => {},
+                        Err(original) => {
+                            support_refusal = Some(original);
+                            return false;
+                        }
+                    }
+                    let scoped_before = super::state_scope_permission::selected(&current);
+                    let scoped_after = super::state_scope_permission::selected(&applied.selection);
+                    if scoped_after && !super::keyed_state::selected(&applied.selection) {
+                        iroha_logger::warn!(change_set = %id, "scoped reads require keyed State");
+                        return false;
+                    }
+                    let loses_revoke = scoped_before && scoped_after
+                        && super::state_scope_permission::revocation_executable(&current)
+                        && !super::state_scope_permission::revocation_executable(&applied.selection);
+                    if (scoped_before != scoped_after || loses_revoke)
+                        && let Err(reason) = super::state_scope_permission::validate_activation_inventory(&*wtx)
+                    {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if !super::state_row_permission::selected(&current)
+                        && super::state_row_permission::selected(&applied.selection)
+                        && let Err(reason) = super::state_row_permission::validate_activation_inventory(&*wtx)
+                    {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if !super::content_publish_permission::selected(&current)
+                        && super::content_publish_permission::selected(&applied.selection)
+                        && let Err(reason) = super::content_publish_permission::validate_activation_inventory(&*wtx)
+                    {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if matches!(
+                        (
+                            super::sorafs_authority_enabled(&current),
+                            super::sorafs_authority_enabled(&applied.selection),
+                        ),
+                        (Ok(false), Ok(true))
+                    ) {
+                        if let Err(reason) = crate::smartcontracts::isi::sorafs_authority::validate_activation_inventory(&*wtx) {
+                            iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                            return false;
+                        }
+                    }
+                    if let Err(reason) = crate::kagemusha_wallet_v1::spartan::validate_cutover(&current, &applied.selection, record.change_set.effective_height)
+                        .and_then(|()| crate::kagemusha_wallet_v1::spartan::check_transition(&*wtx, &applied.selection))
+                    {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set violates the Spartan reserve binding");
+                        return false;
+                    }
+                    if let Err(reason) = super::catalog::parliament_runtime_enactment::check_transition(&*wtx, &current, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = super::deferred_consent::check_transition(&*wtx, &current, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = super::native_amx_capture::check_transition(&*wtx, &current, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = super::native_game_capture::check_transition(&*wtx, &current, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = super::retirement::check_transition(&*wtx, &current, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = super::native_escrow_capture::check_transition(&*wtx, &current, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = super::committed_policy::check_retirement(
+                        &*wtx,
+                        &current,
+                        &applied.selection,
+                    ) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = super::content_publish_permission::check_retirement(
+                        &*wtx,
+                        &current,
+                        &applied.selection,
+                    ) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    if let Err(reason) = super::content_publish_permission::check_cleanup(
+                        &*wtx,
+                        &current,
+                        &applied.selection,
+                    ) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
+                    super::ironwood::validate_cutover(
+                        &current,
+                        &applied.selection,
+                        &Staged {
+                            published: &PublishedDefinitions(&wtx.runtime_definitions),
+                            added: &applied.published,
+                        },
+                    )
+                    .is_ok()
+                })
         } else {
             None
         };
+        // An incomplete local support check does not lapse or publish the governed change.
+        if let Some(original) = support_refusal {
+            return Err(original.into_block_start(height));
+        }
         let event = if let Some(applied) = applied {
             for (definition, descriptor) in applied.published {
                 wtx.runtime_definitions.insert(definition, descriptor);
             }
+            super::committed_policy::install(wtx, &applied.selection, catalog, height)?;
             *wtx.runtime_selection.get_mut() = applied.selection;
             install_cells(wtx, &record.change_set, catalog, height)?;
+            super::retirement::record_governed_exclusions(
+                wtx,
+                &current,
+                &record.change_set,
+                height,
+                now_ms,
+            )?;
+            super::migration::activated(wtx, &record.change_set, height);
             record.status = ChangeSetStatusV1::Activated(height);
             RuntimeUpgradeEvent::Activated(RuntimeUpgradeActivated {
                 id,
@@ -465,7 +813,13 @@ pub fn activate_due(
     }
     super::containment::resolve_taken_over(wtx, height, &holding);
     let selection = wtx.runtime_selection.get();
-    if let Some(definition) = catalog.unsupported(selection) {
+    let support = super::attestation::release_support_with_definitions(
+        catalog,
+        selection,
+        &PublishedDefinitions(&wtx.runtime_definitions),
+    )
+    .map_err(|original| original.into_block_start(height))?;
+    if let super::attestation::ReleaseSupport::Missing(definition) = support {
         let named = selection.id().map_or_else(
             |error| format!("whose identity cannot be encoded ({error})"),
             |id| id.to_string(),
@@ -480,7 +834,107 @@ pub fn activate_due(
             },
         );
     }
+    // This is local release support, like the unsupported-definition stop above:
+    // it never rewrites a governed activation into a different ledger result.
+    let block = wtx.parameters.get().block();
+    super::lifecycle_support::selected_output_support(
+        wtx.runtime_selection.get(),
+        block.execution_output(),
+        block.fastpq_source(),
+    )
+    .map_err(
+        |reason| crate::state::StateStorageAdmissionError::UnsupportedRuntime { height, reason },
+    )?;
+    super::retirement::record_block(wtx, height, now_ms)?;
     Ok(())
+}
+
+/// Explain a readiness, transition or inventory refusal during the two-step keyed State rehearsal.
+/// The report uses the outcome recorded by [`activate_due`] in its disposable overlay. A newer
+/// policy may lapse a change for a reason outside these diagnostics.
+pub fn lapse_reason(
+    wtx: &crate::state::WorldTransaction<'_, '_>,
+    id: ChangeSetId,
+    height: u64,
+    now_ms: u64,
+    committee: &[PublicKey],
+) -> Option<String> {
+    let Some(record) = wtx.runtime_change_sets.get(&id) else {
+        return Some("the change set is not recorded".into());
+    };
+    if record.status != ChangeSetStatusV1::Scheduled {
+        return Some("the change set is not scheduled".into());
+    }
+    if record.change_set.effective_height != height {
+        return Some(format!(
+            "its effective height {} is not {height}",
+            record.change_set.effective_height
+        ));
+    }
+    if !record.notice_elapsed(now_ms) {
+        return Some("its notice has not elapsed in committed time".into());
+    }
+    if !committee_supports(committee, &record.attestations, id, height) {
+        return Some("not every committee member attested for this committee".into());
+    }
+    let current = wtx.runtime_selection.get().clone();
+    let published = PublishedDefinitions(&wtx.runtime_definitions);
+    let applied = match record.change_set.apply(&current, &published) {
+        Ok(applied) => applied,
+        Err(error) => return Some(format!("it no longer applies: {error}")),
+    };
+    if let Err(reason) = super::retirement::check_publication_capacity(
+        wtx,
+        &applied.selection,
+        &applied.published,
+        &record.change_set.transitions,
+    ) {
+        return Some(reason.to_string());
+    }
+    if let Err(reason) =
+        check_transition_support(&record.change_set, &current, &current, &applied, &published)
+    {
+        return Some(reason.to_string());
+    }
+    let staged = Staged {
+        published: &published,
+        added: &applied.published,
+    };
+    if let Some(reason) = super::migration::blocked(wtx, &record.change_set, &current, &staged) {
+        return Some(reason);
+    }
+    let live = super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms);
+    if let Some(reason) =
+        super::obligations::stranded(&current, &applied.selection, &published, &live)
+    {
+        return Some(reason);
+    }
+    let catalog = super::release_catalog().ok()?;
+    match super::attestation::release_support_with_definitions(catalog, &applied.selection, &staged)
+    {
+        Ok(super::attestation::ReleaseSupport::Supported) => {}
+        // Unsupported selection and interrupted support checks stop the node. The actual
+        // activation reports that stop without converting it into a ledger lapse.
+        Ok(super::attestation::ReleaseSupport::Missing(_)) | Err(_) => return None,
+    }
+    if !super::state_row_permission::selected(&current)
+        && super::state_row_permission::selected(&applied.selection)
+        && let Err(reason) = super::state_row_permission::validate_activation_inventory(wtx)
+    {
+        return Some(reason);
+    }
+    if matches!(
+        (
+            super::sorafs_authority_enabled(&current),
+            super::sorafs_authority_enabled(&applied.selection),
+        ),
+        (Ok(false), Ok(true))
+    ) && let Err(reason) =
+        crate::smartcontracts::isi::sorafs_authority::validate_activation_inventory(wtx)
+    {
+        return Some(reason);
+    }
+    super::ironwood::validate_cutover(&current, &applied.selection, &staged).err()
 }
 
 #[cfg(test)]
@@ -572,7 +1026,7 @@ pub fn check_provenance(
 }
 
 /// Committed time of the executing block, in milliseconds.
-pub(super) fn block_ms(state_transaction: &crate::state::StateTransaction<'_, '_>) -> u64 {
+pub(crate) fn block_ms(state_transaction: &crate::state::StateTransaction<'_, '_>) -> u64 {
     u64::try_from(state_transaction._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX)
 }
 

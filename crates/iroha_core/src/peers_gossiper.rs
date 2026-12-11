@@ -1023,8 +1023,8 @@ fn process_trust_records(
             Ok(iroha_crypto::Algorithm::Ed25519) => {
                 iroha_crypto::ed25519_parse_signature(&signature).ok()
             }
-            Ok(iroha_crypto::Algorithm::MlDsa) => {
-                iroha_crypto::mldsa65_parse_signature(&signature).ok()
+            Ok(suite @ (iroha_crypto::Algorithm::MlDsa | iroha_crypto::Algorithm::MlDsa87)) => {
+                iroha_crypto::mldsa_parse_signature(suite, &signature).ok()
             }
             _ => Signature::try_from_bytes(&signature).ok(),
         };
@@ -1174,8 +1174,7 @@ impl<'a> DeserializePayload<'a> for PeersGossip {
         Self::try_deserialize(archived).expect("PeersGossip decode")
     }
     fn try_deserialize(archived: &'a ncore::Archived<Self>) -> Result<Self, ncore::Error> {
-        let ptr = core::ptr::from_ref(archived).cast::<u8>();
-        let bytes = ncore::payload_slice_from_ptr(ptr)?;
+        let bytes = ncore::payload_slice(archived)?;
         if let Ok((wire, consumed)) = ncore::decode_field_canonical::<PeersGossipWire>(bytes)
             && consumed == bytes.len()
         {

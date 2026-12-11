@@ -1713,38 +1713,39 @@ fn canonical_bundle_file_decoders_restore_ambient_norito_state() {
     assert_ne!(alternate_semantic, semantic_bytes);
     let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
     let ambient_payload = b"ambient Musubi bundle payload";
-    let _ambient_payload = norito::core::PayloadCtxGuard::enter(ambient_payload);
-    let flags_before = norito::core::effective_decode_flags();
-    let payload_context_before = norito::core::payload_ctx();
-    let ambient_probe = vec!["first".to_owned(), "second".to_owned()];
-    let mut encoding_before = Vec::new();
-    norito::core::serialize_to_buffer(&ambient_probe, &mut encoding_before)
-        .expect("encode bare ambient probe");
-    assert_eq!(
-        MusubiArtifactDescriptorV1::decode_canonical_bundle_file(&descriptor_bytes)
-            .expect("decode canonical descriptor under alternate ambient state"),
-        descriptor
-    );
-    assert_eq!(
-        MusubiSemanticReleaseManifestV1::decode_canonical_bundle_file(&semantic_bytes)
-            .expect("decode canonical semantic release under alternate ambient state"),
-        semantic
-    );
-    assert_eq!(
-        MusubiVerificationLockV1::decode_canonical_bundle_file(&lock_bytes)
-            .expect("decode canonical verification lock under alternate ambient state"),
-        lock
-    );
-    assert!(
-        MusubiSemanticReleaseManifestV1::decode_canonical_bundle_file(&alternate_semantic).is_err(),
-        "the caller's alternate flags must not make alternate-layout bytes canonical"
-    );
-    assert_eq!(norito::core::effective_decode_flags(), flags_before);
-    assert_eq!(norito::core::payload_ctx(), payload_context_before);
-    let mut encoding_after = Vec::new();
-    norito::core::serialize_to_buffer(&ambient_probe, &mut encoding_after)
-        .expect("re-encode bare ambient probe");
-    assert_eq!(encoding_after, encoding_before);
+    norito::core::with_payload_ctx(ambient_payload, || {
+        let flags_before = norito::core::effective_decode_flags();
+        let payload_context_before = norito::core::payload_ctx();
+        let ambient_probe = vec!["first".to_owned(), "second".to_owned()];
+        let mut encoding_before = Vec::new();
+        norito::core::serialize_to_buffer(&ambient_probe, &mut encoding_before)
+            .expect("encode bare ambient probe");
+        assert_eq!(
+            MusubiArtifactDescriptorV1::decode_canonical_bundle_file(&descriptor_bytes)
+                .expect("decode canonical descriptor under alternate ambient state"),
+            descriptor
+        );
+        assert_eq!(
+            MusubiSemanticReleaseManifestV1::decode_canonical_bundle_file(&semantic_bytes)
+                .expect("decode canonical semantic release under alternate ambient state"),
+            semantic
+        );
+        assert_eq!(
+            MusubiVerificationLockV1::decode_canonical_bundle_file(&lock_bytes)
+                .expect("decode canonical verification lock under alternate ambient state"),
+            lock
+        );
+        assert!(
+            MusubiSemanticReleaseManifestV1::decode_canonical_bundle_file(&alternate_semantic).is_err(),
+            "the caller's alternate flags must not make alternate-layout bytes canonical"
+        );
+        assert_eq!(norito::core::effective_decode_flags(), flags_before);
+        assert_eq!(norito::core::payload_ctx(), payload_context_before);
+        let mut encoding_after = Vec::new();
+        norito::core::serialize_to_buffer(&ambient_probe, &mut encoding_after)
+            .expect("re-encode bare ambient probe");
+        assert_eq!(encoding_after, encoding_before);
+    });
 }
 #[test]
 fn canonical_bundle_file_decoders_reject_empty_trailing_and_oversized_inputs() {
@@ -2243,5 +2244,165 @@ fn provider_bundle_attestation_signatures_use_independent_completion_controller(
     assert_eq!(
         error.reason(),
         "Musubi provider bundle approval is not a completion-signer key"
+    );
+}
+#[test]
+fn approval_records_name_the_signer_policy_of_their_approving_account() {
+    let keypair = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
+        .expect("single-key approver fixture keypair");
+    let single = AccountId::new(keypair.public_key().clone());
+    let second = KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519)
+        .expect("second member fixture keypair");
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(keypair.public_key().clone(), 1).expect("member"),
+            MultisigMember::new(second.public_key().clone(), 1).expect("member"),
+        ],
+    )
+    .expect("policy");
+    let multisig = AccountId::new_multisig(policy.clone());
+    let signature = SignatureOf::from_signature(Signature::from_bytes(&[0xA8; 64]));
+
+    let mut delegation = MusubiNamespaceDelegationV1 {
+        payload: MusubiNamespaceDelegationPayloadV1 {
+            version: MUSUBI_REGISTRY_VERSION_V1,
+            namespace_binding: MusubiNamespaceBindingDigestV1::new([0xA9; 32]),
+            owner_generation: 1,
+            owner: single.clone(),
+            delegate: account(45),
+            expires_at_height: 10,
+        },
+        approvals: vec![MusubiNamespaceDelegationApprovalV1 {
+            public_key: keypair.public_key().clone(),
+            signature: signature.clone(),
+        }],
+    };
+    assert_eq!(delegation.signer_policy(), Ok(None));
+    delegation.payload.owner = multisig.clone();
+    assert_eq!(delegation.signer_policy(), Ok(Some(&policy)));
+
+    let mut receipt = MusubiSeedIngressReceiptV1 {
+        payload: MusubiSeedIngressReceiptPayloadV1 {
+            version: MUSUBI_REGISTRY_VERSION_V1,
+            binding: seed_ingress_binding(single.clone()),
+            issued_at_ms: 1_000,
+            expires_at_ms: 2_000,
+        },
+        approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+            public_key: keypair.public_key().clone(),
+            signature: SignatureOf::from_signature(Signature::from_bytes(&[0xA8; 64])),
+        }],
+    };
+    assert_eq!(receipt.signer_policy(), Ok(None));
+    receipt.payload.binding.ingress_broker = multisig.clone();
+    assert_eq!(receipt.signer_policy(), Ok(Some(&policy)));
+
+    let mut attestation = MusubiProviderBundleVerificationAttestationV1 {
+        payload: MusubiProviderBundleVerificationPayloadV1 {
+            version: MUSUBI_REGISTRY_VERSION_V1,
+            binding: provider_bundle_binding(single.clone()),
+        },
+        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+            public_key: keypair.public_key().clone(),
+            signature: SignatureOf::from_signature(Signature::from_bytes(&[0xA8; 64])),
+        }],
+    };
+    assert_eq!(attestation.signer_policy(), Ok(None));
+    // The completion signer approves, independently of the provider owner.
+    attestation
+        .payload
+        .binding
+        .completion_authority
+        .provider_owner = multisig.clone();
+    assert_eq!(attestation.signer_policy(), Ok(None));
+    attestation
+        .payload
+        .binding
+        .completion_authority
+        .completion_signer = multisig.clone();
+    assert_eq!(attestation.signer_policy(), Ok(Some(&policy)));
+
+    // Each policy binds its account, and a single-key approval binds by key.
+    assert_eq!(
+        multisig.bind_signer_policy(Some(&policy)),
+        Ok(Some(&policy))
+    );
+    assert_eq!(
+        single.bind_signer_key(keypair.public_key()),
+        Ok(keypair.public_key())
+    );
+}
+#[test]
+fn single_key_approvals_must_be_the_bound_key_of_the_approving_account() {
+    let owner_keypair =
+        KeyPair::try_from_seed(vec![0x71; 32], Algorithm::Ed25519).expect("owner fixture keypair");
+    let other_keypair =
+        KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519).expect("other fixture keypair");
+    let owner = AccountId::new(owner_keypair.public_key().clone());
+    let delegate = account(0x73);
+    let binding = MusubiNamespaceBindingV1 {
+        namespace: "dex.universal".parse().expect("namespace"),
+        home_dataspace: DataSpaceId::new(7),
+        scope: MusubiPackageScopeV1::Domain("dex".parse().expect("domain")),
+        generation: 4,
+    };
+    let payload = MusubiNamespaceDelegationPayloadV1 {
+        version: MUSUBI_REGISTRY_VERSION_V1,
+        namespace_binding: binding.digest(),
+        owner_generation: 4,
+        owner: owner.clone(),
+        delegate: delegate.clone(),
+        expires_at_height: 100,
+    };
+    let signed_by = |keypair: &KeyPair| MusubiNamespaceDelegationApprovalV1 {
+        public_key: keypair.public_key().clone(),
+        signature: SignatureOf::try_from_hash(keypair.private_key(), payload.signing_hash())
+            .expect("sign delegation"),
+    };
+    let mut delegation = MusubiNamespaceDelegationV1 {
+        approvals: vec![signed_by(&owner_keypair)],
+        payload: payload.clone(),
+    };
+    delegation
+        .verify(&binding, &owner, 4, &delegate, 100)
+        .expect("the owner's key verifies");
+    delegation.approvals = vec![signed_by(&other_keypair)];
+    assert_eq!(
+        delegation
+            .verify(&binding, &owner, 4, &delegate, 100)
+            .expect_err("another key is not the owner's")
+            .reason(),
+        "Musubi namespace delegation approval is not an owner key"
+    );
+
+    let broker_keypair =
+        KeyPair::try_from_seed(vec![0x74; 32], Algorithm::Ed25519).expect("broker fixture keypair");
+    let binding = seed_ingress_binding(AccountId::new(broker_keypair.public_key().clone()));
+    let payload = MusubiSeedIngressReceiptPayloadV1 {
+        version: MUSUBI_REGISTRY_VERSION_V1,
+        binding: binding.clone(),
+        issued_at_ms: 1_000,
+        expires_at_ms: 2_000,
+    };
+    let signed_by = |keypair: &KeyPair| MusubiSeedIngressReceiptApprovalV1 {
+        public_key: keypair.public_key().clone(),
+        signature: SignatureOf::try_from_hash(keypair.private_key(), payload.signing_hash())
+            .expect("sign seed-ingress receipt"),
+    };
+    let mut receipt = MusubiSeedIngressReceiptV1 {
+        approvals: vec![signed_by(&broker_keypair)],
+        payload: payload.clone(),
+    };
+    receipt
+        .verify(&binding, 1_500)
+        .expect("the broker's key verifies");
+    receipt.approvals = vec![signed_by(&other_keypair)];
+    assert_eq!(
+        receipt
+            .verify(&binding, 1_500)
+            .expect_err("another key is not the broker's")
+            .reason(),
+        "Musubi seed-ingress receipt approval is not a broker key"
     );
 }

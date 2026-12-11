@@ -18,10 +18,6 @@ fn accept_transaction_metadata(
             "PRTRY:NTS_UNHEALTHY",
             format!("failed to accept transaction: {err}"),
         ),
-        iroha_core::tx::AcceptTransactionFail::AnonymousBallotUnavailable => (
-            "anonymous_ballot_unavailable",
-            "Anonymous ballot State/context verification is locally unavailable.".to_owned(),
-        ),
         iroha_core::tx::AcceptTransactionFail::TransactionLimit(limit) => (
             "transaction_rejected",
             format!("failed to accept transaction: {}", limit.reason),
@@ -78,109 +74,62 @@ async fn handler_post_transactions_batch(
         permit,
         "transaction_batch_admission_worker_failed",
         move || {
-            let prechecks = precheck_transaction_batch_ed25519(
+            // One reading of the committed parameters and one instant serve the batch
+            // selection and the admission of every input, whatever the batch concluded about
+            // it, so each input is judged as one individual submission at that instant
+            // (`specs/account_id_commitment.md` section 5.3, "Batch prechecks").
+            let admission = TransactionAdmissionContext::committed(
+                &worker_app.state,
+                iroha_core::tx::AdmissionTime::capture(),
+            );
+            let verdicts = precheck_transaction_batch_ed25519(
                 &transactions,
                 worker_app
                     .state
                     .installed_pipeline()
                     .signature_batch_max_ed25519,
+                admission.as_ref(),
+                Some(&worker_app.state),
             );
-            let mut prepared = Vec::with_capacity(transactions.len());
+            let mut accepted = Vec::with_capacity(transactions.len());
             // Authenticate the entire batch before any route selection or mutation.
             // Every input retains its signature-bound original expiry and limits.
-            for (transaction, precheck) in transactions.into_iter().zip(prechecks) {
+            for (transaction, verdict) in transactions.into_iter().zip(verdicts) {
                 let hash = transaction.hash();
-                let accepted =
-                    routing::accept_decoded_signed_transaction_for_ingress_with_precheck(
-                        &(worker_app.state),
-                        transaction,
-                        &worker_app.telemetry,
-                        precheck.single_ed25519_prechecked,
-                        precheck.precheck_rejection,
-                    )?;
-                prepared.push((hash, PreparedTransactionIngress::Fresh(accepted)));
+                let transaction = routing::accept_decoded_signed_transaction_for_ingress_at(
+                    &(worker_app.state),
+                    transaction,
+                    &worker_app.telemetry,
+                    admission.as_ref(),
+                    verdict,
+                )?;
+                accepted.push((hash, transaction));
             }
             // Keep route/policy preflight before the first queue mutation. Ordinary
             // inputs must be single-route; lifecycle controls need their own QC.
-            prepared
-                .into_iter()
-                .map(|(hash, prepared)| {
-                    let prepared = match prepared {
-                        PreparedTransactionIngress::Fresh(transaction) => {
-                            let prepared =
-                                prepare_fresh_transaction_ingress(&worker_app, transaction)?;
-                            ordinary_transaction_ingress::authenticate_lifecycle_certificate(
-                                &worker_app,
-                                prepared.transaction.entrypoint(),
-                                &prepared.routing_plan,
-                            )
-                            .map_err(|message| {
-                                Error::Query(iroha_data_model::ValidationFail::NotPermitted(
-                                    message,
-                                ))
-                            })?;
-                            PreparedBatchEntry::Fresh(prepared)
-                        }
-                    };
-                    Ok((hash, prepared))
-                })
-                .collect::<Result<Vec<_>, Error>>()
+            prepare_fresh_transaction_batch_ingress(&worker_app, accepted)
         },
     )
     .await?;
     drop(permit);
-    let mut outcomes = Vec::with_capacity(prepared.len());
-    for (hash, entry) in prepared {
-        let response = match entry {
-            PreparedBatchEntry::Fresh(prepared) => {
-                #[cfg(feature = "connect")]
-                {
-                    if tokio::time::Instant::now() >= deadline {
-                        torii_proxy_error_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "transaction_batch_not_dispatched",
-                            "batch deadline elapsed before this entry was dispatched",
-                        )
-                    } else {
-                        let entrypoint_hash = prepared.transaction.entrypoint().hash();
-                        tokio::time::timeout_at(
-                            deadline,
-                            submit_prepared_transaction_ingress(
-                                &app,
-                                prepared,
-                                true,
-                                ResponseFormat::Json,
-                            ),
-                        )
-                        .await
-                        .map_or_else(
-                            |_| {
-                                transaction_dispatch_outcome_unknown_response(
-                                    entrypoint_hash,
-                                    Some(hash),
-                                    "batch deadline elapsed after this entry was dispatched",
-                                )
-                            },
-                            |result| result.unwrap_or_else(IntoResponse::into_response),
-                        )
-                    }
-                }
-                #[cfg(not(feature = "connect"))]
-                submit_prepared_transaction_ingress(&app, prepared, true, ResponseFormat::Json)
-                    .await
-                    .unwrap_or_else(IntoResponse::into_response)
-            }
-        };
-        outcomes.push(TransactionBatchEntryOutcome {
-            signed_transaction_hash: hash,
-            status: response.status().as_u16(),
-            reject_code: response
-                .headers()
-                .get("x-iroha-reject-code")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned),
-        });
-    }
+    let outcomes = dispatch_prepared_transaction_batch(
+        &app,
+        prepared,
+        #[cfg(feature = "connect")]
+        deadline,
+    )
+    .await
+    .into_iter()
+    .map(|(hash, response)| TransactionBatchEntryOutcome {
+        signed_transaction_hash: hash,
+        status: response.status().as_u16(),
+        reject_code: response
+            .headers()
+            .get("x-iroha-reject-code")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    })
+    .collect::<Vec<_>>();
     let accepted = outcomes.iter().filter(|entry| entry.status == 202).count();
     if accepted == outcomes.len() {
         return Ok(transaction_batch_submission_response(accepted));
@@ -194,8 +143,365 @@ async fn handler_post_transactions_batch(
     Ok(response)
 }
 
-enum PreparedBatchEntry {
-    Fresh(PreparedFreshTransactionIngress),
+/// Batch entries after authentication and side-effect-free preflight, in request order.
+type PreparedTransactionBatch = Vec<(HashOf<SignedTransaction>, PreparedFreshTransactionIngress)>;
+
+/// Preflight every authenticated batch entry in order, stopping at the first refusal.
+///
+/// Each entry receives exactly [`prepare_fresh_transaction_ingress`] and lifecycle
+/// authentication. Routing and pending custody evaluate in shared admissions, so the batch
+/// acquires one lifecycle fence and one committed view instead of one per entry. An entry
+/// whose committed-replay check reads history, or any entry once no shared admission can
+/// start, is prepared separately.
+fn prepare_fresh_transaction_batch_ingress(
+    app: &SharedAppState,
+    accepted: Vec<(
+        HashOf<SignedTransaction>,
+        iroha_core::tx::AcceptedTransaction<'static>,
+    )>,
+) -> Result<PreparedTransactionBatch, Error> {
+    fn authenticate(
+        app: &SharedAppState,
+        prepared: &PreparedFreshTransactionIngress,
+    ) -> Result<(), Error> {
+        ordinary_transaction_ingress::authenticate_lifecycle_certificate(
+            app,
+            prepared.transaction.entrypoint(),
+            &prepared.routing_plan,
+        )
+        .map_err(|message| Error::Query(iroha_data_model::ValidationFail::NotPermitted(message)))
+    }
+    let mut prepared = Vec::with_capacity(accepted.len());
+    let mut pending = std::collections::VecDeque::from(accepted);
+    let mut shared_available = true;
+    while !pending.is_empty() {
+        if shared_available {
+            let operations = pending.len();
+            let shared =
+                app.queue
+                    .with_ingress_admission(app.state.as_ref(), operations, |admission| {
+                        while let Some((hash, transaction)) = pending.pop_front() {
+                            if ordinary_transaction_ingress::may_replay_committed_input(
+                                app,
+                                &transaction,
+                            ) {
+                                pending.push_front((hash, transaction));
+                                break;
+                            }
+                            let routing_plan =
+                                admission.route_plan(&transaction).map_err(|error| {
+                                    routing_resolve_error_to_torii_error(app, error)
+                                })?;
+                            let entry = finish_fresh_transaction_preflight(
+                                app,
+                                transaction,
+                                routing_plan,
+                                |_| Ok(false),
+                                |transaction| admission.contains_exact_pending_input(transaction),
+                            )?;
+                            authenticate(app, &entry)?;
+                            prepared.push((hash, entry));
+                        }
+                        Ok::<(), Error>(())
+                    });
+            match shared {
+                Ok(result) => result?,
+                Err(_) => shared_available = false,
+            }
+        }
+        if let Some((hash, transaction)) = pending.pop_front() {
+            let entry = prepare_fresh_transaction_ingress(app, transaction)?;
+            authenticate(app, &entry)?;
+            prepared.push((hash, entry));
+        }
+    }
+    Ok(prepared)
+}
+
+/// Batch entries waiting for dispatch, in request order.
+type PendingTransactionBatch =
+    std::collections::VecDeque<(HashOf<SignedTransaction>, PreparedFreshTransactionIngress)>;
+
+/// The shared local dispatch of a run of batch entries and where it stopped.
+struct SharedBatchDispatch {
+    /// Responses of the entries it completed, in order.
+    complete: Vec<(HashOf<SignedTransaction>, Response)>,
+    /// The entry it handed back for proxy dispatch, with its rate reservation.
+    #[cfg(feature = "connect")]
+    remote: Option<(
+        HashOf<SignedTransaction>,
+        PreparedFreshTransactionIngress,
+        limits::RateLimitReservation,
+    )>,
+    /// Entries it did not reach, in order.
+    rest: PendingTransactionBatch,
+    /// Whether the first entry of `rest` takes its separate dispatch.
+    separate: bool,
+    /// Whether no further shared admission should start.
+    unavailable: bool,
+}
+
+/// The response of a batch entry whose admission worker panicked.
+fn ordinary_transaction_admission_worker_failure() -> Response {
+    Error::AppServiceUnavailable {
+        code: "ordinary_transaction_admission_worker_failed",
+        message: crate::panic_recovery::RecoverableTaskError::Panicked.to_string(),
+    }
+    .into_response()
+}
+
+/// Dispatch prepared batch entries in order, returning every entry's response.
+///
+/// Each entry receives exactly the response of [`submit_prepared_transaction_ingress`]
+/// within the batch deadline. Runs of locally executed entries share one physical worker,
+/// one ingress compute permit, one lifecycle fence and one committed view. An entry routed
+/// to another validator continues through its original proxy dispatch. An entry whose
+/// committed-replay check reads history takes its separate dispatch, and so does every
+/// remaining entry when no permit or shared admission is available; the separate dispatch
+/// reports that condition itself.
+async fn dispatch_prepared_transaction_batch(
+    app: &SharedAppState,
+    prepared: PreparedTransactionBatch,
+    #[cfg(feature = "connect")] deadline: tokio::time::Instant,
+) -> Vec<(HashOf<SignedTransaction>, Response)> {
+    let mut responses = Vec::with_capacity(prepared.len());
+    let mut pending = PendingTransactionBatch::from(prepared);
+    let mut shared_available = true;
+    let mut separate = false;
+    while !pending.is_empty() {
+        let permit = (shared_available && !separate)
+            .then(|| {
+                try_acquire_transaction_ingress_compute(&app.transaction_ingress_compute_inflight)
+                    .ok()
+            })
+            .flatten();
+        let Some(permit) = permit else {
+            separate = false;
+            let (hash, prepared) = pending.pop_front().expect("nonempty batch remainder");
+            let response = dispatch_prepared_batch_entry_separately(
+                app,
+                hash,
+                prepared,
+                #[cfg(feature = "connect")]
+                deadline,
+            )
+            .await;
+            responses.push((hash, response));
+            continue;
+        };
+        let run = std::mem::take(&mut pending);
+        let hashes = run.iter().map(|(hash, _)| *hash).collect::<Vec<_>>();
+        let worker_app = app.clone();
+        let dispatched = run_transaction_ingress_compute_job(
+            permit,
+            "ordinary_transaction_admission_worker_failed",
+            move || {
+                Ok(dispatch_local_transaction_run(
+                    &worker_app,
+                    run,
+                    #[cfg(feature = "connect")]
+                    deadline,
+                ))
+            },
+        )
+        .await;
+        let dispatched = match dispatched {
+            Ok((dispatched, _permit)) => dispatched,
+            Err(error) => {
+                // Entry and admission panics are reported by the worker itself; only a
+                // worker that could not be joined reaches here, without reporting any entry.
+                let response = error.into_response();
+                for hash in hashes {
+                    let mut entry = Response::new(Body::empty());
+                    *entry.status_mut() = response.status();
+                    *entry.headers_mut() = response.headers().clone();
+                    responses.push((hash, entry));
+                }
+                break;
+            }
+        };
+        responses.extend(dispatched.complete);
+        pending = dispatched.rest;
+        separate = dispatched.separate;
+        shared_available = !dispatched.unavailable;
+        #[cfg(feature = "connect")]
+        if let Some((hash, prepared, reservation)) = dispatched.remote {
+            let entrypoint_hash = prepared.transaction.entrypoint().hash();
+            let PreparedFreshTransactionIngress {
+                transaction,
+                routing_plan,
+                ..
+            } = prepared;
+            let response = tokio::time::timeout_at(deadline, async {
+                let response = execute_torii_transaction_via_proxy(
+                    app,
+                    transaction,
+                    routing_plan,
+                    true,
+                    ResponseFormat::Json,
+                )
+                .await;
+                if response.status() == StatusCode::ACCEPTED {
+                    reservation.commit();
+                }
+                response
+            })
+            .await
+            .unwrap_or_else(|_| {
+                transaction_dispatch_outcome_unknown_response(
+                    entrypoint_hash,
+                    Some(hash),
+                    "batch deadline elapsed after this entry was dispatched",
+                )
+            });
+            responses.push((hash, response));
+        }
+    }
+    responses
+}
+
+/// The response of a batch entry that was not dispatched before the batch deadline.
+#[cfg(feature = "connect")]
+fn transaction_batch_not_dispatched_response() -> Response {
+    torii_proxy_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "transaction_batch_not_dispatched",
+        "batch deadline elapsed before this entry was dispatched",
+    )
+}
+
+/// The original per-entry batch dispatch through [`submit_prepared_transaction_ingress`].
+async fn dispatch_prepared_batch_entry_separately(
+    app: &SharedAppState,
+    hash: HashOf<SignedTransaction>,
+    prepared: PreparedFreshTransactionIngress,
+    #[cfg(feature = "connect")] deadline: tokio::time::Instant,
+) -> Response {
+    #[cfg(feature = "connect")]
+    {
+        if tokio::time::Instant::now() >= deadline {
+            return transaction_batch_not_dispatched_response();
+        }
+        let entrypoint_hash = prepared.transaction.entrypoint().hash();
+        tokio::time::timeout_at(
+            deadline,
+            submit_prepared_transaction_ingress(app, prepared, true, ResponseFormat::Json),
+        )
+        .await
+        .map_or_else(
+            |_| {
+                transaction_dispatch_outcome_unknown_response(
+                    entrypoint_hash,
+                    Some(hash),
+                    "batch deadline elapsed after this entry was dispatched",
+                )
+            },
+            |result| result.unwrap_or_else(IntoResponse::into_response),
+        )
+    }
+    #[cfg(not(feature = "connect"))]
+    {
+        let _ = hash;
+        submit_prepared_transaction_ingress(app, prepared, true, ResponseFormat::Json)
+            .await
+            .unwrap_or_else(IntoResponse::into_response)
+    }
+}
+
+/// Dispatch entries in order through one shared admission until one needs another path.
+///
+/// Before each entry the batch deadline stops further dispatch. An entry whose physical
+/// push completes after the deadline reports an unknown outcome and refunds its
+/// uncommitted rate reservation, as the separate dispatch does when its deadline elapses
+/// during that push. An entry
+/// whose dispatch panics reports the admission worker failure, as its separate worker
+/// would, and the remaining entries continue in a fresh admission.
+fn dispatch_local_transaction_run(
+    app: &SharedAppState,
+    mut run: PendingTransactionBatch,
+    #[cfg(feature = "connect")] deadline: tokio::time::Instant,
+) -> SharedBatchDispatch {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut complete = Vec::with_capacity(run.len());
+    #[cfg(feature = "connect")]
+    let mut remote = None;
+    let mut separate = false;
+    // Each entry performs at most one routing or push operation.
+    let operations = run.len();
+    let shared = catch_unwind(AssertUnwindSafe(|| {
+        app.queue
+            .with_ingress_admission(app.state.as_ref(), operations, |admission| {
+                while let Some((hash, prepared)) = run.pop_front() {
+                    #[cfg(feature = "connect")]
+                    if tokio::time::Instant::now() >= deadline {
+                        complete.push((hash, transaction_batch_not_dispatched_response()));
+                        continue;
+                    }
+                    if ordinary_transaction_ingress::may_replay_committed_input(
+                        app,
+                        &prepared.transaction,
+                    ) {
+                        run.push_front((hash, prepared));
+                        separate = true;
+                        return;
+                    }
+                    #[cfg(feature = "connect")]
+                    let entrypoint_hash = prepared.transaction.entrypoint().hash();
+                    let dispatched = catch_unwind(AssertUnwindSafe(|| {
+                        submit_prepared_transaction_in_admission(
+                            app,
+                            admission,
+                            prepared,
+                            true,
+                            ResponseFormat::Json,
+                        )
+                    }));
+                    let Ok(dispatched) = dispatched else {
+                        complete.push((hash, ordinary_transaction_admission_worker_failure()));
+                        return;
+                    };
+                    match dispatched {
+                        SharedTransactionDispatch::Complete(response, reservation) => {
+                            // Only the physical push holds a reservation; it is the only step
+                            // that the separate dispatch awaits and can time out.
+                            if let Some(reservation) = reservation {
+                                #[cfg(feature = "connect")]
+                                if tokio::time::Instant::now() >= deadline {
+                                    drop(reservation);
+                                    complete.push((
+                                        hash,
+                                        transaction_dispatch_outcome_unknown_response(
+                                            entrypoint_hash,
+                                            Some(hash),
+                                            "batch deadline elapsed after this entry was dispatched",
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                                if response.status() == StatusCode::ACCEPTED {
+                                    reservation.commit();
+                                }
+                            }
+                            complete.push((hash, response));
+                        }
+                        #[cfg(feature = "connect")]
+                        SharedTransactionDispatch::Remote(prepared, reservation) => {
+                            remote = Some((hash, prepared, reservation));
+                            return;
+                        }
+                    }
+                }
+            })
+    }));
+    SharedBatchDispatch {
+        complete,
+        #[cfg(feature = "connect")]
+        remote,
+        rest: run,
+        separate,
+        unavailable: !matches!(shared, Ok(Ok(()))),
+    }
 }
 
 #[cfg(feature = "app_api")]
@@ -724,239 +1030,6 @@ struct PipelineStatusQuery {
     #[norito(default)]
     scope: Option<String>,
 }
-#[derive(JsonDeserialize, crate::json_macros::JsonSerialize, Clone, Debug)]
-#[norito(deny_unknown_fields)]
-struct TriggerCompletionQuery {
-    #[norito(default)]
-    id: Option<String>,
-    #[norito(default)]
-    entrypoint_hash: Option<String>,
-    #[norito(default)]
-    outcome: Option<String>,
-    #[norito(default)]
-    from_height: Option<u64>,
-    #[norito(default)]
-    to_height: Option<u64>,
-    #[norito(default)]
-    limit: Option<u64>,
-    #[norito(default)]
-    scan_limit_blocks: Option<u64>,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TriggerCompletionOutcomeFilter {
-    All,
-    Success,
-    Failure,
-}
-impl TriggerCompletionOutcomeFilter {
-    fn parse(raw: Option<&str>) -> Result<Self, Error> {
-        let normalized = raw
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("all")
-            .to_ascii_lowercase();
-        match normalized.as_str() {
-            "all" | "*" => Ok(Self::All),
-            "success" | "ok" => Ok(Self::Success),
-            "failure" | "failed" | "error" => Ok(Self::Failure),
-            _ => Err(conversion_error(format!(
-                "invalid outcome query parameter \"{normalized}\" (expected all|success|failure)"
-            ))),
-        }
-    }
-    fn matches(self, outcome: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Success => matches!(outcome, "Success"),
-            Self::Failure => matches!(outcome, "Failure"),
-        }
-    }
-}
-const TRIGGER_COMPLETION_DEFAULT_LIMIT: u64 = 100;
-const TRIGGER_COMPLETION_MAX_LIMIT: u64 = 1_000;
-const TRIGGER_COMPLETION_DEFAULT_SCAN_BLOCKS: u64 = 1_000;
-const TRIGGER_COMPLETION_MAX_SCAN_BLOCKS: u64 = 10_000;
-fn trigger_completion_outcome(outcome: &TriggerCompletedOutcome) -> (&'static str, Option<String>) {
-    match outcome {
-        TriggerCompletedOutcome::Success => ("Success", None),
-        TriggerCompletedOutcome::Failure(message) => ("Failure", Some(message.clone())),
-    }
-}
-fn trigger_completion_record_matches(
-    record: &TriggerCompletionRecord,
-    trigger_id: Option<&str>,
-    entrypoint_hash: Option<&str>,
-    outcome: TriggerCompletionOutcomeFilter,
-) -> bool {
-    if let Some(trigger_id) = trigger_id
-        && record.completion.trigger_id != trigger_id
-    {
-        return false;
-    }
-    if let Some(entrypoint_hash) = entrypoint_hash
-        && record.completion.trigger_execution_hash != entrypoint_hash
-    {
-        return false;
-    }
-    outcome.matches(&record.completion.outcome)
-}
-fn visit_trigger_completion_records_for_block<F>(
-    block: &iroha_data_model::block::SignedBlock,
-    block_height: u64,
-    mut visit: F,
-) -> Result<bool, Error>
-where
-    F: FnMut(TriggerCompletionRecord) -> bool,
-{
-    block
-        .validate_output_merkle_cache()
-        .map_err(pipeline_status_projection_error)?;
-    for output in block.execution_outputs() {
-        let call_hash = output
-            .execution_call_hash(block.hash(), block)
-            .map_err(pipeline_status_projection_error)?;
-        let entrypoint_index = match output {
-            iroha_data_model::block::execution_output::ExecutionOutputV1::Network(row) => {
-                Some(u64::from(row.input_index))
-            }
-            _ => None,
-        };
-        for completion in output.completions() {
-            let (outcome, message) = trigger_completion_outcome(&completion.outcome);
-            if !visit(TriggerCompletionRecord {
-                block_height,
-                entrypoint_index,
-                completion: TriggerCompletionSummary {
-                    trigger_id: completion.trigger_id.to_string(),
-                    trigger_execution_hash: call_hash.to_string(),
-                    step_index: completion.callback_index,
-                    outcome: outcome.to_owned(),
-                    message,
-                },
-                source: "execution_output".to_owned(),
-            }) {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-fn trigger_completion_from_height(query: &TriggerCompletionQuery, requested_to: u64) -> u64 {
-    let scan_limit = query
-        .scan_limit_blocks
-        .unwrap_or(TRIGGER_COMPLETION_DEFAULT_SCAN_BLOCKS)
-        .clamp(1, TRIGGER_COMPLETION_MAX_SCAN_BLOCKS);
-    let bounded_from = requested_to
-        .saturating_sub(scan_limit.saturating_sub(1))
-        .max(1);
-    query.from_height.unwrap_or(1).max(1).max(bounded_from)
-}
-fn trigger_completion_query_response(
-    app: &SharedAppState,
-    query: &TriggerCompletionQuery,
-) -> Result<TriggerCompletionListResponse, Error> {
-    let latest_height = u64::try_from(app.state.committed_height()).unwrap_or(u64::MAX);
-    let limit = query
-        .limit
-        .unwrap_or(TRIGGER_COMPLETION_DEFAULT_LIMIT)
-        .clamp(1, TRIGGER_COMPLETION_MAX_LIMIT);
-    let outcome = TriggerCompletionOutcomeFilter::parse(query.outcome.as_deref())?;
-    let requested_to = query.to_height.unwrap_or(latest_height).min(latest_height);
-    if latest_height == 0 || requested_to == 0 {
-        return Ok(TriggerCompletionListResponse {
-            latest_height,
-            from_height: 0,
-            to_height: requested_to,
-            scanned_blocks: 0,
-            limit,
-            completions: Vec::new(),
-        });
-    }
-    let from_height = trigger_completion_from_height(query, requested_to);
-    if from_height > requested_to {
-        return Ok(TriggerCompletionListResponse {
-            latest_height,
-            from_height,
-            to_height: requested_to,
-            scanned_blocks: 0,
-            limit,
-            completions: Vec::new(),
-        });
-    }
-    let anchor_index = usize::try_from(requested_to - 1)
-        .map_err(|_| pipeline_status_projection_error("completion anchor exceeds host index"))?;
-    let anchor = app
-        .state
-        .view()
-        .block_hashes()
-        .get(anchor_index)
-        .copied()
-        .ok_or_else(|| {
-            pipeline_status_projection_error("completion history anchor is unavailable")
-        })?;
-    let mut completions = Vec::new();
-    let mut scanned_blocks = 0_u64;
-    let mut remaining_work = routing::app_query_limits().max_fetch_size;
-    let mut remaining_bytes =
-        iroha_core::smartcontracts::isi::tx::transaction_history_byte_limit(remaining_work);
-    // HTTP observation: one request owner authenticates every carrier through State/checkpoint
-    // ancestry. Each read stays inside the unchanged remaining cumulative work and bytes.
-    let owner = crate::history_producer::HistoryProducerOwner::authentication_read(app)?;
-    owner.scope(|| {
-        for height in (from_height..=requested_to).rev() {
-            scanned_blocks = scanned_blocks.saturating_add(1);
-            let height_usize = usize::try_from(height)
-                .ok()
-                .and_then(NonZeroUsize::new)
-                .ok_or_else(|| {
-                    pipeline_status_projection_error("completion height exceeds host index")
-                })?;
-            let original = read_pipeline_execution_carrier_within(
-                app,
-                height_usize,
-                remaining_work,
-                remaining_bytes,
-            )?;
-            remaining_work -= original.carrier.work_items();
-            remaining_bytes -= original.carrier.wire_bytes();
-            let mut reached_limit = false;
-            visit_trigger_completion_records_for_block(
-                original.carrier.block(),
-                height,
-                |record| {
-                    if !trigger_completion_record_matches(
-                        &record,
-                        query.id.as_deref(),
-                        query.entrypoint_hash.as_deref(),
-                        outcome,
-                    ) {
-                        return true;
-                    }
-                    completions.push(record);
-                    reached_limit = u64::try_from(completions.len()).unwrap_or(u64::MAX) >= limit;
-                    !reached_limit
-                },
-            )?;
-            if reached_limit {
-                break;
-            }
-        }
-        Ok::<(), Error>(())
-    })?;
-    if app.state.view().block_hashes().get(anchor_index).copied() != Some(anchor) {
-        return Err(pipeline_status_projection_error(
-            "completion history changed during authentication",
-        ));
-    }
-    Ok(TriggerCompletionListResponse {
-        latest_height,
-        from_height,
-        to_height: requested_to,
-        scanned_blocks,
-        limit,
-        completions,
-    })
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PipelineStatusReadScope {
     Local,
@@ -1027,7 +1100,7 @@ enum CanonicalTransactionOutcome {
     },
     Rejected {
         height: NonZeroU64,
-        reason: TransactionRejectionReason,
+        reason: iroha_data_model::block::execution_output::ProfiledTransactionRejection,
     },
 }
 impl CanonicalTransactionOutcome {
@@ -1118,16 +1191,6 @@ fn read_pipeline_execution_carrier(
 ) -> Result<AuthenticatedPipelineCarrier, Error> {
     let work = routing::app_query_limits().max_fetch_size;
     let bytes = iroha_core::smartcontracts::isi::tx::transaction_history_byte_limit(work);
-    read_pipeline_execution_carrier_within(app, height, work, bytes)
-}
-// A multi-carrier scan passes its remaining cumulative work and bytes, so each read is
-// refused inside that bound instead of being charged after a wider read.
-fn read_pipeline_execution_carrier_within(
-    app: &SharedAppState,
-    height: NonZeroUsize,
-    work: u64,
-    bytes: u64,
-) -> Result<AuthenticatedPipelineCarrier, Error> {
     let owner = crate::history_producer::HistoryProducerOwner::authentication_read(app)?;
     read_execution_carrier_under_owner(app, owner, height, work, bytes)
 }
@@ -1213,14 +1276,17 @@ fn canonical_transaction_outcome_from_reader(
     hash: &HashOf<SignedTransaction>,
     anchor: CanonicalTransactionAnchor,
     read: impl FnOnce(
-        &mut dyn FnMut(&TransactionEntrypoint, &iroha_data_model::transaction::TransactionResult),
+        &mut dyn FnMut(
+            &TransactionEntrypoint,
+            iroha_data_model::block::execution_output::TransactionResultRef<'_>,
+        ),
     ) -> Result<BlockHeader, Error>,
 ) -> Result<CanonicalTransactionOutcome, Error> {
     let mut result = None;
     let mut duplicate = false;
     let header = read(&mut |entrypoint, output| {
         if transaction_entrypoint_matches_indexed_identity(entrypoint, &anchor.entrypoint_hash) {
-            let outcome = output.as_ref().map(|_| ()).map_err(Clone::clone);
+            let outcome = output.as_ref().map(drop).map_err(|r| r.into_owned());
             duplicate |= result.replace(outcome).is_some();
         }
     })?;
@@ -1249,7 +1315,9 @@ fn canonical_transaction_outcome_from_committed(
 fn canonical_transaction_outcome_from_matches(
     hash: &HashOf<SignedTransaction>,
     header: &BlockHeader,
-    result: Option<Result<(), TransactionRejectionReason>>,
+    result: Option<
+        Result<(), iroha_data_model::block::execution_output::ProfiledTransactionRejection>,
+    >,
     duplicate: bool,
 ) -> Result<CanonicalTransactionOutcome, Error> {
     if duplicate {
@@ -2167,17 +2235,16 @@ async fn handler_pipeline_transaction_details(
     let owner = crate::history_producer::HistoryProducerOwner::authentication_read(&app)?;
     pipeline_transaction_details_http_response(&app, &authority, entrypoint_hash, format, &owner)
 }
+/// Operator read of committed trigger completions through the collection contract
+/// (`specs/torii/collection_queries.md`): the shared `filter`, `select`, `limit` and
+/// `cursor` controls, the page envelope and the collection error envelope.
+#[cfg(feature = "app_api")]
 async fn handler_trigger_completions(
     State(app): State<SharedAppState>,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    accept: Option<crate::utils::extractors::ExtractAccept>,
-    AxQuery(query): AxQuery<TriggerCompletionQuery>,
 ) -> Result<Response, Error> {
-    let format = match crate::utils::negotiate_response_format(accept.as_ref().map(|v| &v.0)) {
-        Ok(format) => format,
-        Err(resp) => return Ok(resp),
-    };
     check_operator_rate_limit(
         &app,
         &headers,
@@ -2186,21 +2253,16 @@ async fn handler_trigger_completions(
         true,
     )
     .await?;
+    // Reject an invalid query before it can wait for, or occupy, query capacity.
+    let query = list_query_from_query_string(uri.query())?;
     let admission = acquire_query_admission(&app, true).await?;
-    let worker = crate::panic_recovery::spawn_blocking_recoverable(move || {
-        // Keep the admission permits inside the physical task. Dropping the
-        // HTTP future must not free capacity while Kura reconstruction still
-        // consumes CPU and memory.
-        let result = trigger_completion_query_response(&app, &query);
-        (result, admission)
-    });
-    let (result, _admission) = crate::panic_recovery::join_recoverable(worker)
-        .await
-        .map_err(|error| Error::AppServiceUnavailable {
-            code: "trigger_completion_worker_failed",
-            message: error.to_string(),
-        })?;
-    Ok(crate::utils::respond_with_format(&(result?), format))
+    execute_admitted_direct_collection_read(
+        &app,
+        routing::collection_sources::CollectionTarget::TriggerCompletions,
+        query,
+        admission,
+    )
+    .await
 }
 async fn handler_policy(
     State(app): State<SharedAppState>,

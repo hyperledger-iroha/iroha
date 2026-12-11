@@ -13,6 +13,7 @@ use crate::{
     smartcontracts::ivm::cache::IvmCache,
     state::contract_event_journal::DrainedContractEvents,
     state::network_policy_routes::CapturedNetworkPolicyRoute,
+    sumeragi::lanes::routing::{RootScopeReadScope, with_reused_root_scope_reads},
     tx::{
         AcceptedTransaction, execution_attempt_from_admission_failure,
         rejected_transaction_gas_is_accountable,
@@ -20,6 +21,7 @@ use crate::{
 };
 use iroha_data_model::{
     ValidationFail,
+    block::execution_output::{ExecutionOutputC10V1, ExecutionSourceC10V1},
     events::{EventBox, trigger_completed::TriggerCompletedEvent},
     transaction::{TransactionResult, error::TransactionRejectionReason},
 };
@@ -41,7 +43,7 @@ enum QuarantineAdmission {
 
 struct FrozenQuarantinePolicy {
     max_sources: usize,
-    max_cycles: u64,
+    max_gas: u64,
 }
 
 pub(super) struct FrozenNetworkSources<'source> {
@@ -86,6 +88,27 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 ));
                 self.source_routes.push(frozen.routing);
             }
+            if genesis.is_none() {
+                let pool = self.state.state_ref.pipeline_parallelism().pool();
+                let candidates = self
+                    .source
+                    .network_entrypoints()
+                    .zip(&self.source_entries)
+                    .zip(&sources.sources)
+                    .filter_map(|((input, entry), frozen)| {
+                        if frozen.quarantine != QuarantineAdmission::Normal
+                            || !frozen.admission.as_ref().is_some_and(Result::is_ok)
+                        {
+                            return None;
+                        }
+                        Some((entry.call(), signed_source(input)?))
+                    });
+                self.state.prepared_transfer_digests =
+                    crate::fastpq::PreparedTransferDigests::from_signed(
+                        candidates,
+                        pool.as_deref(),
+                    );
+            }
             self.network_sources = Some(sources);
             let order = self
                 .network_sources
@@ -96,10 +119,19 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 self.state.pipeline.cache_size,
                 self.state.pipeline_ivm_prepared_cache.clone(),
             );
-            for index in order {
-                self.execute_network_source(index, &mut cache)?;
+            let execute = || {
+                for index in order {
+                    self.execute_network_source(index, &mut cache)?;
+                }
+                Ok(())
+            };
+            // Genesis can replace the handshake parameter. Each genesis source must
+            // release its original metadata custody before the next source runs.
+            if genesis.is_some() {
+                execute()
+            } else {
+                with_reused_root_scope_reads(RootScopeReadScope::NetworkExecution, execute)
             }
-            Ok(())
         })();
         if result.is_err() {
             self.failed = true;
@@ -136,11 +168,6 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             )
         })?;
         for (index, input) in source.network_entrypoints().enumerate() {
-            if matches!(input, TransactionEntrypoint::AnonymousBallot(_)) {
-                return Err(ExecutionAttemptError::Deferred(
-                    crate::tx::anonymous_ballot_unavailable(),
-                ));
-            }
             let (routing, policy_route) = policy_routes.get(source, index)?;
             // Lane admission does not preserve TTL. Expansion filters invalid
             // merged inputs at this same global time before they enter Network,
@@ -248,7 +275,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         }
         let quarantine_policy = FrozenQuarantinePolicy {
             max_sources: self.state.pipeline.quarantine_max_txs_per_block,
-            max_cycles: self.state.pipeline.quarantine_tx_max_cycles,
+            max_gas: self.state.pipeline.quarantine_tx_max_gas,
         };
         let mut order = Vec::new();
         let mut reveal_positions = Vec::new();
@@ -332,7 +359,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             .ok_or("Network execution has no frozen quarantine policy")?
             .quarantine_policy;
         if policy.max_sources != self.state.pipeline.quarantine_max_txs_per_block
-            || policy.max_cycles != self.state.pipeline.quarantine_tx_max_cycles
+            || policy.max_gas != self.state.pipeline.quarantine_tx_max_gas
         {
             return Err("Network quarantine policy changed after source admission".into());
         }
@@ -359,8 +386,9 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             .budget
             .as_mut()
             .ok_or("output budget already consumed")?
-            .begin(ExecutionOutputV1::network_output_limit_rejection(
-                input_index,
+            .begin(lifecycle::empty(
+                ExecutionOutputV1::network_output_limit_rejection(input_index),
+                self.lifecycle,
             ))?;
         let (captured_native, policy_route) = self
             .state
@@ -371,7 +399,9 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         if captured_native != routing {
             return Err("Network source changed its captured native route".into());
         }
-        let row = execute_network_attempt_with_amx(
+        let mut custody;
+        let row;
+        (row, custody) = execute_network_attempt_with_amx(
             self.state,
             &self.source,
             input,
@@ -387,6 +417,16 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             cache,
             self.amx_legs.as_deref_mut(),
         )?;
+        if custody.is_some() {
+            let destination = self
+                .lifecycle_custody
+                .as_mut()
+                .ok_or("lifecycle output lost its custody owner")?;
+            if destination.as_slice().len() == destination.capacity() {
+                return Err("lifecycle custody row capacity exhausted".into());
+            }
+            destination.push_reserved(custody.take().expect("checked custody presence"));
+        }
         self.rows[index] = row;
         self.network_resolved[index] = true;
         Ok(())
@@ -404,7 +444,7 @@ fn same_entrypoint(known: &TransactionEntrypoint, input: &TransactionEntrypoint)
 /// The caller owns the complete authenticated input projection and frozen route;
 /// this function never derives invocation authority from a supplied hash.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn execute_network_attempt_with_amx<'attempt>(
+pub(super) fn execute_network_attempt_with_amx<'attempt>(
     state: &'attempt mut StateBlock<'_>,
     inputs: &(impl iroha_data_model::block::execution_output::ExecutionInputs + ?Sized),
     input: &'attempt TransactionEntrypoint,
@@ -416,10 +456,10 @@ fn execute_network_attempt_with_amx<'attempt>(
     admitted: Result<AcceptedTransaction<'_>, TransactionRejectionReason>,
     genesis: Option<&crate::block::AuthenticatedGenesisTransaction>,
     quarantine_overflow: bool,
-    reservation: iroha_data_model::block::output_budget::ExecutionOutputReservation<'_>,
+    mut reservation: iroha_data_model::block::output_budget::ExecutionOutputReservation<'_>,
     cache: &mut IvmCache,
     amx_legs: Option<&'attempt mut crate::sumeragi::amx::NativeAmxLegPreparations>,
-) -> Result<ExecutionOutputV1, ExecutionAttemptError<String>> {
+) -> Result<(ExecutionOutputV1, Option<lifecycle::Ledger>), ExecutionAttemptError<String>> {
     if !inputs
         .input_at(input_index as usize)
         .is_some_and(|known| same_entrypoint(known, input))
@@ -430,6 +470,27 @@ fn execute_network_attempt_with_amx<'attempt>(
     {
         return Err("Network attempt differs from its exact authenticated projection".into());
     }
+    // A signerless ballot is decided against the board World keeps for its scope, and boards
+    // exist only where this block's governance pass ran Parliament's items: on the global
+    // chain's ordinary carrier of a root whose selection installs the anonymous family
+    // (`specs/parliament_private_ballot_design.md` §3.6, §12.3 slice 4). Every other block
+    // that carries one is invalid, exactly as on a release without the family.
+    let ballot = match input {
+        TransactionEntrypoint::AnonymousBallot(envelope) => Some(envelope),
+        TransactionEntrypoint::External(_)
+        | TransactionEntrypoint::SealedCommitment(_)
+        | TransactionEntrypoint::SealedReveal(_) => None,
+    };
+    // SPEC: §13.4 HC815 — only a block whose pass ran Parliament's items executes ballots.
+    if ballot.is_some()
+        && !state.parliament_pass_ran()
+        && !cfg!(all(test, sumeragi_core_mutation = "HC815"))
+    {
+        return Err(
+            "an anonymous ballot input needs a block whose governance pass ran Parliament's items"
+                .into(),
+        );
+    }
     // R-EX is a property of the original signed source and original parent state.
     // Admission is only a precheck; an eligible forgery cannot become an ordinary
     // rejected output (and a free failed transaction) inside a valid block.
@@ -439,6 +500,7 @@ fn execute_network_attempt_with_amx<'attempt>(
             input,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(state)
                 .map_err(|error| error.to_string())?,
+            |_| Ok(state.governance_due_applied()),
         ) == Some(crate::smartcontracts::isi::sccp::admission::SccpExemptClassV1::ForgeryEvidence);
     let requires_keepalive_success = crate::smartcontracts::isi::sccp::keepalive::payload(input)
         .is_some_and(|payload| {
@@ -447,11 +509,14 @@ fn execute_network_attempt_with_amx<'attempt>(
     state.retain_fastpq_source_invocation(Hash::from(input.execution_call_hash()))?;
     let gas_before = state.gas_used_in_block;
     let gas_limit = state.gas_limit_per_block;
+    let lifecycle_enabled = state.lifecycle_output_enabled()?;
+    let maximum = state.callback_output_byte_limit();
     let mut attempt = OutputTransaction::new(state)?;
     let transaction = attempt
         .transaction
         .as_mut()
         .ok_or("Network attempt is absent")?;
+    lifecycle::arm(transaction, lifecycle_enabled, maximum)?;
     bind_source(transaction, input, execution_index, routing)?;
     transaction.native_amx_leg_execution = amx_legs.map(|bank| {
         crate::sumeragi::amx::NativeAmxLegExecution::new(bank, input, input_index as usize)
@@ -460,26 +525,53 @@ fn execute_network_attempt_with_amx<'attempt>(
         Ok(_) if quarantine_overflow => Err(TransactionRejectionReason::Validation(
             ValidationFail::NotPermitted("quarantine overflow".into()),
         )),
-        Ok(accepted) => match StateBlock::execute_accepted_transaction_in_overlay(
-            accepted,
-            transaction,
-            cache,
-            routing,
-            policy_route,
-            genesis,
-        ) {
-            Ok(sequence) => Ok(sequence),
-            Err(ExecutionAttemptError::Rejected(reason)) => Err(reason),
-            Err(ExecutionAttemptError::Deferred(reason)) => {
-                return Err(ExecutionAttemptError::Deferred(reason));
+        Ok(accepted) => match ballot {
+            Some(envelope) => {
+                use crate::governance::parliament_anonymous::ballot_input::{
+                    BallotInputOutcomeV1, execute_ballot_input,
+                };
+                // The proof alone authorizes the input: no instruction, fee, trigger or
+                // callback runs. An invalid ballot is a verdict on the block and leaves no
+                // row; a refusal the node cannot decide defers the block.
+                match execute_ballot_input(transaction, envelope, input_index) {
+                    Ok(BallotInputOutcomeV1::Accepted) => Ok(Vec::new()),
+                    Ok(BallotInputOutcomeV1::Rejected(reason)) => {
+                        Err(TransactionRejectionReason::AnonymousBallot(reason))
+                    }
+                    Err(error) if error.is_local() => {
+                        iroha_logger::warn!(%error, input_index, "anonymous ballot input deferred");
+                        return Err(ExecutionAttemptError::Deferred(
+                            ivm::error::ExecutionDeferral::VerifierArtifactsUnavailable.into(),
+                        ));
+                    }
+                    Err(error) => return Err(error.to_string().into()),
+                }
             }
+            None => match StateBlock::execute_accepted_transaction_in_overlay(
+                accepted,
+                transaction,
+                cache,
+                routing,
+                policy_route,
+                genesis,
+            ) {
+                Ok(sequence) => Ok(sequence),
+                Err(ExecutionAttemptError::Rejected(reason)) => Err(reason),
+                Err(ExecutionAttemptError::Deferred(reason)) => {
+                    return Err(ExecutionAttemptError::Deferred(reason));
+                }
+            },
         },
         Err(reason) => Err(reason),
     };
     transaction
         .ensure_execution_ready()
         .map_err(ExecutionAttemptError::Deferred)?;
+    let mut c10 = transaction.take_c10_execution();
     if transaction.fastpq_source_quota.intrinsic_rejected()? {
+        if let Some(capture) = &mut c10 {
+            capture.replace_failure();
+        }
         result = Err(TransactionRejectionReason::Validation(
             ValidationFail::NotPermitted(
                 crate::fastpq::source_reservation::admission::SOURCE_INTRINSIC_REJECTION.into(),
@@ -508,24 +600,19 @@ fn execute_network_attempt_with_amx<'attempt>(
             )),
         ));
     }
-    if (requires_forgery_success || requires_keepalive_success)
+    let lifecycle_overflow = completed_network_result_gate(
+        transaction,
+        &result,
+        requires_forgery_success,
+        requires_keepalive_success,
+    )?;
+    // The only rows of a ballot input are an empty success and its two ballot rejections
+    // (design §3.6). No generic limit may manufacture another: such a block is abandoned.
+    if ballot.is_some()
         && let Err(reason) = &result
+        && !matches!(reason, TransactionRejectionReason::AnonymousBallot(_))
     {
-        // Every local refusal above has already returned Deferred, and storage admission
-        // has been checked. This is a completed deterministic failure: drop the original
-        // transaction overlay without recording a rejection fee, output or partial evidence.
-        // The outer rejection's Display omits its nested instruction reason. Keep
-        // the terminal cause so a duplicate cannot masquerade as another R-EX.
-        let mut cause: &dyn std::error::Error = reason;
-        while let Some(source) = cause.source() {
-            cause = source;
-        }
-        let kind = if requires_keepalive_success {
-            "Keepalive failed at execution (K2)"
-        } else {
-            "SCCP forgery evidence failed at execution (R-EX)"
-        };
-        return Err(format!("{kind}: {cause}").into());
+        return Err(format!("an anonymous ballot input met a generic rejection: {reason}").into());
     }
     if let Err(reason) = result {
         transaction
@@ -545,6 +632,7 @@ fn execute_network_attempt_with_amx<'attempt>(
                 height,
                 routing,
                 reason,
+                c10,
                 work,
                 penalties,
                 block_gas_rejection,
@@ -557,7 +645,8 @@ fn execute_network_attempt_with_amx<'attempt>(
                     basis.settle(transaction, signed)
                 }
             }),
-        );
+        )
+        .map(|row| (row, None));
     }
     // The legacy returned DFS vector is not the capture owner. The actual
     // journal also retains nested by-call steps omitted from that vector.
@@ -586,6 +675,18 @@ fn execute_network_attempt_with_amx<'attempt>(
         let budget = transaction.execution_budget();
         transaction.contract_event_journal.take(call, &budget)?
     };
+    let selected_c10 = c10.is_some();
+    if selected_c10 {
+        reservation.select_c10()?;
+    }
+    let output_limit = || -> Result<ExecutionOutputV1, String> {
+        let terminal = ExecutionOutputV1::network_output_limit_rejection(input_index);
+        if selected_c10 {
+            terminal.into_c10_output_limit()
+        } else {
+            Ok(terminal)
+        }
+    };
     let (actual, journal_overflow) = match (callback_capture, event_capture) {
         (
             DrainedCallbacks::Complete { steps, completions },
@@ -596,24 +697,31 @@ fn execute_network_attempt_with_amx<'attempt>(
             result.set_nexus_fee_receipt(fee_receipt);
             result.set_contract_events(events);
             (
-                ExecutionOutputV1::Network(NetworkExecutionOutputV1 {
-                    input_index,
-                    result,
-                    completions,
-                }),
+                network_result_row(c10, input_index, result, completions),
                 false,
             )
         }
-        _ => (
-            ExecutionOutputV1::network_output_limit_rejection(input_index),
-            true,
-        ),
+        _ => (output_limit()?, true),
+    };
+    let overflow = journal_overflow || lifecycle_overflow;
+    let unwrapped = actual;
+    let mut custody;
+    let actual;
+    (actual, custody) = if overflow {
+        (lifecycle::empty(output_limit()?, lifecycle_enabled), None)
+    } else {
+        lifecycle::take(transaction, unwrapped)?
     };
     actual.validate_structure(height, inputs)?;
     let (row, apply) = match reservation.finish(actual)? {
-        ReservedExecutionOutput::Accepted(row) => (row, !journal_overflow),
+        ReservedExecutionOutput::Accepted(row) => (row, !overflow),
         ReservedExecutionOutput::OutputLimit(row) => (row, false),
     };
+    if ballot.is_some() && !apply {
+        // An accepted ballot whose empty row does not fit is never recorded as a failed
+        // carrier: its corpus entry and its row are published together or not at all.
+        return Err("an anonymous ballot output exceeded an execution output limit".into());
+    }
     if (requires_forgery_success || requires_keepalive_success) && !apply {
         // A completed callback/event/output limit can reject an otherwise successful
         // handler. It is also R-EX: never publish a failed carrier without its evidence.
@@ -653,9 +761,39 @@ fn execute_network_attempt_with_amx<'attempt>(
         attempt.apply()?;
     } else {
         drop(attempt);
+        custody = None;
     }
     work.account(state);
-    Ok(row)
+    Ok((row, custody))
+}
+
+/// A local capture refusal wins even when a special Network source also failed.
+/// SCCP forgery events can invoke ordinary data callbacks for registered submitters.
+pub(super) fn completed_network_result_gate(
+    transaction: &StateTransaction<'_, '_>,
+    result: &iroha_data_model::transaction::TransactionResultInner,
+    requires_forgery_success: bool,
+    requires_keepalive_success: bool,
+) -> Result<bool, ExecutionAttemptError<String>> {
+    let lifecycle_overflow = lifecycle::output_limit(transaction)?;
+    if (requires_forgery_success || requires_keepalive_success)
+        && let Err(reason) = result
+    {
+        // Local refusal has already returned Deferred. A completed deterministic
+        // failure drops the overlay without rejection fee, output or partial evidence.
+        // Preserve the original terminal cause and special-source diagnostic.
+        let mut cause: &dyn std::error::Error = reason;
+        while let Some(source) = cause.source() {
+            cause = source;
+        }
+        let kind = if requires_keepalive_success {
+            "Keepalive failed at execution (K2)"
+        } else {
+            "SCCP forgery evidence failed at execution (R-EX)"
+        };
+        return Err(format!("{kind}: {cause}").into());
+    }
+    Ok(lifecycle_overflow)
 }
 
 // These owners are created only after the original business overlay has been dropped.
@@ -669,6 +807,7 @@ struct RejectedNetworkAttempt<'input, 'reservation, Inputs: ?Sized> {
     height: u64,
     routing: RoutingDecision,
     reason: TransactionRejectionReason,
+    c10: Option<crate::state::c10_execution::C10Execution>,
     work: CompletedOutputWork,
     penalties: Vec<crate::state::DeferredGovernanceBallotPenaltyV1>,
     block_gas_rejection: bool,
@@ -688,6 +827,8 @@ fn complete_network_rejection<
         ) -> Result<bool, crate::executor::ExecutionFeeSettlementError>,
     >,
 ) -> Result<ExecutionOutputV1, ExecutionAttemptError<String>> {
+    let lifecycle_enabled = state.lifecycle_output_enabled()?;
+    let maximum = state.callback_output_byte_limit();
     let RejectedNetworkAttempt {
         inputs,
         input,
@@ -696,11 +837,12 @@ fn complete_network_rejection<
         height,
         routing,
         reason,
+        mut c10,
         mut work,
         penalties,
         block_gas_rejection,
         effect_limit_rejection,
-        reservation,
+        mut reservation,
     } = rejected;
     // Confidential work survives every completed attempt. Actual gas/fee
     // eligibility is decided from the real rejection, never its bounded row.
@@ -714,6 +856,9 @@ fn complete_network_rejection<
         settle_rejection_penalties(state, input, execution_index, routing, &penalties)?;
     let penalty_committed = penalty_failure.is_none();
     if let Some(reason) = penalty_failure {
+        if let Some(capture) = &mut c10 {
+            capture.replace_failure();
+        }
         result = Err(reason);
     }
     if !block_gas_rejection && penalty_committed {
@@ -732,6 +877,7 @@ fn complete_network_rejection<
         {
             let mut fee = OutputTransaction::new(state)?;
             let transaction = fee.transaction.as_mut().ok_or("fee attempt is absent")?;
+            lifecycle::arm(transaction, lifecycle_enabled, maximum)?;
             bind_source(transaction, input, execution_index, routing)?;
             // The test scope constrains the actual fee decoder after business rollback.
             #[cfg(test)]
@@ -774,12 +920,16 @@ fn complete_network_rejection<
             match charged {
                 Ok(true) => {
                     require_rejection_fragment(transaction, input, execution_index, routing)?;
+                    lifecycle::require_empty_native_policy(transaction)?;
                     fee_receipt = transaction.pending_nexus_fee_receipt.take();
                     funded_fee = Some(fee);
                 }
                 Ok(false) => drop(fee),
                 Err(error) => {
                     drop(fee);
+                    if let Some(capture) = &mut c10 {
+                        capture.replace_failure();
+                    }
                     result = Err(error);
                 }
             }
@@ -787,18 +937,45 @@ fn complete_network_rejection<
     }
     let mut result = TransactionResult::new(result);
     result.set_nexus_fee_receipt(fee_receipt);
-    let actual = ExecutionOutputV1::Network(NetworkExecutionOutputV1 {
-        input_index,
-        result,
-        completions: Vec::new(),
-    });
+    let actual = network_result_row(c10, input_index, result, Vec::new());
+    if matches!(actual, ExecutionOutputV1::C10(_)) {
+        reservation.select_c10()?;
+    }
     actual.validate_structure(height, inputs)?;
+    let actual = lifecycle::empty(actual, lifecycle_enabled);
     let row = reservation.finish_network_rejection(actual)?;
     // No charge becomes real before its exact receipt-bearing terminal fits.
     if let Some(fee) = funded_fee {
         fee.apply()?;
     }
     Ok(row)
+}
+
+fn network_result_row(
+    capture: Option<crate::state::c10_execution::C10Execution>,
+    input_index: u32,
+    result: TransactionResult,
+    completions: Vec<iroha_data_model::block::execution_output::InvocationCompletionV1>,
+) -> ExecutionOutputV1 {
+    let result = match capture {
+        None => result,
+        Some(capture) => match capture.result(result) {
+            Ok(result) => {
+                return ExecutionOutputV1::C10(ExecutionOutputC10V1 {
+                    source: ExecutionSourceC10V1::Network(input_index),
+                    result,
+                    completions,
+                    trigger_lifecycle: None,
+                });
+            }
+            Err(original) => original,
+        },
+    };
+    ExecutionOutputV1::Network(NetworkExecutionOutputV1 {
+        input_index,
+        result,
+        completions,
+    })
 }
 
 fn settle_rejection_penalties(
@@ -818,11 +995,14 @@ fn settle_rejection_penalties(
             ),
         )));
     }
+    let lifecycle_enabled = state.lifecycle_output_enabled()?;
+    let maximum = state.callback_output_byte_limit();
     let mut penalty = OutputTransaction::new(state)?;
     let transaction = penalty
         .transaction
         .as_mut()
         .ok_or("penalty attempt is absent")?;
+    lifecycle::arm(transaction, lifecycle_enabled, maximum)?;
     bind_source(transaction, input, execution_index, routing)?;
     #[cfg(test)]
     let applied = penalty_decode_test_scope::run(|| {
@@ -855,6 +1035,7 @@ fn settle_rejection_penalties(
     match applied {
         Ok(()) => {
             require_rejection_fragment(transaction, input, execution_index, routing)?;
+            lifecycle::require_empty_native_policy(transaction)?;
             penalty.apply()?;
             Ok(None)
         }

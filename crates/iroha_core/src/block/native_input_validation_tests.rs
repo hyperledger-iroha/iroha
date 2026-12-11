@@ -42,14 +42,12 @@ fn native_validation_rejects_replayed_sealed_signed_identity_from_actual_history
         ))],
         fixture.cadence(),
     );
-    let prepared = ValidBlock::prepare_external_transactions(&proposal);
+    let prepared = ValidBlock::prepare_external_transactions(&proposal, None, None, Vec::new());
     {
         let view = fixture.chain.state().view();
         let transactions = crate::state::StateReadOnlyWithTransactions::transactions(&view);
-        let signed_heights =
-            ValidBlock::committed_heights_for_prepared_transactions(&prepared, transactions);
-        let carrier_heights =
-            ValidBlock::committed_heights_for_entrypoint_carriers(&proposal, transactions);
+        let (signed_heights, carrier_heights) =
+            ValidBlock::committed_transaction_heights(&proposal, &prepared, transactions);
         assert!(signed_heights[0].is_some());
         assert!(carrier_heights[0].is_none());
     }

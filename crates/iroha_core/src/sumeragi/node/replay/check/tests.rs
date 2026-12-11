@@ -1,7 +1,10 @@
 //! Replay checks of genuine certified copies: a clean copy, a certified result this build does not
 //! reproduce, an absent body, a snapshot start on a whole-store copy and the upgrade checkpoint.
 
-use super::super::{NativeReplaySeed, tests::fixture};
+use super::super::{
+    NativeReplaySeed,
+    tests::{fixture, keyed_fixture},
+};
 use super::*;
 use crate::{
     governance::manifest::LaneManifestRegistry,
@@ -20,6 +23,56 @@ fn run<T: Send + 'static>(test: impl FnOnce() -> T + Send + 'static) -> T {
         .unwrap()
         .join()
         .unwrap_or_else(|failure| std::panic::resume_unwind(failure))
+}
+
+#[test]
+fn replay_copy_preserves_portable_prefix_and_sparse_body_unavailability() {
+    run(|| {
+        let (_directory, mut config, kura, fixture) =
+            crate::kura::checkpoint_prefix::tests::imported();
+        let boundary = UpgradeCheckpointV1 {
+            height: 2,
+            block_hash: fixture.hashes[1],
+        };
+        kura.record_history_boundary(&boundary).unwrap();
+        drop(kura);
+        config.init_mode = iroha_config::kura::InitMode::Fast;
+        let (source, _) = Kura::open_test_kura_with_configured_lane_config(
+            &config,
+            &iroha_config::parameters::actual::LaneConfig::default(),
+        )
+        .unwrap();
+        let before = inventory(&source.store_root());
+        let mut copied = 0;
+        let copy = copy_store(
+            &source,
+            &config,
+            &iroha_config::parameters::actual::LaneConfig::default(),
+            &iroha_data_model::nexus::LaneCatalog::default(),
+            &mut |count| copied = count,
+        )
+        .unwrap();
+        assert!(copied > 0);
+        assert_eq!(inventory(&source.store_root()), before);
+        assert_eq!(copy.history_boundary(), Some(boundary));
+        assert_eq!(copy.checkpoint_prefix_height(), Some(2));
+        assert!(
+            copy.native_frame_read(2, fixture.hashes[1])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            copy.checkpoint_prefix_frame(2).unwrap(),
+            Some(fixture.frames[0].clone())
+        );
+        let after = inventory(&copy.store_root());
+        for (path, bytes) in before
+            .iter()
+            .filter(|(path, _)| path.starts_with("checkpoint_prefix"))
+        {
+            assert_eq!(after.get(path), Some(bytes));
+        }
+    });
 }
 
 /// Every file under `root` with its bytes.
@@ -96,8 +149,7 @@ fn restored_destination(seed: &NativeReplaySeed, snapshot: &str, kura: &Arc<Kura
     state.set_oracle(seed.oracle.clone());
     state.install_node_fraud_monitoring(seed.fraud.clone());
     state.set_gov(seed.governance.clone());
-    state.content = seed.content.clone();
-    state.set_settlement(seed.settlement);
+    let _ = state.install_node_content(seed.content.clone());
     Arc::from(state)
 }
 
@@ -174,7 +226,7 @@ fn certified_result_this_build_does_not_reproduce_names_the_first_differing_comp
             .into_parts();
         let replayed_root = body.execution.world_state_root;
         let certified_root = Hash::new(b"a World this build never produces");
-        body.execution.world_state_root = certified_root;
+        body.execution.world_state_root = certified_root.into();
         let preimage = CertifiedResultV1::from_parts_unvalidated(header, body)
             .preimage()
             .unwrap();
@@ -241,7 +293,9 @@ fn absent_body_is_missing_history_above_the_reproduced_prefix() {
 #[test]
 fn whole_store_copy_replays_from_an_authenticated_snapshot_without_touching_the_source() {
     run(|| {
-        let (mut chain, seed, asset) = fixture();
+        // Snapshot restoration requires the keyed profile: an LtHash root binds only the World,
+        // so a decoder refuses a nonempty LtHash snapshot as needing replay from genesis.
+        let (mut chain, seed, asset) = keyed_fixture();
         transfer(&mut chain, &asset, 1_200);
         let snapshot = crate::snapshot::CapturedStateSnapshot::capture(chain.state())
             .expect("stable snapshot cut at height three");
@@ -357,6 +411,63 @@ fn the_upgrade_checkpoint_names_the_block_kura_stores_at_its_height() {
 }
 
 #[test]
+fn copied_store_remembers_its_runtime_floor_without_adoption_configuration() {
+    run(|| {
+        let (chain, seed, _) = fixture();
+        let floor = UpgradeCheckpointV1 {
+            height: 2,
+            block_hash: chain.kura().get_block_hash(index(2)).unwrap(),
+        };
+        chain.kura().record_history_boundary(&floor).unwrap();
+        let copied = copy(&chain, &seed).unwrap();
+        assert_eq!(copied.upgrade_checkpoint(), None);
+        assert_eq!(copied.history_boundary(), Some(floor));
+        let source = inventory(&chain.kura().store_root());
+        let destination = genesis_destination(&chain, &seed);
+        destination.kura().record_history_boundary(&floor).unwrap();
+        let mut replayed = Vec::new();
+        let error = check_replay(inputs(&seed, destination), &mut |height, _| {
+            replayed.push(height);
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ReplayCheckError::BelowCheckpoint {
+                start: 0,
+                checkpoint: 2
+            }
+        ));
+        assert!(replayed.is_empty());
+        assert_eq!(source, inventory(&chain.kura().store_root()));
+    });
+}
+
+#[test]
+fn normal_startup_rejects_empty_state_below_the_store_boundary() {
+    run(|| {
+        let (chain, seed, _) = fixture();
+        let destination = genesis_destination(&chain, &seed);
+        destination
+            .kura()
+            .record_history_boundary(&UpgradeCheckpointV1 {
+                height: 2,
+                block_hash: chain.kura().get_block_hash(index(2)).unwrap(),
+            })
+            .unwrap();
+        let result = crate::sumeragi::node::prepare(PrepareInputs {
+            state: destination,
+            events: tokio::sync::broadcast::channel(1).0,
+            genesis: None,
+            genesis_account: seed.genesis_account.clone(),
+            consensus_mode: seed.consensus_mode,
+        });
+        assert!(
+            matches!(result, Err(NodeError::Input(message)) if message.contains("below runtime history boundary 2"))
+        );
+    });
+}
+
+#[test]
 fn differences_follow_report_order_and_fall_back_to_the_whole_result() {
     run(|| {
         let (chain, _, _) = fixture();
@@ -365,7 +476,7 @@ fn differences_follow_report_order_and_fall_back_to_the_whole_result() {
         let stored = decode_result_preimage(&preimage).unwrap();
         assert!(result_differences(&stored, &stored).is_empty());
         let (header, mut body) = stored.clone().into_parts();
-        body.execution.world_state_root = Hash::new(b"another World");
+        body.execution.world_state_root = Hash::new(b"another World").into();
         body.execution.executed_block_wire_len += 1;
         let produced = CertifiedResultV1::from_parts_unvalidated(header, body);
         let divergence = ReplayDivergence::between(2, &preimage, certified, &produced);

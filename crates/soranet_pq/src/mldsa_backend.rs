@@ -2,10 +2,11 @@
 use super::{
     ML_DSA_CONTEXT_MAX_LEN, MlDsaError, MlDsaKeyPair, MlDsaSuite,
     mldsa_primitives::{
-        PolyVec, matrix_expand, matrix_pointwise, pack_pk, pack_sig, pack_sk, pack_w1,
-        poly_challenge, poly_ntt, unpack_sk, vec_add, vec_caddq, vec_chknorm, vec_decompose,
-        vec_invntt_tomont, vec_make_hint, vec_ntt, vec_pointwise, vec_power2round, vec_reduce,
-        vec_sub, vec_uniform_eta, vec_uniform_gamma1, w1_packed_bytes,
+        PolyVec, hint_weight, matrix_expand, matrix_pointwise, matrix_pointwise_from_seed,
+        pack_hint, pack_pk, pack_sig_response, pack_sk, pack_w1, poly_challenge, poly_ntt,
+        unpack_sk, vec_add, vec_caddq, vec_chknorm, vec_decompose, vec_invntt_tomont, vec_ntt,
+        vec_pointwise, vec_power2round, vec_reduce, vec_sub, vec_uniform_eta, vec_uniform_gamma1,
+        w1_packed_bytes,
     },
     validate_mldsa_secret_key_len,
 };
@@ -16,6 +17,7 @@ const SEEDBYTES: usize = 32;
 const CRHBYTES: usize = 64;
 const TRBYTES: usize = 64;
 const RNDBYTES: usize = 32;
+#[inline]
 pub(super) fn generate_keypair(
     suite: MlDsaSuite,
     coins: &[u8; SEEDBYTES],
@@ -26,6 +28,8 @@ pub(super) fn generate_keypair(
         MlDsaSuite::MlDsa87 => mldsa87::generate_keypair(coins),
     }
 }
+// Expose suite dispatch across crates so fixed-suite clients link one signing kernel.
+#[inline]
 pub(super) fn sign(
     suite: MlDsaSuite,
     secret_key: &[u8],
@@ -42,6 +46,11 @@ pub(super) fn sign(
         MlDsaSuite::MlDsa87 => mldsa87::sign(secret_key, context, message, coins),
     }
 }
+#[expect(
+    clippy::inline_always,
+    reason = "fixed-suite callers can link only the selected key-validation kernel"
+)]
+#[inline(always)]
 pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Result<(), MlDsaError> {
     match suite {
         MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key).map(drop),
@@ -49,6 +58,11 @@ pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Resul
         MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(drop),
     }
 }
+#[expect(
+    clippy::inline_always,
+    reason = "fixed-suite callers can link only the selected key-validation kernel"
+)]
+#[inline(always)]
 pub(super) fn public_key_from_secret_key(
     suite: MlDsaSuite,
     secret_key: &[u8],
@@ -59,7 +73,7 @@ pub(super) fn public_key_from_secret_key(
         MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key),
     }
 }
-fn shake256_into(out: &mut [u8], inputs: &[&[u8]]) {
+pub(super) fn shake256_into(out: &mut [u8], inputs: &[&[u8]]) {
     let mut state = Shake256::default();
     for input in inputs {
         state.update(input);
@@ -80,7 +94,7 @@ macro_rules! mldsa_suite {
         omega = $omega:expr,
         ctilde = $ctilde:expr
     ) => {
-        mod $module {
+        pub(super) mod $module {
             use super::*;
             const K: usize = $k;
             const L: usize = $l;
@@ -102,8 +116,18 @@ macro_rules! mldsa_suite {
             const SECRET_KEY_BYTES: usize =
                 2 * SEEDBYTES + TRBYTES + (L + K) * POLYETA_PACKEDBYTES + K * T0_PACKEDBYTES;
             const SIGNATURE_BYTES: usize = CTILDEBYTES + L * POLYZ_PACKEDBYTES + OMEGA + K;
+            pub(in crate::mldsa) const VERIFIER: crate::mldsa::verifier::Parameters<K, L> =
+                crate::mldsa::verifier::Parameters {
+                    tau: TAU,
+                    beta: BETA,
+                    gamma1: GAMMA1,
+                    gamma2: GAMMA2,
+                    omega: OMEGA,
+                    commitment_bytes: CTILDEBYTES,
+                };
             type Polyvecl = PolyVec<L>;
             type Polyveck = PolyVec<K>;
+            #[inline(never)]
             pub(super) fn generate_keypair(
                 coins: &[u8; SEEDBYTES],
             ) -> Result<MlDsaKeyPair, MlDsaError> {
@@ -119,19 +143,9 @@ macro_rules! mldsa_suite {
                 rhoprime.copy_from_slice(&expanded[SEEDBYTES..SEEDBYTES + CRHBYTES]);
                 let mut key = Zeroizing::new([0_u8; SEEDBYTES]);
                 key.copy_from_slice(&expanded[SEEDBYTES + CRHBYTES..]);
-                let matrix = matrix_expand::<K, L>(&rho);
                 let s1 = vec_uniform_eta::<L>(ETA, &rhoprime, 0);
                 let s2 = vec_uniform_eta::<K>(ETA, &rhoprime, L_U16);
-                let mut s1hat = s1.clone();
-                vec_ntt(&mut s1hat);
-                let mut t = matrix_pointwise(&matrix, &s1hat);
-                vec_reduce(&mut t);
-                vec_invntt_tomont(&mut t);
-                t = vec_add(&t, &s2);
-                vec_caddq(&mut t);
-                let (t1, t0) = vec_power2round(&t);
-                let mut public_key = vec![0_u8; PUBLIC_KEY_BYTES];
-                pack_pk(&mut public_key, &rho, &t1);
+                let (public_key, t0) = public_and_t0_from_secret_parts(&rho, &s1, &s2);
                 let mut tr = Zeroizing::new([0_u8; TRBYTES]);
                 shake256_into(tr.as_mut(), &[&public_key]);
                 let mut secret_key = Zeroizing::new(vec![0_u8; SECRET_KEY_BYTES]);
@@ -141,6 +155,7 @@ macro_rules! mldsa_suite {
                     secret_key,
                 })
             }
+            #[inline(never)]
             pub(super) fn validate_secret_key(secret_key: &[u8]) -> Result<Vec<u8>, MlDsaError> {
                 validate_mldsa_secret_key_len($suite, secret_key)?;
                 let mut rho = Zeroizing::new([0_u8; SEEDBYTES]);
@@ -187,10 +202,9 @@ macro_rules! mldsa_suite {
                 s1: &Polyvecl,
                 s2: &Polyveck,
             ) -> (Vec<u8>, Polyveck) {
-                let matrix = matrix_expand::<K, L>(rho);
                 let mut s1hat = s1.clone();
                 vec_ntt(&mut s1hat);
-                let mut t = matrix_pointwise(&matrix, &s1hat);
+                let mut t = matrix_pointwise_from_seed::<K, L>(rho, &s1hat);
                 vec_reduce(&mut t);
                 vec_invntt_tomont(&mut t);
                 t = vec_add(&t, s2);
@@ -201,6 +215,7 @@ macro_rules! mldsa_suite {
                 (public_key, t0)
             }
             #[allow(clippy::too_many_lines)]
+            #[inline(never)]
             pub(super) fn sign(
                 secret_key: &[u8],
                 context: &[u8],
@@ -236,6 +251,7 @@ macro_rules! mldsa_suite {
                 vec_ntt(&mut s1);
                 vec_ntt(&mut s2);
                 vec_ntt(&mut t0);
+                let mut w1_packed = Zeroizing::new([0_u8; K * w1_packed_bytes(GAMMA2)]);
                 let mut nonce = 0_u16;
                 loop {
                     let y = vec_uniform_gamma1::<L>(GAMMA1, &*rhoprime, nonce);
@@ -247,8 +263,6 @@ macro_rules! mldsa_suite {
                     vec_invntt_tomont(&mut w);
                     vec_caddq(&mut w);
                     let (w1, mut w0) = vec_decompose(GAMMA2, &w);
-                    let polyw1_bytes = w1_packed_bytes(GAMMA2);
-                    let mut w1_packed = Zeroizing::new(vec![0_u8; K * polyw1_bytes]);
                     pack_w1(w1_packed.as_mut(), GAMMA2, &w1);
                     let mut c_tilde = Zeroizing::new([0_u8; CTILDEBYTES]);
                     shake256_into(c_tilde.as_mut(), &[mu.as_ref(), w1_packed.as_ref()]);
@@ -275,12 +289,13 @@ macro_rules! mldsa_suite {
                         continue;
                     }
                     w0 = vec_add(&w0, &h);
-                    let (hint, hint_count) = vec_make_hint(GAMMA2, &w0, &w1);
-                    if hint_count > OMEGA {
+                    if hint_weight(GAMMA2, &w0, &w1) > OMEGA {
                         continue;
                     }
                     let mut signature = vec![0_u8; SIGNATURE_BYTES];
-                    pack_sig(&mut signature, c_tilde.as_ref(), GAMMA1, OMEGA, &z, &hint);
+                    let (response, hint) = signature.split_at_mut(SIGNATURE_BYTES - OMEGA - K);
+                    pack_sig_response(response, c_tilde.as_ref(), GAMMA1, &z);
+                    pack_hint(hint, GAMMA2, &w0, &w1);
                     return Ok(signature);
                 }
             }

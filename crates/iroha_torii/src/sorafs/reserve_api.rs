@@ -453,6 +453,19 @@ fn validate_reserve_signed_transaction(
     transaction: &SignedTransaction,
     route: ReserveCommandRouteV1,
 ) -> Result<(), Response> {
+    // Live admission comes first (`specs/account_id_commitment.md` section 5.3; review F5
+    // and F6): ordinary admission's checks before step S, then the signature, then this
+    // route's own restrictions (its network, envelope fields and route). A foreign network
+    // is admission's envelope refusal and a witness that does not bind is
+    // `AuthorityWitnessMismatch`, whatever the route checks.
+    crate::routing::submission_pre_signature_checks(&state.state, transaction)
+        .map_err(IntoResponse::into_response)?;
+    transaction.verify_signature().map_err(|_| {
+        json_error(
+            StatusCode::FORBIDDEN,
+            "SoraFS reserve transaction signature or authority binding is invalid",
+        )
+    })?;
     validate_reserve_signed_envelope_and_route(state.state.network_id_ref(), transaction, route)?;
     let view = state.state.query_view();
     let policy = FindSorafsReservePolicy::new()
@@ -588,12 +601,6 @@ fn validate_reserve_signed_envelope_and_route(
             "SoraFS reserve transaction network does not match this peer",
         ));
     }
-    transaction.verify_signature().map_err(|_| {
-        json_error(
-            StatusCode::FORBIDDEN,
-            "SoraFS reserve transaction signature or authority binding is invalid",
-        )
-    })?;
 
     if transaction.creation_time().is_zero()
         || transaction.time_to_live() != Some(RESERVE_TRANSACTION_TTL_V1)
@@ -1599,9 +1606,9 @@ fn walk_query(
                 "SoraFS reserve query component must contain `=`",
             )
         })?;
-        let key = urlencoding::decode(raw_key)
+        let key = crate::percent_encoding::decode(raw_key)
             .map_err(|_| json_error(StatusCode::BAD_REQUEST, "invalid reserve query key"))?;
-        let value = urlencoding::decode(raw_value)
+        let value = crate::percent_encoding::decode(raw_value)
             .map_err(|_| json_error(StatusCode::BAD_REQUEST, "invalid reserve query value"))?;
         visit(key.as_ref(), value.as_ref())
             .map_err(|error| json_error(StatusCode::BAD_REQUEST, error))?;
@@ -1980,6 +1987,48 @@ mod tests {
         ) -> Poll<Result<(), Self::Error>> {
             self.poll_flush(context)
         }
+    }
+    #[test]
+    fn signed_boundary_admits_before_its_own_checks() {
+        // Review F5/F6: the reserve route admits the transaction (ordinary admission's
+        // checks before step S, then the signature) before its own envelope and route
+        // rules. The forgery input (another key's witness with that key's valid signature
+        // over the final payload) is refused at W4 with the admission reject code, not as a
+        // route signature failure, and a foreign network is admission's envelope refusal,
+        // not the route's network refusal.
+        let app =
+            crate::tests_runtime_handlers::mk_app_state_for_tests_with_world(World::default());
+        let network_id = *app.state.network_id_ref();
+        let route = ReserveCommandRouteV1::RequestMovement(ReserveMovementKindV1::Withdrawal);
+        let honest = signed_transaction(
+            &network_id,
+            movement(ReserveMovementKindV1::Withdrawal),
+            |builder| builder,
+        );
+        validate_reserve_signed_envelope_and_route(&network_id, &honest, route)
+            .expect("the honest envelope matches the route");
+        let attacker =
+            KeyPair::try_from_seed(vec![0xB4; 32], Algorithm::Ed25519).expect("attacker key");
+        let forged = crate::forged_witness_transaction_for_test(&honest, &attacker);
+        let response = validate_reserve_signed_transaction(&app, &forged, route)
+            .expect_err("the carried witness does not bind the authority");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()
+        );
+        let foreign = signed_transaction(
+            &reserve_test_network_id(0xA2),
+            movement(ReserveMovementKindV1::Withdrawal),
+            |builder| builder,
+        );
+        let response = validate_reserve_signed_transaction(&app, &foreign, route)
+            .expect_err("a foreign network is refused");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            "transaction_rejected"
+        );
     }
     #[test]
     fn signed_boundary_rejects_wrong_route_network_and_noncanonical_envelope_fields() {

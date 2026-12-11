@@ -25,7 +25,7 @@ use super::{
     deep_geometry::{
         CONSTRAINTS, DeepGeometry, FRI_ARITIES, FRI_DEGREES, FRI_LENGTHS, LDE_ROWS, QUERY_COUNT,
     },
-    deep_proof::{self, DeepProof, OpeningPlans},
+    deep_proof::{self, DecodedProof, DeepProof, OpeningPlans},
     deep_relation::DeepRelation,
     fri_fold::FriFoldPlan,
     merkle_multiproof::MultiproofPlan,
@@ -260,7 +260,7 @@ pub(super) fn verify_committed(
 ) -> Result<VerifiedDeepProof> {
     let result = (|| {
         preflight(relation, bytes.len(), limits)?;
-        let proof = deep_proof::decode_with_allocation(
+        let proof = DecodedProof::decode(
             bytes,
             limits.max_proof_bytes,
             limits.max_decode_allocation_charges,
@@ -283,13 +283,13 @@ pub(super) fn verify(
 ) -> Result<VerificationWork> {
     // Decode enforces byte, aggregate allocation/element and shape ceilings
     // before any transcript expansion or public AIR preparation below.
-    let proof = deep_proof::decode(bytes, max_proof_bytes)?;
+    let proof = DecodedProof::decode(bytes, max_proof_bytes, deep_proof::MAX_ALLOCATION_CHARGES)?;
     Ok(verify_decoded(relation, &proof, bytes.len())?.work())
 }
 
 fn verify_decoded(
     relation: &impl DeepRelation,
-    proof: &DeepProof,
+    proof: &DecodedProof,
     proof_bytes: usize,
 ) -> Result<VerifiedDeepProof> {
     let binding = Context::for_relation(relation).map_err(binding_error)?;
@@ -305,7 +305,11 @@ pub(super) fn verify_under_binding_for_test(
     bytes: &[u8],
     binding: &Context,
 ) -> Result<VerificationWork> {
-    let proof = deep_proof::decode(bytes, deep_proof::MAX_FRAME_BYTES)?;
+    let proof = DecodedProof::decode(
+        bytes,
+        deep_proof::MAX_FRAME_BYTES,
+        deep_proof::MAX_ALLOCATION_CHARGES,
+    )?;
     Ok(verify_bound(relation, &proof, bytes.len(), binding)?.work())
 }
 
@@ -314,11 +318,11 @@ pub(super) fn verify_under_binding_for_test(
 /// committed roots, every fold and the whole terminal.
 fn verify_bound(
     relation: &impl DeepRelation,
-    proof: &DeepProof,
+    decoded: &DecodedProof,
     proof_bytes: usize,
     binding: &Context,
 ) -> Result<VerifiedDeepProof> {
-    let geometry = DeepGeometry::new()?;
+    let proof = decoded.proof();
     let mut transcript = Transcript::new(binding.clone());
     if transcript.challenge().map_err(binding_error)? != Message::Dummy {
         return Err(shape(
@@ -333,14 +337,6 @@ fn verify_bound(
         .commit_root(Oracle::QuotientAndMask, proof.quotient_root.as_fastpq())
         .map_err(binding_error)?;
     let z = fields(&mut transcript, 1)?[0];
-    let composition = geometry.check_ood(
-        relation.deep_relation(),
-        &alphas,
-        z,
-        &proof.ood.current,
-        &proof.ood.next,
-        &proof.ood.quotient,
-    )?;
     transcript
         .commit_ood(&proof.ood.current, &proof.ood.next, &proof.ood.quotient)
         .map_err(binding_error)?;
@@ -363,18 +359,28 @@ fn verify_bound(
             "DEEP final transcript message must contain complete queries",
         ));
     };
-    let queries: Vec<_> = queries.into_iter().map(|index| index as usize).collect();
-    let plans = deep_proof::preflight(proof, &queries)?;
-    let (initial_leaves, initial_parents) = authenticate(binding, proof, &plans)?;
+    // The initial ordered queries uniquely determine every folded group and
+    // frontier. Bind the checked plans before performing the OOD AIR evaluation.
+    let plans = decoded.plans_for(&queries)?;
+    let geometry = DeepGeometry::new()?;
+    let composition = geometry.check_ood(
+        relation.deep_relation(),
+        &alphas,
+        z,
+        &proof.ood.current,
+        &proof.ood.next,
+        &proof.ood.quotient,
+    )?;
+    let (initial_leaves, initial_parents) = authenticate(binding, proof, plans)?;
     let (fold_checks, fri_leaves, fri_parents) = check_chains(
         &geometry,
         &composition,
         lambda,
         &betas,
-        &queries,
+        plans.initial.queried_indices(),
         proof,
         binding,
-        &plans,
+        plans,
     )?;
     let leaf_hashes = initial_leaves + fri_leaves;
     let parent_hashes = initial_parents + fri_parents;
@@ -551,6 +557,7 @@ fn walk_chains(
 ) -> Result<(usize, usize, usize)> {
     let mut domain = geometry.domain();
     let mut known = Vec::with_capacity(QUERY_COUNT);
+    let composition = composition.for_challenge(lambda)?;
     for (ordinal, &index) in queries.iter().enumerate() {
         let pair = &proof.quotients[ordinal];
         let value = composition
@@ -558,7 +565,6 @@ fn walk_chains(
                 domain.point(index),
                 &proof.rows[ordinal].values,
                 &[pair.low, pair.high],
-                lambda,
             )?
             .mul(lambda)
             .add(pair.composition_mask);

@@ -2,6 +2,7 @@
 
 use super::*;
 use iroha_allocation::{AllocationBudget, AllocationRefusal, release::ReleaseFuture};
+use ivm_abi::error::VmDeferral;
 use std::{
     future::Future,
     pin::Pin,
@@ -37,9 +38,9 @@ fn prepare(cache: &mut IvmCache) -> GenericProgramSummary {
 fn capacity_refusal<T>(result: &Result<T, ivm::VMError>) {
     assert!(matches!(
         result,
-        Err(ivm::VMError::AllocationDeferred(
+        Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(
             AllocationRefusal::Capacity { .. }
-        ))
+        )))
     ));
 }
 
@@ -48,12 +49,13 @@ fn prepared_arrays_refuse_original_pool_and_survive_eviction_until_final_owner()
     let _retention = retention();
     let program = super::tests::minimal_program();
     let hash = ivm::contract_code_hash(&program);
-    let diagnostic = ivm::prepare_contract(Arc::<[u8]>::from(program.clone())).unwrap();
+    let diagnostic =
+        crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(program.clone())).unwrap();
     let budget = AllocationBudget::new(0);
     let cache = PreparedContractCache::with_execution_budget(1, budget.clone());
     assert!(matches!(
         cache.get_or_prepare(hash, &program),
-        Err(ivm::VMError::AllocationDeferred(_))
+        Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(_)))
     ));
     assert_eq!(budget.peak_reserved_bytes(), 0);
     assert!(cache.get(hash).is_none());
@@ -89,10 +91,10 @@ fn generic_verifier_refuses_zero_original_pool_and_retries_without_publishing() 
     let program = super::tests::minimal_generic_program();
     assert!(matches!(
         cache.summarize_generic_program(&program),
-        Err(ivm::VMError::AllocationDeferred(AllocationRefusal::ExceedsLimit {
+        Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(AllocationRefusal::ExceedsLimit {
             requested_bytes,
             limit_bytes: 0,
-        })) if requested_bytes > 0
+        }))) if requested_bytes > 0
     ));
     assert_eq!(budget.reserved_bytes(), 0);
     assert_eq!(budget.peak_reserved_bytes(), 0);
@@ -156,17 +158,22 @@ fn generic_template_refusal_releases_unpublished_vm_and_allows_retry() {
     let mut measured = ivm::IVM::try_new_with_memory_budget(GAS, &budget).unwrap();
     measured.set_zk_trace_enabled(false);
     measured.memory.set_heap_max_limit(HEAP).unwrap();
-    measured.load_program(summary.program()).unwrap();
+    measured
+        .load_program_for_profile(
+            summary.program(),
+            crate::ivm_test_support::declared_profile(summary.program()),
+        )
+        .unwrap();
     let vm_bytes = budget.reserved_bytes();
     drop(measured);
     budget.set_limit_bytes(vm_bytes);
 
     assert!(matches!(
         cache.checkout_generic_runtime(&summary, GAS, HEAP),
-        Err(ivm::VMError::AllocationDeferred(
+        Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(
             AllocationRefusal::Capacity { limit_bytes, .. }
                 | AllocationRefusal::ExceedsLimit { limit_bytes, .. }
-        )) if limit_bytes == vm_bytes
+        ))) if limit_bytes == vm_bytes
     ));
     assert_eq!(budget.reserved_bytes(), summary_bytes);
     assert!(cache.with_local(|local| local.runtime_templates.is_empty()));

@@ -991,7 +991,9 @@ def _worker():
                 if declared is not None and int(declared) != len(body):
                     raise ValueError("response Content-Length mismatch")
                 result["body"] = bytes(body)
-                if request["alias_policy"]:
+                # SoraFS evaluates proofs only on HTTP 200 with a nonempty
+                # Sora-Proof. Keep its native import off other workers' deadlines.
+                if request["alias_policy"] and response.status_code == 200 and response.headers.get("Sora-Proof"):
                     from iroha_python.sorafs import SorafsAliasError
                     try:
                         result["alias_evaluation"] = _enforce_worker_alias(response, request)

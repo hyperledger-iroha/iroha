@@ -3,7 +3,7 @@ import XCTest
 
 final class ConnectWalletRequestTests: XCTestCase {
     private let baseURL = URL(string: "https://wallet-node.example")!
-    private let appKey = Data(repeating: 1, count: 32)
+    private let appKey = Data(repeating: 1, count: 1184)
     private let nonce = Data(repeating: 2, count: 16)
     private let token = connectBase64URL(Data(repeating: 7, count: 32))
     private let relay = connectBase64URL(Data(repeating: 8, count: 32))
@@ -55,7 +55,11 @@ final class ConnectWalletRequestTests: XCTestCase {
 
     func testLaunchIdentityMatchesSharedCanonicalFixture() throws {
         let fixture = try sharedFixture()
-        let request = try parse()
+        let request = try parse(uri([
+            "sid": try XCTUnwrap(fixture["sid_base64url"] as? String),
+            "app_pk": try XCTUnwrap(fixture["app_pk_base64url"] as? String),
+            "nonce": try XCTUnwrap(fixture["nonce_base64url"] as? String),
+        ]))
         XCTAssertEqual(request.networkID.literal, fixture["network_id"] as? String)
         XCTAssertEqual(request.sid, fixture["sid_base64url"] as? String)
         XCTAssertEqual(request.sessionID.hexEncodedString(), fixture["sid_hex"] as? String)
@@ -65,6 +69,33 @@ final class ConnectWalletRequestTests: XCTestCase {
         var exported = request.sessionID
         exported[0] ^= 1
         XCTAssertNotEqual(exported, request.sessionID)
+    }
+
+    func testWalletApprovalVerifiesTheSharedMlDsaSignatureAndMlKemKeys() throws {
+        let fixture = try sharedFixture()
+        let approval = try XCTUnwrap(fixture["approval"] as? [String: Any])
+        func bytes(_ object: [String: Any], _ key: String) throws -> Data {
+            try XCTUnwrap(Data(hexString: try XCTUnwrap(object[key] as? String)))
+        }
+        let sid = try bytes(fixture, "sid_hex")
+        let ciphertext = try bytes(approval, "wallet_ct_hex")
+        let keys = try ConnectCrypto.decapsulate(privateKey: bytes(fixture, "app_sk_hex"),
+                                                walletCiphertext: ciphertext,
+                                                sessionID: sid)
+        XCTAssertEqual(keys.appToWallet, try bytes(fixture, "k_app_hex"))
+        XCTAssertEqual(keys.walletToApp, try bytes(fixture, "k_wallet_hex"))
+        let signature = try bytes(approval, "signature_hex")
+        let account = try XCTUnwrap(approval["account_id"] as? String)
+        func verify(_ algorithm: String) throws {
+            try ConnectCrypto.verifyApprovalSignature(
+                networkID: network, sessionID: sid, appPublicKey: bytes(fixture, "app_pk_hex"),
+                walletCiphertext: ciphertext, accountID: account, permissions: nil, proof: nil,
+                relayAuthHash: bytes(fixture, "relay_auth_hash_hex"),
+                walletSignature: ConnectWalletSignature(algorithm: algorithm, signature: signature)
+            )
+        }
+        XCTAssertNoThrow(try verify("ml-dsa"))
+        XCTAssertThrowsError(try verify("ed25519"))
     }
 
     func testCanonicalRequestKeepsTokenOutOfURLDescriptionsAndErrors() throws {
@@ -143,7 +174,7 @@ final class ConnectWalletRequestTests: XCTestCase {
     func testNativeCodecAndOwnerRejectForeignIdentityDirectionCountersAndKindWithoutConsumption() throws {
         let request = try parse()
         let wrongFrames = try [openBytes(network: TestNetworkIds.canonical),
-                               openBytes(appKey: Data(repeating: 3, count: 32)),
+                               openBytes(appKey: Data(repeating: 3, count: 1184)),
                                openBytes(nonce: Data(repeating: 4, count: 16))]
         for bytes in wrongFrames { XCTAssertThrowsError(try request.acceptOpen(bytes)) }
         // The canonical native encoder itself refuses invalid Open direction/counter fields.
@@ -185,53 +216,53 @@ final class ConnectWalletRequestTests: XCTestCase {
         let fixture = try sharedFixture()
         let approval = try XCTUnwrap(fixture["approval"] as? [String: Any])
         let account = try XCTUnwrap(approval["account_id"] as? String)
-        let walletKey = try XCTUnwrap(Data(hexString: try XCTUnwrap(approval["wallet_pk_hex"] as? String)))
+        let walletKey = try XCTUnwrap(Data(hexString: try XCTUnwrap(approval["wallet_ct_hex"] as? String)))
         let permissions = ConnectPermissions(methods: ["SIGN_REQUEST_TX"], events: ["DISPLAY_REQUEST"])
         let proof = ConnectSignInProof(domain: "wallet.example", uri: "https://wallet.example",
                                       statement: "Approve", issuedAt: "2026-01-01T00:00:00Z", nonce: "original")
-        XCTAssertThrowsError(try request.buildApprovalPreimage(walletPublicKey: walletKey,
+        XCTAssertThrowsError(try request.buildApprovalPreimage(walletCiphertext: walletKey,
             accountID: account, permissions: permissions, proof: proof))
         try request.acceptOpen(openBytes())
-        let actual = try request.buildApprovalPreimage(walletPublicKey: walletKey,
+        let actual = try request.buildApprovalPreimage(walletCiphertext: walletKey,
             accountID: account, permissions: permissions, proof: proof)
         let expected = try ConnectCrypto.buildApprovalPreimage(networkID: network,
-            sessionID: request.sessionID, appPublicKey: appKey, walletPublicKey: walletKey,
+            sessionID: request.sessionID, appPublicKey: appKey, walletCiphertext: walletKey,
             accountID: account, permissions: permissions, proof: proof,
             relayAuthHash: ConnectCrypto.relayAuthHash(sessionID: request.sessionID, relayToken: relay))
         XCTAssertEqual(actual, expected)
         let otherRelay = try parse(uri(["relay": connectBase64URL(Data(repeating: 9, count: 32))]))
         try otherRelay.acceptOpen(openBytes())
-        XCTAssertNotEqual(actual, try otherRelay.buildApprovalPreimage(walletPublicKey: walletKey,
+        XCTAssertNotEqual(actual, try otherRelay.buildApprovalPreimage(walletCiphertext: walletKey,
             accountID: account, permissions: permissions, proof: proof))
-        XCTAssertNotEqual(actual, try request.buildApprovalPreimage(walletPublicKey: walletKey,
+        XCTAssertNotEqual(actual, try request.buildApprovalPreimage(walletCiphertext: walletKey,
             accountID: account, permissions: nil, proof: proof))
-        XCTAssertNotEqual(actual, try request.buildApprovalPreimage(walletPublicKey: walletKey,
+        XCTAssertNotEqual(actual, try request.buildApprovalPreimage(walletCiphertext: walletKey,
             accountID: account, permissions: permissions, proof: nil))
-        XCTAssertThrowsError(try request.buildApprovalPreimage(walletPublicKey: Data(),
+        XCTAssertThrowsError(try request.buildApprovalPreimage(walletCiphertext: Data(),
             accountID: account, permissions: permissions, proof: proof))
     }
 
     func testSignedApprovalWireIsLaunchBoundAndPreparedOnce() throws {
         let request = try parse()
         let signer = try SigningKey.ed25519(privateKey: Data(repeating: 0x44, count: 32))
-        let account = try AccountId.makeI105(publicKey: signer.publicKey())
-        let walletKey = Data(repeating: 3, count: 32)
+        let account = try AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName)
+        let walletKey = Data(repeating: 3, count: 1088)
         let permission = ConnectPermissions(methods: ["SIGN_REQUEST_TX"])
         let raw = try openBytes()
-        var invalid = ConnectApprove(walletPublicKey: walletKey, accountID: account,
+        var invalid = ConnectApprove(walletCiphertext: walletKey, accountID: account,
             permissions: permission, walletSignature: ConnectWalletSignature(algorithm: "ed25519",
                 signature: Data(repeating: 0, count: 64)))
         XCTAssertThrowsError(try request.prepareApproval(invalid))
         try request.acceptOpen(raw)
-        let preimage = try request.buildApprovalPreimage(walletPublicKey: walletKey,
+        let preimage = try request.buildApprovalPreimage(walletCiphertext: walletKey,
             accountID: account, permissions: permission, proof: nil)
         let signature = try signer.sign(preimage)
-        let valid = ConnectApprove(walletPublicKey: walletKey, accountID: account,
+        let valid = ConnectApprove(walletCiphertext: walletKey, accountID: account,
             permissions: permission,
             walletSignature: ConnectWalletSignature(algorithm: "ed25519", signature: signature))
         XCTAssertThrowsError(try request.prepareApproval(invalid))
         invalid = valid
-        invalid.walletPublicKey[0] ^= 1
+        invalid.walletCiphertext[0] ^= 1
         XCTAssertThrowsError(try request.prepareApproval(invalid))
         invalid = valid
         invalid.permissions = nil
@@ -275,7 +306,7 @@ final class ConnectWalletRequestTests: XCTestCase {
         let relayHash = try ConnectCrypto.relayAuthHash(sessionID: sid, relayToken: XCTUnwrap(tokens["relay"]))
         XCTAssertEqual(relayHash.hexEncodedString(), fixture["relay_auth_hash_hex"] as? String)
         let preimage = try ConnectCrypto.buildApprovalPreimage(networkID: network, sessionID: sid,
-            appPublicKey: appKey, walletPublicKey: XCTUnwrap(Data(hexString: XCTUnwrap(approval["wallet_pk_hex"] as? String))),
+            appPublicKey: XCTUnwrap(Data(hexString: XCTUnwrap(fixture["app_pk_hex"] as? String))), walletCiphertext: XCTUnwrap(Data(hexString: XCTUnwrap(approval["wallet_ct_hex"] as? String))),
             accountID: XCTUnwrap(approval["account_id"] as? String), permissions: nil, proof: nil,
             relayAuthHash: relayHash)
         XCTAssertEqual(preimage.hexEncodedString(), approval["approve_preimage_hex"] as? String)

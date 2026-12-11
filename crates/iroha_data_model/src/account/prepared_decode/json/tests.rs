@@ -20,7 +20,10 @@ fn account(seed: u8) -> AccountId {
 fn multi() -> AccountId {
     let members = [0x35, 0x36]
         .into_iter()
-        .map(|seed| MultisigMember::new(account(seed).try_signatory().unwrap().clone(), 1).unwrap())
+        .map(|seed| {
+            let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).unwrap();
+            MultisigMember::new(key.public_key().clone(), 1).unwrap()
+        })
         .collect();
     AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap())
 }

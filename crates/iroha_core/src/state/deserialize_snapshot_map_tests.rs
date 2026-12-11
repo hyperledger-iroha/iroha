@@ -188,6 +188,53 @@ fn snapshot_index_nested_objects_unwind_and_schema_failures_reclaim_original_cus
 }
 
 #[test]
+fn source_order_refuses_reordered_unknown_and_missing_keys_distinctly() {
+    let order = |error: Result<(), json::Error>| {
+        matches!(error, Err(json::Error::InvalidField { ref field, ref message })
+            if field == "state" && message.contains("canonical schema order"))
+    };
+    let unknown = |error: Result<(), json::Error>, key: &str| {
+        matches!(error, Err(json::Error::InvalidField { ref field, ref message })
+            if field == key && message.contains("unknown field"))
+    };
+    let missing = |error: Result<(), json::Error>, key: &str| {
+        let Err(json::Error::MissingField { field }) = error else {
+            return false;
+        };
+        field == key
+    };
+    let budget = AllocationBudget::new(1 << 16);
+    // The admitted index of a signed snapshot and the test-only source-order fixture agree.
+    let admitted =
+        SnapshotJsonMap::parse_admitted(r#"{"a":0,"b":1}"#, "state", &["a", "b", "c"], &budget)
+            .unwrap();
+    let fixture = SnapshotJsonMap::parse(r#"{"a":0,"b":1}"#, "state").unwrap();
+    for map in [&admitted, &fixture] {
+        map.require_source_order(&["a", "b"], "state").unwrap();
+        // Every expected key is present, in the wrong order.
+        assert!(order(map.require_source_order(&["b", "a"], "state")));
+        // An unexpected extra key is refused by name before any other check.
+        assert!(unknown(
+            map.require_source_order(&["a"], "state"),
+            "state.b"
+        ));
+        assert!(unknown(
+            map.require_source_order(&["c", "a"], "state"),
+            "state.b"
+        ));
+        // An expected key that is absent is reported as missing, not as an order refusal.
+        assert!(missing(
+            map.require_source_order(&["a", "c", "b"], "state"),
+            "state.c"
+        ));
+        assert!(missing(
+            map.require_source_order(&["c", "b", "a"], "state"),
+            "state.c"
+        ));
+    }
+}
+
+#[test]
 fn snapshot_comparison_streams_hash_keys_and_nested_values_without_scratch() {
     let hash = iroha_crypto::Hash::new(b"snapshot comparison hash");
     let value = BTreeMap::from([(hash, vec![hash])]);
@@ -298,8 +345,7 @@ fn snapshot_index_is_sized_by_its_schema_not_the_input_entry_count() {
         SnapshotJsonMap::parse_admitted(r#"{"a":0}"#, "state", &["a", "b"], &original).unwrap();
     assert!(matches!(
         short.require_source_order(&["a", "b"], "state"),
-        Err(json::Error::InvalidField { ref field, ref message })
-            if field == "state" && message.contains("canonical schema order")
+        Err(json::Error::MissingField { ref field }) if field == "state.b"
     ));
     drop(short);
     assert_eq!(original.reserved_bytes(), 0);
@@ -395,18 +441,21 @@ fn admitted_world_decoder_rejects_reordered_missing_and_unknown_fields_itself() 
         iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
     );
     // Both objects index admitted known fields; only the World decoder sees the schema.
-    for source in [render(&reordered), render(&missing)] {
+    let missing_field = format!("world.{}", entries[1].0);
+    for (source, reordering) in [(render(&reordered), true), (render(&missing), false)] {
         let map = SnapshotJsonMap::parse_world_fixture(&source).unwrap();
         let error = match parse_world(&budget, map, &seed) {
             Ok(_) => panic!("the World decoder itself must reject noncanonical admitted fields"),
             Err(error) => error,
         };
         assert!(
-            matches!(
-                &error,
-                StateRestoreError::Serialization(json::Error::InvalidField { field, message })
-                    if field == "world" && message.contains("canonical schema order")
-            ),
+            match &error {
+                StateRestoreError::Serialization(json::Error::InvalidField { field, message }) =>
+                    reordering && field == "world" && message.contains("canonical schema order"),
+                StateRestoreError::Serialization(json::Error::MissingField { field }) =>
+                    !reordering && *field == missing_field,
+                _ => false,
+            },
             "{error:?}"
         );
     }
@@ -542,4 +591,323 @@ fn evidence_comparison_matches_ordinary_writer_for_native_and_sccp_records() {
         EvidencePenaltyStatus::Pending
     );
     assert_eq!(snapshot.revert_map().get(&sccp_key), Some(&None));
+}
+
+#[test]
+fn a_world_without_its_uninstalled_members_restores_them_empty() {
+    use crate::runtime::catalog::{
+        additions::test_additions::{CELL, LOG, TABLE},
+        test_catalog,
+    };
+    test_catalog::with_additions(&[LOG], || {
+        let world = World::default();
+        let encoded = json::to_json(&world).unwrap();
+        let mut uninstalled =
+            crate::runtime::uninstalled_world_members(world.runtime_selection.view().get())
+                .expect("uninstalled members")
+                .members;
+        uninstalled.sort_unstable();
+        // The profile-owned generic carrier backing stays uninstalled beside the addition's.
+        let mut added = [
+            TABLE,
+            CELL,
+            crate::runtime::catalog::generic_carriers::STORAGE_OWNER,
+        ]
+        .map(|field| field.strip_prefix("world.").unwrap());
+        added.sort_unstable();
+        assert_eq!(
+            uninstalled, added,
+            "the members an addition adds stay uninstalled until a change set activates it"
+        );
+        let members = json_object_members(&encoded).unwrap();
+        let written: Vec<String> = members
+            .iter()
+            .filter(|(key, _)| !uninstalled.iter().any(|member| member == key))
+            .map(|(key, raw)| format!("\"{key}\":{raw}"))
+            .collect();
+        let written = format!("{{{}}}", written.join(","));
+        let ivm = IVM::new(0);
+        let seed = IvmSeed {
+            ivm: &ivm,
+            _marker: PhantomData,
+        };
+        let budget = AllocationBudget::new(
+            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+        );
+
+        let mut map = SnapshotJsonMap::parse_world_fixture(&written).unwrap();
+        map.omit_uninstalled_world_members().unwrap();
+        let restored = match parse_world(&budget, map, &seed) {
+            Ok(restored) => restored,
+            Err(error) => panic!("a World without its uninstalled members restores: {error:?}"),
+        };
+        let restored = json::to_json(&restored).unwrap();
+        let restored = json_object_members(&restored).unwrap();
+        let raw = |members: &[(&str, &str)], member: &str| {
+            members
+                .iter()
+                .find(|(key, _)| *key == member)
+                .map(|(_, raw)| raw.to_string())
+        };
+        for member in &uninstalled {
+            assert_eq!(
+                raw(&restored, member),
+                raw(&members, member),
+                "{member} restores as the empty World holds it"
+            );
+        }
+
+        // The writer leaves uninstalled members out, so a snapshot carrying one is not canonical.
+        let mut map = SnapshotJsonMap::parse_world_fixture(&encoded).unwrap();
+        map.omit_uninstalled_world_members().unwrap();
+        assert!(
+            parse_world(&budget, map, &seed).is_err(),
+            "an uninstalled member in the snapshot is refused"
+        );
+    });
+}
+
+#[test]
+fn a_world_without_an_uninstalled_nested_member_restores_it_empty() {
+    use crate::runtime::catalog::{
+        additions::test_additions::{NESTED, NESTED_MEMBER},
+        test_catalog,
+    };
+    test_catalog::with_additions(&[NESTED], || {
+        let world = World::default();
+        let encoded = json::to_json(&world).unwrap();
+        let uninstalled =
+            crate::runtime::uninstalled_world_members(world.runtime_selection.view().get())
+                .expect("uninstalled members");
+        // Only the profile-owned generic carrier backing stays out at the top level.
+        let backing = crate::runtime::catalog::generic_carriers::STORAGE_OWNER
+            .strip_prefix("world.")
+            .unwrap();
+        assert_eq!(uninstalled.members, [backing]);
+        assert_eq!(uninstalled.nested, [("triggers", vec![NESTED_MEMBER])]);
+        // What the writer leaves: the trigger set without the uninstalled member.
+        let members = json_object_members(&encoded).unwrap();
+        let written: Vec<String> = members
+            .iter()
+            .filter(|(key, _)| *key != backing)
+            .map(|(key, raw)| {
+                if *key != "triggers" {
+                    return format!("\"{key}\":{raw}");
+                }
+                let children: Vec<String> = json_object_members(raw)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|(child, _)| *child != NESTED_MEMBER)
+                    .map(|(child, raw)| format!("\"{child}\":{raw}"))
+                    .collect();
+                format!("\"triggers\":{{{}}}", children.join(","))
+            })
+            .collect();
+        let written = format!("{{{}}}", written.join(","));
+        let ivm = IVM::new(0);
+        let seed = IvmSeed {
+            ivm: &ivm,
+            _marker: PhantomData,
+        };
+        let budget = AllocationBudget::new(
+            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+        );
+
+        let mut map = SnapshotJsonMap::parse_world_fixture(&written).unwrap();
+        map.omit_uninstalled_world_members().unwrap();
+        assert_eq!(map.uninstalled_children("triggers"), [NESTED_MEMBER]);
+        assert!(map.uninstalled_children("accounts").is_empty());
+        let restored = match parse_world(&budget, map, &seed) {
+            Ok(restored) => restored,
+            Err(error) => {
+                panic!("a World without its uninstalled nested member restores: {error:?}")
+            }
+        };
+        assert_eq!(
+            json::to_json(&restored.triggers).unwrap(),
+            json::to_json(&world.triggers).unwrap(),
+            "the uninstalled nested member restores as the empty World holds it"
+        );
+
+        // The writer leaves the nested member out, so a snapshot carrying it is refused.
+        let carrying: Vec<String> = members
+            .iter()
+            .filter(|(key, _)| *key != backing)
+            .map(|(key, raw)| format!("\"{key}\":{raw}"))
+            .collect();
+        let carrying = format!("{{{}}}", carrying.join(","));
+        let mut map = SnapshotJsonMap::parse_world_fixture(&carrying).unwrap();
+        map.omit_uninstalled_world_members().unwrap();
+        let Err(error) = parse_world(&budget, map, &seed) else {
+            panic!("an uninstalled nested member in the snapshot is refused");
+        };
+        assert!(format!("{error:?}").contains("triggers"), "{error:?}");
+    });
+}
+
+#[test]
+fn a_baseline_world_excludes_additions_and_independent_profile_storage() {
+    let world = World::default();
+    let catalog = crate::runtime::release_catalog().expect("release catalog");
+    let mut added: Vec<String> = catalog
+        .additions
+        .iter()
+        .flat_map(|addition| addition.storage.keys())
+        .map(|field| {
+            field
+                .strip_prefix("world.")
+                .expect("an addition adds World fields")
+                .to_owned()
+        })
+        .collect();
+    added.sort_unstable();
+    assert_eq!(
+        added,
+        [
+            "account_signing_key_reservations",
+            "account_signing_keys",
+            "c10_contract_manifests",
+            "c10_contract_profiles",
+            "c10_triggers",
+            "game_partitions",
+            "kagemusha_spartan_programs",
+            "parliament_anonymous_attempts",
+            "parliament_anonymous_boards",
+            "parliament_anonymous_due",
+            "parliament_anonymous_registrations",
+            "parliament_anonymous_runtime_enactments",
+            "priced_settlement_bundles",
+            "private_swap_head_locks",
+            "private_swap_pools",
+            "private_swap_transitions",
+            "runtime_amx_captures",
+            "runtime_boundaries",
+            "runtime_child_admin_state",
+            "runtime_deferred_consents",
+            "runtime_escrow_captures",
+            "runtime_game_transfers",
+            "runtime_generic_artifacts",
+            "runtime_migrations",
+            "runtime_obligations",
+            "runtime_retirements",
+            "sorafs_authority_heads",
+            "sorafs_authority_leases",
+            "sorafs_authority_proposals",
+        ]
+    );
+    let backing = catalog.generic_carriers.unwrap().backing;
+    assert_eq!(
+        catalog.world_storage["world.runtime_generic_values"],
+        backing
+    );
+    assert!(!catalog.baseline.installed_storage.contains(&backing));
+    assert!(!added.iter().any(|field| field == "runtime_generic_values"));
+    let mut expected_uninstalled = added;
+    expected_uninstalled.push("runtime_generic_values".into());
+    expected_uninstalled.sort_unstable();
+    let mut uninstalled: Vec<String> =
+        crate::runtime::uninstalled_world_members(world.runtime_selection.view().get())
+            .expect("uninstalled members")
+            .members
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    uninstalled.sort_unstable();
+    assert_eq!(
+        uninstalled, expected_uninstalled,
+        "the baseline excludes native additions and the separate generic profile backing"
+    );
+}
+
+#[test]
+fn a_serving_baseline_snapshot_restores_uninstalled_authority_tables_empty() {
+    let world = World::default();
+    let encoded = json::to_json(&world).unwrap();
+    let mut uninstalled =
+        crate::runtime::uninstalled_world_members(world.runtime_selection.view().get())
+            .expect("uninstalled members")
+            .members;
+    uninstalled.sort_unstable();
+    let mut added = [
+        "account_signing_key_reservations",
+        "account_signing_keys",
+        "c10_contract_manifests",
+        "c10_contract_profiles",
+        "c10_triggers",
+        "game_partitions",
+        "kagemusha_spartan_programs",
+        "parliament_anonymous_attempts",
+        "parliament_anonymous_boards",
+        "parliament_anonymous_due",
+        "parliament_anonymous_registrations",
+        "parliament_anonymous_runtime_enactments",
+        "priced_settlement_bundles",
+        "private_swap_head_locks",
+        "private_swap_pools",
+        "private_swap_transitions",
+        "runtime_boundaries",
+        "runtime_child_admin_state",
+        "runtime_deferred_consents",
+        "runtime_amx_captures",
+        "runtime_game_transfers",
+        "runtime_generic_artifacts",
+        "runtime_generic_values",
+        "runtime_escrow_captures",
+        "runtime_migrations",
+        "runtime_obligations",
+        "runtime_retirements",
+        "sorafs_authority_heads",
+        "sorafs_authority_leases",
+        "sorafs_authority_proposals",
+    ];
+    added.sort_unstable();
+    assert_eq!(
+        uninstalled, added,
+        "dormant storage stays uninstalled until a governed change installs its owner"
+    );
+    let members = json_object_members(&encoded).unwrap();
+    let written: Vec<String> = members
+        .iter()
+        .filter(|(key, _)| !uninstalled.iter().any(|member| member == key))
+        .map(|(key, raw)| format!("\"{key}\":{raw}"))
+        .collect();
+    let written = format!("{{{}}}", written.join(","));
+    let ivm = IVM::new(0);
+    let seed = IvmSeed {
+        ivm: &ivm,
+        _marker: PhantomData,
+    };
+    let budget = AllocationBudget::new(
+        iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+    );
+
+    let mut map = SnapshotJsonMap::parse_world_fixture(&written).unwrap();
+    map.omit_uninstalled_world_members().unwrap();
+    let restored = match parse_world(&budget, map, &seed) {
+        Ok(restored) => restored,
+        Err(error) => panic!("a World without its uninstalled members restores: {error:?}"),
+    };
+    let restored = json::to_json(&restored).unwrap();
+    let restored = json_object_members(&restored).unwrap();
+    let raw = |members: &[(&str, &str)], member: &str| {
+        members
+            .iter()
+            .find(|(key, _)| *key == member)
+            .map(|(_, raw)| raw.to_string())
+    };
+    for member in &uninstalled {
+        assert_eq!(
+            raw(&restored, member),
+            raw(&members, member),
+            "{member} restores as the empty World holds it"
+        );
+    }
+
+    // The writer leaves uninstalled members out, so a snapshot carrying one is not canonical.
+    let mut map = SnapshotJsonMap::parse_world_fixture(&encoded).unwrap();
+    map.omit_uninstalled_world_members().unwrap();
+    assert!(
+        parse_world(&budget, map, &seed).is_err(),
+        "an uninstalled member in the snapshot is refused"
+    );
 }

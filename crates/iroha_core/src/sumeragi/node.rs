@@ -8,6 +8,8 @@
 //! Kura, the system clock and the State executor.
 
 mod configuration;
+#[cfg(test)]
+mod portable_resume_tests;
 mod replay;
 pub use configuration::consensus_configuration_fingerprint;
 /// Offline replay check of a copied store with this build (`iroha3d --check-replay`).
@@ -580,6 +582,8 @@ pub struct Prepared {
     config_fingerprint: iroha_crypto::Hash,
     blocks: Arc<KuraBlockStore>,
     executor: StateExecutor,
+    // The executor's context archive, for the one barrier that ends startup replay.
+    native_context_archive: Arc<crate::query::native_context_archive::NativeContextArchive>,
     applied_watch: Arc<crate::sumeragi::lanes::global::AppliedWatch>,
     lane_stores: Arc<crate::sumeragi::lanes::registry::LaneStores>,
     chain_id: String,
@@ -606,19 +610,70 @@ impl core::fmt::Debug for Prepared {
     reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
 )]
 pub fn prepare(inputs: PrepareInputs) -> Result<Prepared, NodeError> {
-    // Tiered rows are a derived local projection. Replaying each historical block
-    // must not rewrite its entire manifest; publish the exact final projection once.
-    let tiered_replay = inputs
-        .state
-        .defer_tiered_snapshots_for_startup_replay()
-        .map_err(NodeError::Input)?;
+    prepare_with_checkpoint_writer_inner(inputs, None)
+}
+
+/// Rebuild from original certified history while preserving every mandatory checkpoint cut.
+/// The supplied writer must own the same State. Replay persists its original frozen overlay
+/// before visibility, then relocates that certified image without retention or rolling writes.
+///
+/// # Errors
+/// Returns the original replay/resource failure, or a typed checkpoint persistence refusal.
+#[expect(
+    clippy::result_large_err,
+    reason = "Retain the original typed local refusal."
+)]
+pub fn prepare_with_checkpoint_writer(
+    inputs: PrepareInputs,
+    writer: &mut crate::snapshot::SnapshotMaker,
+) -> Result<Prepared, NodeError> {
+    writer
+        .begin_checkpoint_replay(&inputs.state)
+        .map_err(|reason| NodeError::Replay {
+            height: startup::applied_height(&inputs.state),
+            reason: ReplayError::Execution(super::driver::traits::PublicationError::Deferred(
+                super::driver::traits::PublicationDeferral::Checkpoint(reason),
+            )),
+        })?;
+    prepare_with_checkpoint_writer_inner(inputs, Some(writer))
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "Retain the original typed local refusal."
+)]
+fn prepare_with_checkpoint_writer_inner(
+    inputs: PrepareInputs,
+    mut checkpoint_writer: Option<&mut crate::snapshot::SnapshotMaker>,
+) -> Result<Prepared, NodeError> {
     let restored = startup::applied_height(&inputs.state);
+    if let Some(boundary) = inputs.state.kura().history_boundary()
+        && restored < boundary.height
+    {
+        return Err(NodeError::Input(format!(
+            "restored height {restored} is below runtime history boundary {}; historical execution requires an authenticated checkpoint at or above the boundary",
+            boundary.height
+        )));
+    }
+    // Tiered rows and the query-index marker are derived local projections. Replaying
+    // each historical block must not rewrite either; persist the exact final ones once.
+    let derived_replay = inputs
+        .state
+        .defer_derived_persistence_for_startup_replay()
+        .map_err(NodeError::Input)?;
     let replay_started = std::time::Instant::now();
     let mut prepared = if restored == 0 {
         prepare_genesis(inputs, None)?
     } else {
         prepare_restored(inputs, restored, None)?
     };
+    let restore_elapsed = replay_started.elapsed();
+    let mut body_read_elapsed = Duration::ZERO;
+    let mut execution_elapsed = Duration::ZERO;
+    let mut retirement_elapsed = Duration::ZERO;
+    // Replay republishes the context record of every block Kura holds. The archive makes
+    // the ones it only rechecks durable together, once, when the replay completes.
+    prepared.native_context_archive.begin_startup_replay();
     let state = &prepared.state;
     let crypto = &prepared.crypto;
     let blocks = &prepared.blocks;
@@ -627,6 +682,7 @@ pub fn prepare(inputs: PrepareInputs) -> Result<Prepared, NodeError> {
     // Replay what Kura holds above the applied tip.
     let stored = blocks.height();
     for height in restored.max(GENESIS_HEIGHT).saturating_add(1)..=stored {
+        let phase_started = std::time::Instant::now();
         let (body, commit_qc) = blocks
             .committed_body(height)
             .map_err(|error| NodeError::Replay {
@@ -637,40 +693,107 @@ pub fn prepare(inputs: PrepareInputs) -> Result<Prepared, NodeError> {
                 height,
                 reason: ReplayError::MissingBody,
             })?;
-        executor
-            .replay(&body, &commit_qc)
-            .map_err(|reason| NodeError::Replay {
-                height,
-                reason: ReplayError::Execution(reason),
-            })?;
+        body_read_elapsed += phase_started.elapsed();
+        let phase_started = std::time::Instant::now();
+        loop {
+            match executor.replay(&body, &commit_qc) {
+                Err(super::driver::traits::PublicationError::Deferred(
+                    super::driver::traits::PublicationDeferral::Checkpoint(
+                        crate::snapshot::CheckpointDeferral::DurabilityPending { .. }
+                        | crate::snapshot::CheckpointDeferral::QueueFull { .. },
+                    ),
+                )) if checkpoint_writer.is_some() => {
+                    checkpoint_writer
+                        .as_deref_mut()
+                        .expect("matched writer")
+                        .checkpoint_replay_step()
+                        .map_err(|reason| NodeError::Replay {
+                            height,
+                            reason: ReplayError::Execution(
+                                super::executor::publication::original_refusal(reason),
+                            ),
+                        })?;
+                    // Same source and certificate retry the worker's retained original overlay.
+                }
+                outcome => {
+                    outcome.map_err(|reason| NodeError::Replay {
+                        height,
+                        reason: ReplayError::Execution(reason),
+                    })?;
+                    break;
+                }
+            }
+        }
+        if let Some(writer) = checkpoint_writer.as_deref_mut() {
+            writer
+                .checkpoint_replay_step()
+                .map_err(|reason| NodeError::Replay {
+                    height,
+                    reason: ReplayError::Execution(super::executor::publication::original_refusal(
+                        reason,
+                    )),
+                })?;
+        }
+        execution_elapsed += phase_started.elapsed();
+        let phase_started = std::time::Instant::now();
         // No lane runner reconciles retirement during replay; release the stores of
         // incarnations the replayed block retired, as the runner does once it starts.
         let lanes = state.view().world().sumeragi_lanes().clone();
         lane_stores.release_retired(&lanes);
+        retirement_elapsed += phase_started.elapsed();
         if height.is_multiple_of(128) || height == stored {
             iroha_logger::info!(
                 height,
                 stored_height = stored,
                 restored_height = restored,
                 elapsed_ms = replay_started.elapsed().as_millis(),
+                restore_ms = restore_elapsed.as_millis(),
+                body_read_ms = body_read_elapsed.as_millis(),
+                execution_ms = execution_elapsed.as_millis(),
+                retirement_ms = retirement_elapsed.as_millis(),
                 "Strict startup replay progress"
             );
         }
     }
-    // Every replayed result bound the complete World state roots; the incrementally advanced
-    // accumulator must also equal a cold capture of the rebuilt World (Appendix E, E51).
+    let phase_started = std::time::Instant::now();
+    prepared
+        .native_context_archive
+        .finish_startup_replay()
+        .map_err(|error| NodeError::Input(error.to_string()))?;
+    let archive_barrier_elapsed = phase_started.elapsed();
+    // Compare the replayed publication with a cold capture under its selected commitment.
+    // The terminal cut is checked even when Kura has no successor.
+    let phase_started = std::time::Instant::now();
     state
-        .verify_world_state_accumulator()
+        .verify_replayed_state_commitment()
         .map_err(|reason| NodeError::Replay {
             height: stored.max(GENESIS_HEIGHT),
             reason: ReplayError::StateRoot(reason),
         })?;
+    let state_root_elapsed = phase_started.elapsed();
+    let phase_started = std::time::Instant::now();
     admit_window(state, crypto, stored.max(GENESIS_HEIGHT)).map_err(NodeError::Input)?;
-    if let Err(error) = tiered_replay.finish() {
+    let admission_elapsed = phase_started.elapsed();
+    let phase_started = std::time::Instant::now();
+    if let Err(error) = derived_replay.finish() {
         // This derived local projection has always been best-effort. Its failed
         // baseline stays invalid so the next publication captures the full World.
         iroha_logger::warn!(%error, "tiered-state: failed to persist final startup snapshot");
     }
+    iroha_logger::info!(
+        stored_height = stored,
+        restored_height = restored,
+        elapsed_ms = replay_started.elapsed().as_millis(),
+        restore_ms = restore_elapsed.as_millis(),
+        body_read_ms = body_read_elapsed.as_millis(),
+        execution_ms = execution_elapsed.as_millis(),
+        retirement_ms = retirement_elapsed.as_millis(),
+        archive_barrier_ms = archive_barrier_elapsed.as_millis(),
+        state_root_ms = state_root_elapsed.as_millis(),
+        admission_ms = admission_elapsed.as_millis(),
+        derived_persistence_ms = phase_started.elapsed().as_millis(),
+        "Strict startup replay complete"
+    );
     Ok(prepared)
 }
 
@@ -812,6 +935,34 @@ fn prepare_restored(
     height: u64,
     isolated_source: Option<IsolatedSource>,
 ) -> Result<Prepared, NodeError> {
+    // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
+    // configuration installed, rebuild its complete selected schema and require the parent
+    // State root that the certified successor of its tip binds, before anything is built
+    // from it or replayed onto it. Nonempty LtHash snapshots are refused by the decoder:
+    // a World-only root cannot authenticate the State-level fields.
+    inputs
+        .state
+        .authenticate_restored_keyed_state()
+        .map_err(|reason| NodeError::Replay {
+            height,
+            reason: ReplayError::StateRoot(reason),
+        })?;
+    // A local snapshot signature authenticates bytes, not consensus State. Only
+    // the verified complete claim may advance the durable history boundary.
+    // This also applies to a copied-store replay without adoption configuration.
+    if let Some(boundary) = crate::runtime::checkpoint::history_boundary(
+        &inputs.state.world_view(),
+        inputs
+            .state
+            .latest_block_creation_time_ms_fast()
+            .unwrap_or(0),
+    ) {
+        inputs
+            .state
+            .kura()
+            .record_history_boundary(&boundary)
+            .map_err(|error| NodeError::Input(error.to_string()))?;
+    }
     let chain_id = inputs.state.chain_id_ref().to_string();
     let Some((block, _certificate, tip)) = startup::stored_genesis(&inputs.state)? else {
         return Err(NodeError::Input(
@@ -986,10 +1137,11 @@ fn assemble_prepared(
             .retain_isolated_fastpq_target(state.kura(), height)
             .map_err(archive_error)?;
     }
+    let native_context_archive = Arc::new(native_context_archive);
     let context = ExecutorContext {
         time_source: iroha_primitives::time::TimeSource::new_system(),
         state: Arc::clone(&state),
-        native_context_archive: Arc::new(native_context_archive),
+        native_context_archive: Arc::clone(&native_context_archive),
         queue: None,
         staging,
         events,
@@ -1017,6 +1169,7 @@ fn assemble_prepared(
         config_fingerprint,
         blocks,
         executor,
+        native_context_archive,
         applied_watch,
         lane_stores,
         chain_id,
@@ -1072,6 +1225,8 @@ impl Prepared {
             config_fingerprint,
             blocks,
             executor,
+            // Startup replay ended in `prepare`; the executor keeps the archive.
+            native_context_archive: _,
             applied_watch,
             lane_stores,
             chain_id,
@@ -1240,6 +1395,10 @@ impl Prepared {
             &state.telemetry,
             MetricsInstance::Global,
         ));
+        // The configured writer owns the same bounded consumer from certified startup
+        // replay through the first live publication. Ordinary maintenance still waits
+        // for the successful-startup handshake.
+        state.runtime_checkpoint_capture.activate();
         let running = driver_owner
             .spawn(
                 driver,
@@ -1995,12 +2154,15 @@ mod tests {
         start_all_with_states(chain, disks, fresh, states)
     }
 
-    /// A State restored from `snapshot`, authenticated against the successor its Kura holds.
-    fn restored_state(snapshot: &str, kura: &Arc<Kura>) -> Arc<State> {
+    /// Decode a signed snapshot; nonempty World-only snapshots require native replay.
+    fn decode_snapshot(
+        snapshot: &str,
+        kura: &Arc<Kura>,
+    ) -> Result<Box<State>, crate::state::deserialize::StateRestoreError> {
         let nexus = iroha_config::parameters::actual::Nexus::default();
         let manifests =
             Arc::new(LaneManifestRegistry::empty().rebind(&nexus.lane_catalog, &nexus.governance));
-        let state = crate::state::deserialize::KuraSeed {
+        crate::state::deserialize::KuraSeed {
             execution_budget: iroha_allocation::AllocationBudget::new(
                 iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
             ),
@@ -2011,8 +2173,6 @@ mod tests {
             telemetry: crate::telemetry::StateTelemetry::default(),
         }
         .into_state_from_json_str_with_configured_nexus(snapshot, nexus)
-        .expect("the certified successor authenticates the snapshot World");
-        Arc::from(state)
     }
 
     fn start_all_with_states(
@@ -2885,10 +3045,10 @@ mod tests {
     }
 
     #[test]
-    fn restart_from_an_authenticated_snapshot_replays_only_later_blocks() {
+    fn restart_refuses_world_only_snapshot_and_replays_the_certified_history() {
         let _scenario = real_node_scenario_guard();
         if crate::unit_test_support::run_in_isolated_harness(
-            "sumeragi::node::tests::restart_from_an_authenticated_snapshot_replays_only_later_blocks",
+            "sumeragi::node::tests::restart_refuses_world_only_snapshot_and_replays_the_certified_history",
         ) {
             return;
         }
@@ -2916,18 +3076,13 @@ mod tests {
         let heights = committed_heights(&validators);
         assert!(heights[0] > u64::try_from(snapshot_height).unwrap());
         shutdown(validators);
-        // Validator 0 restores the snapshot, which the next Kura block certifies, and replays
-        // only the later blocks; the others replay from genesis.
-        let restored = restored_state(snapshot.as_json(), &disks[0].kura);
-        assert_eq!(restored.committed_height(), snapshot_height);
-        let states = std::iter::once(restored)
-            .chain(
-                disks[1..]
-                    .iter()
-                    .map(|disk| empty_state(&chain.chain_id, &chain.genesis, &disk.kura)),
-            )
-            .collect();
-        let validators = start_all_with_states(&chain, &disks, false, states);
+        // The successor certifies only World under this profile. The cache cannot authorize
+        // transaction membership or other State-level fields, so all validators replay.
+        assert!(matches!(
+            decode_snapshot(snapshot.as_json(), &disks[0].kura),
+            Err(crate::state::deserialize::StateRestoreError::NativeExecutionReplayRequired)
+        ));
+        let validators = start_all(&chain, &disks, false);
         assert_eq!(committed_heights(&validators), heights);
         assert_eq!(world_state_roots(&validators), roots);
         let hash = submit(&chain, &validators, "after the restart");

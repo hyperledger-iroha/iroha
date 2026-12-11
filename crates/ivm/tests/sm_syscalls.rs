@@ -2,9 +2,10 @@
 use hex::decode;
 use iroha_crypto::{Sm2PrivateKey, Sm2PublicKey, Sm2Signature, Sm3Digest};
 use ivm::{
-    CoreHost, Memory, PointerType, VMError, encoding, instruction,
+    CoreHost, Memory, PointerType, VMError, encoding,
     mock_wsv::{AccountId, MockWorldStateView, WsvHost},
 };
+use ivm_abi::error::VmTrap;
 const TEST_CALLER_ID: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
 fn test_caller_account() -> AccountId {
     AccountId::parse_encoded(TEST_CALLER_ID)
@@ -43,10 +44,7 @@ fn syscall_sm3_hash_returns_digest_blob() {
         .expect("preload input blob");
     let ptr_input = Memory::INPUT_START;
     vm.set_register(10, ptr_input);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM3_HASH as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM3_HASH);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -76,10 +74,7 @@ where
         .preload_input(0, &tlv)
         .expect("preload input blob");
     vm.set_register(10, Memory::INPUT_START);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM3_HASH as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM3_HASH);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -133,10 +128,7 @@ fn wsv_host_sm2_verify_succeeds_by_default() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, 0);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -161,10 +153,7 @@ fn default_host_sm3_hash_available_by_default() {
         .preload_input(0, &tlv)
         .expect("preload input blob");
     vm.set_register(10, Memory::INPUT_START);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM3_HASH as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM3_HASH);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -187,10 +176,7 @@ fn core_host_sm3_hash_available_by_default() {
         .preload_input(0, &tlv)
         .expect("preload input blob");
     vm.set_register(10, Memory::INPUT_START);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM3_HASH as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM3_HASH);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -215,10 +201,7 @@ fn wsv_host_sm3_hash_available_by_default() {
         .preload_input(0, &tlv)
         .expect("preload input blob");
     vm.set_register(10, Memory::INPUT_START);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM3_HASH as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM3_HASH);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -262,10 +245,7 @@ fn syscall_sm2_verify_success() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, 0); // default distid
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -346,10 +326,7 @@ fn syscall_sm2_verify_accepts_custom_distid() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, p_distid);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -383,10 +360,7 @@ fn syscall_sm2_verify_fails_for_bad_signature() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, 0);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -415,10 +389,7 @@ fn syscall_sm2_verify_returns_zero_for_truncated_signature() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, 0);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -450,10 +421,7 @@ fn syscall_sm2_verify_returns_zero_for_all_zero_signature() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, 0);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -487,10 +455,7 @@ fn syscall_sm2_verify_returns_zero_for_invalid_public_key() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, 0);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -527,10 +492,7 @@ fn syscall_sm2_verify_rejects_mismatched_distid() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, p_other_distid);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -566,10 +528,7 @@ fn syscall_sm2_verify_supports_empty_distid_blob() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, p_distid);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -602,10 +561,7 @@ fn syscall_sm2_verify_available_by_default() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, 0);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -640,10 +596,7 @@ fn syscall_sm2_verify_errors_on_non_blob_inputs() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, 0);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -654,7 +607,7 @@ fn syscall_sm2_verify_errors_on_non_blob_inputs() {
         .run()
         .expect_err("non-blob inputs should trigger NoritoInvalid");
     assert!(
-        matches!(err, VMError::NoritoInvalid),
+        matches!(err, VMError::Trap(VmTrap::NoritoInvalid)),
         "expected NoritoInvalid, got {err:?}"
     );
 }
@@ -678,10 +631,7 @@ fn syscall_sm2_verify_errors_on_non_utf8_distid() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, p_distid);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -692,7 +642,7 @@ fn syscall_sm2_verify_errors_on_non_utf8_distid() {
         .run()
         .expect_err("non-UTF8 distid should trigger NoritoInvalid");
     assert!(
-        matches!(err, VMError::NoritoInvalid),
+        matches!(err, VMError::Trap(VmTrap::NoritoInvalid)),
         "expected NoritoInvalid, got {err:?}"
     );
 }
@@ -716,10 +666,7 @@ fn syscall_sm4_gcm_seal_matches_vector() {
     vm.set_register(11, p_nonce);
     vm.set_register(12, p_aad);
     vm.set_register(13, p_pt);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_GCM_SEAL as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_GCM_SEAL);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -764,10 +711,7 @@ fn syscall_sm4_gcm_open_returns_plaintext() {
     vm.set_register(11, p_nonce);
     vm.set_register(12, p_aad);
     vm.set_register(13, p_ct);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_GCM_OPEN as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_GCM_OPEN);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -806,10 +750,7 @@ fn syscall_sm4_gcm_open_rejects_bad_tag() {
     vm.set_register(11, p_nonce);
     vm.set_register(12, p_aad);
     vm.set_register(13, p_ct);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_GCM_OPEN as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_GCM_OPEN);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -840,10 +781,7 @@ fn syscall_sm4_ccm_seal_matches_vector() {
     vm.set_register(12, p_aad);
     vm.set_register(13, p_pt);
     vm.set_register(14, expected_tag.len() as u64);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_CCM_SEAL as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_CCM_SEAL);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -889,10 +827,7 @@ fn syscall_sm4_ccm_open_returns_plaintext() {
     vm.set_register(12, p_aad);
     vm.set_register(13, p_ct);
     vm.set_register(14, tag.len() as u64);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_CCM_OPEN as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_CCM_OPEN);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -932,10 +867,7 @@ fn syscall_sm4_ccm_open_rejects_bad_tag() {
     vm.set_register(12, p_aad);
     vm.set_register(13, p_ct);
     vm.set_register(14, tag.len() as u64);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_CCM_OPEN as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_CCM_OPEN);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -964,10 +896,7 @@ fn syscall_sm4_ccm_seal_rejects_wide_tag_length_without_truncation() {
     // This aliases tag length 4 if a 64-bit protocol register is narrowed to
     // a 32-bit usize with `as`.
     vm.set_register(14, u64::from(u32::MAX) + 5);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_CCM_SEAL as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_CCM_SEAL);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -998,10 +927,7 @@ fn syscall_sm4_ccm_open_rejects_wide_tag_length_without_truncation() {
     vm.set_register(12, p_aad);
     vm.set_register(13, p_ct);
     vm.set_register(14, u64::from(u32::MAX) + 5);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_CCM_OPEN as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_CCM_OPEN);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -1026,10 +952,7 @@ fn syscall_sm4_gcm_seal_available_by_default() {
     vm.set_register(11, p_nonce);
     vm.set_register(12, 0); // no AAD
     vm.set_register(13, p_pt);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_GCM_SEAL as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_GCM_SEAL);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -1066,10 +989,7 @@ fn wsv_host_sm2_verify_available_by_default() {
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
     vm.set_register(13, 0);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM2_VERIFY as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM2_VERIFY);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -1101,10 +1021,7 @@ fn wsv_host_sm4_gcm_seal_matches_vector_by_default() {
     vm.set_register(11, p_nonce);
     vm.set_register(12, p_aad);
     vm.set_register(13, p_pt);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_GCM_SEAL as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_GCM_SEAL);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -1176,10 +1093,7 @@ fn wsv_host_sm4_gcm_seal_available_by_default() {
     vm.set_register(11, p_nonce);
     vm.set_register(12, 0);
     vm.set_register(13, p_pt);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_GCM_SEAL as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_GCM_SEAL);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -1212,10 +1126,7 @@ fn default_host_sm4_ccm_seal_available_by_default() {
     vm.set_register(12, 0);
     vm.set_register(13, p_pt);
     vm.set_register(14, 16);
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_SM4_CCM_SEAL as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SM4_CCM_SEAL);
     let halt = encoding::wide::encode_halt();
     let mut program = Vec::new();
     program.extend_from_slice(&syscall.to_le_bytes());
@@ -1320,7 +1231,9 @@ fn mandatory_sm_results_and_gas_match_across_default_hosts() {
                 vm.set_register(10 + index, pointer);
             }
             vm.set_register(14, 16);
-            let quote = host.prepare_syscall(*number, &vm).expect("mandatory quote");
+            let quote = host
+                .prepare_syscall(*number, vm.syscall_quote())
+                .expect("mandatory quote");
             let actual = host
                 .syscall(*number, &mut vm)
                 .expect("mandatory SM execution");
@@ -1364,7 +1277,7 @@ fn mandatory_sm_results_and_gas_match_across_default_hosts() {
             }
             vm.set_register(14, 16);
             let quote = host
-                .prepare_syscall(number, &vm)
+                .prepare_syscall(number, vm.syscall_quote())
                 .expect("tag failure quote");
             let actual = host
                 .syscall(number, &mut vm)

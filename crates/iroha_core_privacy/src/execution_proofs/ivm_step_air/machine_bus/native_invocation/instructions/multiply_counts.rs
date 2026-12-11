@@ -2,6 +2,7 @@
 
 use super::{tests::*, *};
 use ivm::{encoding::wide as enc, instruction::wide};
+use ivm_abi::error::VmTrap;
 
 const PRODUCTS: [u8; 4] = [
     wide::arithmetic::MUL,
@@ -138,7 +139,9 @@ fn native_products_match_independent_full_width_signed_and_unsigned_arithmetic()
             (0, 4, 5),
             (4, 4, 4),
             (6, 0, 5),
-            (0, 255, 0),
+            // r30/r31 are the frame and stack pointers that the strict return
+            // checks; r29 is the highest register a leaf root may freely write.
+            (0, 29, 0),
         ] {
             let mut body = Vec::new();
             for opcode in PRODUCTS {
@@ -198,7 +201,7 @@ fn native_counts_cover_every_bit_and_zero_with_full_sixty_four_results() {
                 4,
                 u16::try_from(index).expect("bounded fixture value"),
             ));
-            body.extend(COUNTS.map(|opcode| enc::encode_rr(opcode, 6, 4, 255)));
+            body.extend(COUNTS.map(|opcode| enc::encode_rr(opcode, 6, 4, 0)));
         }
         let (native, budget) = native(artifact_with_literals(&body, 0, inputs));
         let instructions = Instructions::new(&native, &root(&native), &budget).unwrap();
@@ -210,7 +213,7 @@ fn native_counts_cover_every_bit_and_zero_with_full_sixty_four_results() {
                 check_expression(
                     &native,
                     index * 4 + offset + 1,
-                    enc::encode_rr(opcode, 6, 4, 255),
+                    enc::encode_rr(opcode, 6, 4, 0),
                     input,
                     0,
                 );
@@ -223,51 +226,36 @@ fn native_counts_cover_every_bit_and_zero_with_full_sixty_four_results() {
 }
 
 #[test]
-fn ignored_count_rs2_bytes_preserve_actual_packet_history_and_atomic_aliases() {
+fn count_rs2_fields_are_reserved_and_aliases_keep_actual_packet_history() {
     for opcode in COUNTS {
-        for (destination, first) in [(6, 4), (4, 4), (0, 4), (6, 0), (0, 255)] {
+        // r29 is the highest freely writable register (r30/r31 are FP/SP).
+        for (destination, first) in [(6, 4), (4, 4), (0, 4), (6, 0), (0, 29)] {
             let left = if first == 0 { 0 } else { 0x8000_1234_0000_0000 };
-            let make = |unused| {
-                let words = [
+            let words = |unused| {
+                [
                     enc::encode_literal(wide::memory::LDI64, first.max(4), 0),
                     enc::encode_rr(opcode, destination, first, unused),
-                ];
-                native(artifact_with_literals(&words, 0, &[left]))
+                ]
             };
-            let (reference, reference_budget) = make(0);
+            let (reference, reference_budget) =
+                native(artifact_with_literals(&words(0), 0, &[left]));
             let reference_instructions =
                 Instructions::new(&reference, &root(&reference), &reference_budget).unwrap();
-            assert!(check(&reference_instructions, &reference, 1));
-            for unused in [4, 5, 127, 128, 255] {
-                let (candidate, budget) = make(unused);
-                let instructions =
-                    Instructions::new(&candidate, &root(&candidate), &budget).unwrap();
-                for window in 0..INSTRUCTION_WINDOWS {
-                    assert!(check(&instructions, &candidate, window), "window {window}");
-                }
-                check_expression(
-                    &candidate,
-                    1,
-                    enc::encode_rr(opcode, destination, first, unused),
-                    left,
-                    0,
+            for window in 0..INSTRUCTION_WINDOWS {
+                assert!(
+                    check(&reference_instructions, &reference, window),
+                    "window {window}"
                 );
-                // Same ordinal and code prefix mean identical actual clocks.
-                // Compare original cells directly; no normalization/reclocking
-                // or replacement packet owner is constructed.
-                for clock in instruction_clocks(1).unwrap() {
-                    assert_eq!(
-                        Fields::native(&reference.packets()[clock as usize]).0,
-                        Fields::native(&candidate.packets()[clock as usize]).0
-                    );
-                }
-                assert_eq!(
-                    reference_instructions.rows.as_slice()[1].0,
-                    instructions.rows.as_slice()[1].0
+            }
+            check_expression(&reference, 1, words(0)[1], left, 0);
+            // Unary words reserve bits 13..0; admission rejects every nonzero rs2.
+            for unused in [4, 5, 31] {
+                assert!(
+                    ivm::prepare_contract(
+                        artifact_bytes_with_literals(&words(unused), 0, &[left]).into()
+                    )
+                    .is_err()
                 );
-                drop(instructions);
-                drop(candidate);
-                assert_eq!(budget.reserved_bytes(), 0);
             }
             drop(reference_instructions);
             drop(reference);
@@ -280,7 +268,7 @@ fn ignored_count_rs2_bytes_preserve_actual_packet_history_and_atomic_aliases() {
 fn every_product_count_workspace_and_original_operand_cell_is_constrained() {
     use crate::execution_proofs::ivm_step_air::residues::{Scratch, Stream};
     for opcode in PRODUCTS.into_iter().chain(COUNTS) {
-        let word = enc::encode_rr(opcode, 4, 4, 5);
+        let word = canonical_rr(opcode, 4, 4, 5);
         let body = [
             enc::encode_literal(wide::memory::LDI64, 4, 0),
             enc::encode_literal(wide::memory::LDI64, 5, 1),
@@ -376,7 +364,7 @@ fn three_and_six_gas_operations_still_retire_exactly_one_cycle() {
         PRODUCTS
             .into_iter()
             .chain(COUNTS)
-            .map(|opcode| enc::encode_rr(opcode, 6, 4, 5)),
+            .map(|opcode| canonical_rr(opcode, 6, 4, 5)),
     );
     // Nine body instructions cost32 gas. Initializer/Unit cost25, and the
     // thirteen actual instructions leave51 padding cycles:108 gas exactly.
@@ -395,7 +383,7 @@ fn three_and_six_gas_operations_still_retire_exactly_one_cycle() {
         if gas == 107 {
             assert!(matches!(
                 result,
-                Err(CaptureError::Execution(VMError::OutOfGas))
+                Err(CaptureError::Execution(VMError::Trap(VmTrap::OutOfGas)))
             ));
         } else {
             let native = result.unwrap();
@@ -434,7 +422,7 @@ fn maximum_product_count_profile_retains_fixed_workspace_on_small_stack() {
             .chain(COUNTS)
             .cycle()
             .take(58)
-            .map(|opcode| enc::encode_rr(opcode, 6, 4, 5)),
+            .map(|opcode| canonical_rr(opcode, 6, 4, 5)),
     );
     let (native, budget) = native(artifact_with_literals(
         &body,

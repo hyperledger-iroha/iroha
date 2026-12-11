@@ -47,7 +47,8 @@ __all__ = [
     "ConnectSession",
     "encode_connect_frame",
     "decode_connect_frame",
-    "derive_connect_direction_keys",
+    "encapsulate_connect_keys",
+    "decapsulate_connect_keys",
     "build_connect_approve_preimage",
     "verify_connect_approval_signature",
     "generate_connect_keypair",
@@ -93,10 +94,10 @@ def _normalize_connect_wallet_signature_algorithm(algorithm: str) -> str:
         raise ValueError("unsupported wallet signature algorithm")
     if algorithm != algorithm.strip():
         raise ValueError("unsupported wallet signature algorithm")
-    normalized = algorithm.lower()
-    if normalized != "ed25519":
+    from .crypto import SUPPORTED_CRYPTO_ALGORITHMS
+    if algorithm not in SUPPORTED_CRYPTO_ALGORITHMS:
         raise ValueError("unsupported wallet signature algorithm")
-    return "ed25519"
+    return algorithm
 
 
 def _require_uint(
@@ -133,7 +134,7 @@ def build_connect_uri(data: ConnectUri) -> str:
     if not isinstance(data, ConnectUri):
         raise TypeError("data must be a ConnectUri")
     network_id = _require_network_id(data.network_id, "network_id")
-    app_public_key = _ensure_bytes(data.app_public_key, size=32, field="app_public_key")
+    app_public_key = _ensure_bytes(data.app_public_key, size=1184, field="app_public_key")
     nonce = _ensure_bytes(data.nonce, size=16, field="nonce")
     _validate_connect_identity(
         network_id=network_id,
@@ -188,7 +189,7 @@ def parse_connect_uri(uri: str) -> ConnectUri:
     sid = _require(_get_single(params, "sid"), "sid")
     network_id = NetworkId.parse(_require(_get_single(params, "network_id"), "network_id"))
     app_public_key = _decode_canonical_base64url(
-        _require(_get_single(params, "app_pk"), "app_pk"), 32, "app_pk"
+        _require(_get_single(params, "app_pk"), "app_pk"), 1184, "app_pk"
     )
     nonce = _decode_canonical_base64url(
         _require(_get_single(params, "nonce"), "nonce"), 16, "nonce"
@@ -301,7 +302,7 @@ class ConnectRole(str, Enum):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ConnectKeyPair:
-    """Ephemeral X25519 key pair used for Connect sessions."""
+    """Ephemeral ML-KEM-768 key pair used for Connect sessions."""
 
     private_key: bytes = dataclass_field(repr=False, compare=False)
     public_key: bytes = dataclass_field(repr=False)
@@ -310,12 +311,12 @@ class ConnectKeyPair:
         object.__setattr__(
             self,
             "private_key",
-            _ensure_bytes(self.private_key, size=32, field="private_key"),
+            _ensure_bytes(self.private_key, size=2400, field="private_key"),
         )
         object.__setattr__(
             self,
             "public_key",
-            _ensure_bytes(self.public_key, size=32, field="public_key"),
+            _ensure_bytes(self.public_key, size=1184, field="public_key"),
         )
         if not any(self.private_key) or not any(self.public_key):
             raise ValueError("Connect key material must not be all zero")
@@ -337,12 +338,12 @@ class ConnectKeyPair:
         object.__setattr__(
             instance,
             "private_key",
-            _ensure_bytes(private_key, size=32, field="private_key"),
+            _ensure_bytes(private_key, size=2400, field="private_key"),
         )
         object.__setattr__(
             instance,
             "public_key",
-            _ensure_bytes(public_key, size=32, field="public_key"),
+            _ensure_bytes(public_key, size=1184, field="public_key"),
         )
         if not any(instance.private_key) or not any(instance.public_key):
             raise RuntimeError("native Connect key generation returned all-zero material")
@@ -427,7 +428,7 @@ class ConnectSessionInfo:
     def __post_init__(self) -> None:
         network_id = _require_network_id(self.network_id, "network_id")
         app_public_key = _ensure_bytes(
-            self.app_public_key, size=32, field="app_public_key"
+            self.app_public_key, size=1184, field="app_public_key"
         )
         nonce = _ensure_bytes(self.nonce, size=16, field="nonce")
         _validate_connect_identity(
@@ -511,7 +512,7 @@ class ConnectSessionInfo:
                 sid=required_string("sid"),
                 network_id=NetworkId.parse(required_string("network_id")),
                 app_public_key=_decode_canonical_base64url(
-                    required_string("app_pk"), 32, "app_pk"
+                    required_string("app_pk"), 1184, "app_pk"
                 ),
                 nonce=_decode_canonical_base64url(required_string("nonce"), 16, "nonce"),
                 wallet_uri=required_string("wallet_uri"),
@@ -564,7 +565,7 @@ def _normalize_connect_session_request(payload: Mapping[str, Any]) -> Dict[str, 
     network_literal = _require_exact_non_empty_string(body["network_id"], "network_id")
     network_id = NetworkId.parse(network_literal)
     app_public_key = _decode_canonical_base64url(
-        _require_exact_non_empty_string(body["app_pk"], "app_pk"), 32, "app_pk"
+        _require_exact_non_empty_string(body["app_pk"], "app_pk"), 1184, "app_pk"
     )
     nonce = _decode_canonical_base64url(
         _require_exact_non_empty_string(body["nonce"], "nonce"), 16, "nonce"
@@ -811,7 +812,7 @@ class ConnectControlOpen(_ConnectControlBase):
         metadata: Optional[ConnectAppMetadata] = None,
     ) -> None:
         super().__init__(variant="Open")
-        self.app_public_key = _ensure_bytes(app_public_key, size=32, field="app_public_key")
+        self.app_public_key = _ensure_bytes(app_public_key, size=1184, field="app_public_key")
         if not any(self.app_public_key):
             raise ValueError("app_public_key must not be all zero")
         self.network_id = _require_network_id(network_id, "network_id")
@@ -848,38 +849,38 @@ class ConnectControlOpen(_ConnectControlBase):
 
 @dataclass
 class ConnectControlApprove(_ConnectControlBase):
-    wallet_public_key: bytes
+    wallet_ciphertext: bytes
     account_id: str
     signature: bytes
-    algorithm: str = "ed25519"
+    algorithm: str
     permissions: Optional[ConnectPermissions] = None
     proof: Optional[ConnectSignInProof] = None
 
     def __init__(
         self,
         *,
-        wallet_public_key: _BytesLike,
+        wallet_ciphertext: _BytesLike,
         account_id: str,
         signature: _BytesLike,
-        algorithm: str = "ed25519",
+        algorithm: str,
         permissions: Optional[ConnectPermissions] = None,
         proof: Optional[ConnectSignInProof] = None,
     ) -> None:
         super().__init__(variant="Approve")
-        self.wallet_public_key = _ensure_bytes(
-            wallet_public_key, size=32, field="wallet_public_key"
+        self.wallet_ciphertext = _ensure_bytes(
+            wallet_ciphertext, size=1088, field="wallet_ciphertext"
         )
-        if not any(self.wallet_public_key):
-            raise ValueError("wallet_public_key must not be all zero")
+        if not any(self.wallet_ciphertext):
+            raise ValueError("wallet_ciphertext must not be all zero")
         self.account_id = account_id
-        self.signature = _ensure_bytes(signature, size=64, field="signature")
+        self.signature = _ensure_bytes(signature, size=None, field="signature")
         self.algorithm = _normalize_connect_wallet_signature_algorithm(algorithm)
         self.permissions = permissions
         self.proof = proof
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "wallet_public_key": self.wallet_public_key,
+            "wallet_ciphertext": self.wallet_ciphertext,
             "account_id": self.account_id,
             "signature": self.signature,
             "algorithm": self.algorithm,
@@ -900,10 +901,10 @@ class ConnectControlApprove(_ConnectControlBase):
             else None
         )
         return cls(
-            wallet_public_key=payload["wallet_public_key"],
+            wallet_ciphertext=payload["wallet_ciphertext"],
             account_id=payload["account_id"],
             signature=payload["signature"],
-            algorithm=payload.get("algorithm", "Ed25519"),
+            algorithm=payload["algorithm"],
             permissions=permissions,
             proof=proof,
         )
@@ -1162,9 +1163,9 @@ class ConnectSignRequestTxPayload:
 @dataclass
 class ConnectSignResultOkPayload:
     signature: bytes
-    algorithm: str = "Ed25519"
+    algorithm: str
 
-    def __init__(self, *, signature: _BytesLike, algorithm: str = "Ed25519") -> None:
+    def __init__(self, *, signature: _BytesLike, algorithm: str) -> None:
         self.signature = _ensure_bytes(signature, size=None, field="signature")
         self.algorithm = _normalize_connect_wallet_signature_algorithm(algorithm)
 
@@ -1186,7 +1187,7 @@ class ConnectSignResultOkPayload:
             signature=_ensure_bytes(
                 signature_payload["signature"], size=None, field="signature"
             ),
-            algorithm=signature_payload.get("algorithm", "Ed25519"),
+            algorithm=signature_payload["algorithm"],
         )
 
 
@@ -1312,7 +1313,7 @@ def decode_connect_frame(payload: _BytesLike) -> ConnectFrame:
 
 
 def generate_connect_keypair() -> ConnectKeyPair:
-    """Return a freshly generated Connect X25519 key pair."""
+    """Return a freshly generated Connect ML-KEM-768 key pair."""
 
     codec = _require_codec_module()
     private_key, public_key = codec.generate_connect_keypair()
@@ -1320,29 +1321,34 @@ def generate_connect_keypair() -> ConnectKeyPair:
 
 
 def connect_public_key_from_private(private_key: _BytesLike) -> bytes:
-    """Derive the Connect X25519 public key corresponding to `private_key`."""
+    """Derive the Connect ML-KEM-768 public key corresponding to `private_key`."""
 
     codec = _require_codec_module()
     result = codec.connect_public_key_from_private(
-        _ensure_bytes(private_key, size=32, field="private_key")
+        _ensure_bytes(private_key, size=2400, field="private_key")
     )
     return bytes(result)
 
 
-def derive_connect_direction_keys(
-    local_private_key: _BytesLike,
-    peer_public_key: _BytesLike,
-    sid: _BytesLike,
-) -> tuple[bytes, bytes]:
-    """Derive the App→Wallet and Wallet→App symmetric keys for a session."""
-
-    codec = _require_codec_module()
-    app_key, wallet_key = codec.derive_connect_direction_keys(
-        _ensure_bytes(local_private_key, size=32, field="local_private_key"),
-        _ensure_bytes(peer_public_key, size=32, field="peer_public_key"),
+def encapsulate_connect_keys(app_public_key: _BytesLike, sid: _BytesLike) -> tuple[bytes, bytes, bytes]:
+    """Return the wallet ciphertext, app-to-wallet key and wallet-to-app key."""
+    ct, app, wallet = _require_codec_module().encapsulate_connect_keys(
+        _ensure_bytes(app_public_key, size=1184, field="app_public_key"),
         _ensure_bytes(sid, size=32, field="sid"),
     )
-    return bytes(app_key), bytes(wallet_key)
+    return bytes(ct), bytes(app), bytes(wallet)
+
+
+def decapsulate_connect_keys(
+    private_key: _BytesLike, wallet_ciphertext: _BytesLike, sid: _BytesLike,
+) -> tuple[bytes, bytes]:
+    """Recover both directional keys from the authenticated wallet ciphertext."""
+    app, wallet = _require_codec_module().decapsulate_connect_keys(
+        _ensure_bytes(private_key, size=2400, field="private_key"),
+        _ensure_bytes(wallet_ciphertext, size=1088, field="wallet_ciphertext"),
+        _ensure_bytes(sid, size=32, field="sid"),
+    )
+    return bytes(app), bytes(wallet)
 
 
 def build_connect_approve_preimage(
@@ -1351,7 +1357,7 @@ def build_connect_approve_preimage(
     sid: _BytesLike,
     app_public_key: _BytesLike,
     nonce: _BytesLike,
-    wallet_public_key: _BytesLike,
+    wallet_ciphertext: _BytesLike,
     account_id: str,
     permissions: Optional[ConnectPermissions] = None,
     proof: Optional[ConnectSignInProof] = None,
@@ -1364,7 +1370,7 @@ def build_connect_approve_preimage(
     relay_token = _require_non_empty_string(relay_token, "relay_token")
     sid_bytes = _ensure_bytes(sid, size=32, field="sid")
     app_public_key_bytes = _ensure_bytes(
-        app_public_key, size=32, field="app_public_key"
+        app_public_key, size=1184, field="app_public_key"
     )
     nonce_bytes = _ensure_bytes(nonce, size=16, field="nonce")
     _validate_connect_identity(
@@ -1379,7 +1385,7 @@ def build_connect_approve_preimage(
         sid_bytes,
         app_public_key_bytes,
         nonce_bytes,
-        _ensure_bytes(wallet_public_key, size=32, field="wallet_public_key"),
+        _ensure_bytes(wallet_ciphertext, size=1088, field="wallet_ciphertext"),
         account_id,
         permissions.to_dict() if permissions else None,
         proof.to_dict() if proof else None,
@@ -1394,7 +1400,7 @@ def verify_connect_approval_signature(
     sid: _BytesLike,
     app_public_key: _BytesLike,
     nonce: _BytesLike,
-    wallet_public_key: _BytesLike,
+    wallet_ciphertext: _BytesLike,
     account_id: str,
     permissions: Optional[ConnectPermissions],
     proof: Optional[ConnectSignInProof],
@@ -1409,15 +1415,15 @@ def verify_connect_approval_signature(
         _require_codec_module().verify_connect_approval_signature(
             _require_network_id(network_id, "network_id"),
             _ensure_bytes(sid, size=32, field="sid"),
-            _ensure_bytes(app_public_key, size=32, field="app_public_key"),
+            _ensure_bytes(app_public_key, size=1184, field="app_public_key"),
             _ensure_bytes(nonce, size=16, field="nonce"),
-            _ensure_bytes(wallet_public_key, size=32, field="wallet_public_key"),
+            _ensure_bytes(wallet_ciphertext, size=1088, field="wallet_ciphertext"),
             _require_exact_non_empty_string(account_id, "account_id"),
             permissions.to_dict() if permissions else None,
             proof.to_dict() if proof else None,
             _require_exact_non_empty_string(relay_token, "relay_token"),
             normalized_algorithm,
-            _ensure_bytes(signature, size=64, field="signature"),
+            _ensure_bytes(signature, size=None, field="signature"),
         )
     )
 
@@ -1495,16 +1501,11 @@ class ConnectSessionKeys:
         return f"{type(self).__name__}(<redacted>)"
 
     @classmethod
-    def derive(
-        cls,
-        *,
-        local_private_key: _BytesLike,
-        peer_public_key: _BytesLike,
-        sid: _BytesLike,
+    def decapsulate(
+        cls, *, private_key: _BytesLike, wallet_ciphertext: _BytesLike, sid: _BytesLike,
     ) -> "ConnectSessionKeys":
-        """Derive session keys via X25519 using the provided local key and peer public key."""
-
-        app_key, wallet_key = derive_connect_direction_keys(local_private_key, peer_public_key, sid)
+        """Recover traffic keys after verifying the wallet approval."""
+        app_key, wallet_key = decapsulate_connect_keys(private_key, wallet_ciphertext, sid)
         return cls(app_to_wallet=app_key, wallet_to_app=wallet_key)
 
 
@@ -1774,7 +1775,7 @@ def generate_connect_sid(
     """Derive a deterministic Connect session identifier."""
 
     network_id = _require_network_id(network_id, "network_id")
-    public_key = _ensure_bytes(app_public_key, size=32, field="app_public_key")
+    public_key = _ensure_bytes(app_public_key, size=1184, field="app_public_key")
     if not any(public_key):
         raise ValueError("app_public_key must not be all zero")
     if nonce is None:
@@ -1968,7 +1969,7 @@ def _validate_connect_identity(
     sid_literal = _require_exact_non_empty_string(sid, "sid")
     sid_bytes = _decode_canonical_base64url(sid_literal, _SID_LENGTH, "sid")
     app_public_key = _ensure_bytes(
-        app_public_key, size=32, field="app_public_key"
+        app_public_key, size=1184, field="app_public_key"
     )
     nonce = _ensure_bytes(nonce, size=_NONCE_LENGTH, field="nonce")
     if not any(app_public_key):

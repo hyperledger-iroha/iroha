@@ -13,7 +13,7 @@ use iroha_primitives::json::Json;
 use mv::storage::StorageReadOnly;
 
 use crate::{
-    smartcontracts::isi::domain::isi::ensure_controller_policy,
+    smartcontracts::isi::domain::isi::ensure_account_controller_policy,
     state::{StateTransaction, WorldReadOnly},
 };
 
@@ -80,8 +80,8 @@ pub fn verify_signature_for_signer(
         Ok(Algorithm::Ed25519) => {
             iroha_crypto::ed25519_parse_signature(signature.payload())?;
         }
-        Ok(Algorithm::MlDsa) => {
-            iroha_crypto::mldsa65_parse_signature(signature.payload())?;
+        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature.payload())?;
         }
         _ => {}
     }
@@ -99,8 +99,13 @@ pub fn ensure_custody_account(
     custody: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<bool, InstructionExecutionError> {
-    ensure_controller_policy(
-        custody.controller(),
+    // TODO(account-id cutover): delete this check in the same change that makes the controller
+    // lookup read `world.account_controllers`. The custody account is a protocol account, which
+    // has no controller and never a record, so after the cutover this check would refuse it
+    // with "account controller is not recorded" and every custody creation would fail.
+    ensure_account_controller_policy(
+        &state_transaction.world,
+        custody,
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {

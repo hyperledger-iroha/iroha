@@ -1,23 +1,23 @@
 //! ABI V1 whole-invocation semantic and proof-coverage inventory.
 //!
 //! This module is a coverage guard, not a proof system. It lists every admitted
-//! opcode, every `abi_syscall_list()` entry, every [`VmTrapKind`](crate::VmTrapKind),
-//! every [`VMError`](crate::VMError) variant and every numeric/pointer ABI fault,
+//! opcode, every `abi_syscall_list()` entry, every [`crate::VmTrapKind`],
+//! every [`crate::VMError`] variant and every numeric/pointer ABI fault,
 //! maps each to the relation obligations a complete native invocation proof
 //! must discharge, and records which unregistered proof components currently
 //! hold equations for it. Nothing here constrains a witness, authorizes
 //! `IvmProved` admission or substitutes for the relation.
 //!
-//! Completion stays open while [`COMPLETE_RELATION`] is `None`, while any entry
-//! is not [`CoverageStatus::Complete`], or while [`OPEN_SEMANTICS`] is nonempty;
-//! [`completion_blockers`] names each reason separately. There is no default
-//! syscall exclusion list: [`DEFAULT_SYSCALL_EXCLUSIONS`] is empty and an
+//! Completion stays open while [`COMPLETE_RELATION`](crate::proof_coverage::COMPLETE_RELATION) is `None`, while any entry
+//! is not [`CoverageStatus::Complete`](crate::proof_coverage::CoverageStatus::Complete), or while [`OPEN_SEMANTICS`](crate::proof_coverage::OPEN_SEMANTICS) is nonempty;
+//! [`completion_blockers`](crate::proof_coverage::completion_blockers) names each reason separately. There is no default
+//! syscall exclusion list: [`DEFAULT_SYSCALL_EXCLUSIONS`](crate::proof_coverage::DEFAULT_SYSCALL_EXCLUSIONS) is empty and an
 //! unmapped syscall, opcode or fault fails the source-checked tests in this
 //! module.
 //!
 //! The typed tables are the source of truth. The tracked machine-readable
-//! artifact at [`INVENTORY_ARTIFACT_PATH`] is rendered from them by
-//! [`render_inventory_json`] and must be regenerated with
+//! artifact at [`INVENTORY_ARTIFACT_PATH`](crate::proof_coverage::INVENTORY_ARTIFACT_PATH) is rendered from them by
+//! [`render_inventory_json`](crate::proof_coverage::render_inventory_json) and must be regenerated with
 //! `cargo run --locked -p ivm --features dev-tools --bin gen_proof_coverage_inventory -- --write`.
 
 mod components;
@@ -42,8 +42,7 @@ pub use invocation::{
 };
 pub use opcodes::{
     OPCODE_COUNT, OPCODES, OpcodeEntry, OpcodeFamily, PRIVACY_HELPERS, PcTransition,
-    RESERVED_OPCODES, ReservedOpcode, SYSCALL_PRIVACY_FUNCTIONS, StepEffect, TAG_ACCESSORS,
-    opcode_entry,
+    SYSCALL_PRIVACY_FUNCTIONS, StepEffect, TAG_ACCESSORS, opcode_entry,
 };
 pub use phases::{RUN_PHASES, RunPhase, run_phase};
 pub use render::render_inventory_json;
@@ -55,7 +54,7 @@ pub use traps::{
     NUMERIC_FAULTS, NumericFaultEntry, OriginGroup, POINTER_ABI_FAULTS, PointerAbiFaultEntry,
     ProducerFile, TRAP_KINDS, TrapEvidence, TrapKindEntry, TrapOrigin,
     VM_ERROR_PRODUCER_EXCLUSIONS, VM_ERROR_PRODUCER_SCOPE, VM_ERROR_PRODUCERS, VM_ERRORS,
-    VmErrorEntry, trap_kind_name, vm_error_variant_name,
+    VmErrorEntry, VmErrorFamily, trap_kind_name, vm_error_variant_name,
 };
 
 /// Schema identifier written into the rendered inventory artifact.
@@ -117,10 +116,6 @@ pub enum Obligation {
     Gas,
     /// Terminal state and ZK cycle padding.
     Padding,
-    /// Vector registers and logical vector length.
-    Vector,
-    /// Parallel-section marker semantics.
-    Parallel,
     /// Cryptographic precompile relation.
     Precompile,
     /// Proof continuation: segment boundaries bound to one invocation.
@@ -146,7 +141,7 @@ pub enum Obligation {
 
 impl Obligation {
     /// Number of obligation classes.
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = 20;
 
     /// Every obligation class in stable order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -160,8 +155,6 @@ impl Obligation {
         Self::Faults,
         Self::Gas,
         Self::Padding,
-        Self::Vector,
-        Self::Parallel,
         Self::Precompile,
         Self::Continuation,
         Self::ProofComposition,
@@ -188,8 +181,6 @@ impl Obligation {
             Self::Faults => "faults",
             Self::Gas => "gas",
             Self::Padding => "padding",
-            Self::Vector => "vector",
-            Self::Parallel => "parallel",
             Self::Precompile => "precompile",
             Self::Continuation => "continuation",
             Self::ProofComposition => "proof_composition",
@@ -235,10 +226,6 @@ impl Obligation {
             Self::Padding => {
                 "the terminal state and each padded cycle are constrained up to the cycle horizon"
             }
-            Self::Vector => {
-                "vector register lanes and logical vector length follow the scalar reference"
-            }
-            Self::Parallel => "parallel markers change no architectural state",
             Self::Precompile => "the primitive's exact output is constrained inside the relation",
             Self::Continuation => {
                 "segment boundaries bind the same invocation, complete machine state, gas, reads and effects"
@@ -377,18 +364,8 @@ pub const OPEN_SEMANTICS: &[OpenSemantic] = &[
     OpenSemantic {
         id: "host_cycle_limit_override",
         subject: "invocation",
-        reason: "hosts can override the artifact cycle limit; the override is not yet explicit statement context",
+        reason: "hosts can override the artifact's ZK trace bound; the override is not yet explicit statement context",
         evidence: &[evidence(INTERPRETER, "pub fn set_max_cycles(")],
-    },
-    OpenSemantic {
-        id: "shared_cycle_allowance_node_local",
-        subject: "invocation",
-        reason: "a quarantine-lane signed source runs under one shared cycle allowance across its batch segments, nested contract runs and ZK padding; a refused reservation ends a run with ExceededMaxCycles and rejects a parent even after a successful run. The limit is node-local `pipeline.quarantine_tx_max_cycles`, so the outcome is not yet a function of committed State and the statement",
-        evidence: &[
-            evidence(INTERPRETER, "pub fn run_with_host_and_cycle_budget("),
-            evidence(INTERPRETER, "pub fn run_with_host_and_parent_cycle_budget("),
-            evidence(ROOT_EFFECTS, "self.pipeline.quarantine_tx_max_cycles"),
-        ],
     },
     OpenSemantic {
         id: "host_output_limits_node_local",
@@ -400,7 +377,7 @@ pub const OPEN_SEMANTICS: &[OpenSemantic] = &[
                 "max_instructions: self.pipeline.overlay_max_instructions",
             ),
             evidence(ROOT_EFFECTS, "max_bytes: self.pipeline.overlay_max_bytes"),
-            evidence(CORE_HOST, "ivm::VMError::HostOutputBudgetExceeded"),
+            evidence(CORE_HOST, "VmTrap::HostOutputBudgetExceeded"),
         ],
     },
 ];

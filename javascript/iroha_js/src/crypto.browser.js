@@ -1,6 +1,11 @@
 import { Buffer } from "buffer";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { hkdf } from "@noble/hashes/hkdf.js";
+import { sha256, sha512 } from "@noble/hashes/sha2.js";
+import { shake256 } from "@noble/hashes/sha3.js";
+import { equalBytes, randomBytes } from "@noble/post-quantum/utils.js";
+import { genCrystals, XOF128 } from "@noble/post-quantum/_crystals.js";
+import { ml_dsa65, ml_dsa87, PARAMS } from "@noble/post-quantum/ml-dsa.js";
 import { verifyEd25519Strict } from "./ed25519Strict.js";
 import {
   entropyToMnemonic,
@@ -114,58 +119,157 @@ function unsupported(operation) {
   throw new Error(`${operation} is unavailable in browser-only crypto builds.`);
 }
 
-export function supportedCryptoAlgorithms() {
-  return [CRYPTO_ALGORITHMS.ED25519];
+const ML_DSA_SUITES = new Map([
+  [CRYPTO_ALGORITHMS.ML_DSA, { signer: ml_dsa65, params: PARAMS[3] }],
+  [CRYPTO_ALGORITHMS.ML_DSA_87, { signer: ml_dsa87, params: PARAMS[5] }],
+]);
+const ML_DSA_SEED_SALT = Buffer.from("iroha:ml-dsa:keygen:v1");
+const ML_DSA_Q = 8380417;
+const mlDsaRing = genCrystals({
+  N: 256, Q: ML_DSA_Q, F: 8347681, ROOT_OF_UNITY: 1753,
+  brvBits: 8, isKyber: false, newPoly: (n) => new Int32Array(n),
+});
+
+function generateMlDsaKeyPair(algorithm, signer, seed) {
+  const input = seed === undefined ? randomBytes(32) : normalizeSeed(seed);
+  let fipsSeed = input;
+  try {
+    if (!input.some((byte) => byte !== 0)) throw new Error("ML-DSA seed must not be all zero");
+    if (seed !== undefined) {
+      fipsSeed = hkdf(sha512, input, ML_DSA_SEED_SALT, Buffer.from(`iroha:${algorithm}:fips204:keypair`), 32);
+    }
+    const { publicKey, secretKey } = signer.keygen(fipsSeed);
+    return {
+      algorithm,
+      publicKey: Buffer.from(publicKey),
+      privateKey: Buffer.from(secretKey.buffer, secretKey.byteOffset, secretKey.byteLength),
+      distid: null,
+    };
+  } finally {
+    if (fipsSeed !== input) fipsSeed.fill(0);
+    input.fill(0);
+  }
 }
 
-/**
- * Generate an Ed25519 key pair. Seed material is hashed to 32 bytes when needed.
- * @param {{seed?: ArrayBufferView | ArrayBuffer | Buffer, algorithm?: import("../index.js").CryptoAlgorithm}} [options]
- * @returns {{algorithm: "ed25519", publicKey: Buffer, privateKey: Buffer}}
- */
+// Accumulate one entry of ExpandA(ρ) times a secret polynomial in the NTT domain
+// (FIPS 204 RejNTTPoly). Each product fits exactly in a JavaScript number.
+function addMlDsaMatrixProduct(sum, readBlock, polynomial) {
+  let index = 0;
+  while (index < sum.length) {
+    const bytes = readBlock();
+    for (let i = 0; i < bytes.length && index < sum.length; i += 3) {
+      const coefficient = bytes[i] | (bytes[i + 1] << 8) | ((bytes[i + 2] & 0x7f) << 16);
+      if (coefficient < ML_DSA_Q) {
+        sum[index] = mlDsaRing.mod(sum[index] + coefficient * polynomial[index]);
+        index++;
+      }
+    }
+  }
+}
+
+// An expanded signing key commits to both t0 and H(pk). Deriving only t1
+// with getPublicKey would accept a damaged t0 or tr before wallet signing.
+function mlDsaPublicKeyFromPrivate({ signer, params: { K, L, ETA } }, secret) {
+  if (secret.length !== signer.lengths.secretKey) throw new Error("invalid ML-DSA private key length");
+  const etaCoder = mlDsaRing.bitsCoder(ETA === 4 ? 4 : 3, {
+    decode(value) {
+      if (value > 2 * ETA) throw new Error("invalid ML-DSA secret coefficient");
+      return ETA - value;
+    },
+  });
+  const rawCoder = (bits) => mlDsaRing.bitsCoder(bits, { decode: (x) => x, encode: (x) => x });
+  const lowCoder = rawCoder(13);
+  const highCoder = rawCoder(10);
+  const rho = secret.subarray(0, 32);
+  const expand = XOF128(rho);
+  const publicKey = Buffer.alloc(signer.lengths.publicKey);
+  publicKey.set(rho);
+  const secretVectors = [];
+  const sum = new Int32Array(256);
+  const view = (offset, coder) => secret.subarray(offset, offset + coder.bytesLen);
+  let mismatch = 0;
+  try {
+    let offset = 128; // rho[32], K[32], tr[64], then s1[L], s2[K], t0[K]
+    for (let i = 0; i < L + K; i++, offset += etaCoder.bytesLen) {
+      const poly = etaCoder.decode(view(offset, etaCoder));
+      secretVectors.push(i < L ? mlDsaRing.NTT.encode(poly) : poly);
+    }
+    for (let row = 0; row < K; row++, offset += lowCoder.bytesLen) {
+      sum.fill(0);
+      for (let col = 0; col < L; col++) {
+        addMlDsaMatrixProduct(sum, expand.get(col, row), secretVectors[col]);
+      }
+      mlDsaRing.NTT.decode(sum);
+      const encodedLow = lowCoder.decode(view(offset, lowCoder));
+      for (let i = 0; i < sum.length; i++) {
+        const t = mlDsaRing.mod(sum[i] + secretVectors[L + row][i]);
+        const high = (t + 4095) >>> 13;
+        const low = t - (high << 13);
+        mismatch |= encodedLow[i] ^ (4096 - low);
+        sum[i] = high;
+      }
+      encodedLow.fill(0);
+      publicKey.set(highCoder.encode(sum), 32 + row * highCoder.bytesLen);
+    }
+    if (mismatch !== 0 || !publicKey.some((byte) => byte !== 0) ||
+        !equalBytes(shake256(publicKey, { dkLen: 64 }), secret.subarray(64, 128))) {
+      throw new Error("inconsistent ML-DSA private key");
+    }
+    return publicKey;
+  } finally {
+    expand.clean();
+    sum.fill(0);
+    for (const poly of secretVectors) poly.fill(0);
+  }
+}
+
+export function supportedCryptoAlgorithms() {
+  return [CRYPTO_ALGORITHMS.ED25519, ...ML_DSA_SUITES.keys()];
+}
+
+/** Generate a signing key pair, optionally from a 32-byte secret seed. */
 export function generateKeyPair(options = {}) {
   const algorithm = normalizeCryptoAlgorithm(options.algorithm);
-  if (algorithm !== CRYPTO_ALGORITHMS.ED25519) {
-    return unsupported(`generateKeyPair(${algorithm})`);
-  }
-  const seed =
-    options.seed === undefined
-      ? Buffer.from(ed25519.utils.randomSecretKey())
-      : normalizeSeed(options.seed);
-  return {
-    algorithm: "ed25519",
-    publicKey: Buffer.from(ed25519.getPublicKey(seed)),
-    privateKey: Buffer.from(seed),
-  };
+  const suite = ML_DSA_SUITES.get(algorithm);
+  if (suite) return generateMlDsaKeyPair(algorithm, suite.signer, options.seed);
+  if (algorithm !== CRYPTO_ALGORITHMS.ED25519) return unsupported(`generateKeyPair(${algorithm})`);
+  const seed = options.seed === undefined ? Buffer.from(ed25519.utils.randomSecretKey()) : normalizeSeed(options.seed);
+  return { algorithm, publicKey: Buffer.from(ed25519.getPublicKey(seed)), privateKey: seed };
 }
 
-/**
- * Derive the public key for a given private key (32-byte seed or 64-byte seed+public concatenation).
- * @param {ArrayBufferView | ArrayBuffer | Buffer} privateKey
- * @param {{algorithm?: import("../index.js").CryptoAlgorithm}} [options]
- * @returns {Buffer}
- */
+/** Derive the public key committed by an algorithm-specific private key. */
 export function publicKeyFromPrivate(privateKey, options = {}) {
   const algorithm = normalizeCryptoAlgorithm(options.algorithm);
-  if (algorithm !== CRYPTO_ALGORITHMS.ED25519) {
-    return unsupported(`publicKeyFromPrivate(${algorithm})`);
+  const suite = ML_DSA_SUITES.get(algorithm);
+  if (suite) {
+    const secret = Buffer.from(toBuffer(privateKey, "privateKey"));
+    try {
+      return mlDsaPublicKeyFromPrivate(suite, secret);
+    } finally {
+      secret.fill(0);
+    }
   }
-  const seed = extractSeed(privateKey);
-  return Buffer.from(ed25519.getPublicKey(seed));
+  if (algorithm !== CRYPTO_ALGORITHMS.ED25519) return unsupported(`publicKeyFromPrivate(${algorithm})`);
+  return Buffer.from(ed25519.getPublicKey(extractSeed(privateKey)));
 }
 
 export function loadKeyPair(privateKey, options = {}) {
   const algorithm = normalizeCryptoAlgorithm(options.algorithm);
-  if (algorithm !== CRYPTO_ALGORITHMS.ED25519) {
+  if (!ML_DSA_SUITES.has(algorithm) && algorithm !== CRYPTO_ALGORITHMS.ED25519) {
     return unsupported(`loadKeyPair(${algorithm})`);
   }
-  const privateKeyBuffer = toBuffer(privateKey, "privateKey");
-  return {
-    algorithm,
-    publicKey: publicKeyFromPrivate(privateKeyBuffer),
-    privateKey: extractSeed(privateKeyBuffer),
-    distid: null,
-  };
+  if (algorithm === CRYPTO_ALGORITHMS.ED25519) {
+    const seed = extractSeed(privateKey);
+    return { algorithm, publicKey: Buffer.from(ed25519.getPublicKey(seed)), privateKey: seed, distid: null };
+  }
+  const secret = Buffer.from(toBuffer(privateKey, "privateKey"));
+  try {
+    const publicKey = mlDsaPublicKeyFromPrivate(ML_DSA_SUITES.get(algorithm), secret);
+    return { algorithm, publicKey, privateKey: secret, distid: null };
+  } catch (error) {
+    secret.fill(0);
+    throw error;
+  }
 }
 
 /**
@@ -257,17 +361,32 @@ export function ed25519SeedToRecoveryPhrase(privateKey) {
 
 export function sign(message, privateKey, options = {}) {
   const algorithm = normalizeCryptoAlgorithm(options.algorithm);
-  if (algorithm !== CRYPTO_ALGORITHMS.ED25519) {
-    return unsupported(`sign(${algorithm})`);
+  const suite = ML_DSA_SUITES.get(algorithm);
+  if (suite) {
+    const secret = Buffer.from(toBuffer(privateKey, "privateKey"));
+    try {
+      mlDsaPublicKeyFromPrivate(suite, secret);
+      return Buffer.from(suite.signer.sign(toBuffer(message, "message"), secret));
+    } finally {
+      secret.fill(0);
+    }
   }
+  if (algorithm !== CRYPTO_ALGORITHMS.ED25519) return unsupported(`sign(${algorithm})`);
   return signEd25519(message, privateKey);
 }
 
 export function verify(message, signature, publicKey, options = {}) {
   const algorithm = normalizeCryptoAlgorithm(options.algorithm);
-  if (algorithm !== CRYPTO_ALGORITHMS.ED25519) {
-    return unsupported(`verify(${algorithm})`);
+  const suite = ML_DSA_SUITES.get(algorithm);
+  if (suite) {
+    const key = toBuffer(publicKey, "publicKey");
+    const sig = toBuffer(signature, "signature");
+    const bytes = toBuffer(message, "message");
+    if (key.length !== suite.signer.lengths.publicKey || !key.some((byte) => byte !== 0) ||
+        sig.length !== suite.signer.lengths.signature) return false;
+    return suite.signer.verify(sig, bytes, key);
   }
+  if (algorithm !== CRYPTO_ALGORITHMS.ED25519) return unsupported(`verify(${algorithm})`);
   return verifyEd25519(message, signature, publicKey);
 }
 

@@ -8,6 +8,7 @@ use ivm::{
     mock_wsv::{AccountId, MockWorldStateView, WsvHost},
     pointer_abi::PointerType,
 };
+use ivm_abi::error::VmTrap;
 use std::{collections::BTreeMap, fs};
 fn tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(7 + payload.len() + Hash::LENGTH);
@@ -67,7 +68,7 @@ fn shared_sdk_fixture_is_generated_and_validated_by_rust() {
         .get("entrypoint")
         .and_then(norito::json::Value::as_str)
         .expect("fixture entrypoint name");
-    let code = kotodama_lang::compiler::Compiler::new()
+    let code = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(source)
         .expect("compile shared fixture contract");
     let parsed = ProgramMetadata::parse(&code).expect("parse shared fixture contract");
@@ -184,7 +185,7 @@ seiyaku ArgumentRecordRuntime {
   }
 }
 "#;
-    let code = kotodama_lang::compiler::Compiler::new()
+    let code = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(source)
         .expect("compile parameterized view");
     let parsed = ProgramMetadata::parse(&code).expect("parse compiled metadata");
@@ -221,7 +222,7 @@ seiyaku JsonArgumentRecordRuntime {
   }
 }
 "#;
-    let code = kotodama_lang::compiler::Compiler::new()
+    let code = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(source)
         .expect("compile Json parameter view");
     let parsed = ProgramMetadata::parse(&code).expect("parse compiled metadata");
@@ -275,7 +276,7 @@ seiyaku JsonArgumentRecordRuntime {
     // A present JSON number token is malformed input for the exact int getter:
     // the call aborts instead of reading the field as absent.
     assert!(
-        matches!(vm.run(), Err(ivm::VMError::DecodeError)),
+        matches!(vm.run(), Err(ivm::VMError::Trap(VmTrap::DecodeError))),
         "typed int getter must reject a JSON number token"
     );
 }
@@ -298,7 +299,7 @@ seiyaku RecursiveArgumentRecordRuntime {
   }
 }
 "#;
-    let code = kotodama_lang::compiler::Compiler::new()
+    let code = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(source)
         .expect("compile recursive public arguments");
     let parsed = ProgramMetadata::parse(&code).expect("parse compiled metadata");

@@ -7,6 +7,8 @@
 //! - the multiplication is the "no-carry" variant of coarsely integrated
 //!   operand scanning (CIOS). It is valid because the top modulus limb `2^62` is
 //!   below `(2^64 - 1) / 2 - 1`;
+//! - squaring integrates each diagonal and doubled upper-triangular row into the
+//!   same four Montgomery rounds, using ten word products for the square;
 //! - the reduction skips the zero limb and replaces the product with the top
 //!   limb by a shift.
 //!
@@ -81,17 +83,24 @@ pub const fn mac(a: u64, b: u64, c: u64, carry: u64) -> (u64, u64) {
     (ret as u64, (ret >> 64) as u64)
 }
 
+/// Computes the low 256 bits of `a - b = a + !b + 1` with one carry chain.
+#[inline(always)]
+const fn wrapping_difference(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let (d0, carry) = adc(a[0], !b[0], 1);
+    let (d1, carry) = adc(a[1], !b[1], carry);
+    let (d2, carry) = adc(a[2], !b[2], carry);
+    let (d3, _) = adc(a[3], !b[3], carry);
+    [d0, d1, d2, d3]
+}
+
 /// Returns `t - m` when `t >= m`, otherwise `t`, in constant time.
 ///
 /// Requires `t < 2m`.
 #[inline(always)]
 pub const fn reduce_once(t: [u64; 4], p: &Modulus) -> [u64; 4] {
-    let (d0, b) = sbb(t[0], p.m[0], 0);
-    let (d1, b) = sbb(t[1], p.m[1], b);
-    let (d2, b) = sbb(t[2], p.m[2], b);
-    let (d3, b) = sbb(t[3], p.m[3], b);
-    // `b == 1` means `t < m`: keep `t`. Build an all-ones mask for that case.
-    let keep = 0u64.wrapping_sub(b);
+    let [d0, d1, d2, d3] = wrapping_difference(&t, &p.m);
+    // -m <= t - m < m and m < 2^255, so bit 255 is the exact sign.
+    let keep = 0u64.wrapping_sub(d3 >> 63);
     [
         (t[0] & keep) | (d0 & !keep),
         (t[1] & keep) | (d1 & !keep),
@@ -131,17 +140,33 @@ pub const fn sub(a: &[u64; 4], b: &[u64; 4], p: &Modulus) -> [u64; 4] {
         lt_modulus(a, p) && lt_modulus(b, p),
         "sub operands must be canonical"
     );
-    let (d0, br) = sbb(a[0], b[0], 0);
-    let (d1, br) = sbb(a[1], b[1], br);
-    let (d2, br) = sbb(a[2], b[2], br);
-    let (d3, br) = sbb(a[3], b[3], br);
-    // On underflow add the modulus back.
-    let mask = 0u64.wrapping_sub(br);
+    let [d0, d1, d2, d3] = wrapping_difference(a, b);
+    // Canonical operands give -m < a - b < m, so the sign selects the add-back.
+    let mask = 0u64.wrapping_sub(d3 >> 63);
     let (d0, c) = adc(d0, p.m[0] & mask, 0);
     let (d1, c) = adc(d1, p.m[1] & mask, c);
     let (d2, c) = adc(d2, p.m[2] & mask, c);
     let (d3, _) = adc(d3, p.m[3] & mask, c);
     [d0, d1, d2, d3]
+}
+
+/// Multiply a reduced residue by an ordinary integer word. A Montgomery
+/// input stays in Montgomery form because the product retains its factor of R.
+#[inline(always)]
+pub const fn mul_u64(a: &[u64; 4], word: u64, p: &Modulus) -> [u64; 4] {
+    let (r0, carry) = mac(0, a[0], word, 0);
+    let (r1, carry) = mac(0, a[1], word, carry);
+    let (r2, carry) = mac(0, a[2], word, carry);
+    let (r3, r4) = mac(0, a[3], word, carry);
+    // Split the product at bit 254. For m = 2^254 + c (c < 2^128)
+    // and a < m, the high part is at most word: c * word < 2^254.
+    // Modulo m each multiple of 2^254 contributes -c. Both low and
+    // high * c are below m, so a single modular subtraction suffices.
+    let high = (r4 << 2) | (r3 >> 62);
+    let low = [r0, r1, r2, r3 & ((1 << 62) - 1)];
+    let (c0, carry) = mac(0, high, p.m[0], 0);
+    let (c1, c2) = mac(0, high, p.m[1], carry);
+    sub(&low, &[c0, c1, c2, 0], p)
 }
 
 /// Modular negation of a canonical value (`-0 = 0`).
@@ -158,6 +183,39 @@ pub const fn neg(a: &[u64; 4], p: &Modulus) -> [u64; 4] {
     [d0 & mask, d1 & mask, d2 & mask, d3 & mask]
 }
 
+/// One CIOS round in radix W = 2^64. It adds one scaled row to t, then
+/// eliminates its low limb by adding a multiple of the modulus. Callers
+/// bound the resulting quotient by 2^256 so the high carry fits one word.
+#[inline(always)]
+const fn cios_round<const SQUARE_ROW: bool>(
+    t: [u64; 4],
+    a: &[u64; 4],
+    word: u64,
+    p: &Modulus,
+) -> [u64; 4] {
+    // Limb 0: t0 + a0 * word, then choose k so the low word cancels.
+    let (t0, ca) = mac(t[0], a[0], word, 0);
+    let k = t0.wrapping_mul(p.inv);
+    // k*m0 is -t0 modulo the word radix, so the low sum carries iff
+    // t0 is nonzero. A dense multiplication row needs only the high half
+    // of k*m0. The sparse square rows use the direct multiply-add carry.
+    let cc = if SQUARE_ROW {
+        mac(t0, k, p.m[0], 0).1
+    } else {
+        ((k as u128 * p.m[0] as u128) >> 64) as u64 + (t0 != 0) as u64
+    };
+    // Limb 1.
+    let (x, ca) = mac(t[1], a[1], word, ca);
+    let (y, cc) = mac(x, k, p.m[1], cc);
+    // Limb 2: the modulus limb is zero.
+    let (x, ca) = mac(t[2], a[2], word, ca);
+    let (z, cc) = adc(x, cc, 0);
+    // Limb 3: the modulus limb is 2^62, so k * m3 = k << 62.
+    let (x, ca) = mac(t[3], a[3], word, ca);
+    let r = (x as u128) + ((k as u128) << 62) + (cc as u128);
+    [y, z, r as u64, ((r >> 64) as u64).wrapping_add(ca)]
+}
+
 /// Montgomery multiplication `a * b * 2^-256 mod m` of canonical operands.
 ///
 /// No-carry CIOS for moduli `[m0, m1, 0, 2^62]`: per outer round one limb of
@@ -172,25 +230,7 @@ pub const fn mont_mul(a: &[u64; 4], b: &[u64; 4], p: &Modulus) -> [u64; 4] {
     let mut t = [0u64; 4];
     let mut i = 0;
     while i < 4 {
-        let bi = b[i];
-        // Limb 0: t0 + a0 * bi, then choose k so the low word cancels.
-        let (t0, ca) = mac(t[0], a[0], bi, 0);
-        let k = t0.wrapping_mul(p.inv);
-        let (_, cc) = mac(t0, k, p.m[0], 0);
-        // Limb 1.
-        let (x, ca) = mac(t[1], a[1], bi, ca);
-        let (y, cc) = mac(x, k, p.m[1], cc);
-        // Limb 2: the modulus limb is zero.
-        let (x, ca) = mac(t[2], a[2], bi, ca);
-        let (z, cc) = adc(x, cc, 0);
-        // Limb 3: the modulus limb is 2^62, so k * m3 = k << 62.
-        let (x, ca) = mac(t[3], a[3], bi, ca);
-        let r = (x as u128) + ((k as u128) << 62) + (cc as u128);
-        t[0] = y;
-        t[1] = z;
-        t[2] = r as u64;
-        // No-carry condition: this sum fits one word.
-        t[3] = ((r >> 64) as u64).wrapping_add(ca);
+        t = cios_round::<false>(t, a, b[i], p);
         i += 1;
     }
     reduce_once(t, p)
@@ -201,6 +241,13 @@ pub const fn mont_mul(a: &[u64; 4], b: &[u64; 4], p: &Modulus) -> [u64; 4] {
 /// Returns `T * 2^-256 mod m`, canonical.
 #[inline(always)]
 pub const fn mont_reduce(r: [u64; 8], p: &Modulus) -> [u64; 4] {
+    reduce_once(mont_quotient(r, p), p)
+}
+
+/// (T + k*m)/R with 0 <= k < R chosen to cancel the low four words of T.
+/// For T < mR the quotient is below 2m.
+#[inline(always)]
+const fn mont_quotient(r: [u64; 8], p: &Modulus) -> [u64; 4] {
     let [r0, r1, r2, r3, r4, r5, r6, r7] = r;
 
     let k = r0.wrapping_mul(p.inv);
@@ -231,13 +278,12 @@ pub const fn mont_reduce(r: [u64; 8], p: &Modulus) -> [u64; 4] {
     let (r6, c) = mac(r6, k, p.m[3], c);
     let (r7, _) = adc(r7, c2, c);
 
-    reduce_once([r4, r5, r6, r7], p)
+    [r4, r5, r6, r7]
 }
 
 /// Full 512-bit square of a 256-bit value (10 word products instead of 16).
 ///
-/// Test-only reference: squaring through this and [`mont_reduce`] measured
-/// slower than [`mont_mul`], so [`mont_square`] does not use it.
+/// Independent wide-product reference for testing the integrated square.
 #[cfg(test)]
 #[inline(always)]
 pub const fn square_wide(a: &[u64; 4]) -> [u64; 8] {
@@ -296,16 +342,41 @@ pub const fn mul_wide(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
     [r0, r1, r2, r3, r4, r5, r6, r7]
 }
 
-/// Montgomery squaring `a^2 * 2^-256 mod m` of a canonical operand.
+/// Montgomery squaring of a canonical field element.
 ///
-/// Uses the no-carry CIOS multiplication: on the M1 Ultra it measured faster
-/// (about 21 ns latency) than a 10-product wide square followed by a separate
-/// reduction (about 22.8 ns), because the merged reduction avoids the long
-/// carry chain.
+/// For row i, the coefficient of a[i] contains its diagonal limb and twice
+/// the limbs above it. This counts each cross product once and uses ten
+/// word products for the square. Each row is at most 2a. In radix W = 2^64
+/// each quotient stays below 3p since t + row·a[i] + k·p < W·3p and 3p < R.
+/// The final quotient is (a² + m·p)/R with m < R, so one subtraction suffices.
 #[inline(always)]
 pub const fn mont_square(a: &[u64; 4], p: &Modulus) -> [u64; 4] {
     debug_assert!(lt_modulus(a, p), "mont_square operand must be canonical");
-    mont_mul(a, a, p)
+    let [a0, a1, a2, a3] = *a;
+    let top = (a3 << 1) | (a2 >> 63);
+    let t = cios_round::<true>([0; 4], &[a0, a1 << 1, (a2 << 1) | (a1 >> 63), top], a0, p);
+    let t = cios_round::<true>(t, &[0, a1, a2 << 1, top], a1, p);
+    let t = cios_round::<true>(t, &[0, 0, a2, a3 << 1], a2, p);
+    let t = cios_round::<true>(t, &[0, 0, 0, a3], a3, p);
+    reduce_once(t, p)
+}
+
+/// Montgomery form of an ordinary 64-bit word. R = 2^256 is congruent
+/// to -4c modulo m = 2^254 + c. The product of the word and c is below
+/// 2^192, so even after doubling twice it is a canonical residue.
+#[inline(always)]
+pub const fn word_to_mont(word: u64, p: &Modulus) -> [u64; 4] {
+    let (lo, carry) = mac(0, p.m[0], word, 0);
+    let (mid, hi) = mac(0, p.m[1], word, carry);
+    neg(
+        &[
+            lo << 2,
+            (mid << 2) | (lo >> 62),
+            (hi << 2) | (mid >> 62),
+            hi >> 62,
+        ],
+        p,
+    )
 }
 
 /// Converts a canonical integer into Montgomery form.
@@ -326,7 +397,10 @@ pub const fn to_mont_any(a: &[u64; 4], p: &Modulus) -> [u64; 4] {
 /// Converts a Montgomery-form value back to its canonical integer.
 #[inline(always)]
 pub const fn from_mont(a: &[u64; 4], p: &Modulus) -> [u64; 4] {
-    mont_reduce([a[0], a[1], a[2], a[3], 0, 0, 0, 0], p)
+    debug_assert!(lt_modulus(a, p), "Montgomery residue must be canonical");
+    // With a < m, a + k*m <= (m-1) + (R-1)*m < R*m, so the quotient
+    // already lies below m.
+    mont_quotient([a[0], a[1], a[2], a[3], 0, 0, 0, 0], p)
 }
 
 /// Reduces an arbitrary 512-bit little-endian integer into Montgomery form.
@@ -393,6 +467,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn signed_difference_handles_limb_carries_and_bit_255() {
+        let one = [1, 0, 0, 0];
+        for p in [P, Q] {
+            let two_m = add_raw(&p.m, &p.m);
+            let mut values = vec![[0; 4], one, sub_raw(&two_m, &one)];
+            for boundary in [
+                [0, 1, 0, 0],
+                [0, 0, 1, 0],
+                [0, 0, 0, 1],
+                [0, 0, 0, 1 << 62],
+                p.m,
+                [0, 0, 0, 1 << 63],
+            ] {
+                values.extend([sub_raw(&boundary, &one), boundary, add_raw(&boundary, &one)]);
+            }
+            for a in &values {
+                let under = lt_modulus(a, &p);
+                let reduced = if under { *a } else { sub_raw(a, &p.m) };
+                assert_eq!(reduce_once(*a, &p), reduced);
+                for b in &values {
+                    let difference = sub_raw(a, b);
+                    assert_eq!(wrapping_difference(a, b), difference);
+                    if under && lt_modulus(b, &p) {
+                        let expected = if a.iter().rev().lt(b.iter().rev()) {
+                            add_raw(&difference, &p.m)
+                        } else {
+                            difference
+                        };
+                        assert_eq!(sub(a, b, &p), expected);
+                    }
+                }
+            }
+        }
+    }
+
     fn add_raw(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
         let (d0, c) = adc(a[0], b[0], 0);
         let (d1, c) = adc(a[1], b[1], c);
@@ -421,6 +531,88 @@ mod tests {
                 add(&m_minus_1, &m_minus_1, &p),
                 sub_raw(&m_minus_1, &[1, 0, 0, 0])
             );
+        }
+    }
+
+    #[test]
+    fn dense_and_square_rows_agree_at_low_word_carries() {
+        for p in [P, Q] {
+            let a = sub_raw(&p.m, &[1, 0, 0, 0]);
+            for low in [0, 1, u64::MAX - 1, u64::MAX] {
+                for word in [0, 1, 1 << 32, 1 << 63, u64::MAX] {
+                    // Force the sum's low word, including exact cancellation.
+                    let t = [low.wrapping_sub(a[0].wrapping_mul(word)), 7, 19, 0];
+                    assert_eq!(
+                        cios_round::<false>(t, &a, word, &p),
+                        cios_round::<true>(t, &a, word, &p)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn word_conversions_match_full_montgomery_reduction() {
+        for p in [P, Q] {
+            for word in [0, 1, 2, u32::MAX as u64, 1 << 32, 1 << 63, u64::MAX] {
+                let ordinary = [word, 0, 0, 0];
+                let mont = word_to_mont(word, &p);
+                assert_eq!(mont, to_mont(&ordinary, &p));
+                assert_eq!(from_mont(&mont, &p), ordinary);
+            }
+            for residue in [
+                [0; 4],
+                [1, 0, 0, 0],
+                [0, 0, 0, 1 << 62],
+                sub_raw(&p.m, &[1, 0, 0, 0]),
+            ] {
+                let [a, b, c, d] = residue;
+                assert_eq!(
+                    from_mont(&residue, &p),
+                    mont_reduce([a, b, c, d, 0, 0, 0, 0], &p)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn word_products_reduce_at_the_254_bit_split() {
+        for p in [P, Q] {
+            let split = [0, 0, 0, 1 << 62];
+            for a in [
+                [0; 4],
+                [1, 0, 0, 0],
+                sub_raw(&split, &[1, 0, 0, 0]),
+                split,
+                sub_raw(&p.m, &[1, 0, 0, 0]),
+            ] {
+                for word in [0, 1, 2, 1 << 32, 1 << 63, u64::MAX] {
+                    let b = to_mont(&[word, 0, 0, 0], &p);
+                    assert_eq!(mul_u64(&a, word, &p), mont_mul(&a, &b, &p));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symmetric_square_matches_wide_reduction_across_limb_carries() {
+        let one = [1, 0, 0, 0];
+        for p in [P, Q] {
+            let last = sub_raw(&p.m, &one);
+            let check = |a: [u64; 4]| {
+                let result = mont_square(&a, &p);
+                assert!(lt_modulus(&result, &p));
+                assert_eq!(result, mont_reduce(square_wide(&a), &p));
+                assert_eq!(result, mont_mul(&a, &a, &p));
+            };
+            check(last);
+            for bit in 0..=254 {
+                let mut power = [0; 4];
+                power[bit / 64] = 1 << (bit % 64);
+                check(power);
+                check(sub_raw(&power, &one));
+                check(sub_raw(&last, &power));
+            }
         }
     }
 
@@ -457,6 +649,12 @@ mod tests {
         let w = mul_wide(&[2, 0, 0, 0], &[0, 0, 0, 1 << 63]);
         assert_eq!(w, [0, 0, 0, 0, 1, 0, 0, 0]);
         for p in [P, Q] {
+            // At the REDC input ceiling, (mR - 1) / R is -1/R modulo m.
+            let one = [1, 0, 0, 0];
+            let mut ceiling = [u64::MAX; 8];
+            ceiling[4..].copy_from_slice(&sub_raw(&p.m, &one));
+            let inverse_r = from_mont(&one, &p);
+            assert_eq!(mont_reduce(ceiling, &p), sub_raw(&p.m, &inverse_r));
             // 2^256 mod m = 2^256 - 3m because 3m < 2^256 < 4m.
             let three_m = add_raw(&add_raw(&p.m, &p.m), &p.m);
             let expected = sub_raw(&[0; 4], &three_m);

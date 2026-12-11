@@ -25,6 +25,8 @@ mod private_durability;
 #[cfg(windows)]
 pub use private_durability::PrivateDurabilityFile;
 mod build_output;
+mod snapshot_removal;
+use snapshot_removal::Removal;
 
 #[cfg(windows)]
 mod output_file;
@@ -105,6 +107,23 @@ compile_error!("iroha_fs requires a native Unix or Windows host");
 /// Returns the native sync error; the ordering of this file's writes is then unknown.
 pub fn sync_file_ordered(file: &File) -> io::Result<()> {
     platform::sync_file_ordered(file)
+}
+
+/// Order the contents of a staged file before its rename in the same directory.
+/// The caller must sync that directory durably after renaming and before acknowledging publication.
+/// On Apple a device write barrier followed by that full directory sync needs only one cache flush.
+///
+/// # Errors
+/// Returns the I/O failure if the file contents cannot be ordered before publication.
+pub fn sync_file_before_rename(file: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        platform::apple_sync::before_rename(file)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_all()
+    }
 }
 
 /// Persist every ordered sync of this process, as a commit point needs before anything that
@@ -2469,6 +2488,8 @@ mod owner_atomic_tests;
 mod custody_transaction_tests;
 
 #[cfg(unix)]
-pub use platform::inherit_descriptors;
+pub use platform::{
+    ReservedProcessDescriptors, SharedProcessDescriptorReservations, inherit_descriptors,
+};
 
 mod build_input_command;

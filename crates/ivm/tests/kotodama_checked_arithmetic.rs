@@ -12,12 +12,13 @@ use ivm::{
     IVM, ProgramMetadata, VMError, encoding, host::DefaultHost, numeric::NumericFaultV1,
     pointer_abi::PointerType, syscalls,
 };
+use ivm_abi::error::VmTrap;
 use kotodama_lang::compiler::Compiler;
 use std::collections::BTreeMap;
 const MAX_INT: &str = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047";
 const MIN_INT: &str = "-6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042048";
 fn compile(source: &str) -> Vec<u8> {
-    Compiler::new()
+    Compiler::new_c10()
         .compile_source(source)
         .expect("compile arithmetic contract")
 }
@@ -109,7 +110,7 @@ fn run_mixed_int_decimal(program: &[u8], left: &str, right: &str) -> Result<Nume
     assert_eq!(output.type_id, PointerType::Decimal);
     DecimalValueV1::decode_frame(output.payload)
         .map(DecimalValueV1::into_numeric)
-        .map_err(|_| VMError::DecodeError)
+        .map_err(|_| VMError::Trap(VmTrap::DecodeError))
 }
 fn bigint(value: &str) -> BigInt {
     value.parse().expect("parse bounded integer fixture")
@@ -138,7 +139,7 @@ enum FoldedSyscallExpectation {
 }
 fn contains_extended_syscall(program: &[u8], syscall: u32) -> bool {
     let metadata = ProgramMetadata::parse(program).expect("parse numeric differential artifact");
-    let expected = encoding::wide::encode_syscallx(syscall);
+    let expected = encoding::wide::encode_scall(syscall);
     program[metadata.code_offset..]
         .as_chunks::<4>()
         .0
@@ -182,9 +183,8 @@ fn decode_numeric_return(vm: &IVM, kind: NumericReturnKind) -> NumericValue {
     }
 }
 fn numeric_fault_from_vm_error(error: &VMError) -> Option<NumericFaultV1> {
-    match error {
-        VMError::NumericFault(fault) => Some(*fault),
-        VMError::Metered { source, .. } => numeric_fault_from_vm_error(source),
+    match error.unmetered_trap() {
+        Some(VmTrap::NumericFault(fault)) => Some(*fault),
         _ => None,
     }
 }
@@ -254,7 +254,7 @@ fn assert_numeric_fold_runtime_parity(
     );
     let payload = Json::from_str_norito(runtime_payload).expect("valid numeric argument JSON");
     let runtime = execute_numeric_program(&runtime_program, Some(&payload), kind);
-    let folded = match Compiler::new().compile_source(folded_source) {
+    let folded = match Compiler::new_c10().compile_source(folded_source) {
         Ok(program) => {
             let contains = contains_extended_syscall(&program, syscall);
             match folded_syscall {
@@ -285,10 +285,10 @@ enum ArithmeticOutcome {
 fn classify_runtime(result: Result<BigInt, VMError>) -> ArithmeticOutcome {
     match result {
         Ok(value) => ArithmeticOutcome::Value(value),
-        Err(VMError::NumericFault(NumericFaultV1::MantissaOverflow)) => {
+        Err(VMError::Trap(VmTrap::NumericFault(NumericFaultV1::MantissaOverflow))) => {
             ArithmeticOutcome::MantissaOverflow
         }
-        Err(VMError::NumericFault(NumericFaultV1::DivisionByZero)) => {
+        Err(VMError::Trap(VmTrap::NumericFault(NumericFaultV1::DivisionByZero))) => {
             ArithmeticOutcome::DivisionByZero
         }
         Err(error) => panic!("unexpected runtime arithmetic failure: {error:?}"),
@@ -298,7 +298,7 @@ fn folded_outcome(expression: &str) -> ArithmeticOutcome {
     let source = format!(
         "seiyaku FoldedArithmetic {{ view fn run() authorize(anyone) -> int {{ return {expression}; }} }}"
     );
-    let program = match Compiler::new().compile_source(&source) {
+    let program = match Compiler::new_c10().compile_source(&source) {
         Ok(program) => program,
         Err(error) if error.contains("E_INT_OVERFLOW") => {
             return ArithmeticOutcome::MantissaOverflow;
@@ -363,8 +363,7 @@ fn explicit_int_to_decimal_conversion_matches_contextual_literal_folding() {
         "seiyaku MixedRuntime { view fn run(int left, decimal right) authorize(anyone) -> decimal { return decimal::from_int(left) + right; } }",
     );
     let metadata = ProgramMetadata::parse(&runtime).expect("parse explicit-conversion artifact");
-    let conversion =
-        encoding::wide::encode_syscallx(syscalls::SYSCALL_DECIMAL_FROM_INT).to_le_bytes();
+    let conversion = encoding::wide::encode_scall(syscalls::SYSCALL_DECIMAL_FROM_INT).to_le_bytes();
     assert!(
         runtime[metadata.code_offset..]
             .windows(conversion.len())
@@ -834,7 +833,7 @@ fn constant_quantity_exact_division_rejects_each_failure_class_at_compile_time()
         let source = format!(
             "seiyaku InvalidConstantQuantityDivision {{\nconst quantity VALUE = {value};\nconst decimal DIVISOR = {divisor};\nview fn run() authorize(anyone) -> quantity {{ return VALUE / DIVISOR; }}\n}}"
         );
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(&source)
             .expect_err("invalid constant Quantity division must be rejected before bytecode");
         assert!(
@@ -955,11 +954,15 @@ fn ordinary_addition_and_subtraction_trap_at_signed_512_bit_boundaries() {
     assert_eq!(run_binary(&add, MIN_INT, "0").unwrap(), bigint(MIN_INT));
     assert!(matches!(
         run_binary(&add, MAX_INT, "1"),
-        Err(VMError::NumericFault(NumericFaultV1::MantissaOverflow))
+        Err(VMError::Trap(VmTrap::NumericFault(
+            NumericFaultV1::MantissaOverflow
+        )))
     ));
     assert!(matches!(
         run_binary(&add, MIN_INT, "-1"),
-        Err(VMError::NumericFault(NumericFaultV1::MantissaOverflow))
+        Err(VMError::Trap(VmTrap::NumericFault(
+            NumericFaultV1::MantissaOverflow
+        )))
     ));
     let sub = compile(
         "seiyaku CheckedSub { view fn run(int left, int right) authorize(anyone) -> int { return left - right; } }",
@@ -968,11 +971,15 @@ fn ordinary_addition_and_subtraction_trap_at_signed_512_bit_boundaries() {
     assert_eq!(run_binary(&sub, MAX_INT, "0").unwrap(), bigint(MAX_INT));
     assert!(matches!(
         run_binary(&sub, MIN_INT, "1"),
-        Err(VMError::NumericFault(NumericFaultV1::MantissaOverflow))
+        Err(VMError::Trap(VmTrap::NumericFault(
+            NumericFaultV1::MantissaOverflow
+        )))
     ));
     assert!(matches!(
         run_binary(&sub, MAX_INT, "-1"),
-        Err(VMError::NumericFault(NumericFaultV1::MantissaOverflow))
+        Err(VMError::Trap(VmTrap::NumericFault(
+            NumericFaultV1::MantissaOverflow
+        )))
     ));
 }
 #[test]
@@ -984,11 +991,15 @@ fn ordinary_multiplication_and_negation_trap_at_signed_512_bit_boundaries() {
     assert_eq!(run_binary(&mul, MIN_INT, "1").unwrap(), bigint(MIN_INT));
     assert!(matches!(
         run_binary(&mul, MAX_INT, "2"),
-        Err(VMError::NumericFault(NumericFaultV1::MantissaOverflow))
+        Err(VMError::Trap(VmTrap::NumericFault(
+            NumericFaultV1::MantissaOverflow
+        )))
     ));
     assert!(matches!(
         run_binary(&mul, MIN_INT, "-1"),
-        Err(VMError::NumericFault(NumericFaultV1::MantissaOverflow))
+        Err(VMError::Trap(VmTrap::NumericFault(
+            NumericFaultV1::MantissaOverflow
+        )))
     ));
     let neg = compile(
         "seiyaku CheckedNeg { view fn run(int value) authorize(anyone) -> int { return -value; } }",
@@ -1000,7 +1011,9 @@ fn ordinary_multiplication_and_negation_trap_at_signed_512_bit_boundaries() {
     assert_eq!(run_unary(&neg, "0").unwrap(), bigint("0"));
     assert!(matches!(
         run_unary(&neg, MIN_INT),
-        Err(VMError::NumericFault(NumericFaultV1::MantissaOverflow))
+        Err(VMError::Trap(VmTrap::NumericFault(
+            NumericFaultV1::MantissaOverflow
+        )))
     ));
 }
 #[test]
@@ -1020,7 +1033,7 @@ fn constant_folding_uses_checked_signed_512_bit_rules() {
         "seiyaku OverflowAdd { view fn run() authorize(anyone) -> int { return 6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047 + 1; } }",
         "seiyaku OverflowNeg { view fn run() authorize(anyone) -> int { return -(-6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042048); } }",
     ] {
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(source)
             .expect_err("constant overflow must fail compilation");
         assert!(
@@ -1128,7 +1141,7 @@ fn full_width_math_helpers_match_constant_folding_and_runtime() {
             "E_INT_OVERFLOW",
         ),
     ] {
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source(&format!(
                 "seiyaku Math {{ view fn run() authorize(anyone) -> int {{ return {expression}; }} }}"
             ))
@@ -1140,7 +1153,7 @@ fn full_width_math_helpers_match_constant_folding_and_runtime() {
 #[test]
 fn rematerialized_literal_call_pressure_keeps_runtime_values_and_overflow() {
     let source = include_str!("../../kotodama_lang/src/compiler/fixtures/v1/literal_homes.ko");
-    let (program, _, report) = Compiler::new()
+    let (program, _, report) = Compiler::new_c10()
         .compile_source_with_manifest_and_report(source)
         .expect("compile pressure fixture");
     let frame_sum = report
@@ -1271,10 +1284,7 @@ fn borrowed_numeric_operands_keep_values_faults_and_real_typed_call_tables() {
         2,
         "both original call boundaries retain typed descriptors"
     );
-    let publish = encoding::wide::encode_sys(
-        ivm::instruction::wide::system::SCALL,
-        syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-    );
+    let publish = encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV);
     assert!(
         !program[parsed.code_offset..]
             .as_chunks::<4>()
@@ -1309,14 +1319,14 @@ fn borrowed_numeric_operands_keep_values_faults_and_real_typed_call_tables() {
             .iter()
             .filter(|step| {
                 step.instruction.is_some_and(|word| {
-                    ivm::instruction::wide::opcode(word) == ivm::instruction::wide::system::SYSTEM
+                    ivm::instruction::wide::opcode(word) == ivm::instruction::wide::system::SCALL
                         && [
                             syscalls::SYSCALL_INT_ADD,
                             syscalls::SYSCALL_INT_SUB,
                             syscalls::SYSCALL_INT_MUL,
                             syscalls::SYSCALL_INT_LT,
                         ]
-                        .contains(&encoding::wide::decode_syscallx(word))
+                        .contains(&encoding::wide::decode_scall(word))
                 })
             })
             .collect::<Vec<_>>();
@@ -1477,5 +1487,128 @@ fn reversed_named_helpers_preserve_noncommutative_results_and_odd_signed_means()
     assert_eq!(
         folded_outcome(&format!("math::div_ceil(divisor: -1, dividend: {MIN_INT})")),
         ArithmeticOutcome::MantissaOverflow
+    );
+}
+fn run_body(body: &str, left: &str, right: &str) -> String {
+    let program = compile(&format!(
+        "seiyaku Blocks {{
+            error enum E {{ Bad = 1 }}
+            struct Pair {{ int first, int second }}
+            fn pick(int value) -> Option<int> {{
+                return value > 0 ? Option::some(value) : Option::none;
+            }}
+            view fn run(int left, int right) authorize(anyone) -> int {{ {body} }}
+        }}"
+    ));
+    run_binary(&program, left, right)
+        .unwrap_or_else(|error| panic!("{body} ({left}, {right}): {error:?}"))
+        .to_string()
+}
+/// A block in expression position may assign a variable declared outside it, on every path, inside
+/// loops, in loop conditions and in operands that are not always evaluated.
+#[test]
+fn assignments_in_expression_blocks_reach_the_outer_variable() {
+    for (body, cases) in [
+        // A `match` statement and a `match` value.
+        (
+            "var y = 0; match pick(left) { Option::some(v) => { y = v; }, Option::none => {} } return y + right;",
+            &[("5", "1", "6"), ("0", "1", "1")][..],
+        ),
+        (
+            "var y = 10; let z = match pick(left) { Option::some(v) => { y = v; 1 }, Option::none => { y = y + 1; 2 } }; return y * 100 + z + right;",
+            &[("5", "0", "501"), ("0", "0", "1102")][..],
+        ),
+        // `if` and `if let` values, with a product variable.
+        (
+            "var p = Pair { first: 1, second: 2 }; let z = if left > 0 { p = Pair { first: left, second: right }; 7 } else { 8 }; return p.first * 10000 + p.second * 100 + z;",
+            &[("3", "4", "30407"), ("0", "4", "10208")][..],
+        ),
+        (
+            "var y = 1; let z = if let Option::some(v) = pick(left) { y = v + 1; v } else { y = right; 0 }; return y * 100 + z;",
+            &[("5", "9", "605"), ("0", "9", "900")][..],
+        ),
+        // One arm leaves the function.
+        (
+            "var y = 1; let z = if left > 0 { y = 2; 3 } else { return 99; }; return y * 10 + z + right;",
+            &[("1", "0", "23"), ("0", "0", "99")][..],
+        ),
+        // Lazily evaluated operands.
+        (
+            "var y = 0; let b = left > 0 && (if right > 0 { y = 5; true } else { y = 6; false }); return b ? y + 100 : y;",
+            &[("1", "1", "105"), ("1", "0", "6"), ("0", "1", "0")][..],
+        ),
+        (
+            "var y = 0; let z = left > 0 ? (if right > 0 { y = 1; 10 } else { 20 }) : (if right > 0 { y = 2; 30 } else { 40 }); return y + z;",
+            &[
+                ("1", "1", "11"),
+                ("1", "0", "20"),
+                ("0", "1", "32"),
+                ("0", "0", "40"),
+            ][..],
+        ),
+        (
+            "var y = 0; let r = pick(left).ok_or(if right > 0 { y = 3; E::Bad } else { E::Bad }); return y * 10 + (r.is_ok() ? 1 : 0);",
+            &[("1", "1", "1"), ("0", "1", "30"), ("0", "0", "0")][..],
+        ),
+        // Assignments carried by loops.
+        (
+            "var y = 0; for i in range(4) { let z = if i % 2 == 0 { y = y + left; 1 } else { 2 }; y = y + z; } return y + right;",
+            &[("10", "0", "26")][..],
+        ),
+        (
+            "var y = 0; for i in range(4) { match pick(i - 1) { Option::some(v) => { y = y + v * left; }, Option::none => {} } } return y + right;",
+            &[("10", "0", "30")][..],
+        ),
+        (
+            "var y = 0; let z = if left > 0 { for i in range(3) { y = y + left; } 1 } else { 2 }; return y * 10 + z + right;",
+            &[("5", "0", "151"), ("0", "0", "2")][..],
+        ),
+        (
+            "var y = 0; for i in range(5) { let more = match pick(left - i) { Option::some(v) => { y = y + v; true }, Option::none => { false } }; if !more { break; } } return y + right;",
+            &[("2", "0", "3"), ("9", "0", "35")][..],
+        ),
+        // Assignments inside a comprehension.
+        (
+            "var y = 0; let items = [1, 2, 3]; let doubled = [if item > left { y = y + item; item } else { 0 } for item in items]; return y * 100 + doubled.get(1).unwrap_or(0) + right;",
+            &[("1", "0", "502"), ("3", "0", "0")][..],
+        ),
+    ] {
+        for (left, right, expected) in cases {
+            assert_eq!(
+                run_body(body, left, right),
+                *expected,
+                "{body} ({left}, {right})"
+            );
+        }
+    }
+}
+/// The wrapping operations work on whole `int` values, also on one value used twice.
+#[test]
+fn wrapping_operations_accept_one_value_twice() {
+    for (body, expected) in [
+        ("return math::wrapping_sub(left, left) + right;", "9"),
+        ("let x = left; return math::wrapping_sub(x, x);", "0"),
+        ("return math::wrapping_add(left, left);", "14"),
+        ("return math::wrapping_mul(left, left);", "49"),
+        ("return math::wrapping_sub(left, 0);", "7"),
+        (
+            "return math::wrapping_mul(left, 0) + math::wrapping_mul(1, right);",
+            "9",
+        ),
+        (
+            "return math::wrapping_neg(left) + math::wrapping_neg(math::wrapping_neg(right));",
+            "2",
+        ),
+    ] {
+        assert_eq!(run_body(body, "7", "9"), expected, "{body}");
+    }
+}
+/// A parenthesized operand can start a larger parenthesized expression.
+#[test]
+fn parenthesized_operands_continue_the_enclosing_group() {
+    assert_eq!(run_body("return ((left + 5) * right);", "1", "3"), "18");
+    assert_eq!(
+        run_body("return (((left) + 5) - (right * 2));", "1", "3"),
+        "0"
     );
 }

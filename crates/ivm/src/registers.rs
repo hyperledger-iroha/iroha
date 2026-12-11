@@ -1,14 +1,15 @@
-//! CPU register file: 256 general-purpose registers with optional privacy tags.
+//! CPU register file: general-purpose registers with optional privacy tags.
 //!
-//! The register file implements the full set of helpers required by the
-//! specification, including lane-level accessors for vector registers.
+//! Each register carries a 1-bit privacy tag that is meaningful when
+//! zero-knowledge mode is active. `r0` is hardwired to zero.
 //!
-//! The original implementation exposed only 32 general purpose registers and a
-//! separate set of vector registers.  The updated architecture requires a much
-//! larger register file (256 entries) and associates a 1‑bit privacy tag with
-//! each register when zero–knowledge mode is active.  Vector operations no
-//! longer use a dedicated register file – instead groups of the general
-//! registers are interpreted as vectors.  This module implements that design.
+//! The file is sized for the widest engine: the frozen baseline engine addresses
+//! [`BASELINE_REGISTER_COUNT`] (256) registers, the C10 engine addresses the first
+//! [`REGISTER_COUNT`] (32). The retained Merkle commitment, [`Registers::snapshot`] and every
+//! authentication path cover the C10 file; a baseline image's commitment is
+//! [`Registers::baseline_merkle_root`] over all 256 registers. A C10 image never writes the
+//! upper registers, so they stay zero and public.
+use crate::error::VmTrap;
 use crate::zk::{RegEvent, record_register_event};
 use crate::{VMError, error::ExecutionDeferral, parallel::REGISTER_COUNT};
 use iroha_allocation::{AllocationBudget, AllocationCharge};
@@ -21,12 +22,39 @@ use std::{
 };
 mod fixed_path;
 pub use fixed_path::REGISTER_MERKLE_PATH_DEPTH;
+/// Register-event policy selected before entering the interpreter loop.
+pub(crate) trait RegisterObserver: Copy {
+    /// Consume a lazy proof-bearing event only when this invocation owns a logger.
+    fn observe(self, build: impl FnOnce() -> RegEvent);
+}
+
+/// A register access outside the interpreter, or inside a traced invocation.
+#[derive(Clone, Copy)]
+pub(crate) struct ScopedRegisters;
+impl RegisterObserver for ScopedRegisters {
+    #[inline]
+    fn observe(self, build: impl FnOnce() -> RegEvent) {
+        record_register_event(build);
+    }
+}
+
+/// Ordinary interpreter accesses take no TLS or global event-policy reads.
+#[derive(Clone, Copy)]
+pub(crate) struct UnobservedRegisters;
+impl RegisterObserver for UnobservedRegisters {
+    #[inline]
+    fn observe(self, _build: impl FnOnce() -> RegEvent) {}
+}
+
+/// Number of general-purpose registers the frozen baseline engine addresses.
+pub const BASELINE_REGISTER_COUNT: usize = 256;
 pub struct Registers {
-    /// 256 general purpose 64-bit registers. `r0` is hardwired to zero.
-    gpr: [u64; 256],
+    /// General-purpose 64-bit registers. `r0` is hardwired to zero. The C10 engine uses the
+    /// first [`REGISTER_COUNT`]; the baseline engine uses all of them.
+    gpr: [u64; BASELINE_REGISTER_COUNT],
     /// Privacy tags associated with each register. `false` denotes public data
     /// and `true` denotes private (secret) data.
-    tags: [bool; 256],
+    tags: [bool; BASELINE_REGISTER_COUNT],
     /// Merkle tree commitment to the register contents and tags (canonical type).
     tree: Mutex<crate::cache_memory::FixedAllocationValue<MerkleTree<[u8; 32]>>>,
     // Drop the node allocation above before refunding its original active charge.
@@ -52,7 +80,10 @@ impl Clone for Registers {
         let tags = self.tags;
         let tree = if self.dirty.load(Ordering::Acquire) {
             crate::cache_memory::FixedAllocationValue::new(
-                MerkleTree::from_hashed_leaves_sha256(register_leaf_digests(&gpr, &tags)),
+                MerkleTree::from_hashed_leaves_sha256(register_leaf_digests(
+                    narrow(&gpr),
+                    narrow(&tags),
+                )),
                 MerkleTree::allocated_bytes,
             )
         } else {
@@ -83,7 +114,7 @@ impl Registers {
         crate::execution_memory::ExecutionMemoryPlan::array::<u8>(
             self.tree.lock().allocated_bytes(),
         )
-        .map_err(VMError::AllocationDeferred)
+        .map_err(|cause| VMError::Deferred(crate::error::VmDeferral::AllocationDeferred(cause)))
     }
 
     /// Copy the register file for a reusable runtime baseline with a fallible
@@ -91,9 +122,11 @@ impl Registers {
     pub(crate) fn try_clone_for_runtime_template(&self) -> Result<Self, VMError> {
         let tree = self.tree.lock();
         let reservation = crate::cache_memory::MemoryReservation::active(tree.allocated_bytes());
-        let copied_tree = tree
-            .try_clone_allocation()
-            .map_err(|_| VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable))?;
+        let copied_tree = tree.try_clone_allocation().map_err(|_| {
+            VMError::Deferred(crate::error::VmDeferral::ExecutionDeferred(
+                ExecutionDeferral::AllocationUnavailable,
+            ))
+        })?;
         Ok(Self {
             gpr: self.gpr,
             tags: self.tags,
@@ -133,9 +166,9 @@ impl Registers {
     /// The charge follows this register owner through resets and idle borrowing.
     pub(crate) fn try_new_with_memory_budget(budget: &AllocationBudget) -> Result<Self, VMError> {
         let layout = Self::initial_tree_layout()?;
-        let mut reservation = budget
-            .try_reserve(layout)
-            .map_err(VMError::AllocationDeferred)?;
+        let mut reservation = budget.try_reserve(layout).map_err(|cause| {
+            VMError::Deferred(crate::error::VmDeferral::AllocationDeferred(cause))
+        })?;
         let charge = reservation
             .try_split(layout)
             .expect("the original exact layout is prepaid");
@@ -147,25 +180,33 @@ impl Registers {
     }
 
     fn initial_tree_layout() -> Result<Layout, VMError> {
-        let unavailable = || VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable);
-        let bytes = MerkleTree::<[u8; 32]>::repeated_sha256_node_allocation_bytes(256)
+        let unavailable = || {
+            VMError::Deferred(crate::error::VmDeferral::ExecutionDeferred(
+                ExecutionDeferral::AllocationUnavailable,
+            ))
+        };
+        let bytes = MerkleTree::<[u8; 32]>::repeated_sha256_node_allocation_bytes(REGISTER_COUNT)
             .map_err(|_| unavailable())?;
         Layout::from_size_align(bytes, std::mem::align_of::<Option<HashOf<[u8; 32]>>>())
             .map_err(|_| unavailable())
     }
 
     fn try_new_with_charge(tree_charge: Option<AllocationCharge>) -> Result<Self, VMError> {
-        let gpr = [0u64; 256];
-        let tags = [false; 256];
+        let gpr = [0u64; BASELINE_REGISTER_COUNT];
+        let tags = [false; BASELINE_REGISTER_COUNT];
         let zero_leaf: [u8; 32] = {
             let b = [0u8; 9];
             Sha256::digest(b).into()
         };
-        let unavailable = || VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable);
+        let unavailable = || {
+            VMError::Deferred(crate::error::VmDeferral::ExecutionDeferred(
+                ExecutionDeferral::AllocationUnavailable,
+            ))
+        };
         let requested = Self::initial_tree_allocation_bytes()?;
         let reservation = crate::cache_memory::MemoryReservation::active(requested);
         let tree = crate::cache_memory::FixedAllocationValue::from_pre_reserved(
-            MerkleTree::try_from_repeated_hashed_leaf_sha256(256, zero_leaf)
+            MerkleTree::try_from_repeated_hashed_leaf_sha256(REGISTER_COUNT, zero_leaf)
                 .map_err(|_| unavailable())?,
             reservation,
             MerkleTree::allocated_bytes,
@@ -184,8 +225,8 @@ impl Registers {
     /// The retained nodes are rewritten lazily: the next root or path read
     /// rebuilds them from these values, so a reset nobody reads hashes nothing.
     pub(crate) fn reset_to_zero(&mut self) {
-        self.gpr = [0; 256];
-        self.tags = [false; 256];
+        self.gpr = [0; BASELINE_REGISTER_COUNT];
+        self.tags = [false; BASELINE_REGISTER_COUNT];
         *self.dirty.get_mut() = true;
     }
 
@@ -201,9 +242,14 @@ impl Registers {
     /// Get the value of register `idx`.
     #[inline]
     pub fn get(&self, idx: usize) -> u64 {
-        debug_assert!(idx < 256);
+        self.get_observed(ScopedRegisters, idx)
+    }
+
+    #[inline]
+    pub(crate) fn get_observed(&self, observer: impl RegisterObserver, idx: usize) -> u64 {
+        debug_assert!(idx < BASELINE_REGISTER_COUNT);
         let val = self.gpr[idx];
-        record_register_event(|| {
+        observer.observe(|| {
             let (root, path) = self
                 .merkle_root_and_path(idx)
                 .expect("register access already validated the index");
@@ -220,12 +266,17 @@ impl Registers {
     /// Set the value of register `idx`. Writes to x0 are ignored (x0 is always 0).
     #[inline]
     pub fn set(&mut self, idx: usize, value: u64) {
-        debug_assert!(idx < 256);
+        self.set_observed(ScopedRegisters, idx, value)
+    }
+
+    #[inline]
+    pub(crate) fn set_observed(&mut self, observer: impl RegisterObserver, idx: usize, value: u64) {
+        debug_assert!(idx < BASELINE_REGISTER_COUNT);
         if idx != 0 {
             self.gpr[idx] = value;
             // Exclusive access needs no atomic read-modify-write.
             let was_dirty = std::mem::replace(self.dirty.get_mut(), true);
-            record_register_event(|| {
+            observer.observe(|| {
                 if !was_dirty {
                     self.tree.get_mut().update_hashed_leaf_sha256(
                         idx,
@@ -249,17 +300,27 @@ impl Registers {
     /// Get the privacy tag of register `idx`.
     #[inline]
     pub fn tag(&self, idx: usize) -> bool {
-        debug_assert!(idx < 256);
+        debug_assert!(idx < BASELINE_REGISTER_COUNT);
         self.tags[idx]
     }
     /// Set the privacy tag of register `idx`. Writing to `r0` has no effect.
     #[inline]
     pub fn set_tag(&mut self, idx: usize, value: bool) {
-        debug_assert!(idx < 256);
+        self.set_tag_observed(ScopedRegisters, idx, value)
+    }
+
+    #[inline]
+    pub(crate) fn set_tag_observed(
+        &mut self,
+        observer: impl RegisterObserver,
+        idx: usize,
+        value: bool,
+    ) {
+        debug_assert!(idx < BASELINE_REGISTER_COUNT);
         if idx != 0 {
             self.tags[idx] = value;
             let was_dirty = std::mem::replace(self.dirty.get_mut(), true);
-            record_register_event(|| {
+            observer.observe(|| {
                 if !was_dirty {
                     self.tree
                         .get_mut()
@@ -286,7 +347,7 @@ impl Registers {
     /// cannot inject events. The caller uses this after the callback to publish
     /// only net changes to the VM that actually resumed execution.
     pub(crate) fn record_write_proof(&self, idx: usize) {
-        debug_assert!(idx < 256);
+        debug_assert!(idx < REGISTER_COUNT);
         if idx == 0 {
             return;
         }
@@ -321,15 +382,42 @@ impl Registers {
     pub(crate) fn has_private(&self) -> bool {
         self.tags.iter().any(|tag| *tag)
     }
-    /// Return a copy of all general-purpose registers.
+    /// Return a copy of the C10 register file.
     #[inline]
-    pub fn snapshot(&self) -> [u64; 256] {
+    pub fn snapshot(&self) -> [u64; REGISTER_COUNT] {
+        *narrow(&self.gpr)
+    }
+    /// Return a copy of the C10 privacy tags.
+    #[inline]
+    pub fn snapshot_tags(&self) -> [bool; REGISTER_COUNT] {
+        *narrow(&self.tags)
+    }
+    /// Return a copy of the whole baseline register file.
+    #[inline]
+    pub fn baseline_snapshot(&self) -> [u64; BASELINE_REGISTER_COUNT] {
         self.gpr
     }
-    /// Return a copy of all privacy tags.
+    /// Return a copy of the whole baseline privacy-tag file.
     #[inline]
-    pub fn snapshot_tags(&self) -> [bool; 256] {
+    pub fn baseline_snapshot_tags(&self) -> [bool; BASELINE_REGISTER_COUNT] {
         self.tags
+    }
+    /// Merkle root of the baseline register file: the SHA-256 tree over all 256 tagged
+    /// registers, as the baseline engine commits it.
+    ///
+    /// It is rebuilt from the register values on each call; no retained backing is consulted.
+    // TODO: retain a 256-leaf backing if baseline proof-trace logging is reconstructed.
+    #[must_use]
+    pub fn baseline_merkle_root(&self) -> HashOf<MerkleTree<[u8; 32]>> {
+        let leaves: Vec<[u8; 32]> = self
+            .gpr
+            .iter()
+            .zip(self.tags.iter())
+            .map(|(value, tag)| register_leaf_digest(*value, *tag))
+            .collect();
+        MerkleTree::from_hashed_leaves_sha256(leaves)
+            .root()
+            .expect("the baseline register tree has 256 leaves")
     }
     /// Return the Merkle root of the register file.
     #[inline]
@@ -345,7 +433,7 @@ impl Registers {
     /// that path fragment and is not a membership commitment.
     ///
     /// # Errors
-    /// Returns [`VMError::RegisterOutOfBounds`] when `idx` is not a register index.
+    /// Returns [`crate::error::VmTrap::RegisterOutOfBounds`] when `idx` is not a register index.
     #[inline]
     pub fn merkle_compact(
         &self,
@@ -360,7 +448,7 @@ impl Registers {
         let siblings = proof.siblings().to_vec();
         let merkle_proof = MerkleProof::from_audit_path(proof.dirs(), siblings);
         // A depth cap commits only to this path fragment. It is deliberately
-        // not treated as membership in the fixed 256-leaf register tree.
+        // not treated as membership in the fixed 32-leaf register tree.
         let adj_root = if usize::from(proof.depth()) < path.len() {
             merkle_proof
                 .compute_partial_root_sha256(&leaf_hash, usize::from(proof.depth()))
@@ -377,8 +465,11 @@ impl Registers {
     {
         let mut tree = self.tree.lock();
         if self.dirty.load(Ordering::Acquire) {
-            tree.rewrite_hashed_leaves_sha256(&register_leaf_digests(&self.gpr, &self.tags))
-                .expect("register tree has fixed SHA-256 geometry");
+            tree.rewrite_hashed_leaves_sha256(&register_leaf_digests(
+                narrow(&self.gpr),
+                narrow(&self.tags),
+            ))
+            .expect("register tree has fixed SHA-256 geometry");
             self.dirty.store(false, Ordering::Release);
         }
         tree
@@ -401,12 +492,21 @@ fn register_leaf_digest(value: u64, tag: bool) -> [u8; 32] {
 #[inline]
 fn register_leaf_index(idx: usize) -> Result<u32, VMError> {
     if idx >= REGISTER_COUNT {
-        return Err(VMError::RegisterOutOfBounds);
+        return Err(VMError::Trap(VmTrap::RegisterOutOfBounds));
     }
-    u32::try_from(idx).map_err(|_| VMError::RegisterOutOfBounds)
+    u32::try_from(idx).map_err(|_| VMError::Trap(VmTrap::RegisterOutOfBounds))
 }
-fn register_leaf_digests(gpr: &[u64; 256], tags: &[bool; 256]) -> [[u8; 32]; 256] {
+fn register_leaf_digests(
+    gpr: &[u64; REGISTER_COUNT],
+    tags: &[bool; REGISTER_COUNT],
+) -> [[u8; 32]; REGISTER_COUNT] {
     std::array::from_fn(|index| register_leaf_digest(gpr[index], tags[index]))
+}
+/// The C10 register file: the first [`REGISTER_COUNT`] entries of the baseline-sized storage.
+#[inline]
+fn narrow<T>(wide: &[T; BASELINE_REGISTER_COUNT]) -> &[T; REGISTER_COUNT] {
+    wide.first_chunk::<REGISTER_COUNT>()
+        .expect("the baseline register file contains the C10 file")
 }
 #[cfg(test)]
 thread_local! {
@@ -423,15 +523,16 @@ fn register_leaf_digest_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{VmDeferral, VmTrap};
     #[test]
     fn funded_tree_charge_survives_rebuild_reset_and_template_restore() {
         let bytes = Registers::initial_tree_allocation_bytes().unwrap();
         let insufficient = AllocationBudget::new(bytes - 1);
         assert!(matches!(
             Registers::try_new_with_memory_budget(&insufficient),
-            Err(VMError::AllocationDeferred(
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(
                 iroha_allocation::AllocationRefusal::ExceedsLimit { .. }
-            ))
+            )))
         ));
         assert_eq!(insufficient.reserved_bytes(), 0);
 
@@ -440,9 +541,9 @@ mod tests {
         assert_eq!(budget.reserved_bytes(), bytes);
         assert!(matches!(
             Registers::try_new_with_memory_budget(&budget),
-            Err(VMError::AllocationDeferred(
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(
                 iroha_allocation::AllocationRefusal::Capacity { .. }
-            ))
+            )))
         ));
         worker.set(7, 81);
         worker.set_tag(7, true);
@@ -481,14 +582,53 @@ mod tests {
     }
 
     #[test]
+    fn baseline_root_covers_all_registers_and_c10_views_cover_the_first_32() {
+        let mut regs = Registers::new();
+        let zero_leaf: [u8; 32] = Sha256::digest([0_u8; 9]).into();
+        let zero_wide = MerkleTree::<[u8; 32]>::from_hashed_leaves_sha256(vec![
+            zero_leaf;
+            BASELINE_REGISTER_COUNT
+        ]);
+        assert_eq!(regs.baseline_merkle_root(), zero_wide.root().unwrap());
+        let narrow_root = regs.merkle_root();
+        regs.set(200, 9);
+        regs.set_tag(255, true);
+        assert_eq!(regs.get(200), 9);
+        assert!(regs.tag(255));
+        assert_eq!(regs.baseline_snapshot()[200], 9);
+        assert!(regs.baseline_snapshot_tags()[255]);
+        assert_eq!(regs.snapshot(), [0; REGISTER_COUNT]);
+        assert_eq!(
+            regs.merkle_root(),
+            narrow_root,
+            "the C10 commitment ignores the upper baseline registers"
+        );
+        let mut leaves = vec![zero_leaf; BASELINE_REGISTER_COUNT];
+        leaves[200] = register_leaf_digest(9, false);
+        leaves[255] = register_leaf_digest(0, true);
+        assert_eq!(
+            regs.baseline_merkle_root(),
+            MerkleTree::<[u8; 32]>::from_hashed_leaves_sha256(leaves)
+                .root()
+                .unwrap()
+        );
+        assert!(regs.has_private());
+        regs.scrub_private();
+        assert!(!regs.tag(255));
+        regs.reset_to_zero();
+        assert_eq!(regs.get(200), 0);
+    }
+
+    #[test]
     fn fallible_initial_register_tree_matches_canonical_root_and_capacity() {
         let regs = Registers::try_new().expect("initial register allocation fits test host");
         let zero_leaf: [u8; 32] = Sha256::digest([0_u8; 9]).into();
-        let canonical = MerkleTree::<[u8; 32]>::from_hashed_leaves_sha256(vec![zero_leaf; 256]);
+        let canonical =
+            MerkleTree::<[u8; 32]>::from_hashed_leaves_sha256(vec![zero_leaf; REGISTER_COUNT]);
         let tree = regs.tree.lock();
         assert_eq!(tree.root(), canonical.root());
         assert_eq!(tree.allocated_bytes(), canonical.allocated_bytes());
-        assert_eq!(tree.leaf_count(), 256);
+        assert_eq!(tree.leaf_count(), REGISTER_COUNT);
     }
 
     #[test]
@@ -496,16 +636,16 @@ mod tests {
         let mut regs = Registers::new();
         regs.set(2, 0xfeed_face_dead_beef);
         regs.set_tag(2, true);
-        regs.set(200, 0x0123_4567_89ab_cdef);
-        regs.set_tag(200, true);
+        regs.set(30, 0x0123_4567_89ab_cdef);
+        regs.set_tag(30, true);
         regs.set(7, 0x55aa);
 
         regs.scrub_private();
 
         assert_eq!(regs.get(2), 0);
         assert!(!regs.tag(2));
-        assert_eq!(regs.get(200), 0);
-        assert!(!regs.tag(200));
+        assert_eq!(regs.get(30), 0);
+        assert!(!regs.tag(30));
         assert_eq!(regs.get(7), 0x55aa);
         assert!(!regs.tag(7));
         assert!(!regs.has_private());
@@ -531,16 +671,16 @@ mod tests {
         let mut regs = Registers::new();
         reset_register_leaf_digest_count();
         for value in 1..=1_000_u64 {
-            let index = (value as usize % 255) + 1;
+            let index = (value as usize % (REGISTER_COUNT - 1)) + 1;
             regs.set(index, value);
             regs.set_tag(index, value.is_multiple_of(2));
         }
         assert_eq!(register_leaf_digest_count(), 0);
 
         let first_root = regs.merkle_root();
-        assert_eq!(register_leaf_digest_count(), 256);
+        assert_eq!(register_leaf_digest_count(), REGISTER_COUNT);
         assert_eq!(regs.merkle_root(), first_root);
-        assert_eq!(register_leaf_digest_count(), 256);
+        assert_eq!(register_leaf_digest_count(), REGISTER_COUNT);
     }
     #[test]
     fn cloning_reuses_a_clean_tree_and_rebuilds_a_dirty_tree_once() {
@@ -552,9 +692,25 @@ mod tests {
 
         regs.set(7, 42);
         let dirty = regs.clone();
-        assert_eq!(register_leaf_digest_count(), 256);
+        assert_eq!(register_leaf_digest_count(), REGISTER_COUNT);
         assert_eq!(dirty.merkle_root(), regs.merkle_root());
-        assert_eq!(register_leaf_digest_count(), 512);
+        assert_eq!(register_leaf_digest_count(), 2 * REGISTER_COUNT);
+    }
+    #[test]
+    fn unobserved_registers_preserve_values_and_commitments_without_spending_an_outer_quota() {
+        let mut registers = Registers::new();
+        let mut expected = Registers::new();
+        expected.set(7, 42);
+        expected.set_tag(7, true);
+        let log = crate::zk::SharedRegLog::try_new(None).unwrap();
+        let guard = crate::zk::RegLoggerGuard::install(Some(log.clone()));
+        registers.set_observed(UnobservedRegisters, 7, 42);
+        registers.set_tag_observed(UnobservedRegisters, 7, true);
+        assert_eq!(registers.get_observed(UnobservedRegisters, 7), 42);
+        assert!(registers.tag(7));
+        assert_eq!(registers.merkle_root(), expected.merkle_root());
+        drop(guard);
+        assert!(log.lock().as_slice().is_empty());
     }
     #[test]
     fn logged_writes_update_only_the_changed_merkle_leaf() {
@@ -599,10 +755,10 @@ mod tests {
         assert_eq!(worker.snapshot(), template.snapshot());
         assert_eq!(worker.snapshot_tags(), template.snapshot_tags());
         assert_eq!(worker.merkle_root(), template_root);
-        assert_eq!(register_leaf_digest_count(), 256);
+        assert_eq!(register_leaf_digest_count(), REGISTER_COUNT);
 
         worker.reset_to_zero();
-        assert_eq!(register_leaf_digest_count(), 256);
+        assert_eq!(register_leaf_digest_count(), REGISTER_COUNT);
         assert_eq!(worker.merkle_root(), zero_root);
         let (root, path) = worker.merkle_root_and_path(9).unwrap();
         let canonical = canonical_root_and_path(&worker, 9);
@@ -651,19 +807,19 @@ mod tests {
         for idx in invalid {
             assert!(matches!(
                 regs.merkle_path(idx),
-                Err(VMError::RegisterOutOfBounds)
+                Err(VMError::Trap(VmTrap::RegisterOutOfBounds))
             ));
             assert!(matches!(
                 regs.merkle_root_and_path(idx),
-                Err(VMError::RegisterOutOfBounds)
+                Err(VMError::Trap(VmTrap::RegisterOutOfBounds))
             ));
             assert!(matches!(
                 regs.merkle_compact(idx, None),
-                Err(VMError::RegisterOutOfBounds)
+                Err(VMError::Trap(VmTrap::RegisterOutOfBounds))
             ));
             assert!(matches!(
                 crate::merkle_utils::registers_compact_bundle(&regs, idx, None),
-                Err(VMError::RegisterOutOfBounds)
+                Err(VMError::Trap(VmTrap::RegisterOutOfBounds))
             ));
         }
     }
@@ -672,8 +828,10 @@ mod tests {
         regs: &Registers,
         idx: usize,
     ) -> (HashOf<MerkleTree<[u8; 32]>>, Vec<[u8; 32]>) {
-        let canonical =
-            MerkleTree::from_hashed_leaves_sha256(register_leaf_digests(&regs.gpr, &regs.tags));
+        let canonical = MerkleTree::from_hashed_leaves_sha256(register_leaf_digests(
+            narrow(&regs.gpr),
+            narrow(&regs.tags),
+        ));
         let root = canonical.root().expect("non-empty register tree");
         let path = canonical
             .get_proof(idx as u32)

@@ -16,7 +16,7 @@ fn parse_meta_offset(code: &[u8]) -> Result<(ProgramMetadata, usize), ivm::VMErr
 fn test_compiler() -> Compiler {
     Compiler::new_with_options(CompilerOptions {
         mode: CompilerMode::Test,
-        ..CompilerOptions::default()
+        ..CompilerOptions::c10()
     })
 }
 fn parse(source: &str) -> Result<kd_ast::Program, String> {
@@ -24,7 +24,7 @@ fn parse(source: &str) -> Result<kd_ast::Program, String> {
 }
 #[test]
 fn create_compiler() {
-    let _c = Compiler::new();
+    let _c = Compiler::new_c10();
 }
 #[test]
 fn lex_simple_function() {
@@ -130,7 +130,7 @@ enum CaseCompiler {
 impl CaseCompiler {
     fn build(self) -> Compiler {
         match self {
-            Self::Production => Compiler::new(),
+            Self::Production => Compiler::new_c10(),
             Self::Test => test_compiler(),
         }
     }
@@ -511,7 +511,7 @@ fn run_semantic_rejection_cases(cases: &[SemanticRejectionCase]) {
 
 fn run_vm_result_cases(cases: &[VmResultCase]) {
     for case in cases {
-        let code = Compiler::new()
+        let code = Compiler::new_c10()
             .compile_source(case.source.text(case.id))
             .unwrap_or_else(|error| panic!("{} should compile: {error}", case.id));
         let mut vm = ivm::IVM::new(u64::MAX);
@@ -597,7 +597,7 @@ fn many_string_literals_load_under_wide_guard() {
     }
     src.push_str(" return;");
     src.push_str("} }");
-    let code = Compiler::new()
+    let code = Compiler::new_c10()
         .compile_source(&src)
         .expect("compile program with many literals");
     let mut vm = ivm::IVM::new(u64::MAX);
@@ -609,7 +609,7 @@ fn compile_domain_literal_emits_tlv_domainid() {
     let src = include_str!("../fixtures/koto_v1/kotodama/018.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let bytes = compiler.compile_source(src).expect("compile ok");
     assert!(
         bytes.windows(2).any(|w| w == [0x00, 0x08]),
@@ -622,10 +622,10 @@ fn compile_register_domain_emits_syscall_0x10() {
     let src = include_str!("../fixtures/koto_v1/kotodama/019.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let bytes = compiler.compile_source(src).expect("compile ok");
     // Expected sys encoding for SCALL with imm8=0x10 (SYSCALL_REGISTER_DOMAIN)
-    let word = encoding::wide::encode_sys(instruction::wide::system::SCALL, 0x10);
+    let word = encoding::wide::encode_scall(0x10);
     let needle = word.to_le_bytes();
     assert!(
         bytes.windows(4).any(|w| w == needle),
@@ -638,9 +638,9 @@ fn compile_zk_verify_batch_emits_syscall_0x64() {
     let src = include_str!("../fixtures/koto_v1/kotodama/020.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let bytes = compiler.compile_source(src).expect("compile ok");
-    let word = encoding::wide::encode_sys(instruction::wide::system::SCALL, 0x64);
+    let word = encoding::wide::encode_scall(0x64);
     let needle = word.to_le_bytes();
     assert!(
         bytes.windows(4).any(|w| w == needle),
@@ -653,7 +653,7 @@ fn compile_blob_literal_emits_tlv_blob() {
     let src = include_str!("../fixtures/koto_v1/kotodama/021.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let bytes = Compiler::new().compile_source(src).expect("compile ok");
+    let bytes = Compiler::new_c10().compile_source(src).expect("compile ok");
     assert!(
         bytes.windows(2).any(|w| w == [0x00, 0x06]),
         "expected bytes TLV type (0x0006) in compiled artifact"
@@ -662,7 +662,7 @@ fn compile_blob_literal_emits_tlv_blob() {
 #[test]
 fn compile_emits_get_authority_syscall() {
     let src = r#"seiyaku Authority { view fn f() authorize(anyone) -> AccountId { return context::authority(); } }"#;
-    let code = Compiler::new().compile_source(src).expect("compile");
+    let code = Compiler::new_c10().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let mut words = Vec::new();
     let mut i = off;
@@ -670,14 +670,13 @@ fn compile_emits_get_authority_syscall() {
         words.push(u32::from_le_bytes(code[i..i + 4].try_into().unwrap()));
         i += 4;
     }
-    let scall = instruction::wide::system::SCALL;
-    let want = encoding::wide::encode_sys(scall, syscalls::SYSCALL_GET_AUTHORITY as u8);
+    let want = encoding::wide::encode_scall(syscalls::SYSCALL_GET_AUTHORITY);
     assert!(words.contains(&want), "GET_AUTHORITY syscall not found");
 }
 #[test]
 fn compile_emits_current_time_syscall() {
     let src = r#"seiyaku Time { view fn f() authorize(anyone) -> int { return context::transaction_time_ms(); } }"#;
-    let code = Compiler::new().compile_source(src).expect("compile");
+    let code = Compiler::new_c10().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let mut words = Vec::new();
     let mut i = off;
@@ -685,17 +684,16 @@ fn compile_emits_current_time_syscall() {
         words.push(u32::from_le_bytes(code[i..i + 4].try_into().unwrap()));
         i += 4;
     }
-    let scall = instruction::wide::system::SCALL;
-    let want = encoding::wide::encode_sys(scall, syscalls::SYSCALL_CURRENT_TIME_MS as u8);
+    let want = encoding::wide::encode_scall(syscalls::SYSCALL_CURRENT_TIME_MS);
     assert!(words.contains(&want), "CURRENT_TIME_MS syscall not found");
 }
 #[test]
 fn compile_emits_block_height_syscall() {
     let src = r#"seiyaku Height { view fn f() authorize(anyone) -> int { return context::block_height(); } }"#;
-    let code = Compiler::new().compile_source(src).expect("compile");
+    let code = Compiler::new_c10().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let code_region = &code[off..];
-    let want = encoding::wide::encode_syscallx(syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT).to_le_bytes();
+    let want = encoding::wide::encode_scall(syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT).to_le_bytes();
     assert!(
         code_region.windows(want.len()).any(|window| window == want),
         "SYSVAR_BLOCK_HEIGHT syscall not found"
@@ -706,7 +704,7 @@ fn compile_emits_extended_sysvar_helpers() {
     let src = include_str!("../fixtures/koto_v1/kotodama/023.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let code = Compiler::new().compile_source(src).expect("compile");
+    let code = Compiler::new_c10().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let code_region = &code[off..];
     for (name, syscall) in [
@@ -718,7 +716,7 @@ fn compile_emits_extended_sysvar_helpers() {
         ),
         ("SYSVAR_ENTRYPOINT", syscalls::SYSCALL_SYSVAR_ENTRYPOINT),
     ] {
-        let want = encoding::wide::encode_syscallx(syscall).to_le_bytes();
+        let want = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code_region.windows(want.len()).any(|window| window == want),
             "{name} syscall not found"
@@ -751,7 +749,7 @@ fn compile_emits_core_query_get_helpers() {
             syscalls::SYSCALL_QUERY_GET_CONTRACT_INSTANCE,
         ),
     ] {
-        let want = encoding::wide::encode_syscallx(syscall).to_le_bytes();
+        let want = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code_region.windows(want.len()).any(|window| window == want),
             "{name} syscall not found"
@@ -783,7 +781,7 @@ fn manifest_includes_exact_access_hints_for_static_typed_query_get_helpers() {
         }}
     "#
     );
-    let (_code, manifest) = Compiler::new()
+    let (_code, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(&src)
         .expect("compile manifest with typed query hints");
     let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
@@ -825,8 +823,7 @@ fn compile_emits_zk_vrf_read_helpers() {
         ("ZK_VOTE_GET_TALLY", syscalls::SYSCALL_ZK_VOTE_GET_TALLY),
         ("VRF_EPOCH_SEED", syscalls::SYSCALL_VRF_EPOCH_SEED),
     ] {
-        let want = encoding::wide::encode_sys(instruction::wide::system::SCALL, syscall as u8)
-            .to_le_bytes();
+        let want = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code_region.windows(want.len()).any(|window| window == want),
             "{name} syscall not found"
@@ -868,7 +865,7 @@ fn manifest_includes_exact_access_hints_for_static_zk_read_requests() {
     "#,
         roots_literal, tally_literal
     );
-    let (_code, manifest) = Compiler::new()
+    let (_code, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(&src)
         .expect("compile manifest with ZK read hints");
     let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
@@ -894,7 +891,7 @@ fn compile_emits_state_introspection_helpers() {
     let src = include_str!("../fixtures/koto_v1/kotodama/027.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let code = Compiler::new().compile_source(src).expect("compile");
+    let code = Compiler::new_c10().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let code_region = &code[off..];
     for (name, syscall) in [
@@ -903,7 +900,7 @@ fn compile_emits_state_introspection_helpers() {
         ("STATE_LEN", syscalls::SYSCALL_STATE_LEN),
         ("STATE_COUNT", syscalls::SYSCALL_STATE_COUNT),
     ] {
-        let want = encoding::wide::encode_syscallx(syscall).to_le_bytes();
+        let want = encoding::wide::encode_scall(syscall).to_le_bytes();
         assert!(
             code_region.windows(want.len()).any(|window| window == want),
             "{name} syscall not found"
@@ -915,7 +912,7 @@ fn compile_emits_extended_hash_syscalls() {
     let src = include_str!("../fixtures/koto_v1/kotodama/028.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let code = Compiler::new().compile_source(src).expect("compile");
+    let code = Compiler::new_c10().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let mut words = Vec::new();
     let mut i = off;
@@ -923,20 +920,19 @@ fn compile_emits_extended_hash_syscalls() {
         words.push(u32::from_le_bytes(code[i..i + 4].try_into().unwrap()));
         i += 4;
     }
-    let scall = instruction::wide::system::SCALL;
     for (name, syscall) in [
         ("BLAKE2B256_HASH", syscalls::SYSCALL_BLAKE2B256_HASH),
         ("KECCAK256_HASH", syscalls::SYSCALL_KECCAK256_HASH),
         ("IROHA_HASH", syscalls::SYSCALL_IROHA_HASH),
     ] {
-        let want = encoding::wide::encode_sys(scall, syscall as u8);
+        let want = encoding::wide::encode_scall(syscall);
         assert!(words.contains(&want), "{name} syscall not found");
     }
 }
 #[test]
 fn compile_emits_resolve_account_alias_syscall() {
     let src = r#"seiyaku ResolveAlias { view fn f() authorize(anyone) { let a = ledger::account::resolve_alias(alias: "banking@centralbank"); } }"#;
-    let code = Compiler::new().compile_source(src).expect("compile");
+    let code = Compiler::new_c10().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let mut words = Vec::new();
     let mut i = off;
@@ -944,8 +940,7 @@ fn compile_emits_resolve_account_alias_syscall() {
         words.push(u32::from_le_bytes(code[i..i + 4].try_into().unwrap()));
         i += 4;
     }
-    let scall = instruction::wide::system::SCALL;
-    let want = encoding::wide::encode_sys(scall, syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8);
+    let want = encoding::wide::encode_scall(syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS);
     assert!(
         words.contains(&want),
         "RESOLVE_ACCOUNT_ALIAS syscall not found"
@@ -967,15 +962,16 @@ fn semantic_simple_add() {
 #[test]
 fn encode_helpers() {
     use kotodama_lang::compiler::{encode_add, encode_addi};
+    // opcode[31:24] rd[23:19] rs1[18:14] rs2[13:9] / imm14[13:0]
     let add = encode_add(3, 1, 2);
-    assert_eq!(add, 0x0103_0102);
+    assert_eq!(add, 0x0118_4400);
     let addi = encode_addi(1, 1, 7).expect("encode addi");
-    assert_eq!(addi, 0x2001_0107);
+    assert_eq!(addi, 0x2008_4007);
 }
 #[test]
 fn compile_and_run_add() {
     let src = "seiyaku Add { fn add(int a, int b) -> int { return a + b; } view fn main() authorize(anyone) -> int { return add(a: 4, b: 7); } }";
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let code = compiler.compile_source(src).expect("compile failed");
     let (meta, off) = parse_meta_offset(&code).unwrap();
     assert_eq!(meta.mode, 0);
@@ -1000,15 +996,14 @@ fn compile_builtin_create_nfts_and_set_detail() {
     let (_meta, off) = parse_meta_offset(&code).unwrap();
     let code_bytes = &code[off..];
     // Expect SCALL encodings for our helper syscalls present
-    let scall = instruction::wide::system::SCALL;
     let _want = [
-        encoding::wide::encode_sys(scall, syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS as u8),
-        encoding::wide::encode_sys(scall, syscalls::SYSCALL_SET_ACCOUNT_DETAIL as u8),
+        encoding::wide::encode_scall(syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS),
+        encoding::wide::encode_scall(syscalls::SYSCALL_SET_ACCOUNT_DETAIL),
     ];
-    let imm_create = syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS as u8;
-    let imm_detail = syscalls::SYSCALL_SET_ACCOUNT_DETAIL as u8;
-    let pat = |imm: u8| [imm, 0x00, 0x00, instruction::wide::system::SCALL];
-    let has = |imm: u8| code_bytes.windows(4).any(|w| w == pat(imm));
+    let imm_create = syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS;
+    let imm_detail = syscalls::SYSCALL_SET_ACCOUNT_DETAIL;
+    let pat = |number: u32| encoding::wide::encode_scall(number).to_le_bytes();
+    let has = |number: u32| code_bytes.windows(4).any(|w| w == pat(number));
     assert!(has(imm_create) && has(imm_detail));
 }
 #[test]
@@ -1017,21 +1012,19 @@ fn non_json_pointer_constructors_accept_string_variables() {
     let src = include_str!("../fixtures/koto_v1/kotodama/032.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let code = kotodama_lang::compiler::Compiler::new()
+    let code = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(src)
         .expect("compile pointer from vars");
     // Expect SCALLs present for set detail and transfer domain
     let (_m, off) = parse_meta_offset(&code).unwrap();
     let bytes = &code[off..];
-    let scall = instruction::wide::system::SCALL;
-    let has = |imm: u8| {
+    let has = |number: u32| {
         bytes
             .windows(4)
-            .any(|w| w == encoding::wide::encode_sys(scall, imm).to_le_bytes())
+            .any(|w| w == encoding::wide::encode_scall(number).to_le_bytes())
     };
     assert!(
-        has(syscalls::SYSCALL_SET_ACCOUNT_DETAIL as u8)
-            && has(syscalls::SYSCALL_TRANSFER_DOMAIN as u8),
+        has(syscalls::SYSCALL_SET_ACCOUNT_DETAIL) && has(syscalls::SYSCALL_TRANSFER_DOMAIN),
         "expected set detail and transfer domain syscalls"
     );
 }
@@ -1050,46 +1043,44 @@ fn semantic_type_enforcement_for_typed_syscalls() {
 #[test]
 fn compile_typed_nft_syscalls() {
     let src = "seiyaku NftCalls { permission ManageNfts;  kotoage fn main() authorize(ManageNfts) { ledger::nft::mint(nft: NftId::parse(\"n0$wonderland.universal\"), owner: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\")); ledger::nft::transfer(source: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"), nft: NftId::parse(\"n0$wonderland.universal\"), destination: AccountId::parse(\"sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76\")); } }";
-    let code = Compiler::new()
+    let code = Compiler::new_c10()
         .compile_source(src)
         .expect("compile typed NFT");
     let (_meta, off) = parse_meta_offset(&code).unwrap();
     let code_bytes = &code[off..];
-    let pat = |imm: u8| [imm, 0x00, 0x00, instruction::wide::system::SCALL];
-    let has = |imm: u8| code_bytes.windows(4).any(|w| w == pat(imm));
-    assert!(has(syscalls::SYSCALL_NFT_MINT_ASSET as u8));
-    assert!(has(syscalls::SYSCALL_NFT_TRANSFER_ASSET as u8));
+    let pat = |number: u32| encoding::wide::encode_scall(number).to_le_bytes();
+    let has = |number: u32| code_bytes.windows(4).any(|w| w == pat(number));
+    assert!(has(syscalls::SYSCALL_NFT_MINT_ASSET));
+    assert!(has(syscalls::SYSCALL_NFT_TRANSFER_ASSET));
 }
 #[test]
 fn compiler_owns_first_release_abi_metadata() {
-    let code = Compiler::new()
+    let code = Compiler::new_c10()
         .compile_source("seiyaku FixedAbi { view fn f() authorize(anyone) -> int { return 3; } }")
         .expect("compile");
     let (meta, _off) = parse_meta_offset(&code).unwrap();
     assert_eq!(meta.abi_version, 1);
-    assert_eq!(meta.vector_length, 0);
+    assert_eq!(meta.max_cycles, 0);
 }
 #[test]
 fn compile_emits_manifest_hashes() {
-    use ivm::{SyscallPolicy, syscalls::compute_abi_hash};
     let src = "seiyaku ManifestHash { view fn f() authorize(anyone) { let x = 1 + 2; } }";
-    let (code, manifest) = Compiler::new()
+    let (code, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("compile with manifest");
     let parsed = ProgramMetadata::parse(&code).expect("parse header");
     let meta = parsed.metadata;
     let expected_code_hash = ivm::contract_code_hash(&code);
     assert_eq!(manifest.code_hash, Some(expected_code_hash));
-    let policy = match meta.abi_version {
-        1 => SyscallPolicy::AbiV1,
-        _ => unreachable!("compiler emits ABI v1 only"),
-    };
-    let expected_abi = iroha_crypto::Hash::prehashed(compute_abi_hash(policy));
+    assert_eq!(meta.abi_version, 1, "compiler emits ABI v1 only");
+    // A C10 build carries the hash of its own profile, C10's ABI V1 surface.
+    assert_eq!(parsed.profile, ivm::IvmProfileId::C10_ABI_V1);
+    let expected_abi = iroha_crypto::Hash::prehashed(parsed.profile.abi_hash());
     assert_eq!(manifest.abi_hash, Some(expected_abi));
 }
 #[test]
 fn manifest_code_hash_reflects_literals() {
-    let compiler = Compiler::new();
+    let compiler = Compiler::new_c10();
     let (_, manifest_a) = compiler
         .compile_source_with_manifest(
             "seiyaku LiteralAlpha { view fn f() authorize(anyone) -> string { return \"alpha\"; } }",
@@ -1110,7 +1101,7 @@ fn manifest_includes_entrypoints_and_features() {
     let src = include_str!("../fixtures/koto_v1/kotodama/048.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let (code, manifest) = Compiler::new()
+    let (code, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("compile manifest with entrypoints");
     let parsed = ProgramMetadata::parse(&code).expect("parse compiled artifact");
@@ -1149,7 +1140,7 @@ fn manifest_includes_trigger_descriptors() {
     let src = include_str!("../fixtures/koto_v1/kotodama/049.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let (_code, manifest) = Compiler::new()
+    let (_code, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("compile manifest with triggers");
     let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
@@ -1174,7 +1165,7 @@ fn manifest_includes_isi_access_hints_for_static_targets() {
     let src = include_str!("../fixtures/koto_v1/kotodama/050.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let (_code, manifest) = Compiler::new()
+    let (_code, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("compile manifest with ISI hints");
     let hints = manifest
@@ -1215,7 +1206,7 @@ fn production_manifest_accepts_authority_placeholder_isi_access() {
     let src = include_str!("../fixtures/koto_v1/kotodama/051.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let (_code, manifest) = Compiler::new()
+    let (_code, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("production compile must accept authority placeholder access");
     let hints = manifest
@@ -1255,7 +1246,7 @@ fn production_manifest_accepts_parameter_dependent_isi_access_with_coarse_hints(
     let src = include_str!("../fixtures/koto_v1/kotodama/052.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let (_code, manifest) = Compiler::new()
+    let (_code, manifest) = Compiler::new_c10()
         .compile_source_with_manifest(src)
         .expect("parameter-dependent asset transfers have bounded coarse hints");
     let hints = manifest
@@ -1296,7 +1287,7 @@ fn source_localization_blocks_are_rejected() {
             }}
             "#
         );
-        let error = Compiler::new()
+        let error = Compiler::new_c10()
             .compile_source_with_manifest(&src)
             .expect_err("source localization tables are not part of V1");
         assert!(error.contains("error[K1001] parse:"), "{error}");
@@ -1343,31 +1334,30 @@ fn nested_ternary_types() {
 #[test]
 fn build_options_control_header_and_source_meta_is_unavailable() {
     let src = include_str!("../fixtures/koto_v1/kotodama/057.ko");
+    // A non-ZK artifact carries no trace bound even when the option is set: gas is its only budget.
     let code = Compiler::new_with_options(kotodama_lang::compiler::CompilerOptions {
-        max_cycles: 1234,
-        ..Default::default()
+        zk_trace_cycles: std::num::NonZeroU64::new(1234).expect("trace bound"),
+        ..kotodama_lang::compiler::CompilerOptions::c10()
     })
     .compile_source(src)
     .expect("compile build-selected metadata");
     let (meta, _off) = parse_meta_offset(&code).unwrap();
     assert_eq!(meta.abi_version, 1);
-    assert_eq!(meta.vector_length, 0);
-    assert_eq!(meta.max_cycles, 1234);
-    assert_eq!(meta.mode & ivm::ivm_mode::ZK, 0);
-    assert_eq!(meta.mode & ivm::ivm_mode::VECTOR, 0);
+    assert_eq!(meta.max_cycles, 0);
+    assert_eq!(meta.mode, 0);
 }
 #[test]
 fn removed_in_memory_map_indexing_is_rejected() {
     let src = "module RemovedMap { fn f(Map<int, int> m, int k) -> int { return m[k]; } }";
-    let error = Compiler::new()
+    let error = Compiler::new_c10()
         .compile_source(src)
         .expect_err("in-memory Map must not compile in V1");
     assert!(error.contains("Map"), "unexpected error: {error}");
 }
 #[test]
-fn branch_lowering_uses_compact_conditional_and_one_relaxed_transfer() {
+fn branch_lowering_reaches_both_return_blocks_directly() {
     let src = include_str!("../fixtures/koto_v1/kotodama/058.ko");
-    let (code, _manifest, report) = Compiler::new()
+    let (code, _manifest, report) = Compiler::new_c10()
         .compile_source_with_manifest_and_report(src)
         .expect("compile simple branch");
     let metadata = ProgramMetadata::parse(&code).expect("parse metadata");
@@ -1392,40 +1382,43 @@ fn branch_lowering_uses_compact_conditional_and_one_relaxed_transfer() {
             )
         })
         .expect("expected compact conditional branch");
-    let branch_word = words[branch_index];
-    let imm = instruction::wide::imm8(branch_word);
-    assert_eq!(
-        imm, 2,
-        "BNE should skip the one-word else transfer and land on the one-word then transfer"
-    );
-    let relaxed_else_transfer = words[branch_index + 1];
-    let then_block_index =
-        branch_index + usize::try_from(imm).expect("positive branch displacement");
-    assert!(
-        words.len() > then_block_index,
-        "BNE target should land directly in the then block"
-    );
-    assert!(
-        matches!(
-            instruction::wide::opcode(relaxed_else_transfer),
+    let target = branch_index
+        .checked_add_signed(instruction::wide::imm14(words[branch_index]) as isize)
+        .expect("branch lands inside its body");
+    assert!(target > branch_index + 1 && target < words.len());
+    for successor in [branch_index + 1, target] {
+        assert!(!matches!(
+            instruction::wide::opcode(words[successor]),
             instruction::wide::control::JAL | instruction::wide::control::JMP
-        ),
-        "fallthrough path must transfer to the non-adjacent block"
-    );
-    assert!(
-        !matches!(
-            instruction::wide::opcode(words[then_block_index]),
-            instruction::wide::control::JAL | instruction::wide::control::JMP
-        ),
-        "taken path must fall through into the adjacent block without a second jump"
-    );
+        ));
+    }
+
+    let interface = metadata.contract_interface.unwrap();
+    let schema = interface.entrypoints[0].argument_schema.as_ref().unwrap();
+    for (b, expected) in [(true, 1), (false, 2)] {
+        let input = iroha_primitives::json::Json::from(norito::json!({ "b": b }));
+        let payload = ivm_abi::arguments::encode_argument_record_from_json(schema, &input).unwrap();
+        let envelope =
+            ivm_abi::pointer_abi::encode_tlv(ivm::PointerType::NoritoBytes, &payload).unwrap();
+        let key = ivm_abi::arguments::ENTRYPOINT_ARGUMENT_RECORD_PUBLIC_INPUT_KEY
+            .parse()
+            .unwrap();
+        let host = ivm::host::DefaultHost::new().with_public_inputs([(key, envelope)].into());
+        let mut vm = ivm::IVM::new(u64::MAX);
+        vm.set_host(host);
+        vm.load_program(&code)
+            .expect("admit compact branch artifact");
+        common::select_kotodama_entrypoint(&mut vm, &code, "branch");
+        vm.run().expect("execute compact branch");
+        assert_eq!(common::decode_i64_return_word(&vm, 0), expected);
+    }
 }
 #[test]
 fn truncated_poseidon2_is_not_a_source_api() {
     // Truncated scalar proof gadgets are internal VM operations.
     let src =
         "module Poseidon { fn f(int a, int b) { let h = crypto::poseidon2(left: a, right: b); } }";
-    let error = Compiler::new()
+    let error = Compiler::new_c10()
         .compile_source(src)
         .expect_err("truncated Poseidon must not be a source API");
     assert!(error.contains("crypto::poseidon2"));
@@ -1435,7 +1428,7 @@ fn public_scalar_valcom_is_rejected_even_without_pubkgen() {
     let src = "module Commitment { fn main(int a, int b) -> int { return crypto::valcom(left: a, right: b); } }";
     let error = Compiler::new_with_options(CompilerOptions {
         force_zk: true,
-        ..CompilerOptions::default()
+        ..CompilerOptions::c10()
     })
     .compile_source(src)
     .expect_err("public valcom operands must not select the truncated opcode");
@@ -1495,7 +1488,7 @@ fn typed_json_access_spills_are_handled() {
                 !alloc.stack.is_empty(),
                 "fixture must compile typed Json access in a spilled stack frame"
             );
-            Compiler::new()
+            Compiler::new_c10()
                 .compile_source(&src)
                 .expect("compile typed Json spill");
         })
@@ -1506,13 +1499,17 @@ fn typed_json_access_spills_are_handled() {
 #[test]
 fn compile_from_file() {
     let path = std::path::Path::new("tests/data/add.ko");
-    let code = Compiler::new().compile_file(path).expect("compile failed");
+    let code = Compiler::new_c10()
+        .compile_file(path)
+        .expect("compile failed");
     assert!(!code.is_empty());
 }
 #[test]
 fn compile_complex_program() {
     let path = std::path::Path::new("tests/data/complex.ko");
-    let code = Compiler::new().compile_file(path).expect("compile failed");
+    let code = Compiler::new_c10()
+        .compile_file(path)
+        .expect("compile failed");
     let (meta, _) = parse_meta_offset(&code).unwrap();
     assert_eq!(meta.mode & ivm::ivm_mode::ZK, 0);
 }
@@ -1862,19 +1859,18 @@ fn typed_vrf_syscalls_are_present() {
     let src = include_str!("../fixtures/koto_v1/kotodama/071.ko")
         .strip_suffix('\n')
         .expect("fixture sentinel newline");
-    let code = kotodama_lang::compiler::Compiler::new()
+    let code = kotodama_lang::compiler::Compiler::new_c10()
         .compile_source(src)
         .expect("compile vrf intrinsic");
     let (_meta, off) = parse_meta_offset(&code).unwrap();
     let bytes = &code[off..];
-    let scall = instruction::wide::system::SCALL;
-    let has = |imm: u8| {
+    let has = |number: u32| {
         bytes
             .windows(4)
-            .any(|w| w == encoding::wide::encode_sys(scall, imm).to_le_bytes())
+            .any(|w| w == encoding::wide::encode_scall(number).to_le_bytes())
     };
-    assert!(has(syscalls::SYSCALL_VRF_VERIFY as u8));
-    assert!(has(syscalls::SYSCALL_VRF_VERIFY_BATCH as u8));
+    assert!(has(syscalls::SYSCALL_VRF_VERIFY));
+    assert!(has(syscalls::SYSCALL_VRF_VERIFY_BATCH));
 }
 #[test]
 fn retired_axt_handle_intrinsics_are_rejected() {

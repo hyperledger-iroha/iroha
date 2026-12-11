@@ -356,6 +356,15 @@ do not establish physical-device qualification.
 
 ## Checkout-local Swift integration
 
+For the default local development lane, run
+`python3.12 scripts/build_norito_local_integration.py` from the canonical
+repository root after selecting the application's wallet-runtime trust inputs,
+installing the pinned Rust Apple targets, and populating the offline Cargo
+cache. The launcher prepares the fixed directories and pinned toolchain
+settings described below. It delegates to the authenticated builder without
+changing its artifact checks. Pass `--allow-dirty-source` only when explicitly
+admitting dirty source.
+
 `--local-integration` selects one non-release lane below the current checkout's
 ignored `target/norito-bridge-local/` directory. Create owned canonical mode-0700
 `cargo`, `build`, `artifacts`, and `projections` directories there, and use the first

@@ -1,17 +1,12 @@
 // Instruction fixtures and committed-state routing regression tests.
 use ivm::ProgramMetadata;
 fn minimal_contract_bytes() -> (iroha_crypto::Hash, Vec<u8>) {
-    let mut program = ivm::ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        vector_length: 0,
-        max_cycles: 1,
-        abi_version: 1,
-    }
-    .encode();
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    ProgramMetadata::parse(&program).expect("parse minimal program");
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
+        ..ivm::ProgramMetadata::default()
+    });
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    crate::ivm_test_support::parse_declared(&program).expect("parse minimal program");
     let code_hash = ivm::contract_code_hash(&program);
     (code_hash, program)
 }
@@ -112,14 +107,10 @@ fn accepted_ivm_tx_by(
     account_id: AccountId,
     key_pair: &KeyPair,
     time_source: &TimeSource,
-    max_cycles: u64,
+    gas_limit: u64,
 ) -> AcceptedTransaction<'static> {
     let network_id = queue_test_network_id();
-    let program = minimal_ivm_program_with_max_cycles(1, max_cycles);
-    let gas_limit = crate::smartcontracts::ivm::gas_limit_for_cycles(
-        std::num::NonZeroU64::new(max_cycles)
-            .expect("queue IVM fixture requires a positive cycle limit"),
-    );
+    let program = minimal_ivm_program(1);
     let tx = TransactionBuilder::new_with_time_source(
         network_id,
         account_id,
@@ -155,18 +146,13 @@ fn accepted_ivm_tx_by(
     .expect("Failed to accept IVM transaction.")
 }
 #[cfg(feature = "telemetry")]
-fn minimal_ivm_program_with_max_cycles(abi_version: u8, max_cycles: u64) -> Vec<u8> {
-    let mut program = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        vector_length: 0,
-        max_cycles,
+fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
+    let mut program = crate::ivm_test_support::baseline_header(ProgramMetadata {
         abi_version,
-    }
-    .encode();
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    ProgramMetadata::parse(&program).expect("parse minimal IVM program");
+        ..ProgramMetadata::default()
+    });
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    crate::ivm_test_support::parse_declared(&program).expect("parse minimal IVM program");
     program
 }
 /// Build a routing component World with the shared authority and explicit Global metadata.

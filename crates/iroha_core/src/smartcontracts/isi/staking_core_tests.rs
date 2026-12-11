@@ -1,7 +1,7 @@
 // Same-scope regression coverage extracted to keep the parent source budget bounded.
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     assert_eq!(
         checked_keypair_with_algorithm(Algorithm::Ed25519).algorithm(),
         Algorithm::Ed25519
@@ -190,6 +190,13 @@ pub fn register_peer_for_account(
     seed_validator_consensus_key(stx, &peer, ConsensusKeyStatus::Active);
     peer
 }
+/// The consensus peer of a test validator: the peer of its account's one key.
+///
+/// Every staking test takes a validator's peer from here.
+///
+/// TODO(account-id cutover): an account ID carries no key from then on. This reads the
+/// validator's controller record through `WorldReadOnly::account_controller`, and the
+/// callers pass the world.
 fn validator_peer_id(account: &AccountId) -> iroha_model_base::peer::PeerId {
     iroha_model_base::peer::PeerId::from(
         account

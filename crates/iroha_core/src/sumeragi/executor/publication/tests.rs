@@ -273,3 +273,29 @@ fn nonretryable_state_publication_error_requires_recovery() {
         PublicationError::RecoveryRequired(_)
     ));
 }
+
+#[test]
+fn terminal_state_publication_preserves_the_diagnostic_on_first_return_and_retry() {
+    publication_tests::with_worker(|chain, worker, blocks, _events| {
+        let (block, qc) = publication_tests::executed(chain, worker);
+        assert_eq!(worker.prepare(&block, &qc).unwrap(), Some(qc.result));
+        blocks.append(&block, &qc).unwrap();
+
+        let diagnostic = "original checkpoint integrity failure";
+        let first = worker.commit_with(&block, &qc, |_, _| {
+            crate::state::StatePublicationOutcome::RecoveryRequired(
+                TransactionsBlockError::CheckpointIntegrity(diagnostic.to_owned()),
+            )
+        });
+        let retry = worker.commit_with(&block, &qc, |_, _| {
+            panic!("a recovering worker must not publish the overlay again")
+        });
+        for result in [first, retry] {
+            let Err(PublicationError::RecoveryRequired(reason)) = result else {
+                panic!("the terminal State outcome must require recovery");
+            };
+            assert_eq!(reason, diagnostic);
+        }
+        assert_eq!(worker.recovery.as_deref(), Some(diagnostic));
+    });
+}

@@ -84,6 +84,7 @@ fn schema_digest(field: &'static str, schema: Schema) -> Result<Hash, Compositio
         Schema::Norito {
             nominal_name,
             layout,
+            ..
         } => (0, nominal_name(), "", layout),
         Schema::Semantic {
             identity,
@@ -693,6 +694,7 @@ mod tests {
     #[test]
     fn inventory_disclosure_violation_precedes_digest_composition() {
         const INVALID: &[Field] = &[Field {
+            member: "",
             id: "test.cell",
             role: Role::Canonical(Canonical::Cell(schema::<u64>())),
             disclosure: Disclosure::NotApplicable,

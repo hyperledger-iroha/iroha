@@ -9,21 +9,38 @@
 //!   root, an escrow of a `Yes` vote that no decision has settled yet
 //!   (`world.sumeragi_amx_participant`). A `No` vote escrows nothing, so its entry is not live.
 //!
+//! - **Selected SoraFS authorities.** Granted heads, pending proposals and unprocessed leases
+//!   retain the exact selected authority services and original completion closure.
+//! - **Priced private settlement bundles** (`crate::private_swap`). A bundle whose priced Prepare
+//!   is registered and that has neither completed nor been released
+//!   (`world.priced_settlement_bundles`): its note-pool resources and its swap pool's exclusion
+//!   key stay locked until the Commit record that completes it or, after its expiry, its release.
+//!
 //! A restriction never removes settlement authority (§7.1):
 //!
 //! - while a definition behind an instruction has admission closed, the instructions that
 //!   continue or complete a live obligation still run, because work already admitted continues;
 //! - while it is completion-only, the instructions that complete a live obligation still run;
 //! - an instruction that starts new work runs under neither;
-//! - a change set whose successor changes the bindings or declared dependency closure of a live
-//!   obligation's completions, or disables what of them its predecessor executes, lapses at its
-//!   effective height. Until captured completion capabilities support rebinding, retaining an
-//!   active replacement implementation is insufficient: it has not inherited the original
-//!   obligation.
+//! - unselected native escrow, AMX and SoraFS authority records still require their original
+//!   bindings and dependency closure. Rebinding those classes requires draining them first;
+//!   selected native escrow captures and registered obligations execute retained bindings.
+//!
+//! **Content cleanup.** On a root that selected the content-publishing permission, revoking a
+//! direct grant an account holds and retiring a bundle published after genesis complete work
+//! already admitted ([`content_step`]), so they run under closed admission and completion-only.
+//! Grants and bundles are durable State without custody, so they are not live obligations: they
+//! pin no closure and never hold back a rebinding, a kernel or profile change, or an executor
+//! replacement. `content_publish_permission::check_cleanup` only keeps both instructions
+//! executable while such State remains. An unselected root keeps the frozen baseline's rules.
 //!
 //! **Escrow steps.** Accepting an offer continues an escrow and adds the buyer's exposure. Marking
 //! payment sent, releasing, cancelling, opening or resolving a dispute, attesting a condition,
 //! drawing down and expiring complete it. Opening one is new work.
+//! The selected native escrow service ([`super::native_escrow_capture`]) captures canonical
+//! custody semantics before funding and retains them until the authoritative terminal write.
+//! Direct operations run their captured graph with their own step. Batched orderbook custody
+//! continues to pin its predecessor graph, and checks actual scoped execution before movement.
 //!
 //! **AMX steps.**
 //!
@@ -49,10 +66,31 @@
 //! completions are native and invoke no IVM contract, so unlike controlled locks they retain no
 //! host profile.
 //!
-//! TODO(§7.2): obligations created by contracts register through a kernel syscall with their
-//! captured completion closure, retained in `RootSelectionV1::completion_closures`, and complete
-//! under it after a rebinding; obligations transfer under their preserved invariants; pending
-//! consent (multisig, §8.2), scheduled triggers and migration cursors become further kinds.
+//! **Priced settlement steps.** Recording a Commit certificate of a registered priced bundle and
+//! releasing the bundle after its expiry complete it. Any fee-paying account may run either, and
+//! neither adds exposure: a record carries a certificate its committee already signed, the last
+//! one applies exactly the registered legs and pool transition, and a release returns exactly the
+//! registered locks. Registering a priced Prepare is new work. Both continuations are native and
+//! invoke no IVM contract. Until each registration captures its own completion closure, the
+//! predecessor's bindings of both continuations stay pinned while a bundle is registered.
+//!
+//! **Registered obligations.** An account, or the account that controls a contract's lifecycle,
+//! registers an obligation with the kernel ([`registry`]): the record in
+//! `world.runtime_obligations` commits to the exact instructions that complete it and captures
+//! their completion closure from the selection the root executes at that moment. When the owner
+//! issues one of those instructions, it and what it invokes complete the obligation, once. A
+//! registered obligation is live until it expires or has performed every committed instruction,
+//! and executes in a scoped context using its captured bindings. A change set may rebind those
+//! interfaces while retaining the captured code and storage. Removing required definitions or
+//! replacing its root-wide kernel, commitment or services profile still lapses.
+//!
+//! **Migration cursors.** A migration is the kernel's own obligation ([`super::migration`]): its
+//! record in `world.runtime_migrations` holds the cursor until the cutover.
+//!
+//! Pending multisig consent and scheduled triggers follow the selected deferred-consent service
+//! ([`super::deferred_consent`]); they suspend on changed or restricted captures instead of
+//! receiving a settlement capability. Selected native AMX captures retain the original decision,
+//! settlement and shared-tracker closure; automatic expiry belongs to their pinned service.
 
 use std::collections::BTreeSet;
 
@@ -68,12 +106,14 @@ use iroha_data_model::{
         escrow_control::{
             CancelControlledAssetLockV1, DrawdownControlledAssetLockV1, ExpireControlledAssetLockV1,
         },
+        private_swap::{RecordPricedSettlementCommitV1, ReleaseExpiredPricedSettlementV1},
         sumeragi_amx::{
             ExpireAmxV1, RelayAmxHandoffV1, RelayAmxPreparedV1, RelayGlobalAmxHandoffV1,
             SettleAmxV1,
         },
         wire_id_of,
     },
+    nexus::{PricedBundleIdV1, PricedBundleStateV1},
     runtime::{
         definition::{
             BindingV1, DefinitionDescriptorV1, DefinitionId, DefinitionLookup, RestrictionV1,
@@ -87,6 +127,8 @@ use iroha_data_model::{
 };
 use iroha_model_base::topology::DataSpaceId;
 use mv::storage::StorageReadOnly as _;
+
+pub(crate) mod registry;
 
 /// How an instruction acts on a live obligation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,17 +336,61 @@ pub fn amx_step(instruction: &InstructionBox) -> Option<(AmxParticipation, Step)
     Some((participation, Step::Complete))
 }
 
+/// The priced bundle `instruction` continues and how (`crate::private_swap`): the bundle of the
+/// Commit certificate it records, or the bundle it releases after expiry. Both complete it.
+/// Registering a priced Prepare starts new work, and every other instruction acts on no priced
+/// bundle.
+pub fn priced_settlement_step(instruction: &InstructionBox) -> Option<(PricedBundleIdV1, Step)> {
+    let instruction = instruction.as_any();
+    if let Some(record) = instruction.downcast_ref::<RecordPricedSettlementCommitV1>() {
+        return Some((record.certificate.body.bundle_id, Step::Complete));
+    }
+    instruction
+        .downcast_ref::<ReleaseExpiredPricedSettlementV1>()
+        .map(|release| (release.bundle_id, Step::Complete))
+}
+
 /// How `instruction` acts on a live obligation of `world`, if it does.
 pub fn step(
     instruction: &InstructionBox,
     world: &crate::state::WorldTransaction<'_, '_>,
 ) -> Option<Step> {
+    if let Some(request) = instruction.as_any().downcast_ref::<
+        iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1,
+    >() {
+        return crate::kagemusha_wallet_v1::spartan::completes_reserve(world, request)
+            .then_some(Step::Complete);
+    }
     if let Some((escrow_id, step)) = escrow_step(instruction) {
         return world
             .asset_escrows
             .get(&escrow_id)
             .is_some_and(|record| is_live(record.status))
             .then_some(step);
+    }
+    if let Some((bundle_id, step)) = priced_settlement_step(instruction) {
+        return matches!(
+            world.priced_settlement_bundles.get(&bundle_id),
+            Some(PricedBundleStateV1::Registered(_))
+        )
+        .then_some(step);
+    }
+    if let Some(step) = content_step(instruction, world) {
+        return Some(step);
+    }
+    if let Some(step) = authority_step(instruction, world) {
+        return Some(step);
+    }
+    if let Some(exercise) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::runtime_obligation::CompleteRuntimeObligationV1>(
+    ) {
+        // Ending a registered obligation completes it; its handler decides who may. A root
+        // that holds no obligation skips the identity derivation.
+        return (world.runtime_obligations.iter().next().is_some()
+            && iroha_data_model::runtime::obligation::ObligationId::derive(&exercise.owner)
+                .is_ok_and(|id| world.runtime_obligations.get(&id).is_some()))
+        .then_some(Step::Complete);
     }
     let (participation, step) = amx_step(instruction)?;
     participation
@@ -313,6 +399,105 @@ pub fn step(
             world.sumeragi_amx_participant.get().canonical(),
         )
         .then_some(step)
+}
+
+/// Cleanup of governed content State as completion work: retiring an existing bundle published
+/// after genesis, or revoking a direct grant an account holds in exactly that form, on a root
+/// that selected the content-publishing permission. Authority and payload checks still belong to
+/// the executor and the native handlers.
+fn content_step(
+    instruction: &InstructionBox,
+    world: &crate::state::WorldTransaction<'_, '_>,
+) -> Option<Step> {
+    use iroha_data_model::{
+        account::Account,
+        isi::{Revoke, RevokeBox, content::RetireContentBundle},
+        permission::Permission,
+    };
+
+    let content = super::content_publish_permission::selected(world.runtime_selection.get());
+    let scoped = super::state_scope_permission::selected(world.runtime_selection.get());
+    if !content && !scoped {
+        return None;
+    }
+    let raw = instruction.as_any();
+    if content && let Some(retire) = raw.downcast_ref::<RetireContentBundle>() {
+        return world
+            .content_bundles
+            .get(&retire.bundle_id)
+            .is_some_and(|record| {
+                record.created_height > super::content_publish_permission::GENESIS_HEIGHT
+            })
+            .then_some(Step::Complete);
+    }
+    let revoke = raw
+        .downcast_ref::<Revoke<Permission, Account>>()
+        .or_else(|| match raw.downcast_ref::<RevokeBox>() {
+            Some(RevokeBox::Permission(revoke)) => Some(revoke),
+            _ => None,
+        })?;
+    (((content && revoke.object.name() == super::content_publish_permission::NAME)
+        || (scoped && revoke.object.name() == super::state_scope_permission::NAME))
+        && world
+            .account_permissions
+            .get(&revoke.destination)
+            .is_some_and(|permissions| permissions.contains(&revoke.object)))
+    .then_some(Step::Complete)
+}
+
+/// How selected authority work continues or completes, without changing escrow or AMX admission.
+fn authority_step(
+    instruction: &InstructionBox,
+    world: &crate::state::WorldTransaction<'_, '_>,
+) -> Option<Step> {
+    if super::sorafs_authority_enabled(world.runtime_selection.get()).ok() == Some(true) {
+        use iroha_data_model::isi::sorafs_authority::{
+            CreateSorafsAuthorityParliamentAttemptV1, ProposeSorafsAuthorityGovernanceV1,
+            SorafsAuthorityActionV1,
+        };
+        let raw = instruction.as_any();
+        let proposal = raw
+            .downcast_ref::<ProposeSorafsAuthorityGovernanceV1>()
+            .map(|instruction| &instruction.proposal)
+            .or_else(|| {
+                raw.downcast_ref::<CreateSorafsAuthorityParliamentAttemptV1>()
+                    .map(|instruction| &instruction.proposal)
+            });
+        if let Some(proposal) = proposal {
+            if proposal.action == SorafsAuthorityActionV1::Revoke
+                && world
+                    .sorafs_authority_heads
+                    .get(&proposal.governed_subject_id_v1())
+                    .is_some_and(|head| {
+                        head.granted
+                            && head.plan_id == proposal.plan_id()
+                            && proposal.expected_revision.checked_add(1) == Some(head.revision)
+                    })
+            {
+                return Some(Step::Complete);
+            }
+            if world
+                .sorafs_authority_proposals
+                .get(&proposal.fingerprint())
+                .is_some_and(|record| {
+                    record.status == crate::state::GovernanceProposalStatus::Proposed
+                        && record.deadline_closure.is_none()
+                })
+            {
+                // Finishing already admitted proposal content closes its Parliament
+                // obligation, including a vote that rejects the requested grant.
+                return Some(Step::Complete);
+            }
+        }
+        if let Some(transition) = raw.downcast_ref::<iroha_data_model::isi::governance::SubmitParliamentLifecycleTransitionV1>()
+            && let Some(attempt) = world.parliament_attempts.get(&transition.governance_attempt_id)
+            && let Some(record) = world.sorafs_authority_proposals.get(attempt.proposal_content_id().as_bytes()) {
+            if record.status == crate::state::GovernanceProposalStatus::Proposed && record.deadline_closure.is_none() {
+                return Some(Step::Complete);
+            }
+        }
+    }
+    None
 }
 
 /// Wire IDs of the instructions that complete a live escrow. The successor of a change set must
@@ -349,20 +534,40 @@ const AMX_DECISION_COMPLETIONS: [&str; 3] = [
 const AMX_SETTLEMENT_COMPLETIONS: [&str; 2] =
     [SettleAmxV1::WIRE_ID, RelayGlobalAmxHandoffV1::WIRE_ID];
 
+/// Wire IDs of the two continuations of a registered priced bundle: its Commit records and its
+/// release after expiry.
+const PRICED_SETTLEMENT_COMPLETIONS: [&str; 2] = [
+    RecordPricedSettlementCommitV1::WIRE_ID,
+    ReleaseExpiredPricedSettlementV1::WIRE_ID,
+];
+
 /// Live obligations whose completion needs the same instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
-    /// Asset escrows and locks in custody.
+    /// Native custody that still pins predecessor bindings, including orderbook batches.
     Escrow,
     /// AMX transactions the global chain has not decided.
     AmxDecision,
     /// AMX escrows a participant has not settled.
     AmxSettlement,
+    /// Registered priced private settlement bundles.
+    // TODO: capture each registration's completion closure by definition id when it registers,
+    // as the selected native AMX capture does (`super::native_amx_capture`): the bundle as the
+    // obligation, both Commit records and the release as its bounded continuations, with its
+    // verifier, authority, storage and budget definitions and persistence and closure-gap
+    // checks. A change set could then rebind the continuations beside the retained code; until
+    // then the predecessor graph of both continuations stays pinned, as for uncaptured escrows.
+    PricedSettlement,
 }
 
 impl Class {
     /// Every class, in the order [`stranded`] checks them.
-    const ALL: [Self; 3] = [Self::Escrow, Self::AmxDecision, Self::AmxSettlement];
+    const ALL: [Self; 4] = [
+        Self::Escrow,
+        Self::AmxDecision,
+        Self::AmxSettlement,
+        Self::PricedSettlement,
+    ];
 
     /// The kind of the class's obligations and what they await.
     const fn kind(self) -> (ObligationKindV1, &'static str) {
@@ -370,6 +575,10 @@ impl Class {
             Self::Escrow => (ObligationKindV1::Escrow, ""),
             Self::AmxDecision => (ObligationKindV1::AmxParticipation, " awaiting a decision"),
             Self::AmxSettlement => (ObligationKindV1::AmxParticipation, " awaiting settlement"),
+            Self::PricedSettlement => (
+                ObligationKindV1::Escrow,
+                " held by priced private settlement bundles",
+            ),
         }
     }
 
@@ -379,11 +588,13 @@ impl Class {
             Self::Escrow => escrow_completions(),
             Self::AmxDecision => AMX_DECISION_COMPLETIONS.to_vec(),
             Self::AmxSettlement => AMX_SETTLEMENT_COMPLETIONS.to_vec(),
+            Self::PricedSettlement => PRICED_SETTLEMENT_COMPLETIONS.to_vec(),
         }
     }
 
     /// Whether the completions' native code can invoke IVM contracts, so the predecessor's
-    /// admitted host profiles stay executable too: controlled locks can, AMX cannot.
+    /// admitted host profiles stay executable too: controlled locks can, AMX and priced
+    /// settlement cannot.
     const fn invokes_contracts(self) -> bool {
         matches!(self, Self::Escrow)
     }
@@ -394,25 +605,114 @@ impl Class {
 pub struct LiveObligations {
     /// Asset escrows and locks in custody.
     escrows: usize,
+    /// Selected orderbook custody whose native terminal parents require ordinary admission.
+    orderbook_custody: usize,
+    /// Exact original closures of selected native escrow custody.
+    captured_escrows: Vec<(
+        iroha_data_model::runtime::obligation::CompletionCaptureV1,
+        usize,
+    )>,
+    /// Exact original decision and settlement closures of selected native AMX owners.
+    captured_amx: Vec<(
+        iroha_data_model::runtime::obligation::CompletionCaptureV1,
+        usize,
+    )>,
+    /// Exact original native game intent, reservation and acknowledgement closures.
+    captured_game: Vec<(
+        iroha_data_model::runtime::obligation::CompletionCaptureV1,
+        usize,
+    )>,
     /// AMX transactions this root coordinates and has not decided.
     amx_decisions: usize,
     /// AMX escrows this root holds as a participant and has not settled.
     amx_settlements: usize,
+    /// Registered priced private settlement bundles, which hold note-pool locks.
+    priced_bundles: usize,
+    /// Selected SoraFS authority custody and pending Parliament certificates.
+    sorafs_authorities: usize,
+    /// The distinct completion closures of the live obligations registered through the kernel,
+    /// each with how many obligations share it.
+    registered: Vec<(
+        iroha_data_model::runtime::obligation::CompletionCaptureV1,
+        usize,
+    )>,
 }
 
 impl LiveObligations {
-    /// Live obligations of `world`.
+    /// These obligations with the obligations registered through the kernel that are live in
+    /// `world` at committed time `now_ms`.
+    #[must_use]
+    pub(crate) fn with_registered(
+        mut self,
+        world: &crate::state::WorldTransaction<'_, '_>,
+        now_ms: u64,
+    ) -> Self {
+        self.registered = registry::live_captures(world, now_ms);
+        self
+    }
+
+    /// The custody and participation obligations of `world`: escrows, native game transfers, AMX,
+    /// selected SoraFS authorities and registered priced bundles. [`Self::with_registered`] adds the
+    /// obligations registered through the kernel.
     pub(crate) fn of(world: &crate::state::WorldTransaction<'_, '_>) -> Self {
+        let sorafs_authorities =
+            if super::sorafs_authority_enabled(world.runtime_selection.get()).ok() == Some(true) {
+                world
+                    .sorafs_authority_heads
+                    .iter()
+                    .filter(|(_, head)| head.granted)
+                    .count()
+                    + world
+                        .sorafs_authority_proposals
+                        .iter()
+                        .filter(|(_, record)| {
+                            matches!(
+                                record.status,
+                                crate::state::GovernanceProposalStatus::Proposed
+                            ) && record.deadline_closure.is_none()
+                        })
+                        .count()
+                    + world
+                        .sorafs_authority_leases
+                        .iter()
+                        .filter(|(_, lease)| !lease.start_processed)
+                        .count()
+            } else {
+                0
+            };
+        let mut amx = Self::amx(
+            world.sumeragi_amx.get(),
+            world.sumeragi_amx_participant.get().canonical(),
+        );
+        // An invalid or incomplete capture set never weakens the old conservative graph pin.
+        if super::native_amx_capture::enabled(world.runtime_selection.canonical()).ok()
+            == Some(true)
+            && super::native_amx_capture::validate_persistence(world).is_ok()
+        {
+            amx.amx_decisions = 0;
+            amx.amx_settlements = 0;
+            amx.captured_amx = super::native_amx_capture::live_captures(world);
+        }
         Self {
+            sorafs_authorities,
+            registered: Vec::new(),
+            captured_escrows: super::native_escrow_capture::live_captures(world),
+            captured_game: super::native_game_capture::live_captures(world),
+            orderbook_custody: super::native_escrow_capture::live_orderbook_count(world),
             escrows: world
                 .asset_escrows
                 .iter()
-                .filter(|(_, record)| is_live(record.status))
+                .filter(|(id, record)| {
+                    is_live(record.status)
+                        && super::native_escrow_capture::pins_predecessor(world, id)
+                })
                 .count(),
-            ..Self::amx(
-                world.sumeragi_amx.get(),
-                world.sumeragi_amx_participant.get().canonical(),
-            )
+            priced_bundles: world
+                .priced_settlement_bundles
+                .iter()
+                .filter(|(_, state)| matches!(state, PricedBundleStateV1::Registered(_)))
+                .count(),
+            ..amx
         }
     }
 
@@ -424,18 +724,121 @@ impl LiveObligations {
     ) -> Self {
         Self {
             escrows: 0,
+            orderbook_custody: 0,
+            captured_escrows: Vec::new(),
+            captured_amx: Vec::new(),
+            captured_game: Vec::new(),
             amx_decisions: coordinator
                 .transactions
                 .iter()
                 .filter(|entry| entry.decided.is_none())
                 .count(),
             amx_settlements: participant.map_or(0, unsettled_escrows),
+            priced_bundles: 0,
+            sorafs_authorities: 0,
+            registered: Vec::new(),
         }
     }
 
     /// Whether no obligation is live.
     pub(crate) fn is_empty(&self) -> bool {
-        Class::ALL.into_iter().all(|class| self.count(class) == 0)
+        self.sorafs_authorities == 0
+            && self.orderbook_custody == 0
+            && self.registered.is_empty()
+            && self.captured_escrows.is_empty()
+            && self.captured_amx.is_empty()
+            && self.captured_game.is_empty()
+            && Class::ALL.into_iter().all(|class| self.count(class) == 0)
+    }
+
+    /// Exact retained captured graphs plus the declared predecessor graph of uncaptured custody.
+    /// Permanent code retirement consumes this set; missing descriptors fail closed.
+    pub(crate) fn required_definitions(
+        &self,
+        selection: &RootSelectionV1,
+        published: &impl DefinitionLookup,
+    ) -> Result<BTreeSet<DefinitionId>, String> {
+        let mut needed = BTreeSet::new();
+        for (capture, _) in self
+            .registered
+            .iter()
+            .chain(&self.captured_escrows)
+            .chain(&self.captured_amx)
+            .chain(&self.captured_game)
+        {
+            needed.extend(
+                capture
+                    .closure(published)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        let mut pending = Vec::new();
+        let mut wires = Vec::new();
+        for class in Class::ALL {
+            if self.count(class) != 0 {
+                wires.extend(class.completions());
+                if class.invokes_contracts() {
+                    pending.extend(selection.active.iter().copied().filter(|id| {
+                        matches!(
+                            published.definition(id),
+                            Some(DefinitionDescriptorV1::HostProfile(_))
+                        )
+                    }));
+                }
+            }
+        }
+        if self.sorafs_authorities != 0 {
+            wires.extend(
+                [
+                    "iroha.sorafs.authority.propose.v1",
+                    "iroha.sorafs.authority.attempt.create.v1",
+                    "iroha.governance.parliament.transition.submit.v1",
+                ]
+                .into_iter(),
+            );
+        }
+        if self.orderbook_custody != 0 {
+            pending.extend(
+                selection
+                    .active
+                    .iter()
+                    .copied()
+                    .filter(|id| executes(selection, *id)),
+            );
+        }
+        for wire in wires {
+            let bound = binding(selection, &wire)
+                .ok_or_else(|| format!("live custody lost binding {wire}"))?;
+            pending.extend([bound.interface, bound.implementation]);
+        }
+        if !pending.is_empty() {
+            pending.extend([
+                selection.kernel,
+                selection.services_profile,
+                selection.commitment_profile,
+            ]);
+        }
+        while let Some(id) = pending.pop() {
+            if !needed.insert(id) {
+                continue;
+            }
+            let descriptor = published
+                .definition(&id)
+                .ok_or_else(|| format!("live custody lost definition {id}"))?;
+            pending.extend(
+                descriptor
+                    .typed_dependencies()
+                    .into_iter()
+                    .map(|(_, id)| id),
+            );
+            if let DefinitionDescriptorV1::Interface(interface) = descriptor {
+                let bound = binding(selection, &interface.wire_id).ok_or_else(|| {
+                    format!("live custody lost nested binding {}", interface.wire_id)
+                })?;
+                pending.push(bound.implementation);
+            }
+        }
+        Ok(needed)
     }
 
     /// How many live obligations of `class` there are.
@@ -444,6 +847,7 @@ impl LiveObligations {
             Class::Escrow => self.escrows,
             Class::AmxDecision => self.amx_decisions,
             Class::AmxSettlement => self.amx_settlements,
+            Class::PricedSettlement => self.priced_bundles,
         }
     }
 }
@@ -462,9 +866,21 @@ impl LiveObligations {
     pub(crate) fn with_amx(decisions: usize, settlements: usize) -> Self {
         Self {
             escrows: 0,
+            orderbook_custody: 0,
+            captured_escrows: Vec::new(),
+            captured_amx: Vec::new(),
+            captured_game: Vec::new(),
             amx_decisions: decisions,
             amx_settlements: settlements,
+            priced_bundles: 0,
+            sorafs_authorities: 0,
+            registered: Vec::new(),
         }
+    }
+
+    /// How many registered priced bundles are live.
+    pub(crate) const fn priced_bundles(&self) -> usize {
+        self.priced_bundles
     }
 }
 
@@ -497,6 +913,14 @@ fn binding<'a>(selection: &'a RootSelectionV1, wire_id: &str) -> Option<&'a Bind
         .binary_search_by(|binding| binding.wire_id.as_str().cmp(wire_id))
         .ok()
         .map(|index| &selection.bindings[index])
+}
+
+/// Whether `selection` binds `wire_id` to an interface and an implementation it executes: both
+/// retained and neither disabled. Closed admission and completion-only still execute.
+pub(super) fn executable(selection: &RootSelectionV1, wire_id: &str) -> bool {
+    binding(selection, wire_id).is_some_and(|bound| {
+        executes(selection, bound.interface) && executes(selection, bound.implementation)
+    })
 }
 
 /// Why `successor` changes the predecessor's binding of `wire_id`, the `role` it plays in a live
@@ -538,12 +962,51 @@ fn binding_gap(
 ///
 /// What the predecessor already leaves unbound or disabled is no part of a live obligation's
 /// executable closure, so leaving it so blocks no change set.
-fn closure_gap(
+pub(crate) fn closure_gap(
     predecessor: &RootSelectionV1,
     successor: &RootSelectionV1,
     published: &impl DefinitionLookup,
     completions: &[&str],
     host_profiles: bool,
+) -> Option<String> {
+    check_closure(
+        predecessor,
+        successor,
+        published,
+        completions,
+        host_profiles,
+        |id| executes(predecessor, id) && !executes(successor, id),
+    )
+}
+
+/// A new liability needs every definition in its selected completion closure.
+/// A pre-existing disable cannot be grandfathered at the instant of issuance.
+pub(crate) fn can_admit_with_completion(
+    selection: &RootSelectionV1,
+    published: &impl DefinitionLookup,
+    wire: &str,
+) -> bool {
+    if !executable(selection, wire) {
+        return false;
+    }
+    let has_disable = selection
+        .restrictions
+        .iter()
+        .any(|entry| matches!(entry.restriction, RestrictionV1::Disabled(_)));
+    !has_disable
+        || check_closure(selection, selection, published, &[wire], false, |id| {
+            !executes(selection, id)
+        })
+        .is_none()
+}
+
+fn check_closure(
+    predecessor: &RootSelectionV1,
+    successor: &RootSelectionV1,
+    published: &impl DefinitionLookup,
+    completions: &[&str],
+    host_profiles: bool,
+    unavailable: impl Fn(DefinitionId) -> bool,
 ) -> Option<String> {
     let mut pending = BTreeSet::from([
         predecessor.kernel,
@@ -571,7 +1034,7 @@ fn closure_gap(
         if !visited.insert(definition) {
             continue;
         }
-        if executes(predecessor, definition) && !executes(successor, definition) {
+        if unavailable(definition) {
             return Some(format!("needs {definition}, which is inactive or disabled"));
         }
         let Some(descriptor) = published.definition(&definition) else {
@@ -598,13 +1061,10 @@ fn closure_gap(
 
 /// Why `successor` would strand `live` obligations, if it would (§7.2).
 ///
-/// No live obligation has a captured completion capability that dispatch can follow after a
-/// rebinding yet. Keep the predecessor closure of each class of live obligations unchanged
-/// through every activation, rather than silently treating a newly bound implementation as their
-/// settlement authority.
-///
-/// TODO(§7.2): pending consent, scheduled triggers and migration cursors do not register as
-/// obligations yet; `LiveObligations::of` counts none.
+/// Unselected native escrows, orderbook batches, AMX and SoraFS authorities retain their
+/// predecessor bindings. Selected native escrow captures and registered obligations may execute
+/// retained code beside a replacement, but cannot lose required definitions, storage or root-wide
+/// profiles ([`registry::closure_gap`]). Deferred consent has its separate selected transition gate.
 pub fn stranded(
     predecessor: &RootSelectionV1,
     successor: &RootSelectionV1,
@@ -613,6 +1073,58 @@ pub fn stranded(
 ) -> Option<String> {
     if live.is_empty() {
         return None;
+    }
+    if live.orderbook_custody != 0
+        && let Some(reason) = super::native_escrow_capture::orderbook_admission_gap(successor)
+    {
+        return Some(format!(
+            "{} live orderbook custody obligations: {reason}",
+            live.orderbook_custody
+        ));
+    }
+    if let Some(reason) = registry::closure_gap(predecessor, successor, published, &live.registered)
+    {
+        return Some(reason);
+    }
+    if let Some(reason) = super::native_escrow_capture::closure_gap(
+        predecessor,
+        successor,
+        published,
+        &live.captured_escrows,
+    ) {
+        return Some(reason);
+    }
+    if let Some(reason) = super::native_amx_capture::closure_gap(
+        predecessor,
+        successor,
+        published,
+        &live.captured_amx,
+    ) {
+        return Some(reason);
+    }
+    if let Some(reason) = super::native_game_capture::closure_gap(
+        predecessor,
+        successor,
+        published,
+        &live.captured_game,
+    ) {
+        return Some(reason);
+    }
+    if live.sorafs_authorities != 0 {
+        let ids = [
+            "iroha.sorafs.authority.propose.v1",
+            "iroha.sorafs.authority.attempt.create.v1",
+            "iroha.governance.parliament.transition.submit.v1",
+        ];
+        if let Some(reason) = closure_gap(predecessor, successor, published, &ids, false) {
+            return Some(format!(
+                "{} live SoraFS authority obligations: {reason}",
+                live.sorafs_authorities
+            ));
+        }
+        if predecessor.services_profile != successor.services_profile {
+            return Some("live SoraFS authorities retain their exact services profile".into());
+        }
     }
     Class::ALL.into_iter().find_map(|class| {
         let count = live.count(class);
@@ -635,3 +1147,6 @@ pub fn stranded(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod content_tests;

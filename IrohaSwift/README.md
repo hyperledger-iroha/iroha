@@ -24,7 +24,7 @@ Features:
 - KAGEMUSHA wallet V1 wire helpers (`KagemushaWalletWireV1`) and the iPhone platform adapter of the Rust wallet Advance provider (`KagemushaWalletApplePlatformV1`)
 - Petal Stream animated optical transport (format 5): stream encoder/assembler, camera-frame decoder, turn and katakana band readers, software and vector renderers, SwiftUI player and AVFoundation camera analyzer
 - Health & metrics helpers (fetch `/v1/health` text probe and `/v1/metrics` Prometheus/JSON payloads)
-- Norito envelope encoder (header + CRC64-XZ)
+- Norito envelope encoder (header + CRC64-XZ) for the current layouts and the dense layout (`NoritoWireLayout`)
 - Required Native NoritoBridge integration (`dist/NoritoBridge.xcframework`) powering transfer/mint/burn builders and JSON inspection helpers
 - Norito RPC HTTP helper (`NoritoRpcClient`) with binary header/query/timeout handling
 - One-shot pipeline submission helpers (POST `/v1/pipeline/transactions` plus hash-bound status polling)
@@ -261,7 +261,18 @@ activation or payout, and rejection applies only to that signed envelope. The
 confirmed identity is the native consensus commit hash. There is no manual
 block-walking confirmation API.
 
-The DA read/proof surface is fully typed. Use `getDaProofPolicies`,
+For DA writes, configure the client's local signing context for the target
+network and its canonical request credentials for the producer. `submitDaBlob`
+uses resumable 1 MiB parts for large payloads. On `pending_pin_authorization`,
+review the effective retention in the receipt. With `artifactDirectory` set,
+pass the saved `da_request.json` and `da_response.json` to
+`iroha app da authorize-pin --request da_request.json --response da_response.json --operator-public-key KEY`
+using the producer's CLI configuration and the trusted Torii receipt verification
+key. Set `submission.pinScopeSignature` to the resulting signature bytes and
+resubmit the same request. The final `accepted` status acknowledges local
+admission. Native publication supplies the independent provider evidence.
+
+Configure the client with its local network signing context and canonical account credentials for prove and verify calls. Use `getDaProofPolicies`,
 `listDaCommitments`, `proveDaCommitment`, `verifyDaCommitment`,
 `listDaPinIntents`, `proveDaPinIntent`, and `verifyDaPinIntent`. Manifest and
 storage-ticket query conveniences accept 32-byte hex, but encode the canonical
@@ -454,6 +465,42 @@ rearming. The SDK does not automatically restart a card session. Apple enforces 
 cooldown after expiry; a replacement can return `cardSessionSystemUnavailable`,
 so applications must bound any automatic retry and honor explicit user stops.
 
+The schema-3 Spartan profile (`kagemushaSpartanPaymentV3`) uses the same commands,
+chunk framing, checkpoints and resume. Its originals are bound only by the installed
+wallet. `IrohaPeerNfcProfilePolicyV1(profile: .kagemushaSpartanPaymentV3)` alone can
+read a hosted Request (tap 1), but every Payment, checkpoint, card session and
+delivery fails closed. Use the `profilePolicy` of a `KagemushaSpartanPeerNfcBindingV1`
+for the whole exchange:
+
+- **Payer.** Call `payer(wallet:sendOperationId:request:)` after the protected Send
+  of exactly that Request.
+  - The only Payment it accepts is Native's retained output of that operation, at
+    most `IrohaPeerNfcV1.maximumPaymentMessageBytes`.
+  - Native binds the Payment to the Request's signed terms. The completed Request's
+    payer wallet must be this wallet, under the snapshot's signed asset.
+  - `senderCheckpoint(sessionID:acknowledgement:)` is the durable checkpoint for
+    `run(restoredCheckpoint:)`.
+  - A CreditStatus counts only after `verifyCreditStatus(sendOperationId:request:status:)`
+    checks it against that retained Payment. This happens before the reader persists
+    or confirms it. The folded status has no readable scheme; that Native check
+    enforces it.
+- **Receiver.** Call `receiver(wallet:requestId:request:)`.
+  - It hosts only Native's own issued Request for that identity. Native's
+    issue-or-retrieve returns the exact original, even after a later head.
+  - A Payment counts at COMMIT only after `verifyPayment(_:matching:)`.
+  - The COMMIT handler's acknowledgement must come from
+    `acknowledgement(receiveOperationId:payment:)`. That is Native's
+    Payment-matched `receivedCreditStatus(requestId:receiveOperationId:payment:)`, which
+    answers only when the released Receive took exactly the delivered complete Payment
+    (at most `IrohaPeerNfcV1.maximumPaymentMessageBytes`). The request-only
+    `receivedCreditStatus(requestId:receiveOperationId:)` reads a selected operation's
+    archived status for display.
+  - A restarted card passes `durableAcknowledgement(sessionID:payment:acknowledgement:)`
+    as `restoredDurableAcknowledgement`.
+
+Wallet V1 binding is unchanged. Values validated under one binding are never accepted
+under another.
+
 Reader builds also need the Near Field Communication Tag Reading capability,
 which produces this entitlement:
 
@@ -554,33 +601,25 @@ package them. The validator, Swift pin projector, and archive owner require the
 same explicit `--lockfile-path`; omitted, symbolic, source-contained alternate,
 and unreviewed external selections are rejected.
 
-For integration inside this checkout, run the following from its canonical root.
-Use the fixed ignored lane with owned, non-symbolic, mode `0700` directories. This explicit mode selects the root `Cargo.lock`
-and accepts source changes with `--allow-dirty-source`; its artifacts carry
-`artifact_scope=local-integration` and cannot be archived, handed off, or admitted
-to a release build.
+For integration inside this checkout, set the application's independently selected
+`MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
+`MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` public signer configuration.
+Prepare the pinned Rust toolchain and its Apple targets, and populate the
+Cargo cache for offline use. From the canonical repository root, run:
 
 ```bash
-umask 077
-bridge_local="$PWD/target/norito-bridge-local"
-export CARGO_TARGET_DIR="$bridge_local/cargo"
-export NORITO_BRIDGE_BUILD_DIR="$bridge_local/build"
-export NORITO_BRIDGE_OUT_DIR="$bridge_local/artifacts"
-mkdir -p "$CARGO_TARGET_DIR" "$NORITO_BRIDGE_BUILD_DIR" \
-  "$NORITO_BRIDGE_OUT_DIR" "$bridge_local/projections"
-chmod 0700 "$bridge_local" "$CARGO_TARGET_DIR" "$NORITO_BRIDGE_BUILD_DIR" \
-  "$NORITO_BRIDGE_OUT_DIR" "$bridge_local/projections"
-export CARGO_BUILD_JOBS=1
-export CARGO_INCREMENTAL=0
-export CARGO_NET_OFFLINE=true
-unset RUSTC_BOOTSTRAP MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT \
-  IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH
-export RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
-export RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
-scripts/build_norito_xcframework.sh \
-  --lockfile-path "$PWD/Cargo.lock" --local-integration --allow-dirty-source
-export MOBILE_SDK_APPLE_ARTIFACT_DIR="$NORITO_BRIDGE_OUT_DIR"
+python3.12 scripts/build_norito_local_integration.py
+export MOBILE_SDK_APPLE_ARTIFACT_DIR="$PWD/target/norito-bridge-local/artifacts"
 ```
+
+The launcher prepares the fixed, ignored mode-0700 cache directories, selects
+the pinned Rust compilers, and passes its Python 3.12 executable to the
+authenticated `--local-integration` builder. It builds all five Apple slices, including
+the iOS simulator archives. Pass `--allow-dirty-source` explicitly if needed.
+Follow the pin projection and validation steps in
+[Checkout-local Swift integration](../docs/norito_bridge_release.md#checkout-local-swift-integration)
+before consuming the artifact. Its local-only scope is ineligible for release,
+archive publication, and CI handoff.
 
 A separate `MOBILE_SDK_LOCAL_UNIT_ARTIFACT_DIR` input may select a producer-validated
 single-host macOS archive for debug unit tests. It requires genuine current-source
@@ -655,12 +694,12 @@ import IrohaSwift
 
 let toriiURL = URL(string: "https://torii.example")!
 let sdk = IrohaSDK(baseURL: toriiURL)
-let pqSDK = IrohaSDK(baseURL: toriiURL, defaultSigningAlgorithm: .mlDsa)
 let gostSDK = IrohaSDK(baseURL: toriiURL, defaultSigningAlgorithm: .gost2012_256A)
 
-// Generate a signing key using the SDK default (Ed25519 unless overridden)
+// Generate an ML-DSA-65 signing key
 let signingKey = try sdk.generateSigningKey()
-let accountId = try AccountId.make(publicKey: try signingKey.publicKey())
+let accountId = try AccountId.makeI105(publicKey: try signingKey.publicKey(),
+                                      algorithm: signingKey.algorithm.wireName)
 let asset = "66owaQmAQMuHxPzxUN3bqZ6FJfDa"
 
 let walletToken = "<wallet-session-token>"
@@ -788,7 +827,6 @@ try await sdk.submitAliasSetupPlan(
 )
 
 // Or opt into any native-bridge signing algorithm explicitly.
-let pqSigningKey = try pqSDK.generateSigningKey()
 let gostSigningKey = try gostSDK.signingKey(fromSeed: Data("seed".utf8))
 
 // Read the account's balance of one asset (see "Collection queries")
@@ -1991,19 +2029,30 @@ exact proof-vector ceiling without allocating proof storage.
 The Swift SDK provides a multisignature builder so apps can assemble
 deterministic registration payloads before submitting `MultisigRegister`
 instructions. The helper mirrors `MultisigSpec` from the executor data model,
-validates quorum, TTL, and signatory bounds, and exports the exact JSON layout
-Torii expects:
+validates quorum, TTL, and signatory bounds, and exports the JSON layout
+Torii expects. This example uses three Ed25519 keypairs and the network's
+configured I105 prefix.
 
 ```swift
+let quorum: UInt16 = 3
 let specBuilder = MultisigSpecBuilder()
-    .setQuorum(3)
+    .setQuorum(quorum)
     .setTransactionTtl(milliseconds: 86_400_000) // 1 day
-    .addSignatory(accountId: "<account_i105>", weight: 2)
-    .addSignatory(accountId: "<signatory_b_i105>", weight: 1)
-    .addSignatory(accountId: "<signatory_c_i105>", weight: 1)
+let policyBuilder = MultisigPolicyBuilder().setThreshold(quorum)
+let members: [(publicKey: Data, weight: UInt8)] = [
+    (signatoryA.publicKey, 2), (signatoryB.publicKey, 1), (signatoryC.publicKey, 1)
+]
+for member in members {
+    let account = try AccountAddress.fromAccount(publicKey: member.publicKey)
+    specBuilder.addSignatory(accountId: try account.toI105(networkPrefix: networkPrefix),
+                             weight: member.weight)
+    policyBuilder.addMember(algorithm: .ed25519, weight: UInt16(member.weight),
+                            publicKey: member.publicKey)
+}
 
 let specPayload = try specBuilder.build()
 let specJSON = try specBuilder.encodeJSON(prettyPrinted: true)
+let multisigAccount = try policyBuilder.buildAccountAddress().toI105(networkPrefix: networkPrefix)
 ```
 
 `MultisigSpecBuilder` enforces the 255-member limit, rejects zero-length TTLs, and ensures
@@ -2023,8 +2072,9 @@ Submit the registration via the new Norito-backed transaction builders:
 let request = MultisigRegisterRequest(
     networkId: try NetworkId(literal: configuredNetworkIdLiteral),
     authority: "<authority_account_i105>",
-    accountId: "<multisig_account_i105>",
+    accountId: multisigAccount,
     spec: specPayload,
+    feePayment: .authority(chargeLimits: [], gasLimit: nil),
     ttlMs: 120_000
 )
 
@@ -2044,10 +2094,10 @@ if #available(iOS 15.0, macOS 12.0, *) {
     print("registered multisig:", status.kind)
 }
 ```
-Choose a fresh canonical domainless controller account id (the key can be random and discarded
-because direct multisig signing is forbidden). Alias domains are independent of canonical account
-identity. Deterministically derived multisig keys are quarantined; registration requires a
-non-derivable account id.
+`accountId` is the canonical multisig account id that the specification derives
+(`specs/references/multisig_policy_schema.md`). A network that has activated
+`iroha.multisig.derived_registration.v1` refuses any other id. Alias domains are independent of
+canonical account identity, and direct multisig signing is forbidden.
 
 The SDK routes the request through the Norito native bridge so transactions are signed
 locally and submitted through `/v1/pipeline/transactions` with the same deterministic
@@ -2399,6 +2449,55 @@ status exposed by the bridge (`available` reflects whether the backend passed pa
 self-tests on the current host). The helper returns `nil` when the Norito bridge
 symbols are unavailable, matching the behaviour of the setter.
 
+### Norito layouts
+
+The Swift codec writes and reads the three V1 payload layouts of `norito.md`
+through one `NoritoWireLayout` parameter:
+
+| Layout | Header | Per-value length | Sequence/map count | Enum tag | `u8` element |
+| --- | --- | --- | --- | --- | --- |
+| `.fixed` | minor `0`, flags `0x00` | `u64` | `u64` | `u32` | `[len = 1][byte]` |
+| `.compact` | minor `0`, flags `0x02` | varint | `u64` | `u32` | `[len = 1][byte]` |
+| `.dense` | minor `1`, flags `0x00` | varint | varint | varint | raw byte |
+
+`.compact` is the layout of every current ledger wire and stays the default of
+every builder; its bytes are unchanged. `.dense` is the layout of `norito.md`,
+"Dense layout (header minor 1)"; it has no header padding and no layout flags.
+No ledger definition or signed-transaction wire version selects it yet, so no
+public transaction builder emits it.
+
+The layout is chosen explicitly and never guessed from payload bytes:
+
+- A frame declares it in the header. `noritoEncode(typeName:payload:layout:)`
+  writes that header (`flags:` remains the minor-`0` spelling), and
+  `NoritoHeader.layout` reads it back from `minor` and `flags`. Frame decoding
+  refuses an unknown minor version, reserved flags, any flag or padding on a
+  dense header, truncated input and a checksum mismatch. Decoders written for
+  the current layouts refuse a dense frame instead of reading it.
+- A headerless payload's owner names it. The public encoders
+  `AccountAddress.noritoAccountControllerPayload(layout:)` and
+  `CanonicalNorito.encodeAccountId(_:layout:)` take `layout:`, and so do the
+  SDK's internal fee-payment, metadata, executable, transaction-payload and
+  signed-transaction codecs that the transaction builders and inspectors use.
+  Each typed decoder reads a payload only in the layout it is given, and a
+  signature covers the payload bytes of one layout.
+
+Instruction bodies keep one typed form, their current-layout Norito frame, in
+every layout. A dense transaction carries each instruction's bare dense payload,
+which the native bridge (`connect_norito_transcode_instruction_v1`) decodes into
+the frame of exactly the instruction its wire ID registers and transcodes back
+when a dense payload is written. A dense transaction therefore decodes,
+verifies and re-encodes down to typed instruction frames, and a dense payload
+builds from the same frames as the current layout. Only a wire ID the bridge
+does not register stays an opaque bare payload, which encodes only in the dense
+layout it was decoded from.
+
+`NoritoDenseLayoutTests` pins every rule to the shared vectors in
+`fixtures/norito_dense/vectors.json`, and `NoritoRpcDenseFixtureTests` decodes,
+verifies and byte-identically rebuilds every transaction of
+`fixtures/norito_rpc/transaction_fixtures.dense.json` next to its
+current-layout twin. Both read the canonical fixture directories directly.
+
 ### Norito fixtures & parity
 
 `getSumeragiStatus()` returns the sole native protocol-1 status model. Its
@@ -2544,8 +2643,9 @@ it only in the `Authorization` header.
 Wallet approval code can derive the relay binding with
 `ConnectCrypto.relayAuthHash(sessionID:relayToken:)` before signing the approval
 preimage. Verify approvals with `ConnectCrypto.verifyApprovalSignature`; it binds
-the exact network constraints, SID, app/wallet keys, canonical single-key Ed25519
-I105 account, accepted permissions/proof, and relay authorization. Keep
+the exact network constraints, SID, app ML-KEM encapsulation key, wallet ciphertext,
+canonical single-key I105 account, accepted permissions/proof, and relay authorization.
+The approval signature uses the algorithm registered for that account. Keep
 `session.tokenManagement` server-side for deletion and per-session status calls.
 
 Encryption/decryption of ciphertext envelopes is handled by the bridge-backed helpers:
@@ -2553,7 +2653,7 @@ derive keys via `ConnectCrypto`, call `session.setDirectionKeys(_:)`, and `Conne
 will decrypt ciphertext frames into `ConnectEnvelope` instances automatically (use
 `nextControlFrame()` or `await session.nextEnvelope()` for decrypted payloads).
 
-Persist Connect X25519 keys via `ConnectKeyStore` so wallet approvals can include the
+Store the application’s session-scoped ML-KEM-768 keys via `ConnectKeyStore` to retain the
 attestation bundle (SHA-256 digest + device label + created-at). The default store writes
 to Application Support; inject a custom directory if you need sandboxed storage. Integrity
 checks use a canonical JSON ordering; noncanonical HMAC orderings are rejected.

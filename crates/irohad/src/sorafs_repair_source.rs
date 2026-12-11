@@ -106,7 +106,7 @@ fn load_key(
     if !matches!(
         key.public_key().algorithm(),
         Algorithm::Ed25519 | Algorithm::MlDsa
-    ) || authority.try_signatory() != Some(key.public_key())
+    ) || authority.bind_signer_key(key.public_key()).is_err()
     {
         return Err(rejected());
     }
@@ -210,21 +210,23 @@ impl NativeRepairSourceV1 {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(rejected)?;
-        let mut response = client
+        let headers = canonical_node_request_headers(
+            &self.authority,
+            &self.key,
+            &signature,
+            timestamp,
+            nonce,
+        )
+        .ok_or_else(rejected)?;
+        let mut http = client
             .post(url)
             .timeout(remaining)
             .header("Content-Type", "application/x-norito")
-            .header("Accept-Encoding", "identity")
-            .header(
-                "X-Iroha-Account",
-                self.authority.to_canonical_hex().map_err(|_| rejected())?,
-            )
-            .header("X-Iroha-Signature", STANDARD.encode(signature.payload()))
-            .header("X-Iroha-Timestamp-Ms", timestamp.to_string())
-            .header("X-Iroha-Nonce", nonce)
-            .body(body)
-            .send()
-            .map_err(|_| rejected())?;
+            .header("Accept-Encoding", "identity");
+        for (name, value) in headers {
+            http = http.header(name, value);
+        }
+        let mut response = http.body(body).send().map_err(|_| rejected())?;
         if !response.status().is_success()
             || response
                 .headers()
@@ -313,9 +315,75 @@ impl RepairOrchestrator for NativeRepairSourceV1 {
     }
 }
 
+/// The canonical V1 account headers of a SoraFS node request that `key` signed for the
+/// single-key `authority` it binds, including the signing key itself
+/// (`specs/account_id_commitment.md` section 6.3). `None` when `key` does not bind `authority`
+/// or a value cannot be encoded.
+pub(crate) fn canonical_node_request_headers(
+    authority: &AccountId,
+    key: &KeyPair,
+    signature: &Signature,
+    timestamp_ms: u64,
+    nonce: String,
+) -> Option<[(&'static str, String); 5]> {
+    authority.bind_signer_key(key.public_key()).ok()?;
+    Some([
+        ("X-Iroha-Account", authority.to_canonical_hex().ok()?),
+        ("X-Iroha-Signature", STANDARD.encode(signature.payload())),
+        ("X-Iroha-Timestamp-Ms", timestamp_ms.to_string()),
+        ("X-Iroha-Nonce", nonce),
+        (
+            "X-Iroha-Public-Key",
+            iroha::client::canonical_request_public_key_header_value(key.public_key()).ok()?,
+        ),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn node_request_headers_name_the_bound_signing_key() {
+        for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa] {
+            let key = KeyPair::try_from_seed(vec![0x63; 32], algorithm).unwrap();
+            let authority = AccountId::new(key.public_key().clone());
+            let signature = Signature::try_new(key.private_key(), b"canonical message").unwrap();
+            let headers =
+                canonical_node_request_headers(&authority, &key, &signature, 7, "nonce".into())
+                    .expect("bound single-key headers");
+            let header = |name: &str| {
+                let values: Vec<_> = headers.iter().filter(|(n, _)| *n == name).collect();
+                assert_eq!(values.len(), 1, "{name} appears once");
+                values[0].1.clone()
+            };
+            assert_eq!(
+                header("X-Iroha-Account"),
+                authority.to_canonical_hex().unwrap()
+            );
+            assert_eq!(header("X-Iroha-Timestamp-Ms"), "7");
+            assert_eq!(header("X-Iroha-Nonce"), "nonce");
+            Signature::from_bytes(&STANDARD.decode(header("X-Iroha-Signature")).unwrap())
+                .verify(key.public_key(), b"canonical message")
+                .expect("the signature header verifies under the signing key");
+            let presented = STANDARD.decode(header("X-Iroha-Public-Key")).unwrap();
+            assert_eq!(
+                iroha_crypto::PublicKey::from_bytes(algorithm, &presented).unwrap(),
+                *key.public_key()
+            );
+            let other = KeyPair::try_from_seed(vec![0x64; 32], algorithm).unwrap();
+            assert!(
+                canonical_node_request_headers(
+                    &AccountId::new(other.public_key().clone()),
+                    &key,
+                    &signature,
+                    7,
+                    "nonce".into()
+                )
+                .is_none(),
+                "a key that does not bind the authority sends no headers"
+            );
+        }
+    }
     #[cfg(unix)]
     #[test]
     fn software_repair_credentials_match_the_exact_http_authority() {
@@ -343,6 +411,17 @@ mod tests {
             );
             let other = KeyPair::try_from_seed(vec![0x62; 32], algorithm).unwrap();
             assert!(load_key(&path, &AccountId::new(other.public_key().clone())).is_err());
+            let multisig = AccountId::new_multisig(
+                iroha_data_model::account::MultisigPolicy::new(
+                    1,
+                    vec![
+                        iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                            .unwrap(),
+                    ],
+                )
+                .unwrap(),
+            );
+            assert!(load_key(&path, &multisig).is_err());
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(load_key(&path, &authority).is_err());
         }

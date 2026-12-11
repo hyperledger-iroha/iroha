@@ -64,13 +64,26 @@ application delivery. Failed tags fence the reader; they cannot release an
 unspent grant early. Every transferred guard remains with subscriber and final
 consumer work, including retained gossip and supervised proxy work.
 
+The reader reserves space for the sealed body and its alignment padding only
+after matching the Data header to its grant. Each read appends the bytes received
+and stops at the current record boundary. A buffered record can complete in one
+scheduling turn. The parser retains at most 16 KiB of body storage between records.
+
+The reader sends admitted messages directly to the network actor while the
+class queue has space. On the first full queue it starts a FIFO worker for
+that class and directs its later messages through the same worker for the rest
+of the connection. Other classes can continue independently. Teardown joins
+the workers before closing the connection's delivery producer fence.
+
 Request/Grant/Ping/Pong use fixed, independently precharged transport cells,
 not application Control or Low grants. Remote Ping requests retain a two-token
 burst and one-token refill per half idle interval. An exact authenticated Pong
 retires the sole outstanding local probe without spending remote Ping credit.
 Unknown, duplicate and substituted Pongs fail. Grant/control progress never waits
 on a data credit it must release. One bounded record scheduler gives each high
-class two ranks and each low class one rank. FIFO remains within each semantic
+class two ranks and each low class one rank. Each scheduling pass tries a blocked
+class at most once. The stream registers before that pass so a concurrently
+released grant or delivered-message guard wakes it for another attempt. FIFO remains within each semantic
 source/class; ordinary work is serviced after its retained predecessor releases.
 This removes application-backpressure blockage on an honest ordered stream. It
 cannot bypass earlier bytes that the sender/network never delivers.
@@ -676,6 +689,7 @@ admission API.
 
 - TLS-over-TCP is compiled unconditionally; there is no feature or supported build profile that removes it.
 - `[network].address` is the TLS 1.3 listener and outbound TCP dials always upgrade to TLS 1.3 with the exact `iroha-p2p/1` ALPN. There is no plaintext listener, retry, or runtime downgrade knob.
+- The TLS provider offers hybrid X25519 + ML-KEM-768 (`X25519MLKEM768`) first. Nodes using the defaults negotiate this group.
 - Identity remains authenticated by the canonical V5 application handshake, which binds the certificate fingerprint and configured `NetworkId`; rustls separately verifies possession of the self-signed certificate key.
 - Requesting QUIC currently aborts startup because of the locked dependency;
   requesting it without compiled support also remains an error. There is no

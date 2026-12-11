@@ -12,7 +12,19 @@ This document describes the first-release implementation. ABI version 1 is the o
 - Program loading validates metadata, instruction boundaries, opcodes, indexed literals, syscall
   policy, and the terminating HALT before execution.
 - Compact 16-bit and mixed-width instruction streams are rejected.
-- The only mode bits are ZK and VECTOR. Unknown bits are invalid metadata.
+- Two engines share this format, each selected by an authenticated profile
+  ([profiles record](../../../specs/runtime/ivm_baseline_and_c10_profiles.md)). ABI V1 as every root
+  selects it runs the frozen baseline engine: a 49-byte header whose mode bits are ZK and VECTOR
+  (unknown bits are invalid metadata) and whose positive `max_cycles` is the invocation's cycle
+  budget; 256 registers; 8-bit `SCALL` plus the 24-bit `SYSTEM`/`SCALLX` form; 90 opcodes including
+  vector, cryptographic and zero-knowledge ones ([opcodes](opcodes.md)).
+- The C10 profile (the runtime lifecycle profile now, its own ABI V1 addition in phase 5) has a
+  48-byte header whose only mode bit is ZK and whose `max_cycles` field is the ZK trace bound,
+  nonzero exactly when the ZK bit is set; gas, supplied by the caller, is its only execution budget.
+  It has 32 registers; five-bit register fields; signed 14-bit immediates, displacements and branch
+  offsets; signed 19-bit `JAL` and 24-bit `JMP`/`JALS` word offsets; one 24-bit `SCALL`; reserved
+  operand bits must be zero. It admits 58 opcodes (scalar arithmetic, 64-bit memory, typed
+  literals, control flow and host calls); hashing and signature verification are syscalls.
 - Prepared programs cache validated decode results. The execution loop consumes the canonical
   prepared representation directly; there is no compatibility decoder or alternate interpreter.
 
@@ -52,7 +64,9 @@ validation, gas and results. Reducing the budget clears idle Core/global cache
 references while outstanding borrowers remain charged until destruction.
 
 Each memory image owns two fixed bitmaps with one bit per 32-byte Merkle leaf:
-pending commit changes and changes since the runtime baseline. Constructor and
+leaves whose digests are pending and changes since the runtime baseline. Until
+the first root or path request allocates the Merkle storage, the pending bitmap
+holds every leaf written since the zero image. Constructor and
 snapshot plans reserve the complete bitmap geometry from the original execution
 lease; local images use the aggregate cache accounting owner. Stores and warm
 reset change initialized words without growing tracking sets. Bitmap backing
@@ -60,6 +74,15 @@ keeps its charge through retention and final borrower release. Memory commits
 stream the original set bits into fixed leaves and update cached paths in
 ascending order without copied index or digest vectors. Existing full-rebuild
 and hardware selection still apply for large updates.
+
+`CacheLimitsGuard`, the test-support owner of the cache configuration, also gives
+its holder a private budget. While it lives, allocations made on the holding
+thread are charged to a budget of their own with the installed limit, and
+`memory_stats()` on that thread reports that budget. Every allocation keeps the
+budget it was charged to, so what other threads retain cannot refuse the
+holder retention. A holder that runs cache work on threads it spawns enters
+`CacheLimitsGuard::budget_share()` on each of them. Production threads hold no
+guard and share the aggregate budget.
 
 `cache_memory::memory_stats()` exposes retained/active bytes, their measured
 resident total, the peak measured reservation, and the number of active owners
@@ -87,13 +110,20 @@ funding, configuration-reload pool custody and notification-safe cache release.
 The contract interpreter is a single sequential fetch-decode-execute loop. This keeps trap
 precedence, gas exhaustion, privacy checks, and proof traces in exact program order.
 
-Each opcode has one ABI-v1 gas rule. Vector costs scale with the declared logical vector length,
-not the host SIMD width. Cryptographic and staged syscall work is charged before bounded parsing or
-expensive host work. Hardware selection and block scheduling are never consensus-metered.
+Each opcode has one gas rule in its engine's schedule ([gas model](../../../specs/gas_model.md)).
+Cryptographic and staged syscall work is charged before bounded parsing or expensive host work.
+Hardware selection and block scheduling are never consensus-metered.
 
-max_cycles bounds execution and determines ZK trace padding when enabled. Branches always charge
-their fixed instruction and cycle costs; execution history and predictor state cannot affect the
-result.
+Under the baseline engine (ABI V1) the header `max_cycles` is required, bounded by the available
+fuel and the committed ceiling, and converted into the invocation's gas limit; vector costs scale
+with the declared logical vector length, and nested calls share the parent's cycle allowance.
+Under the C10 profile gas is the only execution budget: the caller supplies it (transaction limit
+within the remaining block budget) and a nested invocation draws from its parent's remaining gas;
+no header field converts into gas, only the terminating HALT is free, and the header `max_cycles`
+field is the ZK trace bound only: a ZK run traps `ExceededMaxCycles` when its cycles reach it and
+pads a successful trace to exactly that length (one gas per padded cycle). Ordinary C10 execution
+has no cycle bound. Branches always charge their fixed instruction cost;
+execution history and predictor state cannot affect the result.
 
 ## Zero-knowledge mode
 
@@ -105,12 +135,13 @@ invocation requires the complete native STARK relation and State-owned finalized
 full-state commitments. Those
 release gates remain open in the [completion record](../../../specs/kotodama_ivm_completion.md).
 
-## Vector and cryptographic acceleration
+## Hardware acceleration
 
-The VECTOR mode enables logical vector opcodes. The logical lane count is part of program
-metadata and is capped by ABI policy. Scalar, SIMD, Metal, and CUDA helpers must return byte-for-byte
-identical outputs. Runtime feature detection selects only a throughput implementation; a
-deterministic scalar fallback remains authoritative.
+The baseline engine's VECTOR mode enables logical vector opcodes, whose lane count is part of
+program metadata and capped by ABI policy; the C10 instruction set has no vector or cryptographic
+opcodes. Scalar, SIMD, Metal and CUDA implementations, whether behind opcodes or host-side helpers
+(Merkle hashing, syscall primitives, proof tooling), must return byte-for-byte identical outputs. Runtime feature detection selects only a
+throughput implementation; a deterministic scalar fallback remains authoritative.
 
 Optional acceleration can fail closed or fall back without changing opcodes, gas, traps, register
 values, memory, or proofs. Qualification tests compare available accelerated paths with the scalar
@@ -136,7 +167,7 @@ frame bounds; the runtime enforces initialization, ownership and storage lifetim
 See [calling convention](calling_convention.md) for the canonical table layout.
 
 SCALL delegates to IVMHost under the ABI-v1 syscall policy. Unknown or disallowed syscall
-numbers trap as VMError::UnknownSyscall. Pointer-ABI objects are validated for type, version,
+numbers trap as VmTrap::UnknownSyscall. Pointer-ABI objects are validated for type, version,
 length, checksum, ownership, and privacy before use.
 
 Contract admission checks the code and ABI hashes embedded in manifests. Since this is the first
@@ -234,20 +265,43 @@ read-owner change does not close that gate or the remaining active-memory owners
 
 Memory construction and runtime-template copying prepay the complete canonical
 SHA-256 node geometry alongside the memory image, leaf digests and dirty bitmaps.
+Only the image and the bitmaps are allocated then. Leaf digests and canonical
+nodes cost about three times the image, and ordinary execution never reads a
+memory root, so they are allocated by the first root or path request
+(`Memory::root`, `merkle_path`, `merkle_root_and_path`, `merkle_compact`,
+`merkle_commitment`). ZK trace collection, which records a root every cycle,
+makes that request when the invocation begins, before any guest effect.
+
+Construction charges the image and its dirty bitmaps. The first root or path request
+admits the complete leaf and node storage from the image's original execution pool.
+A deferred image and a copy of one hold no cache retention or pool credit for that tree.
+A copy of an allocated tree includes its backing in the copy plan.
+
+A pool or allocator refusal leaves the tree absent and the pending bitmap intact.
+Dropping a partially built tree refunds its backing to the original pool. A later
+request can retry after capacity returns. If a syscall already consumed gas before
+the refusal, the caller abandons that execution attempt and replays it from its
+original state.
+
 The checked Crypto geometry includes its exact retained node capacity; the actual
 allocation must match that request before the owner is published. Funded nodes
-carry a split charge from the original execution lease. Local nodes use the same
-aggregate retention accounting as other IVM backing. Both charges remain until
-the canonical tree's node array has been destroyed. A freshly zeroed image has
-identical leaves, so construction computes one pair hash per tree level and
-fills each level with the bit-identical canonical nodes.
+carry a split charge from the original execution lease. Both charges remain until
+the canonical tree's node array has been destroyed. The allocation is the tree of
+a zeroed image: its leaves are identical, so it computes one pair hash per tree
+level and fills each level with the bit-identical canonical nodes. The pending
+bitmap is then hashed through the ordinary commit paths, so a root is the same
+function of the image bytes whenever it is first requested.
 
 Every byte tree retains this node storage. Sparse updates use canonical leaf-to-root
 updates; dense CPU or successful hardware leaf replacement marks the existing
 nodes stale. Root and proof queries rewrite their retained breadth-first slots
 using Crypto's existing SHA-256 relation. Warm resets keep node storage even when
-the known template root lets execution defer rewriting it. No query allocates a
-replacement canonical node array or queue. Proof output vectors, hardware block
+the known template root lets execution defer rewriting it, and never allocate or
+release it: an allocated worker restored from an allocated template copies the
+template's digests for its restored and still-pending leaves; two deferred images
+copy the template's pending bitmap; a worker whose allocation state differs from
+its template keeps its own pending leaves and adds the restored ones. No query
+allocates a replacement canonical node array or queue. Proof output vectors, hardware block
 and digest scratch, telemetry/Rayon bookkeeping and worker snapshot resources are
 separate from this canonical-node backing guarantee.
 
@@ -255,5 +309,8 @@ separate from this canonical-node backing guarantee.
 at the refresh owner. It excludes initial construction and independent template
 copies. Dense leaf recomputation is classified by the memory-commit path metrics
 and does not separately increment this counter. Incremental path updates retain
-their separate leaf-update counter. Byte trees have no infallible `Clone` wrapper;
-internal copies explicitly choose the fallible local or original-lease path.
+their separate leaf-update counter. IVM owns these Merkle and memory-commit
+metrics in `ivm::metrics`, independent of the node telemetry crate; Core
+registers `ivm::metrics::collector()` with the node registry when telemetry
+starts. Byte trees have no infallible `Clone` wrapper; internal copies
+explicitly choose the fallible local or original-lease path.

@@ -101,10 +101,7 @@ impl PreKeyDispatchV1 {
         self.asset.validate().map_err(|_| "pre-key asset")?;
         if self.policy.scheme_id != self.scheme.scheme_id()
             || self.policy.asset_digest != self.asset.asset_digest()
-            || self
-                .account
-                .try_signatory()
-                .is_none_or(|key| key.algorithm() != Algorithm::Ed25519)
+            || self.account.single_key_algorithm() != Ok(Algorithm::Ed25519)
             || !matches!(
                 (self.platform, &self.policy.platform),
                 (

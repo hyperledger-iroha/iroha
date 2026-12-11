@@ -6,6 +6,7 @@ use super::super::{
 use super::*;
 use crate::test_allocations::{allocations_during, refuse_one_layout_during};
 use iroha_allocation::{AllocationRefusal, release::ReleaseFuture};
+use ivm_abi::error::{VmDeferral, VmTrap};
 use parking_lot::Mutex;
 use std::{
     alloc::Layout,
@@ -57,7 +58,11 @@ fn runtime_pair(budget: &AllocationBudget) -> PooledRuntime {
     let mut vm = ivm::IVM::try_new_with_memory_budget(GAS, budget).unwrap();
     vm.set_zk_trace_enabled(false);
     vm.memory.set_heap_max_limit(HEAP).unwrap();
-    vm.load_program(&generic_program()).unwrap();
+    vm.load_program_for_profile(
+        &generic_program(),
+        crate::ivm_test_support::declared_profile(&generic_program()),
+    )
+    .unwrap();
     let baseline = vm.try_runtime_template().unwrap();
     PooledRuntime { baseline, vm }
 }
@@ -109,9 +114,9 @@ fn runtime_slot_exact_layout_refuses_before_any_allocator_or_publication() {
         });
         assert!(!physical_request);
         assert!(
-            matches!(result.unwrap(), Err(ivm::VMError::AllocationDeferred(
+            matches!(result.unwrap(), Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(
             AllocationRefusal::ExceedsLimit { requested_bytes, limit_bytes }
-        )) if requested_bytes == bytes && limit_bytes == limit)
+        ))) if requested_bytes == bytes && limit_bytes == limit)
         );
         assert_eq!(budget.reserved_bytes(), 0);
         assert_eq!(budget.peak_reserved_bytes(), 0);
@@ -127,9 +132,9 @@ fn runtime_slot_exact_layout_refuses_before_any_allocator_or_publication() {
         0
     );
     assert!(
-        matches!(result.unwrap(), Err(ivm::VMError::AllocationDeferred(
+        matches!(result.unwrap(), Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(
         AllocationRefusal::Capacity { requested_bytes, reserved_bytes: 1, limit_bytes, .. }
-    )) if requested_bytes == bytes && limit_bytes == bytes)
+    ))) if requested_bytes == bytes && limit_bytes == bytes)
     );
     drop(occupied);
     let backing = IdleRuntimeBacking::try_new(&budget).unwrap();
@@ -167,9 +172,9 @@ fn runtime_slot_physical_refusal_refunds_only_original_split_and_retries() {
     assert!(requested);
     assert!(matches!(
         result,
-        Err(ivm::VMError::ExecutionDeferred(
+        Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
             ivm::error::ExecutionDeferral::AllocationUnavailable
-        ))
+        )))
     ));
     assert_eq!(budget.reserved_bytes(), 7);
     assert_eq!(budget.peak_reserved_bytes(), bytes + 7);
@@ -226,7 +231,7 @@ fn shared_nested_runtime_slot_keeps_original_pool_through_cold_idle_and_warm_use
     let row = row_pointer(runtime.backing.as_ref().unwrap());
     assert!(runtime.backing.as_ref().unwrap().belongs_to(&budget));
     let image = runtime.memory.load_region(0, 1).unwrap().as_ptr();
-    let root = runtime.memory.root();
+    let root = runtime.memory.root().unwrap();
     let charged = budget.reserved_bytes();
     assert_eq!(runtime.remaining_gas(), GAS);
     assert_eq!(runtime.memory.heap_max_limit(), HEAP);
@@ -255,20 +260,20 @@ fn shared_nested_runtime_slot_keeps_original_pool_through_cold_idle_and_warm_use
             .unwrap(),
         [0]
     );
-    assert_eq!(warm.memory.root(), root);
+    assert_eq!(warm.memory.root().unwrap(), root);
     assert_eq!(warm.remaining_gas(), GAS);
     assert_eq!(budget.reserved_bytes(), charged);
     // Reusing the loaded row needs no new credit; a new invocation still
     // requires its own register-log owner before any guest effect can run.
-    let before_invocation = warm.execution_summary();
+    let before_invocation = warm.execution_summary().unwrap();
     assert!(matches!(
         warm.run_with_host(&mut ivm::host::DefaultHost::new()),
-        Err(ivm::VMError::AllocationDeferred(AllocationRefusal::ExceedsLimit {
+        Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(AllocationRefusal::ExceedsLimit {
             requested_bytes,
             limit_bytes: 0,
-        })) if requested_bytes > 0
+        }))) if requested_bytes > 0
     ));
-    assert_eq!(warm.execution_summary(), before_invocation);
+    assert_eq!(warm.execution_summary().unwrap(), before_invocation);
     assert_eq!(budget.reserved_bytes(), charged);
     budget.set_limit_bytes(LIMIT);
     assert_eq!(
@@ -304,7 +309,7 @@ fn local_contract_runtime_slot_keeps_original_pool_and_existing_summary_semantic
     let row = row_pointer(cold.backing.as_ref().unwrap());
     assert!(cold.backing.as_ref().unwrap().belongs_to(&budget));
     let image = cold.memory.load_region(0, 1).unwrap().as_ptr();
-    let root = cold.memory.root();
+    let root = cold.memory.root().unwrap();
     let charged = budget.reserved_bytes();
     cold.set_register(8, 41);
     cold.memory.preload_input(0, &[0x7E]).unwrap();
@@ -316,7 +321,7 @@ fn local_contract_runtime_slot_keeps_original_pool_and_existing_summary_semantic
         .unwrap();
     assert_eq!(row_pointer(warm.backing.as_ref().unwrap()), row);
     assert_eq!(warm.memory.load_region(0, 1).unwrap().as_ptr(), image);
-    assert_eq!(warm.memory.root(), root);
+    assert_eq!(warm.memory.root().unwrap(), root);
     assert_eq!(warm.register(8), 0);
     assert_eq!(warm.remaining_gas(), GAS);
     assert_eq!(warm.memory.heap_max_limit(), HEAP);
@@ -346,7 +351,7 @@ fn local_generic_runtime_slot_keeps_original_program_and_warm_reset() {
     let mut cold = cache.checkout_generic_runtime(&summary, GAS, HEAP).unwrap();
     let row = row_pointer(cold.backing.as_ref().unwrap());
     let image = cold.memory.load_region(0, 1).unwrap().as_ptr();
-    let root = cold.memory.root();
+    let root = cold.memory.root().unwrap();
     let charged = budget.reserved_bytes();
     cold.set_register(9, 42);
     cold.memory.preload_input(0, &[0x5A]).unwrap();
@@ -357,21 +362,21 @@ fn local_generic_runtime_slot_keeps_original_program_and_warm_reset() {
     assert!(warm.backing.as_ref().unwrap().belongs_to(&budget));
     assert_eq!(row_pointer(warm.backing.as_ref().unwrap()), row);
     assert_eq!(warm.memory.load_region(0, 1).unwrap().as_ptr(), image);
-    assert_eq!(warm.memory.root(), root);
+    assert_eq!(warm.memory.root().unwrap(), root);
     assert_eq!(warm.register(9), 0);
     assert_eq!(warm.remaining_gas(), GAS);
     assert_eq!(warm.memory.heap_max_limit(), HEAP);
     // Reusing the loaded row needs no new credit; a new invocation still
     // requires its own register-log owner before any guest effect can run.
-    let before_invocation = warm.execution_summary();
+    let before_invocation = warm.execution_summary().unwrap();
     assert!(matches!(
         warm.run_with_host(&mut ivm::host::DefaultHost::new()),
-        Err(ivm::VMError::AllocationDeferred(AllocationRefusal::ExceedsLimit {
+        Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(AllocationRefusal::ExceedsLimit {
             requested_bytes,
             limit_bytes: 0,
-        })) if requested_bytes > 0
+        }))) if requested_bytes > 0
     ));
-    assert_eq!(warm.execution_summary(), before_invocation);
+    assert_eq!(warm.execution_summary().unwrap(), before_invocation);
     assert_eq!(budget.reserved_bytes(), charged);
     budget.set_limit_bytes(LIMIT);
     assert_eq!(
@@ -483,10 +488,14 @@ fn overlapping_nested_slot_returns_keep_one_real_runtime_baseline_pair() {
         .unwrap();
     let prepared_bytes = budget.reserved_bytes();
     let mut first = cache.checkout_runtime(&prepared, GAS, HEAP).unwrap();
-    let first_charge = budget.reserved_bytes();
+    let unrooted_charge = budget.reserved_bytes();
     let first_row = row_pointer(first.backing.as_ref().unwrap());
     let first_image = first.memory.load_region(0, 1).unwrap().as_ptr();
-    let first_root = first.memory.root();
+    assert!(!first.memory.merkle_storage_allocated());
+    let first_root = first.memory.root().unwrap();
+    let first_charge = budget.reserved_bytes();
+    assert!(first_charge > unrooted_charge);
+    assert!(first.memory.merkle_storage_allocated());
     let mut second = cache.checkout_runtime(&prepared, GAS, HEAP).unwrap();
     let second_row = row_pointer(second.backing.as_ref().unwrap());
     let second_image = second.memory.load_region(0, 1).unwrap().as_ptr();
@@ -510,7 +519,9 @@ fn overlapping_nested_slot_returns_keep_one_real_runtime_baseline_pair() {
     let mut warm = cache.checkout_runtime(&prepared, GAS, HEAP).unwrap();
     assert_eq!(row_pointer(warm.backing.as_ref().unwrap()), first_row);
     assert_eq!(warm.memory.load_region(0, 1).unwrap().as_ptr(), first_image);
-    assert_eq!(warm.memory.root(), first_root);
+    assert!(warm.memory.merkle_storage_allocated());
+    assert_eq!(warm.memory.root().unwrap(), first_root);
+    assert_eq!(budget.reserved_bytes(), first_charge);
     assert_eq!(warm.register(7), 0);
     assert_eq!(warm.memory.heap_max_limit(), HEAP);
     assert_eq!(warm.remaining_gas(), GAS);
@@ -526,16 +537,20 @@ fn runtime_slot_shortage_declines_optional_retention_without_changing_completed_
     let _retention = retention();
     // One canonical generic ADDI followed by HALT supplies both success and a
     // completed typed OutOfGas control, without introducing a new opcode/profile.
-    let mut program = ivm::ProgramMetadata {
-        max_cycles: GAS,
-        ..Default::default()
-    }
-    .encode();
+    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        max_cycles: 1_000,
+        ..ivm::ProgramMetadata::default()
+    });
     program.extend_from_slice(
-        &ivm::encoding::wide::encode_ri(ivm::instruction::wide::arithmetic::ADDI, 7, 0, 23)
-            .to_le_bytes(),
+        &ivm_abi::baseline::encoding::wide::encode_ri(
+            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            7,
+            0,
+            23,
+        )
+        .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
     for fault in [false, true] {
         let budget = AllocationBudget::new(LIMIT);
         let mut cache = local_cache(&budget, 1);
@@ -546,7 +561,12 @@ fn runtime_slot_shortage_declines_optional_retention_without_changing_completed_
         let mut measured = ivm::IVM::try_new_with_memory_budget(GAS, &budget).unwrap();
         measured.set_zk_trace_enabled(false);
         measured.memory.set_heap_max_limit(HEAP).unwrap();
-        measured.load_program(summary.program()).unwrap();
+        measured
+            .load_program_for_profile(
+                summary.program(),
+                crate::ivm_test_support::declared_profile(summary.program()),
+            )
+            .unwrap();
         measured.set_gas_limit(GAS);
         let baseline = measured.try_runtime_template().unwrap();
         let mandatory = budget.reserved_bytes();
@@ -568,11 +588,14 @@ fn runtime_slot_shortage_declines_optional_retention_without_changing_completed_
         let declined_pc = declined.pc();
         let declined_register = declined.register(7);
         let declined_register_root = declined.register_root();
-        let declined_memory_root = declined.memory.root();
+        let declined_memory_root = declined.memory.root().unwrap();
         if fault {
             assert!(matches!(
-                (&(declined_result), &(ivm::VMError::OutOfGas)),
-                (Err(ivm::VMError::OutOfGas), ivm::VMError::OutOfGas)
+                (&(declined_result), &(ivm::VMError::Trap(VmTrap::OutOfGas))),
+                (
+                    Err(ivm::VMError::Trap(VmTrap::OutOfGas)),
+                    ivm::VMError::Trap(VmTrap::OutOfGas)
+                )
             ));
             assert_eq!(declined_register, 0);
         } else {
@@ -604,7 +627,11 @@ fn runtime_slot_shortage_declines_optional_retention_without_changing_completed_
         assert!(
             matches!(
                 (&admitted_result, &declined_result),
-                (Ok(()), Ok(())) | (Err(ivm::VMError::OutOfGas), Err(ivm::VMError::OutOfGas))
+                (Ok(()), Ok(()))
+                    | (
+                        Err(ivm::VMError::Trap(VmTrap::OutOfGas)),
+                        Err(ivm::VMError::Trap(VmTrap::OutOfGas))
+                    )
             ),
             "optional cache admission changed execution: {admitted_result:?} != {declined_result:?}"
         );
@@ -612,7 +639,7 @@ fn runtime_slot_shortage_declines_optional_retention_without_changing_completed_
         assert_eq!(admitted.pc(), declined_pc);
         assert_eq!(admitted.register(7), declined_register);
         assert_eq!(admitted.register_root(), declined_register_root);
-        assert_eq!(admitted.memory.root(), declined_memory_root);
+        assert_eq!(admitted.memory.root().unwrap(), declined_memory_root);
         drop(admitted);
         assert_eq!(cache.stats().runtime_misses, 2);
         assert_eq!(cache.stats().runtime_hits, 0);
@@ -805,9 +832,9 @@ fn runtime_slot_refunds_wait_for_shared_local_outer_guards_and_unwind() {
                 assert!(requested);
                 assert!(matches!(
                     refused,
-                    Err(ivm::VMError::ExecutionDeferred(
+                    Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
                         ivm::error::ExecutionDeferral::AllocationUnavailable
-                    ))
+                    )))
                 ));
                 assert_eq!(budget.reserved_bytes(), row_bytes + registration_bytes);
                 assert_eq!(observer.calls.load(Ordering::SeqCst), 0);
@@ -880,7 +907,7 @@ fn runtime_slot_rejects_foreign_equal_limit_pool_without_refresh_or_guest_effect
     );
     assert_eq!(runtime.register(7), 0);
     let completed_gas = runtime.remaining_gas();
-    let completed_root = runtime.memory.root();
+    let completed_root = runtime.memory.root().unwrap();
     drop(runtime);
     assert_eq!(cache.stats().runtime_dirty_resets, 0);
     assert_eq!(foreign.reserved_bytes(), 0);
@@ -904,7 +931,7 @@ fn runtime_slot_rejects_foreign_equal_limit_pool_without_refresh_or_guest_effect
         ()
     );
     assert_eq!(retry.remaining_gas(), completed_gas);
-    assert_eq!(retry.memory.root(), completed_root);
+    assert_eq!(retry.memory.root().unwrap(), completed_root);
     drop(retry);
     assert_eq!(cache.stats().runtime_misses, 2);
     assert_eq!(cache.stats().runtime_hits, 0);

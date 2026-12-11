@@ -211,6 +211,14 @@ impl Default for Scheduler {
 }
 
 impl Scheduler {
+    /// Stop one suffix waiter under the admission lock, preventing a lost wakeup.
+    pub(super) fn cancel_suffix_speculation<T>(&self, job: &SpeculationJob<T>) {
+        let state = self.0.lock();
+        job.cancel_proof();
+        drop(state);
+        self.0.idle.notify_all();
+    }
+
     /// Initially inactive; enable work explicitly when foreground or charging.
     #[must_use]
     pub fn new() -> Self {
@@ -331,7 +339,8 @@ impl Scheduler {
     }
 
     /// Report every finished fold sub-proof of this scheduler to `observer`, replacing an
-    /// earlier observer. Observation only: nothing reads the reports back.
+    /// earlier observer, and the public facts of each selected turn that starts after this
+    /// call while it runs. Observation only: nothing reads the reports back.
     pub fn observe(&self, observer: Arc<dyn FoldObserverV1>) {
         self.0.lock().observer = Some(observer);
     }
@@ -345,7 +354,7 @@ impl Scheduler {
         cause: Option<FoldCancelCauseV1>,
         ingests: u32,
     ) {
-        let observer = self.0.lock().observer.clone();
+        let observer = turn.observer();
         if let Some(mut record) = turn.finish(result, cause)
             && let Some(observer) = observer
         {
@@ -442,6 +451,19 @@ impl<T> Clone for SpeculationJob<T> {
 }
 
 impl<T> SpeculationJob<T> {
+    /// Request cancellation of exactly this ephemeral proof without joining its thread.
+    pub(super) fn cancel_proof(&self) {
+        self.0.token.cancel();
+    }
+    /// End only an unadmitted job whose owning bridge call was dropped.
+    pub(super) fn abandon_waiting(&self) {
+        let mut state = self.0.lock();
+        if matches!(*state, Speculated::Waiting) {
+            self.0.token.cancel();
+            *state = Speculated::Ended;
+        }
+    }
+
     /// The proof's cooperative cancellation signal: its call ended it, or close cancelled
     /// the admitted proof.
     pub(super) fn token(&self) -> &Cancellation {
@@ -485,6 +507,11 @@ impl<T> Shared<T> {
 }
 
 impl<T> Speculation<T> {
+    /// Observe whether a bounded job completed or ended; never consumes its value.
+    pub(super) fn finished(&self) -> bool {
+        matches!(*self.0.lock(), Speculated::Done(_) | Speculated::Ended)
+    }
+
     /// A speculation whose job has not been admitted.
     pub(super) fn new() -> Self {
         Self(Arc::new(Shared {
@@ -645,6 +672,12 @@ pub(super) struct FoldGuard {
 }
 
 impl FoldGuard {
+    /// Open this sub-proof's fold turn on the calling thread; while it runs, the facts it reads
+    /// reach the scheduler's fold observer (observation only).
+    pub(super) fn turn(&self) -> FoldTurnV1 {
+        FoldTurnV1::start(self.scheduler.0.lock().observer.clone())
+    }
+
     /// Report the finished turn to the observer while this sub-proof still holds the slot,
     /// so a joining payment returns only after its cancellation was reported.
     pub(super) fn report(&self, turn: FoldTurnV1, result: Result<FoldStatus, &Error>) {
@@ -809,7 +842,7 @@ impl Scheduler {
         let Some(guard) = self.start() else {
             return Ok(false);
         };
-        let mut turn = FoldTurnV1::start();
+        let mut turn = guard.turn();
         turn.select(sequence, 0);
         super::fold_metrics::enter(super::FoldPhaseV1::Prove);
         let result = work(&guard.token).map(|()| FoldStatus::Checkpoint {
@@ -835,7 +868,7 @@ impl Scheduler {
         let Some(guard) = self.start() else {
             return Ok(None);
         };
-        let mut turn = FoldTurnV1::start();
+        let mut turn = guard.turn();
         turn.select(sequence, 0);
         super::fold_metrics::enter(super::FoldPhaseV1::Prove);
         if let Err(error) = work(&guard.token).and_then(|()| guard.token.check()) {

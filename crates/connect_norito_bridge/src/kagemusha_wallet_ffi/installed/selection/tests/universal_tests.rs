@@ -56,8 +56,10 @@ fn selection(f: &BaseFixture) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         .external_transactions()
         .next()
         .unwrap()
-        .authority()
-        .try_signatory()
+        .bound_authority_witness()
+        .expect("the genesis transaction's witness binds its authority")
+        .view()
+        .single_public_key()
         .unwrap()
         .to_string();
     let identity = |raw: &[u8]| norito::json!({"bytes":(raw.len()),"sha256":(hex::encode(BlobV1::of(raw).sha256))});
@@ -240,6 +242,35 @@ fn generic_release_refuses_missing_registration_wrong_key_or_reintroduced_asset_
     let mut input = f.originals();
     input.2.push(0);
     assert!(load(&f, &input, &[]).is_err());
+}
+#[test]
+fn generic_release_genesis_key_must_be_the_genesis_authority_key() {
+    let f = BaseFixture::new();
+    let original = selection(&f);
+    let input = RuntimeOriginals {
+        app_manifest: &original.0,
+        envelope: &original.1,
+        wallet_runtime: &original.2,
+        verifier_pack: TEST_PACK,
+        producer_inventory: TEST_CATALOG,
+        signed_genesis: &f.genesis,
+        originals_root: TEST_ROOT,
+        registration_source: b"",
+    };
+    let document = json(&original.0, APP_MANIFEST_MAX, true).unwrap();
+    let app = universal::application(&document).unwrap();
+    assert!(universal::finality(app, &input, &f.scheme).is_ok());
+    let mut substituted = document.clone();
+    object_mut(&mut substituted).insert(
+        "genesisPublicKey".into(),
+        Value::String(
+            KeyPair::from_seed(vec![92; 32], Algorithm::Ed25519)
+                .public_key()
+                .to_string(),
+        ),
+    );
+    let app = universal::application(&substituted).unwrap();
+    assert!(universal::finality(app, &input, &f.scheme).is_err());
 }
 
 fn generic_session(f: &BaseFixture, android: bool, mutation: Option<&str>) -> [Vec<u8>; 3] {

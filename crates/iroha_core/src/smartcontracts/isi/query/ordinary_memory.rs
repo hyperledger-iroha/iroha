@@ -498,6 +498,9 @@ pub struct OrdinaryQueryCursorBinding {
     policy: OrdinaryQueryCursorPolicy,
 }
 impl OrdinaryQueryCursorBinding {
+    pub(crate) const fn execution_limits(self) -> OrdinaryQueryExecutionLimits {
+        self.policy.limits
+    }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) const fn retained_bytes(self) -> u64 {
         self.retained_bytes
@@ -1695,7 +1698,7 @@ mod tests {
         parameters::{FetchSize, Pagination},
         runtime::prelude::FindAbiVersion,
     };
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},

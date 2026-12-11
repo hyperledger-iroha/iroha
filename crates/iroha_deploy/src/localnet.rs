@@ -3,13 +3,16 @@
 //! A localnet carries what local development needs and nothing else: an exact `3f + 1`
 //! validator committee, one funded client account that may deploy contracts and register
 //! accounts, the XOR fee asset, the verifying keys private Kaigi calls need, and peer
-//! configurations limited to node essentials plus a few developer conveniences. It never takes
+//! configurations limited to node essentials plus a few developer conveniences. Every validator
+//! owns one node data directory (`nodes/peerN`, the `data_dir` of `peerN.toml`): its keys are the
+//! owner-only files of `nodes/peerN/secrets/` and its state lives under `nodes/peerN/state/`, so
+//! no peer file holds a private key or a per-path state setting. It never takes
 //! a public chain identity, a Sora network profile or Taira policy; Nexus, Taira and the private
 //! dataspace presets come from [`crate::sora_network`]. No faucet, account onboarding, fee
 //! sponsorship, alias setup, VPN operator or peer telemetry polling is generated.
 //!
 //! [`generate_localnet`] writes a bundle with `start.sh` and `stop.sh` launchers for
-//! `kagami localnet generate`. [`prepare_localnet_at`] prepares the same network for the
+//! `kagami localnet generate`. [`prepare_localnet`] prepares the same network for the
 //! managed `kagami localnet up` engine, which owns the validator processes itself. Storage is
 //! an opt-in layer of managed networks: [`LocalnetServiceProfile::StreamTokenAuthorities`]
 //! (`kagami localnet up --with-storage`) adds the [`service_authorities`] (three storage
@@ -36,7 +39,9 @@ use color_eyre::eyre::{Result, WrapErr as _, ensure, eyre};
 use iroha::config::HttpTransportPolicy;
 use iroha_crypto::{ExposedPrivateKey, KeyPair, PublicKey};
 use iroha_data_model::{
-    account::address::ChainDiscriminantGuard, parameter::system::SumeragiConsensusMode, prelude::*,
+    account::address::ChainDiscriminantGuard,
+    parameter::system::{BlockParameters, SumeragiConsensusMode},
+    prelude::*,
 };
 use iroha_model_base::{
     chain::ChainId,
@@ -66,9 +71,9 @@ pub const GENESIS_PRIVATE_KEY_FILE: &str = "genesis.private_key";
 /// Name of the optional sample asset definition registered by `--sample-asset`.
 pub const LOCALNET_SAMPLE_ASSET_NAME: &str = "sample";
 
-/// Deterministic key domain of the dedicated transport identity (`soranet_transport_*`).
+/// Deterministic key domain of the dedicated transport identity (`secrets/transport.key`).
 const SORANET_TRANSPORT_SEED_DOMAIN: &[u8] = b"iroha:kagami:localnet:soranet-transport:v1|";
-/// Deterministic key domain of the streaming identity.
+/// Deterministic key domain of the streaming identity (`secrets/streaming.key`).
 const STREAMING_IDENTITY_SEED_DOMAIN: &[u8] = b"iroha:kagami:localnet:streaming-identity:v1|";
 /// Seed suffix of the genesis signing key.
 const GENESIS_SEED: &[u8] = b"genesis";
@@ -109,20 +114,33 @@ pub struct AssetSpec {
     pub quantity: u64,
 }
 
-/// Localnet performance profiles for 10k TPS / 1s finality runs.
+/// Profiles for newly generated local throughput benchmarks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalnetPerfProfile {
     /// 10k TPS / 1s finality baseline for permissioned mode.
     Throughput10kPermissioned,
     /// 10k TPS / 1s finality baseline for `NPoS` mode.
     Throughput10kNpos,
+    /// Permissioned transfer benchmark with 2,048 input slots per 100 ms block.
+    Transfer20k,
 }
 
 impl LocalnetPerfProfile {
+    fn inputs(self) -> std::num::NonZeroU32 {
+        match self {
+            Self::Throughput10kPermissioned | Self::Throughput10kNpos => {
+                BlockParameters::LOG_BENCHMARK_INPUTS
+            }
+            Self::Transfer20k => BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+        }
+    }
+
     /// Consensus mode required by this throughput preset.
     pub fn consensus_mode(self) -> SumeragiConsensusMode {
         match self {
-            Self::Throughput10kPermissioned => SumeragiConsensusMode::Permissioned,
+            Self::Throughput10kPermissioned | Self::Transfer20k => {
+                SumeragiConsensusMode::Permissioned
+            }
             Self::Throughput10kNpos => SumeragiConsensusMode::Npos,
         }
     }
@@ -204,6 +222,8 @@ pub struct LocalnetOptions {
     /// Optional signed-genesis block cadence override in milliseconds.
     /// If unset, localnet uses a one-second cadence.
     pub block_cadence_ms: Option<u64>,
+    /// Optional epoch length to commit in both signed NPoS genesis parameters.
+    pub npos_epoch_blocks: Option<std::num::NonZeroU64>,
     /// Consensus mode to commit in signed genesis.
     pub consensus_mode: SumeragiConsensusMode,
 }
@@ -304,6 +324,7 @@ pub(crate) fn prepare_localnet_at(
     use crate::managed::{Error, ManagedContext, ManagedPeer, PreparedLocalnet};
     let opts = LocalnetOptions {
         perf_profile: None,
+        npos_epoch_blocks: None,
         peers: NonZeroU16::new(MANAGED_PEERS).expect("managed peer count is nonzero"),
         seed: None,
         bind_host: "127.0.0.1".into(),
@@ -360,7 +381,8 @@ pub(crate) fn prepare_localnet_at(
 }
 
 /// Committee size of managed developer networks.
-const MANAGED_PEERS: u16 = 4;
+/// Number of validators in a managed local generation.
+pub(crate) const MANAGED_PEERS: u16 = 4;
 
 /// Where and how a generation is published.
 #[derive(Clone, Copy)]
@@ -410,6 +432,12 @@ impl<'a> Request<'a> {
             is_valid_committee_size(usize::from(peers)),
             "`--peers` ({peers}) must form an exact Sumeragi 3f+1 validator committee in the supported range 4..={MAX_VALIDATORS_PER_HEIGHT}"
         );
+        if let Some(epoch) = opts.npos_epoch_blocks {
+            ensure!(
+                opts.consensus_mode == SumeragiConsensusMode::Npos && epoch.get() >= 3,
+                "`--npos-epoch-blocks` requires NPoS consensus and at least three blocks"
+            );
+        }
         if let Some(profile) = opts.perf_profile {
             ensure!(
                 opts.consensus_mode == profile.consensus_mode(),
@@ -448,7 +476,13 @@ impl<'a> Request<'a> {
             chain_discriminant,
             bind_host,
             public_host,
-            block_cadence_ms: opts.block_cadence_ms.unwrap_or(DEFAULT_BLOCK_CADENCE_MS),
+            block_cadence_ms: opts.block_cadence_ms.unwrap_or_else(|| {
+                if opts.perf_profile.is_some() {
+                    BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
+                } else {
+                    DEFAULT_BLOCK_CADENCE_MS
+                }
+            }),
             mode,
         })
     }
@@ -478,14 +512,14 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Every validator identity and its ports.
+/// Every validator identity and its ports. The three private keys become the fixed files of
+/// the validator's `<data_dir>/secrets/`; the transport and streaming identities are node-local,
+/// so no configuration names their public halves.
 struct Peer {
     public_key: PublicKey,
     private_key: ExposedPrivateKey,
     pop: Vec<u8>,
-    transport_public_key: PublicKey,
     transport_private_key: ExposedPrivateKey,
-    streaming_public_key: PublicKey,
     streaming_private_key: ExposedPrivateKey,
     api_port: u16,
     p2p_port: u16,
@@ -541,8 +575,12 @@ fn generate(request: &Request<'_>) -> Result<Generated> {
         genesis_public_key: &genesis_public_key,
         operator_public_key: &operator.public_key,
         authorities: authorities.as_ref(),
+        storage_workers: authorities.as_ref().map(|_| {
+            let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+            config::storage_workers_per_peer(cpus)
+        }),
     };
-    layout.prepare_directories(&out_dir)?;
+    layout.prepare_nodes(&out_dir)?;
     let bootstrap = layout.parse_bootstrap(&out_dir)?;
     let genesis = genesis::write(genesis::Inputs {
         request,
@@ -647,13 +685,15 @@ fn build_peers(count: u16, seed: Option<&[u8]>, base_api: u16, base_p2p: u16) ->
                 ed25519_key_pair(seed, SORANET_TRANSPORT_SEED_DOMAIN, &index)?;
             let (streaming_public_key, streaming_private_key) =
                 ed25519_key_pair(seed, STREAMING_IDENTITY_SEED_DOMAIN, &index)?;
+            ensure!(
+                transport_public_key != streaming_public_key,
+                "localnet SoraNet transport and streaming identities must be distinct"
+            );
             Ok(Peer {
                 public_key,
                 private_key,
                 pop,
-                transport_public_key,
                 transport_private_key,
-                streaming_public_key,
                 streaming_private_key,
                 api_port: base_api + nth,
                 p2p_port: base_p2p + nth,
