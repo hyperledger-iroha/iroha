@@ -9923,7 +9923,8 @@ mod event {
             }
             BlockValidationError::TransactionAccept(fail) => match fail {
                 AcceptTransactionFail::CryptoImplementationUnavailable(_)
-                | AcceptTransactionFail::LengthUnmeasured(_) => return None,
+                | AcceptTransactionFail::LengthUnmeasured(_)
+                | AcceptTransactionFail::MessageUnencoded(_) => return None,
                 AcceptTransactionFail::TransactionLimit(_)
                 | AcceptTransactionFail::SignedAttachments(_)
                 | AcceptTransactionFail::SignatureVerification(_)

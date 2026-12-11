@@ -59,8 +59,8 @@ use iroha_data_model::{
     query::error::FindError,
     smart_contract::manifest::{ContractManifest, MANIFEST_METADATA_KEY},
     transaction::signed::{
-        SealedTransactionCommitmentPayload, SealedTransactionReveal,
-        SignedSealedTransactionCommitment, compute_sealed_transaction_commitment,
+        EncodeRefusal, SealedTransactionCommitmentPayload, SealedTransactionReveal,
+        SignedSealedTransactionCommitment, try_compute_sealed_transaction_commitment,
     },
     transaction::signed_attachments::{ActionOperationV1, SignedAttachmentErrorV1},
     transaction::{error::TransactionLimitError, signed::TransactionSignatureError},
@@ -234,6 +234,34 @@ pub(crate) fn anonymous_ballot_entrypoint_installed(
     crate::runtime::parliament_anonymous_installed(world.runtime_selection()).unwrap_or(false)
 }
 
+/// The local deferral an encode refusal stands for: a refused allocation, or the caller's
+/// encode-work allowance running out, is this node's unfinished work. `None` for a value with
+/// no canonical encoding, which every node refuses.
+pub(crate) const fn encode_refusal_deferral(
+    refusal: EncodeRefusal,
+) -> Option<ivm::error::ExecutionDeferral> {
+    match refusal {
+        EncodeRefusal::Allocation => Some(ivm::error::ExecutionDeferral::AllocationUnavailable),
+        EncodeRefusal::EncodeWork => Some(ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+        EncodeRefusal::NoCanonicalEncoding => None,
+    }
+}
+/// The local deferral a transaction signature check's refusal stands for, if any: an
+/// implementation this build lacks (step A's local half), or a signed message this node could
+/// not encode (`specs/account_id_commitment.md` section 9.4, B5). Every other refusal is a
+/// verdict every node reaches. Admission, lane certification and the signed-attachment custody
+/// owners share this one map.
+pub(crate) fn signature_deferral(
+    err: &TransactionSignatureError,
+) -> Option<ivm::error::ExecutionDeferral> {
+    match err {
+        TransactionSignatureError::UnsupportedImplementation(original) => {
+            Some(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(*original))
+        }
+        TransactionSignatureError::MessageUnencoded(refusal) => encode_refusal_deferral(*refusal),
+        _ => None,
+    }
+}
 /// Preserve unfinished admission attempts before projecting completed Network rejections.
 pub(crate) fn execution_attempt_from_admission_failure(
     fail: AcceptTransactionFail,
@@ -248,7 +276,8 @@ pub(crate) fn execution_attempt_from_admission_failure(
                 ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
             );
         }
-        AcceptTransactionFail::LengthUnmeasured(deferral) => {
+        AcceptTransactionFail::LengthUnmeasured(deferral)
+        | AcceptTransactionFail::MessageUnencoded(deferral) => {
             return ExecutionAttemptError::Deferred(deferral.into());
         }
         AcceptTransactionFail::TransactionLimit(err) => TransactionRejectionReason::LimitCheck(err),
@@ -550,52 +579,53 @@ fn validate_sealed_reveal_authentication(
     reveal: &SealedTransactionReveal,
     record: &PendingSealedTransactionCommitment,
     height: u64,
-) -> Result<(), TransactionRejectionReason> {
+) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
+    let rejected =
+        |fail| ExecutionAttemptError::Rejected(TransactionRejectionReason::Validation(fail));
     if height < record.payload.reveal_after_height {
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(format!(
-                "sealed transaction reveal is too early: height {height}, reveal_after_height {}",
-                record.payload.reveal_after_height
-            )),
-        ));
+        return Err(rejected(ValidationFail::NotPermitted(format!(
+            "sealed transaction reveal is too early: height {height}, reveal_after_height {}",
+            record.payload.reveal_after_height
+        ))));
     }
     if height > record.payload.reveal_deadline_height {
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(format!(
-                "sealed transaction reveal deadline {} passed at height {height}",
-                record.payload.reveal_deadline_height
-            )),
-        ));
+        return Err(rejected(ValidationFail::NotPermitted(format!(
+            "sealed transaction reveal deadline {} passed at height {height}",
+            record.payload.reveal_deadline_height
+        ))));
     }
     let signed = reveal.signed_transaction();
     if signed.network_id() != Some(&record.payload.network_id) {
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(format!(
-                "sealed transaction network mismatch: commitment network {} reveal domain {:?}",
-                record.payload.network_id,
-                signed.domain()
-            )),
-        ));
+        return Err(rejected(ValidationFail::NotPermitted(format!(
+            "sealed transaction network mismatch: commitment network {} reveal domain {:?}",
+            record.payload.network_id,
+            signed.domain()
+        ))));
     }
     if signed.authority() != &record.payload.authority {
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(
-                "sealed transaction reveal authority does not match commitment authority".into(),
-            ),
-        ));
+        return Err(rejected(ValidationFail::NotPermitted(
+            "sealed transaction reveal authority does not match commitment authority".into(),
+        )));
     }
-    let expected = compute_sealed_transaction_commitment(
+    // Recomputing the commitment encodes the signed transaction under the caller's
+    // encode-work scope: this node's refusal defers, and only a transaction with no canonical
+    // encoding is refused (`specs/account_id_commitment.md` section 9.4, B5).
+    let expected = try_compute_sealed_transaction_commitment(
         &record.payload.network_id,
         signed,
         reveal.salt,
         record.payload.reveal_deadline_height,
-    );
+    )
+    .map_err(|refusal| match encode_refusal_deferral(refusal) {
+        Some(deferral) => ExecutionAttemptError::Deferred(deferral.into()),
+        None => rejected(ValidationFail::NotPermitted(
+            "sealed transaction reveal has no canonical encoding".into(),
+        )),
+    })?;
     if expected != record.payload.commitment || expected != reveal.commitment {
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(
-                "sealed transaction reveal does not match commitment".into(),
-            ),
-        ));
+        return Err(rejected(ValidationFail::NotPermitted(
+            "sealed transaction reveal does not match commitment".into(),
+        )));
     }
     Ok(())
 }
@@ -614,8 +644,21 @@ fn sealed_reveal_authenticated_at_block_start(
     let Ok(record) = norito::decode_from_bytes::<PendingSealedTransactionCommitment>(bytes) else {
         return false;
     };
-    validate_sealed_reveal_authentication(reveal, &record, state_block._curr_block.height().get())
-        .is_ok()
+    match validate_sealed_reveal_authentication(
+        reveal,
+        &record,
+        state_block._curr_block.height().get(),
+    ) {
+        Ok(()) => true,
+        Err(ExecutionAttemptError::Rejected(_)) => false,
+        // Reading this node's encode refusal as an unauthenticated reveal would commit a
+        // membership other nodes do not, so it stops here, as the membership's funded append
+        // does. TODO(account-id cutover): give replay membership a deferral so a refusal here
+        // defers the block as step S does.
+        Err(ExecutionAttemptError::Deferred(cause)) => {
+            panic!("sealed reveal membership could not recompute its commitment: {cause:?}")
+        }
+    }
 }
 pub(crate) fn validate_sealed_commitment_stateless(
     commitment: &SignedSealedTransactionCommitment,
@@ -713,13 +756,20 @@ pub(crate) fn validate_sealed_commitment_stateless(
             | iroha_data_model::account::SignerKeyError::KeyMismatch),
         ) => return Err(malformed(&error)),
     }
+    let refused = |error: &TransactionSignatureError| {
+        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+            reason: format!("sealed transaction commitment signature verification failed: {error}"),
+        })
+    };
     commitment.verify_signature().map_err(|err| match err {
         TransactionSignatureError::UnsupportedImplementation(original) => {
             AcceptTransactionFail::CryptoImplementationUnavailable(original)
         }
-        error => AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-            reason: format!("sealed transaction commitment signature verification failed: {error}"),
-        }),
+        // This node's refusal to encode the signed payload defers; only a payload with no
+        // canonical encoding is refused (`specs/account_id_commitment.md` section 9.4, B5).
+        TransactionSignatureError::MessageUnencoded(refusal) => encode_refusal_deferral(refusal)
+            .map_or_else(|| refused(&err), AcceptTransactionFail::MessageUnencoded),
+        error => refused(&error),
     })
 }
 pub(crate) fn sealed_reveal_execution_key(
@@ -1409,6 +1459,12 @@ pub enum AcceptTransactionFail {
     TransactionDomainMismatch(Mismatch<TransactionDomain>),
     /// This node could not finish counting the transaction's canonical length for step L ({0}); a local resource refusal, never a verdict on the transaction
     LengthUnmeasured(#[skip_from] ivm::error::ExecutionDeferral),
+    /// This node could not encode a signed message to check its signature ({0}); a local resource refusal, never a verdict on the transaction
+    MessageUnencoded(
+        #[skip_from]
+        #[skip_try_from]
+        ivm::error::ExecutionDeferral,
+    ),
     /// Transaction creation time `{creation_time_ms}` ms is in the future (admission time `{now_ms}` ms, maximum drift `{max_clock_drift_ms}` ms)
     TransactionInTheFuture {
         /// Signature-bound transaction creation time in Unix milliseconds.
@@ -1444,7 +1500,9 @@ impl AcceptTransactionFail {
             Self::CryptoImplementationUnavailable(original) => {
                 Ok(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into())
             }
-            Self::LengthUnmeasured(deferral) => Ok(deferral.into()),
+            Self::LengthUnmeasured(deferral) | Self::MessageUnencoded(deferral) => {
+                Ok(deferral.into())
+            }
             completed => Err(completed),
         }
     }
@@ -2268,18 +2326,12 @@ impl<'tx> AcceptedTransaction<'tx> {
     /// such as one wiped by `zeroize_for_confidential_discard`. The other
     /// `NonCanonicalEncoding` sources in Norito's frame encoder are its own consistency
     /// checks between passes over one value. Its test therefore uses constructed errors.
+    ///
+    /// The order is [`EncodeRefusal::classify`]'s, which step S's verifiers share.
     fn length_unmeasured(error: &norito::Error) -> AcceptTransactionFail {
-        match error {
-            norito::Error::AllocationFailed { .. } => AcceptTransactionFail::LengthUnmeasured(
-                ivm::error::ExecutionDeferral::AllocationUnavailable,
-            ),
-            norito::Error::NonCanonicalEncoding => Self::unframeable(error),
-            _ if norito::core::encode_work_accounting_active() => {
-                AcceptTransactionFail::LengthUnmeasured(
-                    ivm::error::ExecutionDeferral::ActiveMemoryCapacity,
-                )
-            }
-            _ => Self::unframeable(error),
+        match encode_refusal_deferral(EncodeRefusal::classify(error)) {
+            Some(deferral) => AcceptTransactionFail::LengthUnmeasured(deferral),
+            None => Self::unframeable(error),
         }
     }
     /// Step L's completed refusal of an envelope that has no canonical frame to measure.
@@ -2906,6 +2958,12 @@ impl<'tx> AcceptedTransaction<'tx> {
                 // which has no codec; the stored verdict is this fixed code.
                 SignatureRejectionCode::MalformedSignature
             }
+            // Only a signed message with no canonical encoding reaches here: no signature over
+            // it can verify. `signature_admission_failure` defers this node's own encode
+            // refusal before it asks for a code.
+            TransactionSignatureError::MessageUnencoded(_) => {
+                SignatureRejectionCode::MalformedSignature
+            }
             TransactionSignatureError::NoSignatures
             | TransactionSignatureError::MissingMultisigSignatures => {
                 SignatureRejectionCode::MissingSignatures
@@ -2918,11 +2976,17 @@ impl<'tx> AcceptedTransaction<'tx> {
             }
         })
     }
-    /// Preserve local implementation absence before constructing a completed signature verdict.
+    /// Preserve local implementation absence, and a signed message this node could not encode,
+    /// before constructing a completed signature verdict.
     pub(crate) fn signature_admission_failure(
         tx: &SignedTransaction,
         err: &TransactionSignatureError,
     ) -> AcceptTransactionFail {
+        if let TransactionSignatureError::MessageUnencoded(refusal) = err
+            && let Some(deferral) = encode_refusal_deferral(*refusal)
+        {
+            return AcceptTransactionFail::MessageUnencoded(deferral);
+        }
         match Self::signature_rejection_code(err) {
             Ok(code) => {
                 let mut failure =
@@ -6549,6 +6613,7 @@ pub mod tests {
         Algorithm, Hash, KeyPair, MerkleProof,
         privacy::{LaneCommitmentId, LanePrivacyCommitment, MerkleCommitment},
     };
+    use iroha_data_model::transaction::signed::compute_sealed_transaction_commitment;
     use iroha_data_model::{
         account::{Account, AccountId, MultisigMember, MultisigPolicy},
         block::{BlockHeader, SignedBlock},
@@ -11612,13 +11677,26 @@ pub mod tests {
         validate_sealed_reveal_authentication(&honest_reveal, &record, 2)
             .expect("the committed envelope authenticates");
         match validate_sealed_reveal_authentication(&substituted_reveal, &record, 2) {
-            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason))) => {
+            Err(ExecutionAttemptError::Rejected(TransactionRejectionReason::Validation(
+                ValidationFail::NotPermitted(reason),
+            ))) => {
                 assert_eq!(
                     reason,
                     "sealed transaction reveal does not match commitment"
                 );
             }
             other => panic!("a substituted witness authenticated: {other:?}"),
+        }
+        // Recomputing the commitment under an exhausted encode-work allowance is this node's
+        // refusal: the honest reveal defers instead of panicking or being refused (B5).
+        match under_an_encode_allowance(0, || {
+            validate_sealed_reveal_authentication(&honest_reveal, &record, 2)
+        }) {
+            Err(ExecutionAttemptError::Deferred(cause)) => assert_eq!(
+                cause.reason(),
+                ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+            ),
+            other => panic!("an exhausted allowance is this node's refusal: {other:?}"),
         }
         let now = honest_reveal.signed_transaction().creation_time();
         let entrypoint = TransactionEntrypoint::SealedReveal(substituted_reveal);
@@ -11948,6 +12026,77 @@ pub mod tests {
         // Outside a bounded scope the same count completes and L passes.
         AcceptedTransaction::ensure_admission_limits(&signed, &limits, None)
             .expect("an in-limit envelope");
+    }
+    /// Run `check` inside a Norito encode-work scope that allows `operations` codec
+    /// operations, as Core's metered block preparation does, and return its result.
+    fn under_an_encode_allowance<T>(operations: usize, check: impl FnOnce() -> T) -> T {
+        let allowance = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: operations,
+            max_depth: usize::MAX,
+        };
+        let mut outcome = None;
+        let _ = norito::core::with_bounded_encode_work(allowance, || {
+            outcome = Some(check());
+            Ok(())
+        });
+        outcome.expect("the check ran inside the scope")
+    }
+    /// The allowance B5 is about: one that lasts through step L's count and runs out while
+    /// step S hashes the signed message. The checks defer there as they do at L, where the
+    /// hash panicked before; every smaller allowance defers too, and none is a verdict
+    /// (`specs/account_id_commitment.md` section 9.4, B5). The checks run as block validation
+    /// runs them under its metered scope, without building the accepted transaction.
+    #[test]
+    fn an_allowance_that_runs_out_at_step_s_defers_admission() {
+        let (authority, keypair) = gen_ed25519_account();
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "step s allowance".into())])
+        .sign(keypair.private_key());
+        let limits = TransactionParameters::default();
+        let policy = transaction_fixture_policy();
+        let mut at_s = Vec::new();
+        let mut operations = 0;
+        loop {
+            let outcome = under_an_encode_allowance(operations, || {
+                AcceptedTransaction::validate_with_now(
+                    &signed,
+                    &test_network_id(),
+                    Duration::ZERO,
+                    limits,
+                    &policy,
+                    signed.creation_time(),
+                )
+            });
+            match outcome {
+                Ok(()) => break,
+                Err(AcceptTransactionFail::MessageUnencoded(deferral)) => {
+                    assert_eq!(
+                        deferral,
+                        ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+                    );
+                    at_s.push(operations);
+                }
+                Err(failure) => assert!(
+                    failure.into_execution_deferred().is_ok(),
+                    "an allowance of {operations} operations is this node's refusal"
+                ),
+            }
+            operations += 1;
+            assert!(
+                operations < 1 << 20,
+                "a finite allowance admits the transaction"
+            );
+        }
+        assert!(
+            !at_s.is_empty(),
+            "an allowance below {operations} operations lasts through L and runs out at S"
+        );
     }
     #[test]
     fn fraud_policy_allows_when_disabled() {
@@ -15431,6 +15580,36 @@ pub mod tests {
             refusal(&multisig, &both),
             "sealed commitment carrier does not support multisig signatures"
         );
+    }
+    /// A sealed commitment whose signed payload this node could not encode defers; it is
+    /// never the limit rejection a forged signature gets (`specs/account_id_commitment.md`
+    /// section 9.4, B5).
+    #[test]
+    fn sealed_commitment_verification_defers_when_this_node_cannot_encode_it() {
+        let key = checked_fixture_keypair(vec![0x55; 32], Algorithm::Secp256k1);
+        let commitment = SignedSealedTransactionCommitment::sign(
+            SealedTransactionCommitmentPayload::new(
+                test_network_id(),
+                AccountId::new(key.public_key().clone()),
+                Hash::new(b"sealed encode allowance"),
+                2,
+                9,
+                None,
+            ),
+            key.private_key(),
+        );
+        let limits = TransactionParameters::default();
+        let policy = transaction_fixture_policy();
+        let check = || {
+            validate_sealed_commitment_stateless(&commitment, &test_network_id(), limits, &policy)
+        };
+        assert_eq!(
+            under_an_encode_allowance(0, check),
+            Err(AcceptTransactionFail::MessageUnencoded(
+                ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+            ))
+        );
+        check().expect("outside a scope the commitment verifies");
     }
     #[test]
     fn sealed_commitment_requires_original_policy_before_real_signature_verification() {

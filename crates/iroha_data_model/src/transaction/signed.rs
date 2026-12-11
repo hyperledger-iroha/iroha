@@ -859,6 +859,12 @@ pub enum TransactionSignatureError {
     /// Signature verification failed for the provided payload and signatory.
     #[error("{0}")]
     CryptoError(String),
+    /// The message a signature is over could not be encoded, so no signature
+    /// was verified. A local [`EncodeRefusal`] says nothing about the
+    /// transaction and the caller defers; [`EncodeRefusal::NoCanonicalEncoding`]
+    /// is a completed refusal.
+    #[error("the signed message could not be encoded: {0}")]
+    MessageUnencoded(EncodeRefusal),
     /// The transaction does not contain any signatures.
     #[error("transaction carries no signatures")]
     NoSignatures,
@@ -906,6 +912,54 @@ impl From<iroha_crypto::Error> for TransactionSignatureError {
             completed => Self::CryptoError(completed.to_string()),
         }
     }
+}
+/// Why a value a verifier needs could not be encoded: a signed message or the
+/// input of a sealed commitment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum EncodeRefusal {
+    /// A local allocation failed. The caller defers
+    /// (`ExecutionDeferral::AllocationUnavailable`).
+    #[error("a local allocation failed")]
+    Allocation,
+    /// The bounded encode-work scope the caller installed on this thread ran
+    /// out. The caller defers (`ExecutionDeferral::ActiveMemoryCapacity`).
+    #[error("the encode-work allowance ran out")]
+    EncodeWork,
+    /// The value has no canonical encoding, which every node finds: a
+    /// completed refusal.
+    #[error("the value has no canonical encoding")]
+    NoCanonicalEncoding,
+}
+impl EncodeRefusal {
+    /// Classify an encoder's error while the caller's encode-work scope is
+    /// still live, in the order Core's step L uses: an allocation failure, a
+    /// source with no canonical encoding (also under a scope, where an audited
+    /// source refuses with `NonCanonicalEncoding`), any other error under a
+    /// scope as exhausted work, and otherwise no canonical encoding.
+    #[must_use]
+    pub fn classify(error: &norito::Error) -> Self {
+        match error {
+            norito::Error::AllocationFailed { .. } => Self::Allocation,
+            norito::Error::NonCanonicalEncoding => Self::NoCanonicalEncoding,
+            _ if norito::core::encode_work_accounting_active() => Self::EncodeWork,
+            _ => Self::NoCanonicalEncoding,
+        }
+    }
+    /// Whether the refusal is this node's and not the value's: the caller
+    /// defers instead of refusing.
+    #[must_use]
+    pub const fn is_local(self) -> bool {
+        !matches!(self, Self::NoCanonicalEncoding)
+    }
+}
+/// The typed hash a signature over `value` is checked against, without a panic
+/// when the caller's encode-work scope refuses the encoding.
+fn signed_message_hash<T: norito::codec::Encode>(
+    value: &T,
+) -> Result<HashOf<T>, TransactionSignatureError> {
+    HashOf::try_new(value).map_err(|error| {
+        TransactionSignatureError::MessageUnencoded(EncodeRefusal::classify(&error))
+    })
 }
 static EXPIRES_AT_HEIGHT_NAME: LazyLock<Name> = LazyLock::new(|| {
     Name::from_str("expires_at_height").expect("expires_at_height is a valid metadata key")
@@ -2223,12 +2277,9 @@ impl SignedTransaction {
                     .view()
                     .single_public_key()
                     .map_err(witness_key_error_to_signature_error)?;
-                verify_typed_signature_for_signer(
-                    signature,
-                    &signatory,
-                    &HashOf::new(&self.payload),
-                )
-                .map_err(TransactionSignatureError::from)
+                let message = signed_message_hash(&self.payload)?;
+                verify_typed_signature_for_signer(signature, &signatory, &message)
+                    .map_err(TransactionSignatureError::from)
             }
             AuthorizingKeys::Multisig { policy, members } => {
                 self.verify_multisig_signatures(policy, &members)
@@ -2347,7 +2398,8 @@ impl SignedSealedTransactionCommitment {
             .authority
             .embedded_signer_key()
             .map_err(|_| TransactionSignatureError::UnsupportedMultisigAuthority)?;
-        verify_typed_signature_for_signer(&self.signature, signatory, &HashOf::new(&self.payload))
+        let message = signed_message_hash(&self.payload)?;
+        verify_typed_signature_for_signer(&self.signature, signatory, &message)
             .map_err(TransactionSignatureError::from)
     }
 }
@@ -2396,6 +2448,13 @@ impl core::fmt::Display for SealedTransactionReveal {
 ///
 /// The input is domain-separated and includes the exact network id, the hash of canonical Norito
 /// signed-transaction bytes, the salt, and the reveal deadline height.
+///
+/// This is the signer's form. A verifier, which may run inside a bounded
+/// encode-work scope, uses [`try_compute_sealed_transaction_commitment`].
+///
+/// # Panics
+///
+/// Where [`try_compute_sealed_transaction_commitment`] returns an error.
 #[must_use]
 pub fn compute_sealed_transaction_commitment(
     network_id: &NetworkId,
@@ -2403,11 +2462,31 @@ pub fn compute_sealed_transaction_commitment(
     salt: [u8; 32],
     reveal_deadline_height: u64,
 ) -> Hash {
-    let tx_bytes = norito::encode_canonical(signed_transaction)
-        .expect("signed transaction must canonically encode to Norito");
+    try_compute_sealed_transaction_commitment(
+        network_id,
+        signed_transaction,
+        salt,
+        reveal_deadline_height,
+    )
+    .expect("a signer's sealed commitment inputs canonically encode")
+}
+/// [`compute_sealed_transaction_commitment`] without a panic when an input
+/// cannot be encoded.
+///
+/// # Errors
+///
+/// The [`EncodeRefusal`] of the first input that does not encode, classified
+/// while the caller's encode-work scope is live.
+pub fn try_compute_sealed_transaction_commitment(
+    network_id: &NetworkId,
+    signed_transaction: &SignedTransaction,
+    salt: [u8; 32],
+    reveal_deadline_height: u64,
+) -> Result<Hash, EncodeRefusal> {
+    let refused = |error: norito::Error| EncodeRefusal::classify(&error);
+    let tx_bytes = norito::encode_canonical(signed_transaction).map_err(refused)?;
     let tx_hash = Hash::new(tx_bytes);
-    let network_bytes =
-        norito::encode_canonical(network_id).expect("network id must canonically encode to Norito");
+    let network_bytes = norito::encode_canonical(network_id).map_err(refused)?;
     let mut bytes = Vec::with_capacity(
         SEALED_TRANSACTION_COMMITMENT_DOMAIN.len()
             + network_bytes.len()
@@ -2420,7 +2499,7 @@ pub fn compute_sealed_transaction_commitment(
     bytes.extend_from_slice(tx_hash.as_ref());
     bytes.extend_from_slice(&salt);
     bytes.extend_from_slice(&reveal_deadline_height.to_le_bytes());
-    Hash::new(bytes)
+    Ok(Hash::new(bytes))
 }
 impl SignedTransaction {
     /// Steps A and S for a multisig authority: `members` are the bound
@@ -2446,13 +2525,17 @@ impl SignedTransaction {
                     .map_err(witness_key_error_to_signature_error)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // Signers share a preimage. Defer encoding until a member needs verification.
-        let payload_hash = LazyCell::new(|| HashOf::new(&self.payload));
+        // Signers share a preimage, encoded once and only when a member needs
+        // verification.
+        let mut entries = bundle.signatures.iter().zip(&signers).peekable();
         let mut collected: u32 = 0;
-        for (entry, (signer, weight)) in bundle.signatures.iter().zip(&signers) {
-            verify_typed_signature_for_signer(&entry.signature, signer, &payload_hash)
-                .map_err(TransactionSignatureError::from)?;
-            collected = collected.saturating_add(u32::from(*weight));
+        if entries.peek().is_some() {
+            let payload_hash = signed_message_hash(&self.payload)?;
+            for (entry, (signer, weight)) in entries {
+                verify_typed_signature_for_signer(&entry.signature, signer, &payload_hash)
+                    .map_err(TransactionSignatureError::from)?;
+                collected = collected.saturating_add(u32::from(*weight));
+            }
         }
         if collected < u32::from(policy.threshold()) {
             return Err(TransactionSignatureError::InsufficientMultisigWeight {
@@ -3798,6 +3881,9 @@ mod anonymous_ballot_tests;
 #[cfg(test)]
 #[path = "signed/authorization_tests.rs"]
 mod authorization_tests;
+#[cfg(test)]
+#[path = "signed/encode_budget_tests.rs"]
+mod encode_budget_tests;
 #[cfg(all(test, feature = "fault_injection"))]
 #[path = "signed/fault_injection_tests.rs"]
 mod fault_injection_tests;

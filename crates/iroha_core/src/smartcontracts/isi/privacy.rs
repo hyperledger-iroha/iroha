@@ -1689,14 +1689,19 @@ fn pgc_attachment_error(
 ) -> Error {
     use crate::execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error};
     use crate::executor::attachment_custody::{CustodyError, pgc_bootstrap::BootstrapError};
+    // An absent implementation, or a signed message this node could not encode, is this
+    // node's unfinished work (`crate::tx::signature_deferral`).
+    if let BootstrapError::Custody(CustodyError::Signature(signature)) = &error
+        && let Some(deferral) = crate::tx::signature_deferral(signature)
+    {
+        return state
+            .attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(deferral.into()));
+    }
     let attempt = match error {
         BootstrapError::Root(original) => return pgc_account_root_error(state, original),
         BootstrapError::Custody(CustodyError::Declaration(
             iroha_data_model::transaction::signed_attachments::SignedAttachmentErrorV1::LocalResource(original),
         )) => ExecutionAttemptError::Deferred(original.into()),
-        BootstrapError::Custody(CustodyError::Signature(
-            iroha_data_model::transaction::signed::TransactionSignatureError::UnsupportedImplementation(original),
-        )) => ExecutionAttemptError::Deferred(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into()),
         // The witness diagnostic is not committed: the refusal carries fixed text.
         BootstrapError::Custody(CustodyError::Signature(
             iroha_data_model::transaction::signed::TransactionSignatureError::MalformedAuthorityWitness(_),
@@ -9724,6 +9729,45 @@ mod tests {
             "intrinsic invalidity is not a local retry"
         );
         assert_empty_and_unbudgeted(&retry);
+    }
+    /// A bootstrap custody signature whose message this node could not encode defers; one
+    /// with no canonical encoding is refused (`specs/account_id_commitment.md` section 9.4,
+    /// B5).
+    #[test]
+    fn pgc_custody_message_encode_refusal_defers_unless_it_has_no_canonical_encoding() {
+        use crate::executor::attachment_custody::{CustodyError, pgc_bootstrap::BootstrapError};
+        use iroha_data_model::transaction::signed::{EncodeRefusal, TransactionSignatureError};
+        let unencoded = |refusal| {
+            BootstrapError::Custody(CustodyError::Signature(
+                TransactionSignatureError::MessageUnencoded(refusal),
+            ))
+        };
+        let (state, _source) = executor_pgc_state_and_source();
+        let mut block = state.block(governance_execution_header(&state));
+        for (refusal, deferral) in [
+            (
+                EncodeRefusal::Allocation,
+                ivm::error::ExecutionDeferral::AllocationUnavailable,
+            ),
+            (
+                EncodeRefusal::EncodeWork,
+                ivm::error::ExecutionDeferral::ActiveMemoryCapacity,
+            ),
+        ] {
+            let mut tx = block.transaction();
+            let _error = pgc_attachment_error(&mut tx, unencoded(refusal));
+            let retained = tx
+                .take_execution_deferral()
+                .expect("the local refusal reaches its retry owner");
+            assert_eq!(retained.reason(), deferral, "{refusal:?}");
+            assert_empty_and_unbudgeted(&tx);
+        }
+        let mut tx = block.transaction();
+        let _error = pgc_attachment_error(&mut tx, unencoded(EncodeRefusal::NoCanonicalEncoding));
+        assert!(
+            !tx.is_execution_deferred(),
+            "a message with no canonical encoding is refused on every node"
+        );
     }
     #[test]
     fn pgc_native_read_projection_keeps_original_retry_and_intrinsic_rejection() {

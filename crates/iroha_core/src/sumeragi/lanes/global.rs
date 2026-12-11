@@ -180,20 +180,17 @@ impl StatelessChecks {
 
 /// Lane certification's verdict on a transaction's own signature checks (steps W1 to W4, the
 /// bundle checks and S). Step A's local half: a referenced key this build does not implement
-/// is a local deferral, as at merge, never a rejection another build would not make. Merge
-/// applies the committed limits and algorithm policy (`specs/sumeragi_lanes.md`).
+/// is a local deferral, as at merge, never a rejection another build would not make; so is a
+/// signed message this node could not encode (`crate::tx::signature_deferral`). Merge applies
+/// the committed limits and algorithm policy (`specs/sumeragi_lanes.md`).
 fn intrinsic_signature_verdict(
     result: Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
 ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
-    result.map_err(|error| {
-        match error {
-        iroha_data_model::transaction::signed::TransactionSignatureError::UnsupportedImplementation(
-            original,
-        ) => crate::execution_attempt::ExecutionAttemptError::Deferred(
-            ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
-        ),
-        error => crate::execution_attempt::ExecutionAttemptError::Rejected(error.to_string()),
-    }
+    result.map_err(|error| match crate::tx::signature_deferral(&error) {
+        Some(deferral) => {
+            crate::execution_attempt::ExecutionAttemptError::Deferred(deferral.into())
+        }
+        None => crate::execution_attempt::ExecutionAttemptError::Rejected(error.to_string()),
     })
 }
 
@@ -405,6 +402,28 @@ mod tests {
             Err(ExecutionAttemptError::Deferred(_))
         ));
         assert!(intrinsic_signature_verdict(Ok(())).is_ok());
+        // A signed message this node could not encode defers as well; one with no canonical
+        // encoding is refused on every node (B5).
+        use iroha_data_model::transaction::signed::EncodeRefusal;
+        for (refusal, local) in [
+            (EncodeRefusal::Allocation, true),
+            (EncodeRefusal::EncodeWork, true),
+            (EncodeRefusal::NoCanonicalEncoding, false),
+        ] {
+            let verdict = intrinsic_signature_verdict(Err(
+                TransactionSignatureError::MessageUnencoded(refusal),
+            ));
+            assert_eq!(
+                matches!(verdict, Err(ExecutionAttemptError::Deferred(_))),
+                local,
+                "{refusal:?}"
+            );
+            assert_eq!(
+                matches!(verdict, Err(ExecutionAttemptError::Rejected(_))),
+                !local,
+                "{refusal:?}"
+            );
+        }
         // The forgery input of `specs/account_id_commitment.md` section 4 as a lane entry: the
         // victim's payload with another key's witness and that key's valid signature.
         let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(

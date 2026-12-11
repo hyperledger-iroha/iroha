@@ -1370,4 +1370,36 @@ mod committed_crypto_policy_admission {
             assert!(response.headers().get("x-iroha-reject-code").is_none());
         }
     }
+
+    #[test]
+    fn an_unencoded_signed_message_is_a_retryable_local_refusal() {
+        // Core refuses step S as `MessageUnencoded` when this node could not encode the signed
+        // message (an allocation or encode-work refusal, B5): a local resource refusal, never a
+        // verdict on the transaction. Built directly or converted, Torii defers it (503,
+        // retryable) and sends no reject code.
+        for expected in [
+            ivm::error::ExecutionDeferral::AllocationUnavailable,
+            ivm::error::ExecutionDeferral::ActiveMemoryCapacity,
+        ] {
+            for direct in [false, true] {
+                let failure = AcceptTransactionFail::MessageUnencoded(expected);
+                let error = if direct {
+                    Error::AcceptTransaction(failure)
+                } else {
+                    Error::from(failure)
+                };
+                assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+                let Error::TransactionAdmissionDeferred(original) =
+                    error.classify_transaction_admission()
+                else {
+                    panic!("an unencoded signed message is unfinished local admission");
+                };
+                assert_eq!(original.reason(), expected);
+                let response = Error::TransactionAdmissionDeferred(original).into_response();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+                assert!(response.headers().get("x-iroha-reject-code").is_none());
+            }
+        }
+    }
 }

@@ -45538,14 +45538,16 @@ impl Error {
         match self {
             Query(e) => Self::query_status_code(e),
             NativeEvidenceDecode(_) => StatusCode::TOO_MANY_REQUESTS,
-            // Local refusals (an unfinished codec or length count, an absent implementation)
-            // are retryable and never a verdict on the transaction.
+            // Local refusals (an unfinished codec or length count, a signed message this node
+            // could not encode, an absent implementation) are retryable and never a verdict on
+            // the transaction.
             AcceptTransaction(error)
                 if error.local_refusal().is_some()
                     || matches!(
                         error,
                         AcceptTransactionFail::CryptoImplementationUnavailable(_)
                             | AcceptTransactionFail::LengthUnmeasured(_)
+                            | AcceptTransactionFail::MessageUnencoded(_)
                     ) =>
             {
                 StatusCode::SERVICE_UNAVAILABLE

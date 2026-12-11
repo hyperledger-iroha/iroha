@@ -15,7 +15,8 @@ use iroha_data_model::{
     isi::instruction_wire_id,
     transaction::{
         Executable, ExecutableBatchItem, FeePaymentIntent, SignedTransaction, TransactionBuilder,
-        TransactionDomain, TransactionPayload, signed::TransactionSignatureError,
+        TransactionDomain, TransactionPayload,
+        signed::{EncodeRefusal, TransactionSignatureError},
     },
 };
 use iroha_version::codec::DecodeVersioned as _;
@@ -441,6 +442,9 @@ pub enum SignatureFailureCode {
     /// The authority witness breaks its structure rules, or a key the
     /// transaction uses does not decode.
     MalformedAuthorityWitness,
+    /// The signed message has no canonical encoding, so no signature over it
+    /// can verify.
+    SignedMessageUnencoded,
 }
 
 impl SignatureFailureCode {
@@ -464,6 +468,7 @@ impl SignatureFailureCode {
             Self::ProtocolAuthority => "protocol_authority",
             Self::AuthorityWitnessMismatch => "authority_witness_mismatch",
             Self::MalformedAuthorityWitness => "malformed_authority_witness",
+            Self::SignedMessageUnencoded => "signed_message_unencoded",
         }
     }
 }
@@ -477,6 +482,9 @@ pub enum SignatureVerification {
     Valid,
     /// Verification could not run; the exact known algorithm and operation are retained.
     UnsupportedImplementation(iroha_crypto::UnsupportedImplementation),
+    /// Verification could not run because this node could not encode the signed message
+    /// (a local allocation or encode-work refusal); it says nothing about the transaction.
+    LocalRefusal(EncodeRefusal),
     /// Verification failed with a stable, non-secret reason code.
     Invalid {
         /// Closed failure code; raw cryptographic diagnostics are not echoed.
@@ -494,7 +502,7 @@ impl SignatureVerification {
             Ok(()) => Self::Valid,
             Err(error) => match signature_error_code(&error) {
                 Ok(code) => Self::Invalid { code },
-                Err(original) => Self::UnsupportedImplementation(original),
+                Err(unavailable) => unavailable,
             },
         }
     }
@@ -508,6 +516,11 @@ impl SignatureVerification {
                 "unavailable",
                 Value::Null,
                 Value::String("unsupported_implementation".to_owned()),
+            ),
+            Self::LocalRefusal(_) => (
+                "unavailable",
+                Value::Null,
+                Value::String("local_resource_unavailable".to_owned()),
             ),
             Self::Invalid { code } => (
                 "invalid",
@@ -718,11 +731,23 @@ const fn fee_payment_kind(intent: &FeePaymentIntent) -> &'static str {
     }
 }
 
+/// The closed code of a completed signature refusal, or the unavailable outcome
+/// of a verification this node could not run.
 fn signature_error_code(
     error: &TransactionSignatureError,
-) -> Result<SignatureFailureCode, iroha_crypto::UnsupportedImplementation> {
+) -> Result<SignatureFailureCode, SignatureVerification> {
     Ok(match error {
-        TransactionSignatureError::UnsupportedImplementation(original) => return Err(*original),
+        TransactionSignatureError::UnsupportedImplementation(original) => {
+            return Err(SignatureVerification::UnsupportedImplementation(*original));
+        }
+        // A local refusal is this node's, never a verdict on the transaction
+        // (`EncodeRefusal::is_local`); only a value with no canonical encoding is.
+        TransactionSignatureError::MessageUnencoded(refusal) if refusal.is_local() => {
+            return Err(SignatureVerification::LocalRefusal(*refusal));
+        }
+        TransactionSignatureError::MessageUnencoded(_) => {
+            SignatureFailureCode::SignedMessageUnencoded
+        }
         TransactionSignatureError::UnsupportedMultisigAuthority => {
             SignatureFailureCode::UnsupportedMultisigAuthority
         }
@@ -1050,6 +1075,10 @@ mod tests {
                 TransactionSignatureError::AuthorityPolicyMismatch,
                 "authority_witness_mismatch",
             ),
+            (
+                TransactionSignatureError::MessageUnencoded(EncodeRefusal::NoCanonicalEncoding),
+                "signed_message_unencoded",
+            ),
         ];
 
         for (error, expected_code) in cases {
@@ -1182,6 +1211,34 @@ fn unavailable_signature_inspection_is_neither_valid_nor_invalid() {
 
 #[cfg(test)]
 #[test]
+fn a_local_encode_refusal_is_unavailable_not_invalid() {
+    for refusal in [EncodeRefusal::Allocation, EncodeRefusal::EncodeWork] {
+        let outcome = SignatureVerification::from_verification_result(Err(
+            TransactionSignatureError::MessageUnencoded(refusal),
+        ));
+        assert_eq!(outcome, SignatureVerification::LocalRefusal(refusal));
+        let value = outcome.to_mcp_value();
+        assert_eq!(value["status"], Value::String("unavailable".into()));
+        assert_eq!(value["valid"], Value::Null);
+        assert_eq!(
+            value["failure_code"],
+            Value::String("local_resource_unavailable".into())
+        );
+        assert!(value.get("algorithm").is_none());
+        assert!(value.get("operation").is_none());
+    }
+    assert_eq!(
+        SignatureVerification::from_verification_result(Err(
+            TransactionSignatureError::MessageUnencoded(EncodeRefusal::NoCanonicalEncoding)
+        )),
+        SignatureVerification::Invalid {
+            code: SignatureFailureCode::SignedMessageUnencoded
+        }
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn signature_failure_codes_preserve_closed_wire_names() {
     for (code, expected) in [
         (
@@ -1248,6 +1305,10 @@ fn signature_failure_codes_preserve_closed_wire_names() {
         (
             SignatureFailureCode::MalformedAuthorityWitness,
             "malformed_authority_witness",
+        ),
+        (
+            SignatureFailureCode::SignedMessageUnencoded,
+            "signed_message_unencoded",
         ),
     ] {
         assert_eq!(code.as_str(), expected);

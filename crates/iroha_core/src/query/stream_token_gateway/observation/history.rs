@@ -549,7 +549,17 @@ fn exact_source(
         {
             return Err(Error::Execution.into());
         }
-        signed.verify_signature().map_err(|_| Error::Execution)?;
+        // This node's own refusal (an absent implementation, or a signed message it could not
+        // encode) defers; only a completed refusal is the source's
+        // (`specs/account_id_commitment.md` section 9.4, B5).
+        signed
+            .verify_signature()
+            .map_err(|error| match crate::tx::signature_deferral(&error) {
+                Some(deferral) => {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(deferral.into())
+                }
+                None => Error::Execution.into(),
+            })?;
         let Executable::Instructions(items) = signed.instructions() else {
             return Err(Error::Execution.into());
         };
