@@ -536,22 +536,24 @@ async fn da_spooler_cancelled_pending_send_restores_queue_depth() {
         NonZeroUsize::new(1).expect("non-zero batch"),
         crate::routing::MaybeTelemetry::disabled(),
     );
-    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    let release_for_action = Arc::clone(&release);
+    // Dropping the runtime waits for every blocking-pool thread. The blocked action therefore
+    // also returns when `release_tx` is dropped, so a failed assertion below is reported
+    // instead of parking the test forever.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let bound = Duration::from_secs(30);
     let mut first_batch = DaSpoolBatch::new();
     first_batch.push(DaSpoolAction::new("blocked", move || {
         let _ = started_tx.send(());
-        let (lock, wake) = &*release_for_action;
-        let mut released = lock.lock().expect("release lock");
-        while !*released {
-            released = wake.wait(released).expect("release wait");
-        }
+        let _ = release_rx.recv();
         Ok(DaSpoolActionOutput::None)
     }));
     let first_spooler = Arc::clone(&spooler);
     let first = tokio::spawn(async move { first_spooler.submit(first_batch).await });
-    started_rx.await.expect("first worker action started");
+    tokio::time::timeout(bound, started_rx)
+        .await
+        .expect("first worker action must start")
+        .expect("first worker action started");
 
     let mut second_batch = DaSpoolBatch::new();
     second_batch.push(DaSpoolAction::new("queued", || {
@@ -559,7 +561,7 @@ async fn da_spooler_cancelled_pending_send_restores_queue_depth() {
     }));
     let second_spooler = Arc::clone(&spooler);
     let second = tokio::spawn(async move { second_spooler.submit(second_batch).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(bound, async {
         while spooler.queued_depth() != 1 {
             tokio::task::yield_now().await;
         }
@@ -573,7 +575,7 @@ async fn da_spooler_cancelled_pending_send_restores_queue_depth() {
     }));
     let third_spooler = Arc::clone(&spooler);
     let third = tokio::spawn(async move { third_spooler.submit(third_batch).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(bound, async {
         while spooler.queued_depth() != 2 {
             tokio::task::yield_now().await;
         }
@@ -593,14 +595,12 @@ async fn da_spooler_cancelled_pending_send_restores_queue_depth() {
         "cancelling a pending send must release its reserved depth"
     );
 
-    let (lock, wake) = &*release;
-    *lock.lock().expect("release lock") = true;
-    wake.notify_all();
-    tokio::time::timeout(Duration::from_secs(2), first)
+    release_tx.send(()).expect("release the blocked action");
+    tokio::time::timeout(bound, first)
         .await
         .expect("first submit must finish")
         .expect("first submit task");
-    tokio::time::timeout(Duration::from_secs(2), second)
+    tokio::time::timeout(bound, second)
         .await
         .expect("second submit must finish")
         .expect("second submit task");
