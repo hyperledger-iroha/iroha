@@ -35,6 +35,10 @@ http = []
 transparent_api = ["iroha_data_model_derive/transparent_api", "iroha_model_base/transparent_api"]
 # Enable fault injection to simulate malicious data tampering during testing.
 fault_injection = []
+# Expose `transaction::signed::identity_probe`, the test probe that counts the identity
+# hashing of watched authorities' signed transactions. Test crates enable it only through
+# dev-dependency edges; without it the identity entry points carry no counter.
+identity-probe = []
 trybuild-tests = ["dep:trybuild"]
 bench = []
 pqc = ["iroha_crypto/pqc", "sorafs_manifest/pqc"]

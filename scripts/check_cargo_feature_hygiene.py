@@ -439,6 +439,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
         "bench",
         "dev-tools",
         "fault_injection",
+        "identity-probe",
         "mutation-testing",
         "test-fixtures",
         "trybuild-tests",

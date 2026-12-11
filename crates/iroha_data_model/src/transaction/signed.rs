@@ -1,5 +1,7 @@
 //! Transaction structures and related implementations.
 pub use self::model::*;
+#[cfg(any(test, feature = "identity-probe"))]
+pub mod identity_probe;
 mod ivm_proved_intent;
 mod ordered_intent;
 /// Exact original-pool allocation custody for closed native pin/outbox transaction graphs.
@@ -1992,7 +1994,9 @@ impl SignedTransaction {
     /// create a second identity for the same authorized action.
     #[inline]
     pub fn hash(&self) -> HashOf<Self> {
-        let entry_hash = self.hash_as_entrypoint();
+        #[cfg(any(test, feature = "identity-probe"))]
+        identity_probe::note_call(self);
+        let entry_hash = self.expect_entrypoint_hash();
         HashOf::from_untyped_unchecked(Hash::from(entry_hash))
     }
     /// Hash for this external transaction as `TransactionEntrypoint`.
@@ -2000,7 +2004,13 @@ impl SignedTransaction {
     /// This matches the canonical transaction hash returned by [`Self::hash`].
     #[inline]
     pub fn hash_as_entrypoint(&self) -> HashOf<TransactionEntrypoint> {
-        self.try_hash_as_entrypoint()
+        #[cfg(any(test, feature = "identity-probe"))]
+        identity_probe::note_call(self);
+        self.expect_entrypoint_hash()
+    }
+    #[inline]
+    fn expect_entrypoint_hash(&self) -> HashOf<TransactionEntrypoint> {
+        self.memoized_entrypoint_hash()
             .expect("external transaction hash encoding should not fail")
     }
     /// Hash the original external intent without erasing a serializer or allocation refusal.
@@ -2010,6 +2020,12 @@ impl SignedTransaction {
     /// # Errors
     /// Returns the original codec failure without producing a partial transaction identity.
     pub fn try_hash_as_entrypoint(&self) -> Result<HashOf<TransactionEntrypoint>, norito::Error> {
+        #[cfg(any(test, feature = "identity-probe"))]
+        identity_probe::note_call(self);
+        self.memoized_entrypoint_hash()
+    }
+    #[inline]
+    fn memoized_entrypoint_hash(&self) -> Result<HashOf<TransactionEntrypoint>, norito::Error> {
         self.entrypoint_hash
             .get_or_try_compute(|| self.compute_entrypoint_hash())
     }
@@ -2025,6 +2041,8 @@ impl SignedTransaction {
     pub fn prepare_entrypoint_identity(
         &self,
     ) -> Result<PreparedEntrypointIdentity<'_>, norito::Error> {
+        #[cfg(any(test, feature = "identity-probe"))]
+        identity_probe::note_call(self);
         let hash = match self.entrypoint_hash.0.get() {
             Some(hash) => *hash,
             None => self.compute_entrypoint_hash()?,
@@ -2035,6 +2053,8 @@ impl SignedTransaction {
         })
     }
     fn compute_entrypoint_hash(&self) -> Result<HashOf<TransactionEntrypoint>, norito::Error> {
+        #[cfg(any(test, feature = "identity-probe"))]
+        identity_probe::note_computation(self);
         let entry_hash = HashOf::try_new(&ExternalEntrypointRef(self.payload()))?;
         Ok(HashOf::from_untyped_unchecked(Hash::from(entry_hash)))
     }
@@ -2071,6 +2091,11 @@ impl SignedTransaction {
     /// # Errors
     /// Returns the original codec failure without producing a partial identity.
     pub fn canonical_identities(&self) -> Result<SignedTransactionIdentities<'_>, norito::Error> {
+        #[cfg(any(test, feature = "identity-probe"))]
+        {
+            identity_probe::note_call(self);
+            identity_probe::note_computation(self);
+        }
         let mut payload = Vec::new();
         norito::codec::encode_adaptive_into(&self.payload, &mut payload)?;
         let mut signature = Vec::new();
