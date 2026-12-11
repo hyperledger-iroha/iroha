@@ -49,7 +49,9 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "parallel-stage1-rayon",
         ),
         "columnar": (),
-        "compression": (),
+        # Indexed signed-wire archives (`wire_archive`, compiled only with
+        # `compression`) train dictionaries through zstd's ZDICT API (#5691).
+        "compression": ("zstd/zdict_builder",),
         "crc-key-hash": (),
         "gpu-compression": ("compression", "dep:gpuzstd_metal"),
         "json": (),
@@ -91,7 +93,8 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         "node-crypto": ("application", "consensus", "gost", "sm", "rayon"),
         # The batch API uses wire suites in every build. Only PQC builds enable the backend.
         "pqc": ("soranet_pq/pqc", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"),
-        "rand": (),
+        # Random key generation includes the backend of the default ML-DSA-65 signer.
+        "rand": ("pqc",),
         "rayon": ("dep:rayon",),
         "sm": (
             "sm-ccm",
@@ -231,7 +234,10 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         "default": ("tls-rustls-native-roots", "gost", "sm"),
         "gost": ("iroha_crypto/gost", "iroha_data_model/gost"),
         "sm": ("iroha_crypto/sm", "iroha_data_model/sm"),
+        # The direct rustls edge applies the workspace post-quantum key-exchange
+        # preference to reqwest's TLS client.
         "tls-rustls-native-roots": (
+            "dep:rustls",
             "reqwest/rustls",
             "tokio-tungstenite/rustls-tls-native-roots",
             "tungstenite/rustls-tls-native-roots",
@@ -260,6 +266,8 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "dep:time",
             "dep:tokio",
             "dep:tokio-tungstenite",
+            # The workspace post-quantum key-exchange preference for the collector's TLS.
+            "dep:rustls",
             "dep:url",
             "tokio/fs",
             "tokio/io-util",
