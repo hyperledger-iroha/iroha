@@ -750,7 +750,7 @@ Notes:
   placement (no key of a disallowed algorithm is parsed). Series step 1 lands
   the part the witness touches (no key decode, signature verification, use of
   cached evidence or allocation proportional to the witness before L and A),
-  and unit 1b, directly after it, moves the rest behind L and A: identity
+  and unit 1b, before series step 2, moves the rest behind L and A: identity
   framing and hashes, metadata JSON depth parsing and the evidence lookup,
   which precede L on Torii decode and on shared, gossip and block preparation
   as they do at the base commit (section 9.4; open item 32).
@@ -2439,7 +2439,7 @@ more reds are expected there:
 | `fixtures/norito_rpc/transaction_fixtures.dense.json` (`signed_base64`) | `connect_norito_bridge` `transaction_layout/tests.rs` `every_dense_fixture_decodes_typed_reencodes_hashes_and_signs` and `archives_refuse_truncation_suffixes_unknown_selectors_and_keep_the_caller_layout`. Not run at step 1: `iroha_js_host` and `iroha_python_rs` `transaction_codec/tests.rs`; the JS, Python, Kotlin, Swift and C# SDK tests | series step 1 | `norito_codegen_exporter`, which writes it with the manifest (section 11, item 10) |
 | `fixtures/norito_rpc/iroha_compact_hash_vector.properties` (a signed `transfer_asset` transaction and its compact hash) | `iroha_data_model/src/transaction/signed_norito_rpc_fixture_tests.rs` `compact_external_entrypoint_golden_matches_native_hash_and_rejects_alias_encodings`; the six Torii tests in `mcp/transaction_artifacts.rs` that decode its transaction (`prepare_returns_exact_padded_external_signing_artifact`, `payload_inspection_roundtrips_without_an_authorization_proof`, `signed_inspection_verifies_fixture_and_returns_canonical_identities`, `signed_inspection_reports_invalid_signature_without_echoing_diagnostics`, `prepare_and_inspect_reject_wrong_network_and_noncanonical_tails`, `structural_summary_caps_wire_ids_and_omits_instruction_content`) | series step 1 | `norito_codegen_exporter`, as the manifest row |
 | `fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64` | `iroha_data_model` `privacy/tests/protocol_and_proofs.rs` `exact12_checked_in_fixture_bundle_is_canonical_and_current`; the ten `connect_norito_bridge` `zk_x509_transaction_ffi::tests` that load it through `fixture()`. Not run at step 1: `iroha_python_rs` `privacy_x509_transaction.rs`; the JS, Python, Kotlin (with its Java-source consumer), Swift and C# SDK tests | series step 1 | `privacy_exact12_fixtures` (`iroha_data_model/src/bin/privacy_exact12_fixtures.rs`), which writes it with the other four Exact12 files (section 11, item 10) |
-| `fixtures/prepared_transactions/prepared_transaction_signature_v1.json` (`signed_transaction_wire_hex`) | the seven `iroha` `client::tests` that verify a prepared onboarding or faucet operation; `iroha_torii` `routing.rs` `prepared_transaction_signature_fixture_is_current` (red in the Torii lane's later library run, green at base). Not run at step 1: `iroha_js_host` `settlement_lifecycle.rs`; `iroha_cli` `taira.rs` and `taira_public_reset_host.rs`; `iroha_wallet` `onboarding_tests.rs`; the Python, JS, Kotlin, Java, Swift and C# SDK tests | series step 1 | Torii's `print_prepared_transaction_signature_fixture`, in the same module (section 11, item 10) |
+| `fixtures/prepared_transactions/prepared_transaction_signature_v1.json` (`signed_transaction_wire_hex`) | the seven `iroha` `client::tests` that verify a prepared onboarding or faucet operation; `iroha_torii` `routing.rs` `prepared_transaction_signature_fixture_is_current` (red in the Torii lane's later library run, green at base); the ten `iroha_cli` `taira::tests::prepared_*` tests (the CLI library passes 2662 of 2662 at base). Not run at step 1: `iroha_js_host` `settlement_lifecycle.rs`; `iroha_wallet` `onboarding_tests.rs`; the Python, JS, Kotlin, Java, Swift and C# SDK tests. `iroha_cli` `taira_public_reset_host.rs` ran, but its tests stop earlier in the sandbox, on the custody of `/private/tmp`, so it is unmeasured | series step 1 | Torii's `print_prepared_transaction_signature_fixture`, in the same module (section 11, item 10) |
 | `fixtures/zk/signed_attachments_v1/vectors.json` | `iroha_data_model` `transaction/signed/ordered_intent_tests.rs` `tracked_signed_attachment_vectors_are_the_current_generator_output`. Not run at step 1: `iroha_js_host` `transaction_attachment_context/tests.rs`; the JS and Kotlin SDK tests | series step 1 | the ignored `capture_signed_attachment_vectors` in the same file, which writes to `IROHA_CAPTURE_SIGNED_ATTACHMENT_VECTORS_DIR` |
 | `fixtures/sumeragi/native-finality/genesis-checkpoint.nrt` and `height-2-checkpoint.nrt`, with the identity and artifact entries of `capture.json` | `iroha_data_model` `sumeragi_finality/test_fixtures.rs` `tracked_native_checkpoint_fixtures_are_the_current_exporter_output`. Not run at step 1: `sorafs_orchestrator` `tests/sorafs_cli.rs`; `integration_tests` `sccp_lanes` (compiled only) | series step 1 | the ignored `capture_native_checkpoint_fixtures` in the same file, which prints both frames as hex |
 | `fixtures/sumeragi/native-finality/c10-mixed/` (six `.nrt` files; its README names the wire identity `6dd75f60…`) | `iroha_data_model` `sumeragi_finality/compact/inclusion/tests.rs` `certified_c10_and_ordinary_payments_keep_independent_input_and_output_coordinates`. Not run at step 1: `iroha_python_rs` `ironwood_payment.rs` and `lib.rs` | series step 1 | none: the test computes each file's bytes and compares them, and no capture writes them |
@@ -2448,11 +2448,11 @@ more reds are expected there:
 | `iroha_data_model/tests/fixtures/query_generic_full_identity_frames.json` and its SHA-256 in `query_generic_identity_frames.md` | `query/generic_identity_tests.rs` `complete_query_frames_match_current_canonical_fixtures` | series step 1 | the ignored `capture_query_identity_frames_for_first_release_migration` in the same file |
 | `iroha_data_model/tests/fixtures/model_concrete_identity_frames.json` and `block_message_send_identity_frame.json`, with their SHA-256 in `model_concrete_identity_frames.md` | `concrete_identity_tests.rs` with `--features http`: `concrete_identity_frames_match_capture`, `concrete_stream_block_header_and_signature_match_capture` and `block_message_send_identity_projection_matches_capture` | series step 1 | the ignored `capture_current_concrete_identity_frames` (`--features http`), which prints both |
 | `fixtures/core/first_release_history/` (its block frames hold `SignedTransaction`), with the manifest's `history_sha256` | `iroha_core` `sumeragi/node/tests/history_cutover_tests.rs` `pinned_history_of_an_earlier_build_replays_to_its_pinned_state`; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire`. Not run at step 1: `iroha_data_model/examples/block_archive.rs` `verifies_historical_records_and_rejects_gaps` (needs `--examples` and `norito/compression`) | series step 1 | the ignored `capture_pinned_first_release_history` in the same file; the regeneration commit records the new `history_sha256` (the section 9.1 declaration) |
-| The release wire identity, `release_identity::wire_schema_hash`, pinned as `6dd75f60…` | `iroha_core` `snapshot/byte_accounting_tests.rs` `snapshot_accounting_keeps_release_wire_and_abi_pins` and `state/trigger_lifecycle_tests.rs` `lifecycle_compact_wire_identity_and_unchanged_ivm_abi` | already red at HEAD, independently of this cutover (it computes `20f46b…`); series step 1 moves it again (`db734b…`) | none: both tests print the computed value, which is re-pinned by hand in step 5's compile phase (section 9.4) and again in phase 4 |
+| The release wire identity, `release_identity::wire_schema_hash`, pinned as `6dd75f60…` | `iroha_core` `snapshot/byte_accounting_tests.rs` `snapshot_accounting_keeps_release_wire_and_abi_pins` and `state/trigger_lifecycle_tests.rs` `lifecycle_compact_wire_identity_and_unchanged_ivm_abi` | already red at HEAD, independently of this cutover (it computes `20f46b…`); series step 1 moves it again (`db734b…`), and series step 2 again (block roots contain `SealedCommitment` entrypoints) | none: both tests print the computed value, which is re-pinned by hand in step 5's compile phase (section 9.4) and again in phase 4 |
 | `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` (historical signed bytes, never rewritten) | `iroha_core` `state/world_state_accumulator_tests.rs` `retired_schema_genesis_does_not_bind_the_current_empty_world`, which now fails at decode, before the property it tests; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire` | series step 1 | none: the bytes are history and are not regenerated. Phase 4 resolves the readers (open item 34; provisional ruling: delete the test) |
-| `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1 | `kagami advanced schema` |
-| `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` | `tests/manual_frame_identity/query_time.rs` | series step 2 | the ignored `capture_current_query_and_time_identity_frames` |
-| `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs` | series step 2 | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
+| `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1; series step 2 moves it again (`SignedQuery` and `SignedSealedTransactionCommitment` gain a field) | `kagami advanced schema` |
+| `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` (which no test checks) | `tests/manual_frame_identity/query_time.rs` `public_query_and_time_frames_match_capture` | series step 2 | the ignored `capture_current_query_and_time_identity_frames` |
+| `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs`, its only checker, which compares it with C#'s own codec | series step 6 (the C# codec change); the file is stale from series step 2, which no test detects | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
 | `iroha_data_model/tests/fixtures/instruction_record_generated_identity_frames.json`, first its `SubmitOracleObservation` and `OpenVpnLeaseEscrow` rows (later section 6.2 objects and the flip change more), and its SHA-256 in the fixture's `.md` | `iroha_data_model/src/isi/generated_record_identity_tests.rs`, which pins the SHA-256 and decodes every captured frame in the per-record tests | series step 3 | the ignored `print_native_record_capture_v1` (`isi/generated_record_inventory.rs`), through `native_capture::print_all`, which first needs `current_constructors()` entries for both records |
 | `fixtures/kagemusha/wallet_enrollment_worker_exchange_v1.json` (the E5 account signatures and `request_sha256`, which the account key changes); `fixtures/kagemusha/wallet_v1_vectors.json` stays green until the flip | `iroha_core_zk` `kagemusha_wallet_enrollment_v1/issuer_worker_protocol_tests.rs` `private_prepared_exchange_shared_vectors_match_native_packets` | series step 3 | the ignored `regenerate_private_prepared_exchange_shared_vectors` in the same file |
 | `specs/runtime_baseline_instruction_layouts.tsv`, row `iroha.instruction.v1::sorafs::MutateSorafsStreamTokenGateway` (the gateway policy's maps, section 6.2); the flip changes every row whose layout contains `AccountId` | `iroha_data_model` `isi/registry.rs` `baseline_instruction_layouts_stay_frozen` | series step 3 | the ignored `print_baseline_instruction_layouts` in the same module, which prints to stdout (section 9.2 inventory) |
@@ -3207,8 +3207,8 @@ The cutover lands in four phases.
    series is enforced before the flip. In order:
    1. the transaction witness and the admission order (sections 5.2 to 5.4;
       the fee basis gains its witness term at the flip, section 5.8),
-      followed directly by unit 1b, which moves the remaining preparation
-      behind L and A (below);
+      followed, before step 2, by unit 1b, which moves the remaining
+      preparation behind L and A (below);
    2. the query and sealed-commitment witnesses (sections 5.5 and 5.6);
    3. the object witnesses of section 6.2 and the KAGEMUSHA account key of
       section 6.5 (its objects and the originals digest), with the native
@@ -3235,9 +3235,10 @@ The cutover lands in four phases.
    checked accessor of section 4 (section 5.3, checked accessor on every fast
    path).
 
-   Unit 1b is its own commit, directly after series step 1 and before step 2
-   (the coordinator's provisional ruling, open item 32). It moves the work that
-   precedes L at the base commit behind L and A on every ingress:
+   Unit 1b is its own commit after series step 1 and before step 2; a
+   local-refusal unit may land between step 1 and it (the coordinator's
+   provisional ruling, open item 32). It moves the work that precedes L at
+   the base commit behind L and A on every ingress:
    - D1: preparation splits into framing with the counting length, which L
      needs, and identities (envelope, intent and payload hashes, the entrypoint
      frame, metadata JSON depths), computed lazily and readable only with proof
@@ -3271,9 +3272,14 @@ The cutover lands in four phases.
    each reporting the first error D2 chooses.
 
    The units that make local refusals defer (section 11, decided during
-   implementation on 2026-12-11) also stack after step 1, each its own
-   commit. None of them changes a witness rule. They and unit 1b land before
-   any network qualification (section 11).
+   implementation on 2026-12-11) are each their own commit and may land as
+   soon as each compiles after step 1, before or after unit 1b. None of them
+   changes a witness rule. What is fixed: unit 1b lands before step 2, and
+   unit 1b and every local-refusal unit land before any network
+   qualification (section 11). The encode-refusal unit (B5) and step 2 both
+   edit `transaction/signed.rs`, so B5 lands first and step 2 is prepared on
+   top of it; the crypto allocation unit (B1) touches no file of either
+   step.
 
    In series step 2, `SignedQuery::authority_key()` and
    `SignedSealedTransactionCommitment::authority_key()` bind the carried field
@@ -3801,8 +3807,8 @@ The coordinator's provisional rulings:
   accepted until it was shown to admit every key a KAGEMUSHA account can have
   (next list).
 - Series step 1, after Codex's round 3A review: the remainder of section 5.3's
-  preparation rule lands as unit 1b, directly after step 1, with D2. That is
-  open item 32, an owner decision this ruling only anticipates.
+  preparation rule lands as unit 1b, after step 1 and before step 2, with D2.
+  That is open item 32, an owner decision this ruling only anticipates.
 - Local refusals defer (units after step 1). Codex's round 3A review found
   defects that exist at the base commit `303b8e59ba` independently of the
   witness: its findings 1, 2, 3, 4 and 7, and the positive-override part of
@@ -3869,7 +3875,10 @@ The coordinator's provisional rulings:
   qualification), because two of them can change a block verdict: B2 (a
   node-local JSON parser refusal becomes a committed transaction-limit
   verdict) and B5 (panics under an exhausted encode budget in block
-  preparation).
+  preparation). A local-refusal unit may land as soon as it compiles after
+  step 1, also before unit 1b, which lands before step 2; B5 lands before
+  step 2 (the coordinator's provisional ruling; section 9.4 gives the
+  reason).
 - Series step 1, round 3B: the pre-commit review of the compiled step 1 was
   done by two independent Opus 5.5 reviewers, one for Torii, the daemon, the
   CLI and the clients and one for the Core and data-model delta, not by
@@ -3952,7 +3961,7 @@ list hold the evidence.
     bypasses neither witness binding nor bundle presence.
   - Options, with the risk Codex states for each: (a) inside step 1, which
     meets the written order at once but adds the reorder's review risk to the
-    witness cutover; (b) its own commit directly after step 1, which keeps the
+    witness cutover; (b) its own commit after step 1, which keeps the
     reorder reviewable on its own, at the risk that the interim deviation from
     section 5.3 becomes permanent (step 1 must still refuse a foreign witness
     and a wrong bundle on every fast path); (c) narrow the section 5.3 bullet
@@ -3967,7 +3976,8 @@ list hold the evidence.
   - Recommended: (b) with D2, by Codex, which says step 1 may land first on
     this finding.
   - Provisional ruling (coordinator, for owner review): (b) with D2, as unit
-    1b directly after series step 1 (section 9.4). Under D2 a block with two
+    1b after series step 1 and before step 2, with local-refusal units free
+    to land in between (section 9.4). Under D2 a block with two
     faults can report the per-input refusal (for example the limit error)
     where it reported a block-level one (for example
     `DuplicateTransactions`); the verdict is unchanged.
