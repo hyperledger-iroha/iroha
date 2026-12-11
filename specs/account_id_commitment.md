@@ -234,22 +234,28 @@ headers, off-chain envelopes, SCCP codec 3, IVM pointer-ABI payloads) uses the
 50 bytes alone, with no count. The vectors of section 10 do not pin these frames
 yet (section 11 item 10).
 
-A `PublicKey` is framed differently. Its bare payload (`iroha_crypto`
-`PublicKeyCompact`) is a `ConstVec<u8>` of the algorithm tag followed by the key
-bytes, and `ConstVec` frames every element (`iroha_primitives` `const_vec.rs`,
-through `write_element_slice`). In the minor-0 layouts that is the 8-byte count,
-then each byte as `[len = 1][byte]`, whose prefix is `01` under `COMPACT_LEN`
-and 8 bytes under flags `0x00`; only the dense layout writes the bytes raw after
-a varint count. An Ed25519 key (tag `0x00`, 33 elements) therefore has a 74-byte
-default-layout payload, `21 00 00 00 00 00 00 00 01 00 01 d7 01 5a …` for V1's
-key, and a 114-byte complete frame (40 + 8 + 33 × 2) whose schema hash is
-`b6b01d0a3d2b9cfe06ff97af6ba0f622` (frame name `iroha_crypto::PublicKey`). The
-Connect approval preimage carries that complete frame as `account_public_key`
-(section 6.4). The Approve control frame and the oracle `Observation`'s
-`provider_key` (section 6.2) carry the payload as a record field, inside the
-field prefix (`4a` and the 74 bytes in the default layout). The witness's `key`
-(section 5.2) is a `Vec<u8>` and an `AccountId` a byte string, so both write
-their bytes raw after the count.
+A `PublicKey` is framed differently, and its bytes depend on the frame around
+it. Its bare payload (`iroha_crypto` `PublicKeyCompact`) is a `ConstVec<u8>` of
+the algorithm tag followed by the key bytes, and `ConstVec` frames every element
+in the layout of the enclosing frame (`iroha_primitives` `const_vec.rs`, through
+`write_element_slice`, which reads the active layout flags). In the minor-0
+layouts that is the 8-byte count, then each byte as `[len = 1][byte]`, whose
+prefix is `01` under `COMPACT_LEN` and `01 00 00 00 00 00 00 00` under flags
+`0x00`; only the dense layout writes the bytes raw after a varint count. An
+Ed25519 key (tag `0x00`, 33 elements) therefore has a 74-byte payload under
+`COMPACT_LEN` (8 + 33 × 2; `21 00 00 00 00 00 00 00 01 00 01 d7 01 5a …` for
+V1's key) and a 305-byte payload under flags `0x00` (8 + 33 × 9). The same key
+has different bytes in different carriers, and one Connect approval holds two of
+them:
+
+| Carrier | Layout | Key bytes |
+| --- | --- | --- |
+| Connect approval preimage, `account_public_key` (section 6.4) | `norito::encode_canonical`, which encodes under `COMPACT_LEN` whatever layout is active around it: the complete frame, the 40-byte header (flags `0x02`; schema hash `b6b01d0a3d2b9cfe06ff97af6ba0f622` of frame name `iroha_crypto::PublicKey`), then the payload | 114 for Ed25519 (40 + 74); 3,954 for ML-DSA-65 (40 + 8 + 1,953 × 2) |
+| Connect `Approve` control frame, `account_public_key` field (section 6.4) | Connect's zero-flag layout (`connect.rs`: `CONNECT_LAYOUT_FLAGS = 0`, `encode_field`): the control body writes the field's 8-byte little-endian length, then the bare payload with 8-byte element prefixes | for Ed25519, the field length `31 01 00 00 00 00 00 00`, then the 305-byte payload: `21 00 00 00 00 00 00 00`, then `01 00 00 00 00 00 00 00` and one key byte, 33 times |
+| Oracle `Observation`'s `provider_key` (section 6.2), its last record field | the layout that the frame carrying the observation declares; in the current layout a `SubmitOracleObservation` instruction is a complete frame of its own (`norito.md`, "Transaction Payload Layout"), so its header's flags decide | under `COMPACT_LEN`, the field prefix `4a`, then the 74-byte payload, which therefore ends the observation's encoding (the data-model test `observation_with_a_noncanonical_provider_key_does_not_decode`); under another layout, that layout's rules above |
+
+The witness's `key` (section 5.2) is a `Vec<u8>` and an `AccountId` a byte
+string, so both write their bytes raw after the count, in every layout.
 
 `Ord` on `AccountId` is lexicographic order of the ID bytes: single-key IDs sort
 before multisig IDs, which sort before protocol IDs.
@@ -1467,20 +1473,27 @@ later only together with that contract.
 ### 6.4 Iroha Connect
 
 `ConnectControlV1::Approve` (`iroha_torii_shared/src/connect.rs`) gains
-`account_public_key: PublicKey` immediately after `account_id`.
+`account_public_key: PublicKey` immediately after `account_id`. The control body
+writes it as it writes every Approve field: an 8-byte little-endian length, then
+the bare payload in Connect's zero-flag layout, with an 8-byte prefix before
+every element (section 2.3; 305 bytes for an Ed25519 key).
 `connect_sdk::build_approve_preimage` adds
 `push_tagged(b"account_public_key", <the key's canonical Norito frame>)`
 immediately after the `account_id` field, so the key is inside the signed
 preimage. The frame is `norito::encode_canonical(&account_public_key)`, the
-40-byte Norito header followed by the bare `PublicKey` payload, which frames
-every byte as an element (section 2.3; 114 bytes for an Ed25519 key). It is the
+40-byte Norito header followed by the bare payload with one-byte element
+prefixes (section 2.3; 114 bytes for an Ed25519 key). One approval thus carries
+the same key in two encodings: the preimage takes the canonical frame of the
+decoded key, never the control field's bytes, and an SDK that copies the field
+into the preimage produces a signature no verifier accepts. The frame is the
 same byte string the native bridge takes (below). `push_tagged` writes the tag's
 length as a little-endian `u16`, the tag, the value's length as a little-endian
 `u64` and the value. Verification (relay `connect.rs`, then
 `connect_sdk::verify_wallet_approval_signature`) checks, in order: the account
 literal parses and is single key; the key is canonical (it is decoded with the
 frame); the app key and the wallet ciphertext are valid; the `sig_wallet`
-algorithm equals the key's algorithm (`connect_wallet_signature_algorithm_mismatch`);
+algorithm equals the key's algorithm
+(`connect_wallet_signature_algorithm_mismatch`);
 `AccountId::new(account_public_key) == account`
 (`connect_wallet_account_key_mismatch`); the signature over the preimage
 (`connect_wallet_signature_invalid`). This is the code's order: both middle
@@ -1503,11 +1516,13 @@ right after `account_id`. The encoder
 `connect_norito_encode_control_mlkem768_approve_with_alg` refuses, before it
 produces a frame, a key frame that is not canonical (`-3`, its account-input
 code), a key that does not bind `account_id` and an `alg` that is not the key's
-algorithm (both `ERR_CONNECT_APPROVAL`, `-411`). The verifier keeps its own
+algorithm (both `ERR_CONNECT_APPROVAL`, `-411`), and writes the decoded key into
+the control body in Connect's zero-flag layout. The verifier keeps its own
 checks in the order above. `connect_norito_decode_control_approve_public_key`
-returns the key frame of an Approve frame: `-1` for a null input, `-2` for a
-frame that does not decode, `-3` for an allocation failure and `-4` for a frame
-that is not Approve. No code number is new.
+returns the key of an Approve frame as its canonical frame, re-encoded from the
+decoded key, never the field's zero-flag bytes: `-1` for a null input, `-2` for
+a frame that does not decode, `-3` for an allocation failure and `-4` for a
+frame that is not Approve. No code number is new.
 
 ### 6.5 KAGEMUSHA
 
