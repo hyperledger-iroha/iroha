@@ -591,6 +591,8 @@ MUTATIONS = [
       ["det_r4_restart_leader_rules"], ["f14"]),
     m("MR-nested-pqc", "on_timeout: nested PrepareQC cheap-rejected like a top-level one",
       ["det_r4_nested_pqc_timeout_counted", "det_s7_lock_monotone"], ["f07"]),
+    m("MR-tc-last-view", "on_verified_tc: a TC of view u64::MAX stores high_tc and its lock before it is dropped",
+      ["tc_of_the_last_view_is_dropped_whole"], []),
     m("MR-fresh-nonce", "fake driver: Init.nonce not fresh per start",
       ["det_r4_fresh_nonce_per_init"], ["f24"]),
     # ---- the toy AMX application of the simulator (§11, sim/amx.rs), oracle O-AMX

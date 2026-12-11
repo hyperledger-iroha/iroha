@@ -215,6 +215,18 @@ impl Core {
     /// §6.7 TC handler rules 2–4 for a verified (or locally formed) TC. `justify`: it arrived
     /// as the next leader's own proposal justification.
     pub(super) fn on_verified_tc(&mut self, tc: TimeoutCert, justify: bool) {
+        // MR-tc-last-view: a TC of view `u64::MAX` stores `high_tc` and runs its lock step
+        // before it is dropped (the order before the §6.7 rule 1 drop).
+        #[cfg(sumeragi_mutation = "MR-tc-last-view")]
+        if tc.view == u64::MAX {
+            if self.high_tc.as_ref().is_none_or(|x| tc.view > x.view) {
+                self.high_tc = Some(tc.clone());
+            }
+            if let Some(qc) = tc.high_pqc.clone() {
+                self.on_qc(qc, PqcVia::Tc);
+            }
+            return;
+        }
         // No view follows `u64::MAX`: such a TC is dropped whole, so that its `high_pqc` never
         // raises the lock above the view. Only `q` timeouts of that very view can form it.
         let Some(next) = tc.view.checked_add(1) else {
