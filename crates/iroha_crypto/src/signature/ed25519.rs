@@ -2325,6 +2325,96 @@ mod test {
     }
 
     #[test]
+    fn ed25519_batch_scratch_refusal_is_local_and_the_bisection_still_finishes() {
+        use crate::{
+            Ed25519BatchScratch, KeyPair, Signature as CryptoSignature,
+            ed25519_first_bad_preparsed_deterministic_with_scratch, ed25519_parse_public_key,
+            ed25519_verify_batch_preparsed_deterministic_with_scratch, test_allocations,
+        };
+        reset_verify_ok_cache_for_tests();
+        let pair = KeyPair::try_from_seed(vec![83; 32], Algorithm::Ed25519).unwrap();
+        let key = ed25519_parse_public_key(pair.public_key().try_to_bytes().unwrap().1).unwrap();
+        let sign = |hash: &[u8; 32]| CryptoSignature::try_new(pair.private_key(), hash).unwrap();
+        // Allocate the thread's success cache before any request is refused.
+        let warm = [0x5c_u8; 32];
+        sign(&warm).verify(pair.public_key(), &warm).unwrap();
+        // The first scratch reservation, measured the way the verifier makes it.
+        let mut probe = Vec::<ed25519_dalek::Signature>::new();
+        probe.try_reserve(1).unwrap();
+        let refused = probe.capacity() * core::mem::size_of::<ed25519_dalek::Signature>();
+        drop(probe);
+        let keys = [key; 4];
+
+        // Four valid, uncached equations: the refused scratch gives no verdict,
+        // not a bad signature, and nothing is remembered as verified.
+        let hashes = [[21_u8; 32], [22; 32], [23; 32], [24; 32]];
+        let proofs = hashes.each_ref().map(sign);
+        let messages = hashes.each_ref().map(<[u8; 32]>::as_slice);
+        let signatures = proofs.each_ref().map(CryptoSignature::payload);
+        let mut scratch = Ed25519BatchScratch::default();
+        let refusal = test_allocations::with_allocation_failure(refused, || {
+            ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            )
+        });
+        assert_eq!(refusal, Err(Error::LocalAllocation));
+        for (message, signature) in messages.iter().zip(&signatures) {
+            assert!(!is_verify_ok_cached(key.as_dalek(), message, signature));
+        }
+        // Single tuples need no scratch, so the search finishes under the same
+        // refusal and establishes that no equation fails.
+        let first_bad = test_allocations::with_allocation_failure(refused, || {
+            ed25519_first_bad_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            )
+        });
+        assert_eq!(first_bad, None);
+
+        // A real bad equation behind the same refusal is still found at its index.
+        let hashes = [[31_u8; 32], [32; 32], [33; 32], [34; 32]];
+        let proofs = hashes.each_ref().map(sign);
+        let messages = hashes.each_ref().map(<[u8; 32]>::as_slice);
+        let mut signatures = proofs.each_ref().map(CryptoSignature::payload);
+        // A strict, correctly encoded signature over another message.
+        signatures[2] = proofs[3].payload();
+        let mut scratch = Ed25519BatchScratch::default();
+        let refusal = test_allocations::with_allocation_failure(refused, || {
+            ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            )
+        });
+        assert_eq!(refusal, Err(Error::LocalAllocation));
+        let first_bad = test_allocations::with_allocation_failure(refused, || {
+            ed25519_first_bad_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            )
+        });
+        assert_eq!(first_bad.map(|(index, _)| index), Some(2));
+        // With scratch the same batch reaches its completed verdict.
+        assert_eq!(
+            ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                &messages,
+                &signatures,
+                &keys,
+                &mut scratch,
+            ),
+            Err(Error::BadSignature)
+        );
+    }
+
+    #[test]
     fn ed25519_batch_all_cached_skips_signature_parse_and_verifier_setup() {
         reset_verify_ok_cache_for_tests();
         let triples = ed25519_hash_message_batch_fixture();

@@ -1204,6 +1204,8 @@ pub fn ed25519_verify_batch_deterministic(
 /// # Errors
 /// Returns `Err(Error::BadSignature)` if any tuple fails verification, if signatures have invalid
 /// length, if the input slices have mismatched lengths, or if the input is empty.
+/// Returns `Err(Error::LocalAllocation)` if two or more uncached tuples need scratch that this
+/// node cannot reserve; that refusal says nothing about the signatures.
 pub fn ed25519_verify_batch_preparsed_deterministic(
     messages: &[&[u8]],
     signatures: &[&[u8]],
@@ -1227,6 +1229,8 @@ pub fn ed25519_verify_batch_preparsed_deterministic(
 /// # Errors
 /// Returns `Err(Error::BadSignature)` if any tuple fails verification, if signatures have invalid
 /// length, if the input slices have mismatched lengths, or if the input is empty.
+/// Returns `Err(Error::LocalAllocation)` if two or more uncached tuples need scratch that this
+/// node cannot reserve: no tuple was verified or refused, and none is remembered as verified.
 pub fn ed25519_verify_batch_preparsed_deterministic_with_scratch<'a>(
     messages: &[&'a [u8]],
     signatures: &[&[u8]],
@@ -1318,15 +1322,15 @@ fn ed25519_verify_batch_inner<'a>(
         scratch
             .signatures
             .try_reserve(1)
-            .map_err(|_| Error::BadSignature)?;
+            .map_err(|_| Error::LocalAllocation)?;
         scratch
             .public_keys
             .try_reserve(1)
-            .map_err(|_| Error::BadSignature)?;
+            .map_err(|_| Error::LocalAllocation)?;
         scratch
             .miss_messages
             .try_reserve(1)
-            .map_err(|_| Error::BadSignature)?;
+            .map_err(|_| Error::LocalAllocation)?;
         scratch.signatures.push(parsed);
         scratch.public_keys.push(*key.as_dalek());
         scratch.miss_messages.push(message);
@@ -1352,7 +1356,11 @@ fn ed25519_verify_batch_inner<'a>(
 ///
 /// The search uses the same deterministic batch verifier as
 /// [`ed25519_verify_batch_preparsed_deterministic_with_scratch`] and keeps
-/// `scratch` reusable across bisection probes.
+/// `scratch` reusable across bisection probes. A range whose scratch cannot be
+/// reserved ([`Error::LocalAllocation`]) is split like a failing one, and a
+/// single tuple reserves none, so the search always finishes: `None` means
+/// that no tuple fails its own equation, even when the whole batch was refused
+/// locally.
 #[must_use]
 pub fn ed25519_first_bad_preparsed_deterministic_with_scratch<'a>(
     messages: &[&'a [u8]],
@@ -3649,6 +3657,10 @@ pub mod error {
         Signing(String),
         /// Returned when an error occurs during the signature verification process
         BadSignature,
+        /// Local working memory for the operation could not be reserved. This is
+        /// a fact about this node at this moment, not about the input: nothing
+        /// was verified or refused, and a caller defers instead of rejecting.
+        LocalAllocation,
         /// Returned when an error occurs during key generation
         KeyGen(String),
         /// A General purpose error message that doesn't fit in any category
@@ -3670,6 +3682,9 @@ pub mod error {
                 Self::Parse(error) => write!(f, "Key could not be parsed. {error}"),
                 Self::Signing(message) => write!(f, "Signing failed. {message}"),
                 Self::BadSignature => f.write_str("Signature verification failed"),
+                Self::LocalAllocation => {
+                    f.write_str("Local working memory for the operation could not be reserved")
+                }
                 Self::KeyGen(message) => write!(f, "Key generation failed. {message}"),
                 Self::Other(message) => write!(f, "General error. {message}"),
             }
