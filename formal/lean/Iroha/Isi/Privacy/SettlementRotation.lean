@@ -1,7 +1,9 @@
 import Iroha.Isi.Privacy.SettlementGovernance
 
 /-! Governed policy rotation, including the idempotent branch checked before comparison with
-the previous digest. A successful replacement keeps the pool frontier and its provenance. -/
+the previous digest. A successful replacement keeps the pool frontier and its provenance. A
+rotation that is not an exact retry is refused at the height of a receipt, ordinary or priced, that
+applied a leg to the pool (`receiptLegs`; the priced half is `priced_completion_on_note_pool_at_v1`). -/
 
 namespace Iroha.Isi.Privacy.Settlement
 
@@ -83,7 +85,8 @@ theorem rotate_revision {c a e g w w'} (h : (rotate c a e g).run w = .ok ((),w')
   · exact Or.inr ⟨cur,p,hc,hp,hx⟩
 
 isi "iroha.private_settlement.rotate_pool_policy.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::impl Execute for RotatePrivateSettlementPoolPolicyV1", "crates/iroha_data_model/src/isi/private_settlement.rs::impl RotatePrivateSettlementPoolPolicyV1", "crates/iroha_core/src/state.rs::pub(crate) fn rotate_private_settlement_pool_policy_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_head_lock_range_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(", "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn validate_public_lineage(", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1"]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::impl Execute for RotatePrivateSettlementPoolPolicyV1", "crates/iroha_data_model/src/isi/private_settlement.rs::impl RotatePrivateSettlementPoolPolicyV1", "crates/iroha_core/src/state.rs::pub(crate) fn rotate_private_settlement_pool_policy_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_head_lock_range_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(", "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn validate_public_lineage(", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<"]
   model := rotate
   characterization := [rotate_ok]
   effects := [rotate_effects]

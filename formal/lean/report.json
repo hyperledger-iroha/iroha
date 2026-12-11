@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 455,
-  "covered": 455
+  "registered": 460,
+  "covered": 460
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3626,
+  "proved": 3659,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -34377,7 +34377,8 @@
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(",
     "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn validate_public_lineage(",
     "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",
-    "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1"
+    "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<"
    ],
    "obligations": [
     {
@@ -34600,6 +34601,527 @@
      "kind": "witness",
      "status": "proved",
      "title": "(Iroha.Isi.Privacy.WorldAssets.schedule Iroha.Isi.Witness.PrivacyWorld.hashes Iroha.Isi.Witness.Privacy.gov\n        Iroha.Isi.Witness.PrivacyWorld.args).succeeds\n    Iroha.Isi.Witness.PrivacyWorld.registered =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.private_swap.record_priced_commit.v1",
+   "kind": "PrivateSwap",
+   "model": "Iroha.Isi.PrivateSwap.recordCommit",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::impl Execute for RecordPricedSettlementCommitV1",
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::fn consume_carrier<",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn consume_private_swap_carrier_binding_v1(",
+    "crates/iroha_core/src/private_swap/carrier.rs::pub(crate) fn consume(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::fn priced_execution_context_v1(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn apply_priced_commit_record_v1(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::fn release_priced_locks_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub fn plan_priced_commit_record_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn plan_note_legs_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn plan_note_leg_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub fn priced_staged_lock_records_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn exact_priced_lock_keys_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn expected_head_lock_v1(",
+    "crates/iroha_core/src/state.rs::fn ensure_private_settlement_continuation_v1("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.PrivateSwap.recordCommit_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (x : Iroha.Isi.PrivateSwap.Cert)\n  (w w' : Iroha.World Iroha.Isi.PrivateSwap.State),\n  (Iroha.Isi.PrivateSwap.recordCommit r a x).run w = Except.ok ((), w') ↔\n    ∃ p,\n      Iroha.Isi.PrivateSwap.commitPlan r w.fam x = some p ∧\n        w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.PrivateSwap.commitAfter r w.fam x p }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.recordCommit_effects",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (x : Iroha.Isi.PrivateSwap.Cert),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.PrivateSwap.recordCommit r a x)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.recordCommit_permissionless",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a a' : Iroha.AccountId) (x : Iroha.Isi.PrivateSwap.Cert)\n  (w : Iroha.World Iroha.Isi.PrivateSwap.State),\n  (Iroha.Isi.PrivateSwap.recordCommit r a x).run w = (Iroha.Isi.PrivateSwap.recordCommit r a' x).run w",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.recordCommit_within_expiry",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {x : Iroha.Isi.PrivateSwap.Cert}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.recordCommit r a x).run w = Except.ok ((), w') →\n    ∃ registration,\n      w.fam.bundles x.bundle = some (Iroha.Isi.PrivateSwap.Bundle.registered registration) ∧\n        w.fam.notes.ctx.height ≤ registration.barrier.expiry",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.recordCommit_receipt_log",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {x : Iroha.Isi.PrivateSwap.Cert}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.recordCommit r a x).run w = Except.ok ((), w') →\n    w'.fam.notes.receiptLegs = w.fam.notes.receiptLegs ∨\n      ∃ keys, w'.fam.notes.receiptLegs = (w.fam.notes.ctx.height, keys) :: w.fam.notes.receiptLegs",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.reachable_commit",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {start w v : Iroha.World Iroha.Isi.PrivateSwap.State} {a : Iroha.AccountId}\n  {c : Iroha.Isi.PrivateSwap.Cert},\n  Iroha.Isi.PrivateSwap.Reachable r start w →\n    (Iroha.Isi.PrivateSwap.recordCommit r a c).run w = Except.ok ((), v) → Iroha.Isi.PrivateSwap.Kept start v",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.PrivateSwap.recordCommit_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.PrivateSwap.recordCommit Iroha.Isi.Witness.PrivateSwap.rules Iroha.Isi.Witness.Privacy.gov\n          (Iroha.Isi.Witness.PrivateSwap.cert 0)).succeeds\n      (Iroha.Isi.Witness.PrivateSwap.next Iroha.Isi.PrivateSwap.Kind.recordCommit 4 3\n        Iroha.Isi.Witness.PrivateSwap.prepared) =\n    true ∧\n  (Iroha.Isi.PrivateSwap.recordCommit Iroha.Isi.Witness.PrivateSwap.rules Iroha.Isi.Witness.Privacy.gov\n          (Iroha.Isi.Witness.PrivateSwap.cert 1)).succeeds\n      Iroha.Isi.Witness.PrivateSwap.oneRecorded =\n    true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.private_swap.register_pool.v1",
+   "kind": "PrivateSwap",
+   "model": "Iroha.Isi.PrivateSwap.registerPool",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::impl Execute for RegisterPrivateSwapPoolV1",
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::fn consume_carrier<",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn consume_private_swap_carrier_binding_v1(",
+    "crates/iroha_core/src/private_swap/carrier.rs::pub(crate) fn consume(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::fn priced_execution_context_v1(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn apply_private_swap_pool_registration_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub fn plan_private_swap_pool_registration_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn note_binding_is_governed_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn ladder_config_is_admitted_v1(",
+    "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.PrivateSwap.registerPool_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (x : Iroha.Isi.PrivateSwap.RegisterPool)\n  (w w' : Iroha.World Iroha.Isi.PrivateSwap.State),\n  (Iroha.Isi.PrivateSwap.registerPool r a x).run w = Except.ok ((), w') ↔\n    ∃ p,\n      Iroha.Isi.PrivateSwap.poolPlan r w.fam a x = some p ∧\n        w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.PrivateSwap.poolAfter r w.fam a x p }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.registerPool_effects",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (x : Iroha.Isi.PrivateSwap.RegisterPool),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.PrivateSwap.registerPool r a x)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.registerPool_owner",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {x : Iroha.Isi.PrivateSwap.RegisterPool}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.registerPool r a x).run w = Except.ok ((), w') →\n    ∃ pid,\n      w.fam.pools pid = none ∧\n        w'.fam.pools pid = some (Iroha.Isi.PrivateSwap.poolRecord r a x) ∧\n          (Iroha.Isi.PrivateSwap.poolRecord r a x).owner = a",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.registerPool_frame",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {x : Iroha.Isi.PrivateSwap.RegisterPool}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.registerPool r a x).run w = Except.ok ((), w') →\n    w'.fam.notes = w.fam.notes ∧\n      w'.fam.staged = w.fam.staged ∧\n        w'.fam.bundles = w.fam.bundles ∧\n          (Iroha.Isi.PrivateSwap.poolRecord r a x).head = (Iroha.Isi.PrivateSwap.poolRecord r a x).initial",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.reachable_pool",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {start w v : Iroha.World Iroha.Isi.PrivateSwap.State} {a : Iroha.AccountId}\n  {x : Iroha.Isi.PrivateSwap.RegisterPool},\n  Iroha.Isi.PrivateSwap.Reachable r start w →\n    (Iroha.Isi.PrivateSwap.registerPool r a x).run w = Except.ok ((), v) → Iroha.Isi.PrivateSwap.Kept start v",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.PrivateSwap.registerPool_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.PrivateSwap.registerPool Iroha.Isi.Witness.PrivateSwap.rules Iroha.Isi.Witness.Privacy.gov\n        Iroha.Isi.Witness.PrivateSwap.pool).succeeds\n    (Iroha.Isi.Witness.PrivateSwap.world Iroha.Isi.Witness.PrivateSwap.start) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.private_swap.register_priced_prepare.v1",
+   "kind": "PrivateSwap",
+   "model": "Iroha.Isi.PrivateSwap.registerPrepare",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::impl Execute for RegisterPricedSettlementPrepareV1",
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::fn consume_carrier<",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn consume_private_swap_carrier_binding_v1(",
+    "crates/iroha_core/src/private_swap/carrier.rs::pub(crate) fn consume(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::fn priced_execution_context_v1(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn apply_priced_prepare_registration_v1(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::fn plan_priced_registration_with_linked_proof_system_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub fn plan_priced_prepare_registration_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub fn plan_priced_prepare_registration_with_proof_system_v1<",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn check_priced_manifest_gates_v1<",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn check_priced_head_gates_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn plan_note_legs_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn plan_note_leg_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub fn priced_staged_lock_records_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn exact_priced_lock_keys_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn expected_head_lock_v1(",
+    "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.PrivateSwap.registerPrepare_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (b : Iroha.Isi.PrivateSwap.Barrier)\n  (w w' : Iroha.World Iroha.Isi.PrivateSwap.State),\n  (Iroha.Isi.PrivateSwap.registerPrepare r a b).run w = Except.ok ((), w') ↔\n    ∃ p,\n      Iroha.Isi.PrivateSwap.preparePlan r w.fam a b = some p ∧\n        w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.PrivateSwap.prepareAfter w.fam b p }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.registerPrepare_effects",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (b : Iroha.Isi.PrivateSwap.Barrier),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.PrivateSwap.registerPrepare r a b)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.registerPrepare_sponsor",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {b : Iroha.Isi.PrivateSwap.Barrier}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.registerPrepare r a b).run w = Except.ok ((), w') → a = b.sponsor",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.registerPrepare_no_settlement",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {b : Iroha.Isi.PrivateSwap.Barrier}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.registerPrepare r a b).run w = Except.ok ((), w') →\n    w'.fam.notes.pools = w.fam.notes.pools ∧\n      w'.fam.notes.origins = w.fam.notes.origins ∧\n        w'.fam.nullifiers = w.fam.nullifiers ∧\n          w'.fam.outputs = w.fam.outputs ∧\n            w'.fam.recipients = w.fam.recipients ∧ w'.fam.pools = w.fam.pools ∧ w'.fam.transitions = w.fam.transitions",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.reachable_prepare",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {start w v : Iroha.World Iroha.Isi.PrivateSwap.State} {a : Iroha.AccountId}\n  {b : Iroha.Isi.PrivateSwap.Barrier},\n  Iroha.Isi.PrivateSwap.Reachable r start w →\n    (Iroha.Isi.PrivateSwap.registerPrepare r a b).run w = Except.ok ((), v) → Iroha.Isi.PrivateSwap.Kept start v",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.PrivateSwap.registerPrepare_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.PrivateSwap.registerPrepare Iroha.Isi.Witness.PrivateSwap.rules Iroha.Isi.Witness.Privacy.gov\n        Iroha.Isi.Witness.PrivateSwap.barrier).succeeds\n    Iroha.Isi.Witness.PrivateSwap.updated =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.private_swap.release_expired.v1",
+   "kind": "PrivateSwap",
+   "model": "Iroha.Isi.PrivateSwap.releaseExpired",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::impl Execute for ReleaseExpiredPricedSettlementV1",
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::fn consume_carrier<",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn consume_private_swap_carrier_binding_v1(",
+    "crates/iroha_core/src/private_swap/carrier.rs::pub(crate) fn consume(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::fn priced_execution_context_v1(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn apply_priced_release_v1(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::fn release_priced_locks_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub fn plan_priced_release_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub fn priced_staged_lock_records_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn exact_priced_lock_keys_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn expected_head_lock_v1(",
+    "crates/iroha_core/src/state.rs::fn ensure_private_settlement_continuation_v1("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.PrivateSwap.releaseExpired_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (bundle prepared : Nat)\n  (w w' : Iroha.World Iroha.Isi.PrivateSwap.State),\n  (Iroha.Isi.PrivateSwap.releaseExpired r a bundle prepared).run w = Except.ok ((), w') ↔\n    ∃ p,\n      Iroha.Isi.PrivateSwap.releasePlan r w.fam bundle prepared = some p ∧\n        w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.PrivateSwap.releaseAfter w.fam bundle prepared p }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.releaseExpired_effects",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (bundle prepared : Nat),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.PrivateSwap.releaseExpired r a bundle prepared)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.releaseExpired_permissionless",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a a' : Iroha.AccountId) (bundle prepared : Nat)\n  (w : Iroha.World Iroha.Isi.PrivateSwap.State),\n  (Iroha.Isi.PrivateSwap.releaseExpired r a bundle prepared).run w =\n    (Iroha.Isi.PrivateSwap.releaseExpired r a' bundle prepared).run w",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.releaseExpired_after_expiry",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {bundle prepared : Nat}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.releaseExpired r a bundle prepared).run w = Except.ok ((), w') →\n    ∃ registration,\n      w.fam.bundles bundle = some (Iroha.Isi.PrivateSwap.Bundle.registered registration) ∧\n        registration.barrier.expiry < w.fam.notes.ctx.height",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.releaseExpired_moves_nothing",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {bundle prepared : Nat}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.releaseExpired r a bundle prepared).run w = Except.ok ((), w') →\n    w'.fam.notes.pools = w.fam.notes.pools ∧\n      w'.fam.notes.origins = w.fam.notes.origins ∧\n        w'.fam.nullifiers = w.fam.nullifiers ∧\n          w'.fam.outputs = w.fam.outputs ∧\n            w'.fam.recipients = w.fam.recipients ∧ w'.fam.pools = w.fam.pools ∧ w'.fam.transitions = w.fam.transitions",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.reachable_release",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {start w v : Iroha.World Iroha.Isi.PrivateSwap.State} {a : Iroha.AccountId}\n  {bundle prepared : Nat},\n  Iroha.Isi.PrivateSwap.Reachable r start w →\n    (Iroha.Isi.PrivateSwap.releaseExpired r a bundle prepared).run w = Except.ok ((), v) →\n      Iroha.Isi.PrivateSwap.Kept start v",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.PrivateSwap.releaseExpired_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.PrivateSwap.releaseExpired Iroha.Isi.Witness.PrivateSwap.rules Iroha.Isi.Witness.Privacy.gov 55 70).succeeds\n    Iroha.Isi.Witness.PrivateSwap.expired =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.private_swap.update_pool.v1",
+   "kind": "PrivateSwap",
+   "model": "Iroha.Isi.PrivateSwap.updatePool",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::impl Execute for UpdatePrivateSwapPoolV1",
+    "crates/iroha_core/src/smartcontracts/isi/private_swap.rs::fn consume_carrier<",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn consume_private_swap_carrier_binding_v1(",
+    "crates/iroha_core/src/private_swap/carrier.rs::pub(crate) fn consume(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::fn priced_execution_context_v1(",
+    "crates/iroha_core/src/state/private_swap_execution.rs::pub(crate) fn apply_private_swap_pool_update_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub fn plan_private_swap_pool_update_v1(",
+    "crates/iroha_core/src/state.rs::fn ensure_private_settlement_continuation_v1("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.PrivateSwap.updatePool_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (x : Iroha.Isi.PrivateSwap.UpdatePool)\n  (w w' : Iroha.World Iroha.Isi.PrivateSwap.State),\n  (Iroha.Isi.PrivateSwap.updatePool r a x).run w = Except.ok ((), w') ↔\n    ∃ p,\n      Iroha.Isi.PrivateSwap.updatePlan r w.fam a x = some p ∧\n        w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.PrivateSwap.updateAfter w.fam x p }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.updatePool_effects",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (r : Iroha.Isi.PrivateSwap.Rules) (a : Iroha.AccountId) (x : Iroha.Isi.PrivateSwap.UpdatePool),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.PrivateSwap.updatePool r a x)",
+     "location": null,
+     "axioms": [],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.updatePool_owner",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {x : Iroha.Isi.PrivateSwap.UpdatePool}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.updatePool r a x).run w = Except.ok ((), w') →\n    ∃ record, w.fam.pools x.pool = some record ∧ record.owner = a ∧ record.head = x.expected",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.updatePool_refused_while_held",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {x : Iroha.Isi.PrivateSwap.UpdatePool}\n  {w : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (w.fam.headLocks x.pool).isSome = true →\n    (Iroha.Isi.PrivateSwap.updatePool r a x).run w = Except.error Iroha.Err.policy",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.updatePool_one_successor",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {a : Iroha.AccountId} {x : Iroha.Isi.PrivateSwap.UpdatePool}\n  {w w' : Iroha.World Iroha.Isi.PrivateSwap.State},\n  (Iroha.Isi.PrivateSwap.updatePool r a x).run w = Except.ok ((), w') →\n    ∃ old,\n      w.fam.transitions (x.pool, old.epoch) = none ∧\n        old = x.expected ∧ (w'.fam.transitions (x.pool, old.epoch)).isSome = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.PrivateSwap.reachable_update",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {r : Iroha.Isi.PrivateSwap.Rules} {start w v : Iroha.World Iroha.Isi.PrivateSwap.State} {a : Iroha.AccountId}\n  {u : Iroha.Isi.PrivateSwap.UpdatePool},\n  Iroha.Isi.PrivateSwap.Reachable r start w →\n    (Iroha.Isi.PrivateSwap.updatePool r a u).run w = Except.ok ((), v) → Iroha.Isi.PrivateSwap.Kept start v",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.PrivateSwap.updatePool_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.PrivateSwap.updatePool Iroha.Isi.Witness.PrivateSwap.rules Iroha.Isi.Witness.Privacy.gov\n        Iroha.Isi.Witness.PrivateSwap.update).succeeds\n    Iroha.Isi.Witness.PrivateSwap.registeredPool =\n  true",
      "location": null,
      "axioms": [
       "propext"
