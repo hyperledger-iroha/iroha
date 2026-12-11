@@ -639,6 +639,12 @@ impl MusubiProviderAttestationSignerV1 for FakeApprovalSigner {
         })
     }
 }
+// Every async test here runs on paused Tokio time (`start_paused`). The journal's approval and
+// handoff deadlines are Tokio deadlines a few milliseconds long, so on real time a loaded host
+// could spend them in preflight or crypto and fail a test that expects success or another
+// refusal. Paused, the clock moves only through an injected delay (`tokio::time::sleep`,
+// auto-advanced when the runtime idles) or `block_current_executor`, so each 2, 5 or 10 ms
+// boundary is exact whatever the host's load.
 fn test_policy() -> MusubiProviderAttestationJournalPolicyV1 {
     MusubiProviderAttestationJournalPolicyV1 {
         max_entries: 16,
@@ -1117,7 +1123,7 @@ fn corrupt_checkpoint_rejects_unmarked_network_identity() {
         Err(MusubiProviderAttestationJournalErrorV1::CorruptCheckpoint)
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn abstract_store_exact_replay_is_idempotent_before_predecessor_check() {
     let store = MemoryJournalStore::default();
     let replacement = vec![0x11, 0x22, 0x33];
@@ -1142,7 +1148,7 @@ async fn abstract_store_exact_replay_is_idempotent_before_predecessor_check() {
             .expect("valid memory checkpoint")
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn exact_enqueue_replays_and_same_key_substitution_conflicts() {
     let store = Arc::new(MemoryJournalStore::default());
     let journal =
@@ -1214,7 +1220,7 @@ async fn exact_enqueue_replays_and_same_key_substitution_conflicts() {
         Err(MusubiProviderAttestationJournalErrorV1::IntentConflict)
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pre_enqueue_probe_checks_retained_key_before_inventory() {
     let journal = MusubiProviderAttestationJournalV1::new(
         Arc::new(MemoryJournalStore::default()),
@@ -1249,7 +1255,7 @@ async fn pre_enqueue_probe_checks_retained_key_before_inventory() {
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.inventory_calls.load(Ordering::SeqCst), 0);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pre_enqueue_probe_suppresses_only_an_exact_inventory_payload() {
     let journal = MusubiProviderAttestationJournalV1::new(
         Arc::new(MemoryJournalStore::default()),
@@ -1310,7 +1316,7 @@ async fn pre_enqueue_probe_suppresses_only_an_exact_inventory_payload() {
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.inventory_calls.load(Ordering::SeqCst), 0);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pre_enqueue_probe_bounds_inventory_readback_and_preserves_absence() {
     let mut policy = test_policy();
     policy.handoff_timeout_ms = 2;
@@ -1336,7 +1342,7 @@ async fn pre_enqueue_probe_bounds_inventory_readback_and_preserves_absence() {
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.inventory_calls.load(Ordering::SeqCst), 0);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pre_enqueue_probe_rejects_inventory_qualification_drift_after_get() {
     let journal = MusubiProviderAttestationJournalV1::new(
         Arc::new(MemoryJournalStore::default()),
@@ -1365,7 +1371,7 @@ async fn pre_enqueue_probe_rejects_inventory_qualification_drift_after_get() {
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 2);
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn expired_reclaim_fences_the_stale_approval_claim() {
     let store = Arc::new(MemoryJournalStore::default());
     let journal =
@@ -1406,7 +1412,7 @@ async fn expired_reclaim_fences_the_stale_approval_claim() {
         Err(MusubiProviderAttestationJournalErrorV1::StaleClaim)
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn durable_unix_floor_rejects_backward_clock_after_restart() {
     let store = Arc::new(MemoryJournalStore::default());
     let fixture = fixture(0x45, 0x46);
@@ -1441,7 +1447,7 @@ async fn durable_unix_floor_rejects_backward_clock_after_restart() {
         id
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn approved_state_survives_restart_and_hands_off_idempotently() {
     let store = Arc::new(MemoryJournalStore::default());
     let fixture = fixture(0x46, 0x47);
@@ -1546,7 +1552,7 @@ async fn approved_state_survives_restart_and_hands_off_idempotently() {
         MusubiProviderAttestationJournalStageV1::Delivered
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn external_effect_completion_time_is_sealed_before_journal_commit_and_restart() {
     let store = Arc::new(MemoryJournalStore::default());
     let fixture = fixture(0x5A, 0x6A);
@@ -1628,7 +1634,7 @@ async fn external_effect_completion_time_is_sealed_before_journal_commit_and_res
         MusubiProviderAttestationJournalStageV1::Delivered
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn handoff_dead_letter_retains_evidence_and_requeues_after_restart() {
     let store = Arc::new(MemoryJournalStore::default());
     let fixture = fixture(0x47, 0x57);
@@ -1734,7 +1740,7 @@ async fn handoff_dead_letter_retains_evidence_and_requeues_after_restart() {
         .expect("explicitly acknowledge inspected dead letter");
     assert!(restarted.status(id).await.expect("status").is_none());
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stale_or_mismatched_claims_cause_no_external_calls() {
     let primary_fixture = fixture(0x48, 0x58);
     let journal = MusubiProviderAttestationJournalV1::new(
@@ -1823,8 +1829,6 @@ async fn stale_or_mismatched_claims_cause_no_external_calls() {
     assert_eq!(inventory.qualification_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 0);
 }
-// All elapsed deadlines and injected delays in this control use Tokio time.
-// Keep the exact 5 ms/10 ms boundary independent of host scheduling and crypto cost.
 #[tokio::test(start_paused = true)]
 async fn shared_deadline_prevents_late_external_results_from_becoming_durable() {
     let mut policy = test_policy();
@@ -1911,7 +1915,7 @@ async fn shared_deadline_prevents_late_external_results_from_becoming_durable() 
         MusubiProviderAttestationJournalStageV1::HandoffClaimed
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn post_effect_clock_timeout_is_classified_as_clock_unavailable() {
     let mut policy = test_policy();
     policy.lease_ttl_ms = 20;
@@ -1986,7 +1990,7 @@ async fn post_effect_clock_timeout_is_classified_as_clock_unavailable() {
         MusubiProviderAttestationJournalStageV1::HandoffClaimed
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn capacity_prunes_only_oldest_delivered_entry() {
     let store = Arc::new(MemoryJournalStore::default());
     let mut policy = test_policy();
@@ -2115,7 +2119,7 @@ async fn capacity_prunes_only_oldest_delivered_entry() {
         Ok(MusubiProviderAttestationPreEnqueueProbeV1::InventoryExact)
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn minimum_capacity_carries_one_entry_through_delivery() {
     let fixture = fixture(0x35, 0x85);
     let checkpoint = awaiting_checkpoint(&fixture);
@@ -2191,7 +2195,7 @@ async fn minimum_capacity_carries_one_entry_through_delivery() {
         Err(MusubiProviderAttestationJournalErrorV1::InvalidPolicy)
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dead_letter_scan_pages_every_retained_identity_after_restart() {
     const ENTRY_COUNT: usize = MUSUBI_PROVIDER_ATTESTATION_READY_PAGE_MAX_V1 + 1;
     let mut policy = test_policy();
@@ -2265,7 +2269,7 @@ async fn dead_letter_scan_pages_every_retained_identity_after_restart() {
         ENTRY_COUNT
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn handoff_requires_exact_inventory_item_and_revision_readback() {
     let primary_fixture = fixture(0x65, 0x75);
     let journal = MusubiProviderAttestationJournalV1::new(
@@ -2339,7 +2343,7 @@ async fn handoff_requires_exact_inventory_item_and_revision_readback() {
         MusubiProviderAttestationJournalStageV1::Delivered
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn handoff_recovers_when_put_commits_before_unavailable_response() {
     let fixture = fixture(0x67, 0x77);
     let journal = MusubiProviderAttestationJournalV1::new(
@@ -2388,7 +2392,7 @@ async fn handoff_recovers_when_put_commits_before_unavailable_response() {
         MusubiProviderAttestationJournalStageV1::Delivered
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn handoff_readback_timeout_never_marks_delivery_and_retries_exactly() {
     let fixture = fixture(0x68, 0x78);
     let journal = MusubiProviderAttestationJournalV1::new(
@@ -2458,7 +2462,7 @@ fn inventory_runtime_binding_rejects_invalid_handles_and_inert_qualification() {
         Err(MusubiProviderAttestationInventoryBindingErrorV1::InvalidQualification)
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn handoff_rejects_unqualified_inventory_without_put_or_readback() {
     let fixture = fixture(0x69, 0x79);
     let journal = MusubiProviderAttestationJournalV1::new(
@@ -2506,7 +2510,7 @@ async fn handoff_rejects_unqualified_inventory_without_put_or_readback() {
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 0);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn handoff_fails_closed_when_inventory_readiness_is_unavailable_or_rejected() {
     let fixture = fixture(0x6A, 0x7A);
     let journal = MusubiProviderAttestationJournalV1::new(
@@ -2538,7 +2542,7 @@ async fn handoff_fails_closed_when_inventory_readiness_is_unavailable_or_rejecte
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 0);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn handoff_rejects_inventory_identity_or_qualification_drift() {
     let fixture = fixture(0x6B, 0x7B);
     let journal = MusubiProviderAttestationJournalV1::new(
@@ -2597,7 +2601,7 @@ async fn handoff_rejects_inventory_identity_or_qualification_drift() {
         MusubiProviderAttestationJournalStageV1::HandoffClaimed
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn inventory_replays_exact_item_and_rejects_same_key_different_digest() {
     let first_fixture = fixture(0x48, 0x49);
     let first = MusubiProviderAttestationInventoryItemV1::new(signed_attestation(&first_fixture))
@@ -2669,7 +2673,7 @@ fn inventory_is_canonicalized_by_unique_provider_identity() {
         vec![[0x61; 32], [0x62; 32], [0x63; 32]]
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn signer_validation_rechecks_eligibility_after_approval() {
     let fixture = fixture(0x64, 0x74);
     let signer = FakeApprovalSigner::new(&fixture);
@@ -2823,7 +2827,7 @@ pub(crate) fn native_inventory_test_attestation(
     attestation
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn distinct_registered_owner_preserves_completion_signer_approval_and_journal_identity() {
     // This control tests the canonical journal/approval contract, not native current authority.
     let mut fixture = fixture(0x51, 0x52);
@@ -2880,13 +2884,17 @@ async fn distinct_registered_owner_preserves_completion_signer_approval_and_jour
 
 // These futures deliberately return Ready only after blocking the current-thread executor.
 // Both the inner result and timeout are ready on that same poll, independent of timer granularity.
+// The tests run on paused Tokio time, so the clock runs for exactly this block and is frozen
+// again before the future returns: it moves by at least `milliseconds` without a yield.
 fn block_current_executor(milliseconds: u64) {
     if milliseconds != 0 {
+        tokio::time::resume();
         std::thread::sleep(Duration::from_millis(milliseconds));
+        tokio::time::pause();
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn signer_rejects_ready_result_after_blocked_executor_deadline() {
     let fixture = fixture(0xC1, 0xD1);
     let signer = FakeApprovalSigner::new(&fixture);
@@ -2898,7 +2906,7 @@ async fn signer_rejects_ready_result_after_blocked_executor_deadline() {
     assert_eq!(signer.approve_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn pre_enqueue_probe_rejects_ready_result_after_blocked_executor_deadline() {
     for stall_readiness in [false, true] {
         let mut policy = test_policy();
@@ -2935,7 +2943,7 @@ async fn pre_enqueue_probe_rejects_ready_result_after_blocked_executor_deadline(
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn shared_deadline_blocks_late_ready_approval_and_handoff_before_result_cas() {
     let mut policy = test_policy();
     policy.lease_ttl_ms = 20;
