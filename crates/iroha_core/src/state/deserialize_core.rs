@@ -834,8 +834,9 @@ impl<'a> SnapshotJsonMap<'a> {
         unreachable!("production snapshot maps always retain their admitted index")
     }
     /// Require exactly `expected`, in order, less the members the map reads as omitted. Admitted
-    /// and fixture maps report the same diagnostics; either refusal is terminal, so it may own its
-    /// field name.
+    /// and fixture maps report the same diagnostics: an unknown key first, then the first
+    /// expected key that is absent, then any other difference as an order refusal. Each refusal
+    /// is terminal, so it may own its field name.
     fn require_source_order(&self, expected: &[&str], field: &str) -> Result<(), json::Error> {
         let present = || {
             expected
@@ -850,6 +851,9 @@ impl<'a> SnapshotJsonMap<'a> {
                 .find(|entry| !present().any(|key| key == entry.key))
             {
                 return Err(unknown_snapshot_field(field, entry.key));
+            }
+            if let Some(key) = present().find(|key| !actual.iter().any(|entry| entry.key == *key)) {
+                return Err(missing_snapshot_field(field, key));
             }
             return if actual.iter().map(|entry| entry.key).eq(present()) {
                 Ok(())
@@ -872,6 +876,9 @@ impl<'a> SnapshotJsonMap<'a> {
             {
                 return Err(unknown_snapshot_field(field, unknown));
             }
+            if let Some(key) = present().find(|key| !actual.iter().any(|entry| entry == key)) {
+                return Err(missing_snapshot_field(field, key));
+            }
             if actual.iter().map(String::as_str).eq(present()) {
                 Ok(())
             } else {
@@ -885,6 +892,9 @@ fn unknown_snapshot_field(field: &str, key: &str) -> json::Error {
         field: format!("{field}.{key}"),
         message: "unknown field is not permitted in a signed first-release snapshot".to_owned(),
     }
+}
+fn missing_snapshot_field(field: &str, key: &str) -> json::Error {
+    json::Error::missing_field(format!("{field}.{key}"))
 }
 fn unordered_snapshot_fields(field: &str) -> json::Error {
     json::Error::InvalidField {

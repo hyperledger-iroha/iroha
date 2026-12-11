@@ -188,6 +188,53 @@ fn snapshot_index_nested_objects_unwind_and_schema_failures_reclaim_original_cus
 }
 
 #[test]
+fn source_order_refuses_reordered_unknown_and_missing_keys_distinctly() {
+    let order = |error: Result<(), json::Error>| {
+        matches!(error, Err(json::Error::InvalidField { ref field, ref message })
+            if field == "state" && message.contains("canonical schema order"))
+    };
+    let unknown = |error: Result<(), json::Error>, key: &str| {
+        matches!(error, Err(json::Error::InvalidField { ref field, ref message })
+            if field == key && message.contains("unknown field"))
+    };
+    let missing = |error: Result<(), json::Error>, key: &str| {
+        let Err(json::Error::MissingField { field }) = error else {
+            return false;
+        };
+        field == key
+    };
+    let budget = AllocationBudget::new(1 << 16);
+    // The admitted index of a signed snapshot and the test-only source-order fixture agree.
+    let admitted =
+        SnapshotJsonMap::parse_admitted(r#"{"a":0,"b":1}"#, "state", &["a", "b", "c"], &budget)
+            .unwrap();
+    let fixture = SnapshotJsonMap::parse(r#"{"a":0,"b":1}"#, "state").unwrap();
+    for map in [&admitted, &fixture] {
+        map.require_source_order(&["a", "b"], "state").unwrap();
+        // Every expected key is present, in the wrong order.
+        assert!(order(map.require_source_order(&["b", "a"], "state")));
+        // An unexpected extra key is refused by name before any other check.
+        assert!(unknown(
+            map.require_source_order(&["a"], "state"),
+            "state.b"
+        ));
+        assert!(unknown(
+            map.require_source_order(&["c", "a"], "state"),
+            "state.b"
+        ));
+        // An expected key that is absent is reported as missing, not as an order refusal.
+        assert!(missing(
+            map.require_source_order(&["a", "c", "b"], "state"),
+            "state.c"
+        ));
+        assert!(missing(
+            map.require_source_order(&["c", "b", "a"], "state"),
+            "state.c"
+        ));
+    }
+}
+
+#[test]
 fn snapshot_comparison_streams_hash_keys_and_nested_values_without_scratch() {
     let hash = iroha_crypto::Hash::new(b"snapshot comparison hash");
     let value = BTreeMap::from([(hash, vec![hash])]);
@@ -298,8 +345,7 @@ fn snapshot_index_is_sized_by_its_schema_not_the_input_entry_count() {
         SnapshotJsonMap::parse_admitted(r#"{"a":0}"#, "state", &["a", "b"], &original).unwrap();
     assert!(matches!(
         short.require_source_order(&["a", "b"], "state"),
-        Err(json::Error::InvalidField { ref field, ref message })
-            if field == "state" && message.contains("canonical schema order")
+        Err(json::Error::MissingField { ref field }) if field == "state.b"
     ));
     drop(short);
     assert_eq!(original.reserved_bytes(), 0);
@@ -395,18 +441,21 @@ fn admitted_world_decoder_rejects_reordered_missing_and_unknown_fields_itself() 
         iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
     );
     // Both objects index admitted known fields; only the World decoder sees the schema.
-    for source in [render(&reordered), render(&missing)] {
+    let missing_field = format!("world.{}", entries[1].0);
+    for (source, reordering) in [(render(&reordered), true), (render(&missing), false)] {
         let map = SnapshotJsonMap::parse_world_fixture(&source).unwrap();
         let error = match parse_world(&budget, map, &seed) {
             Ok(_) => panic!("the World decoder itself must reject noncanonical admitted fields"),
             Err(error) => error,
         };
         assert!(
-            matches!(
-                &error,
-                StateRestoreError::Serialization(json::Error::InvalidField { field, message })
-                    if field == "world" && message.contains("canonical schema order")
-            ),
+            match &error {
+                StateRestoreError::Serialization(json::Error::InvalidField { field, message }) =>
+                    reordering && field == "world" && message.contains("canonical schema order"),
+                StateRestoreError::Serialization(json::Error::MissingField { field }) =>
+                    !reordering && *field == missing_field,
+                _ => false,
+            },
             "{error:?}"
         );
     }
