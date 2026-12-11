@@ -398,11 +398,12 @@ mod tests {
     }
     #[test]
     fn conversions_are_consistent() {
-        let mut cases = Vec::new();
-        cases.push((Algorithm::Ed25519, ED_25519, 0u8));
-        cases.push((Algorithm::Secp256k1, SECP_256_K1, 1u8));
-        cases.push((Algorithm::MlDsa, ML_DSA, 4u8));
-        cases.push((Algorithm::MlDsa87, ML_DSA_87, 11u8));
+        let mut cases = vec![
+            (Algorithm::Ed25519, ED_25519, 0u8),
+            (Algorithm::Secp256k1, SECP_256_K1, 1u8),
+            (Algorithm::MlDsa, ML_DSA, 4u8),
+            (Algorithm::MlDsa87, ML_DSA_87, 11u8),
+        ];
 
         cases.extend_from_slice(&[
             (

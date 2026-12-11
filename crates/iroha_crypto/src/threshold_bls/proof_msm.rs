@@ -79,6 +79,10 @@ mod tests {
     use crate::test_allocations::without_allocations;
 
     #[test]
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "the names are the symbols of the two proof equations"
+    )]
     fn public_msms_match_both_proof_equations_without_allocating() {
         // Distinct bases and negative challenges exercise the subtraction on
         // the right of each original equation. -1 sets bit 254 of the scalar.

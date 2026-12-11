@@ -127,7 +127,7 @@ fn builder(authority: AccountId) -> TransactionBuilder {
 #[test]
 fn observer_counts_a_collected_vector() {
     let members = [1_u8, 2, 3];
-    let (collected, count) = measured(|| black_box(members.iter().copied().collect::<Vec<_>>()));
+    let (collected, count) = measured(|| black_box(members.to_vec()));
     assert_eq!(collected, members);
     assert_eq!(count, 1);
 }

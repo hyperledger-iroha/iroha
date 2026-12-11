@@ -99,7 +99,7 @@ impl Inventory {
         for (rust, entry) in schema.iter() {
             let shape = shape_of(&schema, &entry.metadata);
             if *rust == root {
-                root_id = entry.type_id.clone();
+                root_id.clone_from(&entry.type_id);
             }
             match self.types.get(&entry.type_id) {
                 Some((_, existing)) if *existing != shape => {
@@ -128,7 +128,7 @@ impl Inventory {
         for (rust, entry) in schema.iter() {
             let shape = shape_of(&schema, &entry.metadata);
             if *rust == root {
-                root_id = entry.type_id.clone();
+                root_id.clone_from(&entry.type_id);
             }
             match self.types.get(&entry.type_id) {
                 Some((_, existing)) if *existing != shape => {

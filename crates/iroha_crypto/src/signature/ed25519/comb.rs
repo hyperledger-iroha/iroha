@@ -176,6 +176,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "the names are the symbols of the verification equation"
+    )]
     fn repeated_key_rejects_mismatches_before_and_after_warming() {
         REPEATED.with_borrow_mut(|cache| *cache = RepeatedKey::default());
         let s = Scalar::from(17_u8);
