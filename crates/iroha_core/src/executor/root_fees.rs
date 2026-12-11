@@ -1025,7 +1025,7 @@ mod tests {
         tx.current_tx_hash = Some(transaction.hash());
         tx.tx_call_hash = Some(Hash::from(transaction.hash_as_entrypoint()));
         tx.current_lane_id = Some(iroha_model_base::topology::LaneId::SINGLE);
-        let tx_bytes_len = norito::canonical_frame_len(transaction.payload()).unwrap();
+        let tx_bytes_len = iroha_data_model::transaction::fee_metered_bytes(&transaction).unwrap();
         Executor::charge_nexus_fees(&mut tx, &ALICE_ID, &transaction, None, tx_bytes_len, 1, 1)
             .unwrap();
         let scoped = AssetId::with_scope(
@@ -1074,7 +1074,7 @@ mod tests {
             "metered receipt".into(),
         )])
         .sign(ALICE_KEYPAIR.private_key());
-        let metered = crate::executor::fee_metered_bytes(&transaction).unwrap();
+        let metered = iroha_data_model::transaction::fee_metered_bytes(&transaction).unwrap();
         assert_eq!(
             metered,
             norito::canonical_frame_len(transaction.payload()).unwrap()
@@ -1144,7 +1144,7 @@ mod tests {
             tx.current_tx_hash = Some(signed.hash());
             tx.tx_call_hash = Some(Hash::from(signed.hash_as_entrypoint()));
             tx.current_lane_id = Some(iroha_model_base::topology::LaneId::SINGLE);
-            let tx_bytes_len = norito::canonical_frame_len(signed.payload()).unwrap();
+            let tx_bytes_len = iroha_data_model::transaction::fee_metered_bytes(&signed).unwrap();
             assert!(
                 Executor::charge_nexus_fees(
                     &mut tx,

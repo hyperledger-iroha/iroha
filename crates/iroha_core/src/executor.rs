@@ -66,7 +66,8 @@ use iroha_data_model::{
     smart_contract::payloads::{ExecutorContext, Validate as ValidatePayload},
     transaction::{
         Executable, ExecutableBatchItem, FeeChargeKind, FeeChargeLimit, FeePaymentIntent,
-        SignedTransaction, executable::ContractInvocation, signed::TransactionPayload,
+        SignedTransaction, executable::ContractInvocation, fee_metered_bytes,
+        fee_metered_draft_bytes, signed::TransactionPayload,
     },
     trigger::TriggerId,
 };
@@ -4672,21 +4673,6 @@ pub(crate) fn compute_nexus_fee_amount(
     }
     Ok(fee)
 }
-/// The per-byte Nexus fee basis of a signed transaction
-/// (`specs/account_id_commitment.md` section 5.8).
-///
-/// Fee admission, the execution fee meter, settlement and the Nexus fee receipt all bill this one
-/// number. The primary signature and the multisig bundle are not billed per byte.
-///
-/// TODO(account-id cutover): add the canonical Norito length of the transaction's
-/// `authority_witness`. Until then the witness is the controller embedded in the payload's
-/// authority, which the payload's canonical frame length already counts, so this is that length.
-///
-/// # Errors
-/// Propagates the Norito error when the payload cannot be measured.
-pub(crate) fn fee_metered_bytes(transaction: &SignedTransaction) -> Result<usize, norito::Error> {
-    norito::canonical_frame_len(transaction.payload())
-}
 /// The transaction a Nexus fee quote measures.
 #[derive(Clone, Copy)]
 pub(crate) enum FeeQuoteSubject<'a> {
@@ -4703,16 +4689,18 @@ impl<'a> FeeQuoteSubject<'a> {
             Self::Draft(payload) => payload,
         }
     }
-    /// The per-byte fee basis.
+    /// The per-byte fee basis, from its one owner in the data model: [`fee_metered_bytes`] of a
+    /// signed transaction and [`fee_metered_draft_bytes`] of a draft, which bill the same bytes
+    /// (`specs/account_id_commitment.md` section 5.8).
     ///
-    /// TODO(account-id cutover): a draft carries no witness yet, so from the cutover its
-    /// payload length is less than [`fee_metered_bytes`] of the signed transaction. Draft quotes
-    /// must then add the length of the witness the signer will attach (supplied by the caller),
-    /// or strict admission refuses a transaction whose charge limits were quoted from its draft.
+    /// TODO(account-id cutover): a draft carries no witness. At the flip
+    /// [`fee_metered_draft_bytes`] takes the witness the signer will attach, so `Draft` carries
+    /// it (supplied by the caller, with no default); otherwise strict admission would refuse a
+    /// transaction whose charge limits were quoted from its draft.
     pub(crate) fn metered_bytes(self) -> Result<usize, norito::Error> {
         match self {
             Self::Signed(transaction) => fee_metered_bytes(transaction),
-            Self::Draft(payload) => norito::canonical_frame_len(payload),
+            Self::Draft(payload) => fee_metered_draft_bytes(payload),
         }
     }
 }
@@ -5088,9 +5076,9 @@ fn evaluate_nexus_fee_admission_payload(
 }
 /// Quote and validate the exact fee funding source for a canonical unsigned draft.
 ///
-/// The fee byte component is measured over the canonical [`TransactionPayload`] encoding, which
-/// until the account-ID cutover equals the [`fee_metered_bytes`] of the signed transaction, so
-/// this result remains identical after the payload is signed. The supplied intent must already
+/// The fee byte component is [`fee_metered_draft_bytes`] of the payload, which equals
+/// [`fee_metered_bytes`] of the signed transaction, so this result remains identical after the
+/// payload is signed. The supplied intent must already
 /// contain adequate signature-bound charge limits. Protocol and successful-claim exemptions return
 /// an accepted zero-component quote because execution skips the same exact signed payloads.
 /// `sccp_committed_time_ms` must come from the same original committed source as `world`

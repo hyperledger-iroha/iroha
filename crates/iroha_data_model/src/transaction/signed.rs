@@ -2792,24 +2792,40 @@ impl MultisigSignatures {
 /// Bytes the Nexus per-byte fee bills for `transaction`
 /// (`specs/account_id_commitment.md` section 5.8).
 ///
-/// This is the canonical frame length of the payload alone, the number
-/// `crates/iroha_core/src/executor.rs` bills today; the primary signature and
-/// the multisig bundle stay unbilled.
-///
-/// TODO(account-id cutover): the executor does not call this yet. Its three
-/// measurement sites (the fee-admission precheck, settlement and the execution
-/// fee meter) still measure the payload themselves; they move to this function,
-/// so that all three bill one number. At the flip it adds the witness term of
-/// section 5.8, the length of the witness's bare Norito encoding
-/// ([`CarriedAuthorityWitness::encoded_len`]). Before the flip
-/// `payload.authority` embeds the controller, and billing the carried witness
-/// as well would bill the key twice.
+/// This is the one owner of the fee basis of a signed transaction. Core's fee
+/// admission, the generic carrier's fee bound, settlement, the execution fee
+/// meter and the Nexus fee receipt check all bill this number, and a quote of
+/// the transaction's unsigned draft bills [`fee_metered_draft_bytes`] of the
+/// same payload, which is equal. The primary signature and the multisig bundle
+/// are not billed.
 ///
 /// # Errors
 ///
 /// The serialization error when the payload cannot be measured.
 pub fn fee_metered_bytes(transaction: &SignedTransaction) -> Result<usize, norito::core::Error> {
-    norito::canonical_frame_len(transaction.payload())
+    fee_metered_draft_bytes(transaction.payload())
+}
+
+/// Bytes the Nexus per-byte fee bills for the transaction an unsigned draft
+/// `payload` becomes once it is signed (`specs/account_id_commitment.md`
+/// section 5.8): today the canonical frame length of the payload, so a quote
+/// of the draft and every billing site of the signed transaction
+/// ([`fee_metered_bytes`]) bill the same bytes.
+///
+/// TODO(account-id cutover): at the flip the basis adds the witness term, the
+/// length of the witness's bare Norito encoding
+/// ([`CarriedAuthorityWitness::encoded_len`]). This function then takes the
+/// witness the signer will attach, with no default, and
+/// [`fee_metered_bytes`] passes the transaction's carried witness, so the
+/// term is added here once. Before the flip `payload.authority` embeds the
+/// controller, and billing the carried witness as well would bill the key
+/// twice.
+///
+/// # Errors
+///
+/// The serialization error when the payload cannot be measured.
+pub fn fee_metered_draft_bytes(payload: &TransactionPayload) -> Result<usize, norito::core::Error> {
+    norito::canonical_frame_len(payload)
 }
 
 impl norito::json::FastJsonWrite for TransactionEntrypoint {

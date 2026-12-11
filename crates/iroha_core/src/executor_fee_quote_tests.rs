@@ -541,12 +541,15 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
         pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS)
     );
 }
-/// Before the account-ID cutover the per-byte fee basis of a signed transaction is its payload's
-/// canonical frame length, for a single-key and a multisig authority alike, and a draft and its
-/// signed transaction meter the same bytes. Neither the primary signature nor the multisig bundle
-/// is billed (`specs/account_id_commitment.md` section 5.8).
+/// A quote and the execution of the transaction it prices bill the same bytes, for a single-key
+/// and a multisig authority alike: the draft quote bills the data model's
+/// `fee_metered_draft_bytes` and every execution billing site (settlement, the execution fee
+/// meter, the Nexus fee receipt check) its `fee_metered_bytes`, the one owner of the basis.
+/// Before the account-ID cutover that basis is the payload's canonical frame length. Neither the
+/// primary signature nor the multisig bundle is billed (`specs/account_id_commitment.md`
+/// section 5.8).
 #[test]
-fn fee_metered_bytes_match_the_payload_frame_for_single_key_and_multisig_transactions() {
+fn fee_quote_and_execution_bill_the_same_bytes_for_single_key_and_multisig_transactions() {
     let network = executor_test_network_id(b"fee-metered-bytes");
     let builder = |authority: AccountId| {
         TransactionBuilder::new(
@@ -558,8 +561,14 @@ fn fee_metered_bytes_match_the_payload_frame_for_single_key_and_multisig_transac
     };
     let assert_parity = |signed: &SignedTransaction| {
         let payload_frame = norito::canonical_frame_len(signed.payload()).expect("payload frame");
+        // Execution: settlement, the fee meter and the receipt check bill this.
         assert_eq!(
             fee_metered_bytes(signed).expect("metered bytes"),
+            payload_frame
+        );
+        // Quote of the unsigned draft.
+        assert_eq!(
+            fee_metered_draft_bytes(signed.payload()).expect("draft bytes"),
             payload_frame
         );
         assert_eq!(

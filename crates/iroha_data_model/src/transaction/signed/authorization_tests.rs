@@ -1583,11 +1583,22 @@ fn fee_metered_bytes_bill_the_payload_frame_alone() {
             .len()
     );
     assert!(billed < norito::encode_canonical(&transaction).unwrap().len());
+    // A quote of the unsigned draft bills the same bytes as the signed
+    // transaction.
+    assert_eq!(
+        super::fee_metered_draft_bytes(transaction.payload()).unwrap(),
+        billed
+    );
     let signer = checked_random_keypair();
     let member = MultisigMember::new(signer.public_key().clone(), 1).unwrap();
     let policy = MultisigPolicy::new(1, vec![member]).unwrap();
     let multisig = multisig_builder(0x6E, policy.clone())
         .sign_multisig_with_policy(&policy, [signer.private_key()]);
+    assert_eq!(
+        super::fee_metered_draft_bytes(multisig.payload()).unwrap(),
+        super::fee_metered_bytes(&multisig).unwrap(),
+        "a multisig draft quote bills the bytes of its signed transaction"
+    );
     let mut without_bundle = multisig.clone();
     without_bundle.multisig_signatures = None;
     assert_eq!(

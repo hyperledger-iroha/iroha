@@ -1596,7 +1596,7 @@ fn funded_original_lane_slashing_scenario(complete_replacement: bool) {
             policy.per_instruction_fee
         );
         assert_eq!(receipt.schedule.per_gas_unit_fee, policy.per_gas_unit_fee);
-        let payload_bytes = norito::canonical_frame_len(signed.payload()).unwrap();
+        let payload_bytes = iroha_data_model::transaction::fee_metered_bytes(&signed).unwrap();
         assert_eq!(receipt.schedule.tx_bytes_len, payload_bytes as u64);
         assert_eq!(receipt.schedule.instruction_count, 1);
         assert_eq!(

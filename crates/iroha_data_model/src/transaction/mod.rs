@@ -23,7 +23,7 @@ pub use signed::{
     FeePaymentIntent, FeePaymentIntentError, PrivacySubmissionRefV1, ReferencedKeys,
     ReferencedMembers, SignedTransaction, SponsorFeePayment, TransactionBuilder, TransactionDomain,
     TransactionEntrypoint, TransactionPayload, TransactionResult, TransactionResultInner,
-    TransactionSignature, fee_metered_bytes,
+    TransactionSignature, fee_metered_bytes, fee_metered_draft_bytes,
 };
 pub use signed_attachments::{
     ActionAuthorityBindingV1, ActionIntentV1, ActionInvocationBindingV1, ActionOperationV1,

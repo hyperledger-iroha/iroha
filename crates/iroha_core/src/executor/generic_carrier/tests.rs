@@ -187,7 +187,7 @@ fn selected_carrier_quotes_signed_vm_exposure_without_changing_native_metering()
     assert_eq!((quote.1, quote.2), (1, 8_000_000));
     assert_eq!(
         quote.0,
-        norito::canonical_frame_len(carrier.payload()).unwrap()
+        iroha_data_model::transaction::fee_metered_bytes(&carrier).unwrap()
     );
 
     let native = signed(
