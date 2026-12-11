@@ -2449,6 +2449,7 @@ more reds are expected there:
 | `iroha_data_model/tests/fixtures/model_concrete_identity_frames.json` and `block_message_send_identity_frame.json`, with their SHA-256 in `model_concrete_identity_frames.md` | `concrete_identity_tests.rs` with `--features http`: `concrete_identity_frames_match_capture`, `concrete_stream_block_header_and_signature_match_capture` and `block_message_send_identity_projection_matches_capture` | series step 1 | the ignored `capture_current_concrete_identity_frames` (`--features http`), which prints both |
 | `fixtures/core/first_release_history/` (its block frames hold `SignedTransaction`), with the manifest's `history_sha256` | `iroha_core` `sumeragi/node/tests/history_cutover_tests.rs` `pinned_history_of_an_earlier_build_replays_to_its_pinned_state`; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire`. Not run at step 1: `iroha_data_model/examples/block_archive.rs` `verifies_historical_records_and_rejects_gaps` (needs `--examples` and `norito/compression`) | series step 1 | the ignored `capture_pinned_first_release_history` in the same file; the regeneration commit records the new `history_sha256` (the section 9.1 declaration) |
 | The release wire identity, `release_identity::wire_schema_hash`, pinned as `6dd75f60…` | `iroha_core` `snapshot/byte_accounting_tests.rs` `snapshot_accounting_keeps_release_wire_and_abi_pins` and `state/trigger_lifecycle_tests.rs` `lifecycle_compact_wire_identity_and_unchanged_ivm_abi` | already red at HEAD, independently of this cutover (it computes `20f46b…`); series step 1 moves it again (`db734b…`), and series step 2 again (block roots contain `SealedCommitment` entrypoints) | none: both tests print the computed value, which is re-pinned by hand in step 5's compile phase (section 9.4) and again in phase 4 |
+| `iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json` (I105 account literals in its alias, manifest and order records, and finalized block hashes) | `iroha_core` `iroha_core_group_04` `pin_registry::pin_registry_snapshot_matches_fixture` | already red before the series, independently of this cutover: the test chain's genesis signs `default_genesis_confidential_policy_hash`, whose SCCP input gained `ton_testnet` in f3bebe5cdd. Its account literals move again at the flip, so it is regenerated once, in phase 4 | the same test with `UPDATE_FIXTURES=1` (`--features iroha-core-tests`), which writes the file and then fails |
 | `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` (historical signed bytes, never rewritten) | `iroha_core` `state/world_state_accumulator_tests.rs` `retired_schema_genesis_does_not_bind_the_current_empty_world`, which now fails at decode, before the property it tests; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire` | series step 1 | none: the bytes are history and are not regenerated. Phase 4 resolves the readers (open item 34; provisional ruling: delete the test) |
 | `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1; series step 2 moves it again (`SignedQuery` and `SignedSealedTransactionCommitment` gain a field) | `kagami advanced schema` |
 | `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` (which no test checks) | `tests/manual_frame_identity/query_time.rs` `public_query_and_time_frames_match_capture` | series step 2 | the ignored `capture_current_query_and_time_identity_frames` |
@@ -3223,13 +3224,13 @@ The cutover lands in four phases.
       including their hand codecs of `SignedTransaction` and C#'s of
       `SignedQuery` (sections 6.3 and 6.7).
 
-   Series step 1 is one commit. It spans the data model (the carried witness
-   and `SignedTransaction::verify_signature`), Core's steps W1 to W4 on every
-   admission path of section 5.3, and the consumers that the changed types
-   break at compile time. It cannot be split. Once the transaction carries a
-   witness, an admission path that uses the witness without the binding check
-   verifies the signature under a key the sender chose, so the sender could
-   name any authority. The single-Ed25519 fast paths
+   Series step 1 is one commit, `bab0e101d3`. It spans the data model (the
+   carried witness and `SignedTransaction::verify_signature`), Core's steps W1
+   to W4 on every admission path of section 5.3, and the consumers that the
+   changed types break at compile time. It cannot be split. Once the
+   transaction carries a witness, an admission path that uses the witness
+   without the binding check verifies the signature under a key the sender
+   chose, so the sender could name any authority. The single-Ed25519 fast paths
    (`has_single_ed25519_signature`, `parsed_single_ed25519_key`), for example,
    verify without calling `verify_signature`. Each takes its key from the
    checked accessor of section 4 (section 5.3, checked accessor on every fast
@@ -3271,15 +3272,14 @@ The cutover lands in four phases.
    submission handler; warm and cold evidence; and blocks with two faults,
    each reporting the first error D2 chooses.
 
-   The units that make local refusals defer (section 11, decided during
-   implementation on 2026-12-11) are each their own commit and may land as
-   soon as each compiles after step 1, before or after unit 1b. None of them
-   changes a witness rule. What is fixed: unit 1b lands before step 2, and
-   unit 1b and every local-refusal unit land before any network
+   The units that make local refusals defer (B1 to B7 and A8, section 11,
+   decided during implementation on 2026-12-11) are each their own commit and
+   may land as soon as each compiles after step 1, before or after unit 1b.
+   None of them changes a witness rule. Still to land before step 2: unit 1b
+   and every local-refusal unit. All of them land before any network
    qualification (section 11). The encode-refusal unit (B5) and step 2 both
-   edit `transaction/signed.rs`, so B5 lands first and step 2 is prepared on
-   top of it; the crypto allocation unit (B1) touches no file of either
-   step.
+   edit `transaction/signed.rs`, so step 2 is prepared on top of B5; the
+   crypto allocation unit (B1) touches no file of either step.
 
    In series step 2, `SignedQuery::authority_key()` and
    `SignedSealedTransactionCommitment::authority_key()` bind the carried field
@@ -3876,9 +3876,9 @@ The coordinator's provisional rulings:
   node-local JSON parser refusal becomes a committed transaction-limit
   verdict) and B5 (panics under an exhausted encode budget in block
   preparation). A local-refusal unit may land as soon as it compiles after
-  step 1, also before unit 1b, which lands before step 2; B5 lands before
-  step 2 (the coordinator's provisional ruling; section 9.4 gives the
-  reason).
+  step 1, also before unit 1b; unit 1b and every local-refusal unit land
+  before step 2 (the coordinator's provisional ruling; section 9.4 gives the
+  reason for B5).
 - Series step 1, round 3B: the pre-commit review of the compiled step 1 was
   done by two independent Opus 5.5 reviewers, one for Torii, the daemon, the
   CLI and the clients and one for the Core and data-model delta, not by
@@ -4131,8 +4131,9 @@ list hold the evidence.
 - **Item 33, attribution of a Torii batch refusal (low).**
   - Question: whether a refused batch names the refused input.
   - Facts: a refusal of `/v1/pipeline/transactions/batch` is atomic and
-    carries no input index, so the honest neighbours of a refused input get
-    its verdict. Present at base and unchanged by step 1.
+    carries no input index (`lib_pipeline_handlers.rs:96-106`), so the
+    honest neighbours of a refused input get its verdict. Present at base
+    and unchanged by step 1.
   - Options: leave it as it is for the first release, or add the index; a
     per-input outcome body is a public API change.
   - Recommended: none recorded.
@@ -4151,11 +4152,26 @@ list hold the evidence.
     below gives the reasons).
   - Blocks: phase 4's handling of the continuity fixture's readers.
   - Meanwhile: the test is expected red from series step 1 (section 9.1).
+- **Item 35, runtime-validity census differences (outside the cutover).**
+  - Question: how the census and the code are reconciled for Parliament's
+    bootstrap purpose and the KAGEMUSHA predecessor-release count.
+  - Facts: item 35; Taira's fresh-genesis qualification runs under the
+    compiled bootstrap authorization with no ballot qualification.
+  - Recommended: none recorded.
+  - Blocks: nothing in the series.
+  - Meanwhile: the five differences stay unrefreshed.
+- **Item 36, two SoraFS stream-token test lifetimes (low; outside the
+  cutover).**
+  - Question: whether to lengthen the two tests' record and token
+    lifetimes, or give them a fixed block clock.
+  - Facts: item 36. Present at base; both fail intermittently under load.
+  - Recommended: none recorded.
+  - Blocks: nothing in the series.
+  - Meanwhile: both tests can fail on a loaded host.
 
 Open work and evidence that need no owner decision: items 7 (SCCP workstream),
 10 (Norito frame vectors), 13 (access to the claim application, adoption
-blocker 1) and 19 (the State inventory at `H`, adoption blocker 2). Item 35
-lists facts for the owner from outside the cutover.
+blocker 1) and 19 (the State inventory at `H`, adoption blocker 2).
 
 The open items in detail:
 
@@ -4740,6 +4756,20 @@ The open items in detail:
     The fifth is the KAGEMUSHA predecessor-release count from 0c8b387b86:
     `iroha_core_zk` `kagemusha_wallet_enrollment_v1/owner/prekey_owner.rs` has
     seven `release` sites where the census records two.
+36. Two SoraFS stream-token tests whose time budget is shorter than their
+    commits on a loaded host (found by the contracts lane's run of the
+    failures present at base; outside the cutover). Both are in `irohad`
+    `signer_operation/stream_token/native/`.
+    `tests/checked_reservation/expiry.rs`
+    `expired_local_record_rejects_after_successful_finalized_before_provider`
+    gives its record 8 s (`EXPIRING_RECORD_LIFETIME_MS`), which must cover
+    enrolment, Current and Reserve while one commit takes 1 to 6 s under
+    load. `tests.rs`
+    `native_production_issuer_releases_verifiable_cid_token_and_rechecks_revocation`
+    issues a 60 s token (`default_ttl_secs`); its 26 phases took 57.4 s
+    against an expiry 59.2 s after the first block. Both fail intermittently
+    under load. Options: longer lifetimes, or a fixed block clock in the
+    tests. The owner decides.
 
 ## Appendix A. Reference algorithm
 
