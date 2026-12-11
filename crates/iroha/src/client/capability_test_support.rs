@@ -96,5 +96,7 @@ pub(super) fn multisig_member_context(client: &super::Client) -> super::Client {
     builder.account = AccountId::new_multisig(
         MultisigPolicy::new(1, vec![member]).expect("valid multisig policy"),
     );
-    builder.build().expect("a member key binds the multisig context")
+    builder
+        .build()
+        .expect("a member key binds the multisig context")
 }
