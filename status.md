@@ -261,7 +261,8 @@ rotation apply no padding mask, and the public commitment of the class is open
 ([N15](roadmap.md#ledger-consensus-and-configuration)). This policy format has
 no qualified rollout onto a network holding earlier private-settlement material.
 The shipped file wallet cannot spend an output it received in an earlier
-settlement on the same pool ([N16](roadmap.md#ledger-consensus-and-configuration)).
+settlement on the same pool without externally supplied openings, credentials
+and witnesses ([N16](roadmap.md#ledger-consensus-and-configuration)).
 See the [protocol](specs/private_settlement.md).
 
 The flattened derived indexes store one row per key/member, with separate

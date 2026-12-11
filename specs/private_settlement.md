@@ -405,11 +405,15 @@ probability of that event anywhere in the domain is at most L/M³. Outside
 that event a concealed offset has guessing probability at most 1/M even with
 the masked batch fixed. In the lazy-sampled oracle, a first query to a
 concealed internal compression needs an unseen 384-bit child label. With q
-classical observer queries and t total oracle evaluations and labels, the
-single-proof distinguishing bound is of order L/M³ + 4qL/M + t²/2³⁸⁴,
-plus sampler or truncation errors. This argument requires independent
-review. Concrete SHA3 privacy, quantum oracle access, adaptive repeated
-proofs, witness-dependent failure and host side channels remain open.
+classical observer queries and t total oracle evaluations and labels, these
+terms give only a candidate bound. The proposed single-proof estimate is of
+order L/M³ + 4qL/M + t²/2³⁸⁴, plus sampling and truncation terms. We have
+not established joint real/simulated transcript indistinguishability,
+including adaptive oracle queries, unopened Merkle frontiers and the
+reconstructed FRI terminal. Fixed-opening agreement and verifier acceptance
+do not establish end-to-end zero knowledge. Concrete SHA3 privacy, quantum
+oracle access, adaptive repeated proofs, witness-dependent failure and host
+side channels remain open.
 
 Mask sampling assumes a secure private prover RNG. Each boundary candidate
 combines fresh source bytes by XOR with a domain-separated SHAKE256 stream
@@ -448,7 +452,7 @@ mandatory `capsule_padding` field of `PrivateSettlementAuditPolicyBodyV1`: every
 policy names one, there is no default, and the policy digest covers it, so one
 authenticated policy revision fixes one class. Different policies, and so
 different legs of one bundle, can have different classes. The sealer takes the
-class from the authenticated policy; no caller argument, request field, node
+class from its supplied policy; no caller argument, request field, node
 setting or default selects it. Shared capsule validation,
 `PrivateSettlementAuditCapsuleV1::validate_against(policy)`, checks in this
 order: the policy itself (its recomputed body digest), the version, the AAD
@@ -456,8 +460,12 @@ binding (`AuditCapsuleBindingMismatch`), the class, which must equal
 `policy.body.capsule_padding`
 (`PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch`), the
 nonce and ciphertext length (`InvalidAuditCapsuleCiphertext`), and the
-wrapped-DEK rows. Every site that accepts a new or retained capsule reaches the
-class check through that function against the authenticated policy: the sealer,
+wrapped-DEK rows. Shared validation recomputes the supplied policy digest and
+checks the capsule against that policy. Admission, selected-context
+verification and authorized historical access bind the policy digest to the
+corresponding governance revision. The low-level sealer checks its supplied
+policy and AAD. Every site that accepts a new or retained capsule reaches the
+class check through that function: the sealer,
 which validates its own output, provisional share material, the certified
 upload, committee leg validation before a Prepare vote, every sidecar record
 read (restart recovery included), opening, the auditor view before it unwraps a
@@ -473,7 +481,8 @@ or publication (see
 the prepared Rust SDK operation). A larger class needs its own resource and
 governance decision. For operators choosing a policy's class,
 `smallest_capsule_padding_v1(len)` returns the smallest class whose frame holds
-`len` plaintext bytes, or none above `KiB256`. The sealer, the opener and this
+`len` plaintext bytes. It returns none for zero or more than 262,136 bytes. The
+sealer, the opener and this
 helper share one frame-capacity calculation (the class size minus the 8-byte
 `APC1` header). The helper reports only a mathematical fit, consults neither the
 governed mask nor a byte ceiling, and settlement never selects a class with it.
@@ -584,8 +593,9 @@ evidence but cannot add an approval to an old-policy in-flight leg.
 The retained capsule is validated against its original policy revision: its
 class must equal the class of that historical policy body, whose digest the
 governance revision committed. Access authorization is checked separately against
-the current revision. A successor revision's class, or a later mask, is never
-applied to bytes sealed earlier.
+the current revision. Historical reads use the original capsule class and
+current access authority. Fresh resubmission of old bytes still faces current
+admission.
 
 The Rust production transport accepts a separately governed
 `PrivateSettlementCommitteeAuthorityV1` and contacts exactly four distinct
@@ -697,8 +707,9 @@ force excludes. Fresh material in that class is refused by admission and by the
 pre-write recheck (see the share route and committed validity policy) until the
 mask permits the class or governance rotates the pool to a revision whose class
 it permits. When a successor mask takes effect at its height `E`, a revision
-whose class it excludes stays recorded and active, admits no fresh material from
-`E`, and can be rotated out under the ordinary rotation guards.
+whose class it excludes stays recorded and active, admits no fresh material at
+a check whose last committed view is at or after `E`, and can be rotated out
+under the ordinary rotation guards.
 Original-policy recovery, historical access and close-out are unchanged.
 
 No pool activation or rotation can run in the genesis block: block `h` resolves
@@ -873,10 +884,15 @@ The share route runs these steps in order:
    A block that commits after that fresh view and before the signature is
    not seen: Torii reads committed state without ordering against block
    commit, and the store lock does not order against it either, so no local
-   guard closes this window. A share signed in it is unusable, because
-   registration and finalization refuse a bundle with a committed receipt or
-   abort. Its cost is the record: it stays charged to its own sponsor, the
-   only account that may upload for that manifest, until its signed
+   guard closes this window. Class membership is decided at the last
+   committed view used by the check. A terminal receipt or Abort defeats
+   subsequent use of that bundle, and a changed head can defeat Prepare. A
+   mask change after that view does not invalidate the signature or release
+   retained custody. Fresh promotion still checks the current mask.
+   Registration, Prepare and finalization retain their own height and state
+   checks. A share signed in this window costs its record: it stays charged
+   to its own sponsor, the only account that may upload for that manifest,
+   until its signed
    retention passes, unless a committed receipt that binds its exact material
    releases the charge earlier (see unbound records below). An abort alone
    does not.
@@ -905,10 +921,13 @@ The share route runs these steps in order:
      of the committed private-settlement policy parameter, or the protocol
      default, which permits all four classes, when that parameter is absent; a
      present parameter that does not decode as a valid canonical policy
-     entitles nothing. So from a mask change's effective height no fresh
-     material is admitted in a class it excludes, even under a revision that
+     entitles nothing. Class membership is decided at this committed view, so
+     a check whose view is at or after a mask change's effective height admits
+     no fresh material in a class it excludes, even under a revision that
      remains active, and custody already held stays readable;
-   - its digest is non-zero and equals the pool's restricted policy digest;
+   - the governance digest (`governance_digest`) of the pool's committed
+     governance is non-zero and equals the pool's restricted policy digest. A
+     mask-permitted class alone is never an entitlement;
    - route, pool and asset binding match;
    - the pool does not retire at or before the leg's expiry;
    - the statement spends the current committed head (`old_epoch`, `old_root`);
@@ -1223,8 +1242,9 @@ independent Prepare QC remains authoritative. Members that hold only provisional
 material do not appear in the recovery read, so a read-only resume reports
 Prepare pending, not failed, when fewer than three members of a committee answer
 and the members that did not refuse admission can still form a quorum (at most
-one refuses); active continuation then repeats the journal-bound promotion before
-any vote. When a leg's promotion, vote or handoff pass then falls short of
+one refuses); active continuation then repeats the journal-bound promotion, to
+the members that the audit wait below selects, before any vote. When a leg's
+promotion, vote or handoff pass then falls short of
 quorum, the call can return a typed refusal observed in that failed pass; it
 need not be the refusal that decided the quorum. A leg's initial strict recovery
 read with fewer than three bound replies likewise returns an observed refusal,
@@ -1233,13 +1253,89 @@ read can fail the same way after the leg's votes and handoff, and sibling legs
 proceed concurrently meanwhile. The two-refusal rule belongs to the read-only
 Prepare probe alone: with two refusals and fewer than three bound replies it
 returns the preferred refusal.
+The prepared operation asks for no Prepare vote until three counted members of
+every pending leg's committee report the audit threshold (`Audited` or later).
+The operation keeps, per pending leg and only in memory for its current Prepare
+round, each member's last definitive answer to this journal's promotion in this
+process. An acknowledgement (stored or already stored) binds the member. 409
+`private_settlement_conflict` marks it conflicted and ends an earlier binding
+until the member acknowledges again. Any other failure changes neither. Every
+such answer is applied once its leg's requests have joined, a rehydration's
+answer last, whether or not that leg's or another leg's promotion then fails. In
+a pass a member is counted when it is bound and, in that pass, either
+acknowledged the promotion or reports a status row whose lifecycle is not
+terminal. A status row alone never counts: it names no availability certificate.
+The binding is exact because a sidecar never replaces a certified record, and it
+answers a promotion under another availability certificate with 409
+`private_settlement_conflict` and writes nothing.
+
+A first start reads no status. A continuation of the waiting round first reads
+every pending leg's status from each member. Three members of one pending
+committee that report terminal custody (`Aborted` or `Expired`), bound or not,
+end the call with the protocol error `private-settlement committee reported
+terminal custody` before any upload and before any Prepare vote request,
+whatever the other legs answer. The pass then selects uploads for each pending
+leg on its own:
+
+- A leg with fewer than three counted members, which is every leg on a first
+  start and in a new process, is promoted to its whole committee under the
+  promotion quorum rule, conflicted members included, with the journaled
+  certificate and at most one rehydration of each failed member. One call does
+  this at most twice per leg; after that the leg waits.
+- A leg with three counted members sends one upload, with no rehydration, to
+  each member that is neither bound nor conflicted, at most once per member in
+  one call: in the first Prepare pass of a call that resumes the round, and
+  otherwise in the pass whose status read finds three counted members of every
+  pending leg at the threshold. In that first pass of a resuming call, such a
+  leg with fewer than three of its counted members at the threshold instead
+  sends that one upload, with the journaled certificate, to every member that is
+  not counted in the pass: also to a conflicted member and to a bound member
+  that reports no row, whatever a status row says about it. If that upload fails
+  other than by 409 `private_settlement_conflict` or an admission refusal, the
+  member gets at most one rehydration: one availability request with the
+  original material and, when that member answers it, one more upload. The
+  upload and its rehydration are charged to the member's allowance for the call
+  before anything is sent. A matching acknowledgement binds the member again,
+  and a repeated 409 leaves it conflicted. A failure there is no failure of the
+  pass.
+- Otherwise the pass uploads nothing, so a committee whose bound members are
+  still being audited receives no upload, however short the poll interval.
+
+After the uploads the terminal check runs again over that pass's
+acknowledgements and status rows and takes precedence over a promotion error. A
+promotion that fell short of its quorum then ends the call with its own error
+(the preferred admission refusal, else the first failure), with every member's
+answer already applied. Otherwise the pass asks for Prepare votes when three
+counted members of every pending leg report the threshold, a member being judged
+by its acknowledgement in that pass, else by its status row; if not, the round
+waits. Nothing is journaled for a terminal or promotion error, and the round
+keeps, with no failure, the state the workflow engine recorded before the pass
+(waiting, for a continuation).
+
+Bound and conflicted members and the per-call upload counts live only in the
+operation's memory: a new process or a new round starts with none, every call
+starts with fresh counts, and a leg whose Prepare vote collection fails loses
+its bound and conflicted members. After the first Prepare pass returns pending,
+the caller's `observation_timeout` limits when another pass may start. Between
+passes the client sleeps, on the operation's workflow clock, for the lesser of
+`PrivateSettlementRunOptions::prepare_audit_poll_interval` (default: the
+workflow `poll_interval`) and the remaining window. A pass already in progress
+can finish later. If Prepare is still pending when the client observes expiry,
+it returns `RoundPending` with the round available to resume. One limit remains:
+a bound member that loses its durable record and is then promoted by a competing
+coordinator under another certificate still counts while it reports a row. If
+that leaves its leg short of three votes, the call ends with that leg's vote
+error (the typed phase quorum error, or a typed refusal observed in that pass as
+stated above), the leg loses its bound and conflicted members, and the next call
+promotes the leg's whole committee again.
 The prepared operation's active Commit collection, whose every failed leg fell
 short only by members answering the Commit signer's uniform phase rejection,
 as voters whose State has not yet applied the Register answer, is collected
 again within the caller's `observation_timeout`; step 6 of the lifecycle states
 the condition, the bounds and what the call returns when they end the wait.
-The SDK does not repeat a Prepare vote pass, a read-only probe or a standalone
-collector's collection within a call.
+While Prepare waits for audit, the client may repeat read-only probes, committee
+status reads and the bounded uploads stated above within one call. This wait
+does not retry a failed Prepare vote collection or a standalone collection.
 Recovery to a replica missing the original provisional material is still being
 qualified. The new SDK tests use
 synthetic outputs with real certificates; genuine localnet integration remains an
@@ -1325,7 +1421,8 @@ a later leg is excluded; a policy read may precede that refusal. Checking the
 padding class reads the authorized policy; exact sizing may also read the staged
 wallet authorization.
 
-Before the first reservation of any leg, one-call preparation sizes every leg. On
+Before reserving any leg, fresh preparation sizes each leg lacking a durable
+prepared artifact and validates any retained artifact against its original cut. On
 the original round lease it verifies each leg's selected context. It reopens a
 durable prepared leg against its original verified selected cut, never a successor:
 the leg's capsule class must equal the class of its original policy, whose digest
@@ -1396,12 +1493,15 @@ verified context and every authorization against the terms, intent and ordinal,
 recomputes every exact length, checks every leg's class against its cut's mask
 before any fit, and takes as the decision the first leg whose class its cut's
 mask excludes or, if none is excluded, the first leg that does not fit. If every
-leg is admitted and fits, nothing is released, and no error releases anything;
-no reported byte count enters the decision. Otherwise the wallet publishes, in
+leg is admitted and fits, nothing is released; no reported byte count enters the
+decision. Otherwise the wallet publishes, in
 one atomic step, the release of those input exclusions and a marker on every leg
 holding the decision and a disposition digest over the request digest, round,
 original contexts, decision and ordered original identities, and only then
-returns the receipt. If every record is a marker identical to the one this
+returns the receipt. A failed eligibility check preserves custody. If
+publication or its acknowledgement is uncertain, reopen the same wallet and
+retry this invocation to establish its disposition. If every record is a marker
+identical to the one this
 invocation recomputes, it returns the same receipt without publishing, which
 covers an acknowledgement lost after the publication, also across a restart. Any
 other state (a missing, mixed, bound, consumed, aborted, differently withdrawn
@@ -1438,10 +1538,11 @@ never-handed-out staged original, and it publishes the release and a marker
 carrying the receipt's redacted parts atomically before it returns that receipt.
 On a complete matching marker set read from its own custody it returns the
 receipt of `PrivateSettlementWithdrawal::replay` without publishing, and in
-every other state it releases nothing. The native session's commands (`Prepare`,
-`Run`, `Prepared`, `Recover`, `Abort`) include no withdrawal; native and
-JavaScript clients withdraw through the Rust operation opened on the same
-wallet, journal and artifact directories.
+every other state it releases nothing. Native and JavaScript clients have no
+withdrawal command: the native session's commands (`Prepare`, `Run`,
+`Prepared`, `Recover`, `Abort`) include none. A holder using those clients must
+use the Rust operation on the same wallet, journal and artifact directories to
+withdraw.
 
 Within one phase the requests to the four validators of a leg's committee
 overlap, and up to four legs overlap, so at most sixteen requests are in flight.
@@ -1715,9 +1816,11 @@ recovery read without new votes. A read-only resume reports a QC held by fewer
 members as pending, or returns a typed refusal under the two-refusal rule above.
 Active continuation reads such a leg again and promotes it only if it is still
 pending on that read; when three members now report the QC it skips promotion
-and votes. Otherwise it promotes the leg and runs the restart-safe collector,
-whose own read may by then find three holders and return their QC without
-votes. If not, a pass that succeeds collects three votes and hands out the QC
+and votes. Otherwise, subject to the audit wait above, it sends the leg's
+journal-bound promotion to the members that wait selects, and runs the
+restart-safe collector only once that wait allows a vote; the collector's own
+read may by then find three holders and return their QC without votes. If not, a
+pass that succeeds collects three votes and hands out the QC
 that read recovered, if any, and otherwise a new equivalent aggregate of those
 votes; a vote, handoff or confirming read that falls short ends the call with
 its error.
@@ -1953,7 +2056,8 @@ which classes fresh material is admitted. Share and upload admission and the
 pre-write recheck compare the class that the authenticated policy body fixes with
 the current limits at their committed view, where a committed policy parameter
 that does not decode admits nothing, and wallet preparation compares it with the
-mask of the original selected cut; none consults a pending successor.
+mask of the original selected cut. Class membership uses the currently effective
+mask. Pending effective heights still bound admission.
 Pool activation and rotation do not consult the mask in this release. The selected-context
 proof authenticates the complete Parameters cell before extracting the extension,
 and the native protocol's exact optional policy row or its absence in the same
@@ -1977,11 +2081,13 @@ overlay. Snapshot restoration checks both current and predecessor policy state.
 No policy-history archive is introduced.
 
 A successor mask that excludes a class drains like any other limit change. Up
-to `E - 1` fresh material in that class is admitted under the current mask only
-with original expiry strictly below `E`, so no admitted obligation in that class
-outlives the boundary. From `E` an audit-policy revision in that class stays
-recorded and active but admits no fresh material, and governance may rotate the
-pool to a permitted class. Registered recovery, exact replay, terminal and
+to `E - 1` fresh material in that class is admitted under the current mask.
+Fresh admission requires original expiry below `E`. Retention, authorized
+historical access and cleanup can continue past `E`. From `E` an audit-policy
+revision in that class stays recorded and active, but a check whose last
+committed view is at or after `E` admits no fresh material in that class, and
+governance may rotate the pool to a permitted class. Registered recovery, exact
+replay, terminal and
 expired cleanup, and retained access continue under their existing rules, and
 retained capsules keep their original class: no mask or class is applied
 retroactively to bytes sealed earlier. Committee Prepare checks the capsule's
@@ -2012,15 +2118,18 @@ and an old policy digest cannot authenticate a newly filled body. Before such a
 rollout, establish that no private-settlement material
 or pending work exists under the old policy format, or complete or drain it with
 the original software while honoring retention, historical audit and wallet
-recovery, and rotate the affected policies under governance before fresh use. A
-historical class is never inferred and no obligation is discarded. If continuity
+recovery, and rotate the affected policies under governance before fresh use.
+The same inventory, retention and recovery checks apply to material produced
+under an earlier APZ1 proof-profile digest. A historical class is never
+inferred and no obligation is discarded. If continuity
 cannot be established, the rollout is withheld; a governed successor that commits
 the class on chain is open roadmap work.
 
 Policy validation checks every permitted capsule padding class against a
 conservative complete-capsule envelope for `min_auditor_approvals` auditors.
 The sealer wraps the DEK for the policy's whole roster, which can be larger, so
-every site that has the roster checks the actual capsule. Actual capsule
+SDK material admission and Torii compare the actual canonical capsule with the
+applicable byte ceiling. Actual capsule
 bounds count canonical `PrivateSettlementAuditCapsuleV1` bytes, including AAD,
 nonce, ciphertext, vector framing, auditor identifiers and every wrapped-DEK row.
 The selected context refuses an audit opening below the governed threshold; SDK
@@ -2085,6 +2194,17 @@ The defaults admit the store's all-new worst case: 256 records at the 11 MiB
 admitted maximum plus their 1 MiB reserves need exactly 3 GiB, and 32 such
 records fit the 384 MiB sponsor byte quota. Grown live records can lower the
 number of new records that fit (see the growth reserve above).
+
+A member's priced committee records (`specs/private_swap.md`: the shared
+evidence object and the staged result of its own priced leg) count against
+`sidecar_max_records` and `sidecar_max_total_bytes` together with the ordinary
+records. Ordinary admission and priced staging apply the same check, which
+also counts uploads admitted but not yet written and the growth reserve of
+every live ordinary record; a priced record is written once and takes no
+reserve, and is not yet charged to a sponsor quota (TODO). A staged leg of
+either kind holds its parent head, nullifiers and output commitments against
+the other kind in the same note pool; a priced leg holds them only while its
+Prepare body has not expired.
 
 Request load per validator follows from the SDK fan-out: one pass of a phase
 sends at most one request per leg to each of the leg's four committee

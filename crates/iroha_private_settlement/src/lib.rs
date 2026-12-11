@@ -911,7 +911,9 @@ impl OneCallPrivateSettlementOperation {
     /// # Errors
     /// A held proof lease, no matching journaled round, an unavailable or unverifiable selected
     /// context, a present or unreadable prepared artifact, unavailable finality evidence, or the
-    /// wallet's refusal. Nothing is released on any error.
+    /// wallet's refusal. A failed eligibility check preserves custody. If publication or its
+    /// acknowledgement is uncertain, reopen the same wallet and retry this invocation to
+    /// establish its disposition.
     pub async fn withdraw_refused(
         &self,
         options: &PrivateSettlementRunOptions,

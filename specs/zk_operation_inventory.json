@@ -13479,6 +13479,7 @@
      "private_settlement_bundle_status_v1",
      "private_settlement_cleanup_carrier_limit_v1",
      "private_settlement_committee_proof_v1",
+     "private_settlement_conflict_v1",
      "private_settlement_leg_ordinal_for_payload_v1",
      "private_settlement_leg_status_v1",
      "private_settlement_manifest_with_availability_v1",

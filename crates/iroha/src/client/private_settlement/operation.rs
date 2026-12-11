@@ -281,7 +281,34 @@ pub struct PrivateSettlementRunOptions {
     /// [`PrivateSettlementPhaseQuorumError`], unless it independently verifies a terminal outcome.
     /// A collection that fails otherwise ends the wait with its own error. Either way the failed
     /// collection journals nothing and sends no Abort, and a later call resumes the Commit round.
+    ///
+    /// The same `observation_timeout` bounds the wait for a pending independent Prepare audit.
+    /// Prepare asks for no vote until three counted members of every pending leg's committee report
+    /// the audit threshold (`Audited` or later); a member is counted when it acknowledged this
+    /// journal's promotion for the current Prepare round in this process, has not since refused it
+    /// with 409 `private_settlement_conflict`, and in the pass acknowledged it or reports a
+    /// non-terminal status row. A waiting pass reads the pending legs' status. A leg with fewer
+    /// than three counted members is promoted to its whole committee, at most twice in one call; a
+    /// leg with three sends one upload per call to each member that is neither bound nor conflicted
+    /// in the current round, in the first pass of a resuming call or in the pass that finds every
+    /// pending leg at the threshold. In that first pass of a resuming call, a leg with three
+    /// counted members but fewer than three of them at the threshold instead challenges once, with
+    /// the journaled certificate, each member that is not counted in the pass, a conflicted member
+    /// included, with at most one rehydration when the upload fails other than by 409
+    /// `private_settlement_conflict` or an admission refusal; a matching acknowledgement restores
+    /// that member's binding. Otherwise the pass uploads nothing. Three members of a pending
+    /// committee reporting `Aborted` or `Expired` end the call with a
+    /// [`PrivateSettlementError::Protocol`] error before any upload or Prepare vote request,
+    /// whatever the other legs answer, and the round stays as it was journaled. After the first
+    /// Prepare pass returns pending, `observation_timeout` limits when another pass may start.
+    /// Between passes the call sleeps, on the operation's workflow clock, for the lesser of
+    /// [`Self::prepare_audit_poll_interval`] and the remaining window. A pass already in progress
+    /// can finish later. If Prepare is still pending when the call observes expiry, it returns the
+    /// round's `RoundPending` error with the round available to resume.
     pub workflow: WorkflowRunOptions,
+    /// Interval between the passes of the wait for a pending independent Prepare audit;
+    /// `None` uses `workflow.poll_interval`. It paces nothing else.
+    pub prepare_audit_poll_interval: Option<std::time::Duration>,
     /// Maximum new finality HTTP reads, including authenticated-prefix catch-up.
     /// Zero permits authenticated cached recovery without acquiring another proof.
     pub max_finality_proof_reads: u16,
@@ -290,8 +317,18 @@ impl Default for PrivateSettlementRunOptions {
     fn default() -> Self {
         Self {
             workflow: WorkflowRunOptions::default(),
+            prepare_audit_poll_interval: None,
             max_finality_proof_reads: 64,
         }
+    }
+}
+impl PrivateSettlementRunOptions {
+    /// The interval of the Prepare audit wait: [`Self::prepare_audit_poll_interval`] when set,
+    /// else `workflow.poll_interval`.
+    #[must_use]
+    pub fn prepare_audit_interval(&self) -> std::time::Duration {
+        self.prepare_audit_poll_interval
+            .unwrap_or(self.workflow.poll_interval)
     }
 }
 /// Verified terminal outcome of the original payment and this coordinator's carrier progress.
@@ -442,6 +479,9 @@ pub struct PrivateSettlementOperation {
     action_lease: WorkflowId,
     driver: Arc<SettlementDriver>,
     ledger: Arc<SettlementLedger>,
+    // The leg evidence its phase owner keeps; each `run` or `abort` call starts its per-call
+    // audit-wait counts afresh.
+    evidence: PrivateSettlementLegEvidence,
     call: tokio::sync::Mutex<()>,
 }
 impl std::fmt::Debug for PrivateSettlementOperation {
@@ -568,6 +608,7 @@ impl AccountClient {
             handle: engine.workflow(plan)?,
             driver,
             ledger,
+            evidence: evidence.clone(),
             call: tokio::sync::Mutex::new(()),
         })
     }
@@ -623,6 +664,8 @@ impl PrivateSettlementOperation {
             .map_err(PrivateSettlementError::Custody)?;
         self.ledger
             .begin_call(usize::from(options.max_finality_proof_reads))?;
+        // The Prepare audit wait's per-call upload counts start here.
+        self.evidence.begin_call()?;
         *lock(&self.driver.wait)? = Some(options.workflow);
         let active = self.active_abort()?;
         let selected = if let Some(journal) = self.load()? {
@@ -659,7 +702,43 @@ impl PrivateSettlementOperation {
                     )
                     .await
             }
-            None => handle.run(self.driver.as_ref(), &options.workflow).await,
+            None => {
+                // An independent auditor may approve after promotion. Keep the original journal
+                // and phase identity while the caller's observation window for the waiting
+                // Prepare round is open, timed and paced on the operation's workflow clock. A
+                // Commit round does not wait here: the driver repeats a refused Commit
+                // collection itself (`SettlementDriver::collect`).
+                let clock = &self.driver.clock;
+                let timeout = u64::try_from(options.workflow.observation_timeout.as_millis())
+                    .unwrap_or(u64::MAX);
+                let interval = options.prepare_audit_interval();
+                let mut waiting: Option<(u32, u64)> = None;
+                loop {
+                    let result = handle.run(self.driver.as_ref(), &options.workflow).await;
+                    let Some(step) = pending_waiting_round(&result) else {
+                        break result;
+                    };
+                    let began = match waiting {
+                        Some((waiting_step, began)) if waiting_step == step => began,
+                        _ => {
+                            let began = clock.now_unix_ms();
+                            waiting = Some((step, began));
+                            began
+                        }
+                    };
+                    let remaining =
+                        timeout.saturating_sub(clock.now_unix_ms().saturating_sub(began));
+                    if remaining == 0 {
+                        break result;
+                    }
+                    clock
+                        .sleep(interval.min(std::time::Duration::from_millis(remaining)))
+                        .await;
+                    if clock.now_unix_ms().saturating_sub(began) >= timeout {
+                        break result;
+                    }
+                }
+            }
         };
         let original_error = self.ledger.take_error()?;
         let journal = self.load()?;
@@ -1035,6 +1114,21 @@ impl SettlementDriver {
             unsigned_payload,
         })
     }
+}
+
+/// The step of a round left waiting that the caller's observation window may ask again.
+///
+/// Only the Prepare round (pending independent audit) waits. A Commit collection that falls
+/// short on refused votes is repeated by the driver (`SettlementDriver::collect`), never left
+/// waiting; every other step and every other error returns to the caller at once.
+fn pending_waiting_round<T>(result: &std::result::Result<T, WorkflowError>) -> Option<u32> {
+    let Err(error) = result else {
+        return None;
+    };
+    let step = error.step_index?;
+    (error.code == WorkflowErrorCode::RoundPending
+        && usize::try_from(step).is_ok_and(|index| index == PREPARE))
+    .then_some(step)
 }
 
 fn check_payload(

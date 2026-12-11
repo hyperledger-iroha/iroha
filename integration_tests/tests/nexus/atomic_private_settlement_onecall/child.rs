@@ -614,13 +614,21 @@ pub(super) fn verifier(input: &ChildInput) -> Result<SumeragiFinalityVerifier> {
     )?)
 }
 fn options(input: &ChildInput) -> Result<PrivateSettlementRunOptions> {
+    // A call made before any audit approval waits for the audit threshold only for a short
+    // window, then returns the Prepare round pending.
+    let window = if input.mode == Mode::Unaudited {
+        prepared_operation::UNAUDITED_WINDOW
+    } else {
+        FINALITY_TIMEOUT
+    };
     Ok(PrivateSettlementRunOptions {
         workflow: iroha::workflow::WorkflowRunOptions {
-            observation_timeout: remaining(input)?.min(FINALITY_TIMEOUT),
+            observation_timeout: remaining(input)?.min(window),
             poll_interval: POLL_INTERVAL,
             retransmit_identical_bytes: false,
             retry_rejected_step: false,
         },
+        prepare_audit_poll_interval: None,
         max_finality_proof_reads: input.mode.finality_read_allowance(),
     })
 }
@@ -737,16 +745,15 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
             );
             None
         } else if input.mode == Mode::Unaudited {
-            // The SDK returns its typed phase quorum error without journaling it. It reports
-            // too few votes, not their cause; the parent checks the step from the journal.
+            // No approval arrives within the short window: the SDK asks for no Prepare vote and
+            // returns the Prepare round pending without a cause; the parent checks the step
+            // from the journal.
             ensure!(
                 matches!(
                     &result,
                     Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(
-                        iroha::client::PrivateSettlementError::Protocol(error)
-                    )) if error
-                        .downcast_ref::<iroha::client::PrivateSettlementPhaseQuorumError>()
-                        .is_some()
+                        error
+                    )) if prepared_operation::prepare_round_pending(error)
                 ),
                 "unaudited original must stop at Prepare: {result:?}"
             );

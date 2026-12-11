@@ -3709,9 +3709,11 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
         let upload_timing =
             SmokeDiagnosticSpanV1::start(SmokeDiagnosticPhaseV1::RestrictedUpload, None);
         // Run the public SDK before any audit approvals. It promotes the exact
-        // persisted certificate and must stop at Prepare. That redacted error alone
-        // is not evidence of the cause: the quorum auditor view below authenticates
-        // the exact Collecting material, and only approvals change before retry.
+        // persisted certificate, asks for no Prepare vote while the committees report
+        // Collecting, and returns the Prepare round pending when its short window ends.
+        // That outcome alone is not evidence of the cause: the quorum auditor view below
+        // authenticates the exact Collecting material, and only approvals change before
+        // retry.
         operation.await_independent_audit(&runtime)?;
         upload_timing.complete();
         assert_no_partial_visibility(&network, final_manifest.bundle_id, "collecting")?;

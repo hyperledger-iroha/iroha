@@ -7,7 +7,9 @@
 //! vote, and a Commit vote requires the member's own durable equivalent Prepare QC. Past a
 //! configured Prepare deadline a Prepare QC handoff is admitted only as the registered barrier's
 //! certificate. A member marked as lagging has not yet applied the Register and refuses Commit
-//! votes with the uniform phase rejection. A faulted request fails with an error that panics
+//! votes with the uniform phase rejection. Members can audit after promotion: until then a
+//! promoted record reports `Collecting` and its member refuses Prepare votes with the uniform
+//! phase rejection. A faulted request fails with an error that panics
 //! where the leg worker drops it. Votes and QCs are real BLS signatures; proofs, World
 //! execution and the store's persistence are not. A scripted workflow clock can replace the
 //! system clock, so that a Commit wait's schedule is exact whatever the host's load.
@@ -66,6 +68,25 @@ pub(super) struct Sidecars {
     late_commit: Mutex<Option<(usize, usize)>>,
     // (stage, leg, member): that member's next such request fails with [`PanicsWhenDropped`].
     leg_fault: Mutex<Option<(&'static str, usize, usize)>>,
+    // Independent audit of promoted records. `None`: every member audits at promotion. Some
+    // clock and time: a promoted record reports `Collecting` until that clock reads the time,
+    // and its member refuses a Prepare vote before then with the uniform phase rejection, as a
+    // committee member refuses one below the audit threshold.
+    audited_at: Mutex<Option<(Arc<dyn WorkflowClock>, u64)>>,
+    // (leg, member) whose promoted record's custody ended (the member applied an abort): its
+    // status row and its promotion acknowledgement report `Aborted` while it holds no phase
+    // certificate.
+    terminal: Mutex<BTreeSet<(usize, usize)>>,
+    // (leg, member) -> the state of that member's own auditor, where it differs from the shared
+    // one (`audited_at`): its promoted record reports it, and the member admits a Prepare vote
+    // only at the threshold.
+    audits: Mutex<BTreeMap<(usize, usize), PrivateSettlementLifecycleDtoV1>>,
+    // (clock, time, members): once the clock reads the time, each listed (leg, member) loses
+    // every record of the leg, provisional material included, as a member whose store was lost.
+    lose_at: Mutex<Option<(Arc<dyn WorkflowClock>, u64, Vec<(usize, usize)>)>>,
+    // (leg, member) whose reads of the leg (status and phase certificates) fail as unreachable
+    // until the member is next sent a promotion of the leg; its record stays intact.
+    unread_until_promoted: Mutex<BTreeSet<(usize, usize)>>,
     // The name of each thread that dropped such a failure.
     fault_drops: Arc<Mutex<Vec<Option<String>>>>,
 }
@@ -182,8 +203,82 @@ impl Sidecars {
             lagging: Mutex::new(BTreeMap::new()),
             late_commit: Mutex::new(None),
             leg_fault: Mutex::new(None),
+            audited_at: Mutex::new(None),
+            terminal: Mutex::new(BTreeSet::new()),
+            audits: Mutex::new(BTreeMap::new()),
+            lose_at: Mutex::new(None),
+            unread_until_promoted: Mutex::new(BTreeSet::new()),
             fault_drops: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Every member's auditor approves its promoted records once `clock` reads `at`.
+    fn audit_at(&self, clock: Arc<dyn WorkflowClock>, at: u64) {
+        *self.audited_at.lock().unwrap() = Some((clock, at));
+    }
+
+    /// Whether the auditors have approved the promoted records.
+    fn audited(&self) -> bool {
+        self.audited_at
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|(clock, at)| clock.now_unix_ms() >= *at)
+    }
+
+    /// The lifecycle of a promoted record that holds no phase certificate.
+    fn audit_lifecycle(&self) -> PrivateSettlementLifecycleDtoV1 {
+        if self.audited() {
+            PrivateSettlementLifecycleDtoV1::Audited
+        } else {
+            PrivateSettlementLifecycleDtoV1::Collecting
+        }
+    }
+
+    /// The lifecycle that `member` reports for its promoted record of `leg` while the record
+    /// holds no phase certificate: `Aborted` once its custody ended, else its own auditor's state
+    /// where one is set, else the shared auditor's.
+    fn lifecycle_of(&self, leg: usize, member: usize) -> PrivateSettlementLifecycleDtoV1 {
+        if self.terminal.lock().unwrap().contains(&(leg, member)) {
+            return PrivateSettlementLifecycleDtoV1::Aborted;
+        }
+        self.audits
+            .lock()
+            .unwrap()
+            .get(&(leg, member))
+            .copied()
+            .unwrap_or_else(|| self.audit_lifecycle())
+    }
+
+    /// Whether `member`'s auditor approved its record of `leg`: only then does it vote Prepare.
+    fn member_audited(&self, leg: usize, member: usize) -> bool {
+        matches!(
+            self.lifecycle_of(leg, member),
+            PrivateSettlementLifecycleDtoV1::Audited
+                | PrivateSettlementLifecycleDtoV1::Prepared
+                | PrivateSettlementLifecycleDtoV1::CommitCertified
+                | PrivateSettlementLifecycleDtoV1::Finalized
+        )
+    }
+
+    /// Set the own auditor state of each listed (leg, member).
+    fn audit_members(
+        &self,
+        lifecycle: PrivateSettlementLifecycleDtoV1,
+        members: impl IntoIterator<Item = (usize, usize)>,
+    ) {
+        self.audits
+            .lock()
+            .unwrap()
+            .extend(members.into_iter().map(|member| (member, lifecycle)));
+    }
+
+    /// Requests of `stage` sent to `member` of `leg` from request number `first` on.
+    fn sent_from(&self, first: usize, stage: &str, leg: usize, member: usize) -> usize {
+        self.leg_stages_from(first, leg)
+            .into_iter()
+            .filter(|sent| *sent == (stage, member))
+            .count()
     }
 
     pub(super) fn register(&self, barrier: PrivateSettlementPrepareBarrierV1) {
@@ -376,6 +471,14 @@ impl Sidecars {
             ));
         }
         {
+            let mut unread = self.unread_until_promoted.lock().unwrap();
+            if stage == "promotion" {
+                unread.remove(&(leg, member));
+            } else if stage == "recover" && unread.contains(&(leg, member)) {
+                return Err(eyre!("simulated read failure: the member did not answer"));
+            }
+        }
+        {
             let mut fault = self.leg_fault.lock().unwrap();
             if *fault == Some((stage, leg, member)) {
                 *fault = None;
@@ -435,7 +538,21 @@ impl Sidecars {
         let material = &self.request.0.materials[leg];
         let payload_digest = material.payload_digest()?;
         let conflicting = self.conflicting.lock().unwrap().contains(&member);
+        let lost = {
+            let mut lose = self.lose_at.lock().unwrap();
+            if lose
+                .as_ref()
+                .is_some_and(|(clock, at, _)| clock.now_unix_ms() >= *at)
+            {
+                lose.take().map(|(_, _, members)| members)
+            } else {
+                None
+            }
+        };
         let mut records = self.records.lock().unwrap();
+        for member in lost.into_iter().flatten() {
+            records.remove(&member);
+        }
         let record = records.entry((leg, member)).or_default();
         match stage {
             "availability" => {
@@ -512,7 +629,7 @@ impl Sidecars {
                         payload_digest,
                         leg_ordinal: material.statement.leg_ordinal,
                         disposition,
-                        lifecycle: PrivateSettlementLifecycleDtoV1::Audited,
+                        lifecycle: self.lifecycle_of(leg, member),
                     },
                 )
             }
@@ -545,7 +662,7 @@ impl Sidecars {
                         } else if record.prepared {
                             PrivateSettlementLifecycleDtoV1::Prepared
                         } else {
-                            PrivateSettlementLifecycleDtoV1::Audited
+                            self.lifecycle_of(leg, member)
                         },
                         prepare_certificate: prepare,
                         commit_certificate: commit,
@@ -555,7 +672,9 @@ impl Sidecars {
             "prepare-vote" => {
                 let vote: PrivateSettlementPrepareVoteRequestV1 =
                     norito::json::from_slice(&http.body)?;
-                if record.manifest.as_ref() != Some(&vote.manifest) {
+                if record.manifest.as_ref() != Some(&vote.manifest)
+                    || !self.member_audited(leg, member)
+                {
                     return rejected();
                 }
                 let (authority, _) = self.authority(leg);
@@ -1168,6 +1287,12 @@ struct ScriptedCommit {
     // Start and pass of every active Commit collection.
     starts: Mutex<Vec<(u64, PhasePass)>>,
     sleeps: AtomicUsize,
+    // Milliseconds of every sleep, numbered or not, in order.
+    slept: Mutex<Vec<u64>>,
+    // The simulated committees of `fixture` (weak: they may hold this clock), and how many
+    // requests they had received when each sleep began, in order.
+    sidecars: OnceLock<std::sync::Weak<Sidecars>>,
+    marks: Mutex<Vec<usize>>,
 }
 
 impl ScriptedCommit {
@@ -1185,6 +1310,9 @@ impl ScriptedCommit {
             lose_context,
             starts: Mutex::new(Vec::new()),
             sleeps: AtomicUsize::new(0),
+            slept: Mutex::new(Vec::new()),
+            sidecars: OnceLock::new(),
+            marks: Mutex::new(Vec::new()),
         })
     }
 
@@ -1203,6 +1331,7 @@ impl ScriptedCommit {
     ) {
         let clock: Arc<dyn WorkflowClock> = self.clone();
         let (open, _, transport, sidecars, _) = sidecar_fixture_with_clock(Some(clock));
+        assert!(self.sidecars.set(Arc::downgrade(&sidecars)).is_ok());
         (open, transport, sidecars)
     }
 
@@ -1249,6 +1378,10 @@ impl WorkflowClock for ScriptedCommit {
             if self.lose_context == Some(sleep) {
                 *self.context.get().unwrap().lock().unwrap() = None;
             }
+        }
+        self.slept.lock().unwrap().push(milliseconds);
+        if let Some(sidecars) = self.sidecars.get().and_then(std::sync::Weak::upgrade) {
+            self.marks.lock().unwrap().push(sidecars.request_count());
         }
         self.now.fetch_add(milliseconds, Ordering::SeqCst);
         Box::pin(async {})
@@ -2485,4 +2618,1131 @@ async fn private_settlement_carried_prepare_leg_still_meets_the_register_window_
     assert_eq!(receipt.receipt().reason, expired);
     assert_eq!(receipt.receipt().finalized_height, expiry + 2);
     assert_eq!(transport.0.lock().unwrap().submissions, 1);
+}
+
+/// Options of a call that waits for an independent audit: a 20 s observation timeout and a
+/// 100 ms poll interval, set through the workflow options alone.
+fn audit_wait_options() -> PrivateSettlementRunOptions {
+    let mut options = PrivateSettlementRunOptions::default();
+    options.workflow.observation_timeout = Duration::from_secs(20);
+    options.workflow.poll_interval = Duration::from_millis(100);
+    options
+}
+
+/// The counted path. On a first start the committees acknowledge this journal's promotion at
+/// `Collecting`, and their auditors approve 650 ms later on the operation's workflow clock;
+/// until then every member refuses a Prepare vote with the uniform phase rejection. One call
+/// waits for the approval within its observation window and settles. Each member receives
+/// exactly one promotion, before its single Prepare vote request, and no Prepare vote is asked
+/// for before the approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_waits_for_an_audit_approved_after_promotion_and_settles_in_one_call() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), scripted.now_unix_ms() + 650);
+    let operation = open();
+    assert!(operation.load().unwrap().is_none(), "a first start");
+    // The one call.
+    let settled = match operation.run(&audit_wait_options()).await {
+        Ok(settled) => settled,
+        Err(error) => {
+            panic!("an audit approved after promotion must not end the call: {error:?}")
+        }
+    };
+    settled
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    // Register and Finalize only: no other carrier, and no Abort.
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    assert!(operation.active_abort().unwrap().is_none());
+    // The waiting passes ran every 100 ms until the approval at 650 ms.
+    assert_eq!(scripted.slept.lock().unwrap()[..7], [100; 7]);
+    let requests = sidecars.requests.lock().unwrap().clone();
+    // No Prepare vote before the seventh wait, which ends at the approval.
+    let approved = scripted.marks.lock().unwrap()[6];
+    assert!(
+        requests[..approved]
+            .iter()
+            .all(|(stage, _, _)| *stage != "prepare-vote"),
+        "a Prepare vote was asked for before the approval"
+    );
+    for leg in 0..2 {
+        for member in 0..4 {
+            let sent = |stage: &str| {
+                requests
+                    .iter()
+                    .filter(|request| **request == (stage, leg, member))
+                    .count()
+            };
+            let first = |stage: &str| {
+                requests
+                    .iter()
+                    .position(|request| *request == (stage, leg, member))
+                    .unwrap_or_else(|| panic!("no {stage} for leg {leg} member {member}"))
+            };
+            assert_eq!(sent("promotion"), 1, "leg {leg} member {member}");
+            assert_eq!(sent("prepare-vote"), 1, "leg {leg} member {member}");
+            assert!(first("promotion") < first("prepare-vote"));
+        }
+    }
+}
+
+/// The Prepare audit wait passes at `prepare_audit_poll_interval` when it is set and at the
+/// workflow `poll_interval` when it is not, within the same observation timeout. A waiting
+/// pass uploads nothing and asks for no vote; when the window ends the call returns the
+/// round's `RoundPending` with the journal's Prepare round still waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_audit_wait_polls_at_its_own_interval_or_the_workflow_one() {
+    for (own, slept) in [
+        (None, vec![250; 4]),
+        (Some(Duration::from_millis(100)), vec![100; 10]),
+    ] {
+        let scripted = ScriptedCommit::instantaneous();
+        let (open, transport, sidecars) = scripted.fixture();
+        sidecars.audit_at(scripted.clone(), u64::MAX);
+        let mut options = PrivateSettlementRunOptions::default();
+        options.workflow.observation_timeout = Duration::from_secs(1);
+        options.workflow.poll_interval = Duration::from_millis(250);
+        options.prepare_audit_poll_interval = own;
+        assert_eq!(
+            options.prepare_audit_interval(),
+            own.unwrap_or(Duration::from_millis(250))
+        );
+        let error = open()
+            .run(&options)
+            .await
+            .expect_err("an audit that never completes ends the window");
+        assert!(
+            matches!(
+                &error,
+                PrivateSettlementError::Workflow(error)
+                    if error.code == WorkflowErrorCode::RoundPending
+                        && error.step_index == u32::try_from(PREPARE).ok()
+            ),
+            "{error:?}"
+        );
+        assert_eq!(*scripted.slept.lock().unwrap(), slept, "{own:?}");
+        // Only the first start promoted, once to every member of both legs.
+        let stages = sidecars.stages_from(0);
+        assert_eq!(
+            stages.iter().filter(|stage| **stage == "promotion").count(),
+            8
+        );
+        assert!(!stages.contains(&"prepare-vote"));
+        // Nothing financial moved: no Abort, no carrier, no Register attempt, and the Prepare
+        // round waits with no failure.
+        assert_first_round_still_pending(&open(), &transport, 0);
+        assert_eq!(
+            prepare_state(&open()),
+            crate::workflow::RoundStateV1::RoundWaiting
+        );
+    }
+}
+
+/// Three members of a pending committee report terminal custody to a waiting round's status
+/// read: the call ends with the protocol error `private-settlement committee reported terminal
+/// custody`, before any promotion or vote request. Besides the engine's usual re-record of the
+/// round as waiting before the continuation pass, nothing is journaled: no failure, no abort,
+/// and the Prepare round stays waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_audit_wait_ends_on_terminal_custody_without_a_vote() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    let mut options = PrivateSettlementRunOptions::default();
+    options.workflow.observation_timeout = Duration::from_secs(1);
+    options.workflow.poll_interval = Duration::from_millis(250);
+    let error = open()
+        .run(&options)
+        .await
+        .expect_err("an audit that never completes ends the window");
+    assert!(
+        matches!(
+            &error,
+            PrivateSettlementError::Workflow(error)
+                if error.code == WorkflowErrorCode::RoundPending
+        ),
+        "{error:?}"
+    );
+    let waiting = open().load().unwrap().unwrap();
+    sidecars
+        .terminal
+        .lock()
+        .unwrap()
+        .extend([(0, 0), (0, 1), (0, 2)]);
+    let before = sidecars.request_count();
+    let error = open()
+        .run(&options)
+        .await
+        .expect_err("terminal custody ends the call");
+    let PrivateSettlementError::Protocol(cause) = &error else {
+        panic!("terminal custody is a protocol error: {error:?}");
+    };
+    assert_eq!(
+        cause.to_string(),
+        "private-settlement committee reported terminal custody"
+    );
+    let stages = sidecars.stages_from(before);
+    assert!(
+        !stages.is_empty() && stages.iter().all(|stage| *stage == "recover"),
+        "only the probe and the status read reach the committees: {stages:?}"
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 0);
+    let journal = open().load().unwrap().unwrap();
+    assert_eq!(journal.steps, waiting.steps);
+    assert_eq!(journal.status, waiting.status);
+    assert_eq!(journal.sequence, waiting.sequence + 1);
+    let round = journal.steps[PREPARE].round.as_ref().unwrap();
+    assert_eq!(round.state, crate::workflow::RoundStateV1::RoundWaiting);
+    assert!(round.failure.is_none());
+}
+
+/// Options of a call that waits `timeout` milliseconds for an independent audit, passing every
+/// `interval` milliseconds.
+fn audit_options(timeout: u64, interval: u64) -> PrivateSettlementRunOptions {
+    let mut options = PrivateSettlementRunOptions::default();
+    options.workflow.observation_timeout = Duration::from_millis(timeout);
+    options.workflow.poll_interval = Duration::from_millis(interval);
+    options
+}
+
+/// One call on `operation`: its result and the numbers of the committee requests it sent.
+async fn audit_call(
+    operation: &PrivateSettlementOperation,
+    sidecars: &Sidecars,
+    options: &PrivateSettlementRunOptions,
+) -> (
+    std::result::Result<PrivateSettlementResult, PrivateSettlementError>,
+    std::ops::Range<usize>,
+) {
+    let first = sidecars.request_count();
+    let result = operation.run(options).await;
+    (result, first..sidecars.request_count())
+}
+
+/// The call ended its audit wait with the Prepare round's `RoundPending`.
+fn assert_round_pending(
+    result: &std::result::Result<PrivateSettlementResult, PrivateSettlementError>,
+) {
+    assert!(
+        matches!(
+            result,
+            Err(PrivateSettlementError::Workflow(error))
+                if error.code == WorkflowErrorCode::RoundPending
+                    && error.step_index == u32::try_from(PREPARE).ok()
+        ),
+        "{result:?}"
+    );
+}
+
+/// The message of a call's protocol error.
+fn protocol_error(
+    result: &std::result::Result<PrivateSettlementResult, PrivateSettlementError>,
+) -> String {
+    match result {
+        Err(PrivateSettlementError::Protocol(cause)) => cause.to_string(),
+        other => panic!("a protocol error, not {other:?}"),
+    }
+}
+
+/// Member `member` of leg 0 holds the leg's record under another valid availability certificate
+/// (signers 1, 2 and 3), as another authorized coordinator promoted it: it refuses this
+/// journal's promotion and Prepare vote, and its status row names no certificate.
+fn hold_under_another_certificate(sidecars: &Sidecars, member: usize) {
+    let request = &sidecars.request;
+    let other = [
+        super::super::tests::availability(&request.0.materials[0], &[1, 2, 3]),
+        super::super::tests::availability(&request.0.materials[1], &[0, 1, 2]),
+    ];
+    sidecars.seed(
+        0,
+        member,
+        Record {
+            manifest: Some(request.manifest_with(&other).unwrap()),
+            ..Record::default()
+        },
+    );
+}
+
+/// Nothing financial moved in a call that resumed the round recorded in `before`: the original
+/// journal equals `before` but for the engine's re-record of the waiting round at each pass (its
+/// sequence and update time), no Abort is selected, no carrier was submitted beyond
+/// `submissions`, and Prepare is still pending in a waiting round with no failure.
+fn assert_nothing_moved(
+    open: &impl Fn() -> PrivateSettlementOperation,
+    transport: &Transport,
+    before: &WorkflowJournalV1,
+    submissions: usize,
+) {
+    let operation = open();
+    let mut after = operation.load().unwrap().unwrap();
+    assert!(after.sequence >= before.sequence);
+    after.sequence = before.sequence;
+    after.updated_at_ms = before.updated_at_ms;
+    assert_eq!(
+        after.encode_record().unwrap(),
+        before.encode_record().unwrap(),
+        "the journal changed beyond the waiting round's re-record"
+    );
+    assert_first_round_still_pending(&operation, transport, submissions);
+    assert_eq!(
+        prepare_state(&operation),
+        crate::workflow::RoundStateV1::RoundWaiting
+    );
+}
+
+/// No Abort is selected, no carrier was submitted beyond `submissions`, Register has no
+/// attempt, and the Prepare round is pending with no failure.
+fn assert_first_round_still_pending(
+    operation: &PrivateSettlementOperation,
+    transport: &Transport,
+    submissions: usize,
+) {
+    assert!(
+        operation.active_abort().unwrap().is_none(),
+        "an Abort was selected"
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, submissions);
+    let journal = operation.load().unwrap().unwrap();
+    assert!(journal.steps[AVAILABILITY].is_done());
+    assert!(!journal.steps[PREPARE].is_done());
+    let round = journal.steps[PREPARE].round.as_ref().unwrap();
+    assert!(round.failure.is_none() && round.transcript.is_none());
+    assert!(
+        journal.steps[REGISTER]
+            .transaction
+            .as_ref()
+            .is_none_or(|register| register.attempts.is_empty())
+    );
+}
+
+/// Requests of `stage` among `requests` of a call, per leg.
+fn per_leg(sidecars: &Sidecars, requests: &std::ops::Range<usize>, stage: &str) -> [usize; 2] {
+    let sent = sidecars.requests.lock().unwrap()[requests.clone()].to_vec();
+    [0, 1].map(|leg| {
+        sent.iter()
+            .filter(|(sent, sent_leg, _)| *sent == stage && *sent_leg == leg)
+            .count()
+    })
+}
+
+/// B1, same leg. Every member was promoted in the first call. Then member 3 of leg 0 holds the
+/// record under another certificate and members 1 and 2 are unreachable: the second call's
+/// whole-committee promotion of leg 0 falls short with member 3's 409, and the call ends with that
+/// promotion error. The 409 is applied before the error is returned: in the third call member 3's
+/// `Audited` status row does not count, so two counted members at the threshold ask for no vote;
+/// the call's first pass challenges member 3 once, which refuses with 409 again and is not
+/// rehydrated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_never_counts_a_member_that_refused_a_promotion_that_fell_short()
+ {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    let options = audit_options(500, 100);
+    let operation = open();
+    let (first, _) = audit_call(&operation, &sidecars, &options).await;
+    assert_round_pending(&first);
+    let before = open().load().unwrap().unwrap();
+
+    hold_under_another_certificate(&sidecars, 3);
+    for stage in ["recover", "promotion", "availability"] {
+        sidecars.cut_leg(stage, 0, 1..3);
+    }
+    let (second, requests) = audit_call(&operation, &sidecars, &options).await;
+    assert!(
+        protocol_error(&second).contains("acknowledgements unavailable (1/3)"),
+        "{second:?}"
+    );
+    assert_eq!(sidecars.sent_from(requests.start, "promotion", 0, 3), 2);
+    assert_nothing_moved(&open, &transport, &before, 0);
+
+    sidecars.restore();
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (0, 3), (1, 0), (1, 1), (1, 2), (1, 3)],
+    );
+    let (third, requests) = audit_call(&operation, &sidecars, &options).await;
+    assert_eq!(
+        per_leg(&sidecars, &requests, "prepare-vote"),
+        [0, 0],
+        "member 3's status row counted after its 409 was lost"
+    );
+    assert_round_pending(&third);
+    assert_eq!(per_leg(&sidecars, &requests, "promotion"), [1, 0]);
+    assert_eq!(sidecars.sent_from(requests.start, "promotion", 0, 3), 1);
+    assert_eq!(per_leg(&sidecars, &requests, "availability"), [0, 0]);
+    assert_nothing_moved(&open, &transport, &before, 0);
+}
+
+/// B1, sibling. Every member was promoted in the first call. Then member 3 of leg 0 holds the
+/// record under another certificate and members 1 and 2 of leg 0 do not answer status reads,
+/// while members 1 to 3 of leg 1 are unreachable. The second call promotes both legs' whole
+/// committees: leg 0's promotion completes with member 3's 409 while leg 1's falls short and
+/// decides the error. Leg 0's 409 is still applied: in the third call member 3's `Audited` status
+/// row does not count and no vote is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_never_counts_a_member_that_refused_beside_a_sibling_that_fell_short()
+ {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    let options = audit_options(500, 100);
+    let operation = open();
+    let (first, _) = audit_call(&operation, &sidecars, &options).await;
+    assert_round_pending(&first);
+    let before = open().load().unwrap().unwrap();
+
+    hold_under_another_certificate(&sidecars, 3);
+    sidecars.cut_leg("recover", 0, 1..3);
+    for stage in ["recover", "promotion", "availability"] {
+        sidecars.cut_leg(stage, 1, 1..4);
+    }
+    let (second, requests) = audit_call(&operation, &sidecars, &options).await;
+    assert!(
+        protocol_error(&second).contains("acknowledgements unavailable (1/3)"),
+        "{second:?}"
+    );
+    assert_eq!(
+        sidecars.sent_from(requests.start, "promotion", 0, 3),
+        1,
+        "leg 0's promotion completed without rehydration"
+    );
+    assert_nothing_moved(&open, &transport, &before, 0);
+
+    sidecars.restore();
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (0, 3), (1, 0), (1, 1), (1, 2), (1, 3)],
+    );
+    let (third, requests) = audit_call(&operation, &sidecars, &options).await;
+    assert_eq!(
+        per_leg(&sidecars, &requests, "prepare-vote"),
+        [0, 0],
+        "member 3's status row counted after the sibling's failure dropped its 409"
+    );
+    assert_round_pending(&third);
+    assert_nothing_moved(&open, &transport, &before, 0);
+}
+
+/// B2, continuation. Three members of leg 0 report terminal custody while only two members of
+/// leg 1 answer the status read. In the same process and in a new one the call ends with the
+/// terminal-custody error before any upload or vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_ends_on_one_leg_s_terminal_rows_before_uploading_for_a_short_sibling()
+ {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    let options = audit_options(500, 100);
+    let operation = open();
+    let (first, _) = audit_call(&operation, &sidecars, &options).await;
+    assert_round_pending(&first);
+    let before = open().load().unwrap().unwrap();
+
+    sidecars
+        .terminal
+        .lock()
+        .unwrap()
+        .extend([(0, 0), (0, 1), (0, 2)]);
+    sidecars.cut_leg("recover", 1, 2..4);
+    for operation in [operation, open()] {
+        let (result, requests) = audit_call(&operation, &sidecars, &options).await;
+        assert_eq!(
+            protocol_error(&result),
+            "private-settlement committee reported terminal custody"
+        );
+        assert_eq!(per_leg(&sidecars, &requests, "promotion"), [0, 0]);
+        assert_eq!(per_leg(&sidecars, &requests, "prepare-vote"), [0, 0]);
+        assert_nothing_moved(&open, &transport, &before, 0);
+    }
+}
+
+/// B2, first start. Three members of leg 0 acknowledge the first start's promotion with terminal
+/// custody while leg 1's promotion falls short: the call ends with the terminal-custody error,
+/// not the promotion error, and asks for no vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_first_start_returns_terminal_acknowledgements_over_a_sibling_s_promotion_error()
+ {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars
+        .terminal
+        .lock()
+        .unwrap()
+        .extend([(0, 0), (0, 1), (0, 2)]);
+    sidecars.cut_leg("promotion", 1, 1..4);
+    let operation = open();
+    assert!(operation.load().unwrap().is_none(), "a first start");
+    let (result, requests) = audit_call(&operation, &sidecars, &audit_options(500, 100)).await;
+    assert_eq!(
+        protocol_error(&result),
+        "private-settlement committee reported terminal custody"
+    );
+    assert_eq!(per_leg(&sidecars, &requests, "prepare-vote"), [0, 0]);
+    assert_first_round_still_pending(&operation, &transport, 0);
+    assert_eq!(
+        prepare_state(&operation),
+        crate::workflow::RoundStateV1::RoundStarted
+    );
+}
+
+/// B3, progress with one missing member. Members 0 and 1 of leg 0 are `Audited` on the journal's
+/// certificate, member 3 is `Collecting` under another certificate, and member 2 holds only
+/// provisional material: the first start's promotion never reached it, so that call failed short
+/// of quorum. A later call, in a new process or in the same process (`new_process`), promotes leg
+/// 0's whole committee in its first pass, member 2 stores the record, and once its auditor
+/// approves the three bound members vote and the call settles.
+async fn a_missing_member_beside_a_conflicted_one_is_promoted_and_the_call_settles(
+    new_process: bool,
+) {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)],
+    );
+    sidecars.audit_members(PrivateSettlementLifecycleDtoV1::Collecting, [(0, 3)]);
+    hold_under_another_certificate(&sidecars, 3);
+    sidecars.cut_leg("promotion", 0, 2..3);
+    let first_process = open();
+    let (first, _) = audit_call(&first_process, &sidecars, &audit_options(500, 100)).await;
+    assert!(
+        protocol_error(&first).contains("acknowledgements unavailable (2/3)"),
+        "{first:?}"
+    );
+    assert_first_round_still_pending(&first_process, &transport, 0);
+    assert!(sidecars.records()[&(0, 2)].manifest.is_none());
+
+    sidecars.restore();
+    sidecars.audit_at(scripted.clone(), scripted.now_unix_ms() + 300);
+    let operation = if new_process { open() } else { first_process };
+    let (settled, requests) = audit_call(&operation, &sidecars, &audit_options(2_000, 50)).await;
+    let settled = settled.unwrap_or_else(|error| {
+        panic!("new process {new_process}: the missing member must be promoted: {error:?}")
+    });
+    settled
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    assert!(sidecars.records()[&(0, 2)].manifest.is_some());
+    for member in 0..3 {
+        assert_eq!(
+            sidecars.sent_from(requests.start, "prepare-vote", 0, member),
+            1
+        );
+    }
+    let qc = sidecars.records()[&(0, 0)].prepare.clone().unwrap();
+    assert_eq!(qc.signers_bitmap, 0b0111, "member 3 never signs");
+}
+
+/// B3, progress with one missing member, in a new process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_promotes_a_missing_member_beside_a_conflicted_one_in_a_new_process()
+ {
+    a_missing_member_beside_a_conflicted_one_is_promoted_and_the_call_settles(true).await;
+}
+
+/// B3, progress with one missing member, in the same process after the failed call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_promotes_a_missing_member_beside_a_conflicted_one_after_a_failed_call()
+ {
+    a_missing_member_beside_a_conflicted_one_is_promoted_and_the_call_settles(false).await;
+}
+
+/// B3, no progress, fewer than three status answers. Members 2 and 3 of leg 0 never answer the
+/// status read; member 3 holds the record under another certificate, member 2 is never audited.
+/// Over many passes and several calls, in one process and in a new one, no vote is asked for and
+/// each call sends leg 0 exactly two whole-committee promotions (none needs rehydration) and leg
+/// 1 only its first pass's promotion in a call where it is not yet bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_bounds_whole_promotions_while_fewer_than_three_members_answer_status()
+ {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)],
+    );
+    hold_under_another_certificate(&sidecars, 3);
+    sidecars.cut_leg("recover", 0, 2..4);
+    let options = audit_options(500, 10);
+    let first_process = open();
+    let new_process = open();
+    let mut before = None;
+    // Two calls in the first process, then one in a new process.
+    for call in 0..3 {
+        let operation = if call < 2 {
+            &first_process
+        } else {
+            &new_process
+        };
+        let (result, requests) = audit_call(operation, &sidecars, &options).await;
+        assert_round_pending(&result);
+        assert!(
+            scripted.marks.lock().unwrap().len() >= 40 * (call + 1),
+            "many passes"
+        );
+        // Leg 1 is promoted only in the first pass of a call where it is not yet bound.
+        let leg1 = if call == 1 { 0 } else { 4 };
+        assert_eq!(
+            per_leg(&sidecars, &requests, "promotion"),
+            [8, leg1],
+            "call {call}: whole-committee promotions repeated past the bound"
+        );
+        // Only the first call's availability phase asks for shares: no promotion rehydrates.
+        let shares = if call == 0 { 4 } else { 0 };
+        assert_eq!(
+            per_leg(&sidecars, &requests, "availability"),
+            [shares, shares]
+        );
+        assert_eq!(per_leg(&sidecars, &requests, "prepare-vote"), [0, 0]);
+        match &before {
+            None => {
+                assert_first_round_still_pending(&open(), &transport, 0);
+                before = Some(open().load().unwrap().unwrap());
+            }
+            Some(before) => assert_nothing_moved(&open, &transport, before, 0),
+        }
+    }
+}
+
+/// B3, no progress, an unbound member whose uploads fail. A first process promoted every member;
+/// member 2 of leg 0 is never audited. Member 3 of leg 0 then reports `Audited` but none of its
+/// uploads arrives, so a new process never binds it, and members 0 and 1 alone are at the
+/// threshold. Over many passes the new process sends member 3 one upload in its first call's
+/// whole-committee promotion, which needs no rehydration, and in the first pass of its next call
+/// one challenge and its one rehydration (an availability request, which it answers, and one
+/// more upload), and asks for no vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_bounds_uploads_to_an_unbound_member_whose_uploads_fail() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)],
+    );
+    let options = audit_options(500, 10);
+    let (first, _) = audit_call(&open(), &sidecars, &options).await;
+    assert_round_pending(&first);
+    let before = open().load().unwrap().unwrap();
+
+    sidecars.audit_members(PrivateSettlementLifecycleDtoV1::Audited, [(0, 3)]);
+    sidecars.cut_leg("promotion", 0, 3..4);
+    let operation = open();
+    for (call, member3, leg0, leg1, shares) in [(0, 1, 4, 4, 0), (1, 2, 2, 0, 1)] {
+        let (result, requests) = audit_call(&operation, &sidecars, &options).await;
+        assert_round_pending(&result);
+        assert_eq!(
+            sidecars.sent_from(requests.start, "promotion", 0, 3),
+            member3,
+            "call {call}: the unbound member's failing upload repeated past the bound"
+        );
+        assert_eq!(
+            sidecars.sent_from(requests.start, "availability", 0, 3),
+            shares,
+            "call {call}: the unbound member's rehydration repeated past the bound"
+        );
+        assert_eq!(per_leg(&sidecars, &requests, "availability"), [shares, 0]);
+        assert_eq!(per_leg(&sidecars, &requests, "promotion"), [leg0, leg1]);
+        assert_eq!(per_leg(&sidecars, &requests, "prepare-vote"), [0, 0]);
+        assert_nothing_moved(&open, &transport, &before, 0);
+    }
+}
+
+/// B3, stable upload counts during a normal audit delay, at a 10 ms pass interval. With
+/// `continuing` false a first start promotes every member before its first wait and never again;
+/// with it true a first process waited 300 ms in its own call, and a new process continuing the
+/// round promotes every member in its first pass, before its first wait, and never again. Each
+/// settles once the auditors approve, with one Prepare vote request per member.
+async fn a_normal_audit_delay_sees_uploads_only_in_the_first_pass(continuing: bool) {
+    let mut options = audit_options(5_000, 250);
+    options.prepare_audit_poll_interval = Some(Duration::from_millis(10));
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), scripted.now_unix_ms() + 700);
+    if continuing {
+        let mut first = audit_options(300, 250);
+        first.prepare_audit_poll_interval = Some(Duration::from_millis(10));
+        assert_round_pending(&audit_call(&open(), &sidecars, &first).await.0);
+    }
+    let marks = scripted.marks.lock().unwrap().len();
+    let (settled, requests) = audit_call(&open(), &sidecars, &options).await;
+    settled
+        .unwrap_or_else(|error| panic!("continuing {continuing}: {error:?}"))
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let first_wait = scripted.marks.lock().unwrap()[marks];
+    let sent = sidecars.requests.lock().unwrap().clone();
+    let promotions = (requests.start..requests.end)
+        .filter(|index| sent[*index].0 == "promotion")
+        .collect::<Vec<_>>();
+    assert_eq!(promotions.len(), 8, "continuing {continuing}");
+    assert!(
+        promotions.iter().all(|index| *index < first_wait),
+        "continuing {continuing}: every promotion precedes the call's first wait: \
+         {promotions:?}, first wait after request {first_wait}"
+    );
+    assert!(
+        scripted.marks.lock().unwrap().len() - marks >= 30,
+        "continuing {continuing}: many waiting passes"
+    );
+    assert_eq!(per_leg(&sidecars, &requests, "prepare-vote"), [4, 4]);
+}
+
+/// B3, stable upload counts during a normal audit delay after a first start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_uploads_nothing_after_a_first_start_during_a_normal_audit_delay()
+ {
+    a_normal_audit_delay_sees_uploads_only_in_the_first_pass(false).await;
+}
+
+/// B3, stable upload counts during a normal audit delay in a new process after its first pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_uploads_nothing_after_a_new_process_s_first_pass_during_a_normal_audit_delay()
+ {
+    a_normal_audit_delay_sees_uploads_only_in_the_first_pass(true).await;
+}
+
+/// Follow-up coverage, within-call recovery. After the first start, members 2 and 3 of leg 0
+/// lose their records during the wait: leg 0 falls below three counted members, the same call
+/// promotes leg 0's whole committee again and rehydrates the two members, and once the auditors
+/// approve the call settles. Leg 1 keeps its bound members and is not promoted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_restores_members_that_lost_their_records_within_the_call() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    let now = scripted.now_unix_ms();
+    sidecars.audit_at(scripted.clone(), now + 600);
+    *sidecars.lose_at.lock().unwrap() = Some((scripted.clone(), now + 200, vec![(0, 2), (0, 3)]));
+    let (settled, requests) = audit_call(&open(), &sidecars, &audit_options(5_000, 50)).await;
+    settled
+        .unwrap_or_else(|error| panic!("lost records must be restored in the call: {error:?}"))
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    for member in 0..4 {
+        let expected = if member < 2 { 2 } else { 3 };
+        assert_eq!(
+            sidecars.sent_from(requests.start, "promotion", 0, member),
+            expected,
+            "leg 0 member {member}"
+        );
+        assert_eq!(
+            sidecars.sent_from(requests.start, "promotion", 1, member),
+            1
+        );
+        assert_eq!(
+            sidecars.sent_from(requests.start, "prepare-vote", 0, member),
+            1
+        );
+    }
+}
+
+/// Follow-up coverage, first-start readiness. Every member acknowledges the first start's
+/// promotion at the audit threshold: the same pass asks for the votes, and the call settles
+/// without ever waiting for the audit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_first_start_at_the_threshold_votes_in_its_first_pass_without_sleeping()
+{
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    let (settled, _) = audit_call(&open(), &sidecars, &audit_wait_options()).await;
+    settled
+        .expect("a committee at the threshold settles at once")
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let sent = sidecars.requests.lock().unwrap().clone();
+    let first_vote = sent
+        .iter()
+        .position(|(stage, _, _)| *stage == "prepare-vote")
+        .expect("Prepare votes");
+    assert!(
+        scripted
+            .marks
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|mark| *mark > first_vote),
+        "the call waited before asking for Prepare votes"
+    );
+    let first_promotion = sent
+        .iter()
+        .position(|(stage, _, _)| *stage == "promotion")
+        .expect("promotions");
+    assert!(
+        sent[..first_promotion]
+            .iter()
+            .all(|(stage, _, _)| *stage == "availability"),
+        "a first start reads no status: {:?}",
+        &sent[..first_promotion]
+    );
+    assert_eq!(
+        sent[first_promotion..first_vote]
+            .iter()
+            .filter(|(stage, _, _)| *stage == "promotion")
+            .count(),
+        8
+    );
+}
+
+/// B3-R, control 1: recovery after a 409, on one operation. Member 3 of leg 0 holds the record
+/// under another certificate and refuses the first call's promotion with 409
+/// `private_settlement_conflict`; members 0 and 1 report `Audited` and member 2 stays
+/// `Collecting`, so leg 0 has three counted members, two of them at the threshold. Member 3 then
+/// recovers: it holds this journal's promoted record, or (`provisional_only`) only the original
+/// provisional material, with no status row. The next call on the same operation sends it one
+/// promotion in its first pass, with no rehydration needed; its matching acknowledgement binds it
+/// again, it is counted once its auditor approves, and leg 0's Prepare QC carries its signature
+/// beside members 0 and 1. At 8457c43397 the call never sends it the promotion and returns
+/// `RoundPending`.
+async fn a_member_that_recovered_from_a_conflict_is_challenged_and_signs(provisional_only: bool) {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)],
+    );
+    sidecars.audit_members(PrivateSettlementLifecycleDtoV1::Collecting, [(0, 2)]);
+    hold_under_another_certificate(&sidecars, 3);
+    let operation = open();
+    let (first, requests) = audit_call(&operation, &sidecars, &audit_options(500, 100)).await;
+    assert_round_pending(&first);
+    assert_eq!(sidecars.sent_from(requests.start, "promotion", 0, 3), 1);
+    let journaled = sidecars.records()[&(0, 0)].manifest.clone().unwrap();
+    assert_ne!(
+        sidecars.records()[&(0, 3)].manifest.as_ref(),
+        Some(&journaled),
+        "member 3 refused the promotion"
+    );
+
+    // Member 3 recovers; its auditor approves 300 ms into the next call.
+    let recovered = if provisional_only {
+        Record {
+            provisional: true,
+            ..Record::default()
+        }
+    } else {
+        Record {
+            manifest: Some(journaled.clone()),
+            ..Record::default()
+        }
+    };
+    sidecars.seed(0, 3, recovered);
+    sidecars.audit_at(scripted.clone(), scripted.now_unix_ms() + 300);
+    let (settled, requests) = audit_call(&operation, &sidecars, &audit_options(2_000, 50)).await;
+    assert_eq!(
+        sidecars.sent_from(requests.start, "promotion", 0, 3),
+        1,
+        "provisional only {provisional_only}: the recovered member is challenged once: {settled:?}"
+    );
+    let settled = settled.unwrap_or_else(|error| {
+        panic!("provisional only {provisional_only}: the recovered member must count: {error:?}")
+    });
+    settled
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    assert_eq!(per_leg(&sidecars, &requests, "promotion"), [1, 0]);
+    assert_eq!(per_leg(&sidecars, &requests, "availability"), [0, 0]);
+    assert_eq!(
+        sidecars.records()[&(0, 3)].manifest.as_ref(),
+        Some(&journaled),
+        "member 3 acknowledged this journal's promotion"
+    );
+    let sent = sidecars.requests.lock().unwrap()[requests.clone()].to_vec();
+    let position = |stage: &str| {
+        sent.iter()
+            .position(|request| *request == (stage, 0, 3))
+            .unwrap_or_else(|| panic!("no {stage} for member 3 of leg 0: {sent:?}"))
+    };
+    assert!(position("promotion") < position("prepare-vote"));
+    let qc = sidecars.records()[&(0, 0)].prepare.clone().unwrap();
+    assert_eq!(
+        qc.signers_bitmap, 0b1011,
+        "member 3 signs leg 0's Prepare QC; member 2, still collecting, does not"
+    );
+}
+
+/// B3-R, control 1, a member that holds this journal's record again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_challenges_a_member_that_recovered_from_a_conflict() {
+    a_member_that_recovered_from_a_conflict_is_challenged_and_signs(false).await;
+}
+
+/// B3-R, control 1, a member that holds only the original provisional material and no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_challenges_a_recovered_member_holding_only_provisional_material()
+ {
+    a_member_that_recovered_from_a_conflict_is_challenged_and_signs(true).await;
+}
+
+/// B3-R, control 2: a persistent conflict, on one operation. Member 3 of leg 0 holds the record
+/// under another certificate and keeps refusing this journal's promotion with 409 while it
+/// reports the same `Audited` status row; members 0 and 1 report `Audited` and member 2 stays
+/// `Collecting`. Over several calls of many passes each, every call sends member 3 exactly one
+/// promotion, in its first pass, and no availability request, asks for no vote, and moves
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_challenges_a_persistently_conflicted_member_once_per_call() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (0, 3), (1, 0), (1, 1), (1, 2), (1, 3)],
+    );
+    hold_under_another_certificate(&sidecars, 3);
+    let options = audit_options(500, 10);
+    let operation = open();
+    let (first, _) = audit_call(&operation, &sidecars, &options).await;
+    assert_round_pending(&first);
+    let before = open().load().unwrap().unwrap();
+    for call in 1..=3 {
+        let marks = scripted.marks.lock().unwrap().len();
+        let (result, requests) = audit_call(&operation, &sidecars, &options).await;
+        assert_round_pending(&result);
+        assert!(
+            scripted.marks.lock().unwrap().len() - marks >= 40,
+            "call {call}: many passes"
+        );
+        assert_eq!(
+            sidecars.sent_from(requests.start, "promotion", 0, 3),
+            1,
+            "call {call}: one challenge per call"
+        );
+        assert_eq!(per_leg(&sidecars, &requests, "promotion"), [1, 0]);
+        assert_eq!(
+            per_leg(&sidecars, &requests, "availability"),
+            [0, 0],
+            "call {call}: a 409 is not rehydrated"
+        );
+        assert_eq!(per_leg(&sidecars, &requests, "prepare-vote"), [0, 0]);
+        assert_nothing_moved(&open, &transport, &before, 0);
+    }
+}
+
+/// B3-R, control 3: a bound member without a row, on one operation. Every member acknowledged the
+/// first call's promotion; members 0 and 1 of leg 0 report `Audited` and member 2 `Collecting`.
+/// Member 3's record is intact and its auditor has approved, but it answers no read of leg 0 until
+/// it is next sent a promotion, so the status read finds no row for it. The next call's first
+/// pass sends it one promotion; its acknowledgement at `Audited` counts it again in that pass, and
+/// leg 0's Prepare QC carries its signature. At 8457c43397 it is sent nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_challenges_a_bound_member_that_reports_no_row() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)],
+    );
+    let operation = open();
+    let (first, requests) = audit_call(&operation, &sidecars, &audit_options(500, 100)).await;
+    assert_round_pending(&first);
+    assert_eq!(per_leg(&sidecars, &requests, "promotion"), [4, 4]);
+    let journaled = sidecars.records()[&(0, 0)].manifest.clone().unwrap();
+    assert_eq!(
+        sidecars.records()[&(0, 3)].manifest.as_ref(),
+        Some(&journaled)
+    );
+
+    sidecars
+        .unread_until_promoted
+        .lock()
+        .unwrap()
+        .insert((0, 3));
+    sidecars.audit_members(PrivateSettlementLifecycleDtoV1::Audited, [(0, 3)]);
+    let (settled, requests) = audit_call(&operation, &sidecars, &audit_options(500, 100)).await;
+    assert_eq!(
+        sidecars.sent_from(requests.start, "promotion", 0, 3),
+        1,
+        "the bound member without a row is sent the promotion once: {settled:?}"
+    );
+    let sent = sidecars.requests.lock().unwrap()[requests.clone()].to_vec();
+    let position = |stage: &str| {
+        sent.iter()
+            .position(|request| *request == (stage, 0, 3))
+            .unwrap_or_else(|| panic!("no {stage} for member 3 of leg 0: {sent:?}"))
+    };
+    assert!(
+        position("recover") < position("promotion"),
+        "its unanswered status read precedes the promotion"
+    );
+    assert!(position("promotion") < position("prepare-vote"));
+    settled
+        .unwrap_or_else(|error| panic!("its acknowledgement must count it: {error:?}"))
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    assert_eq!(per_leg(&sidecars, &requests, "promotion"), [1, 0]);
+    assert_eq!(per_leg(&sidecars, &requests, "availability"), [0, 0]);
+    let qc = sidecars.records()[&(0, 0)].prepare.clone().unwrap();
+    assert_eq!(
+        qc.signers_bitmap, 0b1011,
+        "member 3 signs leg 0's Prepare QC; member 2, still collecting, does not"
+    );
+}
+
+/// B3-R, control 4: a bound member without material, on one operation. Every member
+/// acknowledged the first call's promotion; then member 3 of leg 0 loses its store, provisional
+/// material included, so it reports no row, while members 0 and 1 report `Audited` and member 2
+/// `Collecting`. The next call challenges member 3 once; the member, holding no material, cannot
+/// store the promotion, so the challenge's one rehydration sends it the original material, which
+/// it signs, and then one more promotion, which it acknowledges. Leg 0's Prepare QC carries its
+/// signature. At 8457c43397 it is sent nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_rehydrates_a_challenged_member_that_lost_its_material() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)],
+    );
+    let operation = open();
+    let (first, requests) = audit_call(&operation, &sidecars, &audit_options(500, 100)).await;
+    assert_round_pending(&first);
+    assert_eq!(per_leg(&sidecars, &requests, "promotion"), [4, 4]);
+
+    sidecars.records.lock().unwrap().remove(&(0, 3));
+    sidecars.audit_members(PrivateSettlementLifecycleDtoV1::Audited, [(0, 3)]);
+    let (settled, requests) = audit_call(&operation, &sidecars, &audit_options(500, 100)).await;
+    let sent = sidecars.requests.lock().unwrap()[requests.clone()].to_vec();
+    // Member 3's requests of this call other than status reads, in order.
+    let member3 = sent
+        .iter()
+        .filter(|(stage, leg, member)| *leg == 0 && *member == 3 && *stage != "recover")
+        .map(|(stage, _, _)| *stage)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        member3.get(..4),
+        Some(&["promotion", "availability", "promotion", "prepare-vote"][..]),
+        "one challenge, its one rehydration, then the vote: {member3:?}: {settled:?}"
+    );
+    settled
+        .unwrap_or_else(|error| panic!("the rehydrated member must count: {error:?}"))
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    assert_eq!(per_leg(&sidecars, &requests, "promotion"), [2, 0]);
+    assert_eq!(per_leg(&sidecars, &requests, "availability"), [1, 0]);
+    let qc = sidecars.records()[&(0, 0)].prepare.clone().unwrap();
+    assert_eq!(
+        qc.signers_bitmap, 0b1011,
+        "member 3 signs leg 0's Prepare QC; member 2, still collecting, does not"
+    );
+}
+
+/// Several calls on one operation after its first start, many passes each, while member 3 of
+/// each leg fails as `fail` sets up and members 0 and 1 report `Audited` and member 2
+/// `Collecting`: per call and per leg, member 3 is sent exactly `uploads[leg]` promotions and
+/// `shares[leg]` availability requests, within the challenge's allowance of two and one, no
+/// other member is sent either, no vote is asked for, and nothing moves.
+async fn a_failing_challenge_stays_within_its_allowance(
+    fail: impl FnOnce(&Sidecars),
+    uploads: [usize; 2],
+    shares: [usize; 2],
+) {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    sidecars.audit_members(
+        PrivateSettlementLifecycleDtoV1::Audited,
+        [(0, 0), (0, 1), (1, 0), (1, 1)],
+    );
+    fail(&sidecars);
+    let options = audit_options(500, 10);
+    let operation = open();
+    let (first, _) = audit_call(&operation, &sidecars, &options).await;
+    assert_round_pending(&first);
+    let before = open().load().unwrap().unwrap();
+    for call in 1..=3 {
+        let marks = scripted.marks.lock().unwrap().len();
+        let (result, requests) = audit_call(&operation, &sidecars, &options).await;
+        assert_round_pending(&result);
+        assert!(
+            scripted.marks.lock().unwrap().len() - marks >= 40,
+            "call {call}: many passes"
+        );
+        for leg in 0..2 {
+            let promotions = sidecars.sent_from(requests.start, "promotion", leg, 3);
+            let availability = sidecars.sent_from(requests.start, "availability", leg, 3);
+            assert!(
+                promotions <= 2 && availability <= 1,
+                "call {call} leg {leg}: {promotions} promotions and {availability} availability \
+                 requests exceed the allowance"
+            );
+            assert_eq!(
+                promotions, uploads[leg],
+                "call {call} leg {leg}: promotions"
+            );
+            assert_eq!(
+                availability, shares[leg],
+                "call {call} leg {leg}: availability requests"
+            );
+        }
+        assert_eq!(per_leg(&sidecars, &requests, "promotion"), uploads);
+        assert_eq!(per_leg(&sidecars, &requests, "availability"), shares);
+        assert_eq!(per_leg(&sidecars, &requests, "prepare-vote"), [0, 0]);
+        assert_nothing_moved(&open, &transport, &before, 0);
+    }
+}
+
+/// B3-R, control 5, failures other than 409 and admission. Member 3 of leg 0 refuses every
+/// promotion with 503 `private_settlement_service_unavailable` but answers availability
+/// requests: each call sends it two promotions and one availability request. Member 3 of leg 1
+/// is unreachable for both: each call sends it one promotion and one availability request, and
+/// no second promotion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_bounds_a_challenged_member_whose_uploads_keep_failing() {
+    a_failing_challenge_stays_within_its_allowance(
+        |sidecars| {
+            sidecars
+                .leg_refusing
+                .lock()
+                .unwrap()
+                .insert(("promotion", 0, 3), Refusing::ServiceUnavailable);
+            sidecars.cut_leg("promotion", 1, 3..4);
+            sidecars.cut_leg("availability", 1, 3..4);
+        },
+        [2, 1],
+        [1, 1],
+    )
+    .await;
+}
+
+/// B3-R, control 5, a 409 and an admission refusal get no rehydration. Member 3 of leg 0 holds
+/// the record under another certificate and refuses with 409; member 3 of leg 1 refuses every
+/// promotion with the typed admission refusal 429 `private_settlement_account_busy`. Each call
+/// sends each of them one promotion and no availability request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_audit_wait_never_rehydrates_a_challenge_refused_by_conflict_or_admission()
+ {
+    a_failing_challenge_stays_within_its_allowance(
+        |sidecars| {
+            hold_under_another_certificate(sidecars, 3);
+            sidecars
+                .leg_refusing
+                .lock()
+                .unwrap()
+                .insert(("promotion", 1, 3), Refusing::AccountBusy);
+        },
+        [1, 1],
+        [0, 0],
+    )
+    .await;
 }

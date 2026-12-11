@@ -184,7 +184,9 @@ fn preparation_code(error: &AtomicPrivateSettlementPreparationErrorV1) -> Workfl
     match error {
         E::Binding => WorkflowErrorCode::BindingMismatch,
         // A leg's exact plaintext exceeds its governed class: a deterministic resource limit,
-        // not a transient local shortage. Only this code reaches the journal, never the count.
+        // not a transient local shortage. A first-pass fit refusal maps to
+        // ResourceLimitExceeded for the caller. It writes no failure code or byte count to the
+        // journal.
         E::CapsuleFit(_) => WorkflowErrorCode::ResourceLimitExceeded,
         // These producer variants erase the original codec cause; do not guess its origin.
         E::Encoding => WorkflowErrorCode::EvidenceUnavailable,

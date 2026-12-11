@@ -323,6 +323,27 @@ impl PricedVerifiedLegV1 {
     }
 }
 
+#[cfg(test)]
+impl PricedVerifiedLegV1 {
+    /// A verified leg from its parts, without a committee check, for store
+    /// tests that need a priced leg over chosen keys and heights.
+    pub(crate) fn from_parts_for_store_tests_v1(
+        prepare_body: PricedPhaseBodyV1,
+        shared_evidence_digest: Hash,
+        local_leg_digest: Hash,
+        keys: PricedVerifiedLegKeysV1,
+        verified_at_height: u64,
+    ) -> Self {
+        Self {
+            prepare_body,
+            shared_evidence_digest,
+            local_leg_digest,
+            keys,
+            verified_at_height,
+        }
+    }
+}
+
 /// Why a committee refused a priced leg, before redaction.
 ///
 /// Crate tests read the exact reason; a member answers only
